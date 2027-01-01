@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
-import { formatFrozenShareWarning, type AppDoc, type AppOrigin } from "@helm/protocol";
+import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from "react-native";
+import { formatFrozenShareWarning, summarizeAppCapabilities, type AppDoc, type AppOrigin } from "@helm/protocol";
 import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Feedback, ModalSheet, SegmentedControl, useUi } from "../ui";
-import { humanizeValue } from "./types";
 
 const AUDIENCES = [
   { value: "opt_in", label: "Whoever wants it" },
@@ -23,6 +22,7 @@ export function ShareAppSheet({
   doc,
   origin,
   offline,
+  loadPreview,
   onShare,
   onMakeLiveFirst,
   onClose,
@@ -31,6 +31,7 @@ export function ShareAppSheet({
   doc: AppDoc;
   origin: AppOrigin | null;
   offline: boolean;
+  loadPreview?: () => Promise<string | null>;
   onShare: (input: { name: string; about: string; audience: "everybody" | "opt_in"; words?: string; frozenParts?: "omit" | "include" }) => Promise<{ state: "waiting" | "live"; message: string; release: number }>;
   onMakeLiveFirst?: () => void;
   onClose: () => void;
@@ -59,36 +60,26 @@ export function ShareAppSheet({
   const words = String(values.words ?? "");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
+  const [previewSrc, setPreviewSrc] = useState<string | null | undefined>(loadPreview ? undefined : null);
 
   useEffect(() => {
-    if (visible) {
-      setResult(undefined);
+    if (!visible) return;
+    setResult(undefined);
+    if (!loadPreview || offline) {
+      setPreviewSrc(null);
+      return;
     }
-  }, [visible]);
+    let active = true;
+    setPreviewSrc(undefined);
+    void loadPreview()
+      .then((src) => { if (active) setPreviewSrc(src ?? null); })
+      .catch(() => { if (active) setPreviewSrc(null); });
+    return () => { active = false; };
+  }, [visible, doc.id, doc.revision, loadPreview, offline]);
 
   const capabilities = useMemo(() => {
-    const reads = new Set<string>();
-    const writes = new Set<string>();
-    for (const q of Object.values(doc.queries)) {
-      if ("connection" in q) {
-        const slot = doc.connections?.[q.connection]?.name ?? humanizeValue(q.connection);
-        reads.add("resource" in q ? `${humanizeValue(q.resource)} (${slot})` : slot);
-      }
-    }
-    for (const comp of Object.values(doc.components)) {
-      if (comp.type === "table") {
-        if (comp.batchAction) writes.add(comp.batchAction.label);
-        for (const btn of comp.rowButtons ?? []) if (btn.action) writes.add(btn.action.label);
-      } else if (comp.type === "detail") {
-        for (const act of comp.actions ?? []) writes.add(act.label);
-      } else if (comp.type === "form") {
-        writes.add(comp.submitLabel ?? comp.title ?? "Submit form");
-      } else if (comp.type === "widget" && comp.kind === "button" && comp.action === "tool") {
-        writes.add(comp.label);
-      }
-    }
-    for (const act of Object.values(doc.actions ?? {})) writes.add(act.label);
-    return { reads: [...reads], writes: [...writes] };
+    const caps = summarizeAppCapabilities(doc);
+    return { reads: caps.reads, writes: caps.writes };
   }, [doc]);
 
   const frozenWarning = useMemo(() => formatFrozenShareWarning(doc), [doc]);
@@ -227,6 +218,31 @@ export function ShareAppSheet({
             style={[s.input, { minHeight: 68, textAlignVertical: "top" }]}
             accessibilityLabel="What changed"
           />
+        </View>
+      ) : null}
+
+      {loadPreview ? (
+        <View style={[s.panelClear, { padding: 12, gap: 8 }]}>
+          <View style={s.spread}>
+            <Text style={s.label}>Picture admins will see</Text>
+            <Text style={{ color: c.green, fontSize: 12, fontWeight: "700" }}>Sample data only</Text>
+          </View>
+          {previewSrc === undefined ? (
+            <View style={[s.row, { justifyContent: "center", paddingVertical: 18 }]}>
+              <ActivityIndicator size="small" color={c.accent} />
+              <Text style={s.muted}>Drawing preview with sample rows…</Text>
+            </View>
+          ) : previewSrc ? (
+            <Image
+              source={{ uri: previewSrc }}
+              accessibilityLabel={`Sample preview of ${name || doc.name}`}
+              style={{ width: "100%", height: 170, borderRadius: 10, backgroundColor: c.panelAlt }}
+              resizeMode="contain"
+            />
+          ) : (
+            <Text style={s.muted}>No picture will be attached from this computer.</Text>
+          )}
+          <Text style={s.muted}>Made with invented sample values — your real records are never included.</Text>
         </View>
       ) : null}
 

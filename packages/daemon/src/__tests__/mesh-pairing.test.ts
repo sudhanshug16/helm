@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, parseMeshJoinCode, helmAgentTemplate } from "@helm/protocol";
+import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, parsePairCode, helmAgentTemplate } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
@@ -43,14 +43,16 @@ describe("live mesh pairing", () => {
     const { task: onB } = await b.rpc("tasks.create", { title: "Made on B before pairing" });
     const { role } = await a.rpc("agents.upsert", { role: HELM_ROLE });
 
-    const info = DaemonSystemMethods["mesh.join_info"].output.parse(await a.rpc("mesh.join_info"));
-    expect(info.joinCode.startsWith("helm-mesh:")).toBe(true);
-    expect(info.joinCode).not.toMatch(/\s/);
-    expect(info.advertiseUrl).toBe(a.url);
-    expect(info.podName).toBe("pod-a");
-    expect(parseMeshJoinCode(info.joinCode)).toEqual({ url: a.url, meshToken: a.daemon.config.meshToken, podName: "pod-a" });
+    const ticket = DaemonSystemMethods["mesh.ticket.create"].output.parse(await a.rpc("mesh.ticket.create", { kind: "computer" }));
+    expect(ticket.code.startsWith("helm-pair:")).toBe(true);
+    expect(ticket.code).not.toMatch(/\s/);
+    expect(ticket.advertiseUrl).toBe(a.url);
+    expect(ticket.podName).toBe("pod-a");
+    // The one-time pairing code NEVER carries the long-lived mesh token.
+    expect(ticket.code).not.toContain(a.daemon.config.meshToken);
+    expect(parsePairCode(ticket.code)).toMatchObject({ url: a.url, podName: "pod-a", ticket: expect.stringMatching(/^pt_/) });
 
-    const added = DaemonSystemMethods["mesh.add_peer"].output.parse(await b.rpc("mesh.add_peer", { joinCode: info.joinCode }));
+    const added = DaemonSystemMethods["mesh.add_peer"].output.parse(await b.rpc("mesh.add_peer", { pairCode: ticket.code }));
     expect(added).toMatchObject({ ok: true, peerUrl: a.url, podId: a.daemon.core.podId, podName: "pod-a", meshTokenChanged: true });
     expect(added.syncedOps.pulled).toBeGreaterThan(0);
     expect(added.syncedOps.pushed).toBeGreaterThan(0);
@@ -98,8 +100,8 @@ describe("live mesh pairing", () => {
     const origin = new HelmClient(a.url);
     const peer = new HelmClient(b.url);
     const { thread } = await origin.call("threads.create", { title: "Existing chat" });
-    const info = await origin.callSystem("mesh.join_info", {});
-    await peer.callSystem("mesh.add_peer", { joinCode: info.joinCode });
+    const ticket = await origin.callSystem("mesh.ticket.create", { kind: "computer" });
+    await peer.callSystem("mesh.add_peer", { pairCode: ticket.code });
     const { role } = await peer.call("agents.upsert", { id: DEFAULT_MAIN_AGENT_ID, role: { ...HELM_ROLE, systemInstructions: "Edited on the peer" } });
     expect(role.id).toBe(DEFAULT_MAIN_AGENT_ID);
     await peer.callSystem("mesh.sync", {});
@@ -126,8 +128,10 @@ describe("live mesh pairing", () => {
     expect(wrong.body.error.code).toBe("forbidden");
     expect(wrong.body.error.message).toContain("rejected this pod's mesh token");
 
-    const bad = await b.rpcRaw("mesh.add_peer", { joinCode: "helm-mesh:@@@" });
+    const bad = await b.rpcRaw("mesh.add_peer", { pairCode: "helm-pair:@@@" });
     expect(bad.body.error.code).toBe("bad_request");
+    const legacy = await b.rpcRaw("mesh.add_peer", { pairCode: "helm-mesh:eyJ1cmwiOiJodHRwOi8vMTI3LjAuMC4xOjQyNDIiLCJtZXNoVG9rZW4iOiJ4eHh4eHh4eCJ9" });
+    expect(legacy.body.error.code).toBe("bad_request");
     const ftp = await b.rpcRaw("mesh.add_peer", { url: "ftp://example.com" });
     expect(ftp.body.error.code).toBe("bad_request");
     const self = await b.rpcRaw("mesh.add_peer", { url: b.url });
@@ -182,8 +186,8 @@ describe("live mesh pairing", () => {
   test("helmd join: live via the running daemon, or written to disk when none is running", async () => {
     const a = await pod("pod-a4");
     const b = await pod("pod-b4");
-    const info = await a.rpc("mesh.join_info");
-    const live = await runJoin(info.joinCode, {
+    const liveTicket = await a.rpc("mesh.ticket.create", { kind: "computer" });
+    const live = await runJoin(liveTicket.code, {
       config: { dataDir: b.daemon.config.dataDir, port: b.daemon.port, ownerToken: b.daemon.config.ownerToken, chromeToken: "c" },
       env: {},
     });
@@ -191,7 +195,8 @@ describe("live mesh pairing", () => {
     expect(b.daemon.config.meshToken).toBe(a.daemon.config.meshToken);
 
     const offlineDir = mkdtempSync(join(tmpdir(), "helmd-join-"));
-    const offline = await runJoin(info.joinCode, { config: { dataDir: offlineDir, port: 1 }, env: {} });
+    const offlineTicket = await a.rpc("mesh.ticket.create", { kind: "computer" });
+    const offline = await runJoin(offlineTicket.code, { config: { dataDir: offlineDir, port: 1 }, env: {} });
     expect(offline).toMatchObject({ mode: "offline", peerUrl: a.url, meshTokenChanged: true, podName: "pod-a4" });
     expect(JSON.parse(readFileSync(join(offlineDir, "credentials.json"), "utf8")).meshToken).toBe(a.daemon.config.meshToken);
     expect(JSON.parse(readFileSync(join(offlineDir, "mesh-peers.json"), "utf8")).peers).toEqual([

@@ -5,8 +5,10 @@ namespace helm.install
 pub shareable extern service Native {
     fn fetch(ask: [u8], mut out: [u8]) -> i64 = "helm_updates_fetch"
     fn sha256(path: [u8], mut out: [u8]) -> i64 = "helm_updates_sha256"
-    /// Unpacks a ZIP archive to `dst` using UTF-16 Win32 APIs (Windows only; returns 1 on success).
-    fn unpack(zip: [u8], dst: [u8]) -> i32 = "helm_updates_unpack"
+    /// Verifies `sha256` on the exact open handle (zero TOCTOU) and unpacks a ZIP archive to `dst` (Windows only; returns 1 on success).
+    fn unpack(zip: [u8], sha256: [u8], dst: [u8]) -> i32 = "helm_updates_unpack"
+    /// Checks Authenticode signature continuity between `cur` and `next` (Windows only; returns 0 when allowed, else error length).
+    fn check_sig(cur: [u8], next: [u8], mut out: [u8]) -> i64 = "helm_updates_check_sig"
 }
 
 /// Why there is no update, for the person.
@@ -38,7 +40,9 @@ pub shareable service Tools {
     fn fetch(ask: Ask) -> Got
     /// Empty when the file can't be read.
     fn sha256(path: str) -> str
-    fn unpack(zip: str, dst: str) -> bool
+    fn unpack(zip: str, sha256: str, dst: str) -> bool
+    /// Empty when the signature is allowed; otherwise a message for the person.
+    fn check_sig(cur: str, next: str) -> str
 }
 pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
     fn run(program: str, args: [str], env: [str], seconds: u64) -> Ran {
@@ -59,7 +63,14 @@ pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
         let room: Vec<u8> = Vec.filled(64, 0)
         if Native.sha256(path, mut room) == 64 { std.text.from_utf8_lossy(room) } else { "" }
     }
-    fn unpack(zip: str, dst: str) -> bool { Native.unpack(zip, dst) == 1 }
+    fn unpack(zip: str, sha256: str, dst: str) -> bool { Native.unpack(zip, sha256, dst) == 1 }
+    fn check_sig(cur: str, next: str) -> str {
+        let room: Vec<u8> = Vec.filled(512, 0)
+        let n = Native.check_sig(cur, next, mut room)
+        if n <= 0 { return "" }
+        let take = std.num.min(n.to_u64(), 512)
+        std.text.from_utf8_lossy(room[0..take])
+    }
 }
 
 layer helm.install.Needs = { Tools, std.sys.Fs, std.sys.Process, std.sys.Clock }
@@ -71,6 +82,8 @@ pub struct Want {
     /// Without the `v`.
     pub version: str = ""
     pub target: str = ""
+    /// Verified SHA-256 hex digest from `SHA256SUMS.txt` remembered in memory across `download` -> `put_in`.
+    pub sha256: str = ""
 }
 /// This app's file, as `desktopFiles` in packages/daemon/src/updates/release-client.ts has it.
 pub fn asset(version: str) -> str { "Helm_${version}_aarch64.dmg" }
@@ -180,20 +193,21 @@ priv fn part(c: helm.Config, want: Want, name: str, limits: Limits) needs { helm
     fail Failed { why }
 }
 
-/// The disk image of a release, checked, in the stage.
-pub fn download(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } { download_within(c, want, Limits {})? }
-pub fn download_within(c: helm.Config, want: Want, limits: Limits) needs { helm.install.Needs } fails { Failed } {
+/// The disk image or archive of a release, checked, in the stage. Returns its verified lowercase SHA-256.
+pub fn download(c: helm.Config, want: Want) -> str needs { helm.install.Needs } fails { Failed } { download_within(c, want, Limits {})? }
+pub fn download_within(c: helm.Config, want: Want, limits: Limits) -> str needs { helm.install.Needs } fails { Failed } {
     tidy(c)
     try { std.sys.Fs.create_dir_mode(stage(c), 448)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't make room for the download: ${std.text.show(kind)}." } }
     try { checked(c, want, limits)? } catch { Failed { why } => { tidy(c); fail Failed { why } } }
 }
-priv fn checked(c: helm.Config, want: Want, limits: Limits) needs { helm.install.Needs } fails { Failed } {
+priv fn checked(c: helm.Config, want: Want, limits: Limits) -> str needs { helm.install.Needs } fails { Failed } {
     let name = asset_for(want.version, c.arch)
     part(c, want, SUMS, Limits { most_ms: std.num.min(limits.most_ms, 30_000), ..limits.clone() })?
     let sums = std.sys.Fs.read_text("${stage(c)}/$SUMS") catch { _ => fail Failed { why: "The release's checksums can't be read." } }
     let right = checksum(sums, name)?
     part(c, want, name, limits)?
     if Tools.sha256("${stage(c)}/$name") != right { fail Failed { why: "The download isn't what the release says it is." } }
+    right
 }
 
 /// Nothing is left of an update, also of one that was cut off.
@@ -240,10 +254,20 @@ pub fn put_in(c: helm.Config, want: Want) needs { helm.install.Needs } fails { F
     mounted(c, want, mount)?
 }
 
-/// Unpacks a verified Windows ZIP release, swaps the running `helm.exe` (via rename-while-running) and its sibling
-/// `resources/` directory while holding the shared update lock, and records the desktop version marker.
+/// Verifies SHA-256 on the exact open handle (zero TOCTOU), checks downgrade/version/Authenticode signature,
+/// unpacks into the lock directory, and swaps `resources/` + `helm.exe` (via rename-while-running) with rollback.
 priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } {
-    let zip = "${stage(c)}/${asset_for(want.version, c.arch)}"
+    let asset_name = asset_for(want.version, c.arch)
+    let zip = "${stage(c)}/$asset_name"
+
+    // Resolve the expected SHA-256: prefer the in-memory digest from `download`, else read SHA256SUMS.txt in stage.
+    let expected = if is_sha256(want.sha256) {
+        std.text.ascii_lower_str(want.sha256)
+    } else {
+        let sums = std.sys.Fs.read_text("${stage(c)}/$SUMS") catch { _ => fail Failed { why: "The release's checksums can't be read." } }
+        checksum(sums, asset_name)?
+    }
+
     let head = std.bytes.Bytes.new()
     try {
         let fd = std.sys.Fs.open(zip, .Read)?
@@ -253,9 +277,34 @@ priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } 
     let is_zip = head.len() >= 4 && head.byte(0) == 80 && head.byte(1) == 75 && head.byte(2) == 3 && head.byte(3) == 4
     if !is_zip { fail Failed { why: "The download isn't a Windows Helm package." } }
 
-    let unpacked = "${stage(c)}/unpacked"
+    let lock = helm.lock.take(want.target)?
+    defer helm.lock.release(lock, want.target)
+
+    let install_dir = want.target[0..want.target.len() - helm.lock.name(want.target).len()].clone()
+    let trimmed_dir = if install_dir.ends_with("/") || install_dir.ends_with("\\") { install_dir[0..install_dir.len() - 1].clone() } else { install_dir.clone() }
+    let marker = "${c.home}/.helm/desktop-version"
+    let local = helm.engine.env_value(c.env, "LOCALAPPDATA")
+    let at_default = !local.is_empty() && std.text.eq_ignore_ascii_case(want.target.replace("/", "\\"), "${local.replace("/", "\\")}\\Programs\\Helm\\helm.exe")
+
+    // Prevent downgrades and no-op overwrites regardless of install directory.
+    let disk_ver = (std.sys.Fs.read_text("$trimmed_dir/resources/VERSION") ?? "").trim().clone()
+    if !disk_ver.is_empty() && helm.updates.is_at_least(disk_ver, want.version) { return }
+    if at_default {
+        let current = (std.sys.Fs.read_text(marker) ?? "").trim().clone()
+        if !current.is_empty() && helm.updates.is_at_least(current, want.version) { return }
+    }
+    if !c.version.is_empty() && helm.updates.is_at_least(c.version, want.version) { return }
+
+    // Unpack inside the exclusive update lock while verifying SHA-256 on the exact open HANDLE (zero TOCTOU).
+    let unpacked = "${lock.dir}/unpacked"
     try { std.sys.Fs.make_dir_all(unpacked)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't unpack the download: ${std.text.show(kind)}." } }
-    if !Tools.unpack(zip, unpacked) { fail Failed { why: "Helm couldn't unpack the Windows update archive." } }
+    if !Tools.unpack(zip, expected, unpacked) { fail Failed { why: "The download couldn't be verified or unpacked." } }
+
+    // Verify the unpacked archive actually contains the requested version (no downgrade inside archive).
+    let pkg_ver = (std.sys.Fs.read_text("$unpacked/resources/VERSION") ?? "").trim().clone()
+    if pkg_ver != want.version {
+        fail Failed { why: "The release's archive has another version of Helm in it." }
+    }
 
     let new_exe = "$unpacked/helm.exe"
     let pe = std.bytes.Bytes.new()
@@ -268,17 +317,25 @@ priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } 
         fail Failed { why: "The package's helm.exe isn't a Windows executable." }
     }
 
-    let lock = helm.lock.take(want.target)?
-    defer helm.lock.release(lock, want.target)
+    // Enforce Authenticode signing continuity: an unsigned or differently-signed package must never replace a signed app.
+    let sig_err = Tools.check_sig(want.target, new_exe)
+    if !sig_err.is_empty() { fail Failed { why: sig_err } }
+    let new_helmd = "$unpacked/resources/bin/helmd.exe"
+    if std.sys.Fs.exists(new_helmd) ?? false {
+        let helmd_sig_err = Tools.check_sig(want.target, new_helmd)
+        if !helmd_sig_err.is_empty() { fail Failed { why: helmd_sig_err } }
+    }
+    let new_uninst = "$unpacked/Uninstall Helm.exe"
+    if std.sys.Fs.exists(new_uninst) ?? false {
+        let uninst_sig_err = Tools.check_sig(want.target, new_uninst)
+        if !uninst_sig_err.is_empty() { fail Failed { why: uninst_sig_err } }
+    }
 
-    let install_dir = want.target[0..want.target.len() - helm.lock.name(want.target).len()].clone()
-    let trimmed_dir = if install_dir.ends_with("/") || install_dir.ends_with("\\") { install_dir[0..install_dir.len() - 1].clone() } else { install_dir.clone() }
-    let marker = "${c.home}/.helm/desktop-version"
-    let local = helm.engine.env_value(c.env, "LOCALAPPDATA")
-    let at_default = !local.is_empty() && std.text.eq_ignore_ascii_case(want.target.replace("/", "\\"), "${local.replace("/", "\\")}\\Programs\\Helm\\helm.exe")
-    if at_default {
-        let current = (std.sys.Fs.read_text(marker) ?? "").trim().clone()
-        if !current.is_empty() && helm.updates.is_at_least(current, want.version) { return }
+    // Update non-VERSION resource files first so helm.exe + VERSION commit together at the end.
+    let dst_res = "$trimmed_dir/resources"
+    if std.sys.Fs.exists("$unpacked/resources") ?? false {
+        let _: Option<()> = try std.sys.Fs.make_dir_all(dst_res)
+        sync_win_tree("$unpacked/resources", dst_res, true)?
     }
 
     // Windows allows renaming a running .exe in place; the new process cleans up *.old on startup.
@@ -299,11 +356,17 @@ priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } 
         fail Failed { why: "The new Helm couldn't be put in: ${std.text.show(kind)}." }
     } }
 
-    // Update sibling resources/ (VERSION, BUNDLE_ID, web/, ardia-plugin/, and bin/helmd.exe via rename-while-running).
-    if std.sys.Fs.exists("$unpacked/resources") ?? false {
-        let dst_res = "$trimmed_dir/resources"
-        let _: Option<()> = try std.sys.Fs.make_dir_all(dst_res)
-        sync_win_tree("$unpacked/resources", dst_res)?
+    // Update Uninstall Helm.exe if shipped in the archive (best-effort rollback on failure).
+    if std.sys.Fs.exists(new_uninst) ?? false {
+        let _ = try replace_win_file(new_uninst, "$trimmed_dir/Uninstall Helm.exe", "Uninstall Helm.exe")
+    }
+
+    // Commit resources/VERSION last; if it fails, roll back helm.exe so the old version stays consistent.
+    if std.sys.Fs.exists("$unpacked/resources/VERSION") ?? false {
+        try { replace_win_file("$unpacked/resources/VERSION", "$dst_res/VERSION", "VERSION")? } catch { Failed { why } => {
+            if had_old { let _: Option<()> = try std.sys.Fs.rename(backup, want.target) }
+            fail Failed { why }
+        } }
     }
 
     if at_default {
@@ -312,36 +375,48 @@ priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } 
     }
 }
 
+priv fn replace_win_file(s: str, d: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let tmp = "$d.new"
+    let _: Option<()> = try std.sys.Fs.remove(tmp)
+    try { let _ = std.sys.Fs.copy_file(s, tmp)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't copy $name: ${std.text.show(kind)}." } }
+    if std.sys.Fs.exists(d) ?? false {
+        let renamed = try { std.sys.Fs.rename(tmp, d)?; true } catch { std.sys.IoError { .. } => false }
+        if !renamed {
+            let old = "$d.old"
+            let _: Option<()> = try std.sys.Fs.remove(old)
+            if std.sys.Fs.exists(old) ?? false { old = "$d.${std.sys.Process.pid()}.old" }
+            try { std.sys.Fs.rename(d, old)? } catch { std.sys.IoError { kind, .. } => {
+                let _: Option<()> = try std.sys.Fs.remove(tmp)
+                fail Failed { why: "Helm couldn't replace $name: ${std.text.show(kind)}." }
+            } }
+            try { std.sys.Fs.rename(tmp, d)? } catch { std.sys.IoError { kind, .. } => {
+                let _: Option<()> = try std.sys.Fs.rename(old, d)
+                let _: Option<()> = try std.sys.Fs.remove(tmp)
+                fail Failed { why: "Helm couldn't install $name: ${std.text.show(kind)}." }
+            } }
+        }
+    } else {
+        try { std.sys.Fs.rename(tmp, d)? } catch { std.sys.IoError { kind, .. } => {
+            let _: Option<()> = try std.sys.Fs.remove(tmp)
+            fail Failed { why: "Helm couldn't place $name: ${std.text.show(kind)}." }
+        } }
+    }
+}
+
 /// Recursively copies updated Windows resource files into place, renaming any locked running `.exe` (such as `helmd.exe`)
 /// to `.old` before writing the replacement.
-priv fn sync_win_tree(src: str, dst: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+priv fn sync_win_tree(src: str, dst: str, skip_version: bool) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
     try { std.sys.Fs.make_dir_all(dst)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't update resources: ${std.text.show(kind)}." } }
     let entries = std.sys.Fs.list(src) catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't read unpacked resources: ${std.text.show(kind)}." } }
     for e in entries {
+        if skip_version && e.name == "VERSION" { continue }
         let s = "$src/${e.name}"
         let d = "$dst/${e.name}"
         let st = std.sys.Fs.stat(s) catch { std.sys.IoError { .. } => continue }
         if st.kind == .Dir {
-            sync_win_tree(s, d)?
+            sync_win_tree(s, d, false)?
         } else {
-            let tmp = "$d.new"
-            let _: Option<()> = try std.sys.Fs.remove(tmp)
-            try { let _ = std.sys.Fs.copy_file(s, tmp)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't copy ${e.name}: ${std.text.show(kind)}." } }
-            if std.sys.Fs.exists(d) ?? false {
-                let renamed = try { std.sys.Fs.rename(tmp, d)?; true } catch { std.sys.IoError { .. } => false }
-                if !renamed {
-                    let old = "$d.old"
-                    let _: Option<()> = try std.sys.Fs.remove(old)
-                    if std.sys.Fs.exists(old) ?? false { old = "$d.${std.sys.Process.pid()}.old" }
-                    try { std.sys.Fs.rename(d, old)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't replace ${e.name}: ${std.text.show(kind)}." } }
-                    try { std.sys.Fs.rename(tmp, d)? } catch { std.sys.IoError { kind, .. } => {
-                        let _: Option<()> = try std.sys.Fs.rename(old, d)
-                        fail Failed { why: "Helm couldn't install ${e.name}: ${std.text.show(kind)}." }
-                    } }
-                }
-            } else {
-                try { std.sys.Fs.rename(tmp, d)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't place ${e.name}: ${std.text.show(kind)}." } }
-            }
+            replace_win_file(s, d, e.name)?
         }
     }
 }
@@ -370,6 +445,9 @@ priv fn put_in_linux(c: helm.Config, want: Want) needs { helm.install.Needs } fa
     }
     let staged = "${lock.dir}/Helm.AppImage"
     try { let _ = std.sys.Fs.copy_file(file, staged)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't stage the update: ${std.text.show(kind)}." } }
+    if !want.sha256.is_empty() && Tools.sha256(staged) != std.text.ascii_lower_str(want.sha256) {
+        fail Failed { why: "The download changed before it could be installed." }
+    }
     let _ = must("/bin/chmod", ["0755", staged.clone()], 30)?
     try { std.sys.Fs.rename(staged, want.target)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't be replaced: ${std.text.show(kind)}." } }
     if at_default {

@@ -62,8 +62,8 @@ static HICON create_helm_icon(void) {
 
     void *bits = NULL;
     HDC hdc = GetDC(NULL);
-    HBITMAP color_bmp = CreateDIBSection(hdc, (const BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
-    ReleaseDC(NULL, hdc);
+    HBITMAP color_bmp = hdc ? CreateDIBSection(hdc, (const BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    if (hdc) ReleaseDC(NULL, hdc);
     if (!color_bmp || !bits) {
         if (color_bmp) DeleteObject(color_bmp);
         return LoadIconW(NULL, IDI_APPLICATION);
@@ -161,6 +161,8 @@ static void rebuild_menu_ui(void) {
     int n = 0;
     AcquireSRWLockShared(&tray_mu);
     n = item_count;
+    if (n < 0) n = 0;
+    if (n > HELM_MAX_MENU_ITEMS) n = HELM_MAX_MENU_ITEMS;
     if (n > 0) memcpy(copy, items, (size_t)n * sizeof(HelmMenuItem));
     ReleaseSRWLockShared(&tray_mu);
 
@@ -283,7 +285,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             return 0;
 
         case WM_COPYDATA:
-            return HelmWinLinksHandleCopyData((const COPYDATASTRUCT *)lParam) ? TRUE : FALSE;
+            return HelmWinLinksHandleCopyData(wParam, (const COPYDATASTRUCT *)lParam) ? TRUE : FALSE;
 
         case WM_POWERBROADCAST:
             return HelmWinPowerOnBroadcast(wParam, lParam);
@@ -300,7 +302,9 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
 
         case WM_COMMAND:
-            dispatch_menu_cmd((UINT)LOWORD(wParam));
+            // In release builds, tray menu clicks are dispatched synchronously via TrackPopupMenuEx(TPM_RETURNCMD);
+            // external WM_COMMAND is only accepted in non-released test builds.
+            if (!HelmWinIsReleased()) dispatch_menu_cmd((UINT)LOWORD(wParam));
             return 0;
 
         case WM_APP_EXIT:
@@ -390,6 +394,7 @@ void HelmWinTrayShowBalloon(const wchar_t *title, const wchar_t *body) {
 }
 
 void HelmWinTrayStop(void) {
+    HelmWinHotkeysStop();
     HelmWinPowerStop();
     HelmWinClearInstanceHwnd();
     if (tray_hwnd) {

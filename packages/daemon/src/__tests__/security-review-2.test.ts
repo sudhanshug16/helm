@@ -755,7 +755,7 @@ describe("Daemon & Hub+Daemon app security rules", () => {
       id: "crm",
       name: "CRM",
       transport: "http",
-      url: "https://user:pass@crm.company.test/mcp?token=AAA&sig=BBB&ok=1#access_token=CCC",
+      url: "https://user:pass@crm.company.test/mcp?token=AAA&sig=BBB&custom_extra=DROP&v=1#access_token=CCC",
       args: [],
       headers: { Authorization: "Bearer SUPER_SECRET_TOKEN_XYZ", "X-Api-Key": "KEY_123" },
       env: {},
@@ -763,7 +763,7 @@ describe("Daemon & Hub+Daemon app security rules", () => {
       registeredBy: "owner",
     });
     expect(httpExport).not.toBeNull();
-    expect(httpExport!.server.url).toBe("https://crm.company.test/mcp?ok=1");
+    expect(httpExport!.server.url).toBe("https://crm.company.test/mcp?v=1");
     expect(httpExport!.redacted).toBeGreaterThanOrEqual(5);
 
     const stdioExport = exportMcpServer({

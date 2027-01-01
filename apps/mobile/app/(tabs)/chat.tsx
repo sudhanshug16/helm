@@ -6,7 +6,7 @@ import {
   type AgentRole, type Thread, type ThreadSearchHit,
 } from "@helm/protocol";
 import {
-  Badge, Banner, Button, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, Screen, SectionHeader,
+  Badge, Banner, Button, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, OfflineBanner, Screen, SectionHeader,
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/chat";
@@ -50,13 +50,15 @@ export default function Chat() {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection, refresh, streamStore } = useHelm("agent");
+  const { pod, pods, connection, refresh, streamStore } = useHelm("agent");
   const pauseFor = useRunPause();
   const activeRuns = useActiveRuns();
   const lastRuns = useLastRuns();
   const pendingSecrets = usePendingSecrets();
   const outbox = useOutbox();
   const live = connection.state === "online";
+  const activeComputerName = pods.find((saved) => saved.url === connection.url)?.name || "Your computer";
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [filter, setFilter] = useState<Filter>("active");
   const status = filter === "archived" ? "archived" : "active";
   const { items: threads, error: threadsError } = useThreadList(status);
@@ -160,6 +162,19 @@ export default function Chat() {
   async function onRefresh() {
     setRefreshing(true);
     try { await Promise.all([streamStore.refreshThreads(status), loadRoles()]); } finally { setRefreshing(false); }
+  }
+
+  async function retryConnection() {
+    if (retryingConnection) return;
+    setRetryingConnection(true);
+    try {
+      await pod.refreshHealth();
+      if (pod.getSnapshot().state === "online") {
+        await Promise.all([streamStore.refreshThreads(status), loadRoles()]);
+      }
+    } finally {
+      setRetryingConnection(false);
+    }
   }
 
   async function threadAction(thread: Thread, action: "read" | "archive" | "unarchive") {
@@ -332,6 +347,18 @@ export default function Chat() {
         ) : null}
       </View>
 
+      {!live ? (
+        <OfflineBanner
+          computerName={activeComputerName}
+          whatWorks={visible.length > 0
+            ? "You can still read your saved chats below. New messages will send once your computer reconnects."
+            : "Saved chats on this phone stay readable offline. Try reconnecting or switch to another computer."}
+          onRetry={() => void retryConnection()}
+          retrying={retryingConnection}
+          showSwitchComputer
+        />
+      ) : null}
+
       {error && <Banner tone="red" title="Chat error" body={error} onDismiss={() => setError(undefined)} />}
 
       {hits !== undefined ? (
@@ -361,7 +388,15 @@ export default function Chat() {
             <SectionHeader title="Unread" detail={`${unreadIds.length}`} action={{ label: "Mark all read", onPress: () => void markAllRead() }} />
           )}
           {threads === undefined && live && <EmptyState title="Loading chats…" />}
-          {threads !== undefined && visible.length === 0 && (
+          {!live && visible.length === 0 && (
+            <EmptyState
+              title="No saved chats on this phone"
+              body={filter === "active"
+                ? "Chats you open while connected are saved here so you can read them offline."
+                : `No saved ${filter} chats on this phone yet.`}
+            />
+          )}
+          {live && threads !== undefined && visible.length === 0 && (
             <EmptyState
               title={filter === "unread" ? "You're all caught up" : filter === "archived" ? "No archived chats" : "No chats yet"}
               body={filter === "active" ? "Start a new chat or tap Talk to speak to your agent." : undefined}

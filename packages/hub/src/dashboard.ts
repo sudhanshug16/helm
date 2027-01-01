@@ -7,6 +7,7 @@
  * hold it in a plain TS template string.
  */
 
+import { STATUS_TONE_PATTERNS } from "@helm/protocol";
 import { APPS_DASHBOARD_SCRIPT, APPS_DASHBOARD_STYLE } from "./apps-dashboard";
 import { PEOPLE_DASHBOARD_SCRIPT, PEOPLE_DASHBOARD_STYLE } from "./people-dashboard";
 import { SETUP_DASHBOARD_SCRIPT, SETUP_DASHBOARD_STYLE } from "./setup-dashboard";
@@ -22,22 +23,22 @@ const STYLE = `
   --header-bg: rgba(8, 9, 11, 0.84);
   --line: #232831;
   --line-strong: #2f3541;
-  --text: #e6e9ee;
+  --text: #f3f4f6;
   --text-2: #a7aebb;
-  --text-3: #6d7584;
+  --text-3: #8c95a6;
   --titanium: #c9ced6;
   --btn-hover: #1d2129;
-  --btn-primary-bg: #c9ced6;
-  --btn-primary-fg: #0b0c0f;
-  --btn-primary-hover: #e2e6ec;
-  --accent: #8fb3ff;
-  --accent-soft: rgba(143, 179, 255, 0.12);
-  --ok: #6fd3a5;
-  --ok-soft: rgba(111, 211, 165, 0.12);
-  --warn: #f2c46d;
-  --warn-soft: rgba(242, 196, 109, 0.13);
-  --danger: #ff8a8a;
-  --danger-soft: rgba(255, 138, 138, 0.12);
+  --btn-primary-bg: #e5e7eb;
+  --btn-primary-fg: #0b0c10;
+  --btn-primary-hover: #ffffff;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.12);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.13);
+  --danger: #ff8598;
+  --danger-soft: rgba(255, 133, 152, 0.12);
   --radius: 12px;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -52,22 +53,22 @@ const STYLE = `
     --header-bg: rgba(246, 247, 249, 0.90);
     --line: #e2e6ee;
     --line-strong: #c8d0de;
-    --text: #111827;
-    --text-2: #4b5563;
-    --text-3: #6b7280;
+    --text: #0e1015;
+    --text-2: #4b5160;
+    --text-3: #5c6372;
     --titanium: #1f2937;
     --btn-hover: #e5e9f0;
-    --btn-primary-bg: #111827;
+    --btn-primary-bg: #15171d;
     --btn-primary-fg: #ffffff;
-    --btn-primary-hover: #243044;
-    --accent: #2563eb;
-    --accent-soft: rgba(37, 99, 235, 0.10);
-    --ok: #15803d;
-    --ok-soft: rgba(21, 128, 61, 0.10);
-    --warn: #b45309;
-    --warn-soft: rgba(180, 83, 9, 0.11);
-    --danger: #dc2626;
-    --danger-soft: rgba(220, 38, 38, 0.09);
+    --btn-primary-hover: #000000;
+    --accent: #025e91;
+    --accent-soft: rgba(2, 94, 145, 0.09);
+    --ok: #047857;
+    --ok-soft: rgba(4, 120, 87, 0.09);
+    --warn: #92400e;
+    --warn-soft: rgba(146, 64, 14, 0.10);
+    --danger: #be123c;
+    --danger-soft: rgba(190, 18, 60, 0.09);
   }
 }
 :root[data-theme="light"] {
@@ -79,22 +80,22 @@ const STYLE = `
   --header-bg: rgba(246, 247, 249, 0.90);
   --line: #e2e6ee;
   --line-strong: #c8d0de;
-  --text: #111827;
-  --text-2: #4b5563;
-  --text-3: #6b7280;
+  --text: #0e1015;
+  --text-2: #4b5160;
+  --text-3: #5c6372;
   --titanium: #1f2937;
   --btn-hover: #e5e9f0;
-  --btn-primary-bg: #111827;
+  --btn-primary-bg: #15171d;
   --btn-primary-fg: #ffffff;
-  --btn-primary-hover: #243044;
-  --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, 0.10);
-  --ok: #15803d;
-  --ok-soft: rgba(21, 128, 61, 0.10);
-  --warn: #b45309;
-  --warn-soft: rgba(180, 83, 9, 0.11);
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.09);
+  --btn-primary-hover: #000000;
+  --accent: #025e91;
+  --accent-soft: rgba(2, 94, 145, 0.09);
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.09);
+  --warn: #92400e;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --danger: #be123c;
+  --danger-soft: rgba(190, 18, 60, 0.09);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: clip; }
@@ -104,7 +105,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 16px 64px; }
 header.top { position: sticky; top: 0; z-index: 5; backdrop-filter: blur(10px); background: var(--header-bg); border-bottom: 1px solid var(--line); }
 header.top .wrap { display: flex; align-items: center; gap: 16px; padding-top: 12px; padding-bottom: 12px; flex-wrap: wrap; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.01em; background: none; border: 0; padding: 0; color: inherit; cursor: pointer; }
+.brand { display: flex; align-items: center; gap: 10px; min-height: 32px; font-weight: 600; letter-spacing: 0.01em; background: none; border: 0; padding: 2px 0; color: inherit; cursor: pointer; }
 .brand-mark { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, #dfe3ea, #6d7584); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 0 1px var(--line-strong); flex-shrink: 0; }
 .brand-pic { width: 26px; height: 26px; border-radius: 8px; object-fit: cover; border: 1px solid var(--line-strong); flex-shrink: 0; }
 .brand-emoji { width: 26px; height: 26px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--panel-2); border: 1px solid var(--line-strong); font-size: 15px; flex-shrink: 0; }
@@ -125,8 +126,10 @@ nav.tabs > button.on, nav.tabs .more-btn.on { color: var(--text); background: va
 .guide-head p { margin: 0; color: var(--text-2); font-size: 13.5px; }
 .guide-list { display: grid; gap: 10px; }
 .guide-step { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 10px; }
-.guide-step.open { border-color: var(--line-strong); }
-.guide-step.done { opacity: 0.85; border-color: rgba(111,211,165,0.35); }
+.guide-step.open { border-color: var(--accent); }
+.guide-step.compact { padding: 10px 14px; gap: 0; }
+.guide-step.done { border-color: var(--line); }
+.guide-step-summary { font-size: 13px; color: var(--text-2); }
 .guide-step-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .guide-num { width: 24px; height: 24px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--text-2); flex-shrink: 0; }
 .guide-step.done .guide-num { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
@@ -138,12 +141,13 @@ nav.tabs > button.on, nav.tabs .more-btn.on { color: var(--text); background: va
 .need-row:last-child { border-bottom: 0; }
 .usage-line { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
 .usage-line strong { color: var(--text); }
-.btn { display: inline-flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--text); padding: 7px 12px; border-radius: 9px; cursor: pointer; font-size: 13px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--text); padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; line-height: 1.2; }
 .btn:hover { border-color: var(--accent); background: var(--btn-hover); }
 .btn.primary { background: var(--btn-primary-bg); color: var(--btn-primary-fg); border-color: var(--btn-primary-bg); font-weight: 600; }
 .btn.primary:hover { background: var(--btn-primary-hover); }
 .btn.ghost { background: transparent; }
-.btn.small { padding: 3px 8px; font-size: 12px; border-radius: 7px; }
+.btn.small { min-height: 28px; padding: 4px 10px; font-size: 12px; border-radius: 7px; }
+.theme-btn { min-width: 28px; padding: 4px 7px; }
 .btn.danger { color: var(--danger); }
 .btn:disabled { opacity: 0.5; cursor: default; }
 input.field, select.field, textarea.field { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 9px; padding: 7px 10px; outline: none; min-width: 0; }
@@ -190,7 +194,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 .feed .item { padding: 11px 16px; border-bottom: 1px solid var(--line); }
 .feed .item:last-child { border-bottom: 0; }
 .feed .row1 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-details summary { cursor: pointer; color: var(--text-2); font-size: 12px; margin-top: 6px; }
+details summary { display: inline-flex; align-items: center; min-height: 28px; cursor: pointer; color: var(--text-2); font-size: 12px; margin-top: 4px; }
 pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; overflow: auto; max-height: 320px; font-family: var(--mono); font-size: 12px; margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .issue { padding: 14px 16px; border-bottom: 1px solid var(--line); }
 .issue:last-child { border-bottom: 0; }
@@ -267,6 +271,9 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
   .usr-limits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   th, td { padding: 8px 10px; }
   .who .who-email { display: none; }
+  .brand, .btn, .btn.small, nav.tabs > button, nav.tabs .more-btn, .st-pill, input.field, select.field, details summary { min-height: 44px; }
+  .btn.small { padding: 8px 12px; font-size: 13px; }
+  .theme-btn { min-width: 44px; min-height: 44px; padding: 8px; }
 }
 `;
 
@@ -360,12 +367,27 @@ const SCRIPT = `
     return json;
   }
 
+  var STATUS_RE = {
+    bad: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.bad)}),
+    warn: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.warn)}),
+    ok: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.ok)}),
+    info: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.info)})
+  };
+  function sharedStatusTone(val) {
+    var s = String(val == null ? "" : val).trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+    if (!s) return "";
+    if (STATUS_RE.bad.test(s)) return "danger";
+    if (STATUS_RE.warn.test(s)) return "warn";
+    if (STATUS_RE.ok.test(s)) return "ok";
+    if (STATUS_RE.info.test(s)) return "accent";
+    return "";
+  }
   function statusBadge(s) {
-    var tone = s === "ok" || s === "resolved" ? "ok" : s === "error" || s === "open" ? "danger" : s === "budget_exceeded" || s === "acknowledged" ? "warn" : "";
+    var tone = sharedStatusTone(s);
     return '<span class="badge ' + tone + '">' + esc(s) + "</span>";
   }
   function sevBadge(s) {
-    var tone = s === "critical" || s === "high" ? "danger" : s === "medium" ? "warn" : "";
+    var tone = sharedStatusTone(s);
     return '<span class="badge ' + tone + '">' + esc(s) + "</span>";
   }
   function n1Badge(count) {
@@ -517,9 +539,10 @@ const SCRIPT = `
   function companyProfileEditorHtml(company) {
     var curName = company && company.configured ? company.name : "";
     var curIcon = state.companyIconDraft !== null ? state.companyIconDraft : (company && company.icon ? company.icon : "");
-    var isImg = curIcon && curIcon.indexOf("data:image/") === 0;
+    var safeIconImg = curIcon ? HelmApps.safeImgSrc(curIcon) : "";
+    var isImg = !!safeIconImg;
     var preview = isImg
-      ? '<img class="brand-pic" alt="Company picture" src="' + esc(curIcon) + '">'
+      ? '<img class="brand-pic" alt="Company picture" src="' + esc(safeIconImg) + '">'
       : (curIcon ? '<span class="brand-emoji">' + esc(curIcon) + "</span>" : '<span class="brand-mark"></span>');
     return '<form id="company-profile-form" class="co-editor">' +
       '<div class="form-row">' +
@@ -553,59 +576,89 @@ const SCRIPT = `
       var html = "";
 
       if (!allDone) {
+        var nextStep = !step1Done ? 1 : !step2Done ? 2 : !step3Done ? 3 : 4;
         html += '<div class="guide-head">' +
           '<div style="flex:1 1 280px">' +
             '<h2>' + (step1Done ? "Finish setting up " + esc(company.name) : "Set up your company on Helm") + "</h2>" +
-            '<p>Four quick steps to get your team started. Each step shows whether it is done or still open.</p>' +
+            '<p>Four quick steps to get your team started.</p>' +
           "</div>" +
           '<span class="badge accent">' + doneCount + " of 4 done</span>" +
         "</div>";
 
+        var renderGuideStep = function (n, title, done, doneSummary, openDesc, actionHtml, extraHtml) {
+          var isNext = !done && nextStep === n;
+          if (done) {
+            return '<div class="guide-step done compact">' +
+              '<div class="guide-step-top">' +
+                '<span class="guide-num">\u2713</span>' +
+                '<span class="guide-step-title">' + esc(title) + "</span>" +
+                '<span class="guide-step-summary">' + doneSummary + "</span>" +
+                '<span class="spacer"></span>' +
+                actionHtml +
+              "</div>" +
+              (extraHtml || "") +
+            "</div>";
+          }
+          if (!isNext) {
+            return '<div class="guide-step compact">' +
+              '<div class="guide-step-top">' +
+                '<span class="guide-num">' + n + "</span>" +
+                '<span class="guide-step-title" style="color:var(--text-2);font-weight:500">' + esc(title) + "</span>" +
+                '<span class="spacer"></span>' +
+                actionHtml +
+              "</div>" +
+            "</div>";
+          }
+          return '<div class="guide-step open">' +
+            '<div class="guide-step-top">' +
+              '<span class="guide-num" style="background:var(--accent-soft);border-color:var(--accent);color:var(--accent)">' + n + "</span>" +
+              '<span class="guide-step-title">' + esc(title) + "</span>" +
+              '<span class="badge accent">Next</span>' +
+              '<span class="spacer"></span>' +
+              actionHtml +
+            "</div>" +
+            '<div class="guide-step-desc">' + openDesc + "</div>" +
+            (extraHtml || "") +
+          "</div>";
+        };
+
         html += '<div class="guide-list">';
-        html += '<div class="guide-step ' + (step1Done ? "done" : "open") + '">' +
-          '<div class="guide-step-top">' +
-            '<span class="guide-num">' + (step1Done ? "\u2713" : "1") + "</span>" +
-            '<span class="guide-step-title">Name your company</span>' +
-            '<span class="badge ' + (step1Done ? "ok" : "warn") + '">' + (step1Done ? "Done" : "Open") + "</span>" +
-            '<span class="spacer"></span>' +
-            (step1Done ? '<button type="button" class="btn small ghost" data-act="toggle-company-edit">' + (state.companyEditOpen ? "Close" : "Change") + "</button>" : "") +
-          "</div>" +
-          '<div class="guide-step-desc">' + (step1Done ? esc(company.name) + " is shown on invite links and in everyone\u2019s Helm." : "Give your company a name (and an optional small picture) so people recognize invites and company apps.") + "</div>" +
-          (!step1Done || state.companyEditOpen ? companyProfileEditorHtml(company) : "") +
-        "</div>";
-
-        html += '<div class="guide-step ' + (step2Done ? "done" : "open") + '">' +
-          '<div class="guide-step-top">' +
-            '<span class="guide-num">' + (step2Done ? "\u2713" : "2") + "</span>" +
-            '<span class="guide-step-title">Connect a company tool</span>' +
-            '<span class="badge ' + (step2Done ? "ok" : "warn") + '">' + (step2Done ? "Done" : "Open") + "</span>" +
-            '<span class="spacer"></span>' +
-            '<button type="button" class="btn small ' + (!step2Done && step1Done ? "primary" : "") + '" data-act="guide-connect-tool">' + (step2Done ? "Manage tools" : "Add a company tool") + "</button>" +
-          "</div>" +
-          '<div class="guide-step-desc">' + (step2Done ? "At least one company tool is part of your setup. Each person signs in as themselves." : "Add a shared tool in Company setup so apps work with each person\u2019s own sign-in.") + "</div>" +
-        "</div>";
-
-        html += '<div class="guide-step ' + (step3Done ? "done" : "open") + '">' +
-          '<div class="guide-step-top">' +
-            '<span class="guide-num">' + (step3Done ? "\u2713" : "3") + "</span>" +
-            '<span class="guide-step-title">Pick what everybody gets</span>' +
-            '<span class="badge ' + (step3Done ? "ok" : "warn") + '">' + (step3Done ? "Done" : "Open") + "</span>" +
-            '<span class="spacer"></span>' +
-            '<button type="button" class="btn small ' + (!step3Done && step2Done ? "primary" : "") + '" data-tab="setup">' + (step3Done ? "Open Company setup" : "Set up day one") + "</button>" +
-          "</div>" +
-          '<div class="guide-step-desc">' + (step3Done ? "Release " + setupInfo.release + " is live with " + setupInfo.itemCount + (setupInfo.itemCount === 1 ? " item." : " items.") : "Choose the apps, tools, sites, and habits everyone gets on day one, then release it.") + "</div>" +
-        "</div>";
-
-        html += '<div class="guide-step ' + (step4Done ? "done" : "open") + '">' +
-          '<div class="guide-step-top">' +
-            '<span class="guide-num">' + (step4Done ? "\u2713" : "4") + "</span>" +
-            '<span class="guide-step-title">Invite people</span>' +
-            '<span class="badge ' + (step4Done ? "ok" : "warn") + '">' + (step4Done ? "Done" : "Open") + "</span>" +
-            '<span class="spacer"></span>' +
-            '<button type="button" class="btn small ' + (!step4Done && step3Done ? "primary" : "") + '" data-tab="users">' + (step4Done ? "Manage people" : "Invite people") + "</button>" +
-          "</div>" +
-          '<div class="guide-step-desc">' + (step4Done ? num(o.users.active) + (o.users.active === 1 ? " person is" : " people are") + " on this Hub." : "Make a one-time invite link for each teammate so they can join in a minute.") + "</div>" +
-        "</div>";
+        html += renderGuideStep(
+          1,
+          "Name your company",
+          step1Done,
+          esc(company.name),
+          "Give your company a name (and an optional small picture) so people recognize invites and company apps.",
+          step1Done ? '<button type="button" class="btn small ghost" data-act="toggle-company-edit">' + (state.companyEditOpen ? "Close" : "Change") + "</button>" : "",
+          !step1Done || state.companyEditOpen ? companyProfileEditorHtml(company) : ""
+        );
+        html += renderGuideStep(
+          2,
+          "Connect a company tool",
+          step2Done,
+          "Connected",
+          "Add a shared tool in Company setup so apps work with each person\u2019s own sign-in.",
+          '<button type="button" class="btn small ' + (nextStep === 2 ? "primary" : "ghost") + '" data-act="guide-connect-tool">' + (step2Done ? "Manage" : "Add a company tool") + "</button>",
+          ""
+        );
+        html += renderGuideStep(
+          3,
+          "Pick what everybody gets",
+          step3Done,
+          setupInfo.itemCount + (setupInfo.itemCount === 1 ? " item live" : " items live"),
+          "Choose the apps, tools, sites, and habits everyone gets on day one, then release it.",
+          '<button type="button" class="btn small ' + (nextStep === 3 ? "primary" : "ghost") + '" data-tab="setup">' + (step3Done ? "Open setup" : "Set up day one") + "</button>",
+          ""
+        );
+        html += renderGuideStep(
+          4,
+          "Invite people",
+          step4Done,
+          num(o.users.active) + (o.users.active === 1 ? " person" : " people"),
+          "Make a one-time invite link for each teammate so they can join in a minute.",
+          '<button type="button" class="btn small ' + (nextStep === 4 ? "primary" : "ghost") + '" data-tab="users">' + (step4Done ? "Manage" : "Invite people") + "</button>",
+          ""
+        );
         html += "</div>";
       } else {
         html += '<div class="guide-head">' +
@@ -1009,12 +1062,11 @@ const SCRIPT = `
     if (peopleSt.error) {
       html += '<div class="st-err-card" role="alert"><div><strong>Could not load People.</strong> ' + esc(peopleSt.error) + '</div><span class="spacer"></span><button type="button" class="btn small" data-act="refresh">Try again</button></div>';
     }
-    html += HelmPeople.kpis(people || [], ui) + HelmPeople.rolesLegend(ui);
     html += card("Invite someone", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
       '<div class="form-row">' +
         '<input class="field" name="email" type="email" placeholder="Work email" aria-label="Work email" required>' +
         '<input class="field" name="name" placeholder="Name" aria-label="Name" maxlength="120">' +
-        '<select class="field" name="role" aria-label="Role" style="flex:0 0 130px">' + HelmPeople.roleOptions("person") + "</select>" +
+        '<select class="field" name="role" aria-label="Role" style="flex:0 1 320px">' + HelmPeople.roleOptionsDetailed("person") + "</select>" +
         '<button class="btn primary" type="submit">Make invite link</button>' +
       "</div>" +
       '<details class="pp-invite-limits"><summary>Limits</summary>' +
@@ -1604,8 +1656,9 @@ const SCRIPT = `
     var co = s && s.company;
     var hasCo = !!(co && co.configured && co.name);
     var icon = co && co.icon ? String(co.icon).trim() : "";
-    var mark = icon && icon.indexOf("data:image/") === 0
-      ? '<img class="brand-pic" alt="" src="' + esc(icon) + '">'
+    var safeIconImg = icon ? HelmApps.safeImgSrc(icon) : "";
+    var mark = safeIconImg
+      ? '<img class="brand-pic" alt="" src="' + esc(safeIconImg) + '">'
       : icon
         ? '<span class="brand-emoji" aria-hidden="true">' + esc(icon) + "</span>"
         : '<div class="brand-mark"></div>';
@@ -1642,7 +1695,7 @@ const SCRIPT = `
     root.innerHTML = '<header class="top"><div class="wrap">' + brandHtml(s) +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted who-email">' + esc(s.user.email) + "</span>" : "Admin") +
       (roleText ? ' <span class="badge accent">' + esc(roleText) + "</span>" : "") +
-      '<button class="btn small ghost" data-act="toggle-theme" aria-label="' + themeTitle + '" title="' + themeTitle + '" style="padding:4px 7px">' + themeIcon + "</button>" +
+      '<button class="btn small ghost theme-btn" data-act="toggle-theme" aria-label="' + themeTitle + '" title="' + themeTitle + '">' + themeIcon + "</button>" +
       '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
       '<div class="wrap"><nav class="tabs" aria-label="Hub sections">' + primary.map(function (t) {
         var extra = t === "apps" ? ' <span class="badge warn tab-badge' + (pendingApprovals ? "" : " hidden") + '">' + (pendingApprovals || "") + "</span>" : "";

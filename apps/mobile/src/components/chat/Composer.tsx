@@ -6,6 +6,7 @@ import { useDictation } from "../../lib/helm";
 import type { LocalFile } from "../../lib/outbox";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Chip, StatusDot, VoiceWaveform } from "../ui";
+import { CloseIcon, MicIcon, StopIcon } from "../Icons";
 import { formatElapsed } from "./format";
 
 /**
@@ -203,8 +204,9 @@ export function VoiceComposer({
               accessibilityLabel="Dismiss note"
               onPress={onDismissDraftNote}
               hitSlop={8}
+              style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
             >
-              <Text style={{ color: c.muted, fontSize: 13 }}>✕</Text>
+              <CloseIcon size={13} color={c.muted} />
             </Pressable>
           ) : null}
         </View>
@@ -273,7 +275,7 @@ export function VoiceComposer({
             opacity: noMic ? 0.45 : pressed ? 0.7 : 1,
           })}
         >
-          <Text style={{ fontSize: 18, color: recording ? c.red : c.text }}>{recording ? "■" : "🎙"}</Text>
+          {recording ? <StopIcon size={15} color={c.red} /> : <MicIcon size={18} color={c.text} />}
         </Pressable>
         <Pressable
           accessibilityRole="button"

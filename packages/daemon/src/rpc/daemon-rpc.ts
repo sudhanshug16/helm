@@ -168,7 +168,11 @@ export const DaemonMethods = {
   })),
   "mesh.sync": system(DaemonSystemMethods["mesh.sync"], async (_p, d) => ({ results: await d.mesh.syncNow() })),
   "mesh.sync_status": system(DaemonSystemMethods["mesh.sync_status"], (_p, d) => d.mesh.syncStatus()),
-  "mesh.join_info": system(DaemonSystemMethods["mesh.join_info"], (_p, d) => d.meshJoinInfo()),
+  "mesh.ticket.create": system(DaemonSystemMethods["mesh.ticket.create"], (p, d) => d.createPairingTicket(p.kind)),
+  "mesh.ticket.status": system(DaemonSystemMethods["mesh.ticket.status"], (p, d) => d.getPairingTicketStatus(p.ticketId)),
+  "mesh.ticket.cancel": system(DaemonSystemMethods["mesh.ticket.cancel"], (p, d) => d.cancelPairingTicket(p.ticketId)),
+  "mesh.devices.list": system(DaemonSystemMethods["mesh.devices.list"], (_p, d) => ({ devices: d.listPairedDevices() })),
+  "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d) => d.removePairedDevice(p.id)),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
 
@@ -416,6 +420,11 @@ export const DaemonMethods = {
   "apps.flagIssue": system(DaemonSystemMethods["apps.flagIssue"], (p, d) => d.apps.runtime.flagIssue(p)),
   "apps.catalogue": system(DaemonSystemMethods["apps.catalogue"], (_p, d, ctx) => d.apps.sync.catalogue(ctx.signal)),
   "apps.install": system(DaemonSystemMethods["apps.install"], (p, d, ctx) => d.apps.sync.install(p, ctx.signal)),
+  "apps.sharePreview": system(DaemonSystemMethods["apps.sharePreview"], async (p, d, ctx) => {
+    const res = await d.appLook.sharePreview({ appId: p.appId, ...(p.pageId ? { pageId: p.pageId } : {}), theme: "light" }, ctx.signal);
+    if (!res) return { preview: null, synthetic: true as const };
+    return { preview: res.dataUri, width: res.width, height: res.height, synthetic: true as const };
+  }),
   "apps.share": system(DaemonSystemMethods["apps.share"], (p, d, ctx) => d.apps.sync.share(p, ctx.signal)),
   "apps.updateCheck": system(DaemonSystemMethods["apps.updateCheck"], (p, d, ctx) => d.apps.sync.updateCheck(p, ctx.signal)),
   "apps.resolveConflict": system(DaemonSystemMethods["apps.resolveConflict"], (p, d) => d.apps.sync.resolveConflict(p)),

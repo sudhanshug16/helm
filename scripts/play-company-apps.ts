@@ -393,14 +393,20 @@ class PageDriver {
     throw new Error(`Timed out waiting for "${needle}". Page text: ${body}`);
   }
 
-  async clickSelector(selector: string): Promise<void> {
-    const ok = await this.eval<boolean>(`(() => {
-      const el = document.querySelector(${JSON.stringify(selector)});
-      if (!el) return false;
-      el.scrollIntoView({ block: "center" });
-      el.click();
-      return true;
-    })()`);
+  async clickSelector(selector: string, timeoutMs = 3_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let ok = false;
+    while (Date.now() < deadline) {
+      ok = await this.eval<boolean>(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!el) return false;
+        el.scrollIntoView({ block: "center" });
+        el.click();
+        return true;
+      })()`);
+      if (ok) break;
+      await Bun.sleep(100);
+    }
     if (!ok) throw new Error(`Could not click selector: ${selector}`);
     await Bun.sleep(350);
   }
@@ -1011,6 +1017,18 @@ async function main() {
         if (d) d.click();
       })()`);
       await Bun.sleep(250);
+      // Assert every key number tile displays a real numeric value (never "—")
+      const desktopStats = await page.eval<{ label: string; value: string }[]>(`(() => {
+        return [...document.querySelectorAll('[data-app-part="stat"]')].map((el) => {
+          const spans = [...el.querySelectorAll(':scope > span')];
+          return { label: (spans[0]?.textContent || '').trim(), value: (spans[1]?.textContent || '').trim() };
+        });
+      })()`);
+      assert(desktopStats.length >= 3, `Expected >= 3 key stat tiles, got ${desktopStats.length}`);
+      for (const st of desktopStats) {
+        assert(/\d/.test(st.value) && st.value !== "—", `Desktop stat "${st.label}" showed "${st.value}" instead of a real number`);
+      }
+
       const uL = await page.screenshot("all-app-use-light.png");
       assert(uL.overflow === 0, `Use light overflow=${uL.overflow}px`);
       await page.setTheme("dark");
@@ -1025,8 +1043,8 @@ async function main() {
     });
 
     await step("Chrome [Desktop]: Click order row -> auto Record Detail page loads real order", async () => {
-      await page.eval(`(() => { const r = document.querySelector("tbody tr"); if (r) r.click(); })()`);
-      await page.waitForText("OVERVIEW", 5_000);
+      await page.clickSelector("tbody tr", 5_000);
+      await page.waitForText("Back to", 5_000);
       const body = await page.bodyText();
       assert(/LD-\d+/i.test(body), "Record detail did not render order number");
       const dShot = await page.screenshot("all-app-detail.png");
@@ -1176,6 +1194,11 @@ async function main() {
       await page.goto(`${mobileServer.url}/app/${encodeURIComponent(mayaOrdersId)}`);
       await page.waitForText("Today's orders", 15_000);
       await page.waitForText("LD-", 15_000);
+      const phoneAppText = await page.bodyText();
+      for (const kpiLabel of ["Active orders", "Rush bags", "Ready for pickup"]) {
+        const re = new RegExp(`${kpiLabel}\\s*[\\r\\n]+\\s*([\\d,]+)`);
+        assert(re.test(phoneAppText), `Phone stat "${kpiLabel}" did not show a real number in:\n${phoneAppText.slice(0, 400)}`);
+      }
       const pAppL = await page.screenshot("all-phone-app-light.png");
       assert(pAppL.overflow === 0, `Phone app light overflow=${pAppL.overflow}px`);
 

@@ -10,6 +10,7 @@ import { parseDate } from "../../lib/dates";
 import { useThemeColors } from "../../lib/theme";
 import { MarkdownText } from "../chat";
 import { Banner, Button, Chip, EmptyState, ModalSheet, StatusDot, monoFont, useUi } from "../ui";
+import { ChevronRightIcon } from "../Icons";
 import { RecordCommentsPart, RecordHistoryPart } from "./ActivityParts";
 import { ChartPart } from "./ChartPart";
 import { CodePartSlot } from "./CodePartSlot";
@@ -179,11 +180,8 @@ function StatStrip({
   // Available inner width inside the 14px-padded page.
   const innerWidth = Math.max(280, Math.min(width, 620) - 28);
   const gap = 8;
-  // Estimate the comfortable tile width needed so labels never clip mid-word ("Available d...").
-  const longestLabel = items.reduce((max, item) => Math.max(max, item.widget.label.trim().length), 0);
-  const hasDot = items.some((item) => Boolean(item.widget.tone && item.widget.tone !== "neutral"));
-  const neededPerTile = Math.ceil((longestLabel * 7.2 + (hasDot ? 14 : 0) + 24) * Math.min(scale, 1.35));
-  const minTileWidth = Math.max(items.length <= 2 ? 128 : 112, Math.min(184, neededPerTile));
+  // Stat labels wrap cleanly up to 2 lines so 3 KPI tiles sit side-by-side at 360–390px without clipping.
+  const minTileWidth = Math.ceil((items.length <= 2 ? 124 : 96) * Math.min(scale, 1.3));
   const fitsSideBySide = items.length <= 3 && (items.length * minTileWidth + (items.length - 1) * gap) <= innerWidth;
 
   const renderTile = ({ cid, widget }: { cid: ComponentId; widget: StatWidget }) => {
@@ -192,6 +190,14 @@ function StatStrip({
     const rows = sourceRows(state);
     const first = rows?.[0];
     const bound = widget.valueField && first ? readField(first, widget.valueField) : undefined;
+    const fallbackCount =
+      !widget.valueField && state && (state.status === "ok" || state.status === "cached")
+        ? state.total !== undefined
+          ? state.total
+          : first && typeof first.count === "number"
+            ? first.count
+            : rows?.length
+        : undefined;
     const queryDef = query ? host.doc.queries[query] : undefined;
     const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
     const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
@@ -205,7 +211,13 @@ function StatStrip({
       );
     }
 
-    const raw = waitingForConn ? undefined : bound !== undefined ? bound : widget.value;
+    const raw = waitingForConn
+      ? undefined
+      : bound !== undefined
+        ? bound
+        : fallbackCount !== undefined
+          ? fallbackCount
+          : widget.value;
     const n = toNumber(raw);
     const ink = toneColor(c, widget.tone);
     const showDot = Boolean(widget.tone && widget.tone !== "neutral");
@@ -236,15 +248,16 @@ function StatStrip({
             flex: fitsSideBySide ? 1 : undefined,
             minWidth: fitsSideBySide ? 0 : ownWidth,
             borderRadius: 14,
-            paddingHorizontal: 12,
+            paddingHorizontal: 11,
             paddingVertical: 9,
-            gap: 2,
+            gap: 4,
+            justifyContent: "space-between",
           },
         ]}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
-          {showDot ? <StatusDot tone={toneOf(widget.tone)} size={6} /> : null}
-          <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.muted, fontSize: 12, lineHeight: 16, flexShrink: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 5, minWidth: 0 }}>
+          {showDot ? <View style={{ marginTop: 4 }}><StatusDot tone={toneOf(widget.tone)} size={6} /></View> : null}
+          <Text numberOfLines={2} style={{ color: c.muted, fontSize: 12, lineHeight: 15, flexShrink: 1 }}>
             {widget.label}
           </Text>
         </View>
@@ -252,7 +265,7 @@ function StatStrip({
           numberOfLines={1}
           adjustsFontSizeToFit
           minimumFontScale={0.75}
-          style={{ fontSize: 22, fontWeight: "800", letterSpacing: -0.6, color: waitingForConn ? c.muted : ink, lineHeight: 28 }}
+          style={{ fontSize: 22, fontWeight: "800", letterSpacing: -0.6, color: waitingForConn ? c.muted : ink, lineHeight: 26, fontVariant: ["tabular-nums"] }}
         >
           {formattedVal}
           {!waitingForConn && widget.unit ? <Text style={{ fontSize: 12, color: c.muted, fontWeight: "600" }}> {widget.unit}</Text> : null}
@@ -922,7 +935,7 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
               {widget.kind !== "kanban" && present(entry.category) ? (
                 <Chip label={displayValue(entry.category, "badge")} tone={badgeToneFor(entry.category)} selected />
               ) : null}
-              {onPress ? <Text style={{ color: c.muted, fontSize: 20 }}>›</Text> : null}
+              {onPress ? <ChevronRightIcon size={15} color={c.muted} /> : null}
             </View>
             {present(entry.value) ? <Text style={s.muted} numberOfLines={3}>{displayValue(entry.value)}</Text> : null}
           </Pressable>
@@ -1071,6 +1084,16 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
     pendingConnections.push(conn);
   }
 
+  // Skip a leading heading widget that repeats the app name already shown in the phone header.
+  const visibleIds = page.components.filter((cid, idx) => {
+    if (idx !== 0) return true;
+    const comp = host.doc.components[cid];
+    if (comp?.type === "widget" && comp.kind === "heading" && !comp.valueField) {
+      return comp.text.trim().toLowerCase() !== host.doc.name.trim().toLowerCase();
+    }
+    return true;
+  });
+
   return (
     <View style={{ gap: 12 }}>
       {pendingConnections.map((conn) => (
@@ -1082,7 +1105,7 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
           onRefresh={host.refresh}
         />
       ))}
-      <PartList host={host} ids={page.components} gap={12} />
+      <PartList host={host} ids={visibleIds} gap={12} />
     </View>
   );
 }

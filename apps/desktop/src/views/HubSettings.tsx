@@ -3,8 +3,9 @@ import {
   ArrowUpRight, Check, Cloud, Copy, Eye, EyeOff, Flag, FolderOpen, GitBranch, Globe, KeyRound, Plus, PlugZap, RefreshCw, Route,
   Server,
 } from "lucide-react";
-import type {
-  HubAgentMode, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubStatus, IssueReport, IssueStatus,
+import {
+  toPlainError,
+  type HubAgentMode, type HubCloudFolderStatus, type HubCloudPod, type HubCloudRegionInfo, type HubConfigPatch, type HubFleetSyncStatus, type HubIdentity, type HubStatus, type IssueReport, type IssueStatus,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { HubAccountPanel, type HubAccount } from "../components/HubAccountPanel";
@@ -78,10 +79,29 @@ export function hubPatch(draft: HubDraft): HubConfigPatch {
 }
 
 export function hubStatusBadge(status?: HubStatus): { label: string; tone: Tone } {
-  if (!status?.configured) return { label: "Not configured", tone: "quiet" };
-  if (!status.config.enabled) return { label: "Disabled", tone: "quiet" };
+  if (!status?.configured) return { label: "Not set up", tone: "quiet" };
+  if (!status.config.enabled) return { label: "Off", tone: "quiet" };
   if (status.connected) return { label: "Connected", tone: "ok" };
-  return { label: status.error ? "Connection error" : "Connecting", tone: status.error ? "bad" : "warn" };
+  if (status.error) {
+    const plain = toPlainError(status.error, { isHub: true, lastContactAt: status.lastSyncAt });
+    if (plain.kind === "server_away" || plain.kind === "too_slow" || plain.kind === "broken") {
+      return { label: "Not answering", tone: "warn" };
+    }
+    return { label: "Connection error", tone: "bad" };
+  }
+  return { label: "Connecting", tone: "warn" };
+}
+
+function HubErrorNotice({ raw, lastContactAt, className }: { raw: string; lastContactAt?: string | null; className?: string }) {
+  const plain = toPlainError(raw, { isHub: true, lastContactAt });
+  const tone = plain.kind === "server_away" || plain.kind === "too_slow" ? "text-warn" : "text-bad";
+  return <div role="alert" className={cx("flex flex-col gap-1 text-xs", className)}>
+    <p className={cx(tone, "selectable")}>{plain.message}</p>
+    {plain.details && <details className="text-2xs text-fg-3">
+      <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+      <p className="mt-1 break-all font-mono text-fg-3 selectable">{plain.details}</p>
+    </details>}
+  </div>;
 }
 
 type TestResult = { ok: boolean; identity: HubIdentity | null; latencyMs?: number; error?: string };
@@ -166,10 +186,11 @@ export function CloudFolderProblems({ status, busy, onAnswer }: {
 }
 
 /** Settings → Company (advanced connection, proxying, cloud computer, sync, and issue reports). */
-export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
+export function HubSettings({ initial, api: apiOverride, mode = "full", onStatusChange }: {
   initial?: { status?: HubStatus; issues?: IssueReport[]; account?: HubAccount };
   api?: HubAutomationsApi;
   mode?: "full" | "advanced";
+  onStatusChange?: (status: HubStatus) => void;
 }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
   const api = useMemo(() => apiOverride ?? hubAutomationsApi(callSystem), [apiOverride, callSystem]);
@@ -218,10 +239,11 @@ export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
     ]);
     if (signal?.aborted) return;
     setStatus(nextStatus);
+    onStatusChange?.(nextStatus);
     setIssues(nextIssues);
     setDraft((prev) => dirtyRef.current ? prev : hubDraft(nextStatus));
     void loadCloudAndFiles();
-  }, [api, loadCloudAndFiles]);
+  }, [api, loadCloudAndFiles, onStatusChange]);
 
   const preloaded = !!initial;
   useEffect(() => {
@@ -247,6 +269,7 @@ export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
       const next = await api.hubConfigure(hubPatch(draft), draft.apiKey.trim());
       if (!next.config.enabled) clearCompanyAppDrafts({ company: status?.url || next.config.url || undefined });
       setStatus(next);
+      onStatusChange?.(next);
       setDraft(hubDraft(next));
       setDirty(false);
       notify(draft.apiKey.trim() ? "Company server settings saved" : "Company server settings saved");
@@ -271,7 +294,8 @@ export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
   async function syncNow() {
     const result = await api.hubSyncNow();
     setStatus(result.status);
-    notify(`Synced with Helm Hub · ${formatInt(result.eventsProcessed)} ${result.eventsProcessed === 1 ? "event" : "events"} processed`);
+    onStatusChange?.(result.status);
+    notify(`Synced with your company · ${formatInt(result.eventsProcessed)} ${result.eventsProcessed === 1 ? "event" : "events"} processed`);
     void loadCloudAndFiles();
   }
 
@@ -325,7 +349,7 @@ export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
 
   return <>
     {mode === "full" && (
-      <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); void loadCloudAndFiles(); }} />
+      <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); onStatusChange?.(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); void loadCloudAndFiles(); }} />
     )}
     {mode === "full" && status?.connected && <HubAccountPanel key={status.identity?.userId} api={api} {...(initial?.account && { initial: initial.account })} />}
 
@@ -359,12 +383,12 @@ export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
                 <Pill tone="ok"><Check size={10} /> {test.latencyMs !== undefined ? `${formatInt(test.latencyMs)} ms` : "OK"}</Pill>
                 {test.identity && <IdentityLine identity={test.identity} />}
               </span>
-            : <span role="alert" className="text-xs text-bad">{test.error ?? "Connection failed."}</span>)}
+            : <HubErrorNotice raw={test.error ?? "Connection failed."} lastContactAt={status?.lastSyncAt} />)}
           <button type="button" className="btn btn-primary ml-auto" disabled={save.busy || !dirty} onClick={() => void save.run(saveChanges)}>
             {save.busy ? <Spinner size={12} className="text-primary-ink" /> : null} Save changes</button>
         </div>
-        {status?.error && !test && <p className="text-xs text-bad selectable">{status.error}</p>}
-        {error && <p role="alert" className="text-xs text-bad">{error}</p>}
+        {status?.error && !test && <HubErrorNotice raw={status.error} lastContactAt={status.lastSyncAt} />}
+        {error && <HubErrorNotice raw={error} lastContactAt={status?.lastSyncAt} />}
         {status?.identity && !test && <p className="flex items-center gap-2 text-xs text-fg-3">Signed in as <IdentityLine identity={status.identity} /></p>}
       </div>
     </Panel>

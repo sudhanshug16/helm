@@ -15,12 +15,14 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
-import type {
-  CompanySetupItemStatus,
-  CompanySetupStatus,
-  HubApprovalItem,
-  HubStatus,
-  SetupItemKind,
+import {
+  safeImageSrc,
+  toPlainError,
+  type CompanySetupItemStatus,
+  type CompanySetupStatus,
+  type HubApprovalItem,
+  type HubStatus,
+  type SetupItemKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { HubAccountPanel } from "../components/HubAccountPanel";
@@ -52,35 +54,40 @@ export interface CompanySettingsProps {
   initial?: CompanySettingsInitial;
 }
 
-const ITEM_STATE_BADGE: Record<CompanySetupItemStatus["state"], { label: string; tone: "ok" | "warn" | "quiet" }> = {
-  on: { label: "Active", tone: "ok" },
+const ITEM_STATE_BADGE: Record<CompanySetupItemStatus["state"], { label: string; tone: "ok" | "warn" | "quiet" } | null> = {
+  on: null,
   removed_here: { label: "Removed on this computer", tone: "quiet" },
   removed_upstream: { label: "Removed by company", tone: "quiet" },
   conflict: { label: "Needs your choice", tone: "warn" },
 };
 
-const SAFE_IMG_RE = /^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i;
-
-function safeImgSrc(src: string | undefined): string {
-  const s = (src ?? "").trim();
-  if (!s) return "";
-  if (SAFE_IMG_RE.test(s)) return s;
-  if (s.startsWith("/api/") && !s.includes("..")) return s;
-  return "";
+/** Split a fact like "Can mark ready in BrightFold Laundry (laundry.orders_mark_ready)" so the tool id stays small behind plain words. */
+function splitFactTechSuffix(line: string): { main: string; tech?: string } {
+  const m = /^(.*?)\s*\(([a-z0-9_-]+\.[a-z0-9_.-]+)\)\s*$/i.exec(line.trim());
+  if (!m) return { main: line };
+  return { main: m[1]!, tech: m[2]! };
 }
 
+function formatShortDate(iso: string | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
+}
 function roleLabel(role: CompanySetupStatus["role"]): string {
   if (role === "admin") return "Admin";
   if (role === "editor") return "Editor";
   return "Person";
 }
 
-function CompanyMark({ icon, name }: { icon?: string; name?: string }) {
+function CompanyMark({ icon, name, hubUrl }: { icon?: string; name?: string; hubUrl?: string }) {
   const trimmed = (icon ?? "").trim();
-  if (trimmed && trimmed.startsWith("data:image/")) {
-    return <img src={trimmed} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />;
+  const safeSrc = safeImageSrc(trimmed, { baseUrl: hubUrl });
+  if (safeSrc) {
+    return <img src={safeSrc} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />;
   }
-  if (trimmed) {
+  if (trimmed && !trimmed.startsWith("data:") && !trimmed.startsWith("/")) {
     return (
       <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-base">
         {trimmed}
@@ -131,7 +138,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
       setStatus(next);
       if (nextHub) setHubStatus(nextHub);
       setUnavailable(false);
-      if (next.connected && (next.role === "admin" || next.role === "editor")) {
+      if (next.connected && next.reachable !== false && (next.role === "admin" || next.role === "editor")) {
         void api.approvalsList().then((r) => setApprovals(r.items), () => {});
         void api.setupReleases({ limit: 20 }).then((r) => setReleases(r.releases), () => {});
       }
@@ -196,6 +203,17 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
   const openQuestions = (status?.items ?? []).flatMap((item) =>
     item.conflicts.map((conflict) => ({ item, conflict })),
   );
+  // One unified reachability state across the whole Company page: never show "Connected" while the server isn't answering.
+  const hubNotAnswering = Boolean(
+    status?.connected && (
+      status.reachable === false ||
+      (hubStatus?.configured && hubStatus.config.enabled && !hubStatus.connected)
+    ),
+  );
+  const lastContactAt = status?.lastContactAt ?? hubStatus?.lastSyncAt ?? status?.syncedAt ?? null;
+  const companyDownPlain = hubNotAnswering
+    ? toPlainError(status?.error || hubStatus?.error || "503", { isHub: true, lastContactAt })
+    : undefined;
 
   const companyName = status?.companyName || hubStatus?.identity?.companyName || undefined;
   const companyIcon = status?.companyIcon || hubStatus?.identity?.companyIcon || undefined;
@@ -224,7 +242,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                 className="btn h-7 px-2.5 text-xs"
               >
                 {busyKey === "sync" ? <Spinner size={12} /> : <RefreshCw size={12} />}
-                Check for updates
+                {hubNotAnswering ? "Try again" : "Check for updates"}
               </button>
             )
           }
@@ -248,9 +266,30 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                 Everything in Helm works on your own. Paste your company invite link below to get your team's apps, tools, and updates.
               </p>
             </div>
+          ) : companyDownPlain ? (
+            <div role="status" data-company-server-down className="flex flex-col gap-2 px-4 py-3.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} />}
+                {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
+                {status.role && (
+                  <Pill tone={status.role === "admin" ? "info" : "quiet"}>
+                    {roleLabel(status.role)}
+                  </Pill>
+                )}
+                {status.release !== null && <span className="text-fg-2">Version {status.release}</span>}
+                <Pill tone="warn">Offline</Pill>
+              </div>
+              <p className="text-fg-2">{companyDownPlain.message}</p>
+              {companyDownPlain.details && (
+                <details className="text-2xs text-fg-3">
+                  <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+                  <p className="mt-1 break-all font-mono text-fg-3 selectable">{companyDownPlain.details}</p>
+                </details>
+              )}
+            </div>
           ) : (
-            <div className="flex flex-wrap items-center gap-3 px-4 py-3.5 text-xs text-fg-2">
-              {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} />}
+            <div className="flex flex-wrap items-center gap-2.5 px-4 py-3.5 text-xs text-fg-2">
+              {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} hubUrl={hubStatus?.url} />}
               {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
               <Pill tone="ok">Connected</Pill>
               {status.role && (
@@ -258,9 +297,13 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                   {roleLabel(status.role)}
                 </Pill>
               )}
-              {status.release !== null && <span>Version {status.release}</span>}
               {status.syncedAt && (
-                <span className="text-fg-3">Last checked {formatRelativeTime(status.syncedAt, now)}</span>
+                <span className="text-fg-3">Checked {formatRelativeTime(status.syncedAt, now)}</span>
+              )}
+              {status.news[0]?.words && (
+                <span className="min-w-0 truncate text-fg-3" title={status.news[0].words}>
+                  · {status.news[0].words}
+                </span>
               )}
               {status.latestRelease !== null && status.release !== null && status.latestRelease > status.release && (
                 <Pill tone="info">Update ready</Pill>
@@ -276,8 +319,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
         </Panel>
       )}
 
-      {/* Join panel when not connected (or when opening a join link) */}
-      {!initial?.hideServerSettings && (
+      {/* Join panel when not connected (or when opening a join link) — never shown while already joined and server is just not answering */}
+      {!initial?.hideServerSettings && !hubNotAnswering && (
         <JoinHubPanel
           api={hubApi}
           status={hubStatus ?? { configured: false, connected: Boolean(status?.connected), url: "", identity: null, lastSyncAt: null, lastEventPollAt: null, queuedEventsProcessed: 0, error: null, config: { url: "", apiKeyRef: "secret:hub_api_key", enabled: false, agentMode: "own_first", proxyDictation: false, syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 } }}
@@ -332,9 +375,9 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
       {/* Open questions about company updates */}
       {openQuestions.length > 0 && (
         <Panel title="Quick questions about updates" icon={HelpCircle}>
-          <div className="flex flex-col gap-3 p-4" data-company-questions>
+          <div className="divide-y divide-line" data-company-questions>
             {openQuestions.map(({ item, conflict }) => (
-              <div key={conflict.id} className="flex flex-col gap-2.5 rounded-xl border border-warn/30 bg-field p-3.5">
+              <div key={conflict.id} className="flex flex-col gap-2.5 p-4">
                 <div className="flex items-center gap-2 text-xs text-fg-3">
                   <span className="font-medium text-fg">{item.label}</span>
                   <span>·</span>
@@ -342,11 +385,11 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                 </div>
                 <p className="text-sm font-medium text-fg">{conflict.question}</p>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <div className="rounded-lg border border-line bg-surface px-3 py-2 text-xs">
+                  <div className="rounded-lg border border-line bg-field px-3 py-2 text-xs">
                     <span className="text-2xs text-fg-3">Yours</span>
                     <p className="mt-0.5 text-fg">{describeConflictValue(conflict.mine)}</p>
                   </div>
-                  <div className="rounded-lg border border-line bg-surface px-3 py-2 text-xs">
+                  <div className="rounded-lg border border-line bg-field px-3 py-2 text-xs">
                     <span className="text-2xs text-fg-3">New from company</span>
                     <p className="mt-0.5 text-fg">{describeConflictValue(conflict.theirs)}</p>
                   </div>
@@ -354,11 +397,13 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                 <div className="flex flex-wrap gap-2">
                   {conflict.options.map((opt, idx) => {
                     const key = `resolve:${conflict.id}:${opt.id}`;
+                    const isPrimary = opt.id === "mine" || (!conflict.options.some((o) => o.id === "mine") && idx === 0);
                     return (
                       <button
                         key={opt.id}
                         type="button"
-                        disabled={busyKey !== undefined}
+                        disabled={busyKey !== undefined || hubNotAnswering}
+                        title={hubNotAnswering ? "Needs your company's server" : undefined}
                         onClick={() =>
                           void run(key, async () => {
                             const res = await api.setupResolveConflict({
@@ -370,9 +415,9 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                             setNotice("Saved your choice.");
                           })
                         }
-                        className={cx("btn h-8 px-3 text-xs", idx === 0 && "btn-primary")}
+                        className={cx("btn h-8 px-3 text-xs", isPrimary && "btn-primary")}
                       >
-                        {busyKey === key && <Spinner size={12} className={idx === 0 ? "text-primary-ink" : undefined} />}
+                        {busyKey === key && <Spinner size={12} className={isPrimary ? "text-primary-ink" : undefined} />}
                         {opt.label}
                       </button>
                     );
@@ -395,16 +440,17 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             {approvals.map((item) => {
               const busy = busyKey?.startsWith(`approve:${item.id}`);
               const draft = getDraft(item.id);
-              const shots = (item.screenshots ?? []).map(safeImgSrc).filter(Boolean);
+              const shots = (item.screenshots ?? [])
+                .map((src) => safeImageSrc(src, { baseUrl: hubStatus?.url }))
+                .filter(Boolean);
               const conns = item.connections ?? [];
               const diffTitle = item.release > 1 ? `What changed since Release ${item.release - 1}` : "First release of this app";
 
               return (
                 <div key={item.id} className="flex flex-col gap-3.5 p-4" data-approval-card={item.id}>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Pill tone="warn">Waiting for approval</Pill>
                     <p className="text-sm font-semibold text-fg">{item.name}</p>
-                    <Pill tone="info">Release {item.release}</Pill>
+                    <Pill tone="info">{item.release <= 1 ? "New" : `Update ${item.release}`}</Pill>
                     {item.audience && (
                       <Pill tone="quiet">{item.audience === "everybody" ? "Everybody" : "Whoever wants it"}</Pill>
                     )}
@@ -425,23 +471,23 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                     </div>
                   )}
 
-                  {/* Preview pictures */}
+                  {/* Preview pictures (readable 1280px crop, click to enlarge) */}
                   {shots.length > 0 ? (
-                    <div className="flex flex-wrap gap-2.5" data-approval-screenshots>
+                    <div className="flex flex-wrap gap-3" data-approval-screenshots>
                       {shots.map((src, idx) => (
                         <button
                           key={idx}
                           type="button"
-                          onClick={() => setLightbox({ title: `${item.name} — Picture from the author (${idx + 1})`, src })}
-                          className="w-[230px] overflow-hidden rounded-xl border border-line-2 bg-field text-left transition-colors hover:border-info"
+                          onClick={() => setLightbox({ title: `${item.name} — Sample preview (${idx + 1})`, src })}
+                          className="w-full max-w-[540px] overflow-hidden rounded-xl border border-line-2 bg-field text-left transition-colors hover:border-info"
                         >
                           <img
                             src={src}
                             alt={`Picture from the author ${idx + 1} of ${item.name}`}
-                            className="aspect-[16/10] w-full bg-surface object-contain"
+                            className="max-h-[300px] w-full bg-surface object-cover object-top"
                           />
-                          <div className="px-2.5 py-1.5 text-2xs text-fg-3">
-                            <span className="font-medium text-fg-2">Picture from the author</span> · Preview {idx + 1} — click to enlarge
+                          <div className="px-3 py-1.5 text-2xs text-fg-3">
+                            <span className="font-medium text-fg-2">Picture from the author</span> · sample data — click to enlarge
                           </div>
                         </button>
                       ))}
@@ -458,7 +504,15 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                       <p className="text-2xs font-semibold tracking-wide text-fg-3 uppercase">What it reads</p>
                       {item.reads.length > 0 ? (
                         <ul className="mt-1.5 list-disc space-y-1 pl-4 text-fg-2">
-                          {item.reads.map((r, i) => <li key={i}>{r}</li>)}
+                          {item.reads.map((r, i) => {
+                            const { main, tech } = splitFactTechSuffix(r);
+                            return (
+                              <li key={i}>
+                                <span>{main}</span>
+                                {tech && <span className="ml-1.5 font-mono text-[10.5px] text-fg-3">{tech}</span>}
+                              </li>
+                            );
+                          })}
                         </ul>
                       ) : (
                         <p className="mt-1.5 text-fg-3">Does not read company records.</p>
@@ -471,7 +525,15 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                       </p>
                       {item.writes.length > 0 ? (
                         <ul className="mt-1.5 list-disc space-y-1 pl-4 text-fg-2">
-                          {item.writes.map((w, i) => <li key={i}>{w}</li>)}
+                          {item.writes.map((w, i) => {
+                            const { main, tech } = splitFactTechSuffix(w);
+                            return (
+                              <li key={i}>
+                                <span>{main}</span>
+                                {tech && <span className="ml-1.5 font-mono text-[10.5px] text-fg-3">{tech}</span>}
+                              </li>
+                            );
+                          })}
                         </ul>
                       ) : (
                         <p className="mt-1.5 text-ok">Read-only — does not change any data.</p>
@@ -539,7 +601,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || hubNotAnswering}
+                        title={hubNotAnswering ? "Needs your company's server" : undefined}
                         onClick={() =>
                           void run(`approve:${item.id}:yes`, async () => {
                             await api.approvalsDecide({
@@ -562,7 +625,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                       </button>
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || hubNotAnswering}
+                        title={hubNotAnswering ? "Needs your company's server" : undefined}
                         onClick={() =>
                           void run(`approve:${item.id}:no`, async () => {
                             await api.approvalsDecide({
@@ -605,20 +669,24 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                     {items.map((item) => {
                       const badge = ITEM_STATE_BADGE[item.state];
                       const key = `goback:${item.kind}:${item.itemId}`;
+                      const showGoBack =
+                        typeof item.canGoBack === "boolean"
+                          ? item.canGoBack
+                          : item.state === "removed_here" || item.state === "conflict";
                       return (
                         <li key={item.id} className="flex flex-wrap items-center gap-3 px-4 py-2.5 text-sm">
                           <div className="min-w-0 flex-1">
                             <p className="truncate font-medium text-fg">{item.label}</p>
-                            <p className="text-2xs text-fg-3">
-                              Version {item.release}
-                              {item.must ? " · Required by company" : ""}
-                            </p>
+                            {item.must && (
+                              <p className="text-2xs text-fg-3">Required by {companyName || "your company"}</p>
+                            )}
                           </div>
-                          <Pill tone={badge.tone}>{badge.label}</Pill>
-                          {item.release > 1 && (
+                          {badge && <Pill tone={badge.tone}>{badge.label}</Pill>}
+                          {showGoBack && (
                             <button
                               type="button"
-                              disabled={busyKey === key}
+                              disabled={busyKey === key || hubNotAnswering}
+                              title={hubNotAnswering ? "Needs your company's server" : undefined}
                               onClick={() =>
                                 void run(key, async () => {
                                   const res = await api.setupGoBack({ kind: item.kind as SetupItemKind, itemId: item.itemId });
@@ -659,7 +727,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
 
       {/* This device & your computers (when connected) */}
       {!initial?.hideServerSettings && status?.connected && (
-        <HubAccountPanel key={hubStatus?.identity?.userId ?? "connected"} api={hubApi} />
+        <HubAccountPanel key={hubStatus?.identity?.userId ?? "connected"} api={hubApi} serverDown={hubNotAnswering} />
       )}
 
       {/* Company setup release history (admins & editors) */}
@@ -668,10 +736,10 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
           <ul className="divide-y divide-line">
             {releases.map((rel) => (
               <li key={rel.number} className="flex items-center gap-3 px-4 py-2.5 text-xs">
-                <span className="pill">v{rel.number}</span>
+                <span className="shrink-0 font-medium text-fg-2 tnum">{formatShortDate(rel.at)}</span>
                 <span className="min-w-0 flex-1 truncate text-fg-2">{rel.words || "Company update"}</span>
                 <span className="shrink-0 text-fg-3">
-                  {rel.author} · {formatRelativeTime(rel.at, now)}
+                  {rel.author}
                 </span>
               </li>
             ))}
@@ -688,7 +756,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             <span className="ml-auto text-xs font-normal text-fg-3">Manual server connection, cloud computer, and sync settings</span>
           </summary>
           <div className="flex flex-col gap-4 border-t border-line p-4">
-            <HubSettings api={hubApi} mode="advanced" {...(hubStatus ? { initial: { status: hubStatus } } : {})} />
+            <HubSettings api={hubApi} mode="advanced" onStatusChange={setHubStatus} {...(hubStatus ? { initial: { status: hubStatus } } : {})} />
           </div>
         </details>
       )}

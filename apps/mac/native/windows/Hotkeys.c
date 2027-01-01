@@ -188,11 +188,23 @@ int32_t helm_clips_key(void) {
 
 // --- Lone-modifier push-to-talk via WH_KEYBOARD_LL + WH_MOUSE_LL on a dedicated hook thread -----------------------------
 
+typedef struct LoneStartCtx {
+    HANDLE        ready_ev;
+    volatile LONG refs;
+    volatile LONG start_rc;
+} LoneStartCtx;
+
+static void lone_ctx_release(LoneStartCtx *ctx) {
+    if (!ctx) return;
+    if (InterlockedDecrement(&ctx->refs) == 0) {
+        if (ctx->ready_ev) CloseHandle(ctx->ready_ev);
+        free(ctx);
+    }
+}
+
 static SRWLOCK  lone_mu = SRWLOCK_INIT;
 static HANDLE   lone_thread = NULL;
 static DWORD    lone_tid = 0;
-static HANDLE   lone_ready_ev = NULL;
-static int32_t  lone_start_rc = 2;
 static HHOOK    kb_hook = NULL;
 static HHOOK    mouse_hook = NULL;
 static uint32_t lone_target_carbon = 0;
@@ -240,7 +252,7 @@ static LRESULT CALLBACK low_level_kb_proc(int nCode, WPARAM wParam, LPARAM lPara
             HelmWinPost("hotkeys", "other", "");
         }
     }
-    return CallNextHookEx(kb_hook, nCode, wParam, lParam);
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
 }
 
 static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -249,11 +261,11 @@ static LRESULT CALLBACK low_level_mouse_proc(int nCode, WPARAM wParam, LPARAM lP
             HelmWinPost("hotkeys", "other", "");
         }
     }
-    return CallNextHookEx(mouse_hook, nCode, wParam, lParam);
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
 }
 
 static DWORD WINAPI lone_hook_thread(LPVOID arg) {
-    (void)arg;
+    LoneStartCtx *ctx = (LoneStartCtx *)arg;
     MSG dummy;
     PeekMessageW(&dummy, NULL, 0, 0, PM_NOREMOVE);
 
@@ -261,8 +273,11 @@ static DWORD WINAPI lone_hook_thread(LPVOID arg) {
     lone_flags_mask = 0;
     kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, low_level_kb_proc, mod, 0);
     mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, low_level_mouse_proc, mod, 0);
-    lone_start_rc = (kb_hook != NULL) ? 0 : 2;
-    if (lone_ready_ev) SetEvent(lone_ready_ev);
+    if (ctx) {
+        InterlockedExchange(&ctx->start_rc, (kb_hook != NULL) ? 0 : 2);
+        if (ctx->ready_ev) SetEvent(ctx->ready_ev);
+        lone_ctx_release(ctx);
+    }
 
     if (kb_hook) {
         MSG msg;
@@ -293,29 +308,45 @@ void helm_hotkeys_deaf(void) {
     }
 }
 
+void HelmWinHotkeysStop(void) {
+    HWND hwnd = HelmWinTrayHwnd();
+    AcquireSRWLockExclusive(&hk_mu);
+    for (int i = 0; i < MAX_HOTKEYS; i++) {
+        if (hk_slots[i].used) {
+            if (hwnd) UnregisterHotKey(hwnd, (int)hk_slots[i].id);
+            hk_slots[i].used = false;
+        }
+    }
+    ReleaseSRWLockExclusive(&hk_mu);
+    helm_hotkeys_deaf();
+}
+
 int32_t helm_hotkeys_listen(uint32_t code) {
     // Fn key (Carbon 63) is hardware-handled on Windows laptops and not exposed via WH_KEYBOARD_LL.
     if (code == 63) return 3;
     helm_hotkeys_deaf();
 
+    LoneStartCtx *ctx = (LoneStartCtx *)calloc(1, sizeof(LoneStartCtx));
+    if (!ctx) return 2;
+    ctx->ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ctx->ready_ev) { free(ctx); return 2; }
+    ctx->refs = 2; // 1 for caller, 1 for lone_hook_thread
+    ctx->start_rc = 2;
+
     AcquireSRWLockExclusive(&lone_mu);
     lone_target_carbon = code;
-    lone_start_rc = 2;
-    lone_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    HANDLE t = CreateThread(NULL, 0, lone_hook_thread, NULL, 0, &lone_tid);
+    HANDLE t = CreateThread(NULL, 0, lone_hook_thread, ctx, 0, &lone_tid);
     lone_thread = t;
     ReleaseSRWLockExclusive(&lone_mu);
 
     if (!t) {
-        if (lone_ready_ev) { CloseHandle(lone_ready_ev); lone_ready_ev = NULL; }
+        CloseHandle(ctx->ready_ev);
+        free(ctx);
         return 2;
     }
-    if (lone_ready_ev) {
-        WaitForSingleObject(lone_ready_ev, 2000);
-        CloseHandle(lone_ready_ev);
-        lone_ready_ev = NULL;
-    }
-    int32_t rc = lone_start_rc;
+    DWORD wrc = WaitForSingleObject(ctx->ready_ev, 2000);
+    int32_t rc = (wrc == WAIT_OBJECT_0) ? (int32_t)InterlockedCompareExchange(&ctx->start_rc, 0, 0) : 2;
+    lone_ctx_release(ctx);
     if (rc != 0) helm_hotkeys_deaf();
     return rc;
 }

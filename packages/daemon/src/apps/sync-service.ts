@@ -840,7 +840,35 @@ export class AppSyncService {
           updated.push(app.id);
           continue;
         }
-        const msg = scrubPlainWords(errorMessage(e), 180);
+        const msg = scrubPlainWords(errorMessage(e), 180).replace(/[.!]+$/, "");
+        const isPendingShare = !app.origin && pendingByAppId.has(app.id);
+        const isUnavailable = /\b(not available|not found|declined|removed|turned off|403|404)\b/i.test(msg);
+        if (isPendingShare && isUnavailable) {
+          if (/\b(not found|declined|404)\b/i.test(msg)) {
+            if (preHubAppId) this.clearPendingShare(preHubAppId);
+            setup.recordErrorOnce(
+              errKey,
+              0,
+              `"${app.name}" was declined before going live. Your copy is still working.`,
+            );
+          }
+          // Pending approval ("waiting" / 403): not an update failure.
+          continue;
+        }
+        if (app.origin && isUnavailable) {
+          deps.logger?.info("shared app no longer available on Hub; keeping local copy", {
+            area: "apps-sync",
+            appId: app.id,
+            hubAppId: preHubAppId,
+            reason: msg,
+          });
+          setup.recordErrorOnce(
+            errKey,
+            app.origin.release,
+            `"${app.name}" is no longer shared by your company. Your copy is still working.`,
+          );
+          continue;
+        }
         deps.logger?.warn("app update failed; keeping previous version working", {
           area: "apps-sync",
           appId: app.id,
@@ -850,7 +878,7 @@ export class AppSyncService {
         setup.recordErrorOnce(
           errKey,
           app.origin?.release ?? 0,
-          `Could not update "${app.name}": ${msg}. Your current version is still working.`,
+          `Could not update "${app.name}": ${msg || "could not reach the company server"}. Your current version is still working.`,
         );
       }
     }

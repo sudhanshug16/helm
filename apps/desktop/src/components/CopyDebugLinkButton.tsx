@@ -77,7 +77,7 @@ export function CopyDebugLinkButton({ target, className, defaultOpen = false, hu
         <Globe size={13} className="mt-0.5 shrink-0" />
         <span className="flex min-w-0 flex-col">
           <span className="font-medium text-fg">Copy Hub debug link</span>
-          <span className="text-2xs text-fg-3">{hub === undefined ? "Checking Helm Hub…" : canHub ? "Uploads a redacted snapshot · opens anywhere · 7 days" : "Connect a Helm Hub in Settings → Hub to share across machines"}</span>
+          <span className="text-2xs text-fg-3">{hub === undefined ? "Checking company connection…" : canHub ? "Uploads a redacted snapshot · opens anywhere · 7 days" : "Connect your company in Settings › Company to share across computers"}</span>
         </span>
       </button>
       <button type="button" role="menuitem" className={item} onClick={() => void run("local")}>

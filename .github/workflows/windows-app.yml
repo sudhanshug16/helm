@@ -4,7 +4,7 @@ name: Windows app
 # Builds, tests, packages Helm_<ver>_x64.exe + .zip, verifies live with helmd.exe, and uploads UI screenshots.
 on:
   push:
-    branches: ["master", "xd/windows-app"]
+    branches: ["master", "xd/windows-app", "xd/windows-review"]
     paths-ignore: ["docs/**", "**.md"]
   pull_request:
     paths-ignore: ["docs/**", "**.md"]
@@ -187,6 +187,98 @@ jobs:
             Pop-Location
           }
           Copy-Item -Recurse -Force "apps/desktop/resources/web" (Join-Path $resDir "web")
+
+      - name: MSVC /analyze static analysis on all Windows native C sources
+        run: |
+          $objDir = Join-Path $env:RUNNER_TEMP "win-analyze-obj"
+          New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+          $cFiles = @(Get-ChildItem -Path "apps/mac/native/windows/*.c" | ForEach-Object { $_.FullName })
+          $cFiles += (Resolve-Path "apps/mac/native/shared/MenuJson.c").Path
+          $cFiles += (Resolve-Path "apps/mac/scripts/win-native-tests.c").Path
+          $winInc = (Resolve-Path "apps/mac/native/windows").Path
+          $shInc  = (Resolve-Path "apps/mac/native/shared").Path
+          & cl.exe /nologo /c /W4 /analyze /analyze:external- /external:anglebrackets /external:W0 /guard:cf `
+            /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS `
+            "/I$shInc" "/I$winInc" "/Fo$objDir\" $cFiles
+          if ($LASTEXITCODE -ne 0) { throw "MSVC /analyze failed with exit $LASTEXITCODE" }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $objDir
+          Write-Host "PASS: MSVC /analyze compiled all $($cFiles.Count) Windows native C files cleanly."
+
+      - name: AddressSanitizer (MSVC /fsanitize=address) native security tests & installer verification
+        run: |
+          $asanDir = Join-Path $env:RUNNER_TEMP "win-asan"
+          New-Item -ItemType Directory -Force -Path $asanDir | Out-Null
+          $winInc = (Resolve-Path "apps/mac/native/windows").Path
+          $shInc  = (Resolve-Path "apps/mac/native/shared").Path
+          $testExe = Join-Path $asanDir "win-native-tests-asan.exe"
+          & cl.exe /nologo /Zi /MD /fsanitize=address /W4 `
+            /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS `
+            "/I$shInc" "/I$winInc" `
+            "apps/mac/scripts/win-native-tests.c" `
+            "apps/mac/native/windows/Zip.c" `
+            "apps/mac/native/windows/Updates.c" `
+            "apps/mac/native/shared/MenuJson.c" `
+            "/Fe:$testExe" "/Fo$asanDir\" `
+            /link bcrypt.lib winhttp.lib psapi.lib advapi32.lib
+          if ($LASTEXITCODE -ne 0) { throw "MSVC ASan build of win-native-tests failed ($LASTEXITCODE)" }
+
+          # Build ASan-instrumented Installer stub too and exercise it end-to-end.
+          $instAsanExe = Join-Path $asanDir "helm-installer-asan.exe"
+          & cl.exe /nologo /Zi /MD /fsanitize=address /W4 `
+            /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS `
+            "/I$winInc" `
+            "apps/mac/native/windows/Installer.c" `
+            "apps/mac/native/windows/Zip.c" `
+            "/Fe:$instAsanExe" "/Fo$asanDir\" `
+            /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib gdi32.lib advapi32.lib bcrypt.lib ole32.lib comctl32.lib uuid.lib
+          if ($LASTEXITCODE -ne 0) { throw "MSVC ASan build of Installer failed ($LASTEXITCODE)" }
+
+          # Pre-create an NTFS junction inside test workdir to test Zip.c junction refusal under ASan.
+          $work = Join-Path $asanDir "work"
+          $jDst = Join-Path $work "junction_dst"
+          $jOutside = Join-Path $asanDir "outside-target"
+          New-Item -ItemType Directory -Force -Path $jDst, $jOutside | Out-Null
+          & cmd.exe /c "mklink /J `"$jDst\sub`" `"$jOutside`"" | Out-Null
+
+          $env:ASAN_OPTIONS = "halt_on_error=1:abort_on_error=1:detect_leaks=0"
+          & $testExe $work
+          if ($LASTEXITCODE -ne 0) { throw "ASan win-native-tests failed ($LASTEXITCODE)" }
+          if ((Get-ChildItem -Path $jOutside -ErrorAction SilentlyContinue).Count -gt 0) {
+            throw "Zip.c followed NTFS junction under ASan!"
+          }
+          & cmd.exe /c "rmdir `"$jDst\sub`"" | Out-Null
+
+          # Exercise ASan-instrumented installer + uninstaller with a real payload (Unicode + spaces path).
+          $miniStage = Join-Path $asanDir "mini-stage"
+          New-Item -ItemType Directory -Force -Path (Join-Path $miniStage "resources") | Out-Null
+          [System.IO.File]::WriteAllBytes((Join-Path $miniStage "helm.exe"), ([byte[]]@(0x4D, 0x5A) + (New-Object byte[] 1024)))
+          Set-Content -Path (Join-Path $miniStage "resources\VERSION") -Value "1.2.3"
+          $miniZip = Join-Path $asanDir "mini.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($miniStage, $miniZip, [System.IO.Compression.CompressionLevel]::Optimal, $false, [System.Text.Encoding]::UTF8)
+
+          $asanPkg = Join-Path $asanDir "Helm_1.2.3_asan.exe"
+          $sb = [System.IO.File]::ReadAllBytes($instAsanExe)
+          $zb = [System.IO.File]::ReadAllBytes($miniZip)
+          $fs = [System.IO.File]::Create($asanPkg)
+          try {
+            $fs.Write($sb, 0, $sb.Length)
+            $fs.Write($zb, 0, $zb.Length)
+            $fs.Write([System.Text.Encoding]::ASCII.GetBytes("HLMZ0001"), 0, 8)
+            $fs.Write([System.BitConverter]::GetBytes([uint64]$sb.Length), 0, 8)
+            $fs.Write([System.BitConverter]::GetBytes([uint64]$zb.Length), 0, 8)
+          } finally { $fs.Dispose() }
+
+          $asanInstallDst = Join-Path $asanDir "User `u{00FC} `u{0939}`u{093F}`u{0902}\Helm"
+          $p1 = Start-Process -FilePath $asanPkg -ArgumentList @("/S", "/NO-LAUNCH", "/NO-PATH", "/NO-SHORTCUTS", "`"/D=$asanInstallDst`"", "`"/PROTOCOL-KEY=`"", "`"/UNINSTALL-KEY=`"") -PassThru -Wait
+          if ($p1.ExitCode -ne 0) { throw "ASan installer failed ($($p1.ExitCode))" }
+          if (-not (Test-Path (Join-Path $asanInstallDst "helm.exe"))) { throw "ASan installer did not place helm.exe" }
+          $p2 = Start-Process -FilePath (Join-Path $asanInstallDst "Uninstall Helm.exe") -ArgumentList @("/UNINSTALL", "/S", "/NO-PATH", "/NO-SHORTCUTS", "`"/D=$asanInstallDst`"", "`"/PROTOCOL-KEY=`"", "`"/UNINSTALL-KEY=`"") -PassThru -Wait
+          Start-Sleep -Milliseconds 800
+          if ($p2.ExitCode -ne 0) { throw "ASan uninstaller failed ($($p2.ExitCode))" }
+          if (Test-Path (Join-Path $asanInstallDst "helm.exe")) { throw "ASan uninstaller left helm.exe behind" }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $asanDir
+          Write-Host "PASS: AddressSanitizer native security tests and installer/uninstaller completed with zero ASan faults."
 
       - name: Verify Windows app, single-file installer, Unicode/spaces, UIA, Media Foundation, and render UI screenshots
         run: |

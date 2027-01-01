@@ -1,10 +1,17 @@
-// Pure-C ZIP archive extractor (STORE + RFC 1951 DEFLATE + CRC-32) with full UTF-16 Win32 paths.
-// Zero external dependencies; handles Unicode filenames (UTF-8 -> UTF-16), spaces, and rename-while-running.
+// Pure-C ZIP archive extractor (STORE + RFC 1951 DEFLATE + CRC-32 + optional BCrypt SHA-256)
+// with full UTF-16 Win32 extended-length (`\\?\`) paths and hardened path/reparse-point validation.
 #include "Zip.h"
 
+#include <bcrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define ZIP_MAX_ENTRIES        16384u
+#define ZIP_MAX_CD_BYTES       (64u * 1024u * 1024u)
+#define ZIP_MAX_ENTRY_BYTES    (512u * 1024u * 1024u)
+#define ZIP_MAX_TOTAL_BYTES    (1024ULL * 1024ULL * 1024ULL)
+#define ZIP_MAX_PATH_WCHARS    8192u
 
 // --- Little-endian readers & CRC-32 -------------------------------------------------------------------------------------
 
@@ -19,16 +26,20 @@ static uint64_t rd64(const uint8_t *p) {
 }
 
 static uint32_t crc32_table[256];
-static bool crc32_ready = false;
+static volatile LONG crc32_init_state = 0;
 
 static void init_crc32(void) {
-    if (crc32_ready) return;
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        crc32_table[i] = c;
+    if (InterlockedCompareExchange(&crc32_init_state, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(&crc32_init_state, 1, 0) == 0) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            crc32_table[i] = c;
+        }
+        InterlockedExchange(&crc32_init_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&crc32_init_state, 0, 0) != 2) SwitchToThread();
     }
-    crc32_ready = true;
 }
 
 static uint32_t calc_crc32(const uint8_t *data, size_t len) {
@@ -154,7 +165,7 @@ static bool inflate_block(BitReader *b, const Huff *lencode, const Huff *distcod
             int dex = dist_extra[dsym] ? br_bits(b, dist_extra[dsym]) : 0;
             if (dex < 0) return false;
             size_t dist = (size_t)dist_base[dsym] + (size_t)dex;
-            if (dist == 0 || dist > *dst_pos || *dst_pos + copy_len > dst_cap) return false;
+            if (dist == 0 || dist > *dst_pos || copy_len > dst_cap - *dst_pos) return false;
             for (size_t i = 0; i < copy_len; i++) {
                 dst[*dst_pos] = dst[*dst_pos - dist];
                 (*dst_pos)++;
@@ -175,12 +186,12 @@ static bool inflate_buffer(const uint8_t *src, size_t src_len, uint8_t *dst, siz
         if (bfinal < 0 || btype < 0) return false;
         if (btype == 0) {
             br_align(&b);
-            if (b.pos + 4 > b.len) return false;
+            if (b.pos > b.len || b.len - b.pos < 4) return false;
             uint16_t len = rd16(b.src + b.pos);
             uint16_t nlen = rd16(b.src + b.pos + 2);
             b.pos += 4;
             if ((uint16_t)(len ^ 0xFFFFu) != nlen) return false;
-            if (b.pos + len > b.len || pos + len > dst_cap) return false;
+            if (len > b.len - b.pos || len > dst_cap - pos) return false;
             memcpy(dst + pos, b.src + b.pos, len);
             b.pos += len;
             pos += len;
@@ -260,32 +271,271 @@ static bool inflate_buffer(const uint8_t *src, size_t src_len, uint8_t *dst, siz
     return true;
 }
 
-// --- Win32 file helpers -------------------------------------------------------------------------------------------------
+// --- Path hardening, extended-length `\\?\` conversion, and reparse-point checks ----------------------------------------
 
-static void zip_mkdir_p(const wchar_t *dir) {
-    if (!dir || !dir[0]) return;
-    wchar_t tmp[4096];
-    size_t n = wcslen(dir);
-    if (n == 0 || n >= 4096) return;
-    for (size_t i = 0; i <= n; i++) tmp[i] = (dir[i] == L'/') ? L'\\' : dir[i];
+bool HelmWinZipToLongPath(const wchar_t *path, wchar_t *out, size_t wcap) {
+    if (!path || !path[0] || !out || wcap < 16) return false;
+    size_t len = wcslen(path);
+    if (len >= ZIP_MAX_PATH_WCHARS) return false;
+
+    wchar_t *norm = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    if (!norm) return false;
+    for (size_t i = 0; i <= len; i++) norm[i] = (path[i] == L'/') ? L'\\' : path[i];
+
+    if (len >= 4 && wcsncmp(norm, L"\\\\?\\", 4) == 0) {
+        if (len >= wcap) { free(norm); return false; }
+        memcpy(out, norm, (len + 1) * sizeof(wchar_t));
+        free(norm);
+        return true;
+    }
+
+    // If path is already drive-absolute and clean (no "." or ".." segments), prefix directly so
+    // GetFullPathNameW doesn't choke on >260 char inputs when LongPathsEnabled is 0.
+    bool is_drive_abs = (len >= 3 && ((norm[0] >= L'A' && norm[0] <= L'Z') || (norm[0] >= L'a' && norm[0] <= L'z')) &&
+                         norm[1] == L':' && norm[2] == L'\\');
+    bool is_unc = (len >= 3 && norm[0] == L'\\' && norm[1] == L'\\' && norm[2] != L'\\');
+    bool has_dot_seg = false;
+    for (size_t i = 0; i < len; i++) {
+        if (norm[i] == L'.') {
+            bool left_sep = (i == 0 || norm[i - 1] == L'\\');
+            bool one_dot = left_sep && (i + 1 == len || norm[i + 1] == L'\\');
+            bool two_dot = left_sep && (i + 1 < len && norm[i + 1] == L'.') && (i + 2 == len || norm[i + 2] == L'\\');
+            if (one_dot || two_dot) { has_dot_seg = true; break; }
+        }
+    }
+
+    if ((is_drive_abs || is_unc) && !has_dot_seg) {
+        // Collapse duplicate backslashes after prefix.
+        size_t pos = 0;
+        if (is_unc) {
+            if (8 >= wcap) { free(norm); return false; }
+            memcpy(out, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
+            pos = 8;
+            for (size_t i = 2; i < len; i++) {
+                if (norm[i] == L'\\' && pos > 8 && out[pos - 1] == L'\\') continue;
+                if (pos + 1 >= wcap) { free(norm); return false; }
+                out[pos++] = norm[i];
+            }
+        } else {
+            if (4 >= wcap) { free(norm); return false; }
+            memcpy(out, L"\\\\?\\", 4 * sizeof(wchar_t));
+            pos = 4;
+            for (size_t i = 0; i < len; i++) {
+                if (norm[i] == L'\\' && pos > 4 && out[pos - 1] == L'\\') continue;
+                if (pos + 1 >= wcap) { free(norm); return false; }
+                out[pos++] = norm[i];
+            }
+        }
+        while (pos > 7 && out[pos - 1] == L'\\') pos--;
+        out[pos] = L'\0';
+        free(norm);
+        return true;
+    }
+
+    wchar_t *full = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    if (!full) { free(norm); return false; }
+    DWORD n = GetFullPathNameW(norm, ZIP_MAX_PATH_WCHARS, full, NULL);
+    free(norm);
+    if (n == 0 || n >= ZIP_MAX_PATH_WCHARS) { free(full); return false; }
+
+    bool ok = false;
+    if (wcsncmp(full, L"\\\\?\\", 4) == 0) {
+        if ((size_t)n < wcap) { memcpy(out, full, ((size_t)n + 1) * sizeof(wchar_t)); ok = true; }
+    } else if (full[0] == L'\\' && full[1] == L'\\') {
+        size_t need = 8 + (size_t)(n - 2) + 1;
+        if (need <= wcap) {
+            memcpy(out, L"\\\\?\\UNC\\", 8 * sizeof(wchar_t));
+            memcpy(out + 8, full + 2, ((size_t)(n - 2) + 1) * sizeof(wchar_t));
+            ok = true;
+        }
+    } else if (n >= 3 && full[1] == L':' && full[2] == L'\\') {
+        size_t need = 4 + (size_t)n + 1;
+        if (need <= wcap) {
+            memcpy(out, L"\\\\?\\", 4 * sizeof(wchar_t));
+            memcpy(out + 4, full, ((size_t)n + 1) * sizeof(wchar_t));
+            ok = true;
+        }
+    } else if ((size_t)n < wcap) {
+        memcpy(out, full, ((size_t)n + 1) * sizeof(wchar_t));
+        ok = true;
+    }
+    free(full);
+    return ok;
+}
+
+static bool is_windows_device_name(const char *seg, size_t len) {
+    // Strip extension (everything from first '.' onward) and trailing spaces/dots.
+    size_t base = len;
+    for (size_t i = 0; i < len; i++) {
+        if (seg[i] == '.') { base = i; break; }
+    }
+    while (base > 0 && seg[base - 1] == ' ') base--;
+    if (base == 3) {
+        char u[4];
+        for (int i = 0; i < 3; i++) {
+            char c = seg[i];
+            u[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+        }
+        u[3] = '\0';
+        if (strcmp(u, "CON") == 0 || strcmp(u, "PRN") == 0 || strcmp(u, "AUX") == 0 || strcmp(u, "NUL") == 0) {
+            return true;
+        }
+    } else if (base == 4) {
+        char u[5];
+        for (int i = 0; i < 4; i++) {
+            char c = seg[i];
+            u[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+        }
+        u[4] = '\0';
+        if ((strncmp(u, "COM", 3) == 0 || strncmp(u, "LPT", 3) == 0) && u[3] >= '0' && u[3] <= '9') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HelmWinZipIsSafeRelPath(const char *name, size_t nlen) {
+    if (!name || nlen == 0 || nlen > 2048) return false;
+    if (name[0] == '/' || name[0] == '\\') return false;
+
+    // Allow a single trailing slash for directory entries, strip it for segment inspection.
+    while (nlen > 0 && (name[nlen - 1] == '/' || name[nlen - 1] == '\\')) nlen--;
+    if (nlen == 0) return false;
+
+    for (size_t i = 0; i < nlen; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
+            return false;
+        }
+    }
+
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= nlen; i++) {
+        bool at_sep = (i == nlen || name[i] == '/' || name[i] == '\\');
+        if (!at_sep) continue;
+        size_t slen = i - seg_start;
+        if (slen == 0) return false; // empty segment (e.g. "a//b")
+        const char *seg = name + seg_start;
+        if ((slen == 1 && seg[0] == '.') || (slen == 2 && seg[0] == '.' && seg[1] == '.')) return false;
+        if (seg[slen - 1] == '.' || seg[slen - 1] == ' ') return false;
+        if (is_windows_device_name(seg, slen)) return false;
+        seg_start = i + 1;
+    }
+    return true;
+}
+
+static bool is_reparse_point_long(const wchar_t *long_path) {
+    DWORD attr = GetFileAttributesW(long_path);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+}
+
+bool HelmWinZipHasReparseInTree(const wchar_t *base_dir, const wchar_t *rel_path) {
+    if (!base_dir || !base_dir[0]) return true;
+    wchar_t *long_base = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    if (!long_base) return true;
+    if (!HelmWinZipToLongPath(base_dir, long_base, ZIP_MAX_PATH_WCHARS)) {
+        free(long_base);
+        return true;
+    }
+    if (is_reparse_point_long(long_base)) {
+        free(long_base);
+        return true;
+    }
+    if (!rel_path || !rel_path[0]) {
+        free(long_base);
+        return false;
+    }
+
+    size_t blen = wcslen(long_base);
+    size_t rlen = wcslen(rel_path);
+    if (blen + 1 + rlen + 1 >= ZIP_MAX_PATH_WCHARS) {
+        free(long_base);
+        return true;
+    }
+
+    wchar_t *cur = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    if (!cur) { free(long_base); return true; }
+    memcpy(cur, long_base, blen * sizeof(wchar_t));
+    size_t pos = blen;
+    if (pos > 0 && cur[pos - 1] != L'\\') cur[pos++] = L'\\';
+    size_t seg_pos = pos;
+    free(long_base);
+
+    for (size_t i = 0; i <= rlen; i++) {
+        wchar_t ch = (i < rlen) ? rel_path[i] : L'\0';
+        if (ch == L'/') ch = L'\\';
+        if (ch == L'\\' || ch == L'\0') {
+            if (pos > seg_pos) {
+                cur[pos] = L'\0';
+                if (is_reparse_point_long(cur)) {
+                    free(cur);
+                    return true;
+                }
+            }
+            if (ch == L'\\') {
+                if (pos + 1 >= ZIP_MAX_PATH_WCHARS) { free(cur); return true; }
+                cur[pos++] = L'\\';
+                seg_pos = pos;
+            }
+        } else {
+            if (pos + 1 >= ZIP_MAX_PATH_WCHARS) { free(cur); return true; }
+            cur[pos++] = ch;
+        }
+    }
+    free(cur);
+    return false;
+}
+
+// --- Win32 file helpers (extended-length aware) -------------------------------------------------------------------------
+
+static bool zip_mkdir_p_long(const wchar_t *long_dir) {
+    if (!long_dir || !long_dir[0]) return false;
+    size_t n = wcslen(long_dir);
+    if (n == 0 || n >= ZIP_MAX_PATH_WCHARS) return false;
+    wchar_t *tmp = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+    if (!tmp) return false;
+    memcpy(tmp, long_dir, (n + 1) * sizeof(wchar_t));
+
     size_t start = 0;
-    if (n >= 3 && tmp[1] == L':' && tmp[2] == L'\\') start = 3;
-    else if (n >= 2 && tmp[0] == L'\\' && tmp[1] == L'\\') {
-        start = 2;
+    if (n >= 8 && wcsncmp(tmp, L"\\\\?\\UNC\\", 8) == 0) {
+        start = 8;
         while (start < n && tmp[start] != L'\\') start++;
         if (start < n) start++;
         while (start < n && tmp[start] != L'\\') start++;
         if (start < n) start++;
-    } else if (tmp[0] == L'\\') start = 1;
+    } else if (n >= 7 && wcsncmp(tmp, L"\\\\?\\", 4) == 0 && tmp[5] == L':' && tmp[6] == L'\\') {
+        start = 7;
+    } else if (n >= 3 && tmp[1] == L':' && tmp[2] == L'\\') {
+        start = 3;
+    }
 
     for (size_t i = start; i < n; i++) {
         if (tmp[i] == L'\\') {
             tmp[i] = L'\0';
-            if (tmp[0]) CreateDirectoryW(tmp, NULL);
+            if (tmp[0]) {
+                DWORD attr = GetFileAttributesW(tmp);
+                if (attr != INVALID_FILE_ATTRIBUTES) {
+                    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                        free(tmp);
+                        return false;
+                    }
+                } else if (!CreateDirectoryW(tmp, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                    free(tmp);
+                    return false;
+                }
+            }
             tmp[i] = L'\\';
         }
     }
-    CreateDirectoryW(tmp, NULL);
+    DWORD attr = GetFileAttributesW(tmp);
+    bool ok = false;
+    if (attr != INVALID_FILE_ATTRIBUTES) {
+        ok = !(attr & FILE_ATTRIBUTE_REPARSE_POINT) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    } else {
+        ok = CreateDirectoryW(tmp, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+    }
+    free(tmp);
+    return ok;
 }
 
 static bool write_all_file(HANDLE fh, const uint8_t *data, size_t len) {
@@ -300,6 +550,7 @@ static bool write_all_file(HANDLE fh, const uint8_t *data, size_t len) {
 }
 
 static bool read_at(HANDLE fh, uint64_t offset, uint8_t *buf, size_t len) {
+    if (offset > (uint64_t)0x7FFFFFFFFFFFFFFFULL) return false;
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)offset;
     if (!SetFilePointerEx(fh, li, NULL, FILE_BEGIN)) return false;
@@ -313,78 +564,143 @@ static bool read_at(HANDLE fh, uint64_t offset, uint8_t *buf, size_t len) {
     return true;
 }
 
-static bool write_file_replacing(const wchar_t *dst, const uint8_t *data, size_t len, bool replace_running) {
-    wchar_t parent[4096];
-    wcsncpy(parent, dst, 4095);
-    parent[4095] = L'\0';
-    wchar_t *sep = wcsrchr(parent, L'\\');
-    if (sep && sep > parent) {
-        *sep = L'\0';
-        zip_mkdir_p(parent);
+static bool verify_handle_sha256(HANDLE fh, uint64_t offset, uint64_t len, const char *want_hex) {
+    if (!want_hex || strlen(want_hex) != 64) return false;
+    if (offset > (uint64_t)0x7FFFFFFFFFFFFFFFULL) return false;
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx(fh, li, NULL, FILE_BEGIN)) return false;
+
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    PUCHAR obj = NULL;
+    DWORD obj_len = 0, cb_res = 0;
+    bool ok = false;
+
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != 0) goto done;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&obj_len, sizeof(obj_len), &cb_res, 0) != 0 || obj_len == 0) goto done;
+    obj = (PUCHAR)malloc(obj_len);
+    if (!obj) goto done;
+    if (BCryptCreateHash(alg, &hash, obj, obj_len, NULL, 0, 0) != 0) goto done;
+
+    uint8_t buf[65536];
+    uint64_t rem = len;
+    while (rem > 0) {
+        DWORD want = rem > sizeof(buf) ? (DWORD)sizeof(buf) : (DWORD)rem;
+        DWORD got = 0;
+        if (!ReadFile(fh, buf, want, &got, NULL) || got == 0) goto done;
+        if (BCryptHashData(hash, buf, got, 0) != 0) goto done;
+        rem -= got;
     }
 
-    wchar_t tmp[4096];
-    _snwprintf(tmp, 4096, L"%s.new", dst);
-    tmp[4095] = L'\0';
+    uint8_t digest[32];
+    if (BCryptFinishHash(hash, digest, sizeof(digest), 0) != 0) goto done;
 
-    HANDLE fh = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fh == INVALID_HANDLE_VALUE) return false;
-    bool ok = write_all_file(fh, data, len);
-    CloseHandle(fh);
-    if (!ok) {
-        DeleteFileW(tmp);
+    char hex[65];
+    for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    // Constant-time case-insensitive hex compare.
+    unsigned char diff = 0;
+    for (int i = 0; i < 64; i++) {
+        char a = hex[i];
+        char b = want_hex[i];
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        diff |= (unsigned char)(a ^ b);
+    }
+    ok = (diff == 0);
+
+done:
+    if (hash) BCryptDestroyHash(hash);
+    if (obj) free(obj);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+static bool write_file_replacing(const wchar_t *long_dst, const uint8_t *data, size_t len, bool replace_running) {
+    size_t dlen = wcslen(long_dst);
+    if (dlen + 32 >= ZIP_MAX_PATH_WCHARS) return false;
+
+    wchar_t *parent = (wchar_t *)malloc((dlen + 1) * sizeof(wchar_t));
+    wchar_t *tmp = (wchar_t *)malloc((dlen + 32) * sizeof(wchar_t));
+    wchar_t *old = (wchar_t *)malloc((dlen + 32) * sizeof(wchar_t));
+    if (!parent || !tmp || !old) {
+        free(parent); free(tmp); free(old);
         return false;
     }
 
-    if (MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    memcpy(parent, long_dst, (dlen + 1) * sizeof(wchar_t));
+    wchar_t *sep = wcsrchr(parent, L'\\');
+    if (sep && sep > parent) {
+        *sep = L'\0';
+        if (!zip_mkdir_p_long(parent)) {
+            free(parent); free(tmp); free(old);
+            return false;
+        }
+    }
+    free(parent);
+
+    // Refuse to overwrite a symlink/reparse point at dst or tmp.
+    if (is_reparse_point_long(long_dst)) { free(tmp); free(old); return false; }
+
+    int tn = _snwprintf(tmp, dlen + 32, L"%s.new", long_dst);
+    if (tn <= 0 || (size_t)tn >= dlen + 32) { free(tmp); free(old); return false; }
+    if (is_reparse_point_long(tmp)) { free(tmp); free(old); return false; }
+
+    HANDLE fh = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (fh == INVALID_HANDLE_VALUE) { free(tmp); free(old); return false; }
+    bool ok = write_all_file(fh, data, len) && FlushFileBuffers(fh);
+    CloseHandle(fh);
+    if (!ok) {
+        DeleteFileW(tmp);
+        free(tmp); free(old);
+        return false;
+    }
+
+    if (MoveFileExW(tmp, long_dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        free(tmp); free(old);
         return true;
     }
     if (!replace_running) {
         DeleteFileW(tmp);
+        free(tmp); free(old);
         return false;
     }
 
     // Target may be a running .exe; rename it aside to .old and move new file into place.
-    wchar_t old[4096];
-    _snwprintf(old, 4096, L"%s.old", dst);
-    old[4095] = L'\0';
+    _snwprintf(old, dlen + 32, L"%s.old", long_dst);
+    old[dlen + 31] = L'\0';
     DeleteFileW(old);
-    if (!MoveFileExW(dst, old, MOVEFILE_REPLACE_EXISTING)) {
-        _snwprintf(old, 4096, L"%s.%lu.old", dst, (unsigned long)GetCurrentProcessId());
-        old[4095] = L'\0';
-        if (!MoveFileExW(dst, old, MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExW(long_dst, old, MOVEFILE_REPLACE_EXISTING)) {
+        _snwprintf(old, dlen + 32, L"%s.%lu.old", long_dst, (unsigned long)GetCurrentProcessId());
+        old[dlen + 31] = L'\0';
+        if (!MoveFileExW(long_dst, old, MOVEFILE_REPLACE_EXISTING)) {
             DeleteFileW(tmp);
+            free(tmp); free(old);
             return false;
         }
     }
-    if (MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (MoveFileExW(tmp, long_dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        free(tmp); free(old);
         return true;
     }
     // Roll back on failure.
-    MoveFileExW(old, dst, MOVEFILE_REPLACE_EXISTING);
+    MoveFileExW(old, long_dst, MOVEFILE_REPLACE_EXISTING);
     DeleteFileW(tmp);
+    free(tmp); free(old);
     return false;
-}
-
-static bool safe_rel_path(const char *name, size_t nlen) {
-    if (nlen == 0 || name[0] == '/' || name[0] == '\\') return false;
-    for (size_t i = 0; i < nlen; i++) {
-        if (name[i] == ':' || name[i] == '\0') return false;
-        if (name[i] == '.' && i + 1 < nlen && name[i + 1] == '.') {
-            bool left_ok = (i == 0 || name[i - 1] == '/' || name[i - 1] == '\\');
-            bool right_ok = (i + 2 == nlen || name[i + 2] == '/' || name[i + 2] == '\\');
-            if (left_ok && right_ok) return false;
-        }
-    }
-    return true;
 }
 
 // --- Public API ---------------------------------------------------------------------------------------------------------
 
 bool HelmWinZipFindFooter(const wchar_t *file_path, uint64_t *offset_out, uint64_t *size_out) {
     if (!file_path || !offset_out || !size_out) return false;
-    HANDLE fh = CreateFileW(file_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    wchar_t *long_path = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    if (!long_path) return false;
+    bool lp_ok = HelmWinZipToLongPath(file_path, long_path, ZIP_MAX_PATH_WCHARS);
+    HANDLE fh = CreateFileW(lp_ok ? long_path : file_path, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(long_path);
     if (fh == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER fsz;
     bool ok = false;
@@ -423,14 +739,17 @@ static void set_err(char *out, size_t cap, const char *msg) {
     if (out && cap > 0) snprintf(out, cap, "%s", msg ? msg : "");
 }
 
-bool HelmWinZipExtract(
+bool HelmWinZipExtractVerified(
     const wchar_t *zip_path,
     uint64_t zip_offset,
     uint64_t zip_size,
+    const char *expected_sha256_hex,
     const wchar_t *dst_dir,
     bool replace_running,
     HelmZipProgressFn progress,
     void *progress_ctx,
+    HelmZipEntryFn on_entry,
+    void *entry_ctx,
     char *err_out,
     size_t err_cap)
 {
@@ -439,32 +758,66 @@ bool HelmWinZipExtract(
         return false;
     }
 
-    HANDLE fh = CreateFileW(zip_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    wchar_t *long_zip = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    wchar_t *long_dst_dir = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    if (!long_zip || !long_dst_dir) {
+        free(long_zip); free(long_dst_dir);
+        set_err(err_out, err_cap, "out of memory");
+        return false;
+    }
+    if (!HelmWinZipToLongPath(zip_path, long_zip, ZIP_MAX_PATH_WCHARS) ||
+        !HelmWinZipToLongPath(dst_dir, long_dst_dir, ZIP_MAX_PATH_WCHARS)) {
+        free(long_zip); free(long_dst_dir);
+        set_err(err_out, err_cap, "invalid path");
+        return false;
+    }
+
+    // When verifying SHA-256, deny concurrent write/delete sharing so no process can swap the file
+    // between checksum verification and extraction (zero TOCTOU).
+    DWORD share = (expected_sha256_hex && expected_sha256_hex[0])
+                      ? FILE_SHARE_READ
+                      : (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    HANDLE fh = CreateFileW(long_zip, GENERIC_READ, share, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    free(long_zip);
     if (fh == INVALID_HANDLE_VALUE) {
+        free(long_dst_dir);
         set_err(err_out, err_cap, "could not open archive");
         return false;
     }
 
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart < 22) {
-        CloseHandle(fh);
+        CloseHandle(fh); free(long_dst_dir);
         set_err(err_out, err_cap, "archive is empty");
         return false;
     }
-    uint64_t total_len = (zip_size > 0) ? zip_size : ((uint64_t)fsz.QuadPart - zip_offset);
-    if (total_len < 22 || zip_offset + total_len > (uint64_t)fsz.QuadPart) {
-        CloseHandle(fh);
+    uint64_t file_size = (uint64_t)fsz.QuadPart;
+    if (zip_offset > file_size) {
+        CloseHandle(fh); free(long_dst_dir);
         set_err(err_out, err_cap, "archive bounds invalid");
         return false;
+    }
+    uint64_t total_len = (zip_size > 0) ? zip_size : (file_size - zip_offset);
+    if (total_len < 22 || total_len > file_size - zip_offset) {
+        CloseHandle(fh); free(long_dst_dir);
+        set_err(err_out, err_cap, "archive bounds invalid");
+        return false;
+    }
+
+    if (expected_sha256_hex && expected_sha256_hex[0]) {
+        if (!verify_handle_sha256(fh, zip_offset, total_len, expected_sha256_hex)) {
+            CloseHandle(fh); free(long_dst_dir);
+            set_err(err_out, err_cap, "SHA-256 checksum mismatch");
+            return false;
+        }
     }
 
     // Locate End of Central Directory (EOCD) within the last 65557 bytes.
     size_t tail_len = (total_len > 65557ULL) ? 65557u : (size_t)total_len;
     uint8_t *tail = (uint8_t *)malloc(tail_len);
-    if (!tail) { CloseHandle(fh); set_err(err_out, err_cap, "out of memory"); return false; }
+    if (!tail) { CloseHandle(fh); free(long_dst_dir); set_err(err_out, err_cap, "out of memory"); return false; }
     if (!read_at(fh, zip_offset + total_len - tail_len, tail, tail_len)) {
-        free(tail); CloseHandle(fh); set_err(err_out, err_cap, "read error locating EOCD"); return false;
+        free(tail); CloseHandle(fh); free(long_dst_dir); set_err(err_out, err_cap, "read error locating EOCD"); return false;
     }
 
     int eocd_at = -1;
@@ -478,38 +831,69 @@ bool HelmWinZipExtract(
         }
     }
     if (eocd_at < 0) {
-        free(tail); CloseHandle(fh); set_err(err_out, err_cap, "missing ZIP central directory"); return false;
+        free(tail); CloseHandle(fh); free(long_dst_dir); set_err(err_out, err_cap, "missing ZIP central directory"); return false;
     }
 
+    uint16_t disk_no = rd16(tail + eocd_at + 4);
+    uint16_t cd_disk = rd16(tail + eocd_at + 6);
+    uint16_t disk_entries = rd16(tail + eocd_at + 8);
     uint16_t total_entries = rd16(tail + eocd_at + 10);
     uint32_t cd_size = rd32(tail + eocd_at + 12);
     uint32_t cd_off = rd32(tail + eocd_at + 16);
     free(tail);
 
-    if ((uint64_t)cd_off + (uint64_t)cd_size > total_len) {
-        CloseHandle(fh);
+    if (disk_no != 0 || cd_disk != 0 || disk_entries != total_entries ||
+        total_entries == 0xFFFFu || total_entries > ZIP_MAX_ENTRIES ||
+        cd_size == 0xFFFFFFFFu || cd_off == 0xFFFFFFFFu || cd_size > ZIP_MAX_CD_BYTES) {
+        CloseHandle(fh); free(long_dst_dir);
+        set_err(err_out, err_cap, "unsupported or oversized ZIP directory");
+        return false;
+    }
+    if ((uint64_t)cd_off > total_len || (uint64_t)cd_size > total_len - (uint64_t)cd_off) {
+        CloseHandle(fh); free(long_dst_dir);
         set_err(err_out, err_cap, "corrupt central directory bounds");
         return false;
     }
 
     uint8_t *cd = (uint8_t *)malloc(cd_size ? cd_size : 1);
-    if (!cd) { CloseHandle(fh); set_err(err_out, err_cap, "out of memory"); return false; }
+    if (!cd) { CloseHandle(fh); free(long_dst_dir); set_err(err_out, err_cap, "out of memory"); return false; }
     if (cd_size > 0 && !read_at(fh, zip_offset + cd_off, cd, cd_size)) {
-        free(cd); CloseHandle(fh); set_err(err_out, err_cap, "read error reading central directory"); return false;
+        free(cd); CloseHandle(fh); free(long_dst_dir); set_err(err_out, err_cap, "read error reading central directory"); return false;
     }
 
-    zip_mkdir_p(dst_dir);
+    if (is_reparse_point_long(long_dst_dir) || !zip_mkdir_p_long(long_dst_dir)) {
+        free(cd); CloseHandle(fh); free(long_dst_dir);
+        set_err(err_out, err_cap, "destination directory is invalid or a reparse point");
+        return false;
+    }
 
     size_t pos = 0;
+    uint16_t processed = 0;
     int done_files = 0;
+    uint64_t total_extracted = 0;
     bool ok = true;
 
-    for (uint16_t e = 0; e < total_entries && pos + 46 <= cd_size; e++) {
+    wchar_t *wrel = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    wchar_t *long_full = (wchar_t *)malloc(ZIP_MAX_PATH_WCHARS * sizeof(wchar_t));
+    if (!wrel || !long_full) {
+        free(wrel); free(long_full); free(cd); CloseHandle(fh); free(long_dst_dir);
+        set_err(err_out, err_cap, "out of memory");
+        return false;
+    }
+
+    for (uint16_t e = 0; e < total_entries; e++) {
+        if (pos + 46u > cd_size) {
+            set_err(err_out, err_cap, "truncated central directory");
+            ok = false;
+            break;
+        }
         if (rd32(cd + pos) != 0x02014B50u) {
             set_err(err_out, err_cap, "corrupt central directory entry");
             ok = false;
             break;
         }
+        uint16_t ver_made = rd16(cd + pos + 4);
+        uint16_t gp_flags = rd16(cd + pos + 8);
         uint16_t method = rd16(cd + pos + 10);
         uint32_t want_crc = rd32(cd + pos + 16);
         uint32_t comp_sz = rd32(cd + pos + 20);
@@ -517,33 +901,65 @@ bool HelmWinZipExtract(
         uint16_t name_len = rd16(cd + pos + 28);
         uint16_t extra_len = rd16(cd + pos + 30);
         uint16_t cmt_len = rd16(cd + pos + 32);
+        uint32_t ext_attr = rd32(cd + pos + 38);
         uint32_t lfh_off = rd32(cd + pos + 42);
-        if (pos + 46u + name_len + extra_len + cmt_len > cd_size) {
+        if (pos + 46u + (size_t)name_len + (size_t)extra_len + (size_t)cmt_len > cd_size) {
             set_err(err_out, err_cap, "truncated central directory entry");
             ok = false;
             break;
         }
 
-        const char *name = (const char *)(cd + pos + 46);
-        pos += 46u + name_len + extra_len + cmt_len;
+        const char *raw_name = (const char *)(cd + pos + 46);
+        uint16_t raw_name_len = name_len;
+        pos += 46u + (size_t)name_len + (size_t)extra_len + (size_t)cmt_len;
+        processed++;
 
-        // Strip leading "./" or ".\" if tar.exe included it.
-        while (name_len >= 2 && name[0] == '.' && (name[1] == '/' || name[1] == '\\')) {
-            name += 2;
-            name_len -= 2;
+        // Reject encrypted entries.
+        if (gp_flags & 0x0001u) {
+            set_err(err_out, err_cap, "encrypted ZIP entry not allowed");
+            ok = false;
+            break;
         }
-        if (name_len == 0) continue;
-        if (name_len == 1 && name[0] == '.') continue;
-        if (!safe_rel_path(name, name_len)) {
+        // Reject ZIP64 sentinels and oversized entries.
+        if (comp_sz == 0xFFFFFFFFu || uncomp_sz == 0xFFFFFFFFu || lfh_off == 0xFFFFFFFFu ||
+            comp_sz > ZIP_MAX_ENTRY_BYTES || uncomp_sz > ZIP_MAX_ENTRY_BYTES) {
+            set_err(err_out, err_cap, "ZIP entry exceeds size limit");
+            ok = false;
+            break;
+        }
+        // Reject Unix symlink entries and Windows reparse-point entries.
+        uint8_t host_os = (uint8_t)(ver_made >> 8);
+        if (host_os == 3u) {
+            uint32_t mode = (ext_attr >> 16) & 0xF000u;
+            if (mode == 0xA000u) {
+                set_err(err_out, err_cap, "symlink entry in archive not allowed");
+                ok = false;
+                break;
+            }
+        } else if (host_os == 0u || host_os == 10u || host_os == 11u || host_os == 14u) {
+            if ((ext_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                set_err(err_out, err_cap, "reparse point entry in archive not allowed");
+                ok = false;
+                break;
+            }
+        }
+
+        const char *name = raw_name;
+        size_t nlen = raw_name_len;
+        // Strip leading "./" or ".\" if tar.exe included it.
+        while (nlen >= 2 && name[0] == '.' && (name[1] == '/' || name[1] == '\\')) {
+            name += 2;
+            nlen -= 2;
+        }
+        if (nlen == 0 || (nlen == 1 && name[0] == '.')) continue;
+        if (!HelmWinZipIsSafeRelPath(name, nlen)) {
             set_err(err_out, err_cap, "unsafe path in archive");
             ok = false;
             break;
         }
 
-        bool is_dir = (name[name_len - 1] == '/' || name[name_len - 1] == '\\');
-
-        wchar_t wrel[2048];
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, name, name_len, wrel, 2047);
+        bool is_dir = (name[nlen - 1] == '/' || name[nlen - 1] == '\\');
+        int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, (int)nlen, wrel, (int)(ZIP_MAX_PATH_WCHARS - 1));
         if (wlen <= 0) {
             set_err(err_out, err_cap, "invalid UTF-8 entry name");
             ok = false;
@@ -552,14 +968,28 @@ bool HelmWinZipExtract(
         wrel[wlen] = L'\0';
         for (int i = 0; i < wlen; i++) if (wrel[i] == L'/') wrel[i] = L'\\';
 
-        wchar_t full[4096];
-        size_t dlen = wcslen(dst_dir);
-        bool has_slash = (dlen > 0 && (dst_dir[dlen - 1] == L'\\' || dst_dir[dlen - 1] == L'/'));
-        _snwprintf(full, 4096, has_slash ? L"%s%s" : L"%s\\%s", dst_dir, wrel);
-        full[4095] = L'\0';
+        // Refuse to traverse or overwrite any symlink/junction inside dst_dir.
+        if (HelmWinZipHasReparseInTree(long_dst_dir, wrel)) {
+            set_err(err_out, err_cap, "refusing to follow symlink or junction in destination");
+            ok = false;
+            break;
+        }
+
+        size_t dlen = wcslen(long_dst_dir);
+        bool has_slash = (dlen > 0 && long_dst_dir[dlen - 1] == L'\\');
+        int fn = _snwprintf(long_full, ZIP_MAX_PATH_WCHARS, has_slash ? L"%s%s" : L"%s\\%s", long_dst_dir, wrel);
+        if (fn <= 0 || (size_t)fn >= ZIP_MAX_PATH_WCHARS) {
+            set_err(err_out, err_cap, "extracted path exceeds limit");
+            ok = false;
+            break;
+        }
 
         if (is_dir) {
-            zip_mkdir_p(full);
+            if (!zip_mkdir_p_long(long_full)) {
+                set_err(err_out, err_cap, "could not create directory");
+                ok = false;
+                break;
+            }
             continue;
         }
 
@@ -568,7 +998,19 @@ bool HelmWinZipExtract(
             ok = false;
             break;
         }
-        if ((uint64_t)lfh_off + 30ULL > total_len) {
+        if (method == 0 && comp_sz != uncomp_sz) {
+            set_err(err_out, err_cap, "inconsistent stored entry sizes");
+            ok = false;
+            break;
+        }
+        if (uncomp_sz > ZIP_MAX_TOTAL_BYTES - total_extracted) {
+            set_err(err_out, err_cap, "archive exceeds total extraction size limit");
+            ok = false;
+            break;
+        }
+        total_extracted += uncomp_sz;
+
+        if ((uint64_t)lfh_off > total_len || 30ULL > total_len - (uint64_t)lfh_off) {
             set_err(err_out, err_cap, "corrupt local header offset");
             ok = false;
             break;
@@ -579,13 +1021,42 @@ bool HelmWinZipExtract(
             ok = false;
             break;
         }
+        uint16_t l_flags = rd16(lfh + 6);
+        uint16_t l_method = rd16(lfh + 8);
+        uint32_t l_crc = rd32(lfh + 14);
+        uint32_t l_comp = rd32(lfh + 18);
+        uint32_t l_uncomp = rd32(lfh + 22);
         uint16_t l_name = rd16(lfh + 26);
         uint16_t l_extra = rd16(lfh + 28);
-        uint64_t data_off = (uint64_t)lfh_off + 30ULL + l_name + l_extra;
-        if (data_off + comp_sz > total_len) {
+        if (l_method != method || l_name != raw_name_len) {
+            set_err(err_out, err_cap, "local header does not match central directory");
+            ok = false;
+            break;
+        }
+        if ((l_flags & 0x0008u) == 0 && (l_crc != want_crc || l_comp != comp_sz || l_uncomp != uncomp_sz)) {
+            set_err(err_out, err_cap, "local header metadata mismatch");
+            ok = false;
+            break;
+        }
+
+        uint64_t data_off = (uint64_t)lfh_off + 30ULL + (uint64_t)l_name + (uint64_t)l_extra;
+        if (data_off > total_len || (uint64_t)comp_sz > total_len - data_off) {
             set_err(err_out, err_cap, "truncated compressed entry");
             ok = false;
             break;
+        }
+
+        // Verify local filename matches central directory filename byte-for-byte.
+        if (l_name > 0) {
+            char *lname_buf = (char *)malloc(l_name);
+            if (!lname_buf || !read_at(fh, zip_offset + (uint64_t)lfh_off + 30ULL, (uint8_t *)lname_buf, l_name) ||
+                memcmp(lname_buf, raw_name, l_name) != 0) {
+                free(lname_buf);
+                set_err(err_out, err_cap, "local header filename mismatch");
+                ok = false;
+                break;
+            }
+            free(lname_buf);
         }
 
         uint8_t *comp = (uint8_t *)malloc(comp_sz ? comp_sz : 1);
@@ -628,7 +1099,7 @@ bool HelmWinZipExtract(
             break;
         }
 
-        bool wr_ok = write_file_replacing(full, uncomp, uncomp_sz, replace_running);
+        bool wr_ok = write_file_replacing(long_full, uncomp, uncomp_sz, replace_running);
         if (uncomp != comp) free(uncomp);
         free(comp);
         if (!wr_ok) {
@@ -637,11 +1108,43 @@ bool HelmWinZipExtract(
             break;
         }
 
+        if (on_entry) {
+            char rel_cb[2050];
+            size_t copy_n = nlen < sizeof(rel_cb) - 1 ? nlen : sizeof(rel_cb) - 1;
+            for (size_t k = 0; k < copy_n; k++) rel_cb[k] = (name[k] == '\\') ? '/' : name[k];
+            rel_cb[copy_n] = '\0';
+            on_entry(rel_cb, entry_ctx);
+        }
+
         done_files++;
         if (progress) progress(done_files, (int)total_entries, progress_ctx);
     }
 
+    if (ok && processed != total_entries) {
+        set_err(err_out, err_cap, "truncated central directory");
+        ok = false;
+    }
+
+    free(wrel);
+    free(long_full);
     free(cd);
     CloseHandle(fh);
+    free(long_dst_dir);
     return ok;
+}
+
+bool HelmWinZipExtract(
+    const wchar_t *zip_path,
+    uint64_t zip_offset,
+    uint64_t zip_size,
+    const wchar_t *dst_dir,
+    bool replace_running,
+    HelmZipProgressFn progress,
+    void *progress_ctx,
+    char *err_out,
+    size_t err_cap)
+{
+    return HelmWinZipExtractVerified(
+        zip_path, zip_offset, zip_size, NULL, dst_dir, replace_running,
+        progress, progress_ctx, NULL, NULL, err_out, err_cap);
 }

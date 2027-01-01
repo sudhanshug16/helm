@@ -125,7 +125,7 @@ export const HELM_HELP = `helm ${HELMD_VERSION} — Helm CLI & local-first daemo
 Usage:
   helm d [daemon flags]                 Start the Helm daemon (alias: helm daemon, helmd)
   helm hub <subcommand> [options]       Connect to Helm Hub, manage providers/OAuth & local CLIs
-  helm join <helm-mesh:...|url>         Pair this pod with another pod's mesh
+  helm join <helm-pair:...|url>         Pair this computer using a one-time pairing code
   helm update [options]                 Update helm / helmd from GitHub Releases (--check, --version)
 
 Hub subcommands:
@@ -148,7 +148,7 @@ export const DAEMON_HELP = `helmd ${HELMD_VERSION} — Helm's local-first daemon
 
 Usage: helm d [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
        helmd [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
-       helm join <helm-mesh:...|http://host:4242> [--token MESH_TOKEN]   pair with another pod's mesh
+       helm join <helm-pair:...|http://host:4242> [--token MESH_TOKEN]   pair using a one-time pairing code
        helm update [--check] [--version vX.Y.Z] [--force]                self-update helm / helmd binary
 
 Environment:
@@ -653,7 +653,7 @@ async function joinWithLocalDaemon(link: HubJoinLink, yes: boolean, deps: HubCli
   const invite = HubInviteForPodSchema.parse(read.result);
   await agreeToJoin(invite, yes, deps);
   const joined = await askLocalDaemon(deps, "hub.join", { link: link.link, agreed: invite.commands.map(({ command }) => command) }, {
-    timeoutMs: 120_000, unsure: "It may have joined: see Settings, Helm Hub.",
+    timeoutMs: 120_000, unsure: "It may have joined: see Settings › Company.",
   });
   if (!joined) throw new Error("Helm on this computer stopped meanwhile, and has not joined. Run this again.");
   if (!joined.ok) throw new Error(joined.error?.message ?? "Helm on this computer could not join.");
@@ -1041,7 +1041,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
     if (key || adminKey) throw new Error("An invite link needs no key.");
     joinedByDaemon = !boolFlag(flags, "--no-daemon-sync") && await joinWithLocalDaemon(invite, boolFlag(flags, "--yes"), deps);
     if (joinedByDaemon) {
-      out("Helm on this computer has joined. What your company set up, and what is left for you to do, is in Settings, Helm Hub.");
+      out("Helm on this computer has joined. What your company set up, and what is left for you to do, is in Settings › Company.");
       // One key per computer: this command uses the one helmd got.
       key = (await readLocalDaemonHubFallback(deps)).apiKey;
       if (!key) return 0;

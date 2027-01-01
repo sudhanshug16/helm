@@ -231,6 +231,7 @@ export class HubClient implements HubAgents, HubLlm {
   private lastError: string | null = null;
   private lastGitSyncError: string | null = null;
   private signedOut: string | null = null;
+  private lastContact: string | null = null;
   private lastSyncAt: string | null = null;
   private lastEventPollAt: string | null = null;
   private processed = 0;
@@ -295,6 +296,10 @@ export class HubClient implements HubAgents, HubLlm {
   /** Whether a Hub URL and API key are currently configured and enabled. */
   isConfigured(): boolean {
     return Boolean(this.active());
+  }
+
+  get lastContactAt(): string | null {
+    return this.lastContact ?? this.lastSyncAt;
   }
 
   private apiKey(config: HubConfig = this.getConfig()): string | undefined {
@@ -394,7 +399,7 @@ export class HubClient implements HubAgents, HubLlm {
       connected: config.enabled && this.isConnected,
       url: config.url,
       identity: this.identityCache,
-      lastSyncAt: this.lastSyncAt,
+      lastSyncAt: this.lastSyncAt ?? this.lastContact,
       lastEventPollAt: this.lastEventPollAt,
       queuedEventsProcessed: this.processed,
       error: this.lastError,
@@ -615,6 +620,7 @@ export class HubClient implements HubAgents, HubLlm {
       if (moved()) return this.identityCache;
       this.identityCache = HubIdentitySchema.parse(identity);
       this.connected = true;
+      this.lastContact = this.deps.core.clock().toISOString();
       this.lastError = this.signedOut = null;
       this.saveAccount({ hubId: this.identityCache.hubId, url: base.url, email: this.identityCache.email });
       if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
@@ -910,7 +916,7 @@ export class HubClient implements HubAgents, HubLlm {
    */
   async publishDebugSnapshot(input: HubDebugSnapshotUpload): Promise<HubDebugSnapshotCreated & { hubUrl: string }> {
     const base = this.active();
-    if (!base) throw new HelmError("precondition_failed", "Helm Hub is not configured. Connect a Hub in Settings → Hub, or share the local helm:// link instead.");
+    if (!base) throw new HelmError("precondition_failed", "Your company isn't connected yet. Connect in Settings › Company, or share the local helm:// link instead.");
     try {
       const body = await this.request<unknown>(base, "/api/debug-snapshots", {
         method: "POST",
@@ -939,7 +945,7 @@ export class HubClient implements HubAgents, HubLlm {
         this.providers = { at: this.now(), list };
       } catch (e) {
         const refused = e instanceof HubHttpError && (e.status === 401 || e.status === 403);
-        const error = e instanceof HubHttpError && e.signedOut ? e.message : refused ? "Helm Hub no longer accepts this computer's key. Connect again in Settings, Helm Hub." : "Helm Hub cannot be reached right now.";
+        const error = e instanceof HubHttpError && e.signedOut ? e.message : refused ? "Your company's server no longer accepts this computer's key. Connect again in Settings › Company." : "Your company's server isn't answering right now.";
         // A Hub that is away for a moment has not changed its mind about anything.
         this.providers = { at: this.now(), error, ...(!refused && this.providers?.list ? { list: this.providers.list } : {}) };
         this.deps.logger?.debug("hub providers unavailable", { area: "hub", error: redactSecrets(errorMessage(e)) });

@@ -34,8 +34,32 @@ export interface PlainErrorOptions {
   details?: string;
   /** Fallback message if no text is present. */
   fallback?: string;
-  /** True when the error came from talking to the company Hub. */
+  /** True when the error came from talking to the company server (Hub). */
   isHub?: boolean;
+  /** Optional ISO timestamp of the last successful contact with the company server. */
+  lastContactAt?: string | null;
+}
+
+/** Format an ISO timestamp as a short 24-hour clock time ("12:04"), or empty string if invalid. */
+function shortClock(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Canonical single-sentence status when the company server isn't answering, used on desktop,
+ * phone, and daemon so every surface speaks with one voice.
+ */
+export function formatCompanyServerDown(lastContactAt?: string | null): string {
+  const clock = shortClock(lastContactAt);
+  return clock
+    ? `Your company's server isn't answering. Your own work goes on. Last contact ${clock}.`
+    : "Your company's server isn't answering. Your own work goes on.";
 }
 
 function redactTechnicalDetails(text: string): string {
@@ -48,7 +72,8 @@ function redactTechnicalDetails(text: string): string {
 export function looksTechnicalError(raw: string): boolean {
   if (!raw) return false;
   return (
-    /\bMCP\b|\btools\/(?:call|list)\b|\bHTTP\s*[45]\d\d\b|\bJSON-?RPC\b|\bjsonrpc\b/i.test(raw) ||
+    /\bMCP\b|\btools\/(?:call|list)\b|\bHTTP\s*[45]\d\d\b|\bJSON-?RPC\b|\bjsonrpc\b|\bhub\s+(?:GET|POST|PUT|PATCH|DELETE)\s+\/\S+\s+failed\s*\(\d+\)/i.test(raw) ||
+    /\{"error"\s*:/i.test(raw) ||
     /\bSQLITE_[A-Z_]+\b|\bPG::|\bORA-\d+|pg pool|database is locked/i.test(raw) ||
     /\bE(?:CONNREFUSED|CONNRESET|NOTFOUND|HOSTUNREACH|TIMEDOUT|PIPE|NOSPC|ISDIR|EXIST|ACCES|PERM|NOENT|ROFS|DQUOT)\b/.test(raw) ||
     /\b(?:NullPointer|IllegalState|IllegalArgument|Runtime|IO|SQL|Assertion|Unhandled)Exception\b|\b(?:TypeError|ReferenceError|SyntaxError|RangeError|EvalError|URIError)\b/i.test(raw) ||
@@ -194,9 +219,11 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
     code === "timeout" ||
     /timed out|timeout|deadline passed|deadline exceeded|took too long/.test(lower)
   ) {
-    const message = subject
-      ? `${subject} took too long to answer. Try again in a moment.`
-      : "This took too long to answer. Try again in a moment.";
+    const message = opts.isHub
+      ? formatCompanyServerDown(opts.lastContactAt)
+      : subject
+        ? `${subject} took too long to answer. Try again in a moment.`
+        : "This took too long to answer. Try again in a moment.";
     const details = detailsOf(message);
     return {
       kind: "too_slow",
@@ -214,7 +241,7 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
     /\b(502|503|504)\b|econnrefused|enotfound|ehostunreach|econnreset|etimedout|epipe|socket hang up|fetch failed|unable to connect|failed to fetch|network (?:error|request failed|failure|unreachable|timeout|down)|net::err_|service unavailable|unreachable|server exited|unexpected eof|connection (?:closed|reset|refused|dropped)/.test(lower)
   ) {
     const message = opts.isHub
-      ? "Could not reach your company Hub right now. Check your connection or try again shortly."
+      ? formatCompanyServerDown(opts.lastContactAt)
       : subject
         ? `Can't reach ${subject} right now. Check your connection or try again shortly.`
         : "Can't reach the service right now. Check your connection or try again shortly.";
@@ -247,7 +274,7 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
   // 8. Any other technical / HTTP 500 / JSON-RPC / SQL / stack-trace / path error
   if (looksTechnicalError(raw)) {
     const message = opts.isHub
-      ? "Your company Hub ran into a problem right now. Try again in a moment."
+      ? formatCompanyServerDown(opts.lastContactAt)
       : subject
         ? `${subject} ran into a problem and couldn't answer right now. Try again in a moment.`
         : "The service ran into a problem and couldn't answer right now. Try again in a moment.";
@@ -264,7 +291,7 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
   const fallback =
     opts.fallback ??
     (opts.isHub
-      ? "Your company Hub couldn't finish that right now. Try again in a moment."
+      ? "Your company's server couldn't finish that right now. Your own work goes on."
       : subject
         ? `Something went wrong loading data from ${subject}. Try again in a moment.`
         : "Something went wrong. Try again.");

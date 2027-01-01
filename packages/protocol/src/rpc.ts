@@ -122,7 +122,7 @@ import {
 } from "./memory";
 import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
-import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus, SyncCursor } from "./mesh";
+import { BrowserCapability, BrowserTabInfo, PairedDevice, PairTicketKind, PairTicketStatus, PeerSyncProgress, PodNode, PodStatus, SyncCursor } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
 import { RunComputer, RunPlacement } from "./run-continuity";
 import { TriggerDraft, TriggerInput, TriggerView } from "./triggers";
@@ -509,20 +509,56 @@ export const DaemonSystemMethods = {
   "mesh.sync": method(Empty, z.object({
     results: z.record(z.string(), z.union([MeshSyncStats, z.object({ error: z.string() })])),
   }), "Sync with all peers now."),
-  "mesh.join_info": method(Empty, z.object({
-    podId: PodId,
-    podName: z.string(),
-    advertiseUrl: z.string(),
-    /** False when the advertised URL is loopback-only, so other machines cannot reach it. */
-    reachable: z.boolean(),
-    warning: z.string().optional(),
-    meshToken: z.string(),
-    joinCode: z.string(),
-    peers: z.array(MeshPeerState),
-  }), "This pod's join code (`helm-mesh:...`) and advertised URL, for pairing another pod."),
+  "mesh.ticket.create": method(
+    z.object({ kind: PairTicketKind.default("computer") }).default({ kind: "computer" }),
+    z.object({
+      ticketId: z.string(),
+      kind: PairTicketKind,
+      podId: PodId,
+      podName: z.string(),
+      advertiseUrl: z.string(),
+      /** False when the advertised URL is loopback-only, so other machines cannot reach it. */
+      reachable: z.boolean(),
+      warning: z.string().optional(),
+      /** One-time pairing code (`helm-pair:...`) containing only URL + short-lived ticket. */
+      code: z.string(),
+      /** One-time pairing link (`helm://pair?code=...`) for scanning on a phone. */
+      uri: z.string(),
+      expiresAt: Timestamp,
+    }),
+    "Create a one-time pairing ticket (valid 10 minutes, single use) for connecting a phone or another computer.",
+  ),
+  "mesh.ticket.status": method(
+    z.object({ ticketId: z.string().min(1) }),
+    z.object({
+      ticketId: z.string(),
+      kind: PairTicketKind,
+      status: PairTicketStatus,
+      expiresAt: Timestamp,
+      deviceId: z.string().optional(),
+      deviceName: z.string().optional(),
+      usedAt: Timestamp.optional(),
+    }),
+    "Check whether a one-time pairing ticket is still pending, used (with the connected device's name), cancelled, or expired.",
+  ),
+  "mesh.ticket.cancel": method(
+    z.object({ ticketId: z.string().min(1) }),
+    z.object({ ok: z.literal(true), cancelled: z.boolean() }),
+    "Cancel an unused pairing ticket (called automatically when the pairing dialog closes).",
+  ),
+  "mesh.devices.list": method(
+    Empty,
+    z.object({ devices: z.array(PairedDevice) }),
+    "List paired phones and devices with their own revocable access tokens.",
+  ),
+  "mesh.devices.remove": method(
+    z.object({ id: z.string().min(1) }),
+    z.object({ ok: z.literal(true), removed: z.boolean(), devices: z.array(PairedDevice) }),
+    "Revoke a paired device's access token immediately and disconnect it.",
+  ),
   "mesh.add_peer": method(
-    z.object({ joinCode: optionalText, url: optionalText, meshToken: optionalText })
-      .refine((p) => !!(p.joinCode || p.url), { message: "Provide a join code or a pod URL." }),
+    z.object({ pairCode: optionalText, url: optionalText, ticket: optionalText, meshToken: optionalText })
+      .refine((p) => !!(p.pairCode || p.url), { message: "Provide a pairing code or a computer address." }),
     z.object({
       ok: z.literal(true),
       peerUrl: z.string(),
@@ -1061,6 +1097,16 @@ export const DaemonSystemMethods = {
     z.object({ hubAppId: HubAppIdSchema }),
     z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
     "Install a company app from Helm Hub into this person's local apps.",
+  ),
+  "apps.sharePreview": method(
+    z.object({ appId: AppIdSchema, pageId: PageIdSchema.optional() }),
+    z.object({
+      preview: z.string().nullable(),
+      width: z.number().int().positive().optional(),
+      height: z.number().int().positive().optional(),
+      synthetic: z.literal(true),
+    }),
+    "Render a synthetic-data preview picture of an app before sharing it with the company (never includes live user records).",
   ),
   "apps.share": method(
     z.object({
@@ -1744,6 +1790,14 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("pod.status"), podId: PodId, status: PodStatus }),
   /** Chunked op-log sync progress with one peer (throttled; always sent on phase changes). */
   z.object({ type: z.literal("mesh.sync.progress"), progress: PeerSyncProgress }),
+  /** Fired when a one-time pairing ticket is redeemed by a phone or computer. */
+  z.object({
+    type: z.literal("mesh.ticket.used"),
+    ticketId: z.string(),
+    deviceId: z.string(),
+    deviceName: z.string(),
+    kind: PairTicketKind,
+  }),
   z.object({ type: z.literal("quiet_time.changed"), config: QuietTimeConfig }),
   UpdateStatusEvent,
   SecretRequestCreatedEvent,

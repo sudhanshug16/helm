@@ -47,14 +47,22 @@ static const IID HELM_IID_IMMNotificationClient = {
 
 // --- JSON string escape helper ------------------------------------------------------------------------------------------
 
+static size_t append_json_lit(char *dst, size_t cap, size_t used, const char *lit) {
+    if (!dst || cap == 0 || used >= cap) return used;
+    for (const char *p = lit; p && *p && used + 1 < cap; p++) dst[used++] = *p;
+    dst[used] = '\0';
+    return used;
+}
+
 static size_t append_json_str(char *dst, size_t cap, size_t used, const char *s) {
-    if (used < cap) dst[used++] = '"';
+    if (!dst || cap == 0 || used >= cap) return used;
+    if (used + 1 < cap) dst[used++] = '"';
     for (const unsigned char *p = (const unsigned char *)s; p && *p && used + 6 < cap; p++) {
         if (*p == '"' || *p == '\\') { dst[used++] = '\\'; dst[used++] = (char)*p; }
         else if (*p >= 0x20) { dst[used++] = (char)*p; }
     }
-    if (used < cap) dst[used++] = '"';
-    if (used < cap) dst[used] = '\0';
+    if (used + 1 < cap) dst[used++] = '"';
+    dst[used] = '\0';
     return used;
 }
 
@@ -63,6 +71,7 @@ static size_t append_json_str(char *dst, size_t cap, size_t used, const char *s)
 static SRWLOCK active_mic_mu = SRWLOCK_INIT;
 static wchar_t active_mic_id[512] = L"";
 static HANDLE  notify_thread = NULL;
+static HANDLE  notify_stop_ev = NULL;
 
 typedef struct HelmMicNotify {
     const IMMNotificationClientVtbl *lpVtbl;
@@ -137,8 +146,10 @@ static DWORD WINAPI mic_notify_thread_fn(LPVOID arg) {
             cb->lpVtbl = &MN_VTBL;
             cb->ref_count = 1;
             if (SUCCEEDED(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, (IMMNotificationClient *)cb))) {
-                // Keep thread alive for process lifetime to deliver hotplug callbacks.
-                for (;;) Sleep(60000);
+                if (notify_stop_ev) {
+                    WaitForSingleObject(notify_stop_ev, INFINITE);
+                }
+                IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, (IMMNotificationClient *)cb);
             }
             IMMNotificationClient_Release((IMMNotificationClient *)cb);
         }
@@ -151,8 +162,10 @@ static DWORD WINAPI mic_notify_thread_fn(LPVOID arg) {
 static void ensure_mic_watcher(void) {
     static volatile LONG started = 0;
     if (InterlockedCompareExchange(&started, 1, 0) == 0) {
-        notify_thread = CreateThread(NULL, 0, mic_notify_thread_fn, NULL, 0, NULL);
-        if (notify_thread) CloseHandle(notify_thread);
+        notify_stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (notify_stop_ev) {
+            notify_thread = CreateThread(NULL, 0, mic_notify_thread_fn, NULL, 0, NULL);
+        }
     }
 }
 
@@ -213,15 +226,12 @@ int64_t HelmWinEnumMics(char *out, size_t cap, bool clips_format) {
                 IMMDevice_Release(dev);
                 if (!id[0]) continue;
 
-                if (count > 0 && lused + 2 < sizeof(list_buf)) list_buf[lused++] = ',';
-                lused += (size_t)snprintf(list_buf + lused, sizeof(list_buf) - lused,
-                                          clips_format ? "{\"id\":" : "{\"deviceId\":");
+                if (count > 0 && lused + 2 < sizeof(list_buf)) { list_buf[lused++] = ','; list_buf[lused] = '\0'; }
+                lused = append_json_lit(list_buf, sizeof(list_buf), lused, clips_format ? "{\"id\":" : "{\"deviceId\":");
                 lused = append_json_str(list_buf, sizeof(list_buf), lused, id);
-                lused += (size_t)snprintf(list_buf + lused, sizeof(list_buf) - lused,
-                                          clips_format ? ",\"name\":" : ",\"label\":");
+                lused = append_json_lit(list_buf, sizeof(list_buf), lused, clips_format ? ",\"name\":" : ",\"label\":");
                 lused = append_json_str(list_buf, sizeof(list_buf), lused, label);
-                if (lused + 2 < sizeof(list_buf)) list_buf[lused++] = '}';
-                list_buf[lused] = '\0';
+                lused = append_json_lit(list_buf, sizeof(list_buf), lused, "}");
                 count++;
             }
             IMMDeviceCollection_Release(coll);
@@ -243,14 +253,21 @@ int64_t HelmWinEnumMics(char *out, size_t cap, bool clips_format) {
     }
 
     size_t used = 0;
+    if (cap > 0) out[0] = '\0';
     if (clips_format) {
-        used = (size_t)snprintf(out, cap, "[%s]", list_buf);
+        used = append_json_lit(out, cap, used, "[");
+        used = append_json_lit(out, cap, used, list_buf);
+        used = append_json_lit(out, cap, used, "]");
     } else if (usual_id[0]) {
-        used += (size_t)snprintf(out, cap, "{\"usual\":");
+        used = append_json_lit(out, cap, used, "{\"usual\":");
         used = append_json_str(out, cap, used, usual_id);
-        used += (size_t)snprintf(out + used, cap - used, ",\"all\":[%s]}", list_buf);
+        used = append_json_lit(out, cap, used, ",\"all\":[");
+        used = append_json_lit(out, cap, used, list_buf);
+        used = append_json_lit(out, cap, used, "]}");
     } else {
-        used = (size_t)snprintf(out, cap, "{\"all\":[%s]}", list_buf);
+        used = append_json_lit(out, cap, used, "{\"all\":[");
+        used = append_json_lit(out, cap, used, list_buf);
+        used = append_json_lit(out, cap, used, "]}");
     }
     return (int64_t)used;
 }
@@ -271,14 +288,25 @@ static SRWLOCK       pcm_mu = SRWLOCK_INIT;
 static uint8_t       pcm_buf[PCM_CAP];
 static size_t        pcm_len = 0;
 
-static HANDLE        cap_thread = NULL;
-static HANDLE        cap_stop_ev = NULL;
-static volatile LONG cap_stop = 0;
+typedef struct CapSession {
+    uint64_t      n;
+    char          id[512];
+    HANDLE        stop_ev;
+    volatile LONG stop_flag;
+    volatile LONG refs;
+} CapSession;
 
-typedef struct ListenArg {
-    uint64_t n;
-    char     id[512];
-} ListenArg;
+static void cap_session_release(CapSession *s) {
+    if (!s) return;
+    if (InterlockedDecrement(&s->refs) == 0) {
+        if (s->stop_ev) CloseHandle(s->stop_ev);
+        free(s);
+    }
+}
+
+static SRWLOCK     cap_mu = SRWLOCK_INIT;
+static HANDLE      cap_thread = NULL;
+static CapSession *cap_active = NULL;
 
 static void push_pcm(const uint8_t *data, size_t len) {
     if (!data || len == 0) return;
@@ -374,11 +402,11 @@ static void resample_and_push(Resampler *rs, const uint8_t *data, UINT32 frames,
 }
 
 static DWORD WINAPI dict_capture_thread(LPVOID raw) {
-    ListenArg *a = (ListenArg *)raw;
-    uint64_t n = a->n;
+    CapSession *sess = (CapSession *)raw;
+    if (!sess) return 0;
+    uint64_t n = sess->n;
     char id[512];
-    snprintf(id, sizeof(id), "%s", a->id);
-    free(a);
+    snprintf(id, sizeof(id), "%s", sess->id);
 
     // CI test fixture mode: stream raw 16kHz mono s16le PCM (or skip 44-byte RIFF WAV header).
     char test_path[4096] = "";
@@ -392,6 +420,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
             char msg[256];
             snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"Test audio file unreadable\"}", (unsigned long long)n);
             HelmWinPost("dictation", "mic", msg);
+            cap_session_release(sess);
             return 0;
         }
         uint8_t hdr[44];
@@ -407,7 +436,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
         HelmWinPost("dictation", "mic", msg);
 
         uint8_t chunk[3200];
-        while (!InterlockedCompareExchange(&cap_stop, 0, 0)) {
+        while (!InterlockedCompareExchange(&sess->stop_flag, 0, 0)) {
             DWORD r = 0;
             if (ReadFile(fh, chunk, sizeof(chunk), &r, NULL) && r > 0) {
                 push_pcm(chunk, (size_t)r);
@@ -419,6 +448,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
             }
         }
         CloseHandle(fh);
+        cap_session_release(sess);
         return 0;
     }
 
@@ -491,11 +521,13 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
 
     {
         char msg[1024];
-        size_t u = (size_t)snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":true,\"id\":", (unsigned long long)n);
+        int h = snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":true,\"id\":", (unsigned long long)n);
+        size_t u = (h > 0 && (size_t)h < sizeof(msg)) ? (size_t)h : 0;
         u = append_json_str(msg, sizeof(msg), u, actual_id);
-        u += (size_t)snprintf(msg + u, sizeof(msg) - u, ",\"label\":");
+        u = append_json_lit(msg, sizeof(msg), u, ",\"label\":");
         u = append_json_str(msg, sizeof(msg), u, label);
-        snprintf(msg + u, sizeof(msg) - u, ",\"why\":\"\"}");
+        u = append_json_lit(msg, sizeof(msg), u, ",\"why\":\"\"}");
+        (void)u;
         HelmWinPost("dictation", "mic", msg);
     }
 
@@ -504,9 +536,9 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
     rs.src_rate = (double)wf->nSamplesPerSec;
     bool is_float = wave_is_float(wf);
 
-    HANDLE waits[2] = { ev, cap_stop_ev };
-    while (!InterlockedCompareExchange(&cap_stop, 0, 0)) {
-        DWORD rc = WaitForMultipleObjects(cap_stop_ev ? 2 : 1, waits, FALSE, 200);
+    HANDLE waits[2] = { ev, sess->stop_ev };
+    while (!InterlockedCompareExchange(&sess->stop_flag, 0, 0)) {
+        DWORD rc = WaitForMultipleObjects(sess->stop_ev ? 2 : 1, waits, FALSE, 200);
         if (rc == WAIT_OBJECT_0 + 1) break;
 
         for (;;) {
@@ -542,21 +574,44 @@ cleanup:
     if (en) IMMDeviceEnumerator_Release(en);
     if (ev) CloseHandle(ev);
     if (com_inited) CoUninitialize();
-    if (invalidated && !InterlockedCompareExchange(&cap_stop, 0, 0)) {
+    if (invalidated && !InterlockedCompareExchange(&sess->stop_flag, 0, 0)) {
         HelmWinPost("dictation", "gone", "");
     }
+    cap_session_release(sess);
     return 0;
 }
 
 static void stop_capture(void) {
-    if (!cap_thread) return;
-    InterlockedExchange(&cap_stop, 1);
-    if (cap_stop_ev) SetEvent(cap_stop_ev);
-    WaitForSingleObject(cap_thread, 3000);
-    CloseHandle(cap_thread);
+    AcquireSRWLockExclusive(&cap_mu);
+    HANDLE t = cap_thread;
+    CapSession *sess = cap_active;
     cap_thread = NULL;
-    if (cap_stop_ev) { CloseHandle(cap_stop_ev); cap_stop_ev = NULL; }
-    InterlockedExchange(&cap_stop, 0);
+    cap_active = NULL;
+    ReleaseSRWLockExclusive(&cap_mu);
+
+    if (sess) {
+        InterlockedExchange(&sess->stop_flag, 1);
+        if (sess->stop_ev) SetEvent(sess->stop_ev);
+    }
+    if (t) {
+        WaitForSingleObject(t, 3000);
+        CloseHandle(t);
+    }
+    if (sess) cap_session_release(sess);
+}
+
+void HelmWinDictationStop(void) {
+    stop_capture();
+    if (notify_stop_ev) SetEvent(notify_stop_ev);
+    if (notify_thread) {
+        WaitForSingleObject(notify_thread, 1500);
+        CloseHandle(notify_thread);
+        notify_thread = NULL;
+    }
+    if (notify_stop_ev) {
+        CloseHandle(notify_stop_ev);
+        notify_stop_ev = NULL;
+    }
 }
 
 void helm_dictation_listen(uint64_t n, const uint8_t *id, size_t len) {
@@ -565,20 +620,27 @@ void helm_dictation_listen(uint64_t n, const uint8_t *id, size_t len) {
     pcm_len = 0;
     ReleaseSRWLockExclusive(&pcm_mu);
 
-    ListenArg *a = (ListenArg *)calloc(1, sizeof(ListenArg));
-    if (!a) return;
-    a->n = n;
-    if (id && len > 0 && len < sizeof(a->id)) {
-        memcpy(a->id, id, len);
-        a->id[len] = '\0';
+    CapSession *sess = (CapSession *)calloc(1, sizeof(CapSession));
+    if (!sess) return;
+    sess->n = n;
+    if (id && len > 0 && len < sizeof(sess->id)) {
+        memcpy(sess->id, id, len);
+        sess->id[len] = '\0';
     }
-    InterlockedExchange(&cap_stop, 0);
-    cap_stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    cap_thread = CreateThread(NULL, 0, dict_capture_thread, a, 0, NULL);
-    if (!cap_thread) {
-        if (cap_stop_ev) { CloseHandle(cap_stop_ev); cap_stop_ev = NULL; }
-        free(a);
+    sess->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!sess->stop_ev) { free(sess); return; }
+    sess->refs = 2; // 1 for cap_active, 1 for dict_capture_thread
+
+    HANDLE t = CreateThread(NULL, 0, dict_capture_thread, sess, 0, NULL);
+    if (!t) {
+        CloseHandle(sess->stop_ev);
+        free(sess);
+        return;
     }
+    AcquireSRWLockExclusive(&cap_mu);
+    cap_thread = t;
+    cap_active = sess;
+    ReleaseSRWLockExclusive(&cap_mu);
 }
 
 void helm_dictation_quiet(uint64_t n) {
@@ -695,7 +757,7 @@ static DWORD WINAPI insert_thread(LPVOID raw) {
 }
 
 void helm_dictation_insert(const uint8_t *json, size_t len) {
-    if (!json || len == 0) { HelmWinPost("dictation", "inserted", "copied"); return; }
+    if (!json || len == 0 || len > 2u * 1024u * 1024u) { HelmWinPost("dictation", "inserted", "copied"); return; }
     char *text = (char *)malloc(len + 16);
     if (!text) return;
     if (!HelmParseJsonString((const char *)json, len, "text", text, len + 16) || !text[0]) {
@@ -730,11 +792,15 @@ int32_t helm_dictation_pack(const uint8_t *from, size_t from_len, const uint8_t 
     HANDLE fh = CreateFileW(wfrom, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER fsz;
-    if (!GetFileSizeEx(fh, &fsz) || (uint64_t)fsz.QuadPart <= head + 2) {
+    if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart <= 0 || head >= (uint64_t)fsz.QuadPart || (uint64_t)fsz.QuadPart - head < 2) {
         CloseHandle(fh);
         return 0;
     }
     uint64_t pcm_bytes = (uint64_t)fsz.QuadPart - head;
+    if (pcm_bytes > 128ULL * 1024ULL * 1024ULL) {
+        CloseHandle(fh);
+        return 0;
+    }
     uint8_t *src_raw = (uint8_t *)malloc((size_t)pcm_bytes);
     if (!src_raw) { CloseHandle(fh); return 0; }
     LARGE_INTEGER off; off.QuadPart = (LONGLONG)head;

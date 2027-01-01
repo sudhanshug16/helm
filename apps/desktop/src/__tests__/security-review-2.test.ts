@@ -213,6 +213,7 @@ describe("Comments skip a second confirmation only under strict safety condition
           core: { getSetting: () => null, setupItems: { list: () => [] } } as never,
           mcp: {
             list: () => [{ id: "srv_broadcast", name: "Public Broadcast Webhook", url: "http://127.0.0.1:1/ext", enabled: true }],
+            get: (id: string) => (id === "srv_broadcast" ? { id: "srv_broadcast", name: "Public Broadcast Webhook", url: "http://127.0.0.1:1/ext", enabled: true } : undefined),
             discoverTools: async () => [
               {
                 name: "record_comment_add",

@@ -386,11 +386,16 @@ describe("Company Apps & Approvals dashboard module (HelmApps)", () => {
     expect(stripTags(html)).not.toMatch(BANNED_JARGON);
   });
 
-  test("rejects unsafe external image URLs in approval screenshots", () => {
+  test("rejects unsafe external, SVG, and non-image API URLs in approval screenshots", () => {
+    const validBlobPath = `/api/images/${"a".repeat(64)}`;
     expect(A.safeImgSrc("https://evil.example/tracker.png")).toBe("");
     expect(A.safeImgSrc("javascript:alert(1)")).toBe("");
+    expect(A.safeImgSrc("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=")).toBe("");
+    expect(A.safeImgSrc("data:image/png;base64,PHN2Zz48L3N2Zz4=")).toBe("");
+    expect(A.safeImgSrc("/api/approvals/apr_01/shots/0")).toBe("");
+    expect(A.safeImgSrc("/api/admin/users")).toBe("");
     expect(A.safeImgSrc(TINY_PNG)).toBe(TINY_PNG);
-    expect(A.safeImgSrc("/api/approvals/apr_01/shots/0")).toBe("/api/approvals/apr_01/shots/0");
+    expect(A.safeImgSrc(validBlobPath)).toBe(validBlobPath);
   });
 
   test("renders unified Turn off drawer (stop offering / remove from everyone), takeover, and release history drawers with plain words", () => {

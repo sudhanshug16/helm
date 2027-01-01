@@ -6,7 +6,7 @@ One Bun process per pod (and the unified `helm` CLI). It serves the canonical "U
 bun run --filter @helm/daemon dev      # or: bun packages/daemon/src/cli.ts d
 helm d --print-token                    # owner and Ardia plugin tokens (alias: helmd --print-token)
 helm hub status                         # standalone Helm Hub CLI (no daemon required)
-helm join <helm-mesh:...|url>           # pair with another pod's mesh
+helm join <helm-pair:...|url>           # pair using a one-time pairing code
 helm update [--check]                   # self-update helm / helmd from GitHub Releases
 ```
 
@@ -20,7 +20,7 @@ Plain `helm d` (or `helmd`) listens on `127.0.0.1:4242`, and, when Tailscale is 
 helmd 0.1.3 listening on http://127.0.0.1:4242 and http://100.75.158.99:4242 (tailnet)
 ```
 
-- Other pods, your phone, and browsers on your other computers reach the pod with no `HELM_HOST`, and its join code advertises `http://<tailscale-ip>:4242` (`mesh.join_info` reports `reachable: true`).
+- Other pods, your phone, and browsers on your other computers reach the pod with no `HELM_HOST`, and its pairing codes advertise `http://<tailscale-ip>:4242` (`mesh.ticket.create` reports `reachable: true`).
 - It never binds LAN or public interfaces, so port 4242 stays closed on coffee-shop Wi-Fi. Requests over the tailnet always need the owner token. Tokenless access is only for loopback.
 - The Tailscale address comes from the network interfaces (`tailscale0` on Linux, `utun*` on macOS, `Tailscale` on Windows), falling back to `tailscale ip -4`. Without Tailscale, helmd serves `127.0.0.1` only. If the Tailscale address can't be bound, helmd logs a warning and keeps serving loopback.
 - `HELM_TAILSCALE=0` turns this off. Setting `HELM_HOST` (or `--host`) binds exactly that one address instead: `127.0.0.1` for loopback-only, `0.0.0.0` for every interface (pair with `HELM_ADVERTISE_URL` if peers need a specific URL).
@@ -96,7 +96,7 @@ Daemon RPC methods:
 - Agents and tools: `run.dispatch`, `runs.get`, `tools.list`, `tools.call`
 - Browser: `browser.status`, `browser.tabs.list`, `browser.stop_all`, `browser.pairing`
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `cli.list`, `cli.register`, `cli.run`
-- Mesh: `mesh.status`, `mesh.sync`, `mesh.join_info`, `mesh.add_peer`, `mesh.remove_peer`
+- Mesh: `mesh.status`, `mesh.sync`, `mesh.ticket.create`, `mesh.ticket.status`, `mesh.ticket.cancel`, `mesh.devices.list`, `mesh.devices.remove`, `mesh.add_peer`, `mesh.remove_peer`
 - Secrets: `secrets.set`, `secrets.list`
 
 ## Architecture
@@ -111,9 +111,9 @@ Daemon RPC methods:
 
   It also includes a `MockLlmProvider` for tests.
 - **Mesh** (`src/mesh`). In standalone mode a pod needs nothing else. In mesh mode, pods heartbeat each other and pull and push HLC op-logs. There is no anchor lease: single-computer background duties (Slack Socket Mode, GitHub polling, Hub event polling) run on the online pod with the lowest id (`desk.leads()`).
-  - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. In Helm: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
+  - **Pairing, live (one-time tickets).** `mesh.ticket.create({ kind })` creates a one-time pairing code (`helm-pair:<base64url({url, ticket, podName})>`) and phone QR link (`helm://pair?code=...`) valid for 10 minutes and usable once (never carrying a long-lived token). The joining phone or computer exchanges the ticket at `POST /api/pair/exchange` for its own revocable device token (phones never receive the mesh token; computers exchange the one-time ticket for mesh access over the live exchange). `mesh.add_peer({ pairCode })` on another computer exchanges the ticket, adopts the mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. Closing the dialog cancels the ticket (`mesh.ticket.cancel`), wrong guesses are rate-limited and slowed down, and paired devices can be revoked anytime (`mesh.devices.remove`). In Helm: Settings → Computers → Add a computer / Add phone. CLI: `helm join <helm-pair:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else exchanges the ticket and writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
-  - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.
+  - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its pairing code is flagged unreachable with a hint.
 - **Browser** (`src/browser`) has these modes: `user-chrome` uses the person's own browser (Ardia, through Helm's plugin), `managed-pod` an installed Chrome or Chromium that helmd starts, `public` Blood Browser for signed-out public pages, and `auto` picks. A page Blood Browser can't show opens in Chromium, by the rule in `public-page.ts`, and the agent is told; a tab that is open never changes browsers. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in Ardia. `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
 
 ## Client contract notes

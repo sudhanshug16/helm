@@ -175,11 +175,11 @@ export function TablePart({
       return {
         column: col,
         numeric,
-        numberStyle: numeric ? detectColumnNumberStyle(col, rows, ctx.doc, ctx.studioResults) : undefined,
+        numberStyle: numeric ? detectColumnNumberStyle(col, rows, ctx.doc, ctx.studioResults, source?.currency) : undefined,
         widths: computeColumnWidths(col, rows, ctx.doc, ctx.studioResults, ctx.now),
       };
     });
-  }, [columns, rows, ctx.doc, ctx.studioResults, ctx.now]);
+  }, [columns, rows, ctx.doc, ctx.studioResults, ctx.now, source?.currency]);
 
   const sort: StudioSort | undefined = queryId
     ? (ctx.paging[queryId]?.sort ?? defaultSortForQuery(ctx.doc, queryId))
@@ -226,6 +226,7 @@ export function TablePart({
         void ctx.runAction({
           actionKey,
           label: btn.action.label,
+          targetLabel: label,
           anchor: `row:${componentId}:${rowKey}`,
           componentId,
           actionDef: btn.action,
@@ -279,6 +280,7 @@ export function TablePart({
         .runAction({
           actionKey: batchActionKey,
           label: batchAction.label,
+          targetLabel: named,
           anchor: `batch:${componentId}`,
           componentId,
           actionDef: {
@@ -417,12 +419,12 @@ export function TablePart({
     rows.length === 0
       ? "0 items"
       : source.total !== undefined
-        ? `${startRowNum.toLocaleString("en-US")}–${endRowNum.toLocaleString("en-US")} of ${source.total.toLocaleString("en-US")}`
+        ? `${startRowNum.toLocaleString()}–${endRowNum.toLocaleString()} of ${source.total.toLocaleString()}`
         : source.scanned !== undefined
-          ? `${rows.length.toLocaleString("en-US")} shown · looked at ${source.scanned.toLocaleString("en-US")}`
+          ? `${rows.length.toLocaleString()} shown · looked at ${source.scanned.toLocaleString()}`
           : pageNo > 1 || source.hasMore
-            ? `${startRowNum.toLocaleString("en-US")}–${endRowNum.toLocaleString("en-US")}${source.hasMore ? "+" : ""}`
-            : `${rows.length.toLocaleString("en-US")} ${rows.length === 1 ? "item" : "items"}`;
+            ? `${startRowNum.toLocaleString()}–${endRowNum.toLocaleString()}${source.hasMore ? "+" : ""}`
+            : `${rows.length.toLocaleString()} ${rows.length === 1 ? "item" : "items"}`;
 
   const rowTarget = rowLink ? describeLinkTarget(ctx.doc, rowLink, { apps: ctx.appNames, sites: ctx.siteNames }) : undefined;
   const batchError = ctx.getAnchorError(`batch:${componentId}`);
@@ -687,7 +689,7 @@ export function TablePart({
                                         type="button"
                                         data-row-button={appActionId({ kind: "rowButton", button: btn }) ?? btn.label}
                                         className={cx(
-                                          "btn h-6 px-2 text-xs",
+                                          "btn h-7 px-2.5 text-xs",
                                           btn.tone === "danger"
                                             ? "btn-danger"
                                             : "text-fg-2 hover:text-fg",
@@ -703,7 +705,7 @@ export function TablePart({
                                   {rowLink && (
                                     <button
                                       type="button"
-                                      className="icon-btn size-6 text-fg-3 group-hover:text-fg"
+                                      className="icon-btn size-7 text-fg-3 group-hover:text-fg"
                                       aria-label={`Open ${rowLabel}`}
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -1086,7 +1088,7 @@ export function CellLink({
   return (
     <button
       type="button"
-      className="max-w-full truncate text-left font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg"
+      className="inline-flex min-h-7 min-w-7 max-w-full items-center truncate text-left font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg"
       onClick={(e) => {
         e.stopPropagation();
         ctx.followLink(link, { row, value, ...(rowKey ? { fromRow: rowKey } : {}) });

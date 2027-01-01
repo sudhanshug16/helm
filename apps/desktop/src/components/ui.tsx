@@ -168,7 +168,7 @@ export function Segmented<T extends string>({ label, value, options, onChange, s
       return <button key={option.value} type="button" title={option.title} aria-label={option.title} aria-pressed={active}
         onClick={() => onChange(option.value)}
         className={cx("inline-flex items-center gap-1.5 rounded-md font-medium transition-colors duration-100",
-          size === "sm" ? "h-[22px] px-2 text-xs" : "h-6 px-2.5 text-sm",
+          size === "sm" ? "h-6 px-2 text-xs" : "h-7 px-2.5 text-sm",
           active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.04)_inset,0_1px_2px_rgb(0_0_0/0.25)]" : "text-fg-3 hover:text-fg-2")}>
         {option.label}
         {option.count !== undefined && <span className={cx("tnum text-2xs", active ? "text-fg-2" : "text-fg-3")}>{option.count}</span>}
@@ -763,7 +763,7 @@ export function Composer({
       }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
-      {(!compact || hint) && (
+      {hint !== null && (!compact || hint) && (
         <span className="flex min-w-0 flex-1 basis-0 items-center gap-1.5 text-2xs text-fg-3">
           {hint ?? (
             <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">

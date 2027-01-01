@@ -12,7 +12,7 @@
  * owner records left a bare directory, which other versions still respect and create.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -43,12 +43,22 @@ const OWNER = "owner";
 const successor = (token: string) => `after-${token}`;
 const errorCode = (error: unknown) => (error as NodeJS.ErrnoException).code;
 
+function writeOwnerRecord(path: string, text: string, platform: string): void {
+  if (platform === "win32") {
+    mkdirSync(`${path}.claim`, { mode: 0o700 });
+    writeFileSync(path, text, { mode: 0o600 });
+  } else {
+    symlinkSync(text, path);
+  }
+}
+
 export function updateLockPath(target: string): string {
   return join(dirname(target), `.${basename(target)}.helm-update`);
 }
 
 /** Hold the lock for `target` while `action` runs. Waits about five seconds for another live owner. */
 export async function withUpdateLock<T>(target: string, options: UpdateLockOptions, action: (dir: string) => Promise<T> | T): Promise<T> {
+  const platform = options.platform ?? process.platform;
   const dir = updateLockPath(target);
   const remove = options.remove ?? ((path: string) => rm(path, { recursive: true, force: true }));
   const me = await identify(options);
@@ -56,7 +66,7 @@ export async function withUpdateLock<T>(target: string, options: UpdateLockOptio
     try {
       mkdirSync(dir, { mode: 0o700 });
       // Without a record (a filesystem without symlinks) the lock still works; it just cannot be recovered.
-      try { symlinkSync(JSON.stringify(me), join(dir, OWNER)); } catch { /* same as an older version's lock */ }
+      try { writeOwnerRecord(join(dir, OWNER), JSON.stringify(me), platform); } catch { /* same as an older version's lock */ }
       break;
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
@@ -83,7 +93,7 @@ async function clear(dir: string, target: string, remove: (path: string) => void
   const previous = join(dir, "Helm.previous.app");
   if (existsSync(previous) && !existsSync(target)) renameSync(previous, target);
   for (const name of readdirSync(dir)) {
-    if (name !== OWNER && !name.startsWith(successor(""))) await remove(join(dir, name));
+    if (name !== OWNER && name !== `${OWNER}.claim` && !name.startsWith(successor(""))) await remove(join(dir, name));
   }
 }
 
@@ -93,6 +103,10 @@ async function identify({ platform = process.platform, run }: UpdateLockOptions)
   try {
     if (platform === "darwin") {
       owner.boot = (await run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])).trim();
+    } else if (platform === "win32") {
+      // Matches apps/mac/src/lock.blood on Windows (single-host local filesystem, PID liveness check).
+      owner.host = "";
+      owner.boot = "";
     } else {
       owner.host = token; // Matches nobody, so an unidentified machine never has its lock recovered.
       owner.boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
@@ -102,9 +116,10 @@ async function identify({ platform = process.platform, run }: UpdateLockOptions)
   return owner;
 }
 
-function readRecord(path: string): Owner | undefined {
+function readRecord(path: string, platform: string): Owner | undefined {
   try {
-    return JSON.parse(readlinkSync(path)) as Owner;
+    const raw = platform === "win32" ? readFileSync(path, "utf8") : readlinkSync(path);
+    return JSON.parse(raw) as Owner;
   } catch (error) {
     if (errorCode(error) === "ENOENT") return undefined;
     throw error;
@@ -112,27 +127,28 @@ function readRecord(path: string): Owner | undefined {
 }
 
 /** Throws when the directory disappears or a record is unreadable; both mean "do not touch". */
-function currentOwner(dir: string): Owner | Unowned {
+function currentOwner(dir: string, platform: string): Owner | Unowned {
   const stat = statSync(dir, { bigint: true });
   const newest = [stat.birthtimeMs, stat.ctimeMs, stat.mtimeMs].reduce((a, b) => (a > b ? a : b));
-  let owner: Owner | Unowned = readRecord(join(dir, OWNER)) ?? { token: `unowned-${stat.ino}-${stat.birthtimeNs}`, touchedAt: Number(newest) };
+  let owner: Owner | Unowned = readRecord(join(dir, OWNER), platform) ?? { token: `unowned-${stat.ino}-${stat.birthtimeNs}`, touchedAt: Number(newest) };
   for (;;) {
-    const next = readRecord(join(dir, successor(owner.token)));
+    const next = readRecord(join(dir, successor(owner.token)), platform);
     if (!next) return owner;
     owner = next;
   }
 }
 
 async function takeOver(dir: string, me: Owner, options: UpdateLockOptions): Promise<boolean> {
+  const platform = options.platform ?? process.platform;
   try {
-    const owner = currentOwner(dir);
+    const owner = currentOwner(dir, platform);
     if (!await abandoned(dir, owner, me, options)) return false;
     const claim = join(dir, successor(owner.token));
-    symlinkSync(JSON.stringify(me), claim);
+    writeOwnerRecord(claim, JSON.stringify(me), platform);
     // While we were checking, the lock may have been recovered, released and taken again: then our claim is not in the
     // new lock's chain, and that lock is not ours.
-    if (currentOwner(dir).token === me.token) return true;
-    unlinkSync(claim);
+    if (currentOwner(dir, platform).token === me.token) return true;
+    try { unlinkSync(claim); } catch { /* ignore */ }
   } catch { /* lost the race, or cannot tell */ }
   return false;
 }

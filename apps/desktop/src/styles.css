@@ -20,8 +20,8 @@
   --c-line: rgb(255 255 255 / 0.07);
   --c-line-2: rgb(255 255 255 / 0.12);
   --c-fg: #f3f4f6;
-  --c-fg-2: #9ba1ae;
-  --c-fg-3: #5f6675;
+  --c-fg-2: #a5acb9;
+  --c-fg-3: #838b9b;
   --c-primary: #e5e7eb;
   --c-primary-hover: #ffffff;
   --c-primary-ink: #0b0c10;
@@ -29,12 +29,12 @@
   --c-scrim: rgb(4 5 7 / 0.62);
   --c-ok: #34d399;
   --c-warn: #fbbf24;
-  --c-bad: #fb7185;
+  --c-bad: #ff8598;
   --c-info: #38bdf8;
-  --c-ok-soft: rgb(52 211 153 / 0.1);
-  --c-warn-soft: rgb(251 191 36 / 0.1);
-  --c-bad-soft: rgb(251 113 133 / 0.1);
-  --c-info-soft: rgb(56 189 248 / 0.1);
+  --c-ok-soft: rgb(52 211 153 / 0.11);
+  --c-warn-soft: rgb(251 191 36 / 0.11);
+  --c-bad-soft: rgb(255 133 152 / 0.12);
+  --c-info-soft: rgb(56 189 248 / 0.11);
   --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px -12px rgb(0 0 0 / 0.7), 0 8px 24px -8px rgb(0 0 0 / 0.5);
   --shadow-card: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 1px 2px rgb(0 0 0 / 0.3);
   --c-bubble: rgb(255 255 255 / 0.055);
@@ -60,20 +60,20 @@
   --c-line-2: rgb(15 17 22 / 0.14);
   --c-fg: #0e1015;
   --c-fg-2: #4b5160;
-  --c-fg-3: #868c99;
+  --c-fg-3: #5c6372;
   --c-primary: #15171d;
   --c-primary-hover: #000000;
   --c-primary-ink: #f5f6f8;
   --c-field: rgb(15 17 22 / 0.025);
   --c-scrim: rgb(240 241 244 / 0.6);
-  --c-ok: #059669;
-  --c-warn: #b45309;
-  --c-bad: #e11d48;
-  --c-info: #0284c7;
-  --c-ok-soft: rgb(5 150 105 / 0.09);
-  --c-warn-soft: rgb(180 83 9 / 0.09);
-  --c-bad-soft: rgb(225 29 72 / 0.08);
-  --c-info-soft: rgb(2 132 199 / 0.08);
+  --c-ok: #047857;
+  --c-warn: #92400e;
+  --c-bad: #be123c;
+  --c-info: #025e91;
+  --c-ok-soft: rgb(4 120 87 / 0.09);
+  --c-warn-soft: rgb(146 64 14 / 0.09);
+  --c-bad-soft: rgb(190 18 60 / 0.08);
+  --c-info-soft: rgb(3 105 161 / 0.09);
   --shadow-pop: 0 0 0 1px rgb(15 17 22 / 0.06), 0 24px 64px -16px rgb(15 17 22 / 0.22), 0 8px 20px -10px rgb(15 17 22 / 0.14);
   --shadow-card: 0 1px 2px rgb(15 17 22 / 0.05);
   --c-bubble: rgb(15 17 22 / 0.045);
@@ -109,7 +109,7 @@
   --c-code: #eff3f7;
   --c-fg: #192431;
   --c-fg-2: #415265;
-  --c-fg-3: #627285;
+  --c-fg-3: #576678;
 }
 
 /* Keep keyboard focus visible without a second ring or a pulsing welcome dock. */

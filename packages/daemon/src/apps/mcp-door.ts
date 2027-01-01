@@ -2,7 +2,7 @@ import type { HelmCore } from "@helm/core";
 import type { AppDoc } from "@helm/protocol";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
-import { toolUndoableHint } from "./schema-watch";
+import { toolUiMeta, toolUndoableHint } from "./schema-watch";
 import { matchAppConnections, type RuntimeMcpClient } from "./sources";
 
 export type AppMcpDoorErrorCode =
@@ -51,6 +51,8 @@ export interface CallAppMcpToolInput {
   confirmed?: boolean;
   /** True only when the action is non-code, non-destructive, undoable, and explicitly opted into `skipIfUndoable`. */
   allowUndoableSkip?: boolean;
+  /** True only for a native page-record comment (`record_comment_add`) whose UI showed the person's bound connection name. */
+  allowCommentSkip?: boolean;
   /** Pre-discovered tools for the resolved connection to avoid redundant `tools/list` round trips. */
   tools?: readonly McpToolInfo[];
   meta?: Record<string, unknown>;
@@ -144,7 +146,16 @@ export async function callAppMcpTool(
     }
   } else {
     const isUndoable = !isDestructive && toolUndoableHint(toolDef);
-    const canSkipConfirm = isReadOnly || (input.allowUndoableSkip === true && isUndoable && !isDestructive);
+    const hasServerConfirm = Boolean(toolUiMeta(toolDef)?.confirm);
+    const canSkipComment =
+      input.allowCommentSkip === true &&
+      toolDef.name === "record_comment_add" &&
+      !isDestructive &&
+      !hasServerConfirm;
+    const canSkipConfirm =
+      isReadOnly ||
+      canSkipComment ||
+      (input.allowUndoableSkip === true && isUndoable && !isDestructive && !hasServerConfirm);
     if (!canSkipConfirm && input.confirmed !== true) {
       throw new AppMcpDoorError(
         "needs_confirm",

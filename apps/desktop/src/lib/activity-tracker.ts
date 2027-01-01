@@ -39,7 +39,7 @@ export type ActivityView = Omit<UserActivityInput, "id" | "ts" | "dwellMs" | "so
 
 const SETTINGS_LABELS: Record<string, string> = {
   general: "General", habits: "Habits", memory: "Memory", quiet: "Quiet Time", permissions: "Permissions", dictation: "Dictation",
-  pods: "Pods & Mesh", hub: "Helm Hub", integrations: "Integrations", skills: "Skills", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
+  pods: "Computers", hub: "Company", integrations: "Integrations", skills: "Skills", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 
 function compact<T extends object>(obj: T): T {

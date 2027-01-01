@@ -163,7 +163,7 @@ describe("webhooks on screen", () => {
 
   test("without a Hub it says where to connect one", async () => {
     renderState({ callSystem: (async () => { throw new Error("Helm Hub is not connected"); }) as unknown as HelmState["callSystem"] });
-    expect((await open()).container.textContent).toContain("Helm Hub is not connected. Connect it in Settings");
+    expect((await open()).container.textContent).toContain("Your company isn't connected yet. Connect it in Settings › Company");
   });
 });
 

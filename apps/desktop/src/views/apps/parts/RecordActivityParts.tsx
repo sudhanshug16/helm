@@ -118,7 +118,7 @@ export function RecordHistoryPart({
         {items && <span className="text-xs text-fg-3 tnum">{items.length}</span>}
         <button
           type="button"
-          className="icon-btn ml-auto size-6"
+          className="icon-btn ml-auto size-7"
           aria-label="Refresh history"
           disabled={loading}
           onClick={() => void load()}

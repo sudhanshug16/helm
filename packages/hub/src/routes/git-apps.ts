@@ -154,8 +154,6 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
     c.set("principal", principal);
 
     const push = isPushRequest(rest, url.search.slice(1));
-    const role = effectiveAppRole(principal);
-    const user = principalUser(principal);
 
     let repoPath: string;
     let appLocks: string[] = [];
@@ -189,7 +187,13 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
     const req = c.req.raw;
     const isReceivePackPost = rest === "/git-receive-pack" && req.method === "POST";
 
-    const buildEnv = (bodyLength?: number): Record<string, string> => {
+    const buildEnv = (opts: {
+      bodyLength?: number;
+      activePrincipal?: typeof principal;
+      activeLocks?: readonly string[];
+    } = {}): Record<string, string> => {
+      const p = opts.activePrincipal ?? principal;
+      const effectiveLocks = opts.activeLocks ?? appLocks;
       const env: Record<string, string> = {
         ...gitBaseEnv(),
         GIT_PROJECT_ROOT: ctx.reposDir,
@@ -198,17 +202,17 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
         QUERY_STRING: url.search.slice(1),
         REQUEST_METHOD: req.method,
         CONTENT_TYPE: req.headers.get("content-type") ?? "",
-        REMOTE_USER: principalLabel(principal),
+        REMOTE_USER: principalLabel(p),
         REMOTE_ADDR: "127.0.0.1",
         SERVER_PROTOCOL: "HTTP/1.1",
         HELM_GIT_HOOK_BUN: process.execPath,
         HELM_GIT_HOOK_SCRIPT: gitHookScriptPath(),
         HELM_GIT_HOOK_KIND: target.kind,
-        HELM_GIT_HOOK_ROLE: role,
-        ...(target.kind === "app" && appLocks.length > 0 ? { HELM_GIT_HOOK_APP_LOCKS: JSON.stringify(appLocks) } : {}),
+        HELM_GIT_HOOK_ROLE: effectiveAppRole(p),
+        ...(target.kind === "app" && effectiveLocks.length > 0 ? { HELM_GIT_HOOK_APP_LOCKS: JSON.stringify(effectiveLocks) } : {}),
       };
-      if (bodyLength !== undefined) {
-        env.CONTENT_LENGTH = String(bodyLength);
+      if (opts.bodyLength !== undefined) {
+        env.CONTENT_LENGTH = String(opts.bodyLength);
       } else {
         const contentLength = req.headers.get("content-length");
         if (contentLength) env.CONTENT_LENGTH = contentLength;
@@ -224,20 +228,45 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
       const bodyRead = await readBoundedBody(req, APP_REPO_LIMITS.maxPushBodyBytes);
       if (!bodyRead.ok) return bodyRead.response;
 
-      // Re-verify caller is still authenticated and still authorized after reading body.
-      const stillPrincipal = ctx.auth.resolveRequest(req);
-      if (!stillPrincipal || !isEditor(stillPrincipal) || (target.kind === "setup" && !isAdmin(stillPrincipal))) {
-        return c.json({ error: target.kind === "setup" ? "Only admins can push to the company setup repository." : "Only editors or admins can push." }, 403);
-      }
-
       return withRepoLock(ctx, target.lockKey, async () => {
+        // Re-verify caller authentication, role, recall status, and app locks INSIDE the repo lock.
+        const stillPrincipal = ctx.auth.resolveRequest(req);
+        if (!stillPrincipal || !isEditor(stillPrincipal) || (target.kind === "setup" && !isAdmin(stillPrincipal))) {
+          return c.json(
+            {
+              error:
+                target.kind === "setup"
+                  ? "Only admins can push to the company setup repository."
+                  : "Only editors or admins can push.",
+            },
+            403,
+          );
+        }
+        const stillUser = principalUser(stillPrincipal);
+
         ensureHookedBareRepo(repoPath);
         if (target.kind === "app") reconcileAppRepoUnlocked(ctx, target.appId);
         else reconcileSetupRepoUnlocked(ctx);
 
+        let lockedAppLocks: readonly string[] = [];
+        if (target.kind === "app") {
+          const lockedExisting = ctx.store.getHubApp(target.appId);
+          if (lockedExisting?.recalled) {
+            return c.json(
+              { error: "This app was recalled by an admin. Bring it back explicitly before updating it." },
+              403,
+            );
+          }
+          lockedAppLocks = lockedExisting?.locks ?? [];
+        }
+
         const beforeMain = readRefOidFast(repoPath, "refs/heads/main");
         const proc = Bun.spawn(["git", "http-backend"], {
-          env: buildEnv(bodyRead.data.byteLength),
+          env: buildEnv({
+            bodyLength: bodyRead.data.byteLength,
+            activePrincipal: stillPrincipal,
+            activeLocks: lockedAppLocks,
+          }),
           stdin: bodyRead.data,
           stdout: "pipe",
           stderr: "pipe",
@@ -256,23 +285,23 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
         if (afterMain && afterMain !== beforeMain) {
           if (target.kind === "app") {
             const { indexedReleases, app: indexedApp } = reconcileAppRepoUnlocked(ctx, target.appId, {
-              authorId: user?.id ?? null,
-              authorName: user?.name ?? "Admin",
-              approvedBy: user?.email ?? "The server's admin key",
+              authorId: stillUser?.id ?? null,
+              authorName: stillUser?.name ?? "Admin",
+              approvedBy: stillUser?.email ?? "The server's admin key",
             });
             const latestNum = indexedReleases.at(-1)?.number ?? indexedApp?.release ?? 0;
             ctx.auth.audit(c, `Pushed app ${indexedApp?.name ?? target.appId} via git (r${latestNum})`, {
-              user,
+              user: stillUser,
               detail: `${target.appId} · ${afterMain.slice(0, 12)}`,
             });
           } else {
             const indexed = reconcileSetupRepoUnlocked(ctx, {
-              authorId: user?.id ?? null,
-              authorName: user?.name ?? "Admin",
+              authorId: stillUser?.id ?? null,
+              authorName: stillUser?.name ?? "Admin",
             });
             const latestNum = indexed.at(-1)?.number ?? 0;
             ctx.auth.audit(c, `Pushed company setup via git (r${latestNum})`, {
-              user,
+              user: stillUser,
               detail: afterMain.slice(0, 12),
             });
           }
@@ -287,7 +316,7 @@ export function gitAppRoutes(ctx: HubContext): Hono<HubEnv> {
     const bodyBytes =
       req.method !== "GET" && req.method !== "HEAD" ? new Uint8Array(await req.arrayBuffer()) : undefined;
     const proc = Bun.spawn(["git", "http-backend"], {
-      env: buildEnv(bodyBytes?.byteLength),
+      env: buildEnv({ bodyLength: bodyBytes?.byteLength }),
       stdin: bodyBytes,
       stdout: "pipe",
       stderr: "pipe",

@@ -129,7 +129,7 @@ describe("listeners", () => {
     expect(viaTail.body.advertiseUrl).toBe(tailUrl);
 
     // The tailnet listener never gets the tokenless loopback path.
-    const anon = await fetch(`${tailUrl}/api/rpc`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "1", method: "mesh.join_info" }) });
+    const anon = await fetch(`${tailUrl}/api/rpc`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "1", method: "mesh.ticket.create", params: { kind: "computer" } }) });
     expect(anon.status).toBe(401);
 
     // WebSockets work on the tailnet listener too (owner token).
@@ -141,7 +141,7 @@ describe("listeners", () => {
     expect(hello.kind).toBe("hello");
     ws.close();
 
-    const info = await d.rpc("mesh.join_info");
+    const info = await d.rpc("mesh.ticket.create", { kind: "computer" });
     expect(info.reachable).toBe(true);
     expect(info.advertiseUrl).toBe(tailUrl);
     expect(info.warning).toBeUndefined();
@@ -166,7 +166,7 @@ describe("listeners", () => {
     const tailUrl = `http://${ip}:${port}`;
     expect(d.daemon.listeners.map((l) => l.kind)).toEqual(["loopback"]);
     expect(d.daemon.advertisedUrl).toBe(loopUrl);
-    expect((await d.rpc("mesh.join_info")).reachable).toBe(false);
+    expect((await d.rpc("mesh.ticket.create", { kind: "computer" })).reachable).toBe(false);
 
     // Tailscale comes up after helmd booted: the background watcher picks it up.
     current = ip;
@@ -177,7 +177,7 @@ describe("listeners", () => {
     const viaTail = await health(tailUrl, { authorization: `Bearer ${OWNER_TOKEN}` });
     expect(viaTail.body.listen).toEqual([loopUrl, tailUrl]);
     expect(viaTail.body.advertiseUrl).toBe(tailUrl);
-    const info = await d.rpc("mesh.join_info");
+    const info = await d.rpc("mesh.ticket.create", { kind: "computer" });
     expect(info.reachable).toBe(true);
     expect(info.advertiseUrl).toBe(tailUrl);
     const self = d.daemon.core.listPods().pods.find((p) => p.id === d!.daemon.core.podId);
@@ -202,7 +202,7 @@ describe("listeners", () => {
     current = "203.0.113.7";
     expect(await d.daemon.refreshTailscaleListener()).toBe(false);
     expect(d.daemon.listeners.map((l) => l.kind)).toEqual(["loopback"]);
-    expect((await d.rpc("mesh.join_info")).warning).toContain("could not listen on its Tailscale address");
+    expect((await d.rpc("mesh.ticket.create", { kind: "computer" })).warning).toContain("could not listen on its Tailscale address");
   });
 
   test("auto mode keeps serving loopback when the Tailscale address can't be bound", async () => {
@@ -210,7 +210,7 @@ describe("listeners", () => {
     d = await startDaemon({ config: { host: "auto", tailscale: true }, detectTailscaleIp: async () => "203.0.113.7" });
     expect(d.daemon.listeners.map((l) => l.kind)).toEqual(["loopback"]);
     expect((await health(d.url)).status).toBe(200);
-    const info = await d.rpc("mesh.join_info");
+    const info = await d.rpc("mesh.ticket.create", { kind: "computer" });
     expect(info.reachable).toBe(false);
     expect(info.warning).toContain("could not listen on its Tailscale address");
   });
@@ -218,7 +218,7 @@ describe("listeners", () => {
   test("auto mode without Tailscale binds loopback only with a crisp hint", async () => {
     d = await startDaemon({ config: { host: "auto", tailscale: true }, detectTailscaleIp: async () => undefined });
     expect(d.daemon.listeners.map((l) => [l.kind, l.host])).toEqual([["loopback", "127.0.0.1"]]);
-    const info = await d.rpc("mesh.join_info");
+    const info = await d.rpc("mesh.ticket.create", { kind: "computer" });
     expect(info.reachable).toBe(false);
     expect(info.warning).toContain("No Tailscale address found");
   });
@@ -235,7 +235,7 @@ describe("listeners", () => {
     const port = d.daemon.port;
     expect(d.daemon.listeners).toEqual([{ kind: "explicit", host: "127.0.0.1", port, url: `http://127.0.0.1:${port}` }]);
     if (extraIp) expect(await reachable(`http://${extraIp}:${port}`)).toBe(false);
-    const info = await d.rpc("mesh.join_info");
+    const info = await d.rpc("mesh.ticket.create", { kind: "computer" });
     expect(info.reachable).toBe(false);
     expect(info.advertiseUrl).toBe(`http://127.0.0.1:${port}`);
     expect(info.warning).toContain("Unset HELM_HOST");

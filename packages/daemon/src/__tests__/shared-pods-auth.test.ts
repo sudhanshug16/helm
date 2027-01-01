@@ -106,8 +106,8 @@ describe("shared pod config (pods.json)", () => {
     expect(read().meshToken).toBe(b.daemon.config.meshToken);
     expect(statSync(file).mode & 0o777).toBe(0o600);
 
-    const info = DaemonSystemMethods["mesh.join_info"].output.parse(await a.rpc("mesh.join_info"));
-    await b.rpc("mesh.add_peer", { joinCode: info.joinCode });
+    const ticket = DaemonSystemMethods["mesh.ticket.create"].output.parse(await a.rpc("mesh.ticket.create", { kind: "computer" }));
+    await b.rpc("mesh.add_peer", { pairCode: ticket.code });
     const paired = read();
     expect(paired.meshToken).toBe(a.daemon.config.meshToken);
     expect(paired.pods).toContainEqual(expect.objectContaining({ podId: a.daemon.core.podId, name: "jalebi", baseUrl: a.url }));

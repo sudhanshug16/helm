@@ -539,7 +539,7 @@ export function AppEditor({
             type="button"
             title="Click to rename"
             onClick={() => { setNameDraft(workingDoc.name); setEditingName(true); }}
-            className="min-w-0 max-w-[200px] truncate rounded-md px-1.5 py-1 text-left text-sm font-semibold text-fg hover:bg-hover sm:max-w-[260px]"
+            className="min-w-0 max-w-[200px] min-h-7 truncate rounded-md px-1.5 py-1 text-left text-sm font-semibold text-fg hover:bg-hover sm:max-w-[260px]"
           >
             {workingDoc.name}
           </button>

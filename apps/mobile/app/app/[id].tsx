@@ -26,6 +26,7 @@ import {
   Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, useUi,
 } from "../../src/components/ui";
 import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../src/lib/drafts";
+import { ChevronDownIcon, ChevronLeftIcon, MoreIcon, PencilIcon, RefreshIcon } from "../../src/components/Icons";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
@@ -159,7 +160,40 @@ export default function AppInUseScreen() {
   // Fetch live page data whenever online & entry/doc/reloadTick changes.
   useEffect(() => {
     if (!doc || !entry || !online) return;
-    if (entry.auto) return; // auto pages load when opened
+    if (entry.auto) {
+      if (reloadTick === 0) return; // auto pages already loaded on initial open; refresh on reloadTick
+      const ticket = ++reqTicket.current;
+      setLoading(true);
+      setPageError(undefined);
+      pod
+        .appsApi()
+        .autoPage({
+          connection: entry.auto.connection,
+          resource: entry.auto.resource,
+          kind: entry.auto.kind,
+          recordId: entry.auto.recordId,
+        })
+        .then((res) => {
+          if (ticket !== reqTicket.current) return;
+          setPageData({
+            appId,
+            pageId: res.pageId,
+            docHash: "auto",
+            fetchedAt: new Date().toISOString(),
+            offline: false,
+            sources: res.sources,
+            connections: res.connections,
+            warnings: [],
+          });
+        })
+        .catch((cause: unknown) => {
+          if (ticket === reqTicket.current) setPageError(errorText(cause));
+        })
+        .finally(() => {
+          if (ticket === reqTicket.current) setLoading(false);
+        });
+      return;
+    }
     const ticket = ++reqTicket.current;
     setLoading(true);
     setPageError(undefined);
@@ -706,14 +740,14 @@ export default function AppInUseScreen() {
 
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
-      {/* Compact header: NEVER hides the app title even at 360px */}
+      {/* Compact header: NEVER hides or clips the app title even at 360–390px */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
+          gap: 4,
+          paddingHorizontal: 6,
+          paddingVertical: 6,
           borderBottomWidth: StyleSheet.hairlineWidth,
           borderBottomColor: c.line,
           backgroundColor: c.bg,
@@ -722,21 +756,21 @@ export default function AppInUseScreen() {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Back"
-          hitSlop={10}
+          hitSlop={6}
           onPress={() => {
             if (stack.length > 1) setStack((cur) => cur.slice(0, -1));
             else if (router.canGoBack()) router.back();
             else router.replace("/apps" as Href);
           }}
           style={({ pressed }) => ({
-            minWidth: 40,
-            minHeight: 40,
+            minWidth: 44,
+            minHeight: 44,
             alignItems: "center",
             justifyContent: "center",
             opacity: pressed ? 0.6 : 1,
           })}
         >
-          <Text style={{ color: c.text, fontSize: 26, fontWeight: "600", marginTop: -2 }}>‹</Text>
+          <ChevronLeftIcon size={18} color={c.text} />
         </Pressable>
 
         {doc && navigablePages.length > 1 && !entry?.auto ? (
@@ -744,13 +778,19 @@ export default function AppInUseScreen() {
             accessibilityRole="button"
             accessibilityLabel={`${appTitle} pages`}
             onPress={() => setPagesMenuOpen(true)}
-            style={({ pressed }) => ({ flex: 1, minWidth: 0, gap: 1, opacity: pressed ? 0.7 : 1 })}
+            style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center", gap: 1, opacity: pressed ? 0.7 : 1 })}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800", flexShrink: 1 }}>
+              <Text
+                accessibilityRole="header"
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.85}
+                style={{ color: c.text, fontSize: 15.5, fontWeight: "700", letterSpacing: -0.3, flexShrink: 1 }}
+              >
                 {appTitle}
               </Text>
-              <Text style={{ color: c.muted, fontSize: 12, fontWeight: "700" }}>▾</Text>
+              <ChevronDownIcon size={12} color={c.muted} />
             </View>
             {headerSubtitle ? (
               <Text numberOfLines={1} style={[s.muted, { fontSize: 12 }]}>{headerSubtitle}</Text>
@@ -758,7 +798,13 @@ export default function AppInUseScreen() {
           </Pressable>
         ) : (
           <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-            <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800" }}>
+            <Text
+              accessibilityRole="header"
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={0.85}
+              style={{ color: c.text, fontSize: 15.5, fontWeight: "700", letterSpacing: -0.3 }}
+            >
               {appTitle}
             </Text>
             {headerSubtitle ? (
@@ -781,38 +827,58 @@ export default function AppInUseScreen() {
             />
           ) : null}
           {!wholeAppSnapshotAt ? (
-            <Button
-              size="sm"
-              tone="ghost"
-              label="↻"
+            <Pressable
+              accessibilityRole="button"
               accessibilityLabel="Refresh"
-              loading={loading || refreshing}
+              accessibilityState={{ disabled: isOffline, busy: loading || refreshing }}
               disabled={isOffline}
               onPress={() => void refreshAll()}
-              style={{ paddingHorizontal: 6, minWidth: 32 }}
-            />
+              style={({ pressed }) => ({
+                minWidth: 44,
+                minHeight: 44,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: isOffline ? 0.4 : pressed ? 0.65 : 1,
+              })}
+            >
+              {loading || refreshing ? <ActivityIndicator size="small" color={c.text} /> : <RefreshIcon size={17} color={c.text} />}
+            </Pressable>
           ) : null}
           {doc ? (
-            <Button
-              size="sm"
-              label="Change"
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Change"
               onPress={() => {
                 setChangeFocus(undefined);
                 setChangePrompt(undefined);
                 setChangeOpen(true);
               }}
-              style={{ paddingHorizontal: 9 }}
-            />
+              style={({ pressed }) => ({
+                minWidth: 44,
+                minHeight: 44,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: pressed ? 0.65 : 1,
+              })}
+            >
+              <PencilIcon size={17} color={c.text} />
+            </Pressable>
           ) : null}
           {doc ? (
-            <Button
-              size="sm"
-              tone="ghost"
-              label="⋯"
+            <Pressable
+              accessibilityRole="button"
               accessibilityLabel="More options"
               onPress={() => setMoreOpen(true)}
-              style={{ paddingHorizontal: 6, minWidth: 32 }}
-            />
+              style={({ pressed }) => ({
+                minWidth: 44,
+                minHeight: 44,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: pressed ? 0.65 : 1,
+              })}
+            >
+              <MoreIcon size={18} color={c.text} />
+            </Pressable>
           ) : null}
         </View>
       </View>
@@ -963,6 +1029,17 @@ export default function AppInUseScreen() {
       {/* More options sheet */}
       <ModalSheet visible={moreOpen} onClose={() => setMoreOpen(false)} title={appTitle}>
         <ListRow
+          title="Change this app"
+          subtitle="Ask Helm to add, edit, or rearrange parts"
+          disabled={isOffline}
+          onPress={() => {
+            setMoreOpen(false);
+            setChangeFocus(undefined);
+            setChangePrompt(undefined);
+            setChangeOpen(true);
+          }}
+        />
+        <ListRow
           title="History & go back"
           subtitle="See earlier versions and go back to any of them"
           onPress={() => {
@@ -1074,6 +1151,7 @@ export default function AppInUseScreen() {
           doc={doc}
           origin={summary.origin}
           offline={isOffline}
+          loadPreview={() => pod.appsApi().sharePreview({ appId }).then((r) => r.preview)}
           onShare={(input) => pod.appsApi().share({ appId, ...input })}
           onMakeLiveFirst={() => {
             setShareOpen(false);

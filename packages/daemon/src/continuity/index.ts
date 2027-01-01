@@ -526,7 +526,7 @@ export class RunContinuity {
     const { core, computers } = this.deps;
     if (!this.runsAgents && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
       const to = thread.pinnedPodId ?? this.first(thread, true);
-      const off = `"${this.deps.podName}" runs no agents (Settings, Pods & Mesh)`;
+      const off = `"${this.deps.podName}" runs no agents (Settings › Computers)`;
       if (to === core.podId || to === NOBODY) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
       core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
       return false;
@@ -605,15 +605,15 @@ export class RunContinuity {
     const hub = this.deps.hubAccess?.();
     const hubAction = hubSupportsHarness(err.harness)
       ? hub?.connected && hub.mode === "never"
-        ? "turn on the Hub's AI accounts in Settings › Helm Hub"
+        ? "turn on your company's AI accounts in Settings › Company"
         : hub?.connected
-          ? "add an account under the Hub's AI accounts in Settings › Helm Hub"
-          : "use the Hub's AI accounts in Settings › Helm Hub"
-      : "switch models in the chat (or use the Hub's AI accounts in Settings › Helm Hub)";
+          ? "add an account under AI accounts in Settings › Company"
+          : "use your company's AI accounts in Settings › Company"
+      : "switch models in the chat (or use your company's AI accounts in Settings › Company)";
     if (pinned) {
-      return new Error(`${tool} is not signed in on ${computer}, and this chat is kept on ${computer}. Sign in to ${tool} on ${computer}, ${hubAction}, or choose another computer under "Run on" (Settings › Pods & Mesh).`);
+      return new Error(`${tool} is not signed in on ${computer}, and this chat is kept on ${computer}. Sign in to ${tool} on ${computer}, ${hubAction}, or choose another computer under "Run on" (Settings › Computers).`);
     }
-    return new Error(`${tool} is not signed in on ${computer}, and no other online computer can run it. Sign in to ${tool} on ${computer}, ${hubAction}, or bring a signed-in computer online in Settings › Pods & Mesh.`);
+    return new Error(`${tool} is not signed in on ${computer}, and no other online computer can run it. Sign in to ${tool} on ${computer}, ${hubAction}, or bring a signed-in computer online in Settings › Computers.`);
   }
 
   /* -------------------------- waiting for a computer -------------------------- */

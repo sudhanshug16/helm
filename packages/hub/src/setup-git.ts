@@ -12,9 +12,11 @@ import {
   canonicalAppDoc,
   canonicalJson,
   checkSetupItemLocks,
+  cleanAddressSecrets,
   createBlankApp,
   newStudioId,
   prettyCanonicalJson,
+  refuseAddressSecrets,
   sha256Hex,
   staticCheckApp,
 } from "@helm/protocol";
@@ -25,6 +27,7 @@ import {
   AppForbiddenError,
   AppNotFoundError,
   AppValidationError,
+  type HubAppSetupBookkeeper,
   ZERO_OID,
   appRepoPath,
   buildAppCommitMessage,
@@ -42,7 +45,7 @@ import {
   serializeAppRepoFiles,
   slugifyAppId,
 } from "./apps-git";
-import { isAdmin, type Principal } from "./auth";
+import { isAdmin, isEditor, type Principal } from "./auth";
 import { withRepoLock, type HubContext } from "./context";
 import { nowIso, type HubSetupReleaseRecord, type HubUser } from "./db";
 
@@ -176,32 +179,20 @@ function isSecretReferenceString(v: string): boolean {
 }
 
 function stripUrlSecrets(urlStr: string, stripped: string[], path: string): string {
-  try {
-    const u = new URL(urlStr);
-    let changed = false;
-    if (u.username || u.password) {
-      u.username = "";
-      u.password = "";
-      changed = true;
-      stripped.push(`${path} (URL credentials)`);
+  const cleaned = cleanAddressSecrets(urlStr);
+  if (cleaned.hadSecrets) {
+    for (const reason of cleaned.reasons) {
+      stripped.push(`${path} (${reason})`);
     }
-    for (const key of [...u.searchParams.keys()]) {
-      if (/^(?:api_?key|token|access_token|secret|password|passwd|auth|bearer|client_secret)$/i.test(key)) {
-        u.searchParams.delete(key);
-        changed = true;
-        stripped.push(`${path}?${key}`);
-      }
-    }
-    return changed ? u.toString() : urlStr;
-  } catch {
-    return urlStr;
+    return cleaned.uncleanable ? "" : cleaned.cleanedUrl;
   }
+  return urlStr;
 }
 
 function stripSecretsDeep(value: unknown, path: string, stripped: string[]): unknown {
   if (typeof value === "string") {
     if (isSecretReferenceString(value)) return value;
-    if (/^https?:\/\//i.test(value)) {
+    if (/^(?:https?|wss?):\/\//i.test(value)) {
       const cleaned = stripUrlSecrets(value, stripped, path);
       if (scanRawTextForSecrets(cleaned, path).length > 0) {
         stripped.push(path);
@@ -303,6 +294,13 @@ export function validateSetupDoc(raw: unknown): { ok: true; doc: SetupDoc } | { 
     const checkObj = (val: unknown, path: string) => {
       if (typeof val === "string") {
         if (isSecretReferenceString(val)) return;
+        if (/^(?:https?|wss?):\/\//i.test(val.trim())) {
+          const urlErr = refuseAddressSecrets(val.trim(), path);
+          if (urlErr) {
+            errors.push(urlErr);
+            return;
+          }
+        }
         for (const err of scanRawTextForSecrets(val, path)) errors.push(err);
         return;
       }
@@ -818,215 +816,260 @@ function buildSetupCommitMessage(meta: {
   return `${lines.join("\n")}\n`;
 }
 
-export async function releaseSetupLocked(
-  ctx: HubContext,
-  input: {
-    doc: unknown;
-    baseRelease?: number;
-    requestId?: string;
-    words?: string;
-    confirmRemovals?: boolean;
-    principal: Principal;
-    authorUser: HubUser | null;
-    rolledBackFrom?: number | null;
-    /** When true (HTTP editor saves), automatically preserve hidden admin-only items from previous release. */
-    preserveAdminOnlyItems?: boolean;
-  },
-): Promise<{
+function revertSetupGitRef(repoPath: string, previousOid: string | null, tagToDelete?: string): void {
+  const lines: string[] = [];
+  if (previousOid && previousOid !== ZERO_OID) {
+    lines.push(`update refs/heads/main ${previousOid}`);
+  } else {
+    lines.push("delete refs/heads/main");
+  }
+  if (tagToDelete) lines.push(`delete refs/tags/${tagToDelete}`);
+  gitRun(repoPath, ["update-ref", "--stdin"], { input: `${lines.join("\n")}\n`, allowFail: true });
+}
+
+interface ReleaseSetupInput {
+  doc?: unknown;
+  items?: SetupItem[];
+  name?: string;
+  description?: string;
+  baseRelease?: number;
+  requestId?: string;
+  words?: string;
+  confirmRemovals?: boolean;
+  principal: Principal;
+  authorUser: HubUser | null;
+  rolledBackFrom?: number | null;
+  /** When true (HTTP editor saves), automatically preserve hidden admin-only items from previous release. */
+  preserveAdminOnlyItems?: boolean;
+}
+
+interface ReleaseSetupResult {
   release: HubSetupReleaseRecord;
   doc: SetupDoc;
   diff: SetupDiff;
   merged?: boolean;
   mergedFromRelease?: number;
   replayed?: boolean;
-}> {
-  const validated = validateSetupDoc(input.doc);
-  if (!validated.ok) throw new AppValidationError(validated.errors);
+}
+
+function releaseSetupUnlocked(ctx: HubContext, input: ReleaseSetupInput): ReleaseSetupResult {
+  if (!isEditor(input.principal)) {
+    throw new AppForbiddenError("Only editors or admins can change the company setup.");
+  }
   const actorKey = input.authorUser?.id ?? "admin_key";
   const reqId = input.requestId?.trim() || undefined;
 
-  return withRepoLock(ctx, "setup", async () => {
-    if (reqId) {
-      const prev = ctx.store.getIdempotencyRecord("setup.release", actorKey, reqId);
-      if (prev) {
-        const cached = JSON.parse(prev.responseJson) as {
-          release: HubSetupReleaseRecord;
-          doc: SetupDoc;
-          diff: SetupDiff;
-          merged?: boolean;
-          mergedFromRelease?: number;
-        };
-        return { ...cached, replayed: true };
-      }
+  if (reqId) {
+    const prev = ctx.store.getIdempotencyRecord("setup.release", actorKey, reqId);
+    if (prev) {
+      const cached = JSON.parse(prev.responseJson) as Omit<ReleaseSetupResult, "replayed">;
+      return { ...cached, replayed: true };
     }
+  }
 
-    const repoPath = setupRepoPath(ctx);
-    ensureHookedBareRepo(repoPath);
-    reconcileSetupRepoUnlocked(ctx);
+  const repoPath = setupRepoPath(ctx);
+  ensureHookedBareRepo(repoPath);
+  reconcileSetupRepoUnlocked(ctx);
 
-    const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
-    const callerIsAdmin = isAdmin(input.principal);
-    const existingAdminItems = prevDoc.items.filter((i) => isAdminOnlySetupItem(i));
-    const existingAdminKeys = new Set(existingAdminItems.map((i) => setupItemKey(i)));
-
-    if (!callerIsAdmin) {
-      for (const item of validated.doc.items) {
-        if (isAdminOnlySetupItem(item) || existingAdminKeys.has(setupItemKey(item))) {
-          throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
-        }
-      }
-    }
-
-    let targetDoc = validated.doc;
-    let merged = false;
-    let mergedFromRelease: number | undefined;
-
-    if (prevMeta && !input.rolledBackFrom) {
-      if (input.baseRelease === undefined) {
-        const visiblePrev = callerIsAdmin ? prevDoc : filterSetupVisibleToEditor(prevDoc);
-        throw new SetupMergeConflictError(
-          prevMeta.number,
-          null,
-          [],
-          visiblePrev,
-          visiblePrev.items,
-          `Company setup is currently at Release ${prevMeta.number}. Include baseRelease (the version you started from) so changes are never overwritten silently.`,
-        );
-      }
-      if (input.baseRelease < 0 || input.baseRelease > prevMeta.number) {
-        throw new AppValidationError([`Invalid baseRelease ${input.baseRelease} (current release is ${prevMeta.number}).`]);
-      }
-      if (input.baseRelease !== prevMeta.number) {
-        const rawBaseDoc =
-          input.baseRelease === 0
-            ? emptySetupDoc()
-            : (() => {
-                const row = ctx.store.getHubSetupReleaseWithDoc(input.baseRelease!);
-                if (!row) throw new AppValidationError([`Setup release ${input.baseRelease} was not found.`]);
-                return canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(row.setupJson)));
-              })();
-        if (!callerIsAdmin) {
-          const baseAdminKeys = new Set(rawBaseDoc.items.filter((i) => isAdminOnlySetupItem(i)).map((i) => setupItemKey(i)));
-          for (const item of validated.doc.items) {
-            if (baseAdminKeys.has(setupItemKey(item))) {
-              throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
-            }
+  const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
+  const rawDoc =
+    input.doc !== undefined
+      ? input.doc
+      : input.items !== undefined
+        ? {
+            schemaVersion: 1,
+            name: input.name ?? prevDoc.name,
+            description: input.description ?? prevDoc.description,
+            items: input.items,
           }
-        }
-        // Editors never see admin-only items: merge in the editor-visible projection so an old base
-        // never deletes or reveals hidden admin-only items, then re-attach current admin-only items below.
-        const mergeBase = callerIsAdmin ? rawBaseDoc : filterSetupVisibleToEditor(rawBaseDoc);
-        const mergePrev = callerIsAdmin ? prevDoc : filterSetupVisibleToEditor(prevDoc);
-        const mergeRes = mergeSetupDocsThreeWay(ctx, input.baseRelease, prevMeta, mergeBase, validated.doc, mergePrev);
-        if (!mergeRes.ok) {
-          throw new SetupMergeConflictError(
-            prevMeta.number,
-            input.baseRelease,
-            mergeRes.clashes,
-            mergePrev,
-            mergeRes.mergedNonConflictingItems,
-          );
-        }
-        targetDoc = mergeRes.doc;
-        merged = true;
-        mergedFromRelease = input.baseRelease;
+        : null;
+  if (rawDoc === null) {
+    throw new AppValidationError(["Provide `items` or `doc`."]);
+  }
+  const validated = validateSetupDoc(rawDoc);
+  if (!validated.ok) throw new AppValidationError(validated.errors);
+
+  const callerIsAdmin = isAdmin(input.principal);
+  const existingAdminItems = prevDoc.items.filter((i) => isAdminOnlySetupItem(i));
+  const existingAdminKeys = new Set(existingAdminItems.map((i) => setupItemKey(i)));
+
+  if (!callerIsAdmin) {
+    for (const item of validated.doc.items) {
+      if (isAdminOnlySetupItem(item) || existingAdminKeys.has(setupItemKey(item))) {
+        throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
       }
     }
+  }
 
-    if (!callerIsAdmin && input.preserveAdminOnlyItems && existingAdminItems.length > 0) {
-      targetDoc = canonicalSetupDoc({
-        ...targetDoc,
-        items: [...targetDoc.items, ...existingAdminItems],
-      });
-    }
+  let targetDoc = validated.doc;
+  let merged = false;
+  let mergedFromRelease: number | undefined;
 
-    // Never let company setup re-activate a recalled app or distribute an app that is still waiting for approval.
-    assertSetupAppsAllowed(ctx, targetDoc);
-
-    const diff = diffSetupDocs(prevDoc, targetDoc);
-
-    if (!callerIsAdmin && diff.adminOnlyChanged) {
-      throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
-    }
-    if (!callerIsAdmin && diff.lockedChanged) {
-      throw new AppForbiddenError(
-        diff.lockedViolationReason ?? "Only admins can add, remove, or change locked fields in the company setup.",
+  if (prevMeta && !input.rolledBackFrom) {
+    if (input.baseRelease === undefined) {
+      const visiblePrev = callerIsAdmin ? prevDoc : filterSetupVisibleToEditor(prevDoc);
+      throw new SetupMergeConflictError(
+        prevMeta.number,
+        null,
+        [],
+        visiblePrev,
+        visiblePrev.items,
+        `Company setup is currently at Release ${prevMeta.number}. Include baseRelease (the version you started from) so changes are never overwritten silently.`,
       );
     }
-    if (diff.removedCount > 0 && !input.confirmRemovals && !input.rolledBackFrom) {
-      throw new SetupRemovalConfirmError(diff);
+    if (input.baseRelease < 0 || input.baseRelease > prevMeta.number) {
+      throw new AppValidationError([`Invalid baseRelease ${input.baseRelease} (current release is ${prevMeta.number}).`]);
     }
+    if (input.baseRelease !== prevMeta.number) {
+      const rawBaseDoc =
+        input.baseRelease === 0
+          ? emptySetupDoc()
+          : (() => {
+              const row = ctx.store.getHubSetupReleaseWithDoc(input.baseRelease!);
+              if (!row) throw new AppValidationError([`Setup release ${input.baseRelease} was not found.`]);
+              return canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(row.setupJson)));
+            })();
+      if (!callerIsAdmin) {
+        const baseAdminKeys = new Set(rawBaseDoc.items.filter((i) => isAdminOnlySetupItem(i)).map((i) => setupItemKey(i)));
+        for (const item of validated.doc.items) {
+          if (baseAdminKeys.has(setupItemKey(item))) {
+            throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
+          }
+        }
+      }
+      // Editors never see admin-only items: merge in the editor-visible projection so an old base
+      // never deletes or reveals hidden admin-only items, then re-attach current admin-only items below.
+      const mergeBase = callerIsAdmin ? rawBaseDoc : filterSetupVisibleToEditor(rawBaseDoc);
+      const mergePrev = callerIsAdmin ? prevDoc : filterSetupVisibleToEditor(prevDoc);
+      const mergeRes = mergeSetupDocsThreeWay(ctx, input.baseRelease, prevMeta, mergeBase, validated.doc, mergePrev);
+      if (!mergeRes.ok) {
+        throw new SetupMergeConflictError(
+          prevMeta.number,
+          input.baseRelease,
+          mergeRes.clashes,
+          mergePrev,
+          mergeRes.mergedNonConflictingItems,
+        );
+      }
+      targetDoc = mergeRes.doc;
+      merged = true;
+      mergedFromRelease = input.baseRelease;
+    }
+  }
 
-    const parentOid = readRefOidFast(repoPath, "refs/heads/main");
-    const nextNumber = (prevMeta?.number ?? 0) + 1;
-    const at = nowIso();
-    const authorId = input.authorUser?.id ?? null;
-    const authorName = input.authorUser?.name ?? "Admin";
-    const authorEmail = input.authorUser?.email ?? "admin@helm.local";
-    const words =
-      input.words?.trim() ||
-      (input.rolledBackFrom
-        ? `Rolled back company setup to release ${input.rolledBackFrom}`
-        : summarizeSetupDiffWords(diff, nextNumber));
+  if (!callerIsAdmin && input.preserveAdminOnlyItems && existingAdminItems.length > 0) {
+    targetDoc = canonicalSetupDoc({
+      ...targetDoc,
+      items: [...targetDoc.items, ...existingAdminItems],
+    });
+  }
 
-    const prevChanges = parentOid
-      ? (() => {
-          const r = gitRun(repoPath, ["show", `${parentOid}:CHANGES.md`], { allowFail: true });
-          return r.exitCode === 0 ? r.stdout : null;
-        })()
-      : null;
+  // Never let company setup re-activate a recalled app or distribute an app that is still waiting for approval.
+  assertSetupAppsAllowed(ctx, targetDoc);
 
-    const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(targetDoc, {
+  const diff = diffSetupDocs(prevDoc, targetDoc);
+
+  if (!callerIsAdmin && diff.adminOnlyChanged) {
+    throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
+  }
+  if (!callerIsAdmin && diff.lockedChanged) {
+    throw new AppForbiddenError(
+      diff.lockedViolationReason ?? "Only admins can add, remove, or change locked fields in the company setup.",
+    );
+  }
+  if (diff.removedCount > 0 && !input.confirmRemovals && !input.rolledBackFrom) {
+    throw new SetupRemovalConfirmError(diff);
+  }
+
+  const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+  const nextNumber = (prevMeta?.number ?? 0) + 1;
+  const at = nowIso();
+  const authorId = input.authorUser?.id ?? null;
+  const authorName = input.authorUser?.name ?? "Admin";
+  const authorEmail = input.authorUser?.email ?? "admin@helm.local";
+  const words =
+    input.words?.trim() ||
+    (input.rolledBackFrom
+      ? `Rolled back company setup to release ${input.rolledBackFrom}`
+      : summarizeSetupDiffWords(diff, nextNumber));
+
+  const prevChanges = parentOid
+    ? (() => {
+        const r = gitRun(repoPath, ["show", `${parentOid}:CHANGES.md`], { allowFail: true });
+        return r.exitCode === 0 ? r.stdout : null;
+      })()
+    : null;
+
+  const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(targetDoc, {
+    release: nextNumber,
+    words,
+    at,
+    previousChangesMd: prevChanges,
+  });
+
+  const tag = `r${nextNumber}`;
+  const commitSha = commitFilesFastImport(repoPath, {
+    ref: "refs/heads/main",
+    parentOid,
+    files,
+    authorName,
+    authorEmail,
+    message: buildSetupCommitMessage({
+      subject: `Setup release ${nextNumber}: ${words}`,
       release: nextNumber,
-      words,
-      at,
-      previousChangesMd: prevChanges,
-    });
-
-    const commitSha = commitFilesFastImport(repoPath, {
-      ref: "refs/heads/main",
-      parentOid,
-      files,
-      authorName,
-      authorEmail,
-      message: buildSetupCommitMessage({
-        subject: `Setup release ${nextNumber}: ${words}`,
-        release: nextNumber,
-        words,
-        authorId,
-        authorName,
-        rolledBackFrom: input.rolledBackFrom,
-      }),
-      tag: `r${nextNumber}`,
-      sealKey: getCommitSealKey(ctx),
-    });
-
-    const record = ctx.store.insertHubSetupRelease({
-      number: nextNumber,
-      commitSha,
-      hash,
       words,
       authorId,
       authorName,
-      itemCount: canonical.items.length,
-      rolledBackFrom: input.rolledBackFrom ?? null,
-      setupJson,
-      at,
-    });
-
-    syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
-
-    const result = {
-      release: record,
-      doc: canonical,
-      diff,
-      ...(merged ? { merged: true, mergedFromRelease } : {}),
-    };
-    if (reqId) {
-      ctx.store.putIdempotencyRecord("setup.release", actorKey, reqId, 200, JSON.stringify(result), at);
-    }
-    return result;
+      rolledBackFrom: input.rolledBackFrom,
+    }),
+    tag,
+    sealKey: getCommitSealKey(ctx),
+    sealScope: { kind: "setup" },
   });
+
+  let result!: ReleaseSetupResult;
+  try {
+    ctx.store.raw.transaction(() => {
+      const record = ctx.store.insertHubSetupRelease({
+        number: nextNumber,
+        commitSha,
+        hash,
+        words,
+        authorId,
+        authorName,
+        itemCount: canonical.items.length,
+        rolledBackFrom: input.rolledBackFrom ?? null,
+        setupJson,
+        at,
+      });
+
+      syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
+
+      result = {
+        release: record,
+        doc: canonical,
+        diff,
+        ...(merged ? { merged: true, mergedFromRelease } : {}),
+      };
+      if (reqId) {
+        ctx.store.putIdempotencyRecord("setup.release", actorKey, reqId, 200, JSON.stringify(result), at);
+      }
+    })();
+  } catch (err) {
+    revertSetupGitRef(repoPath, parentOid, tag);
+    throw err;
+  }
+  return result;
+}
+
+export async function releaseSetupLocked(
+  ctx: HubContext,
+  input: ReleaseSetupInput,
+): Promise<ReleaseSetupResult> {
+  if (!isEditor(input.principal)) {
+    throw new AppForbiddenError("Only editors or admins can change the company setup.");
+  }
+  return withRepoLock(ctx, "setup", async () => releaseSetupUnlocked(ctx, input));
 }
 
 function summarizeSetupDiffWords(diff: SetupDiff, releaseNumber: number): string {
@@ -1048,6 +1091,9 @@ export async function giveSetupItemLocked(
     authorUser: HubUser | null;
   },
 ): Promise<{ release: HubSetupReleaseRecord; item: SetupItem; strippedSecrets: string[]; doc: SetupDoc; replayed?: boolean }> {
+  if (!isEditor(input.principal)) {
+    throw new AppForbiddenError("Only editors or admins can change the company setup.");
+  }
   const { item: sanitized, stripped } = stripSetupItemSecrets(input.item);
   const parsed = SetupItemSchema.safeParse(sanitized);
   if (!parsed.success) {
@@ -1116,6 +1162,7 @@ export async function giveSetupItemLocked(
       previousChangesMd: prevChanges,
     });
 
+    const tag = `r${nextNumber}`;
     const commitSha = commitFilesFastImport(repoPath, {
       ref: "refs/heads/main",
       parentOid,
@@ -1129,27 +1176,36 @@ export async function giveSetupItemLocked(
         authorId,
         authorName,
       }),
-      tag: `r${nextNumber}`,
+      tag,
       sealKey: getCommitSealKey(ctx),
+      sealScope: { kind: "setup" },
     });
 
-    const record = ctx.store.insertHubSetupRelease({
-      number: nextNumber,
-      commitSha,
-      hash,
-      words,
-      authorId,
-      authorName,
-      itemCount: canonical.items.length,
-      setupJson,
-      at,
-    });
+    let result!: { release: HubSetupReleaseRecord; item: SetupItem; strippedSecrets: string[]; doc: SetupDoc };
+    try {
+      ctx.store.raw.transaction(() => {
+        const record = ctx.store.insertHubSetupRelease({
+          number: nextNumber,
+          commitSha,
+          hash,
+          words,
+          authorId,
+          authorName,
+          itemCount: canonical.items.length,
+          setupJson,
+          at,
+        });
 
-    syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
+        syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
 
-    const result = { release: record, item: parsed.data, strippedSecrets: stripped, doc: canonical };
-    if (reqId) {
-      ctx.store.putIdempotencyRecord("setup.give", actorKey, reqId, 201, JSON.stringify(result), at);
+        result = { release: record, item: parsed.data, strippedSecrets: stripped, doc: canonical };
+        if (reqId) {
+          ctx.store.putIdempotencyRecord("setup.give", actorKey, reqId, 201, JSON.stringify(result), at);
+        }
+      })();
+    } catch (err) {
+      revertSetupGitRef(repoPath, parentOid, tag);
+      throw err;
     }
     return result;
   });
@@ -1204,91 +1260,121 @@ function syncHubAppAudiencesWithSetup(ctx: HubContext, prevDoc: SetupDoc, nextDo
 }
 
 /**
- * Ensure a live app shared for `"everybody"` is part of Company Setup automatically (one truth).
- * Preserves existing `must` and `locked` rules if the app is already in Company Setup.
- * Never adds a recalled or waiting (unapproved) app to Company Setup.
- * Must be called outside any `app:<id>` repo lock so locks are never nested.
+ * Hub-internal Company Setup bookkeeper for app lifecycle mutations (share, approve,
+ * withdraw, recall, rollback).
+ *
+ * Acquires the `"setup"` repo lock (called inside `"app:<id>"` in strict `app:*` -> `setup`
+ * order), touches ONLY the single app entry for `input.hubAppId`, preserves every other
+ * item (including admin-only, locked, and `must` items) untouched, commits the setup git
+ * snapshot, and runs the caller's single SQLite transaction combining both app and setup DB
+ * writes. Any failure reverts the setup git ref and propagates — nothing is swallowed.
  */
-export async function ensureEverybodyAppInSetupLocked(
-  ctx: HubContext,
-  input: {
-    hubAppId: string;
-    name: string;
-    about?: string;
-    icon?: string;
-    principal: Principal;
-    authorUser: HubUser | null;
-  },
-): Promise<{ changed: boolean; release?: number }> {
-  const hubApp = ctx.store.getHubApp(input.hubAppId);
-  if (!hubApp || hubApp.recalled || hubApp.state !== "live") {
-    return { changed: false };
-  }
-  const { doc: current } = getCurrentSetupDoc(ctx);
-  const existing = current.items.find(
-    (i) => i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId),
-  );
-  if (
-    existing &&
-    existing.who === "everybody" &&
-    existing.label === input.name &&
-    existing.data.hubAppId === input.hubAppId
-  ) {
-    return { changed: false };
-  }
-  const item: SetupItem = {
-    kind: "app",
-    id: existing?.id ?? input.hubAppId,
-    label: input.name,
-    who: "everybody",
-    must: existing?.must ?? false,
-    locked: existing?.locked ?? [],
-    data: {
-      ...(existing?.data ?? {}),
-      hubAppId: input.hubAppId,
-      ...(input.about ? { about: input.about } : {}),
-      ...(input.icon ? { icon: input.icon } : {}),
-    },
-  };
-  const res = await giveSetupItemLocked(ctx, {
-    item,
-    words: existing ? `Updated "${input.name}" in company setup.` : `Added "${input.name}" for everybody.`,
-    principal: input.principal,
-    authorUser: input.authorUser,
-  });
-  return { changed: true, release: res.release.number };
-}
+export function createHubAppSetupBookkeeper(ctx: HubContext): HubAppSetupBookkeeper {
+  return async (input, runInTransaction) => {
+    await withRepoLock(ctx, "setup", async () => {
+      const repoPath = setupRepoPath(ctx);
+      ensureHookedBareRepo(repoPath);
+      reconcileSetupRepoUnlocked(ctx);
 
-/**
- * Remove an app from Company Setup when it is withdrawn, recalled, or changed from `"everybody"` to `"opt_in"`.
- * Must be called outside any `app:<id>` repo lock so locks are never nested.
- */
-export async function removeAppFromSetupLocked(
-  ctx: HubContext,
-  input: {
-    hubAppId: string;
-    words?: string;
-    principal: Principal;
-    authorUser: HubUser | null;
-  },
-): Promise<{ changed: boolean; release?: number }> {
-  const { release: prevMeta, doc: current } = getCurrentSetupDoc(ctx);
-  const matching = current.items.filter(
-    (i) => i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId),
-  );
-  if (matching.length === 0) return { changed: false };
-  const nextItems = current.items.filter(
-    (i) => !(i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId)),
-  );
-  const res = await releaseSetupLocked(ctx, {
-    doc: { ...current, items: nextItems },
-    ...(prevMeta ? { baseRelease: prevMeta.number } : {}),
-    words: input.words || `Removed "${matching[0]!.label}" from company setup.`,
-    confirmRemovals: true,
-    principal: input.principal,
-    authorUser: input.authorUser,
-  });
-  return { changed: true, release: res.release.number };
+      const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
+      const matchesApp = (i: SetupItem): boolean =>
+        i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId);
+
+      let nextItems: SetupItem[];
+      let words: string;
+      if (input.action === "upsert") {
+        const existing = prevDoc.items.find(matchesApp);
+        const nextData: Record<string, unknown> = { ...(existing?.data ?? {}), hubAppId: input.hubAppId };
+        if (input.about) nextData.about = input.about;
+        else delete nextData.about;
+        if (input.icon) nextData.icon = input.icon;
+        else delete nextData.icon;
+
+        const nextItem: SetupItem = {
+          kind: "app",
+          id: existing?.id ?? input.hubAppId,
+          label: input.name,
+          who: "everybody",
+          must: existing?.must ?? false,
+          locked: existing?.locked ?? [],
+          data: nextData,
+        };
+        if (existing && canonicalJson(existing) === canonicalJson(nextItem)) {
+          runInTransaction(() => {});
+          return;
+        }
+        nextItems = [...prevDoc.items.filter((i) => !matchesApp(i)), nextItem];
+        words = input.words?.trim() || (existing ? `Updated "${input.name}" in company setup.` : `Added "${input.name}" for everybody.`);
+      } else {
+        const matching = prevDoc.items.filter(matchesApp);
+        if (matching.length === 0) {
+          runInTransaction(() => {});
+          return;
+        }
+        nextItems = prevDoc.items.filter((i) => !matchesApp(i));
+        words = input.words?.trim() || `Removed "${matching[0]!.label}" from company setup.`;
+      }
+
+      const nextDoc = canonicalSetupDoc({ ...prevDoc, items: nextItems });
+      const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+      const nextNumber = (prevMeta?.number ?? 0) + 1;
+      const at = nowIso();
+      const authorId = input.authorUser?.id ?? null;
+      const authorName = input.authorUser?.name ?? "Helm Hub";
+      const authorEmail = input.authorUser?.email ?? "hub@helm.local";
+      const prevChanges = parentOid
+        ? (() => {
+            const r = gitRun(repoPath, ["show", `${parentOid}:CHANGES.md`], { allowFail: true });
+            return r.exitCode === 0 ? r.stdout : null;
+          })()
+        : null;
+
+      const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(nextDoc, {
+        release: nextNumber,
+        words,
+        at,
+        previousChangesMd: prevChanges,
+      });
+
+      const tag = `r${nextNumber}`;
+      const commitSha = commitFilesFastImport(repoPath, {
+        ref: "refs/heads/main",
+        parentOid,
+        files,
+        authorName,
+        authorEmail,
+        message: buildSetupCommitMessage({
+          subject: `Setup release ${nextNumber}: ${words}`,
+          release: nextNumber,
+          words,
+          authorId,
+          authorName,
+        }),
+        tag,
+        sealKey: getCommitSealKey(ctx),
+        sealScope: { kind: "setup" },
+      });
+
+      try {
+        runInTransaction(() => {
+          ctx.store.insertHubSetupRelease({
+            number: nextNumber,
+            commitSha,
+            hash,
+            words,
+            authorId,
+            authorName,
+            itemCount: canonical.items.length,
+            setupJson,
+            at,
+          });
+        });
+      } catch (err) {
+        revertSetupGitRef(repoPath, parentOid, tag);
+        throw err;
+      }
+    });
+  };
 }
 
 /** One-click rollback to any prior release (commits a new fast-forward release restoring that snapshot). */
@@ -1302,19 +1388,28 @@ export async function rollbackSetupLocked(
     authorUser: HubUser | null;
   },
 ): Promise<{ release: HubSetupReleaseRecord; rolledBackTo: number; doc: SetupDoc; diff: SetupDiff; replayed?: boolean }> {
-  const target = ctx.store.getHubSetupReleaseWithDoc(input.targetRelease);
-  if (!target) throw new AppNotFoundError(`Company setup release ${input.targetRelease} was not found.`);
-  const targetDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(target.setupJson)));
-  const res = await releaseSetupLocked(ctx, {
-    doc: targetDoc,
-    requestId: input.requestId,
-    words: input.words?.trim() || `Rolled back company setup to release ${input.targetRelease}.`,
-    confirmRemovals: true,
-    principal: input.principal,
-    authorUser: input.authorUser,
-    rolledBackFrom: input.targetRelease,
+  if (!isEditor(input.principal)) {
+    throw new AppForbiddenError("Only editors or admins can change the company setup.");
+  }
+  return withRepoLock(ctx, "setup", async () => {
+    const repoPath = setupRepoPath(ctx);
+    ensureHookedBareRepo(repoPath);
+    reconcileSetupRepoUnlocked(ctx);
+
+    const target = ctx.store.getHubSetupReleaseWithDoc(input.targetRelease);
+    if (!target) throw new AppNotFoundError(`Company setup release ${input.targetRelease} was not found.`);
+    const targetDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(target.setupJson)));
+    const res = releaseSetupUnlocked(ctx, {
+      doc: targetDoc,
+      requestId: input.requestId,
+      words: input.words?.trim() || `Rolled back company setup to release ${input.targetRelease}.`,
+      confirmRemovals: true,
+      principal: input.principal,
+      authorUser: input.authorUser,
+      rolledBackFrom: input.targetRelease,
+    });
+    return { ...res, rolledBackTo: input.targetRelease };
   });
-  return { ...res, rolledBackTo: input.targetRelease };
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,7 +1464,7 @@ export function reconcileSetupRepoUnlocked(
       ctx.log(`reconcile skipped invalid setup commit ${commitSha}: ${inspected.errors.join("; ")}`);
       continue;
     }
-    const meta = parseCommitMetadata(repoPath, commitSha, sealKey);
+    const meta = parseCommitMetadata(repoPath, commitSha, sealKey, { kind: "setup" });
     const trustedTrailers = !fallbackActor && meta.sealed ? meta.trailers : { subject: meta.subject };
     const taggedNum = !fallbackActor ? tagMap.get(commitSha) : undefined;
     const number = taggedNum ?? Math.max(nextNum + 1, trustedTrailers.release ?? 0);
@@ -1687,6 +1782,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
               }),
               tag: "r1",
               sealKey: getCommitSealKey(ctx),
+              sealScope: { kind: "app", appId: hubAppId },
             });
             ctx.store.raw.transaction(() => {
               ctx.store.upsertHubApp({
@@ -1816,6 +1912,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
     }),
     tag: "r1",
     sealKey: getCommitSealKey(ctx),
+    sealScope: { kind: "setup" },
   });
   ctx.store.insertHubSetupRelease({
     number: 1,

@@ -5,7 +5,7 @@ import {
   PendingId, PROJECT_COLORS, type Project, type ProjectId, type RpcInput, type Task, type TaskPriority, type TaskStatus,
 } from "@helm/protocol";
 import {
-  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, Screen, SectionHeader, SegmentedControl,
+  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, OfflineBanner, Screen, SectionHeader, SegmentedControl,
   StatusDot, useUi,
 } from "../../src/components/ui";
 import { DictationStrip, MicButton, PRIORITY_TONE, TaskCard, useInlineDictation } from "../../src/components/TaskPrimitives";
@@ -46,7 +46,9 @@ export default function Board() {
   const [result, setResult] = useState<{ key: string; revision: number; items: Task[]; counts: Partial<Record<TaskStatus, number>> }>();
   const [projects, setProjects] = useState<Project[]>(() => pod.cached("projects.list", {})?.projects ?? []);
   const [refreshing, setRefreshing] = useState(false);
+  const [retryingConnection, setRetryingConnection] = useState(false);
   const [reload, setReload] = useState(0);
+  const activeComputerName = pods.find((saved) => saved.url === connection.url)?.name || "Your computer";
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
   const generation = useRef(0);
 
@@ -119,7 +121,7 @@ export default function Board() {
       const created = await pod.quickAdd({ id, title, priority, ...(projectId && { projectId }) }, { dispatch: dispatchNow });
       pendingTask.clear(id);
       setDraft("");
-      if (!created) setFeedback({ text: "Queued — it will be sent when the pod reconnects" });
+      if (!created) setFeedback({ text: "Queued — it will be sent when your computer reconnects" });
       else if (created.dispatchError) setFeedback({ text: `${created.task.key} created, but dispatch failed: ${created.dispatchError}`, error: true });
       else setFeedback({ text: created.dispatched ? `${created.task.key} created and dispatched to an agent` : `${created.task.key} added to the backlog` });
       if (created) setReload((count) => count + 1);
@@ -164,6 +166,19 @@ export default function Board() {
       onRefresh={live ? () => void onRefresh() : undefined}
       rightAction={<Button label="+ Project" size="sm" disabled={!live} onPress={() => setProjectSheet(true)} />}
     >
+      {!live ? (
+        <OfflineBanner
+          computerName={activeComputerName}
+          whatWorks="You can read saved tasks and add new ones below — they'll send as soon as your computer reconnects. Saved chats stay available too."
+          onRetry={() => {
+            setRetryingConnection(true);
+            void pod.refreshHealth().then(() => load()).finally(() => setRetryingConnection(false));
+          }}
+          retrying={retryingConnection}
+          showSavedChats
+          showSwitchComputer
+        />
+      ) : null}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingRight: 8 }} style={{ marginHorizontal: -2 }}>
         <Chip label="All" selected={filter === "all"} onPress={() => setFilter("all")} />
         <Chip label="Global" selected={filter === "global"} onPress={() => setFilter("global")} />

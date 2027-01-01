@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, KeyRound, Plus } from "lucide-react";
-import type { DaemonSystemOutput, HubInviteLink } from "@helm/protocol";
+import { toPlainError, type DaemonSystemOutput, type HubInviteLink } from "@helm/protocol";
 import { formatDate } from "../lib/automations";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText } from "../store/useHelmStore";
@@ -13,7 +13,7 @@ export type HubAccount = DaemonSystemOutput<"hub.account">;
 const inUse = (device: HubAccount["devices"][number]): boolean => device.kind !== "cloud" && !!device.lastUsedAt && Date.now() - Date.parse(device.lastUsedAt) < 7 * 86_400_000;
 
 /** Settings → Helm Hub: the person's devices, a link for another one, and what was done to their account. */
-export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; initial?: HubAccount }) {
+export function HubAccountPanel({ api, initial, serverDown = false }: { api: HubAutomationsApi; initial?: HubAccount; serverDown?: boolean }) {
   const [account, setAccount] = useState<HubAccount | undefined>(initial);
   const [invite, setInvite] = useState<HubInviteLink>();
   const [confirming, setConfirming] = useState<string>();
@@ -29,14 +29,15 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
       setError(errorText(reason));
     }
   }, [api]);
-  useEffect(() => { if (!initial) void load(); }, [initial, load]);
+  useEffect(() => { if (!initial && !serverDown) void load(); }, [initial, load, serverDown]);
   useEffect(() => {
     if (!invite) return;
     const timer = setTimeout(() => setInvite(undefined), Math.max(0, Date.parse(invite.expiresAt) - Date.now()));
     return () => clearTimeout(timer);
   }, [invite]);
 
-  return <Panel title="Your devices" icon={KeyRound} actions={<button type="button" className="btn h-7 px-2.5 text-xs" disabled={inviting.busy}
+  return <Panel title="Your devices" icon={KeyRound} actions={<button type="button" className="btn h-7 px-2.5 text-xs" disabled={inviting.busy || serverDown}
+    title={serverDown ? "Needs your company's server" : undefined}
     onClick={() => void inviting.run(async () => {
       try { setInvite(await api.hubInviteDevice()); } catch (reason) { return setError(errorText(reason)); }
       await load();
@@ -55,8 +56,18 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
           </div>
         </div>
       </div>}
-      {error && <p role="alert" className="text-xs text-bad selectable">{error}</p>}
-      {!account && !error && <div className="grid h-12 place-items-center"><Spinner /></div>}
+      {!serverDown && error && (() => {
+        const plain = toPlainError(error, { isHub: true });
+        return <div role="alert" className="flex flex-col gap-1 text-xs">
+          <p className={plain.kind === "server_away" || plain.kind === "too_slow" ? "text-warn selectable" : "text-bad selectable"}>{plain.message}</p>
+          {plain.details && <details className="text-2xs text-fg-3">
+            <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+            <p className="mt-1 break-all font-mono text-fg-3 selectable">{plain.details}</p>
+          </details>}
+        </div>;
+      })()}
+      {!account && serverDown && <p className="text-xs text-fg-3">Adding or signing out devices will be available again once the connection returns.</p>}
+      {!account && !error && !serverDown && <div className="grid h-12 place-items-center"><Spinner /></div>}
       {account && <ul className="flex flex-col rounded-lg border border-line">
         {account.devices.map((device) => <li key={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-2 last:border-0">
           <div className="min-w-0 flex-1">
@@ -65,15 +76,15 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
             <p className="text-2xs text-fg-3">{device.lastUsedAt ? `Last used ${formatDate(device.lastUsedAt)}` : "Never used"}</p>
           </div>
           {confirming === device.id
-            ? <button type="button" className="btn h-7 px-2.5 text-xs text-bad" disabled={signingOut.busy}
+            ? <button type="button" className="btn h-7 px-2.5 text-xs text-bad" disabled={signingOut.busy || serverDown}
                 onClick={() => void signingOut.run(async () => { await api.hubSignOutDevice(device.id); setConfirming(undefined); await load(); })}>
                 {signingOut.busy && <Spinner size={12} />} Sign out for good</button>
-            : <button type="button" className="btn h-7 px-2.5 text-xs" aria-label={`Sign out ${device.label}`} onClick={() => setConfirming(device.id)}>Sign out</button>}
+            : <button type="button" className="btn h-7 px-2.5 text-xs" disabled={serverDown} title={serverDown ? "Needs your company's server" : undefined} aria-label={`Sign out ${device.label}`} onClick={() => setConfirming(device.id)}>Sign out</button>}
           {confirming === device.id && inUse(device) && <p role="alert" className="basis-full text-xs text-warn">This computer is still active. Everything signed in with it stops, including Claude Code, Codex and <span className="font-mono">helm hub</span> in a terminal. To keep a computer that uses it, add that computer with a link of its own first.</p>}
         </li>)}
       </ul>}
       {!!account?.log.length && <details>
-        <summary className="cursor-pointer text-xs text-fg-2">What was done to your account</summary>
+        <summary className="inline-flex min-h-7 cursor-pointer items-center text-xs text-fg-2">What was done to your account</summary>
         <ul className="mt-2 flex flex-col gap-1.5">
           {account.log.map((entry) => <li key={entry.seq} className="text-xs text-fg-2">
             <span className="text-fg-3 tnum">{formatDate(entry.at)}</span> · {entry.actor}: <span className="text-fg">{entry.action}</span>{entry.detail && ` (${entry.detail})`}

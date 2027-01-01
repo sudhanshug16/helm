@@ -5,7 +5,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { DiagnosticIssue, Matter, MatterDetail } from "@helm/protocol";
 import {
-  BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, SectionHeader,
+  BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, OfflineBanner, SectionHeader,
   StatusDot, useUi,
 } from "../src/components/ui";
 import { errorText, useHelm, useToday } from "../src/lib/helm";
@@ -46,7 +46,7 @@ function MatterCard({ matter, onPress }: { matter: Matter; onPress: () => void }
 export default function MemoryScreen() {
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod, refresh: tick } = useHelm("memory");
+  const { connection, pod, pods, refresh: tick } = useHelm("memory");
   useToday();
   const online = connection.state === "online";
 
@@ -157,7 +157,18 @@ export default function MemoryScreen() {
           keyboardShouldPersistTaps="handled" contentContainerStyle={s.page}
           refreshControl={online ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} /> : undefined}
         >
-          {!connection.url ? <ConnectPodCard /> : !online ? <Banner tone="gold" title="Pod offline" body="Memory lives on your pod. It loads when the pod reconnects." /> : null}
+          {!connection.url ? <ConnectPodCard /> : !online ? (
+            <OfflineBanner
+              computerName={pods.find((saved) => saved.url === connection.url)?.name}
+              whatWorks="Memory lives on your computer and loads when it reconnects. Your saved chats remain readable on this phone."
+              onRetry={() => {
+                setRefreshing(true);
+                void pod.refreshHealth().then(() => load()).finally(() => setRefreshing(false));
+              }}
+              retrying={refreshing}
+              showSavedChats
+            />
+          ) : null}
           {online ? (
             <>
               <View style={[s.row, { backgroundColor: c.panel, borderColor: c.line, borderWidth: 1, borderRadius: 12, paddingHorizontal: 12 }]}>

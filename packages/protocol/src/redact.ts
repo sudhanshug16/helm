@@ -1,4 +1,5 @@
 import { redactDiagText } from "./diag-log";
+import { cleanAddressesInText } from "./url-secrets";
 
 /**
  * Keys whose string values are credentials. Narrower than the diagnostic-log key
@@ -87,16 +88,6 @@ const SECRET_TEXT_PATTERNS: readonly [RegExp, string, string?][] = [
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]"],
   [/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]", "AIza"],
 
-  // URL credentials (`https://user:pass@host`)
-  [/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[redacted]@", "://"],
-
-  // Key-like URL query & fragment parameters (`?api_key=`, `&token=`, `?key=`, `#access_token=`, `&sig=`, `&session=`)
-  [
-    /([?&#][a-z0-9_.-]{0,48}(?:key|token|secret|pass(?:word|wd)?|auth|sig(?:nature)?|session|code)[ \t]{0,8}=[ \t]{0,8})[^&\s#"',})]+/gi,
-    "$1[redacted]",
-    "=",
-  ],
-
   // Key-like inline assignments in logs/JSON/prose (bounded key affix keeps matching strictly O(N))
   [
     /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)(?!\[redacted)[^\s"',}&;)]{6,}/gi,
@@ -117,6 +108,10 @@ const SECRET_TEXT_PATTERNS: readonly [RegExp, string, string?][] = [
 export function redactText(text: string): string {
   if (!text) return text;
   let out = redactPemPrivateKeys(text);
+  // Single canonical URL cleaner shared with apps, Company Setup, and MCP export.
+  if (out.includes("://")) {
+    out = cleanAddressesInText(out);
+  }
   for (const [re, replacement, hint] of SECRET_TEXT_PATTERNS) {
     if (hint && !out.includes(hint)) continue;
     out = out.replace(re, replacement);

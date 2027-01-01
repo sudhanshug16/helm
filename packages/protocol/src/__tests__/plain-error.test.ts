@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { looksTechnicalError, plainErrorMessage, toPlainError } from "../plain-error";
+import { encodePhonePairUri, parsePhonePairInput } from "../mesh";
+import { formatCompanyServerDown, looksTechnicalError, plainErrorMessage, toPlainError } from "../plain-error";
 
 describe("shared plain-English error wording", () => {
   test("translates MCP HTTP 500, JSON-RPC, SQL, and path errors into plain words with raw details separate", () => {
@@ -17,15 +18,35 @@ describe("shared plain-English error wording", () => {
     }
   });
 
-  test("translates Hub network errors without leaking ECONNREFUSED", () => {
+  test("translates company server network and 503 JSON errors into one shared message with last contact", () => {
     const res = toPlainError(
       new Error("ECONNREFUSED: Unable to connect. Is the computer able to access the url?"),
-      { subject: "your company Hub", isHub: true },
+      { isHub: true },
     );
     expect(res.kind).toBe("server_away");
-    expect(res.message).toBe("Could not reach your company Hub right now. Check your connection or try again shortly.");
+    expect(res.message).toBe("Your company's server isn't answering. Your own work goes on.");
     expect(res.message).not.toContain("ECONNREFUSED");
     expect(res.details).toContain("ECONNREFUSED");
+
+    const raw503 = 'hub GET /api/me failed (503): {"error":"Service temporarily unavailable"}';
+    expect(looksTechnicalError(raw503)).toBe(true);
+    const localTs = new Date(2027, 0, 2, 12, 4, 0).toISOString();
+    const down = toPlainError(raw503, { isHub: true, lastContactAt: localTs });
+    expect(down.kind).toBe("server_away");
+    expect(down.message).toBe("Your company's server isn't answering. Your own work goes on. Last contact 12:04.");
+    expect(down.message).not.toContain("503");
+    expect(down.message).not.toContain("{");
+    expect(down.details).toContain("hub GET /api/me failed (503)");
+    expect(formatCompanyServerDown(localTs)).toBe("Your company's server isn't answering. Your own work goes on. Last contact 12:04.");
+    expect(formatCompanyServerDown(null)).toBe("Your company's server isn't answering. Your own work goes on.");
+  });
+
+  test("encodes and parses one-time phone QR pairing links and raw codes, rejecting old helm-mesh: codes", () => {
+    const uri = encodePhonePairUri({ url: "http://100.64.0.10:4242", ticket: "pt_one_time_ticket_1234", podName: "Work Mac" });
+    expect(uri.startsWith("helm://pair?code=")).toBe(true);
+    expect(parsePhonePairInput(uri)).toEqual({ url: "http://100.64.0.10:4242", ticket: "pt_one_time_ticket_1234", podName: "Work Mac" });
+    expect(parsePhonePairInput("https://hub.example.com/join#abc")).toBeUndefined();
+    expect(parsePhonePairInput("helm-mesh:eyJ1cmwiOiJodHRwOi8vMTI3LjAuMC4xOjQyNDIifQ")).toBeUndefined();
   });
 
   test("translates disk full and filesystem errors into plain words", () => {

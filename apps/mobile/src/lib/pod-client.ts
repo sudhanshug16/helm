@@ -113,6 +113,7 @@ const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
   "apps.recordComments": 30_000,
   "apps.catalogue": 30_000,
   "apps.install": 30_000,
+  "apps.sharePreview": 30_000,
   "apps.share": 60_000,
   "apps.updateCheck": 45_000,
   "company.setup.status": 30_000,
@@ -458,9 +459,10 @@ export class PodClient {
   }
 
   /**
-   * Learns the active pod's mesh (`mesh.status` + `mesh.join_info`) and saves every peer the phone can reach,
-   * using the shared mesh token (stored in SecureStore only). Best effort: returns the number of newly saved pods,
-   * or `0` when the pod is offline, not meshed, or the calls fail.
+   * Learns the active pod's mesh (`mesh.status`) and saves every peer the phone can reach,
+   * reusing this phone's own revocable access token (stored in SecureStore only; paired device
+   * hashes replicate across the solo mesh). Best effort: returns the number of newly saved pods,
+   * or `0` when the pod is offline, not meshed, or the call fails.
    */
   syncMeshPeers(): Promise<number> {
     this.meshSync ??= this.discoverMeshPeers().catch(() => 0).finally(() => { this.meshSync = undefined; });
@@ -470,19 +472,16 @@ export class PodClient {
   private async discoverMeshPeers(): Promise<number> {
     const settings = this.settings;
     if (!settings || this.snapshot.state !== "online") return 0;
-    const [status, join] = await Promise.all([
-      this.callSystem("mesh.status", {}).catch(() => undefined),
-      this.callSystem("mesh.join_info", {}).catch(() => undefined),
-    ]);
+    const status = await this.callSystem("mesh.status", {}).catch(() => undefined);
     if (!status || this.settings?.url !== settings.url) return 0;
 
-    const meshToken = join?.meshToken?.trim();
+    const peerToken = settings.token.trim();
     const candidates = new Map<string, MeshCandidate>();
     const consider = (baseUrl: string, podId?: string, name?: string, tailscaleIp?: string) => {
       if (podId && podId === status.podId) return;
       const origin = meshPeerOrigin(baseUrl, tailscaleIp);
-      if (!origin || origin === settings.url || !meshToken) return;
-      try { podSettings(origin, meshToken); } catch { return; }
+      if (!origin || origin === settings.url || !peerToken) return;
+      try { podSettings(origin, peerToken); } catch { return; }
       const existing = candidates.get(origin);
       candidates.set(origin, { url: origin, podId: podId ?? existing?.podId, name: name ?? existing?.name });
     };
@@ -496,7 +495,7 @@ export class PodClient {
       const sameMachine = candidate.podId && this.pods.some((pod) => pod.podId === candidate.podId && pod.url !== candidate.url);
       if (saved ? !saved.discoveredViaMesh : sameMachine) continue;
       if (!saved && this.pods.length + fresh.length >= MAX_SAVED_PODS) continue;
-      await writeSecure(podTokenKey(candidate.url), meshToken!);
+      await writeSecure(podTokenKey(candidate.url), peerToken);
       if (!saved) fresh.push(candidate);
     }
     if (this.settings?.url !== settings.url) return 0;
@@ -877,6 +876,7 @@ export class PodClient {
       flagIssue: (input: DaemonSystemInput<"apps.flagIssue">, signal?: AbortSignal) => call("apps.flagIssue", input, signal),
       catalogue: (signal?: AbortSignal) => call("apps.catalogue", {}, signal),
       install: (hubAppId: DaemonSystemInput<"apps.install">["hubAppId"], signal?: AbortSignal) => call("apps.install", { hubAppId }, signal),
+      sharePreview: (input: DaemonSystemInput<"apps.sharePreview">, signal?: AbortSignal) => call("apps.sharePreview", input, signal),
       share: (input: DaemonSystemInput<"apps.share">, signal?: AbortSignal) => call("apps.share", input, signal),
       updateCheck: (input: DaemonSystemInput<"apps.updateCheck"> = {}, signal?: AbortSignal) => call("apps.updateCheck", input, signal),
       resolveConflict: (input: DaemonSystemInput<"apps.resolveConflict">, signal?: AbortSignal) => call("apps.resolveConflict", input, signal),

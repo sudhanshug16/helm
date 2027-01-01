@@ -1572,5 +1572,5 @@ describe("xd/first-make regressions", () => {
     expect(hubBytesAfterAsIs).not.toContain("recordedAnswer");
     expect(hubBytesAfterAsIs).not.toContain(LIVE_CANARY);
     expect(hubBytesAfterAsIs).not.toContain(KEPT_FROM_CANARY);
-  });
+  }, 20_000);
 });

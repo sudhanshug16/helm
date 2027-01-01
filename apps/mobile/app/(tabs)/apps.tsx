@@ -6,8 +6,9 @@ import {
   type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
-  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
+  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, OfflineBanner, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
+import { ChevronRightIcon, CloseIcon, SearchIcon } from "../../src/components/Icons";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
 import { isRealUpdateWords, shortClockTime, timeAgo } from "../../src/components/apps/types";
@@ -297,9 +298,20 @@ export default function AppsScreen() {
   const currentSchedules = (schedules ?? []).filter((item) => !isPastSchedule(item));
   const pastSchedules = (schedules ?? []).filter(isPastSchedule);
 
+  const duplicateNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of apps ?? []) {
+      const key = a.name.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
+  }, [apps]);
+
   const appRow = (app: AppSummary) => {
     const hasRealNews = Boolean(app.hasNews && (!app.news || isRealUpdateWords(app.news.words)));
     const newsSummary = app.news && isRealUpdateWords(app.news.words) ? app.news.words.trim() : undefined;
+    const hasSameName = duplicateNames.has(app.name.trim().toLowerCase());
+    const copyTag = hasSameName ? (app.origin ? "Company copy" : "Your own") : undefined;
     return (
     <Pressable
       key={app.id}
@@ -335,12 +347,12 @@ export default function AppsScreen() {
                 {hasRealNews ? <StatusDot tone="accent" size={8} /> : null}
               </View>
               {app.about ? (
-                <Text numberOfLines={1} style={s.muted}>{app.about}</Text>
+                <Text numberOfLines={1} style={s.muted}>{copyTag ? `${copyTag} · ${app.about}` : app.about}</Text>
               ) : (
-                <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text>
+                <Text style={s.muted}>{copyTag ? `${copyTag} · Updated ${timeAgo(app.updatedAt)}` : `Updated ${timeAgo(app.updatedAt)}`}</Text>
               )}
             </View>
-            <Text style={{ color: c.muted, fontSize: 22, flexShrink: 0 }}>›</Text>
+            <ChevronRightIcon size={16} color={c.muted} />
           </View>
 
           {(app.about || hasRealNews || app.conflictCount > 0) ? (
@@ -456,10 +468,16 @@ export default function AppsScreen() {
           <SegmentedControl options={TABS} value={tab} onChange={setTab} />
 
           {!online ? (
-            <Banner
-              tone="gold"
-              title={savedAt ? `You're offline · saved at ${shortClockTime(savedAt)}` : "You're offline"}
-              body="You can open saved apps to read what was loaded last. Creating or getting new apps waits until your computer reconnects."
+            <OfflineBanner
+              computerName={pods.find((saved) => saved.url === connection.url)?.name}
+              savedAt={savedAt ? shortClockTime(savedAt) : undefined}
+              whatWorks="You can open saved apps to read what was loaded last, or read your saved chats. Creating or getting new apps waits until your computer reconnects."
+              onRetry={() => {
+                setRefreshing(true);
+                void pod.refreshHealth().then(() => load(tab)).finally(() => setRefreshing(false));
+              }}
+              retrying={refreshing}
+              showSavedChats
             />
           ) : null}
 
@@ -543,9 +561,10 @@ export default function AppsScreen() {
                   borderRadius: 14,
                   paddingHorizontal: 12,
                   minHeight: 46,
+                  gap: 8,
                 }}
               >
-                <Text style={{ color: c.muted, fontSize: 16, marginRight: 8 }}>⌕</Text>
+                <SearchIcon size={16} color={c.muted} />
                 <TextInput
                   value={search}
                   onChangeText={setSearch}
@@ -554,11 +573,17 @@ export default function AppsScreen() {
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel="Search apps"
-                  style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 15, paddingVertical: 8 }}
+                  style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 15, paddingVertical: 8 }}
                 />
                 {search ? (
-                  <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setSearch("")}>
-                    <Text style={{ color: c.muted, fontSize: 15, fontWeight: "700" }}>✕</Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear search"
+                    hitSlop={6}
+                    onPress={() => setSearch("")}
+                    style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
+                  >
+                    <CloseIcon size={14} color={c.muted} />
                   </Pressable>
                 ) : null}
               </View>

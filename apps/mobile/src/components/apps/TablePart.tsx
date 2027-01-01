@@ -6,6 +6,7 @@ import {
 } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, EmptyState, ModalSheet, monoFont, useUi } from "../ui";
+import { CheckIcon, ChevronRightIcon, CloseIcon, SearchIcon } from "../Icons";
 import { PartErrorCard } from "./PartErrorCard";
 import {
   badgeToneFor, connectionForSlot, displayValue, pageHasSearchControl, present, primaryRowLabel,
@@ -69,8 +70,11 @@ export function TablePart({
   const waitingForConnection = Boolean(connMatch && connMatch.state !== "matched");
 
   // Pick which columns serve as title, subtitle, status badge, and secondary fields on each mobile card.
+  // Prefer a status/state badge column over priority or tag badges so the top-right chip reflects record state.
   const layout = useMemo(() => {
-    const badgeCol = component.columns.find((col) => col.format === "badge");
+    const badgeCol =
+      component.columns.find((col) => col.format === "badge" && /status|state/i.test(`${col.field} ${col.label}`))
+      ?? component.columns.find((col) => col.format === "badge");
     const nonBadge = component.columns.filter((col) => col !== badgeCol);
     const primary = nonBadge[0] ?? component.columns[0];
     const secondary = nonBadge[1];
@@ -134,7 +138,13 @@ export function TablePart({
 
   function renderCellInline(col: StudioColumn, row: StudioRow, emphasis: "title" | "sub" | "meta") {
     const raw = readTableCell(host.doc, col, row, sources);
-    const text = displayValue(raw, col.format);
+    const text = displayValue(raw, col.format, {
+      field: col.field,
+      label: col.label,
+      ...(col.currency ? { columnCurrency: col.currency } : {}),
+      ...(state?.currency ? { currency: state.currency } : {}),
+      row,
+    });
     if (emphasis === "title") {
       return (
         <Text
@@ -202,8 +212,8 @@ export function TablePart({
 
       {/* Inline quick search only when the page has no dedicated search/filter bar */}
       {!hasPageSearch && rows && rows.length > 6 ? (
-        <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 40 }}>
-          <Text style={{ color: c.muted, fontSize: 14, marginRight: 6 }}>⌕</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 44 }}>
+          <SearchIcon size={15} color={c.muted} />
           <TextInput
             value={quickFind}
             onChangeText={setQuickFind}
@@ -212,11 +222,17 @@ export function TablePart({
             autoCapitalize="none"
             autoCorrect={false}
             accessibilityLabel={searchA11yLabel(noun)}
-            style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 14, paddingVertical: 6 }}
+            style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 14, paddingVertical: 6 }}
           />
           {quickFind ? (
-            <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setQuickFind("")}>
-              <Text style={{ color: c.muted, fontSize: 14, fontWeight: "700" }}>✕</Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear search"
+              hitSlop={6}
+              onPress={() => setQuickFind("")}
+              style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
+            >
+              <CloseIcon size={14} color={c.muted} />
             </Pressable>
           ) : null}
         </View>
@@ -286,7 +302,7 @@ export function TablePart({
           />
         </View>
       ) : (
-        <View style={{ gap: 10, opacity: host.loading ? 0.58 : 1 }}>
+        <View style={{ gap: 8, opacity: host.loading ? 0.58 : 1 }}>
           {(visibleRows ?? []).map((row, index) => {
             const id = rowIdOf(component, row);
             const selectable = isRowSelectable(component, row);
@@ -296,10 +312,10 @@ export function TablePart({
             const rowTitle = primaryRowLabel(host.doc, component, row, sources);
 
             const mainInfo = (
-              <View style={{ flex: 1, gap: 8, minWidth: 0 }}>
+              <View style={{ flex: 1, gap: 6, minWidth: 0 }}>
                 {/* Header row: primary name + status badge + right-aligned disclosure chevron */}
                 <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                  <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
+                  <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
                     {layout.primary ? renderCellInline(layout.primary, row, "title") : null}
                     {layout.secondary ? renderCellInline(layout.secondary, row, "sub") : null}
                   </View>
@@ -307,23 +323,36 @@ export function TablePart({
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
                     {badgeText ? <Chip label={badgeText} tone={badgeToneFor(badgeRaw)} selected /> : null}
                     {component.rowLink ? (
-                      <Text style={{ color: c.muted, fontSize: 22, fontWeight: "600", marginLeft: 2 }}>›</Text>
+                      <ChevronRightIcon size={15} color={c.muted} />
                     ) : null}
                   </View>
                 </View>
 
-                {/* Secondary key-value pairs (cleanly ellipsized, never clipped mid-letter) */}
+                {/* Compact two-column key-value grid so 3–4 records fit on a phone screen */}
                 {layout.details.length > 0 ? (
-                  <View style={{ gap: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: c.line + "66" }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      columnGap: 12,
+                      rowGap: 6,
+                      paddingTop: 6,
+                      borderTopWidth: 1,
+                      borderTopColor: c.line + "66",
+                    }}
+                  >
                     {layout.details.map((col, colIdx) => {
                       const val = readTableCell(host.doc, col, row, sources);
                       if (!present(val)) return null;
                       return (
-                        <View key={col.id ?? `${col.field}-${colIdx}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                          <Text numberOfLines={2} style={{ color: c.muted, fontSize: 12, width: "34%", maxWidth: 112, flexShrink: 0 }}>
+                        <View
+                          key={col.id ?? `${col.field}-${colIdx}`}
+                          style={{ minWidth: "42%", flexGrow: 1, flexShrink: 1, gap: 1 }}
+                        >
+                          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, fontWeight: "600" }}>
                             {col.label}
                           </Text>
-                          <View style={{ flex: 1, minWidth: 0 }}>{renderCellInline(col, row, "meta")}</View>
+                          {renderCellInline(col, row, "meta")}
                         </View>
                       );
                     })}
@@ -340,36 +369,46 @@ export function TablePart({
                 style={[
                   s.panel,
                   {
-                    padding: 14,
-                    gap: 10,
+                    padding: 12,
+                    gap: 8,
+                    borderRadius: 14,
                     backgroundColor: c.panel,
                     borderColor: isSelected ? c.accent : c.line,
                   },
                 ]}
               >
-                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
                   {component.selection ? (
                     <Pressable
                       accessibilityRole="checkbox"
                       accessibilityLabel={`Select ${rowTitle}`}
                       accessibilityState={{ checked: isSelected, disabled: !selectable }}
-                      hitSlop={8}
                       disabled={!selectable || id === undefined}
                       onPress={() => id !== undefined && host.toggleSelected(cid, id)}
                       style={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: 7,
-                        borderWidth: 2,
-                        marginTop: 1,
+                        minWidth: 44,
+                        minHeight: 44,
+                        marginLeft: -10,
+                        marginTop: -8,
                         alignItems: "center",
                         justifyContent: "center",
-                        borderColor: isSelected ? c.accent : c.line,
-                        backgroundColor: isSelected ? c.accent : "transparent",
                         opacity: selectable ? 1 : 0.35,
                       }}
                     >
-                      {isSelected ? <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "900" }}>✓</Text> : null}
+                      <View
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 6,
+                          borderWidth: 2,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          borderColor: isSelected ? c.accent : c.line,
+                          backgroundColor: isSelected ? c.accent : "transparent",
+                        }}
+                      >
+                        {isSelected ? <CheckIcon size={12} color="#ffffff" /> : null}
+                      </View>
                     </Pressable>
                   ) : null}
 
