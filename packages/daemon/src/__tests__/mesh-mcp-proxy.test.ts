@@ -142,11 +142,11 @@ describe("mesh MCP relay helpers", () => {
   const pods: MeshMcpPeerAccess["pods"] = [
     { id: "pod_self", name: "laptop.local", baseUrl: "http://100.64.0.1:4242", status: "online" },
     { id: "pod_jalebi", name: "jalebi", tailscaleIp: "100.75.158.99", baseUrl: "http://100.75.158.99:4242", status: "online" },
-    { id: "pod_mba", name: "sudhanshu-mba.local", baseUrl: "http://100.64.0.9:4242", status: "online" },
+    { id: "pod_mba", name: "studio.local", baseUrl: "http://100.64.0.9:4242", status: "online" },
   ];
   const peers = [
     { baseUrl: "http://100.75.158.99:4242", podId: "pod_jalebi", podName: "jalebi", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
-    { baseUrl: "http://100.64.0.9:4242", podId: "pod_mba", podName: "sudhanshu-mba.local", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
+    { baseUrl: "http://100.64.0.9:4242", podId: "pod_mba", podName: "studio.local", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
   ];
 
   test("matchMeshPeerForHost: tailscale IP, pod name, .local, first DNS label; never loopback or self", () => {
@@ -154,7 +154,7 @@ describe("mesh MCP relay helpers", () => {
     expect(matchMeshPeerForHost("JALEBI.", pods, peers, "pod_self")?.podName).toBe("jalebi");
     expect(matchMeshPeerForHost("jalebi.skate-liberty.ts.net", pods, peers, "pod_self")).toEqual({ podId: "pod_jalebi", podName: "jalebi", baseUrl: "http://100.75.158.99:4242" });
     expect(matchMeshPeerForHost("sudhanshu-mba", pods, peers, "pod_self")?.podId).toBe("pod_mba");
-    expect(matchMeshPeerForHost("sudhanshu-mba.local", pods, peers, "pod_self")?.podId).toBe("pod_mba");
+    expect(matchMeshPeerForHost("studio.local", pods, peers, "pod_self")?.podId).toBe("pod_mba");
     expect(matchMeshPeerForHost("127.0.0.1", pods, peers, "pod_self")).toBeUndefined();
     expect(matchMeshPeerForHost("localhost", pods, peers, "pod_self")).toBeUndefined();
     expect(matchMeshPeerForHost("[::1]", pods, peers, "pod_self")).toBeUndefined();
