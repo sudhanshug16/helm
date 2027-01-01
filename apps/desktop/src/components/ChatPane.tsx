@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, PodId, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import { runOnOf, type AgentRole, type Attachment, type MessageDelivery, type MessageId, type PodBrowserTab, type PodId, type RunOn, type TaskId, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop } from "../lib/attachments";
 import { pulseCitationHighlight } from "../lib/citation-highlight";
@@ -90,6 +90,8 @@ export type ChatPaneSendOptions = {
   messageId: MessageId;
   /** The computer chosen for the chat this message starts. */
   pinnedPodId?: PodId;
+  /** Where the chat this message starts runs (`only`: waits for it; else tries it first). */
+  runOn?: RunOn;
 };
 
 /**
@@ -150,12 +152,15 @@ export function ChatPane({
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
   // An attached tab belongs to one conversation: a new one starts over.
   useEffect(() => { setChoice(undefined); }, [composerKey]);
-  const pinned = useHelmStore((state) => threadId && state.threads.find((thread) => thread.id === threadId)?.pinnedPodId);
-  const [draftPod, setDraftPod] = useState<PodId>();
-  useEffect(() => { setDraftPod(undefined); }, [composerKey]);
-  const runOn = async (podId: PodId | undefined) => {
-    if (!threadId) { setDraftPod(podId); return; }
-    const { thread } = await useHelmStore.getState().call("threads.setPod", { threadId, podId: podId ?? null });
+  const currentRunOn = useHelmStore(useShallow((state) => {
+    const thread = threadId ? state.threads.find((item) => item.id === threadId) : undefined;
+    return thread ? runOnOf(thread) : undefined;
+  }));
+  const [draftRunOn, setDraftRunOn] = useState<RunOn>();
+  useEffect(() => { setDraftRunOn(undefined); }, [composerKey]);
+  const runOn = async (next: RunOn | undefined) => {
+    if (!threadId) { setDraftRunOn(next); return; }
+    const { thread } = await useHelmStore.getState().call("threads.setPod", { threadId, podId: next?.podId ?? null, only: next?.only ?? true });
     useHelmStore.setState((state) => applyEvent(state, { type: "thread.updated", thread }));
   };
 
@@ -174,7 +179,7 @@ export function ChatPane({
     try {
       const sent = await send(content, {
         ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text, messageId,
-        ...(!threadId && draftPod && { pinnedPodId: draftPod }),
+        ...(!threadId && draftRunOn && { pinnedPodId: draftRunOn.podId, runOn: draftRunOn }),
       });
       clearSendId(draftKey, messageId);
       return sent;
@@ -247,7 +252,7 @@ export function ChatPane({
       placeholder={placeholder}
       hint={line ?? (hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined)}
       actions={<>
-        {(threadId || centeredWelcome) && <RunOnPicker value={threadId ? pinned : draftPod} onPick={runOn} disabled={archived} />}
+        {(threadId || centeredWelcome) && <RunOnPicker value={threadId ? currentRunOn : draftRunOn} onPick={runOn} disabled={archived} />}
         {role && <ModelSwitcher role={role} compact disabled={archived} />}
       </>}
       bannerStack={bannerStack}

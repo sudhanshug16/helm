@@ -222,11 +222,11 @@ describe("T3 Code save patch", () => {
 });
 
 describe("Settings → Integrations", () => {
-  test("gates T3 Code, GitHub PRs, and Recent events behind Developer Mode while keeping connectors and Hub webhooks visible", () => {
+  test("gates T3 Code and GitHub PRs behind Developer Mode while keeping connectors and Hub webhooks visible", () => {
     renderState({ callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
     const offHtml = renderToStaticMarkup(<IntegrationsSettings />);
     expect(offHtml).toContain("Event connectors");
-    expect(offHtml).toContain("Routing rules");
+    expect(offHtml).not.toContain("Routing rules");
     expect(offHtml).toContain(">Webhooks<");
     expect(offHtml).not.toContain(">T3 Code<");
     expect(offHtml).not.toContain(">GitHub PRs<");
@@ -235,9 +235,9 @@ describe("Settings → Integrations", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<IntegrationsSettings />);
     expect(html).toContain("Event connectors");
-    expect(html).toContain("Routing rules");
-    expect(html.indexOf("Routing rules")).toBeLessThan(html.indexOf(">GitHub PRs<"));
+    expect(html).not.toContain("Routing rules");
+    expect(html).not.toContain("Recent events");
+    expect(html.indexOf("Event connectors")).toBeLessThan(html.indexOf(">GitHub PRs<"));
     expect(html.indexOf(">GitHub PRs<")).toBeLessThan(html.indexOf(">T3 Code<"));
-    expect(html.indexOf(">T3 Code<")).toBeLessThan(html.indexOf("Recent events"));
   });
 });

@@ -154,6 +154,8 @@ export function pointToolStatus(tool: string): string {
     [/memory|fact|recall/, "Checking memory…"],
     [/task_(create|update|move)/, "Updating tasks…"],
     [/task/, "Looking at tasks…"],
+    [/schedule_list/, "Checking schedules…"],
+    [/schedule/, "Updating schedules…"],
     [/thread_(send|reply)|send_message|post/, "Sending a message…"],
     [/thread|message|inbox/, "Reading messages…"],
     [/bash|shell|exec|terminal|command|run/, "Running a command…"],

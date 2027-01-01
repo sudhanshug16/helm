@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import {
-  Activity, AlertTriangle, Clock, Code2, Flag, Hand, LayoutDashboard, Play, Plus, RefreshCw, Save, Search, Server, Share2, Trash2, Webhook, X, Zap,
+  Activity, AlertTriangle, Code2, Flag, LayoutDashboard, Play, Plus, RefreshCw, Save, Search, Server, Share2, Trash2, Zap,
 } from "lucide-react";
 import {
   AutomationManifestSchema, type AutomationBudget, type AutomationKind, type AutomationManifestInput, type AutomationRunRecord, type AutomationSource, type AutomationSummary,
-  type AutomationTrigger, type AutomationUiMode, type AutomationUiRenderResult,
+  type AutomationUiMode, type AutomationUiRenderResult,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
@@ -16,7 +16,7 @@ import { useDraft, useFormDraft } from "../lib/drafts";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import {
   callsByToolRows, filterAutomations, formatDate, formatDuration, formatInt, formatLogs, lintAutomationCode, AUTOMATION_TEMPLATES, nPlusOneIssueDraft, nPlusOneTone,
-  runIssueContext, runStatusLabel, runStatusTone, slugifyAutomationId, telemetrySummary, triggerLabel,
+  runIssueContext, runStatusLabel, runStatusTone, slugifyAutomationId, telemetrySummary,
   type IssueContext, type LintWarning,
 } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -87,7 +87,7 @@ function AutomationList({ automations, kind, search, setSearch, selectedId, onSe
   const visible = filterAutomations(automations ?? [], kind, search);
   const hasAny = automations?.some((item) => item.manifest.kind === kind);
   const emptyHint = kind === "ui" ? "Code-backed screens over your MCP servers, drawn by Helm or in a sandboxed frame."
-    : "Background jobs that run on webhooks, on a schedule, or when you start them.";
+    : "Background tools that run when you start them or when an agent uses them.";
   return <aside aria-label={noun.title}
     style={{ "--pane-w": `${width}px` } as CSSProperties}
     className="flex max-h-[220px] min-h-0 shrink-0 flex-col border-b border-line md:max-h-none md:w-[var(--pane-w)] md:border-r md:border-b-0">
@@ -113,18 +113,6 @@ function AutomationList({ automations, kind, search, setSearch, selectedId, onSe
 }
 
 /* ------------------------------ overview ------------------------------ */
-
-export function TriggerBadges({ triggers }: { triggers: AutomationTrigger[] }) {
-  if (!triggers.length) return <span className="text-sm text-fg-3">No triggers</span>;
-  return <ul className="flex flex-col gap-1.5">{triggers.map((trigger, index) => <li key={index} title={triggerLabel(trigger)} className="flex flex-wrap items-center gap-2 text-sm">
-    {trigger.kind === "manual" && <><Pill><Hand size={10} /> Manual</Pill><span className="text-fg-3">Run from Helm</span></>}
-    {trigger.kind === "webhook" && <><Pill tone="info"><Webhook size={10} /> Webhook</Pill>
-      <code className="font-mono text-xs text-fg">{trigger.topicPattern}</code></>}
-    {trigger.kind === "cron" && <><Pill tone="ok"><Clock size={10} /> Cron</Pill>
-      <code className="font-mono text-xs text-fg">{trigger.expression}</code>
-      {trigger.timezone && <span className="text-xs text-fg-3">{trigger.timezone}</span>}</>}
-  </li>)}</ul>;
-}
 
 function BudgetGrid({ budget }: { budget: AutomationBudget }) {
   const items: [string, ReactNode][] = [
@@ -188,13 +176,10 @@ function OverviewTab({ source, api, onRun, onFlag }: {
     onRun(run);
   }
   return <div className="flex flex-col gap-4">
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <Section title="Triggers" icon={Zap}><TriggerBadges triggers={manifest.triggers} /></Section>
-      <Section title="Required MCP servers" icon={Server}>
-        {manifest.requiredMcps.length ? <div className="flex flex-wrap gap-1.5">{manifest.requiredMcps.map((id) => <Pill key={id}><span className="font-mono">{id}</span></Pill>)}</div>
-          : <span className="text-sm text-fg-3">None</span>}
-      </Section>
-    </div>
+    <Section title="Required MCP servers" icon={Server}>
+      {manifest.requiredMcps.length ? <div className="flex flex-wrap gap-1.5">{manifest.requiredMcps.map((id) => <Pill key={id}><span className="font-mono">{id}</span></Pill>)}</div>
+        : <span className="text-sm text-fg-3">None</span>}
+    </Section>
     <details className="card group/limits">
       <summary className="flex h-10 cursor-default list-none items-center gap-2 px-4 text-sm font-semibold text-fg [&::-webkit-details-marker]:hidden">
         <Activity size={13} className="text-fg-3" />Limits<span className="ml-auto text-xs font-normal text-fg-3 group-open/limits:hidden">Calls, time and rows per run</span>
@@ -204,7 +189,7 @@ function OverviewTab({ source, api, onRun, onFlag }: {
     <Section title="Test run" icon={Play} actions={<button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={action.busy}
       onClick={() => void action.run(testRun)}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <Play size={11} />} Run test</button>}>
       <div className="flex flex-col gap-3">
-        <label className="label"><span>Input (JSON, passed as <span className="font-mono">ctx.input</span> and, for webhook triggers, as the event payload)</span>
+        <label className="label"><span>Input (JSON, passed as <span className="font-mono">ctx.input</span>)</span>
           <textarea className="field min-h-[110px] font-mono text-xs" spellCheck={false} value={payload} onChange={(e) => setPayload(e.target.value)} />
         </label>
         {error && <p role="alert" className="text-xs text-bad">{error}</p>}
@@ -274,14 +259,14 @@ function RunsTab({ runs, loading, onReload, onFlag }: { runs?: AutomationRunReco
 /* ------------------------------ code & manifest ------------------------------ */
 
 interface ManifestDraft {
-  name: string; description: string; kind: AutomationKind; uiMode: AutomationUiMode; triggers: AutomationTrigger[]; requiredMcps: string;
+  name: string; description: string; kind: AutomationKind; uiMode: AutomationUiMode; requiredMcps: string;
   maxMcpCalls: string; maxCallsPerTool: string; maxDurationMs: string; maxRowsReturned: string; blockOnNPlusOne: boolean;
   code: string; uiCode: string;
 }
 
 const draftFrom = (source: AutomationSource): ManifestDraft => ({
   name: source.manifest.name, description: source.manifest.description, kind: source.manifest.kind, uiMode: source.manifest.uiMode ?? "structured",
-  triggers: source.manifest.triggers, requiredMcps: source.manifest.requiredMcps.join(", "),
+  requiredMcps: source.manifest.requiredMcps.join(", "),
   maxMcpCalls: String(source.manifest.budget.maxMcpCalls), maxCallsPerTool: String(source.manifest.budget.maxCallsPerTool),
   maxDurationMs: String(source.manifest.budget.maxDurationMs), maxRowsReturned: String(source.manifest.budget.maxRowsReturned),
   blockOnNPlusOne: source.manifest.budget.blockOnNPlusOne, code: source.code, uiCode: source.uiCode ?? "",
@@ -294,7 +279,6 @@ export function sourceFromDraft(source: AutomationSource, draft: ManifestDraft):
     name: draft.name, description: draft.description, kind: draft.kind,
     uiMode: draft.kind === "ui" ? draft.uiMode : undefined,
     ...(draft.kind === "ui" && draft.uiMode === "sandbox" ? { uiEntryFile: source.manifest.uiEntryFile ?? "ui.html" } : {}),
-    triggers: draft.triggers,
     requiredMcps: draft.requiredMcps.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean),
     budget: {
       maxMcpCalls: Number(draft.maxMcpCalls), maxCallsPerTool: Number(draft.maxCallsPerTool),
@@ -324,33 +308,6 @@ function CodeArea({ label, value, onChange, readOnly }: { label: string; value: 
     <div className="flex items-center gap-2"><span className="text-xs font-medium text-fg-2">{label}</span><span className="text-2xs text-fg-3 tnum">{lines} lines</span></div>
     <textarea aria-label={label} className="field min-h-[360px] resize-y font-mono text-xs leading-5 whitespace-pre" spellCheck={false} wrap="off"
       readOnly={readOnly} value={value} onChange={(e) => onChange(e.target.value)} onKeyDown={onKeyDown} />
-  </div>;
-}
-
-function TriggerEditor({ triggers, onChange, disabled }: { triggers: AutomationTrigger[]; onChange: (value: AutomationTrigger[]) => void; disabled?: boolean }) {
-  const set = (index: number, trigger: AutomationTrigger) => onChange(triggers.map((item, i) => i === index ? trigger : item));
-  return <div className="flex flex-col gap-2">
-    {triggers.map((trigger, index) => <div key={index} className="flex flex-wrap items-center gap-2">
-      <select className="field h-7 w-[120px] text-sm" aria-label="Trigger kind" disabled={disabled} value={trigger.kind} onChange={(e) => {
-        const kind = e.target.value as AutomationTrigger["kind"];
-        set(index, kind === "webhook" ? { kind, topicPattern: "service.event.*" } : kind === "cron" ? { kind, expression: "0 9 * * 1-5" } : { kind: "manual" });
-      }}>
-        <option value="manual">Manual</option><option value="webhook">Webhook</option><option value="cron">Cron</option>
-      </select>
-      {trigger.kind === "webhook" && <>
-        <input className="field h-7 min-w-[160px] flex-1 font-mono text-xs" aria-label="Topic pattern" disabled={disabled} value={trigger.topicPattern}
-          placeholder="noscrubs.scrubber.*" onChange={(e) => set(index, { ...trigger, topicPattern: e.target.value })} />
-      </>}
-      {trigger.kind === "cron" && <>
-        <input className="field h-7 min-w-[140px] flex-1 font-mono text-xs" aria-label="Cron expression" disabled={disabled} value={trigger.expression}
-          onChange={(e) => set(index, { ...trigger, expression: e.target.value })} />
-        <input className="field h-7 w-[150px] text-xs" aria-label="Timezone" disabled={disabled} value={trigger.timezone ?? ""} placeholder="Local timezone"
-          onChange={(e) => set(index, { ...trigger, timezone: e.target.value.trim() || undefined })} />
-      </>}
-      <button type="button" className="icon-btn size-7" aria-label="Remove trigger" disabled={disabled} onClick={() => onChange(triggers.filter((_, i) => i !== index))}><X size={13} /></button>
-    </div>)}
-    <button type="button" className="btn btn-ghost h-7 self-start px-2 text-xs" disabled={disabled} onClick={() => onChange([...triggers, { kind: "manual" }])}>
-      <Plus size={12} /> Add trigger</button>
   </div>;
 }
 
@@ -405,8 +362,6 @@ function CodeTab({ source, api, onSaved }: { source: AutomationSource; api: HubA
           <label className="label">UI mode<select className="field h-7 text-sm" disabled={readOnly || draft.kind !== "ui"} value={draft.uiMode} onChange={(e) => update({ uiMode: e.target.value as AutomationUiMode })}>
             <option value="structured">Structured</option><option value="sandbox">Sandbox</option></select></label>
         </div>
-        <div className="flex flex-col gap-1.5"><span className="text-xs font-medium text-fg-2">Triggers</span>
-          <TriggerEditor triggers={draft.triggers} disabled={readOnly} onChange={(triggers) => update({ triggers })} /></div>
         <label className="label">Required MCP servers<input className="field h-7 font-mono text-xs" disabled={readOnly} value={draft.requiredMcps} placeholder="backend, slack"
           onChange={(e) => update({ requiredMcps: e.target.value })} /></label>
         <p className="section-title mt-1">Budget</p>

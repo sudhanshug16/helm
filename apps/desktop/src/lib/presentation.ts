@@ -146,6 +146,36 @@ export function shortTime(value?: string, now = Date.now()) {
   return sameDay ? formatTime(date) : formatDay(date);
 }
 
+/** The local IANA time zone of this browser / app, if available. */
+export function localTimezone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Next-run time in plain words: "Mon 4 January, 9:00". */
+export function formatScheduleTime(value?: string, timeZone?: string): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const build = (tz?: string) => new Intl.DateTimeFormat("en-GB", {
+    weekday: "short", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", hourCycle: "h23",
+    ...(tz ? { timeZone: tz } : {}),
+  });
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = build(timeZone).formatToParts(date);
+  } catch {
+    parts = build().formatToParts(date);
+  }
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+  const hour = String(Number(get("hour")));
+  const minute = get("minute").padStart(2, "0");
+  return `${get("weekday")} ${get("day")} ${get("month")}, ${hour}:${minute}`;
+}
+
 /* ------------------------------ mesh sync ------------------------------ */
 
 const opsFormat = new Intl.NumberFormat("en-US");

@@ -1,10 +1,11 @@
-import { isTerminalRunStatus, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
+import { isTerminalRunStatus, NOBODY, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
 import type { HelmState } from "../store/useHelmStore";
 import { podMachineLabel, type PodLabelState } from "./pod-config";
 
-/** The computers in the owner's order: the ones it names, then the rest by id, as `pickPod` goes through them. */
-export function computerOrder(placement: RunPlacement, podIds: readonly PodId[]): RunPlacement["order"] {
-  return [...new Set([...placement.order, "here" as const, ...[...podIds].sort()])];
+/** The computers in the owner's order: the ones it names, then always-on ones, then the rest by id, as `pickPod` goes through them. */
+export function computerOrder(placement: RunPlacement, podIds: readonly PodId[], alwaysOn: readonly string[] = []): RunPlacement["order"] {
+  const unlisted = [...podIds].sort((a, b) => Number(alwaysOn.includes(b)) - Number(alwaysOn.includes(a)) || a.localeCompare(b));
+  return [...new Set([...placement.order, "here" as const, ...unlisted])];
 }
 
 /** `order` with `item` one place up or down among the `shown` ones. Computers this pod does not know keep their place. */
@@ -17,14 +18,15 @@ export function moveComputer(order: RunPlacement["order"], shown: readonly strin
   return [...rest.slice(0, at), moving, ...rest.slice(at)];
 }
 
-/** Nobody reaches this computer now. One the list does not name was not heard for long. */
+/** Nobody reaches this computer now. One the list does not name was not heard for long. NOBODY is never a computer. */
 export const podAway = (state: Pick<HelmState, "computers" | "connectedPodId">, podId: string): boolean =>
-  podId !== state.connectedPodId && state.computers.length > 0 && !state.computers.some((computer) => computer.podId === podId && computer.online);
+  podId !== NOBODY && podId !== state.connectedPodId && state.computers.length > 0 && !state.computers.some((computer) => computer.podId === podId && computer.online);
 
 /** Why nothing happens in this run now, when that is about computers. */
 export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;
   if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Waiting for Helm Hub…", why: "While it does not answer, another computer may have gone on with this." };
+  if (run.podId === NOBODY) return { checking: false, text: "Waits for a computer that can do this", why: "No computer that can run this is online yet." };
   if (!podAway(state, run.podId)) return undefined;
   const { label } = podMachineLabel(run.podId, state)!;
   const text = `Waiting for ${label}`;
@@ -36,8 +38,8 @@ export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" |
 /** A live run that went on elsewhere and has not said anything there yet. After that, the transcript itself shows where it moved. */
 export function freshMove(run: AgentRun, messages: readonly ThreadMessage[], movedRuns: Record<string, string>): { from: string; to: string; back: boolean } | undefined {
   // One that waits for its computer did not go on yet.
-  if (run.epoch === 1 || isTerminalRunStatus(run.status) || (run.stays && run.status === "queued")) return undefined;
-  const parts = messages.filter((message) => message.runId === run.id && message.authorType === "agent" && message.podId);
+  if (run.epoch === 1 || run.podId === NOBODY || isTerminalRunStatus(run.status) || (run.stays && run.status === "queued")) return undefined;
+  const parts = messages.filter((message) => message.runId === run.id && message.authorType === "agent" && message.podId && message.podId !== NOBODY);
   const from = parts.length ? parts.at(-1)!.podId : movedRuns[run.id];
-  return from && from !== run.podId ? { from, to: run.podId, back: parts.some((message) => message.podId === run.podId) } : undefined;
+  return from && from !== NOBODY && from !== run.podId ? { from, to: run.podId, back: parts.some((message) => message.podId === run.podId) } : undefined;
 }

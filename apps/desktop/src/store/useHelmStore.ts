@@ -3,10 +3,10 @@ import { isBrowserTab, openPlaceTab, tabIsNewChat, tabThread } from "../lib/brow
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
-  type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
+  type ClientUpdateRegistration, type ConnectorConfig, type HelmStreamEvent, type LiveMessage,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type RunComputer, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadLink, type ThreadLinkAttachInput, type ThreadLinkId, type ThreadLinkUpdateInput, type ThreadMessage, type MessageDelivery, type MessageId, type UserHabit,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadLink, type ThreadLinkAttachInput, type ThreadLinkId, type ThreadLinkUpdateInput, type ThreadMessage, type MessageDelivery, type MessageId, type TriggerView, type UserHabit,
   type T3CodeWatch, type PodBrowserTab, type WebApp, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -23,7 +23,7 @@ import {
 } from "../lib/open-chat-tabs";
 import { readChatLastActive, selectChatsToTidy, touchChatActivity, writeChatLastActive } from "../lib/auto-tidy";
 import { isUnclearFailure, postMessage } from "../lib/post-message";
-import { draftTaskFromPrompt } from "../lib/presentation";
+import { draftTaskFromPrompt, localTimezone } from "../lib/presentation";
 
 /** The page this tab was opened for (`?popout=<key>&bare=1`); undefined in the Helm app's hidden page and tests. */
 const initialPopoutTarget = (): PopoutTarget | undefined =>
@@ -51,9 +51,10 @@ export type HistoryStatus = "shipped" | "archived";
 export type Section = "board" | "apps" | "agents" | "clips" | "memory" | "settings";
 /**
  * Which part of the Apps section (`section === "apps"`) is showing: Apps built in Studio (the default),
- * existing scripted UI apps (structured / sandbox `kind: "ui"` automations), or headless Automations.
+ * existing scripted UI apps (structured / sandbox `kind: "ui"` automations), headless Automations,
+ * or Schedules (repeats, one-time reminders and event triggers).
  */
-export type AppsMode = "apps" | "scripted" | "automations";
+export type AppsMode = "apps" | "scripted" | "automations" | "schedules";
 /** Settings sub-pages (left rail of the Settings view). */
 export type SettingsTab = "general" | "habits" | "memory" | "quiet" | "permissions" | "dictation" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
@@ -92,8 +93,10 @@ interface Snapshot {
   /** Every computer that can work on chats, also those that are no pod here (only the Hub connects them). */
   computers: RunComputer[];
   connectors: ConnectorConfig[];
-  rules: EventRoutingRule[];
-  events: InboundEvent[];
+  /** Schedules, reminders and event triggers (`triggers.list`, kept current on `trigger.updated`). */
+  triggers: TriggerView[];
+  /** Bumped on every `trigger.updated` event so open schedule views reload. */
+  triggersRevision: number;
   quiet: QuietTimeConfig;
   /** The order of computers that take a turn (`runPlacement.get`). */
   placement: RunPlacement;
@@ -114,7 +117,7 @@ interface Snapshot {
 
 const emptySnapshot = (): Snapshot => ({
   projects: [], skills: [], tasks: [], threads: [], threadLinks: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
-  pods: [], podNames: {}, computers: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), placement: RunPlacement.parse({}),
+  pods: [], podNames: {}, computers: [], connectors: [], triggers: [], triggersRevision: 0, quiet: QuietTimeConfig.parse({}), placement: RunPlacement.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [],
 });
@@ -555,7 +558,7 @@ function repeatDropped(rpc: SnapshotTransport, signal: AbortSignal): SnapshotTra
  */
 const essentialParts = {
   threads: "chats", runs: "agent runs", projects: "projects", secretRequests: "secret requests", webApps: "Web Apps", matters: "memory",
-  quiet: "Quiet Time", placement: "the order of your computers", rules: "routing rules", connectors: "connectors", mcpServers: "MCP servers",
+  quiet: "Quiet Time", placement: "the order of your computers", connectors: "connectors", mcpServers: "MCP servers",
 };
 export type EssentialPart = keyof typeof essentialParts;
 const partNames = (parts: readonly EssentialPart[]) =>
@@ -575,8 +578,8 @@ export async function snapshotParts(
     runs: async () => ({ runs: await (opts.allRuns ? everyRun(rpc, signal) : liveRuns(rpc, signal, opts.knownRuns ?? [])) }),
     quiet: async () => ({ quiet: (await call("quietTime.get", {})).config }),
     placement: async () => ({ placement: (await call("runPlacement.get", {})).placement }),
-    rules: async () => ({ rules: (await call("routing.rules.list", {})).rules }),
     connectors: async () => ({ connectors: (await call("connectors.list", {})).connectors }),
+    triggers: async () => ({ triggers: (await rpc.callSystem("triggers.list", {}, signal)).items }),
     mcpServers: async () => ({ mcpServers: (await rpc.callSystem("mcp.servers.list", {}, signal)).servers }),
     matters: async () => ({ matters: (await call("memory.matters.list", { limit: 200, includeArchived: false })).items }),
     secretRequests: async () => {
@@ -588,7 +591,6 @@ export async function snapshotParts(
       const res = await call("mesh.pods.list", {});
       return { pods: res.pods, podNames: res.podNames ?? {}, computers: res.computers };
     },
-    events: async () => ({ events: (await call("events.list", { limit: 50 })).items }),
     syncProgress: async () => {
       const sync = await rpc.callSystem("mesh.sync_status", {}, signal);
       return sync ? { syncProgress: Object.fromEntries(sync.peers.map((peer) => [peer.peerUrl, peer])) } : {};
@@ -636,13 +638,45 @@ export function withoutSecretRequest(items: SecretRequest[], id: string): Secret
   return items.some((item) => item.id === id) ? items.filter((item) => item.id !== id) : items;
 }
 
+const isMissedRun = (run: Pick<AgentRun, "status" | "error">) => run.status === "skipped" && Boolean(run.error?.trim());
+
+const isOnceTrigger = (state: Pick<HelmState, "triggers">, run: Pick<AgentRun, "triggerId">): boolean =>
+  Boolean(run.triggerId && state.triggers.find((item) => item.id === run.triggerId)?.when.kind === "once");
+
+const heldByQuietTime = (state: Pick<HelmState, "quiet" | "triggers">, run: Pick<AgentRun, "triggerId">): boolean => {
+  if (isOnceTrigger(state, run)) return false;
+  try { return isQuietTime(state.quiet); } catch { return true; }
+};
+
+/** True when the most recent finished turn before `run` for the same trigger was also missed. */
+function hadConsecutiveMiss(state: Pick<HelmState, "runs">, run: AgentRun): boolean {
+  const sameScope = state.runs.filter((item) => item.id !== run.id && isTerminalRunStatus(item.status)
+    && (run.triggerId ? item.triggerId === run.triggerId : item.threadId === run.threadId));
+  if (!sameScope.length) return false;
+  sameScope.sort((a, b) =>
+    (b.dueAt ?? b.finishedAt ?? b.startedAt ?? "").localeCompare(a.dueAt ?? a.finishedAt ?? a.startedAt ?? "")
+    || b.id.localeCompare(a.id));
+  return isMissedRun(sameScope[0]!);
+}
+
 /** Only alert once, at the originating conversation. Never toast internal progress. */
 export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined {
   const previous = state.runs.find(item => item.id === run.id);
   if (previous && isTerminalRunStatus(previous.status)) return;
   const thread = state.threads.find(t => t.id === run.threadId);
   if (thread?.handoff || run.triggerEventId || run.status === "cancelled") return;
-  if (run.status === "failed") return isBrowserTab() && state.threadId !== run.threadId ? undefined : { text: failedRunNotice(run), ...(thread && { at: chatPlace(thread) }) };
+  if (run.status === "skipped") {
+    if (!isMissedRun(run) || hadConsecutiveMiss(state, run) || heldByQuietTime(state, run)) return;
+    if (isBrowserTab() && state.threadId !== run.threadId) return;
+    const trigger = run.triggerId ? state.triggers.find((item) => item.id === run.triggerId) : undefined;
+    const detail = run.error!.trim();
+    const label = trigger?.name ?? (thread ? shortTitle(thread, state.tasks) : "Schedule");
+    return { text: `${label} · ${detail.length > 200 ? `${detail.slice(0, 200)}…` : detail}`, ...(thread && { at: chatPlace(thread) }) };
+  }
+  if (run.status === "failed") {
+    if (run.triggerId && heldByQuietTime(state, run)) return;
+    return isBrowserTab() && state.threadId !== run.threadId ? undefined : { text: failedRunNotice(run), ...(thread && { at: chatPlace(thread) }) };
+  }
   if (!previous || run.status !== "completed" || !thread || state.threads.some(t => t.handoff?.originRunId === run.id)) return;
   return completionNotice(state, thread, run);
 }
@@ -652,9 +686,12 @@ const chatPlace = (thread: Thread): HelmPlace => ({ place: "chat", id: thread.id
 function completionNotice(state: HelmState, thread: Thread, run: AgentRun): Notice | undefined {
   // Every open chat tab would show it, and the browser's sidebar already marks the chat.
   if (isBrowserTab()) return;
-  const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
-  if (request?.authorType !== "owner" || run.triggerEventId) return;
-  try { if (isQuietTime(state.quiet)) return; } catch { return; }
+  if (run.triggerEventId) return;
+  if (!run.triggerId) {
+    const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
+    if (request?.authorType !== "owner") return;
+  }
+  if (heldByQuietTime(state, run)) return;
   return { text: thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${shortTitle(thread, state.tasks)}`, at: chatPlace(thread), reply: true };
 }
 
@@ -790,7 +827,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "memory.matter.updated":
       return { matters: upsert(state.matters, event.matter) };
     case "event.received":
-      return { events: upsert(state.events, event.event).slice(0, 100) };
+      return {};
     case "connector.status":
       return { connectors: state.connectors.map((item) => item.id === event.connectorId ? { ...item, status: event.status } : item) };
     case "pod.status":
@@ -832,6 +869,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "desktop.show_page":
     case "desktop.show_tab":
     case "trigger.updated":
+      return { triggersRevision: state.triggersRevision + 1 };
     case "heartbeat":
       return {};
   }
@@ -910,6 +948,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return Object.keys(patch).length ? patch : state;
     });
     if (answered && !get().runs.some((run) => run.id === answered.originRunId)) void noticeOldHandoff(answered);
+    if (event.type === "trigger.updated") {
+      const { session } = get();
+      void get().callSystem("triggers.list", {}).then(({ items }) => {
+        if (session === get().session) set({ triggers: items });
+      }).catch(() => {});
+    }
     if (event.type === "hub.signed_out") get().notify(event.message, { place: "settings", tab: "hub" });
     if (event.type === "t3.watch.updated") {
       useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
@@ -1529,7 +1573,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return loading;
     },
     retryThread: async (threadId) => {
-      const { runId } = await get().callSystem("run.dispatch", { threadId });
+      const timezone = localTimezone();
+      const { runId } = await get().callSystem("run.dispatch", { threadId, ...(timezone && { timezone }) });
       get().notify("Retrying the agent run…");
       void get().call("runs.list", { threadId, limit: 5 }).then(({ items }) => {
         const run = items.find((item) => item.id === runId);
@@ -1597,7 +1642,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             if (items.length) set((s) => ({ threads: items.reduce(upsert, s.threads) }));
           }).catch(() => {});
         }
-        if (routed.action === "ignore" || !routed.matchedRuleId) {
+        if (routed.action === "ignore" || (!routed.runId && !routed.threadId && !routed.matchedRuleId)) {
           get().notify(`${routed.task.key} parked in Backlog`);
         } else {
           get().notify(`${routed.task.key} created and dispatched`);

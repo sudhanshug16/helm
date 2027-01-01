@@ -100,6 +100,7 @@ export function sessionNowSummary(
   if (run.status === "queued") return "Queued…";
   if (run.status === "waiting_input") return "Waiting for input";
   if (run.status === "failed") return run.error?.trim() || "Run failed";
+  if (run.status === "skipped") return run.error?.trim() || run.summary?.trim() || "Skipped";
   if (run.status === "cancelled") return "Stopped";
   return "Finished";
 }
