@@ -229,33 +229,35 @@ static void ensure_search_window(int x, int y, int w, int h) {
 
     HelmWinSetAccessibleName(search_edit, L"Search tabs, chats, and actions");
     HelmWinSetAccessibleName(search_list, L"Search results");
+    SendMessageW(search_edit, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"Search tabs, chats, and actions...");
     orig_edit_proc = (WNDPROC)(void *)SetWindowLongPtrW(search_edit, GWLP_WNDPROC, (LONG_PTR)(void *)search_edit_proc);
 }
 
 static void render_search_from_json(const char *json, size_t len) {
     if (!json || len == 0) return;
 
+    bool is_open = true;
+    HelmParseJsonBool(json, len, "open", &is_open);
+    if (!is_open) {
+        if (search_hwnd && IsWindow(search_hwnd)) ShowWindow(search_hwnd, SW_HIDE);
+        return;
+    }
+
     bool dark = last_dark_hint;
     HelmParseJsonBool(json, len, "dark", &dark);
     last_dark_hint = dark;
-    // Respect explicit dark override in screenshot mode; otherwise blend page hint with OS theme.
     HelmWinGetTheme(&cur_theme, false);
-    if (!HelmWinIsDarkMode() && dark && (HelmWinDpiForHwnd(search_hwnd) == 96)) {
-        // Keep OS override when draw script forces light; normal runtime uses dark hint when page requests dark.
-    }
     if (bg_brush) DeleteObject(bg_brush);
     if (edit_brush) DeleteObject(edit_brush);
     bg_brush = CreateSolidBrush(cur_theme.bg);
     edit_brush = CreateSolidBrush(cur_theme.card);
 
-    int x = 200, y = 120, w = 640, h = 420;
-    const char *fs = NULL; size_t fl = 0;
-    if (HelmParseJsonSlice(json, len, "frame", &fs, &fl)) {
-        x = (int)HelmParseJsonNumber(fs, fl, "x", x);
-        y = (int)HelmParseJsonNumber(fs, fl, "y", y);
-        w = (int)HelmParseJsonNumber(fs, fl, "width", w);
-        h = (int)HelmParseJsonNumber(fs, fl, "height", h);
-    }
+    int x = (int)HelmParseJsonNumber(json, len, "x", 200);
+    int y = (int)HelmParseJsonNumber(json, len, "y", 120);
+    int w = (int)HelmParseJsonNumber(json, len, "w", 640);
+    int h = (int)HelmParseJsonNumber(json, len, "h", 420);
+    if (w < 300) w = 640;
+    if (h < 160) h = 420;
     ensure_search_window(x, y, w, h);
     if (!search_hwnd) return;
 
@@ -276,20 +278,9 @@ static void render_search_from_json(const char *json, size_t len) {
     MoveWindow(search_note, HelmWinScale(20, dpi), HelmWinScale(60, dpi), sw - HelmWinScale(40, dpi), HelmWinScale(18, dpi), TRUE);
     MoveWindow(search_list, HelmWinScale(12, dpi), HelmWinScale(82, dpi), sw - HelmWinScale(24, dpi), sh - HelmWinScale(94, dpi), TRUE);
 
-    char query[512] = "", selected[256] = "", note[256] = "";
-    HelmParseJsonString(json, len, "query", query, sizeof(query));
-    HelmParseJsonString(json, len, "selected", selected, sizeof(selected));
+    char selected[256] = "", note[256] = "";
+    HelmParseJsonString(json, len, "at", selected, sizeof(selected));
     HelmParseJsonString(json, len, "note", note, sizeof(note));
-
-    wchar_t wcur[512] = L"", wwant[512] = L"";
-    GetWindowTextW(search_edit, wcur, 512);
-    HelmWinUtf8ToWide(query, strlen(query), wwant, 512);
-    if (wcscmp(wcur, wwant) != 0) {
-        search_syncing = true;
-        SetWindowTextW(search_edit, wwant);
-        SendMessageW(search_edit, EM_SETSEL, (WPARAM)wcslen(wwant), (LPARAM)wcslen(wwant));
-        search_syncing = false;
-    }
 
     wchar_t wnote[256];
     HelmWinUtf8ToWide(note[0] ? note : "Use Up/Down to navigate, Enter to open, Esc to close",
@@ -301,7 +292,7 @@ static void render_search_from_json(const char *json, size_t len) {
     int sel_index = -1;
 
     const char *gs = NULL; size_t gl = 0;
-    if (HelmParseJsonSlice(json, len, "groups", &gs, &gl) && gl >= 2 && *gs == '[') {
+    if (HelmParseJsonSlice(json, len, "sections", &gs, &gl) && gl >= 2 && *gs == '[') {
         const char *gcur = gs + 1, *gend = gs + gl, *ge = NULL; size_t gel = 0;
         while (HelmJsonNextArrayElem(&gcur, gend, &ge, &gel) && row_count < MAX_SEARCH_ROWS) {
             char gtitle[128] = "";
@@ -321,7 +312,7 @@ static void render_search_from_json(const char *json, size_t len) {
                     char key[256] = "", title[256] = "", sub[256] = "";
                     HelmParseJsonString(re, rel, "key", key, sizeof(key));
                     HelmParseJsonString(re, rel, "title", title, sizeof(title));
-                    HelmParseJsonString(re, rel, "sub", sub, sizeof(sub));
+                    HelmParseJsonString(re, rel, "detail", sub, sizeof(sub));
                     snprintf(row_keys[row_count], sizeof(row_keys[row_count]), "%s", key);
                     row_is_hdr[row_count] = false;
                     HelmWinUtf8ToWide(title, strlen(title), row_title[row_count], 256);
@@ -336,6 +327,11 @@ static void render_search_from_json(const char *json, size_t len) {
     if (sel_index >= 0) SendMessageW(search_list, LB_SETCURSEL, (WPARAM)sel_index, 0);
 
     bool was_vis = IsWindowVisible(search_hwnd) ? true : false;
+    if (!was_vis) {
+        search_syncing = true;
+        SetWindowTextW(search_edit, L"");
+        search_syncing = false;
+    }
     ShowWindow(search_hwnd, SW_SHOW);
     if (!was_vis) {
         SetForegroundWindow(search_hwnd);

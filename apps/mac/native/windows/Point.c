@@ -221,6 +221,7 @@ static void ensure_pt_window(void) {
     HelmWinSetAccessibleName(pt_mic,   L"Dictate question");
     HelmWinSetAccessibleName(pt_ask,   L"Send question to Helm");
     HelmWinSetAccessibleName(pt_open,  L"Open chat in Ardia");
+    SendMessageW(pt_edit, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"Ask Helm anything about this screen...");
 
     pt_orig_edit = (WNDPROC)(void *)SetWindowLongPtrW(pt_edit, GWLP_WNDPROC, (LONG_PTR)(void *)pt_edit_proc);
     layout_pt_window(HelmWinDpiForHwnd(pt_hwnd));

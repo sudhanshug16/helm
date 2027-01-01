@@ -1,6 +1,7 @@
 // Windows 11 Fluent Setup window (`HelmSetupWindow`), mirroring apps/mac/native/Setup.m.
-// Full PerMonitorV2 DPI scaling (WM_DPICHANGED), Light/Dark theme, owner-drawn rounded Fluent cards/buttons,
-// keyboard-only Tab navigation (WS_TABSTOP), and UIA accessible names.
+// Parses the exact `Drawn { view, busy, error, front }` JSON from src/setup.blood & src/setup_view.blood,
+// renders active step inside an elevated Windows 11 rounded Fluent card, supports PerMonitorV2 DPI scaling,
+// Light/Dark themes, keyboard-only Tab navigation (WS_TABSTOP), and UIA accessible names.
 #include "HelmWin.h"
 #include "MenuJson.h"
 
@@ -23,7 +24,10 @@ static int    btn_count = 0;
 static char  *last_json = NULL;
 static size_t last_json_len = 0;
 static HBRUSH bg_brush = NULL;
+static HBRUSH card_brush = NULL;
 static HelmWinTheme cur_theme;
+static bool   has_now_card = false;
+static RECT   now_card_rc = { 0, 0, 0, 0 };
 
 static void clear_children(HWND hwnd) {
     HWND ch = GetWindow(hwnd, GW_CHILD);
@@ -33,6 +37,7 @@ static void clear_children(HWND hwnd) {
         ch = next;
     }
     btn_count = 0;
+    has_now_card = false;
 }
 
 static void render_setup_from_json(const char *json, size_t len);
@@ -43,25 +48,37 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             HDC hdc = (HDC)wParam;
             RECT rc;
             GetClientRect(hwnd, &rc);
+            int dpi = HelmWinDpiForHwnd(hwnd);
             HBRUSH b = CreateSolidBrush(cur_theme.bg);
             FillRect(hdc, &rc, b);
             DeleteObject(b);
+            if (has_now_card) {
+                HelmWinFillRoundRect(hdc, now_card_rc, HelmWinScale(12, dpi), cur_theme.card, cur_theme.border);
+            }
             return 1;
         }
         case WM_CTLCOLORSTATIC: {
             HDC hdc = (HDC)wParam;
             HWND ctl = (HWND)lParam;
             LONG_PTR tag = GetWindowLongPtrW(ctl, GWLP_USERDATA);
-            COLORREF ink = (tag == 1) ? cur_theme.muted : (tag == 2) ? cur_theme.danger : (tag == 3) ? cur_theme.success : cur_theme.text;
+            bool on_card = (tag & 0x10) != 0;
+            LONG_PTR kind = tag & 0x0F;
+            COLORREF ink = (kind == 1) ? cur_theme.muted
+                         : (kind == 2) ? cur_theme.danger
+                         : (kind == 3) ? cur_theme.success
+                         : cur_theme.text;
             SetTextColor(hdc, ink);
             SetBkMode(hdc, TRANSPARENT);
-            return (LRESULT)(bg_brush ? bg_brush : GetStockObject(NULL_BRUSH));
+            HBRUSH br = on_card ? card_brush : bg_brush;
+            return (LRESULT)(br ? br : GetStockObject(NULL_BRUSH));
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
             if (dis && dis->CtlID >= SETUP_BTN_BASE && dis->CtlID < SETUP_BTN_BASE + (UINT)btn_count) {
                 int idx = (int)(dis->CtlID - SETUP_BTN_BASE);
-                HelmWinDrawFluentButton(dis, &cur_theme, HelmWinDpiForHwnd(hwnd), btn_primary[idx]);
+                HelmWinTheme btn_th = cur_theme;
+                if (has_now_card) btn_th.bg = cur_theme.card;
+                HelmWinDrawFluentButton(dis, &btn_th, HelmWinDpiForHwnd(hwnd), btn_primary[idx]);
                 return TRUE;
             }
             break;
@@ -100,7 +117,7 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static void add_label(HWND parent, const char *utf8, int x, int y, int w, int h, int font_style, int dpi, LONG_PTR ink_tag) {
+static void add_label(HWND parent, const char *utf8, int x, int y, int w, int h, int font_style, int dpi, LONG_PTR tag) {
     wchar_t wide[1024];
     HelmWinUtf8ToWide(utf8, strlen(utf8), wide, 1024);
     HWND st = CreateWindowExW(0, L"STATIC", wide, WS_CHILD | WS_VISIBLE | SS_LEFT,
@@ -108,18 +125,21 @@ static void add_label(HWND parent, const char *utf8, int x, int y, int w, int h,
                               HelmWinScale(w, dpi), HelmWinScale(h, dpi),
                               parent, NULL, GetModuleHandleW(NULL), NULL);
     if (st) {
-        SetWindowLongPtrW(st, GWLP_USERDATA, ink_tag);
+        SetWindowLongPtrW(st, GWLP_USERDATA, tag);
         SendMessageW(st, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(font_style, dpi), TRUE);
     }
 }
 
-static void add_button(HWND parent, const char *label, const char *act, int x, int y, int w, int h, bool busy, bool primary, int dpi) {
-    if (btn_count >= SETUP_MAX_BTNS) return;
+static void add_button(HWND parent, const char *label, const char *act, const char *a11y,
+                       int x, int y, int w, int h, bool busy, bool primary, int dpi) {
+    if (btn_count >= SETUP_MAX_BTNS || !label || !label[0] || !act || !act[0]) return;
     int idx = btn_count++;
     snprintf(btn_acts[idx], sizeof(btn_acts[idx]), "%s", act);
     btn_primary[idx] = primary;
-    wchar_t wlbl[256];
-    HelmWinUtf8ToWide(label, strlen(label), wlbl, 256);
+    wchar_t wlbl[256], wa11y[256];
+    const char *shown = busy ? "..." : label;
+    HelmWinUtf8ToWide(shown, strlen(shown), wlbl, 256);
+    HelmWinUtf8ToWide((a11y && a11y[0]) ? a11y : label, strlen((a11y && a11y[0]) ? a11y : label), wa11y, 256);
     DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | (busy ? WS_DISABLED : 0);
     HWND b = CreateWindowExW(0, L"BUTTON", wlbl, style,
                              HelmWinScale(x, dpi), HelmWinScale(y, dpi),
@@ -127,7 +147,19 @@ static void add_button(HWND parent, const char *label, const char *act, int x, i
                              parent, (HMENU)(UINT_PTR)(SETUP_BTN_BASE + (UINT)idx), GetModuleHandleW(NULL), NULL);
     if (b) {
         SendMessageW(b, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(primary ? 1 : 0, dpi), TRUE);
-        HelmWinSetAccessibleName(b, wlbl);
+        HelmWinSetAccessibleName(b, wa11y);
+    }
+}
+
+static void parse_button_obj(const char *parent_json, size_t parent_len, const char *key,
+                             char *label_out, size_t label_cap, char *act_out, size_t act_cap) {
+    label_out[0] = '\0';
+    act_out[0] = '\0';
+    const char *bs = NULL;
+    size_t bl = 0;
+    if (HelmParseJsonSlice(parent_json, parent_len, key, &bs, &bl) && bl >= 2 && *bs == '{') {
+        HelmParseJsonString(bs, bl, "label", label_out, label_cap);
+        HelmParseJsonString(bs, bl, "act", act_out, act_cap);
     }
 }
 
@@ -148,11 +180,13 @@ static void ensure_setup_window(void) {
     }
     HelmWinGetTheme(&cur_theme, false);
     if (bg_brush) DeleteObject(bg_brush);
+    if (card_brush) DeleteObject(card_brush);
     bg_brush = CreateSolidBrush(cur_theme.bg);
+    card_brush = CreateSolidBrush(cur_theme.card);
 
     RECT work;
     HelmWinPrimaryMonitorWork(NULL, &work);
-    int w = 460, h = 440;
+    int w = 460, h = 420;
     int x = work.left + ((work.right - work.left) - w) / 2;
     int y = work.top + ((work.bottom - work.top) - h) / 2;
     setup_hwnd = CreateWindowExW(
@@ -172,84 +206,147 @@ static void render_setup_from_json(const char *json, size_t len) {
 
     HelmWinGetTheme(&cur_theme, false);
     if (bg_brush) DeleteObject(bg_brush);
+    if (card_brush) DeleteObject(card_brush);
     bg_brush = CreateSolidBrush(cur_theme.bg);
+    card_brush = CreateSolidBrush(cur_theme.card);
     HelmWinStyleWindow(setup_hwnd, cur_theme.dark, false, true);
 
     int dpi = HelmWinDpiForHwnd(setup_hwnd);
     clear_children(setup_hwnd);
 
-    char title[256] = "Helm", text[512] = "", error[512] = "", button[128] = "", act[128] = "", skip[128] = "";
-    bool busy = false;
-    HelmParseJsonString(json, len, "title", title, sizeof(title));
-    HelmParseJsonString(json, len, "text", text, sizeof(text));
-    HelmParseJsonString(json, len, "error", error, sizeof(error));
-    HelmParseJsonString(json, len, "button", button, sizeof(button));
-    HelmParseJsonString(json, len, "act", act, sizeof(act));
-    HelmParseJsonString(json, len, "skip", skip, sizeof(skip));
-    HelmParseJsonBool(json, len, "busy", &busy);
+    // Drawn { view: View, busy: str, error: str, front: bool }
+    char busy_act[128] = "", top_error[512] = "";
+    HelmParseJsonString(json, len, "busy", busy_act, sizeof(busy_act));
+    HelmParseJsonString(json, len, "error", top_error, sizeof(top_error));
 
-    int y = 24;
-    add_label(setup_hwnd, title, 24, y, 404, 30, 2, dpi, 0);
-    y += 38;
-
-    if (text[0]) {
-        add_label(setup_hwnd, text, 24, y, 404, 42, 0, dpi, 1);
-        y += 48;
+    const char *vjson = json;
+    size_t vlen = len;
+    const char *vs = NULL;
+    size_t vl = 0;
+    if (HelmParseJsonSlice(json, len, "view", &vs, &vl) && vl >= 2 && *vs == '{') {
+        vjson = vs;
+        vlen = vl;
     }
 
-    const char *steps_s = NULL;
-    size_t steps_len = 0;
-    if (HelmParseJsonSlice(json, len, "steps", &steps_s, &steps_len) && steps_len >= 2 && *steps_s == '[') {
-        const char *cur = steps_s + 1;
-        const char *end = steps_s + steps_len;
-        const char *elem = NULL;
-        size_t elen = 0;
-        while (HelmJsonNextArrayElem(&cur, end, &elem, &elen)) {
-            char state[32] = "", stitle[256] = "", stext[512] = "", sbtn[128] = "", sact[128] = "";
-            bool sbusy = false;
-            HelmParseJsonString(elem, elen, "state", state, sizeof(state));
-            HelmParseJsonString(elem, elen, "title", stitle, sizeof(stitle));
-            HelmParseJsonString(elem, elen, "text", stext, sizeof(stext));
-            HelmParseJsonString(elem, elen, "button", sbtn, sizeof(sbtn));
-            HelmParseJsonString(elem, elen, "act", sact, sizeof(sact));
-            HelmParseJsonBool(elem, elen, "busy", &sbusy);
+    char vtitle[256] = "", vtext[512] = "";
+    char vbtn_lbl[128] = "", vbtn_act[128] = "";
+    char skip_lbl[128] = "", skip_act[128] = "";
+    HelmParseJsonString(vjson, vlen, "title", vtitle, sizeof(vtitle));
+    HelmParseJsonString(vjson, vlen, "text", vtext, sizeof(vtext));
+    parse_button_obj(vjson, vlen, "button", vbtn_lbl, sizeof(vbtn_lbl), vbtn_act, sizeof(vbtn_act));
+    parse_button_obj(vjson, vlen, "skip", skip_lbl, sizeof(skip_lbl), skip_act, sizeof(skip_act));
 
-            bool is_done = (strcmp(state, "done") == 0);
-            bool is_now  = (strcmp(state, "now") == 0);
-            const char *mark = is_done ? "\xE2\x9C\x93" : is_now ? "\xE2\x97\x8F" : "\xE2\x97\x8B";
-            char line[300];
-            snprintf(line, sizeof(line), "%s   %s", mark, stitle);
-            add_label(setup_hwnd, line, 24, y, 404, 24, is_now ? 1 : 0, dpi, is_done ? 3 : is_now ? 0 : 1);
-            y += 26;
+    int y = 24;
 
-            if (stext[0]) {
-                add_label(setup_hwnd, stext, 46, y, 382, 34, 3, dpi, 1);
-                y += 36;
+    if (vtitle[0]) {
+        // Notice mode: either a problem or "all is ready"
+        add_label(setup_hwnd, vtitle, 28, y, 396, 30, 2, dpi, 0);
+        y += 38;
+        const char *body = top_error[0] ? top_error : vtext;
+        if (body[0]) {
+            add_label(setup_hwnd, body, 28, y, 396, 52, 0, dpi, top_error[0] ? 2 : 1);
+            y += 58;
+        }
+        if (vbtn_lbl[0] && vbtn_act[0]) {
+            bool is_busy = (busy_act[0] && strcmp(busy_act, vbtn_act) == 0);
+            add_button(setup_hwnd, vbtn_lbl, vbtn_act, vbtn_lbl, 28, y, 176, 34, is_busy, true, dpi);
+            y += 46;
+        }
+    } else {
+        // Steps mode (mirrors native/Setup.m)
+        add_label(setup_hwnd, "Set up Helm", 24, y, 404, 30, 2, dpi, 0);
+        y += 44;
+
+        const char *steps_s = NULL;
+        size_t steps_len = 0;
+        int step_num = 0;
+        if (HelmParseJsonSlice(vjson, vlen, "steps", &steps_s, &steps_len) && steps_len >= 2 && *steps_s == '[') {
+            const char *cur = steps_s + 1;
+            const char *end = steps_s + steps_len;
+            const char *elem = NULL;
+            size_t elen = 0;
+            while (HelmJsonNextArrayElem(&cur, end, &elem, &elen)) {
+                step_num++;
+                char state[32] = "", stitle[256] = "", stext[512] = "";
+                char sbtn_lbl[128] = "", sbtn_act[128] = "";
+                HelmParseJsonString(elem, elen, "state", state, sizeof(state));
+                HelmParseJsonString(elem, elen, "title", stitle, sizeof(stitle));
+                HelmParseJsonString(elem, elen, "text", stext, sizeof(stext));
+                parse_button_obj(elem, elen, "button", sbtn_lbl, sizeof(sbtn_lbl), sbtn_act, sizeof(sbtn_act));
+
+                bool is_done = (strcmp(state, "done") == 0);
+                bool is_now  = (strcmp(state, "now") == 0);
+
+                if (is_now) {
+                    int card_top = y;
+                    y += 14;
+                    char head[300];
+                    snprintf(head, sizeof(head), "%d.  %s", step_num, stitle);
+                    int head_w = (skip_lbl[0] && skip_act[0]) ? 276 : 368;
+                    add_label(setup_hwnd, head, 40, y, head_w, 24, 1, dpi, 0x10 | 0);
+                    if (skip_lbl[0] && skip_act[0]) {
+                        add_button(setup_hwnd, skip_lbl, skip_act, skip_lbl, 326, y - 3, 84, 28, false, false, dpi);
+                    }
+                    y += 28;
+
+                    const char *body = top_error[0] ? top_error : stext;
+                    if (body[0]) {
+                        add_label(setup_hwnd, body, 60, y, 348, 36, 0, dpi, 0x10 | (top_error[0] ? 2 : 1));
+                        y += 40;
+                    }
+                    if (sbtn_lbl[0] && sbtn_act[0]) {
+                        bool is_busy = (busy_act[0] && strcmp(busy_act, sbtn_act) == 0);
+                        add_button(setup_hwnd, sbtn_lbl, sbtn_act, sbtn_lbl, 60, y, 160, 34, is_busy, true, dpi);
+                        y += 44;
+                    }
+
+                    // Optional permission rows inside the active step card
+                    const char *rows_s = NULL;
+                    size_t rows_len = 0;
+                    if (HelmParseJsonSlice(vjson, vlen, "rows", &rows_s, &rows_len) && rows_len >= 2 && *rows_s == '[') {
+                        const char *rcur = rows_s + 1, *rend = rows_s + rows_len, *re = NULL;
+                        size_t rel = 0;
+                        while (HelmJsonNextArrayElem(&rcur, rend, &re, &rel)) {
+                            char rtitle[128] = "", rtext[256] = "", rbtn_lbl[64] = "", rbtn_act[64] = "";
+                            bool granted = false;
+                            HelmParseJsonString(re, rel, "title", rtitle, sizeof(rtitle));
+                            HelmParseJsonString(re, rel, "text", rtext, sizeof(rtext));
+                            HelmParseJsonBool(re, rel, "granted", &granted);
+                            parse_button_obj(re, rel, "button", rbtn_lbl, sizeof(rbtn_lbl), rbtn_act, sizeof(rbtn_act));
+
+                            add_label(setup_hwnd, rtitle, 60, y, 250, 20, 1, dpi, 0x10 | 0);
+                            if (rtext[0]) add_label(setup_hwnd, rtext, 60, y + 20, 250, 18, 3, dpi, 0x10 | 1);
+                            if (granted) {
+                                add_label(setup_hwnd, "\xE2\x9C\x93 Allowed", 322, y + 4, 88, 22, 3, dpi, 0x10 | 3);
+                            } else if (rbtn_lbl[0] && rbtn_act[0]) {
+                                char a11y[192];
+                                snprintf(a11y, sizeof(a11y), "Allow %s", rtitle);
+                                add_button(setup_hwnd, rbtn_lbl, rbtn_act, a11y, 322, y + 2, 88, 30, false, true, dpi);
+                            }
+                            y += 44;
+                        }
+                    }
+
+                    y += 8;
+                    has_now_card = true;
+                    now_card_rc.left   = HelmWinScale(20, dpi);
+                    now_card_rc.top    = HelmWinScale(card_top, dpi);
+                    now_card_rc.right  = HelmWinScale(432, dpi);
+                    now_card_rc.bottom = HelmWinScale(y, dpi);
+                    y += 14;
+                } else {
+                    char line[300];
+                    if (is_done) snprintf(line, sizeof(line), "\xE2\x9C\x93  %s", stitle);
+                    else snprintf(line, sizeof(line), "%d.  %s", step_num, stitle);
+                    add_label(setup_hwnd, line, 40, y, 376, 24, 0, dpi, is_done ? 3 : 1);
+                    y += 32;
+                }
             }
-            if (sbtn[0] && sact[0]) {
-                add_button(setup_hwnd, sbtn, sact, 46, y, 180, 32, sbusy, is_now, dpi);
-                y += 42;
-            }
-            y += 6;
         }
     }
 
-    if (error[0]) {
-        add_label(setup_hwnd, error, 24, y, 404, 42, 0, dpi, 2);
-        y += 46;
-    }
-
-    if (button[0] && act[0]) {
-        add_button(setup_hwnd, button, act, 24, y, 190, 34, busy, true, dpi);
-        if (skip[0]) add_button(setup_hwnd, skip, "skip", 226, y, 140, 34, false, false, dpi);
-        y += 46;
-    } else if (skip[0]) {
-        add_button(setup_hwnd, skip, "skip", 24, y, 140, 34, false, false, dpi);
-        y += 46;
-    }
-
     int client_w = HelmWinScale(452, dpi);
-    int client_h = HelmWinScale(y + 20, dpi);
+    int client_h = HelmWinScale(y + 18, dpi);
     if (client_h < HelmWinScale(220, dpi)) client_h = HelmWinScale(220, dpi);
     RECT adj = { 0, 0, client_w, client_h };
     AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(setup_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(setup_hwnd, GWL_EXSTYLE));
