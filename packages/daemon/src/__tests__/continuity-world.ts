@@ -43,6 +43,8 @@ export interface WorldOptions {
   /** One harness process for all turns of a pod, one for each, or none (turns in helmd itself). */
   harness?: (pod: number) => "shared" | "own" | "none";
   able?: (pod: number) => boolean;
+  /** The Hub is turned on in Helm's settings there. */
+  usesHub?: (pod: Computer) => boolean;
   /** How long after its start helmd knows of the pods it reaches directly (found through Tailscale). */
   findsPeersMs?: () => number;
   /** Steps of a turn, and how long each one takes. */
@@ -222,6 +224,8 @@ export class Computer {
   readonly core: HelmCore;
   readonly disk = new Disk();
   asleep = false;
+  /** How far its clock is ahead of the real time. */
+  clockOff = 0;
   parked: Task[] = [];
   processes: Process[] = [];
   helmd?: Helmd;
@@ -231,11 +235,11 @@ export class Computer {
     // The order of the ids is part of the game.
     const order = Math.floor(world.random() * 1_000_000).toString().padStart(7, "0");
     this.id = `pod_01MB6QTA25T4ZCYSVC${order}${index}` as PodId;
-    this.core = new HelmCore({ podId: this.id, clock: () => new Date(world.now), seedDefaults: false });
+    this.core = new HelmCore({ podId: this.id, clock: () => new Date(world.now + this.clockOff), seedDefaults: false });
   }
 
   boot(): void {
-    // A command somebody else started: it may be stopped along with the turns, but never for good.
+    // A command that no turn started: it is never stopped.
     if (!this.processes.some((p) => p.name === "tool")) new Process(this, "tool");
     this.helmd = new Helmd(this);
   }
@@ -355,7 +359,7 @@ export class Helmd {
     const { world, core, disk } = computer;
     this.knowsPeersAt = world.now + (world.opts.findsPeersMs?.() ?? 0);
     this.clock = {
-      now: () => world.now,
+      now: () => world.now + computer.clockOff,
       after: (ms, fn) => {
         const task = world.after(ms, () => { if (!this.dead) fn(); }, computer);
         return () => { task.cancelled = true; };
@@ -368,7 +372,7 @@ export class Helmd {
       core, hub: this.runtime.hub, podName: computer.name, store: disk,
       runtime: () => this.runtime as unknown as AgentRuntime,
       computers: { publish: () => undefined, canRun: (podId: string) => world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true } as unknown as Computers,
-      targets: () => this.targets(), toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => p.pid), watched: () => false, files: { unsent: async () => [], sync: async () => undefined, has: () => true },
+      targets: () => this.targets(), toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => ({ pid: p.pid })), watched: () => false, files: { unsent: async () => [], sync: async () => undefined, has: () => true },
       forms: { asks: () => [], answers: () => [], setForeign: () => undefined, receive: () => undefined },
       timing: TIMING, clock: this.clock, logger: { ...silentLogger, info: say, warn: say },
       signals: {
@@ -400,7 +404,7 @@ export class Helmd {
       },
     });
     return [
-      ...(world.hub ? [to("hub", world.hub)] : []),
+      ...(world.hub && (world.opts.usesHub?.(this.computer) ?? true) ? [to("hub", world.hub)] : []),
       ...(world.now < this.knowsPeersAt ? [] : world.pods).filter((p) => p !== this.computer && world.opts.linked(index, p.index)).map((p) => to(`http://${p.name}`, p, p.id)),
     ];
   }

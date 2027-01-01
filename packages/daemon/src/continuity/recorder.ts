@@ -22,7 +22,6 @@ export class RunRecorder {
   rev = 0;
   chars = 0;
   private base = 0;
-  private movable = true;
   private readonly steps = new Map<string, RunStep>();
   private readonly sizes = new Map<string, number>();
   private lastId?: string;
@@ -50,10 +49,8 @@ export class RunRecorder {
     return false;
   }
 
-  snapshot(movable: boolean): RunCheckpoint {
-    if (movable !== this.movable) this.rev++;
-    this.movable = movable;
-    return { ...this.of, rev: this.rev, base: this.base, after: 0, movable, steps: [...this.steps.values()] };
+  snapshot(): RunCheckpoint {
+    return { ...this.of, rev: this.rev, base: this.base, after: 0, steps: [...this.steps.values()] };
   }
 
   private put(step: RunStep): void {

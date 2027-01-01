@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 const checkpoint = (over: Partial<RunCheckpoint> = {}): RunCheckpoint => ({
-  runId: newId("run") as RunId, threadId: newId("thread") as ThreadId, podId: laptop, epoch: 1, rev: 1, base: 0, after: 0, movable: true, steps: [], ...over,
+  runId: newId("run") as RunId, threadId: newId("thread") as ThreadId, podId: laptop, epoch: 1, rev: 1, base: 0, after: 0, steps: [], ...over,
 });
 let sent = 0;
 const beat = async (key: string, body: Json) => {

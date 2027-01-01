@@ -15,7 +15,8 @@ export class RunWitnesses {
 
   constructor(
     private readonly store: HubStore,
-    private readonly now: () => number = Date.now,
+    /** Only grows. If it followed a clock that is set forward, every computer would look silent at once. */
+    private readonly now: () => number = () => performance.now(),
   ) {}
 
   /** False when this user asks too often. */

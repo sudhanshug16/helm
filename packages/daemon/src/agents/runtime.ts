@@ -623,7 +623,7 @@ export class AgentRuntime {
       return { runId: r.runId, threadId: thread.id, messageId: r.message.id };
     }
     // Retry pressed again because the reply was lost: that run is already there.
-    const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running")
+    const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running") && !this.deps.continuity().aside(r)
       && (!input.targetPodId || r.podId === input.targetPodId));
     if (active) return { runId: active.id, threadId: thread.id };
     const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
@@ -674,7 +674,7 @@ export class AgentRuntime {
    */
   steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId } | undefined {
     const { core } = this.deps;
-    const runs = activeRuns ?? core.listActiveRuns().filter((r) => r.threadId === threadId);
+    const runs = (activeRuns ?? core.listActiveRuns()).filter((r) => r.threadId === threadId && !this.deps.continuity().aside(r));
     if (!runs.length || runs.some((r) => r.podId !== core.podId || this.deps.continuity().holds(r.id))) return undefined;
     const running = runs.find((r) => r.status === "running");
     const queued = runs.find((r) => r.status === "queued");
@@ -722,7 +722,7 @@ export class AgentRuntime {
         // finished concurrently
       }
     }
-    const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued");
+    const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued" && !this.deps.continuity().aside(r));
     if (queued) return this.leaveFor(queued, message);
     const thread = core.getThread(threadId);
     if (!thread || thread.status !== "active") return undefined;
@@ -1047,7 +1047,7 @@ export class AgentRuntime {
     };
     if (!ready()) return;
     this.active.add(attemptOf(first));
-    let startedAt = Date.now();
+    let startedAt = this.deps.continuity().now;
     try {
       // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices and pull
       // what they wrote. It can bring in messages, settings or a Stop, so everything about the turn is read after it.
@@ -1078,7 +1078,7 @@ export class AgentRuntime {
           await Bun.sleep(TURN_BEFORE_MS);
           release = await this.lockThread(thread.id);
         }
-        startedAt = Date.now();
+        startedAt = this.deps.continuity().now;
         const latest = this.turnHistory(run).history;
         const waiting = this.deps.continuity().waitingBefore(run);
         const notice = [this.deps.cloudWorkspace?.turnNotice(), waiting && waitsNote(core, waiting)].filter(Boolean).join("\n\n") || undefined;
@@ -1124,11 +1124,13 @@ export class AgentRuntime {
 
   /**
    * Where a queued run goes on. The thread lock is this pod's own, but another pod may work on an earlier turn of the
-   * chat: then the run goes there. If the owner keeps the chat on one computer, it waits here for the other one instead.
+   * chat: then the run goes there. If the owner keeps the chat on one computer, it waits here for the other one instead,
+   * and so does one that came back here and finds the chat at work elsewhere.
    */
   private async placeOf(run: AgentRun, ready: () => AgentRun | undefined): Promise<"here" | "wait" | "gone"> {
     const { core } = this.deps;
     if (!(await this.mine(run)) || !ready()) return "gone";
+    if (this.deps.continuity().waitsForNewer(run)) return "wait";
     const before = this.deps.continuity().runBefore(run);
     // One of this pod that is not queued any more had the lock, and is through.
     if (!before || (before.podId === core.podId && before.status !== "queued")) return "here";
@@ -1368,7 +1370,7 @@ export class AgentRuntime {
       if (!(await this.mine(state.run)) || state.abort.signal.aborted) return;
       this.drainSteer(state);
       state.turns++;
-      const askedAt = Date.now();
+      const askedAt = this.deps.continuity().now;
       const messageId = newId("message") as MessageId;
       state.messageId = messageId;
       state.partialText = "";

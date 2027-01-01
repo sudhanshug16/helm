@@ -34,9 +34,9 @@ import { isAhead } from "../mesh/sync-manager";
 import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
-import { pause, systemClock, within, type Clock } from "./clock";
+import { growing, pause, systemClock, within, type Clock } from "./clock";
 import type { Computers } from "./computers";
-import { podBefore, postEarlierPart } from "./earlier-part";
+import { podBefore, podItCameFrom, postEarlierPart } from "./earlier-part";
 import { freezeTrees, killMarked, killTrees, thawTrees, type ProcessMark } from "./processes";
 import { liveDifference, RunRecorder } from "./recorder";
 import type { CheckpointStore } from "./store";
@@ -71,7 +71,7 @@ interface Held {
 
 /** Without a word from the Helm app that the computer woke up, this much time awake says it too. */
 const WOKE_ANYWAY_MS = 60_000;
-/** A turn that fails this soon after the computer slept broke because of it (its connections are gone). */
+/** A turn that fails this soon after it was let go on broke because it had stood still (its connections are gone). */
 const BROKEN_BY_SLEEP_MS = 3 * 60_000;
 /** A queued run older than this was left behind: nobody wants its answer any more, so no pod takes it. */
 const QUEUED_FRESH_MS = 24 * 3_600_000;
@@ -124,7 +124,6 @@ export class RunContinuity {
   private readonly held = new Map<string, Held>();
   /** Processes that are stopped. Each one is continued or killed by `thaw` or `stop`. */
   private readonly frozen = new Set<number>();
-  private readonly frozenTools = new Set<number>();
   /** Runs a witness gave to another pod, while their row here still says they are ours. */
   private readonly lost = new Map<string, RunHolder>();
   /** What those runs had done here, should the other pod never start. */
@@ -174,6 +173,8 @@ export class RunContinuity {
   private readonly waits = new Map<string, PodId>();
   /** Runs the owner let go on without an answer. */
   private readonly free = new Set<string>();
+  /** When each run that was held went on. */
+  private readonly wentOn = new Map<string, number>();
   private settling = false;
   private taking = false;
   private stopped = false;
@@ -187,8 +188,8 @@ export class RunContinuity {
     runtime: () => AgentRuntime;
     computers: Computers;
     targets: () => Witness[];
-    /** Processes that tools started, next to the harnesses. */
-    toolProcesses: () => number[];
+    /** Processes that tools started, next to the harnesses, and the run each one works for. None: somebody else started it. */
+    toolProcesses: () => { pid: number; runId?: string }[];
     /** Somebody has this pod's chats open. */
     watched: () => boolean;
     files: SyncedFiles;
@@ -197,20 +198,22 @@ export class RunContinuity {
     clock?: Clock;
     signals?: Signals;
   }) {
-    this.clock = deps.clock ?? systemClock;
+    const clock = deps.clock ?? systemClock;
+    this.clock = growing(clock, deps.timing.silentMs + deps.timing.gapMs);
     this.signals = deps.signals ?? { freeze: freezeTrees, thaw: thawTrees, kill: killTrees, killMarked };
     this.witness = new RunWitness(() => this.clock.now());
     this.lastTick = this.lastContact = this.now;
     this.witnesses = new Witnesses({
       podId: deps.core.podId, own: this.witness, targets: deps.targets, silentMs: deps.timing.silentMs, beatMs: deps.timing.beatMs, logger: deps.logger,
-      clock: this.clock, known: deps.store.knownWitnesses(),
+      clock: this.clock, wall: () => clock.now(), known: deps.store.knownWitnesses(),
     });
   }
 
   private readonly clock: Clock;
   private readonly signals: Signals;
 
-  private get now(): number {
+  /** Only grows. `sleptSince` and `brokenBySleep` go by it. */
+  get now(): number {
     return this.clock.now();
   }
 
@@ -251,7 +254,7 @@ export class RunContinuity {
     this.save();
     this.stopped = true;
     // An idle harness ends by itself. Nothing may stay stopped.
-    this.signals.kill([...new Set([...this.processes().filter((p) => p.runIds.length).map((p) => p.pid), ...this.frozen, ...this.frozenTools])]);
+    this.signals.kill([...new Set([...this.processes().filter((p) => p.runIds.length).map((p) => p.pid), ...this.frozen])]);
     if (looped && !opts.restarting && this.witnesses.any) {
       // Whoever goes on needs them, and nothing writes here any more.
       await within(this.clock, Promise.all([this.witnesses.reachesHub && this.sendFiles(true), within(this.clock, this.witnesses.sync(), LAST_WORDS_MS)]), LAST_FILES_MS);
@@ -319,9 +322,10 @@ export class RunContinuity {
     return this.sleptAt >= at;
   }
 
-  /** A turn that began at `startedAt` failed. True when sleep broke it: then it starts again from its last step. */
+  /** A turn that began at `startedAt` failed. True when standing still broke it: then it starts again from its last step. */
   brokenBySleep(run: AgentRun, startedAt: number): boolean {
-    if (!this.sleptSince(startedAt) || this.now - this.sleptAt > BROKEN_BY_SLEEP_MS) return false;
+    const wentOn = Math.max(this.sleptAt, this.wentOn.get(run.id) ?? 0);
+    if (wentOn < startedAt || this.now - wentOn > BROKEN_BY_SLEEP_MS) return false;
     this.startAgain(run);
     return true;
   }
@@ -355,7 +359,7 @@ export class RunContinuity {
 
   private startNow(run: AgentRun): void {
     const { core, logger } = this.deps;
-    const last = this.records.get(run.id)?.snapshot(true) ?? this.deps.store.load(run.id);
+    const last = this.records.get(run.id)?.snapshot() ?? this.deps.store.load(run.id);
     const checkpoint = last?.epoch === run.epoch ? last : undefined;
     logger.info("turn starts again from its last step", { area: "continuity", runId: run.id, epoch: run.epoch + 1, steps: checkpoint?.steps.length ?? 0 });
     core.moveRun(run.id, { podId: core.podId, epoch: run.epoch + 1 }, () => postEarlierPart(core, run, checkpoint));
@@ -366,6 +370,22 @@ export class RunContinuity {
     const active = this.deps.core.listActiveRuns().filter((run) => run.threadId === threadId);
     const older = id ? active.slice(0, active.findIndex((run) => run.id === id)) : active;
     return older.findLast((run) => this.waitsOrWorks(run));
+  }
+
+  /**
+   * A turn that came back to its computer (`handBack`) waits for the one that the chat went on with meanwhile elsewhere:
+   * that may be doing the same, and nothing tells them apart. The newer one does not wait, for it found no older one at work.
+   */
+  waitsForNewer({ id, threadId, stays }: AgentRun): boolean {
+    if (!stays) return false;
+    const { core } = this.deps;
+    const active = core.listActiveRuns().filter((run) => run.threadId === threadId);
+    return active.slice(active.findIndex((run) => run.id === id) + 1).some((run) => run.podId !== core.podId && run.status !== "queued" && this.waitsOrWorks(run));
+  }
+
+  /** Nothing in the chat waits for this turn now: its computer is away, or it waits itself (`waitsForNewer`). */
+  aside(run: AgentRun): boolean {
+    return !this.waitsOrWorks(run) || (!!run.stays && run.status === "queued" && run.podId !== this.deps.core.podId);
   }
 
   private freshlyQueued(run: AgentRun): boolean {
@@ -533,7 +553,10 @@ export class RunContinuity {
 
   /** Files that the computer a run came from had changed, and that are not here. */
   filesBehind(runId: string): UnsentFile[] {
-    return this.behind.get(runId)?.files.filter((file) => !this.deps.files.has(file)) ?? [];
+    const run = this.deps.core.runs.get(runId);
+    // A helmd that was started again asks who heard that computer last.
+    const files = this.behind.get(runId)?.files ?? (run && run.epoch > 1 ? this.witnesses.wordOf(podItCameFrom(this.deps.core, run) ?? "")?.unsent : undefined) ?? [];
+    return files.filter((file) => !this.deps.files.has(file));
   }
 
   /** The Helm app: this computer woke up. */
@@ -564,7 +587,7 @@ export class RunContinuity {
   }
 
   private processOf(run: AgentRun): number | undefined {
-    return this.processes().find((p) => p.runIds.includes(run.id))?.pid ?? this.deps.runtime().harnessProcessFor(run);
+    return this.harnesses().find((p) => p.runIds.includes(run.id))?.pid ?? this.deps.runtime().harnessProcessFor(run);
   }
 
   private afterSleep(): void {
@@ -579,9 +602,8 @@ export class RunContinuity {
   /** No witness has answered for too long: somebody else may soon go on with what runs here. */
   private noticeCut(): void {
     if (!this.timer || this.asleep) return;
-    if (this.witnesses.confirmed) this.free.clear();
-    if (this.witnesses.permitted) return;
-    const runs = this.own().filter((run) => !this.held.has(run.id) && !this.free.has(run.id) && this.knownElsewhere(run));
+    for (const run of this.own()) if (this.free.has(run.id) && this.witnesses.confirmed(this.ownSince(run))) this.free.delete(run.id);
+    const runs = this.own().filter((run) => !this.held.has(run.id) && !this.free.has(run.id) && this.knownElsewhere(run) && !this.witnesses.permitted(this.ownSince(run)));
     if (!runs.length) return;
     this.deps.logger.info("no other computer answers: turns wait", { area: "continuity", runs: runs.length });
     this.holdAll(runs);
@@ -589,6 +611,19 @@ export class RunContinuity {
 
   private knownElsewhere(run: AgentRun): boolean {
     return (this.came.get(run.id) ?? 0) <= this.lastContact;
+  }
+
+  /**
+   * Since when others may know that this pod has the run (rule 4, for both sides of it). Whoever knows a run that its
+   * owner started itself has that from the owner. Of any other run they may have known before the owner did: 0.
+   */
+  private since(hold: RunHolder): number {
+    const started = hold.epoch === 1 ? this.deps.core.runs.startedBy(hold.runId) : undefined;
+    return started?.podId === hold.podId ? started.at : 0;
+  }
+
+  private ownSince(run: AgentRun): number {
+    return this.since({ runId: run.id, epoch: run.epoch, podId: run.podId });
   }
 
   /** Something the others should hear of soon. */
@@ -629,12 +664,14 @@ export class RunContinuity {
     const waits = () => this.held.size > 0 && !this.stopped && !this.asleep;
     void (async () => {
       while (waits()) {
+        // The Hub was turned off meanwhile, and nobody else is there.
+        if (!this.witnesses.any) return this.release([...this.held.values()]);
         const answers = await this.beat({ now: true, bare: true });
         const synced = await Promise.all(answers.map((a) => within(this.clock, a.witness.sync().then(() => true, () => false), SYNC_TIMEOUT_MS)));
         if (!waits()) return;
         // The Hub hears most of the others. A network that comes back in pieces may reach it a little later.
         const early = this.witnesses.hubSilent(since) && this.now - since < this.deps.timing.silentMs / 3;
-        if (!early && synced.some(Boolean) && this.witnesses.confirmed) this.release([...this.held.values()]);
+        if (!early && synced.some(Boolean)) this.release([...this.held.values()].filter((h) => this.sharing(h).every((other) => this.witnesses.confirmed(this.ownSince(other.run)))));
         if (this.held.size) await pause(this.clock, this.deps.timing.beatMs);
       }
     })().catch((e) => this.deps.logger.warn("checking turns after sleep failed", { area: "continuity", error: errorMessage(e) }))
@@ -657,12 +694,15 @@ export class RunContinuity {
         if (ours && !anyway && this.claimant(now)) continue;
         this.held.delete(h.run.id);
         done.push(h);
-        if (ours) mine.push(h);
+        if (ours) {
+          mine.push(h);
+          this.wentOn.set(h.run.id, this.now);
+        }
         else runtime().drop(h.run.id);
       }
     } finally {
       // Only now: a harness that has a lost run was killed above.
-      this.thaw(anyway);
+      this.thaw();
       for (const h of done) h.decide();
       if (done.length && this.witnesses.any) this.sayHeld();
     }
@@ -677,24 +717,18 @@ export class RunContinuity {
       const run = this.deps.core.runs.get(id);
       if (run) this.hold(run);
     }
-    const harnesses = working.map((p) => p.pid).filter((pid) => !this.frozen.has(pid));
-    const tools = this.deps.toolProcesses().filter((pid) => !this.frozenTools.has(pid));
+    const pids = working.map((p) => p.pid).filter((pid) => !this.frozen.has(pid));
     // Written down first: whoever finds them after a crash must be able to kill them.
     this.save();
-    for (const pid of harnesses) this.frozen.add(pid);
-    for (const pid of tools) this.frozenTools.add(pid);
-    this.signals.freeze([...harnesses, ...tools]);
+    for (const pid of pids) this.frozen.add(pid);
+    this.signals.freeze(pids);
   }
 
-  /** Rule 7: a process stays stopped only for a held run that works in it. Nobody knows which run a tool belongs to. */
-  private thaw(tools = false): void {
+  /** Rule 7: a process stays stopped only for a held run that works in it. */
+  private thaw(): void {
     const keep = new Set(this.processes().filter((p) => p.runIds.some((id) => this.held.has(id))).map((p) => p.pid));
     const free = [...this.frozen].filter((pid) => !keep.has(pid));
     for (const pid of free) this.frozen.delete(pid);
-    if (tools || !this.held.size) {
-      free.push(...this.frozenTools);
-      this.frozenTools.clear();
-    }
     if (free.length) this.signals.thaw(free);
   }
 
@@ -707,8 +741,13 @@ export class RunContinuity {
     this.deps.hub.publish(this.heldEvent());
   }
 
-  private processes(): { pid: number; runIds: string[] }[] {
+  private harnesses(): { pid: number; runIds: string[] }[] {
     return this.deps.runtime().harnessProcesses();
+  }
+
+  /** Harnesses, and what tools started, each with the runs it works for. */
+  private processes(): { pid: number; runIds: string[] }[] {
+    return [...this.harnesses(), ...this.deps.toolProcesses().map(({ pid, runId }) => ({ pid, runIds: runId ? [runId] : [] }))];
   }
 
   /* --------------------------------- beats ---------------------------------- */
@@ -760,10 +799,14 @@ export class RunContinuity {
     return now - this.lastOp < 30_000 || this.deps.watched() || this.deps.core.listActiveRuns().some((run) => this.waitsOrWorks(run));
   }
 
-  /** Beat now, for news that should not wait. */
-  private nudge(): void {
+  /** Beat soon, for news that should not wait, or `now`. */
+  private nudge(now = false): void {
     if (this.stopped || !this.timer) return;
-    this.nudgeTimer ??= this.clock.after(Math.max(50, this.lastBeat + 300 - this.now), () => {
+    if (now) {
+      this.nudgeTimer?.();
+      this.nudgeTimer = undefined;
+    }
+    this.nudgeTimer ??= this.clock.after(now ? 0 : Math.max(50, this.lastBeat + 300 - this.now), () => {
       this.nudgeTimer = undefined;
       this.round();
     });
@@ -793,19 +836,14 @@ export class RunContinuity {
       unsent: this.unsent,
       asks: this.deps.forms.asks(),
       answers: this.deps.forms.answers(),
-      checkpoints: [...this.records.values()].map((r) => this.snapshot(r)).filter((c) => (this.came.get(c.runId) ?? 0) <= this.lastContact),
+      checkpoints: [...this.records.values()].map((r) => r.snapshot()).filter((c) => (this.came.get(c.runId) ?? 0) <= this.lastContact),
     };
-  }
-
-  private snapshot(record: RunRecorder): RunCheckpoint {
-    const { core } = this.deps;
-    return record.snapshot(core.getThread(record.of.threadId)?.pinnedPodId !== record.of.podId && !core.runs.get(record.of.runId)?.stays);
   }
 
   private save(): void {
     try {
-      for (const record of this.records.values()) this.deps.store.save(this.snapshot(record));
-      this.deps.store.saveProcesses([...this.processes().map((p) => p.pid), ...this.deps.toolProcesses()]);
+      for (const record of this.records.values()) this.deps.store.save(record.snapshot());
+      this.deps.store.saveProcesses(this.processes().map((p) => p.pid));
       this.deps.store.saveWitnesses(this.witnesses.known());
     } catch (e) {
       this.deps.logger.warn("could not save what running turns did", { area: "continuity", error: errorMessage(e) });
@@ -829,7 +867,8 @@ export class RunContinuity {
 
   /** Show what agents on the other computers ask the owner. */
   private hearForms(): void {
-    this.deps.forms.setForeign(this.witnesses.others().flatMap(({ podId, asks = [] }) => asks.map((ask) => ({ podId, ask }))));
+    const pods = this.witnesses.recent();
+    this.deps.forms.setForeign(pods.flatMap(({ podId, asks = [] }) => asks.map((ask) => ({ podId, ask }))), new Set(pods.map((p) => p.podId)));
   }
 
   /** The witness has ops this pod lacks, or the other way round. */
@@ -873,7 +912,7 @@ export class RunContinuity {
     const record = this.records.get(runId);
     this.records.delete(runId);
     if (record) {
-      const last = this.snapshot(record);
+      const last = record.snapshot();
       this.given.set(runId, last);
       this.deps.store.lost(last);
       this.deps.logger.info("another computer went on with this turn", { area: "continuity", runId, podId: to.podId, epoch: to.epoch });
@@ -898,7 +937,7 @@ export class RunContinuity {
     if (lost && !outranks(lost, run)) this.lost.delete(run.id);
     if (isTerminalRunStatus(run.status)) {
       this.hasEnded(run, this.now);
-      for (const map of [this.records, this.shown, this.lost, this.given, this.goneSince, this.refused, this.came, this.workedAt, this.behind, this.waits]) map.delete(run.id);
+      for (const map of [this.records, this.shown, this.lost, this.given, this.goneSince, this.refused, this.came, this.workedAt, this.wentOn, this.behind, this.waits]) map.delete(run.id);
       this.free.delete(run.id);
       this.deps.store.drop(run.id);
       const held = this.held.get(run.id);
@@ -916,7 +955,11 @@ export class RunContinuity {
     // It starts again from a later hold: what was held is from before.
     const held = this.held.get(run.id);
     if (held && held.run.epoch !== run.epoch) this.release([held]);
-    if (!this.came.has(run.id)) this.came.set(run.id, this.now);
+    if (!this.came.has(run.id)) {
+      this.came.set(run.id, this.now);
+      // Before its ops are out: who knows of the run has to know who may let this pod work on it (rule 4).
+      this.nudge(true);
+    }
     this.shown.delete(run.id);
     this.given.delete(run.id);
     if (run.status === "queued" || this.records.get(run.id)?.of.epoch === run.epoch || core.getThread(run.threadId)?.kind === "system_internal") return;
@@ -942,7 +985,7 @@ export class RunContinuity {
     this.lastOp = this.now;
     const { wallMs } = decodeHlc(entry.hlc);
     if (origin === "remote") this.contact();
-    else this.witnesses.wrote(wallMs);
+    this.witnesses.wrote(wallMs);
     if (entry.payload.table === "agent_runs") {
       const { epoch, pod_id, status } = (entry.payload.fields ?? {}) as { epoch?: number; pod_id?: PodId; status?: AgentRun["status"] };
       this.witness.learn({ runId: entry.entityId as AgentRun["id"], epoch: epoch ?? 1, podId: pod_id ?? entry.podId }, status);
@@ -1055,7 +1098,7 @@ export class RunContinuity {
   /** The newest checkpoint of `run`, if it is from its present holder. */
   private checkpointOf(run: AgentRun): RunCheckpoint | undefined {
     const own = this.records.get(run.id);
-    return [this.witness.checkpoint(run.id), this.given.get(run.id), own && this.snapshot(own)].find((c) => c?.epoch === run.epoch && c.podId === run.podId);
+    return [this.witness.checkpoint(run.id), this.given.get(run.id), own?.snapshot()].find((c) => c?.epoch === run.epoch && c.podId === run.podId);
   }
 
   private async takeRun(run: AgentRun): Promise<boolean> {
@@ -1073,7 +1116,9 @@ export class RunContinuity {
     const from = holder.podId === core.podId && run.podId !== core.podId ? row : holder;
     const gone = (since?: number) => {
       const worked = this.workedAt.get(run.id);
-      return this.witnesses.gone(from.podId, { ...(since && { since }), ...(worked?.podId === from.podId && { workedAt: worked.at }) });
+      return this.witnesses.gone(from.podId, {
+        ...(since && { since }), ...(worked?.podId === from.podId && { workedAt: worked.at }), hasSince: this.since({ ...from, runId: run.id }),
+      });
     };
     if (from.podId === core.podId || !gone()) {
       this.goneSince.delete(run.id);
@@ -1090,8 +1135,7 @@ export class RunContinuity {
     const checkpoint = this.checkpointOf(run);
     // Nobody knows what it did: only its own computer can go on.
     if (!checkpoint && !this.freshlyQueued(run)) return false;
-    const kept = thread.pinnedPodId ? thread.pinnedPodId !== core.podId : run.podId !== core.podId && checkpoint?.movable === false;
-    if (kept || !computers.canRun(core.podId, role)) return false;
+    if ((thread.pinnedPodId && thread.pinnedPodId !== core.podId) || !computers.canRun(core.podId, role)) return false;
     // The first in the owner's order goes at once, the next ones only if it does not.
     const rank = thread.pinnedPodId ? 0 : this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
     if (this.now - since < rank * 5 * timing.beatMs) return false;

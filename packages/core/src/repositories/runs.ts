@@ -1,4 +1,6 @@
 import {
+  decodeHlc,
+  type Hlc,
   AgentRunStatus,
   isTerminalRunStatus,
   MAX_RUN_EPOCH,
@@ -291,6 +293,12 @@ export class RunRepository {
   }
 
   /** Every non-terminal run (queued, running, waiting for input), oldest first; ties in insertion order. */
+  /** The pod that started a run, and when, as the op log has it. */
+  startedBy(id: string): { podId: PodId; at: number } | undefined {
+    const op = this.ctx.db.get<{ pod_id: string; hlc: Hlc }>("SELECT pod_id, hlc FROM op_log WHERE entity_id = ? AND kind = 'upsert' ORDER BY seq LIMIT 1", id);
+    return op && { podId: op.pod_id as PodId, at: decodeHlc(op.hlc).wallMs };
+  }
+
   listActive(): AgentRun[] {
     return this.ctx.db
       .all<RunRow>(`SELECT * FROM agent_runs WHERE ${ACTIVE_RUN_FILTER} ORDER BY created_at, rowid`, ...ACTIVE_RUN_PARAMS)

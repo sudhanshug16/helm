@@ -775,6 +775,7 @@ export class HelmDaemon {
       forms: this.secretRequests,
       timing: runTiming(env, opts.runTiming),
     });
+    this.cli.held = (runId) => this.continuity.holds(runId);
     this.secretRequests.onNews = () => this.continuity.news();
     this.memoryWriter = new MemoryWriter({
       core: this.core,

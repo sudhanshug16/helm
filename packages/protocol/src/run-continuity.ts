@@ -20,8 +20,9 @@ import { SecretRequest } from "./secret-requests";
  *    by then), or it was silent for POD_SILENT_MS at every witness it had named, each asked just now. Who reaches
  *    nobody else may be the one that is cut off, so silence proves nothing to it: two computers without a Hub hand over
  *    only when one says that it leaves.
- * 4. Only a witness that the owner had named to all its others counts for rule 2. So whoever lets the owner go on is
- *    always asked in rule 3, however the network falls apart.
+ * 4. Only a witness that the owner had named to all its others counts for rule 2. For a run that the owner started itself,
+ *    only what it said since then matters: nobody knew of the run before, and in rule 3 older words do not count. So whoever lets the owner go on is always asked in rule 3, however the
+ *    network falls apart. The Hub is always named while it is set up.
  * 5. A claim asks every witness that answers, in one order for everybody (the Hub first), and needs a yes from all. A
  *    witness says no when it has heard the owner since, when the run ended, or when somebody else has it or claims it.
  *    So of two claimers one wins, and the other one names the claim no longer in its next beat, which frees it.
@@ -85,8 +86,6 @@ export const RunCheckpoint = z.object({
   base: z.number().int().nonnegative(),
   /** Not 0: only the steps that changed after this `rev` (`checkpointAfter`). */
   after: z.number().int().nonnegative(),
-  /** False when only this pod can go on: the owner pinned the chat to it, or its folder is nowhere else. */
-  movable: z.boolean(),
   steps: z.array(RunStep),
 });
 export type RunCheckpoint = z.infer<typeof RunCheckpoint>;
@@ -138,7 +137,7 @@ export const RunBeatRequest = z.object({
   sentAt: z.number(),
   /** Whose answers let this pod go on working: `hub`, or pod ids. */
   witnesses: z.array(z.string()).max(200).default([]),
-  /** Said once, right before the computer sleeps or helmd stops, when everything is stopped: its movable runs are free. */
+  /** Said once, right before the computer sleeps or helmd stops, when everything is stopped: its runs are free. */
   leaving: z.enum(["sleep", "shutdown"]).optional(),
   /** What changed in the checkpoints of its runs since this witness last answered. */
   checkpoints: z.array(RunCheckpoint).max(100).default([]),
@@ -167,6 +166,8 @@ export const PodWord = z.object({
   silentMs: z.number().nonnegative(),
   leaving: z.boolean(),
   witnesses: z.array(z.string()),
+  /** `sentAt` of the beat that named `witnesses`: the answer to somebody's beat is a word too, and names none. */
+  namedAt: z.number(),
   unsent: z.array(UnsentFile).optional(),
   asks: z.array(SecretAsk).optional(),
 });
@@ -281,8 +282,9 @@ export class RunWitness {
     const known = this.pods.get(podId);
     // For a while only: a computer's clock may have been set back.
     if (known && sentAt < known.sentAt && this.now() - known.at < OWNER_STOPS_MS) return false;
+    const named = word.witnesses ? { witnesses: word.witnesses, namedAt: sentAt } : { witnesses: known?.witnesses ?? [], namedAt: known?.namedAt ?? 0 };
     this.pods.set(podId, {
-      podId: podId as PodId, name: word.name ?? known?.name, sentAt, at: this.now(), leaving: !!word.leaving, witnesses: word.witnesses ?? known?.witnesses ?? [],
+      podId: podId as PodId, name: word.name ?? known?.name, sentAt, at: this.now(), leaving: !!word.leaving, ...named,
       unsent: word.unsent ?? known?.unsent, asks: word.asks ?? known?.asks,
     });
     return true;

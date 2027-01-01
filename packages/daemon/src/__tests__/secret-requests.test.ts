@@ -208,7 +208,7 @@ test("a form can be answered on another computer, and only the one that asks can
   const [asks, answers] = pods as [typeof pods[0], typeof pods[0]];
   try {
     const waiting = asks.manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "secretRef" });
-    const show = () => answers.manager.setForeign(asks.manager.asks().map((ask) => ({ podId: asks.core.podId, ask })));
+    const show = () => answers.manager.setForeign(asks.manager.asks().map((ask) => ({ podId: asks.core.podId, ask })), new Set([asks.core.podId]));
     show();
     const [request] = answers.manager.list();
     const values = Object.fromEntries(request!.fields.map((field) => [field.name, "synthetic-value"]));

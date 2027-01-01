@@ -21,6 +21,7 @@ const PLACES: Record<string, WorldOptions> = {
   "four computers, one of them only on the Hub": { pods: 4, hub: true, linked: (a, b) => a < 3 && b < 3, harness: (i) => (i % 2 ? "shared" : "own"), findsPeersMs: () => 5 * SECOND },
   "four computers without a Hub": { pods: 4, hub: false, linked: pair, harness: (i) => (i ? "own" : "shared"), findsPeersMs: () => 2 * SECOND },
   "two computers without a Hub": { pods: 2, hub: false, linked: pair, harness: () => "shared" },
+  "a chain of four computers without a Hub": { pods: 4, hub: false, linked: (a, b) => Math.abs(a - b) === 1, harness: (i) => (i % 2 ? "own" : "shared") },
   "two computers and a Hub": { pods: 2, hub: true, linked: pair, harness: (i) => (i ? "none" : "shared") },
 };
 
@@ -91,6 +92,12 @@ function trouble(w: World, left: Set<string>): void {
   const dice = w.random();
   const nodes: (Computer | Hub)[] = [...w.pods, ...(w.hub ? [w.hub] : [])];
   if (pod.asleep || !pod.helmd) return;
+  if (w.random() < 0.06) {
+    const ms = w.between(-300 * SECOND, 300 * SECOND);
+    w.note(`${pod.name}'s clock is set ${ms < 0 ? "back" : "forward"} by ${(Math.abs(ms) / 1000).toFixed(0)} s`);
+    pod.clockOff += ms;
+    return;
+  }
   if (dice < 0.22) {
     const ms = w.between(SECOND, 150 * SECOND);
     w.note(`${pod.name} says it sleeps, for ${(ms / 1000).toFixed(0)} s`);
@@ -153,6 +160,18 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
       }
     }
     await w.play(150 * SECOND);
+    if (w.hub) {
+      const [away, ...here] = w.pods as [Computer, ...Computer[]];
+      w.note(`everything is well again, but ${away.name} stays asleep`);
+      w.heal();
+      await w.play(SECOND);
+      if (w.random() < 0.5) void away.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      away.sleep();
+      const open = () => here.flatMap((p) => p.core.listActiveRuns().filter((r) => r.podId === p.id).map((r) => `${p.name}'s ${r.id.slice(-4)}`));
+      await w.play(12 * MINUTE, () => !open().length);
+      if (open().length) throw new Error(`waits for a computer that is away: ${open().join(", ")}`);
+    }
     w.note("everything is well again");
     w.heal();
     const rows = (pod: Computer) => pod.core.listRuns({ limit: 200 }).items.map((r) => [r.id, r.status, r.podId, r.epoch, r.summary]).sort();
@@ -459,6 +478,112 @@ describe("who goes on, and who does not", () => {
   });
 });
 
+describe("who may work on", () => {
+  test("a computer that fell asleep while the Hub was away holds no turn up once the Hub is back", async () => {
+    const { w, A, B } = stage({ pods: 2, linked: pair });
+    const runId = await begin(w, A);
+    w.hub!.asleep = true;
+    await w.play(36 * SECOND);
+    B.sleep();
+    await w.play(10 * SECOND);
+    w.hub!.asleep = false;
+    await w.play(2 * MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A1 running", 0]);
+    const next = A.say();
+    await w.play(10 * SECOND);
+    expect([at(A, next), held(A)]).toEqual(["A1 running", 0]);
+    await w.play(5 * MINUTE);
+    expect(at(A, runId)).toBe("A1 completed");
+  });
+
+  test("a new turn is not held up by what a computer that is away was told before", async () => {
+    // B does not answer for a while, C hears so and falls asleep, B is back.
+    const { w, A, B, C } = stage({ hub: false, linked: pair });
+    await w.play(15 * SECOND);
+    w.cut(A.id, B.id);
+    await w.play(40 * SECOND);
+    C.sleep();
+    w.cuts.clear();
+    await w.play(20 * SECOND);
+    const runId = A.say();
+    await w.play(2 * MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A1 running", 0]);
+  });
+
+  test("what an owner said before it had the turn is no proof that nobody lets it work", async () => {
+    // A square: A reaches B and C, and D reaches them too.
+    const { w, A, B, C } = stage({ pods: 4, hub: false, linked: (a, b) => a !== b && a + b !== 3 });
+    const D = w.pods[3]!;
+    await w.play(15 * SECOND);
+    w.cut(A.id, B.id);
+    await w.play(40 * SECOND);
+    // C was told that nobody but C counts. Now it loses A, and B is back.
+    w.cut(A.id, C.id);
+    w.cuts.delete(`${A.id}>${B.id}`);
+    w.cuts.delete(`${B.id}>${A.id}`);
+    await w.play(20 * SECOND);
+    const runId = A.say();
+    await w.play(2 * MINUTE);
+    // C hears of the turn through D.
+    expect([at(D, runId), at(C, runId), held(A), w.workers(runId)]).toEqual(["A1 running", "A1 running", 0, [A]]);
+    expect(C.helmd!.continuity.witness.checkpoint(runId)?.steps.length).toBeGreaterThan(0);
+  });
+
+  test("the Hub is turned on after everybody said goodbye: the next turn is not held", async () => {
+    let on = false;
+    const { w, A, B, C } = stage({ linked: pair, usesHub: () => on });
+    await begin(w, A);
+    for (const pod of [B, C]) void pod.helmd!.continuity.sleeping();
+    await w.play(2 * SECOND);
+    for (const pod of [B, C]) pod.sleep();
+    await w.play(6 * MINUTE);
+    on = true;
+    await w.play(MINUTE);
+    const next = A.say();
+    await w.play(MINUTE);
+    expect([at(A, next), held(A)]).toEqual(["A1 running", 0]);
+  });
+
+  test("the Hub is turned off during a turn of the only computer: the turn goes on", async () => {
+    let on = true;
+    const { w, A } = stage({ pods: 1, usesHub: () => on });
+    const runId = await begin(w, A);
+    on = false;
+    await w.play(2 * MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A1 running", 0]);
+    A.sleep();
+    await w.play(MINUTE);
+    A.wake();
+    await w.play(5 * MINUTE);
+    expect(at(A, runId)).toBe("A1 completed");
+
+    on = true;
+    await w.play(MINUTE);
+    const next = A.say();
+    await w.play(10 * SECOND);
+    w.hub!.asleep = true;
+    await w.play(MINUTE);
+    expect([at(A, next), held(A)]).toEqual(["A1 running", 1]);
+    on = false;
+    await w.play(30 * SECOND);
+    expect([at(A, next), held(A)]).toEqual(["A1 running", 0]);
+  });
+
+  test("a clock that is set back or forward takes no turn away from the computer that works on it", async () => {
+    for (const places of [{}, { linked: pair }]) for (const seconds of [-30, -60, -120, -600, -7_200, 600]) {
+      const { w, A, B } = stage(places);
+      const runId = await begin(w, A);
+      A.clockOff += seconds * SECOND;
+      await w.play(3 * SECOND);
+      await w.play(2 * MINUTE);
+      expect([seconds, at(B, runId), held(A), w.workers(runId)]).toEqual([seconds, "A1 running", 0, [A]]);
+      await w.play(4 * MINUTE);
+      expect(w.pods.map((p) => at(p, runId))).toEqual(Array(3).fill("A1 completed"));
+      w.close();
+    }
+  });
+});
+
 test("an hour of one busy turn sends what changed, not everything again and again", async () => {
   let now = 1_000_000;
   const clock = { now: () => now, after: () => () => undefined };
@@ -466,7 +591,7 @@ test("an hour of one busy turn sends what changed, not everything again and agai
   let sent = 0;
   let largest = 0;
   const witnesses = new Witnesses({
-    podId: "pod_01MB6QTA25T4ZCYSVC00000001", own: new RunWitness(clock.now), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock,
+    podId: "pod_01MB6QTA25T4ZCYSVC00000001", own: new RunWitness(clock.now), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock, wall: clock.now,
     targets: () => [{ id: "hub", sync: async () => undefined, post: async (_what, body) => {
       const size = JSON.stringify(body).length;
       sent += size;
@@ -476,7 +601,7 @@ test("an hour of one busy turn sends what changed, not everything again and agai
   });
   const of = { runId: "run_01MB6QTA25T4ZCYSVC430ZVR9S", threadId: "thr_01MB6QTA25T4ZCYSVC430ZVR9S", podId: "pod_01MB6QTA25T4ZCYSVC00000001", epoch: 1 } as unknown as RunCheckpoint;
   const record = new RunRecorder(of);
-  const beat = () => witnesses.beat({ podName: "A", working: [{ runId: of.runId, epoch: 1 }], ended: [], claims: [], checkpoints: [record.snapshot(true)] });
+  const beat = () => witnesses.beat({ podName: "A", working: [{ runId: of.runId, epoch: 1 }], ended: [], claims: [], checkpoints: [record.snapshot()] });
   for (let n = 0; n < 900; n++) {
     const call = { id: `c${n}`, tool: "Bash", input: { command: `step ${n}` } };
     const event = { type: "message.tool_call" as const, threadId: of.threadId, runId: of.runId, messageId: "msg_01MB6QTA25T4ZCYSVC430ZVR9S" as MessageId };
@@ -489,7 +614,7 @@ test("an hour of one busy turn sends what changed, not everything again and agai
   }
   const has = hub.checkpoint(of.runId)!;
   expect(has.rev).toBe(record.rev);
-  expect(has.steps).toEqual(record.snapshot(true).steps);
+  expect(has.steps).toEqual(record.snapshot().steps);
   // 7 MB of results, and now and then the shortened old ones.
   expect(sent).toBeLessThan(20_000_000);
   expect(largest).toBeLessThan(RUN_BEAT_MAX_BYTES / 4);
@@ -510,7 +635,7 @@ test("a goodbye is the last word, also when a beat was under way", async () => {
   const answers: (() => void)[] = [];
   const podId = "pod_01MB6QTA25T4ZCYSVC00000001";
   const witnesses = new Witnesses({
-    podId, own: new RunWitness(clock.now), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock,
+    podId, own: new RunWitness(clock.now), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock, wall: clock.now,
     targets: () => [{ id: "hub", sync: async () => undefined, post: async (_what, body) => {
       const answer = hub.beat(structuredClone(body) as RunBeatRequest);
       await new Promise<void>((done) => answers.push(done));

@@ -5,7 +5,7 @@ const laptop = newId("pod") as PodId;
 const server = newId("pod") as PodId;
 const checkpoint = (over: Partial<RunCheckpoint> = {}): RunCheckpoint => ({
   runId: newId("run") as RunCheckpoint["runId"], threadId: newId("thread") as RunCheckpoint["threadId"],
-  podId: laptop, epoch: 1, rev: 1, base: 0, after: 0, movable: true, steps: [], ...over,
+  podId: laptop, epoch: 1, rev: 1, base: 0, after: 0, steps: [], ...over,
 });
 let sent = 0;
 const beat = (over: Partial<RunBeatRequest>) => RunBeatRequest.parse({ podId: laptop, sentAt: ++sent, ...over });

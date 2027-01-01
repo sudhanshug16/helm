@@ -57,8 +57,11 @@ interface State {
   name?: string;
   okAt: number;
   alone: boolean;
-  /** Whom it was told are this pod's witnesses: the list it confirmed last, and later ones it may have got. */
-  lists: { n: number; names: string[] }[];
+  /**
+   * Whom it was told are this pod's witnesses, and when (`sentAt` of the beat): the list it confirmed last, and later
+   * ones it may have got.
+   */
+  lists: { at: number; names: string[] }[];
   /** When that began, for one that never answered. */
   toldAt: number;
   /** What it has of this pod's runs, by `holdKey`. Unknown: it may have been restarted. */
@@ -70,6 +73,9 @@ interface State {
   retryAt: number;
   heard?: Omit<View, "name"> & { at: number };
 }
+
+/** The lists that `state` may go by for a run that this pod has since `since`. */
+const listsFor = ({ lists }: State, since: number): State["lists"] => lists.filter((l) => l.at >= since);
 
 /** A beat holds at most this many characters of checkpoints; JSON in UTF-8 can take more bytes than characters. */
 const BEAT_CHARS = RUN_BEAT_MAX_BYTES / 3;
@@ -91,7 +97,6 @@ export class Witnesses {
   /** The last word of each pod that any witness passed on, for one that forgets it. */
   private readonly words = new Map<string, PodWord & { at: number }>();
   private lastStamp = 0;
-  private lists = 0;
 
   constructor(private readonly deps: {
     podId: string;
@@ -101,13 +106,19 @@ export class Witnesses {
     silentMs: number;
     beatMs: number;
     logger: Logger;
+    /** Only grows (`growing`). */
     clock: Clock;
+    /** What the computer's clock says, for times that other computers compare. */
+    wall: () => number;
     /** From before a restart. */
     known?: Record<string, KnownWitness>;
   }) {
     this.awakeSince = this.now;
+    const at = this.stamp();
     for (const [id, { name, okAt, alone, names }] of Object.entries(deps.known ?? {})) {
-      this.states.set(id, { ...this.fresh(), name, okAt, alone, lists: [{ n: 0, names }] });
+      // One from the future is from before the clock was set back, nobody knows how long ago.
+      const since = okAt < this.now ? { okAt } : { okAt: 0, toldAt: this.now };
+      this.states.set(id, { ...this.fresh(), ...since, name, alone, lists: [{ at, names }] });
     }
   }
 
@@ -122,15 +133,15 @@ export class Witnesses {
 
   /** Somebody could know that a run went on elsewhere. */
   get any(): boolean {
-    return this.deps.targets().length > 0 || this.told().length > 0;
+    return this.deps.targets().length > 0 || [...this.states].some(([id, s]) => this.remembers(id, s));
   }
 
   /** The time of a beat or a claim. It only grows, also when the computer's clock is set back. */
   stamp(): number {
-    return this.lastStamp = Math.max(this.now, this.lastStamp + 0.001);
+    return this.lastStamp = Math.max(this.deps.wall(), this.lastStamp + 0.001);
   }
 
-  /** This pod wrote an op with this time, which runs ahead when another computer's clock does: beats come after it. */
+  /** This pod has an op with this time, which runs ahead when another computer's clock does: beats come after it. */
   wrote(at: number): void {
     this.lastStamp = Math.max(this.lastStamp, at);
   }
@@ -171,23 +182,25 @@ export class Witnesses {
     const answer: Answer = { witness, lost: [], checkpoints: [] };
     const beat = ++state.beats;
     const send = async (checkpoints: RunCheckpoint[], bare: boolean) => {
-      const list = this.tell(state);
+      const sentAt = this.stamp();
+      const list = this.tell(state, sentAt);
       // A dead connection must be noticed soon, but a slow one needs time for checkpoints.
       const timeoutMs = opts.timeoutMs ?? (bare && witness.podId && this.gone(witness.podId) ? 1_000 : Math.max(1_000, this.scaled(BEAT_RETRY_MS)) * (bare ? 1 : 3));
       const res = RunBeatResponse.parse(await witness.post("beat", {
         ...rest,
         podId: podId as PodId,
-        sentAt: this.stamp(),
-        witnesses: list.names,
+        sentAt,
+        witnesses: list,
         working: body.working.slice(0, 500),
         ended: ended.filter((e) => e.at >= state.okAt).slice(-500).map(({ at: _, ...e }) => e),
         checkpoints,
         ...(!bare && { have: Object.fromEntries([...own.checkpoints(), ...answer.checkpoints].map((c) => [holdKey(c), c.rev])) }),
       } satisfies RunBeatRequest, timeoutMs));
       state.okAt = Math.max(state.okAt, at);
-      state.lists = state.lists.filter((l) => l.n >= list.n);
+      state.lists = state.lists.filter((l) => l.at >= sentAt);
       state.got = res.got;
-      state.alone = !!res.alone;
+      // For the Hub this is what it knows now: another computer may come at any time.
+      state.alone = witness.id === HUB ? res.pods.every((p) => p.podId === podId) : !!res.alone;
       state.heard = { at: this.now, pods: res.pods, listeningMs: res.listeningMs, hub: !!res.hub };
       for (const word of res.pods) if (word.sentAt > (this.words.get(word.podId)?.sentAt ?? 0)) this.words.set(word.podId, { ...word, at: this.now });
       if (witness.podId && res.sentAt !== undefined) own.saw(witness.podId, res.sentAt, { asks: res.asks ?? [] });
@@ -229,25 +242,36 @@ export class Witnesses {
     }
   }
 
-  /** Rule 2: this pod may work, for a witness answered not long ago, or nobody is there who could give its runs away. */
-  get permitted(): boolean {
-    const could = this.told().some((s) => !s.alone && !(s.name && this.deps.own.podList().some((p) => p.podId === s.name && p.leaving)));
-    return !could || this.confirmed;
+  /**
+   * Rule 2: this pod may work on a run that it has since `since` (by `sentAt`), for a witness answered not long ago, or
+   * nobody is there who could give the run away.
+   */
+  permitted(since: number): boolean {
+    const left = new Set<string>(this.deps.own.podList().filter((p) => p.leaving).map((p) => p.podId));
+    const could = [...this.states].some(([id, s]) => this.binds(id, s, since) && !(id !== HUB && s.alone) && !(s.name && left.has(s.name)));
+    return !could || this.confirmed(since);
   }
 
-  /** A witness that counts answered not long ago. */
-  get confirmed(): boolean {
+  /** A witness that counts for such a run answered not long ago. */
+  confirmed(since: number): boolean {
     const after = Math.max(this.awakeSince, this.now - this.scaled(OWNER_STOPS_MS));
-    return [...this.states.values()].some((s) => s.okAt >= after && this.counts(s));
+    return [...this.states.values()].some((s) => s.okAt >= after && this.counts(s, since));
   }
 
-  /** Rule 4: everybody who was told about this pod's witnesses knows of this one. */
-  private counts({ name }: State): boolean {
-    return name !== undefined && this.told().every((s) => s.lists.every((l) => l.names.includes(name)));
+  /** Rule 4: everybody who was told about this pod's witnesses since it has the run knows of this one. */
+  private counts({ name }: State, since: number): boolean {
+    return name !== undefined && [...this.states].every(([id, s]) => !this.binds(id, s, since) || listsFor(s, since).every((l) => l.names.includes(name)));
   }
 
-  private told(): State[] {
-    return [...this.states.values()].filter((s) => s.lists.length && this.now - Math.max(s.okAt, s.toldAt) < WITNESS_KEEPS_MS);
+  /** This one may know of a run that this pod has since `since`, and let somebody else go on with it. */
+  private binds(id: string, state: State, since: number): boolean {
+    return this.remembers(id, state) && listsFor(state, since).length > 0;
+  }
+
+  /** It may still know what this pod told it. A Hub that is no longer set up matters only when it connects other computers. */
+  private remembers(id: string, { lists, okAt, toldAt, alone }: State): boolean {
+    return lists.length > 0 && this.now - Math.max(okAt, toldAt) < WITNESS_KEEPS_MS
+      && !(id === HUB && alone && !this.deps.targets().some((w) => w.id === HUB));
   }
 
   /** Somebody answered the last time it was asked, and may hear the next beat even if its answer gets lost. */
@@ -255,26 +279,27 @@ export class Witnesses {
     return this.views().length > 0;
   }
 
-  /** The witnesses this pod names now. One that fails stays for as long as its last answer counts. */
+  /**
+   * The witnesses this pod names now. A pod that fails stays for as long as its last answer counts. The Hub stays while
+   * it is set up: everybody has to ask it anyway (rule 3), and it is the one that comes back.
+   */
   private names(): string[] {
     return this.deps.targets().flatMap((w) => {
       const { name, okAt, failures } = this.state(w);
-      return name && (!failures || this.now - okAt < this.scaled(OWNER_STOPS_MS)) ? [name] : [];
+      return name && (w.id === HUB || !failures || this.now - okAt < this.scaled(OWNER_STOPS_MS)) ? [name] : [];
     });
   }
 
-  /** Name this pod's witnesses to one of them. Until it answers, it may have this list, or still the one before. */
-  private tell(state: State): State["lists"][number] {
+  /** Name this pod's witnesses to one of them. Until it answers, it may have this list, or still one before. */
+  private tell(state: State, at: number): string[] {
     if (!state.lists.length) state.toldAt = this.now;
     // A name is only taken back from who answers. Else nobody would count for as long as this one is away.
     const before = state.failures || state.lists.length > 1 ? state.lists.flatMap((l) => l.names) : [];
-    const list = { n: ++this.lists, names: [...new Set([...this.names(), ...before])] };
-    state.lists.push(list);
-    if (state.lists.length >= 8) {
-      const [a, b] = state.lists.splice(0, 2);
-      state.lists.unshift({ n: a!.n, names: a!.names.filter((name) => b!.names.includes(name)) });
-    }
-    return list;
+    const names = [...new Set([...this.names(), ...before])].sort();
+    // The same list again, sent later, says all that the one before said.
+    if (state.lists.at(-1)?.names.join() === names.join()) state.lists.pop();
+    state.lists.push({ at, names });
+    return names;
   }
 
   /** The owner of Helm decided to go on without those that do not answer. */
@@ -304,18 +329,19 @@ export class Witnesses {
   }
 
   /**
-   * Rule 3: nobody works on that pod's runs any more. `since`: by answers that came after it. `workedAt`: when, by that
-   * pod's clock, it did something with the run in question: if it had said before that it leaves, it is back.
+   * Rule 3: nobody works on that pod's runs any more. `since`: by answers that came after it. About the run in question,
+   * by that pod's clock: `workedAt`, when it did something with it (if it had said before that it leaves, it is back),
+   * and `hasSince`, when it got it (rule 4).
    */
-  gone(podId: string, { since, workedAt = 0 }: { since?: number; workedAt?: number } = {}): boolean {
+  gone(podId: string, { since, workedAt = 0, hasSince = 0 }: { since?: number; workedAt?: number; hasSince?: number } = {}): boolean {
     const { silentMs } = this.deps;
     const others = this.deps.targets().filter((w) => w.podId !== podId);
     const answers = this.views(since).filter((v) => v.name !== podId);
     const own = this.ownView();
     const about = (view: View) => view.pods.find((p) => p.podId === podId);
     const before = this.words.get(podId);
-    const newest = [own, ...answers].flatMap((view) => about(view) ?? [])
-      .reduce<PodWord | undefined>((a, b) => (a && a.sentAt >= b.sentAt ? a : b), before && { ...before, silentMs: before.silentMs + this.now - before.at });
+    const words = [...(before ? [{ ...before, silentMs: before.silentMs + this.now - before.at }] : []), ...[own, ...answers].flatMap((view) => about(view) ?? [])];
+    const newest = words.reduce<PodWord | undefined>((a, b) => (a && a.sentAt >= b.sentAt ? a : b), undefined);
     if (!newest) return false;
     // A witness that was started again since then cannot say that the pod did not come back.
     if (newest.leaving && workedAt <= newest.sentAt && answers.every((view) => about(view) || view.listeningMs >= newest.silentMs)) {
@@ -324,8 +350,9 @@ export class Witnesses {
       const heardItself = about(own);
       return !others.length || answers.length > 0 || (!!heardItself?.leaving && heardItself.silentMs < silentMs);
     }
-    if (!answers.length) return false;
-    const needed = new Set([...newest.witnesses, ...others.filter((w) => w.id === HUB).map((w) => w.id)]);
+    const { witnesses, namedAt } = words.reduce((a, b) => (a.namedAt >= b.namedAt ? a : b));
+    if (!answers.length || namedAt < hasSince) return false;
+    const needed = new Set([...witnesses, ...others.filter((w) => w.id === HUB).map((w) => w.id)]);
     needed.delete(podId);
     const silent = (view: View) => {
       const word = about(view);
@@ -357,6 +384,18 @@ export class Witnesses {
   /** Those, with this one. */
   online(): Set<string> {
     return new Set([this.deps.podId, ...this.others().map((p) => p.podId)]);
+  }
+
+  /**
+   * What the other pods said last that were heard a moment ago, also by a witness that does not answer just now. Nobody
+   * is online because of this, but what a pod asks for it still asks for.
+   */
+  recent(): PodWord[] {
+    const words = new Map<string, PodWord>();
+    for (const p of [...this.newest(), ...[...this.words.values()].map(({ at, ...w }) => ({ ...w, silentMs: w.silentMs + this.now - at }))]) {
+      if (p.podId !== this.deps.podId && !p.leaving && p.silentMs < this.deps.silentMs && p.sentAt > (words.get(p.podId)?.sentAt ?? 0)) words.set(p.podId, p);
+    }
+    return [...words.values()];
   }
 
   /** The last word of that pod. */

@@ -4,6 +4,7 @@
  * Every inbound frame is appended to $MOCK_ACP_LOG. Prompt keywords drive
  * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, SLOWTOOLS (text + tool calls, then
  * waits for cancel), SILENT (first turn: no output until cancel), FSWRITE:<abs path>,
+ * BREAKS (a text and a tool call, and then it fails once it was stopped for a while, as a dead connection does),
  * SHELL:<command>:END (a tool that runs it in a process group of its own); a prompt that goes on with a turn
  * (<helm-go-on>) only says so;
  * anything else streams a greeting with thought/tool/plan/usage updates.
@@ -68,6 +69,15 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
     update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { exitCode: 0 } });
     chunk(sid, "The shell is done.");
     return done("end_turn");
+  }
+
+  if (text.includes("BREAKS")) {
+    chunk(sid, "A long report so far.");
+    const toolCallId = `report-${s.turns}`;
+    update(sid, { sessionUpdate: "tool_call", toolCallId, title: "Read", kind: "read", status: "in_progress", rawInput: { path: "a.txt" } });
+    update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { ok: true } });
+    for (let last = Date.now(); Date.now() - last < 400; await Bun.sleep(20)) last = Date.now();
+    return send({ jsonrpc: "2.0", id, error: { code: -32000, message: "API Error: the connection was closed" } });
   }
 
   if (text.includes("MCPCHECK")) {

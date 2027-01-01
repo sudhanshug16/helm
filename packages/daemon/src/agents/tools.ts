@@ -1194,7 +1194,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       stdin: z.string().optional(),
       timeoutMs: z.number().int().positive().max(600_000).default(60_000),
     }),
-    run: async (i, ctx) => s.cli.run(i, ctx.signal),
+    run: async (i, ctx) => s.cli.run(i, { runId: ctx.runId, signal: ctx.signal }),
   });
 
   /* ------------------------------- Slack --------------------------------- */

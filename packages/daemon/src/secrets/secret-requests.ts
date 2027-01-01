@@ -139,11 +139,14 @@ export class SecretRequestManager {
     return [...this.foreign.values()].flatMap(({ answer }) => answer ?? []).slice(-MAX_SECRET_ASKS);
   }
 
-  /** Everything that agents on the pods within reach ask now. */
-  setForeign(asks: readonly ForeignAsk[]): void {
+  /**
+   * Everything that agents on other pods ask now, and the pods (`heard`) that this is known of. An answer that was filled
+   * in here waits for a pod that nobody hears just now: only that pod can say that it no longer asks.
+   */
+  setForeign(asks: readonly ForeignAsk[], heard: ReadonlySet<PodId>): void {
     const now = new Map(asks.filter(({ ask }) => !this.requests.has(ask.request.id)).map((a) => [a.ask.request.id, a]));
-    for (const [id, { ask, answer }] of this.foreign) {
-      if (now.has(id)) continue;
+    for (const [id, { podId, ask, answer }] of this.foreign) {
+      if (now.has(id) || (answer && !heard.has(podId) && !this.expired(ask.request))) continue;
       this.foreign.delete(id);
       if (!answer) this.hub.publish({ type: "secret_request.resolved", request: { ...ask.request, status: "cancelled", resolvedAt: this.core.clock().toISOString() } });
     }
@@ -164,6 +167,10 @@ export class SecretRequestManager {
     } catch (e) {
       this.logger.warn("an answer to a secret request could not be used", { requestId, error: e instanceof z.ZodError ? "unreadable" : errorMessage(e) });
     }
+  }
+
+  private expired({ expiresAt }: SecretRequest): boolean {
+    return !!expiresAt && Date.parse(expiresAt) <= this.core.clock().getTime();
   }
 
   private sendAnswer({ podId, ask }: ForeignAsk, status: "submitted" | "cancelled", answer: Answer): SecretRequest {
@@ -190,7 +197,7 @@ export class SecretRequestManager {
     const foreign = this.foreignAsk(id);
     const request = foreign?.ask.request ?? this.require(id);
     if (request.status !== "pending") throw new HelmError("conflict", "This secret request is already resolved.");
-    if (request.expiresAt && Date.parse(request.expiresAt) <= this.core.clock().getTime()) {
+    if (this.expired(request)) {
       const reason = "The secret request expired.";
       if (!foreign) this.resolve(request, "expired", { status: "cancelled", delivery: request.delivery, reason });
       throw new HelmError("conflict", reason);
