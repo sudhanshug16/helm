@@ -25,6 +25,21 @@ static const PROPERTYKEY HELM_PKEY_Device_FriendlyName = {
 static const GUID HELM_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {
     0x00000003u, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
 };
+static const CLSID HELM_CLSID_MMDeviceEnumerator = {
+    0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e }
+};
+static const IID HELM_IID_IMMDeviceEnumerator = {
+    0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 }
+};
+static const IID HELM_IID_IAudioClient = {
+    0x1cb9ad4c, 0xdbfa, 0x4c32, { 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 }
+};
+static const IID HELM_IID_IAudioCaptureClient = {
+    0xc8adbd64, 0xe71e, 0x48a0, { 0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17 }
+};
+static const IID HELM_IID_IMMNotificationClient = {
+    0x7991eec9, 0x7e89, 0x4d85, { 0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0 }
+};
 
 #ifndef AUDCLNT_E_DEVICE_INVALIDATED
 #define AUDCLNT_E_DEVICE_INVALIDATED ((HRESULT)0x88890004L)
@@ -56,7 +71,7 @@ typedef struct HelmMicNotify {
 
 static HRESULT STDMETHODCALLTYPE mn_qi(IMMNotificationClient *self, REFIID riid, void **ppv) {
     if (!ppv) return E_POINTER;
-    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMMNotificationClient)) {
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &HELM_IID_IMMNotificationClient)) {
         *ppv = self;
         InterlockedIncrement(&((HelmMicNotify *)self)->ref_count);
         return S_OK;
@@ -116,7 +131,7 @@ static DWORD WINAPI mic_notify_thread_fn(LPVOID arg) {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool com_inited = SUCCEEDED(hr);
     IMMDeviceEnumerator *en = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) && en) {
+    if (SUCCEEDED(CoCreateInstance(&HELM_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &HELM_IID_IMMDeviceEnumerator, (void **)&en)) && en) {
         HelmMicNotify *cb = (HelmMicNotify *)calloc(1, sizeof(HelmMicNotify));
         if (cb) {
             cb->lpVtbl = &MN_VTBL;
@@ -168,7 +183,7 @@ int64_t HelmWinEnumMics(char *out, size_t cap, bool clips_format) {
     int count = 0;
 
     IMMDeviceEnumerator *en = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) && en) {
+    if (SUCCEEDED(CoCreateInstance(&HELM_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &HELM_IID_IMMDeviceEnumerator, (void **)&en)) && en) {
         IMMDevice *def = NULL;
         if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &def)) && def) {
             LPWSTR wid = NULL;
@@ -419,7 +434,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
     HANDLE ev = NULL;
     bool invalidated = false;
 
-    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
+    if (FAILED(CoCreateInstance(&HELM_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &HELM_IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
         char msg[256];
         snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"WASAPI device enumerator unavailable\"}", (unsigned long long)n);
         HelmWinPost("dictation", "mic", msg);
@@ -453,7 +468,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
     }
     read_device_friendly_name(dev, label, sizeof(label), "Windows Microphone");
 
-    if (FAILED(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac)) || !ac ||
+    if (FAILED(IMMDevice_Activate(dev, &HELM_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac)) || !ac ||
         FAILED(IAudioClient_GetMixFormat(ac, &wf)) || !wf) {
         char msg[256];
         snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"Could not activate WASAPI microphone\"}", (unsigned long long)n);
@@ -465,7 +480,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
     hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                  1000000, 0, wf, NULL);
     if (FAILED(hr) || FAILED(IAudioClient_SetEventHandle(ac, ev)) ||
-        FAILED(IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc)) || !cc ||
+        FAILED(IAudioClient_GetService(ac, &HELM_IID_IAudioCaptureClient, (void **)&cc)) || !cc ||
         FAILED(IAudioClient_Start(ac))) {
         char msg[256];
         snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"WASAPI stream start failed (0x%08lx)\"}",

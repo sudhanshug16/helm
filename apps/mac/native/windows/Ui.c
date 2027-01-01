@@ -272,11 +272,17 @@ void HelmWinDrawFluentButton(const DRAWITEMSTRUCT *dis, const HelmWinTheme *th, 
 // Sets UIA / MSAA accessible name on a Win32 control via IAccPropServices (read by Narrator, NVDA, UIA).
 void HelmWinSetAccessibleName(HWND hwnd, const wchar_t *name) {
     if (!hwnd || !name || !name[0]) return;
+    static const CLSID HELM_CLSID_AccPropServices = {
+        0xb5f8350b, 0x0548, 0x48b1, { 0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7 }
+    };
+    static const IID HELM_IID_IAccPropServices = {
+        0x6e26e776, 0x04f0, 0x495d, { 0x80, 0xe4, 0x33, 0x30, 0x35, 0x2e, 0x31, 0x69 }
+    };
     static const GUID PROP_ACC_NAME = {
         0x608d3df1, 0x8128, 0x4aa7, { 0xa4, 0x28, 0xf5, 0x5e, 0x49, 0x26, 0x72, 0x91 }
     };
     IAccPropServices *aps = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_AccPropServices, NULL, CLSCTX_INPROC_SERVER, &IID_IAccPropServices, (void **)&aps)) && aps) {
+    if (SUCCEEDED(CoCreateInstance(&HELM_CLSID_AccPropServices, NULL, CLSCTX_INPROC_SERVER, &HELM_IID_IAccPropServices, (void **)&aps)) && aps) {
         IAccPropServices_SetHwndPropStr(aps, hwnd, OBJID_CLIENT, CHILDID_SELF, PROP_ACC_NAME, name);
         IAccPropServices_Release(aps);
     }

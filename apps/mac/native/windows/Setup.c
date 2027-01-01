@@ -307,6 +307,17 @@ static void front_setup_ui(void *ctx) {
 }
 void helm_setup_front(void) { HelmWinUiDispatch(front_setup_ui, NULL); }
 
+static void close_setup_ui(void *ctx) {
+    (void)ctx;
+    free(last_json); last_json = NULL; last_json_len = 0;
+    if (setup_hwnd && IsWindow(setup_hwnd)) {
+        programmatic_close = true;
+        DestroyWindow(setup_hwnd);
+        programmatic_close = false;
+    }
+}
+void helm_setup_close(void) { HelmWinUiDispatch(close_setup_ui, NULL); }
+
 int64_t helm_setup_random(uint8_t *out, size_t count) {
     if (!out || count == 0) return 0;
     NTSTATUS st = BCryptGenRandom(NULL, out, (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
