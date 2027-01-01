@@ -177,6 +177,10 @@ async function main(): Promise<void> {
   await api(adminKey, "POST", `/api/admin/cloud/pods/${userId}/stop`, {});
   check("a pod can be stopped", !(await inspect(pod)).State.Running);
   await kept("a stop, and using it starts it");
+  // For when the other person's pod is deleted and made again: among their files are some that XFS counts for nobody.
+  await colleague.run("echo kept > /data/kept && ln -s /nowhere /data/link && ln -s /nowhere /workspace/link && mkfifo /workspace/pipe && sudo chown root /workspace");
+  const userOf = async () => (await $`sudo cat /proc/${(await inspect(colleague.name)).State.Pid}/uid_map`.text()).trim();
+  const colleagueWas = await userOf();
   // As when the machine starts again: nothing runs, and there is only the agent to begin with.
   await api(adminKey, "POST", `/api/admin/cloud/pods/${colleague.userId}/stop`, {});
   await $`sudo systemctl stop helm-cloud-agent`;
@@ -201,10 +205,7 @@ async function main(): Promise<void> {
   await until("what was installed with apt is back", async () => !!(await inPod("redis-server --version")));
   console.log(`putting packages back:\n${await inPod("until [ -e /var/lib/helm-packages-restored ]; do sleep 1; done; tail -5 /data/apt/restore.log")}`);
   check("and it is known to be there by choice", (await inPod("cat /data/apt/packages")).split("\n").includes("redis-server"));
-  // The other pod is still made from the old image. Its person comes back later, to files that Linux can't count for anybody.
-  await colleague.run("echo kept > /data/kept && ln -s /nowhere /data/link && ln -s /nowhere /workspace/link && mkfifo /workspace/pipe && sudo chown root /workspace");
-  const userOf = async () => (await $`sudo cat /proc/${(await inspect(colleague.name)).State.Pid}/uid_map`.text()).trim();
-  const colleagueWas = await userOf();
+  // The other pod is still made from the old image.
   await api(adminKey, "DELETE", `/api/admin/cloud/pods/${colleague.userId}`);
   // The agent does this after it has looked at every pod: every five minutes, and when it starts.
   await $`sudo systemctl restart helm-cloud-agent`;
@@ -217,8 +218,9 @@ async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) {
     await api(adminKey, "DELETE", `/api/admin/cloud/pods/${colleague.userId}`);
     const asked = api(colleague.key, "POST", "/api/cloud/pod/ensure", {}).catch(() => undefined);
-    await until("Podman makes the pod", async () => (await $`pgrep -f ${`podman run .*--name ${colleague.name} `}`.nothrow().quiet()).exitCode === 0);
-    await Bun.sleep(i * 70);
+    // Podman takes a fifth of a second for it. The pattern doesn't match itself, in the command that looks.
+    await $`timeout 60 sh -c ${`until pgrep -f 'podman run .*--name [${colleague.name[0]}]${colleague.name.slice(1)} '; do sleep 0.005; done`}`.quiet();
+    await Bun.sleep(i * 30);
     await $`sudo systemctl reset-failed helm-cloud-agent`.nothrow().quiet();
     await $`sudo systemctl restart helm-cloud-agent`;
     await asked;
