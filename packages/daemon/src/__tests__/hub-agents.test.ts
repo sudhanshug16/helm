@@ -165,7 +165,9 @@ describe("agents on the Hub's accounts", () => {
       const run = await runtime.waitForRun((await s.t.rpc("threads.send", { threadId: id, content: "hello" })).runId);
       return [run.status, run.model, run.error ?? core.threads.transcript(id).filter((m) => m.runId === run.id && m.authorType === "agent").map((m) => m.content).join()];
     };
+    const standIn = async () => (await s.t.rpc("agents.stand_in", { id: core.getDefaultRoleId()! })).model?.model;
     expect(await ask()).toEqual(["completed", "gpt-6.2-sol", "paid by subscription"]);
+    expect(await standIn()).toBe("gpt-6.2-sol");
     // What syncs to the person's other computers is not touched.
     expect(core.getRole(core.getDefaultRoleId()!)!.modelConfig).toEqual(DEFAULT_FLAGSHIP_MODEL);
 
@@ -180,6 +182,7 @@ describe("agents on the Hub's accounts", () => {
     s.hub.store.createProviderAccount({ providerId: claude.id, label: "seat", email: "seat@example.com", accountId: "acct", accessToken: "oauth_seat" });
     await s.later();
     expect(await ask()).toEqual(["completed", DEFAULT_FLAGSHIP_MODEL.model, "ok"]);
+    expect(await standIn()).toBeUndefined();
 
     // A model that somebody chose is not replaced.
     const helm = core.getRole(core.getDefaultRoleId()!)!;

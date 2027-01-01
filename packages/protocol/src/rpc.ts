@@ -89,6 +89,7 @@ import {
   ThreadLinkId,
 } from "./ids";
 import {
+  ModelConfig,
   AgentRole,
   AgentRoleUpsertInput,
   AgentRun,
@@ -397,6 +398,8 @@ export const DaemonSystemMethods = {
   }), "Helm's internal / background model (Memory Writer, chat titles, Studio) and backend availability on this pod."),
   "agents.internal_model.set": method(z.object({ config: InternalModelConfigPatch }), z.object({ config: InternalModelConfig }),
     "Change the internal model (merged into the synced `agents.internalModel` setting)."),
+  "agents.stand_in": method(z.object({ id: z.string().min(1) }), z.object({ model: ModelConfig.nullable() }),
+    "The model that would answer on this pod now in place of the agent's saved one, when that is Helm's own first pick and nobody here can use it."),
   "run.dispatch": method(
     z.object({
       agent: z.string().optional(),

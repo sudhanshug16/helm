@@ -107,6 +107,30 @@ describe("ModelSwitcher UI", () => {
   });
 });
 
+describe("ModelSwitcher where another vendor stands in", () => {
+  let dom: TestDom;
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(() => dom.cleanup());
+  afterAll(() => dom.restore());
+
+  test("shows the model that answers, and the saved one it stands in for", async () => {
+    const role = makeRole({ provider: "anthropic", model: "claude-opus-5-5" });
+    const shown = async (role: AgentRole, model: ModelConfig | null) => {
+      const calls = fakeTransport({ "agents.stand_in": () => ({ model }) });
+      const { container } = await dom.mount(<ModelSwitcher role={role} defaultOpen />);
+      const text = [container.querySelector("button[aria-haspopup]")!.textContent, container.querySelector('[role="status"]')?.textContent];
+      await dom.cleanup();
+      return { text, asked: calls.filter((c) => c.method === "agents.stand_in").map((c) => c.params) };
+    };
+    expect(await shown(role, { provider: "openai", model: "gpt-6.2-sol" })).toEqual({
+      text: ["OpenAI · gpt-6.2-sol", "OpenAI · gpt-6.2-sol answers for now: nothing here can use Anthropic · claude-opus-5-5, the saved model. Pick one yourself to keep it."],
+      asked: [{ id: role.id }],
+    });
+    expect((await shown(role, null)).text).toEqual(["Anthropic · claude-opus-5-5", undefined]);
+    expect((await shown(makeRole({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" }), null)).asked).toEqual([]);
+  });
+});
+
 describe("ModelSwitcher and a typed base URL", () => {
   let dom: TestDom;
   beforeAll(async () => { dom = await installDom(); });

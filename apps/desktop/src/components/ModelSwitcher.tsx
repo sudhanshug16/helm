@@ -60,6 +60,20 @@ export function buildSwitchedRoleTemplate(role: AgentRole, nextModel: ModelConfi
   };
 }
 
+/** The model that answers in place of the saved one, because the person's company has only another vendor. */
+function useStandIn(role: AgentRole, open: boolean): ModelConfig | undefined {
+  const callSystem = useHelmStore((state) => state.callSystem);
+  const [found, setFound] = useState<{ saved: ModelConfig; model: ModelConfig }>();
+  const { id, modelConfig: saved } = role;
+  useEffect(() => {
+    if (saved.provider === "acp") return;
+    let left = false;
+    callSystem("agents.stand_in", { id }).then(({ model }) => { if (!left) setFound(model ? { saved, model } : undefined); }, () => undefined);
+    return () => { left = true; };
+  }, [callSystem, id, saved, open]);
+  return found?.saved === saved ? found.model : undefined;
+}
+
 /**
  * Inline model, harness, and reasoning-effort switcher for any agent composer.
  * Clicking a model or effort saves directly to the agent (`agents.upsert`) so you can
@@ -73,6 +87,7 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
 }) {
   const { call, notify } = useHelmStore(useShallow((state) => ({ call: state.call, notify: state.notify })));
   const [open, setOpen] = useState(defaultOpen);
+  const standIn = useStandIn(role, open);
   const root = useRef<HTMLDivElement>(null);
   const saving = useAction();
 
@@ -219,8 +234,8 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
 
   return <div ref={root} className="relative" data-model-switcher>
     <button type="button" disabled={disabled || saving.busy} aria-haspopup="dialog" aria-expanded={open}
-      aria-label={`Switch model (${modelTriggerLabel(current)})`}
-      title={`${modelTriggerLabel(current)}\nClick to switch model, harness, or reasoning effort`}
+      aria-label={`Switch model (${modelTriggerLabel(standIn ?? current)})`}
+      title={`${modelTriggerLabel(standIn ?? current)}${standIn ? `, in place of ${modelTriggerLabel(current)}` : ""}\nClick to switch model, harness, or reasoning effort`}
       onClick={() => setOpen((value) => !value)}
       className={cx(
         "inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
@@ -228,7 +243,7 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
         open && "bg-hover text-fg",
       )}>
       {saving.busy ? <Spinner size={11} className="shrink-0" /> : null}
-      <span className="truncate">{modelTriggerLabel(current)}</span>
+      <span className="truncate">{modelTriggerLabel(standIn ?? current)}</span>
       <ChevronDown size={11} className={cx("shrink-0 opacity-60 transition-transform", open && "rotate-180")} />
     </button>
 
@@ -237,6 +252,7 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
         "absolute right-0 bottom-full z-40 mb-2 flex flex-col gap-2.5 rounded-xl border border-line-2 bg-raised p-3 shadow-pop animate-pop-in",
         compact ? "w-[288px]" : "w-[336px]",
       )}>
+      {standIn && <p role="status" className="text-2xs text-fg-2">{modelTriggerLabel(standIn)} answers for now: nothing here can use {modelTriggerLabel(current)}, the saved model. Pick one yourself to keep it.</p>}
       <div className="flex items-center gap-2">
         <Segmented label="Runtime" size="sm" value={runtime} onChange={setRuntime} options={[
           { value: "acp", label: <><Terminal size={11} /> ACP</> },

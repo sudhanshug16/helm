@@ -2,6 +2,7 @@ import { dispatchRpc, HelmError, type RpcContext } from "@helm/core";
 import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
+import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
@@ -169,6 +170,12 @@ export const DaemonMethods = {
     return { config, ...d.runtime.internalModelStatus(config) };
   }),
   "agents.internal_model.set": system(DaemonSystemMethods["agents.internal_model.set"], (p, d) => ({ config: d.runtime.setInternalModel(p.config) })),
+
+  "agents.stand_in": system(DaemonSystemMethods["agents.stand_in"], async (p, d) => {
+    const saved = d.core.getRole(p.id)?.modelConfig;
+    const model = saved && await modelForTurn(saved, d.llm);
+    return { model: model && model !== saved ? model : null };
+  }),
 
   "integrations.t3_code.get": system(DaemonSystemMethods["integrations.t3_code.get"], async (p, d) => ({
     config: d.t3Code.getConfig(), status: await d.t3Code.status(p.refresh),
