@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { receivedSyncProgress, type HelmCore, type SyncCursor } from "@helm/core";
 import {
@@ -316,8 +317,35 @@ export class HubSyncRelay {
     this.initialTimer.unref?.();
   }
 
+  private cloudWatch?: { dir: string; watcher: FSWatcher; dirty: boolean; failed: boolean };
+  private cachedUnsent?: { dir: string; stateKey: string; files: UnsentFile[] };
+
+  private ensureCloudWatcher(dir: string): { dir: string; watcher: FSWatcher; dirty: boolean; failed: boolean } | undefined {
+    if (this.cloudWatch?.dir === dir) return this.cloudWatch;
+    this.closeCloudWatcher();
+    if (!existsSync(dir)) return undefined;
+    try {
+      const state = { dir, watcher: null as unknown as FSWatcher, dirty: true, failed: false };
+      const watcher = watch(dir, { recursive: true }, () => { state.dirty = true; });
+      watcher.on("error", () => { state.dirty = true; state.failed = true; });
+      watcher.unref?.();
+      state.watcher = watcher;
+      this.cloudWatch = state;
+      return state;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private closeCloudWatcher(): void {
+    this.cloudWatch?.watcher.close();
+    this.cloudWatch = undefined;
+    this.cachedUnsent = undefined;
+  }
+
   stop(): void {
     this.running = false;
+    this.closeCloudWatcher();
     if (this.initialTimer) {
       clearTimeout(this.initialTimer);
       this.initialTimer = undefined;
@@ -508,9 +536,23 @@ export class HubSyncRelay {
     return cfg.enabled && cfg.syncData !== false && !!this.deps.hubClient.getActiveConnection();
   }
 
-  /** Files of the Cloud folder that the Hub does not have as they are here, the newest first. */
-  async unsentFiles(): Promise<UnsentFile[]> {
-    return this.syncsCloudFolder ? unsentFiles(this.getCloudFolderPath(), this.workspaceStateFile, LANES_UP_TO[0]!) : [];
+  /** Files of the Cloud folder that the Hub does not have as they are here, the newest first. Skips scanning when the watcher saw no change unless `fresh`. */
+  async unsentFiles(opts: { fresh?: boolean } = {}): Promise<UnsentFile[]> {
+    if (!this.syncsCloudFolder) {
+      this.closeCloudWatcher();
+      return [];
+    }
+    const dir = this.getCloudFolderPath();
+    const watcher = this.ensureCloudWatcher(dir);
+    const stateKey = await stat(this.workspaceStateFile).then((st) => `${st.size}:${st.mtimeMs}`, () => "");
+    if (!opts.fresh && watcher && !watcher.failed && !watcher.dirty && this.cachedUnsent?.dir === dir && this.cachedUnsent.stateKey === stateKey) {
+      return this.cachedUnsent.files;
+    }
+    if (watcher) watcher.dirty = false;
+    const files = await unsentFiles(dir, this.workspaceStateFile, LANES_UP_TO[0]!);
+    if (watcher && !watcher.failed && !watcher.dirty) this.cachedUnsent = { dir, stateKey, files };
+    else this.cachedUnsent = undefined;
+    return files;
   }
 
   /** Whether the Cloud folder has the file as another pod had it: synced files keep their time. */

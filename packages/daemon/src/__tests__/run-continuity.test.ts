@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, NOBODY, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_STALLS, newId, NOBODY, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -327,6 +327,8 @@ describe("a turn goes on on another computer", () => {
     const next = await cloud.rpc("threads.send", { threadId, content: "Anybody?" });
     await until(() => runOn(cloud, next.runId)?.status === "completed");
     expect(runOn(cloud, next.runId)).toMatchObject({ podId: podId(cloud), summary: "from the cloud" });
+    // It knows that the first message is answered on the laptop.
+    expect(cloud.llm.requests.at(-1)!.system).toContain(`left to the computer "laptop" and goes on there by itself once that is online. It answers [${transcript(cloud, threadId)[0]!.id}].`);
     openLid(laptop);
     await laptop.rpc("power.woke");
     tool.finish();
@@ -400,7 +402,7 @@ describe("a turn goes on on another computer", () => {
     const other = await cloud.rpc("threads.send", { threadId, content: "And the weather?" });
     await until(() => runOn(cloud, other.runId)?.status === "completed");
     expect(runOn(cloud, other.runId)).toMatchObject({ podId: podId(cloud), summary: "It is sunny." });
-    expect(cloud.llm.requests.at(-1)!.system).toContain('waits for the computer "laptop"');
+    expect(cloud.llm.requests.at(-1)!.system).toContain('left to the computer "laptop"');
     await Bun.sleep(2 * TIMING.silentMs);
     expect(runOn(cloud, runId)).toMatchObject(waits);
 
@@ -612,6 +614,73 @@ describe("a turn goes on on another computer", () => {
     await until(() => runOn(cloud, second.runId)?.status === "completed", 10_000);
     inOrder(asked(log) as [string, string]);
     expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 3 });
+  }, 20_000);
+
+  /** The runs that are to answer a message, as `t` knows them. */
+  const answering = (t: TestDaemon, messageId: string) => t.daemon.core.listRuns({ limit: 200 }).items.filter((run) => run.waiting?.some((id) => id === messageId));
+
+  test.each(["a model API", "an agent"])("a message that came into a turn of %s before the lid closed is answered, also when the computer that goes on has not seen it", async (kind) => {
+    const letters: string[] = [];
+    const file = join(work, kind.replaceAll(" ", "-"));
+    const model = kind === "an agent" ? { ...ACP, acpArgs: [...ACP.acpArgs!, "--steer=ext"] } as ModelConfig : API;
+    const [laptop, cloud] = await pair({ model, script: toolThenText }, { script: [{ text: "Sent." }] });
+    slowTool(laptop, letters);
+    const { threadId, runId } = await say(laptop, kind === "an agent" ? `WORK:${file}` : "Write to Ada");
+    await until(atTool(cloud, runId));
+    closeLid(laptop);
+    const { message, ...sent } = await laptop.rpc("threads.send", { threadId, content: "WITH A STAMP" });
+    expect(sent).toMatchObject({ steered: true, runId });
+    await until(() => runOn(cloud, runId)?.status === "completed", 10_000);
+    expect([transcript(cloud, threadId).some((m) => m.id === message.id), runOn(cloud, runId)!.waiting]).toEqual([false, [transcript(cloud, threadId)[0]!.id]]);
+    openLid(laptop);
+    await until(() => runOn(laptop, runId)?.status === "completed");
+    writeFileSync(file, "");
+    await until(() => answering(cloud, message.id).some((run) => run.status === "completed"), 10_000);
+    expect(answering(cloud, message.id)).toHaveLength(1);
+    expect(transcript(cloud, threadId).at(-1)).toMatchObject({ authorType: "agent", runId: answering(cloud, message.id)[0]!.id });
+  }, 30_000);
+
+  test("a Stop from elsewhere does not take a message that was written after it", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText, timing: { silentMs: 4_000 } });
+    const tool = slowTool(laptop, letters);
+    const { threadId, runId } = await say(laptop, "Write to Ada");
+    await until(atTool(cloud, runId));
+    closeLid(laptop);
+    const before = await laptop.rpc("threads.send", { threadId, content: "WITH A STAMP" });
+    await Bun.sleep(5);
+    await cloud.rpc("runs.cancel", { runId });
+    await Bun.sleep(5);
+    const after = await laptop.rpc("threads.send", { threadId, content: "TO BOB INSTEAD" });
+    expect([before, after]).toMatchObject([{ steered: true, runId }, { steered: true, runId }]);
+    cutOff.clear();
+    await until(() => runOn(laptop, runId)!.status === "cancelled");
+    tool.finish();
+    await until(() => answering(cloud, after.message.id).some((run) => run.status === "completed"), 10_000);
+    expect(runOn(laptop, runId)!.status).toBe("cancelled");
+    expect([before, after].map(({ message }) => answering(cloud, message.id).filter((run) => run.id !== runId).length)).toEqual([0, 1]);
+  }, 30_000);
+
+  test("two computers that got messages for one chat and did not know of each other answer one after the other, each its own", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText }, { script: (req) => ({ text: JSON.stringify(req.messages).includes("laptop's own ending") ? "And this." : "Both." }) });
+    const tool = slowTool(laptop, letters);
+    const { id: threadId } = laptop.daemon.core.createThread({ title: "Chat" });
+    await until(() => inSync(laptop, cloud));
+    closeLid(cloud);
+    await until(() => (cloud.daemon.continuity as unknown as { link: { permits: boolean } }).link.permits === false);
+    const first = await cloud.rpc("threads.send", { threadId, content: "FROM THE CLOUD" });
+    await Bun.sleep(5);
+    const second = await laptop.rpc("threads.send", { threadId, content: "Write to Ada" });
+    await until(() => letters.length === 1);
+    openLid(cloud);
+    await until(() => inSync(laptop, cloud) && runOn(laptop, first.runId));
+    await Bun.sleep(1_000);
+    // The one that is at work goes on, and the older one waits for it.
+    expect([runOn(cloud, first.runId)!.status, runOn(cloud, second.runId)!.status, cloud.llm.callCount]).toEqual(["queued", "running", 0]);
+    tool.finish();
+    await until(() => runOn(cloud, first.runId)?.status === "completed");
+    expect(runOn(cloud, first.runId)).toMatchObject({ summary: "And this." });
   }, 20_000);
 
   test("another computer sees the turn live, also when it comes in the middle", async () => {
@@ -889,6 +958,19 @@ describe("a helmd that is started again", () => {
     inOrder(asked(log) as [string, string]);
   }, 20_000);
 
+  test("a new message waits for the turn that is about to go on", async () => {
+    const t = await pod("laptop", { script: [{ text: "Now this." }] });
+    const { core } = t.daemon;
+    const chat = core.createThread({ title: "Chat" });
+    // As its row is until the Hub has said that it may go on here.
+    const turn = core.startRun({ agentId: core.getDefaultRoleId()!, threadId: chat.id, status: "running" });
+    const { runId } = await t.rpc("threads.send", { threadId: chat.id, content: "And then?", delivery: "followup" });
+    await Bun.sleep(800);
+    expect(runOn(t, runId)!.status).toBe("queued");
+    core.updateRunStatus(turn.id, "completed");
+    await until(() => runOn(t, runId)?.status === "completed");
+  }, 20_000);
+
   test("does not do a turn again of which it cannot tell what it did, as after the update from a Helm that kept nothing", async () => {
     const dataDir = dir();
     const letters: string[] = [];
@@ -911,7 +993,7 @@ describe("a helmd that is started again", () => {
     await until(() => runOn(next, later)?.status === "completed");
   }, 20_000);
 
-  test("gives up on a turn that was started too often", async () => {
+  test("gives up on a turn that was started too often without progress", async () => {
     const dataDir = dir();
     const first = await pod("laptop", { dataDir, script: toolThenText });
     slowTool(first, []);
@@ -920,9 +1002,12 @@ describe("a helmd that is started again", () => {
     const { core } = first.daemon;
     running.splice(running.indexOf(first), 1);
     first.daemon.runtime.stop();
-    for (let epoch = 2; epoch <= MAX_RUN_EPOCH; epoch++) core.moveRun(runId, { podId: core.podId, epoch });
+    for (let i = 1; i <= MAX_RUN_STALLS; i++) {
+      if (core.runs.get(runId)?.status === "queued") core.updateRunStatus(runId, "running", { epoch: i });
+      core.moveRun(runId, { podId: core.podId, epoch: 1 + i });
+    }
     await first.daemon.stop({ restarting: true });
-    // The helmd that was working on the last one died.
+    // The helmd that was working on the last one died before its tool finished.
     const db = await pod("laptop", { dataDir, script: toolThenText });
     slowTool(db, []);
     await until(() => runOn(db, runId)?.status === "running");
@@ -1163,4 +1248,144 @@ describe("computers that only the Hub connects", () => {
     await until(() => runOn(laptop, runId)?.status === "completed", 8_000);
     expect(events).toEqual(["secret_request.resolved"]);
   }, 40_000);
+
+  test("quitting sends goodbye to the Hub before a slow Cloud folder upload finishes", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText, timing: { silentMs: 60_000 }, files: true }, { script: [{ text: "Taken." }], timing: { silentMs: 60_000 }, files: true });
+    slowTool(laptop, letters);
+    await laptop.daemon.hubSync.syncNow();
+    const { runId } = await say(laptop, "Write to Ada");
+    await until(() => letters.length === 1 && atTool(cloud, runId)(), 8_000);
+    writeFileSync(join(cloudFolder(laptop), "slow.md"), "still uploading");
+    const realSync = laptop.daemon.hubSync.syncNow.bind(laptop.daemon.hubSync);
+    let releaseUpload!: () => void;
+    laptop.daemon.hubSync.syncNow = () => new Promise((resolve) => { releaseUpload = () => void realSync().then(resolve); });
+    running.splice(running.indexOf(laptop), 1);
+    const stopping = laptop.stop();
+    // Cloud claims the turn right away even while laptop's upload is still blocked and silentMs is 60 s.
+    await until(() => runOn(cloud, runId)?.podId === podId(cloud), 3_000);
+    releaseUpload();
+    await stopping;
+    await until(() => runOn(cloud, runId)?.status === "completed", 8_000);
+    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 3, summary: "Taken." });
+    expect(readFileSync(join(cloudFolder(cloud), "slow.md"), "utf8")).toBe("still uploading");
+  }, 40_000);
+
+  test("waking after a turn moved on while waiting for a secret does not re-show the old form", async () => {
+    const ask: MockScript = (_req, i) => (i === 0
+      ? { text: "", toolCalls: [{ id: "ask-1", name: "helm_request_secret", input: { title: "Key", reason: "To deploy", delivery: "secretRef", fields: [{ name: "key", label: "Key" }] } }] }
+      : { text: "Thanks." });
+    const [laptop, cloud] = await pair({ script: ask }, { script: ask });
+    const cloudForms: { type: string; id: string }[] = [];
+    cloud.daemon.hub.subscribe(({ event }) => {
+      if (event.type === "secret_request.created" || event.type === "secret_request.resolved") {
+        cloudForms.push({ type: event.type, id: event.request.id });
+      }
+    });
+    const { runId } = await say(laptop, "Deploy");
+    const oldCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] })[0], 8_000);
+    await laptop.rpc("power.sleeping");
+    closeLid(laptop);
+    const newCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] }).find((r) => r.id !== oldCard.id), 10_000);
+    // Laptop wakes up before learning the turn moved on: its old form must never reappear on cloud.
+    cutOff.clear();
+    await laptop.rpc("power.woke");
+    await until(() => runOn(laptop, runId)?.podId === podId(cloud), 8_000);
+    await Bun.sleep(600);
+    expect(cloudForms.filter((e) => e.type === "secret_request.created" && e.id === oldCard.id)).toHaveLength(1);
+    const shown = await until(() => laptop.daemon.secretRequests.list({ status: ["pending"] }).find((r) => r.id === newCard.id), 8_000);
+    await laptop.rpc("secrets.requests.submit", { id: shown.id, values: { key: "synthetic-after-wake" } });
+    await until(() => runOn(cloud, runId)?.status === "completed", 8_000);
+  }, 40_000);
+
+  test("a Hub that answers 404 on run routes does not mark hubSilent or skip pre-turn sync", async () => {
+    const hub = await newHub();
+    let mode: "404" | "down" = "404";
+    let beats = 0;
+    const baseFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes("/api/sync/runs/")) {
+        beats++;
+        if (mode === "404") return new Response("Not Found", { status: 404 });
+        throw new Error("connection refused");
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
+    const t = await startDaemon({
+      script: [{ text: "synced fine" }, { text: "offline" }],
+      mainAgentModel: API,
+      fetch: baseFetch,
+      runTiming: TIMING,
+      env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: newCloudFolder() },
+      config: { podName: "laptop" },
+    });
+    running.push(t);
+    t.daemon.secrets.set("hub_key", hub.memberKey);
+    await t.daemon.hubClient.configure({ url: hub.hub.ctx.publicUrl, apiKeyRef: "secret:hub_key", enabled: true, syncData: true, cloudFolderEnabled: false });
+    await until(() => beats >= 1, 5_000);
+    expect(t.daemon.continuity.hubSilent).toBe(false);
+
+    let prepared = 0;
+    const realPrepare = t.daemon.hubSync.prepareForAgentTurn.bind(t.daemon.hubSync);
+    t.daemon.hubSync.prepareForAgentTurn = async () => { prepared++; return realPrepare(); };
+    const { runId } = await say(t, "Hello");
+    await until(() => runOn(t, runId)?.status === "completed", 8_000);
+    expect(prepared).toBeGreaterThanOrEqual(1);
+    expect(t.daemon.continuity.hubSilent).toBe(false);
+
+    // Once the Hub stops answering altogether, hubSilent turns true again.
+    mode = "down";
+    const before = beats;
+    await until(() => beats > before && t.daemon.continuity.hubSilent, 5_000);
+    expect(t.daemon.continuity.hubSilent).toBe(true);
+  }, 30_000);
+
+  test("a new message joins the last queued run of a chat, never an earlier one", async () => {
+    const laptop = await pod("laptop", { script: [{ text: "first" }, { text: "second" }] });
+    const { core, runtime } = laptop.daemon;
+    runtime.stop();
+    const thread = core.createThread({ title: "Order" });
+    const agentId = core.getDefaultRoleId()!;
+    const msg = (text: string) => core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: text, wake: false }).message;
+    const m1 = msg("first"), m2 = msg("second"), m3 = msg("third");
+    const r1 = core.startRun({ agentId, threadId: thread.id, targetPodId: core.podId, messageId: m1.id });
+    const r2 = core.startRun({ agentId, threadId: thread.id, targetPodId: core.podId, messageId: m2.id });
+    // steer with two queued runs attaches m3 to the newest queued run (r2), not r1.
+    const steered = runtime.steer(thread.id, m3);
+    expect(steered?.runId).toBe(r2.id);
+    expect(core.runs.require(r1.id).waiting).toEqual([m1.id]);
+    expect(core.runs.require(r2.id).waiting).toEqual([m2.id, m3.id]);
+
+    // When the tail queued run belongs to another pod, queueFor starts a new run after it instead of joining an earlier local run.
+    const other = newId("pod") as PodId;
+    const m4 = msg("fourth"), m5 = msg("fifth");
+    const r3 = core.startRun({ agentId, threadId: thread.id, targetPodId: other, messageId: m4.id });
+    core.registerPod({ id: other, name: "other", baseUrl: "http://127.0.0.1:1", capabilities: { os: "linux", arch: "x64" }, status: "online" });
+    const r4 = (runtime as unknown as { queueFor: (m: ThreadMessage, a?: string) => AgentRun | undefined }).queueFor(m5, agentId);
+    expect(r4?.id).not.toBe(r1.id);
+    expect(r4?.id).not.toBe(r2.id);
+    expect(r4?.id).not.toBe(r3.id);
+    expect(core.runs.require(r2.id).waiting).toEqual([m2.id, m3.id]);
+    expect(core.runs.require(r4!.id).waiting).toEqual([m5.id]);
+  });
+
+  test("a message typed right after learning a turn moved does not cancel the turn on the other computer", async () => {
+    const laptop = await pod("laptop", { script: [{ text: "never" }] });
+    const { core, continuity, runtime } = laptop.daemon;
+    runtime.stop();
+    const cloud = newId("pod") as PodId;
+    core.registerPod({ id: cloud, name: "cloud", baseUrl: "http://127.0.0.1:1", capabilities: { os: "linux", arch: "x64" }, status: "online" });
+    const thread = core.createThread({ title: "Fast type" });
+    const m1 = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Start", wake: false }).message;
+    const run = core.startRun({ agentId: core.getDefaultRoleId()!, threadId: thread.id, targetPodId: core.podId, status: "running", messageId: m1.id });
+    // Simulate Hub telling laptop that cloud took the run, before ops arrive to update laptop's local row.
+    (continuity as unknown as { lost: Map<string, { runId: string; epoch: number; podId: PodId }> }).lost.set(run.id, { runId: run.id, epoch: 3, podId: cloud });
+    const m2 = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Quick follow-up", wake: false }).message;
+    expect(runtime.steer(thread.id, m2)).toBeUndefined();
+    expect(core.runs.require(run.id).status).toBe("running");
+    // A new message sent right then routes to cloud (the known new holder), not laptop.
+    const sent = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Another" });
+    expect(core.runs.require(sent.runId!).podId).toBe(cloud);
+    expect(core.runs.require(run.id).status).toBe("running");
+  });
 });

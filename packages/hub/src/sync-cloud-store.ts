@@ -16,7 +16,7 @@ import { newHubId, nowIso } from "./db";
 
 /**
  * Storage helpers for Hub's multi-device sync relay (OpLog, AES-256-GCM secrets,
- * unified workspace/attachment file manifests) and multi-region AWS Cloud Pods.
+ * unified workspace/attachment file manifests) and multi-region Cloud Pods.
  */
 
 /** How long replaced and deleted files can be brought back. */
@@ -622,7 +622,6 @@ export class HubSyncCloudStore {
     label: string;
     endpointUrl: string;
     agentToken: string;
-    maxPods?: number;
     enabled?: boolean;
   }): StoredCloudHost {
     const id = newHubId("chst");
@@ -630,7 +629,7 @@ export class HubSyncCloudStore {
     this.db
       .query(
         `INSERT INTO hub_cloud_hosts (id, region, label, endpoint_url, agent_token, max_pods, enabled, created_at, updated_at)
-         VALUES ($id, $region, $label, $url, $token, $maxPods, $enabled, $now, $now)`,
+         VALUES ($id, $region, $label, $url, $token, 0, $enabled, $now, $now)`, // max_pods is for the host itself to say.
       )
       .run({
         id,
@@ -638,7 +637,6 @@ export class HubSyncCloudStore {
         label: input.label.trim(),
         url: input.endpointUrl.trim().replace(/\/+$/, ""),
         token: input.agentToken.trim(),
-        maxPods: input.maxPods ?? 40,
         enabled: input.enabled === false ? 0 : 1,
         now,
       });

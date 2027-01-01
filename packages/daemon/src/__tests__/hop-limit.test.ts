@@ -1,6 +1,5 @@
-import { DEFAULT_MAIN_AGENT_ID, type RunId } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, HANDOFF_RESULT_AUTHOR_ID, type RunId } from "@helm/protocol";
 import { afterAll, describe, expect, test } from "bun:test";
-import { HANDOFF_RESULT_AUTHOR_ID } from "../agents/runtime";
 import { cleanupDirs, startDaemon } from "./helpers";
 
 afterAll(() => cleanupDirs());

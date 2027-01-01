@@ -7,7 +7,7 @@ import {
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type RunComputer, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadLink, type ThreadLinkAttachInput, type ThreadLinkId, type ThreadLinkUpdateInput, type ThreadMessage, type MessageDelivery, type MessageId, type TriggerView, type UserHabit,
-  type T3CodeWatch, type PodBrowserTab, type WebApp, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
+  type T3CodeWatch, type PodBrowserTab, type WebApp, type ToolCall, isTerminalRunStatus, isToolCallGoing, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { hasDetectedT3, useDeveloperMode } from "../lib/dev-mode";
@@ -123,7 +123,7 @@ const emptySnapshot = (): Snapshot => ({
 });
 
 const clearedView = () => ({
-  taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
+  taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {}, replyNotified: {},
   messageCursors: {}, runCursors: {}, toolDetails: {}, history: { shipped: undefined, archived: undefined }, counts: {},
   movedRuns: {}, checkingRuns: [],
 });
@@ -340,6 +340,8 @@ interface HelmStore extends Snapshot {
   clientUpdateProgress?: ClientUpdateProgress;
   clientUpdateError?: string;
   notices: Notice[];
+  /** By running run: the answer message id already announced while a background command keeps the run open. */
+  replyNotified: Record<string, MessageId>;
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
   /**
@@ -678,20 +680,49 @@ export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined 
     return isBrowserTab() && state.threadId !== run.threadId ? undefined : { text: failedRunNotice(run), ...(thread && { at: chatPlace(thread) }) };
   }
   if (!previous || run.status !== "completed" || !thread || state.threads.some(t => t.handoff?.originRunId === run.id)) return;
+  if (state.replyNotified?.[run.id]) return;
   return completionNotice(state, thread, run);
 }
 
 const chatPlace = (thread: Thread): HelmPlace => ({ place: "chat", id: thread.id });
 
+function latestNonAgent(messages: readonly ThreadMessage[] | undefined): ThreadMessage | undefined {
+  return messages?.reduce<ThreadMessage | undefined>((best, m) =>
+    m.authorType === "agent" ? best : !best || m.createdAt > best.createdAt || (m.createdAt === best.createdAt && m.id > best.id) ? m : best, undefined);
+}
+
 function completionNotice(state: HelmState, thread: Thread, run: AgentRun): Notice | undefined {
   // Every open chat tab would show it, and the browser's sidebar already marks the chat.
   if (isBrowserTab()) return;
   if (!run.triggerId) {
-    const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
+    const request = latestNonAgent(state.messages[thread.id]);
     if (request?.authorType !== "owner") return;
   }
   if (heldByQuietTime(state, run)) return;
   return { text: thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${shortTitle(thread, state.tasks)}`, at: chatPlace(thread), reply: true };
+}
+
+/** A running turn answered while only background commands keep it open: notify now rather than waiting for them to exit. */
+function answerNotice(state: HelmState, message: ThreadMessage): Notice | undefined {
+  if (message.authorType !== "agent" || !message.runId || !message.content.trim()) return;
+  const run = state.runs.find((item) => item.id === message.runId);
+  const thread = run?.status === "running" && run.threadId === message.threadId ? state.threads.find((t) => t.id === run.threadId) : undefined;
+  if (!run || !thread || thread.handoff || run.triggerId || run.topic || state.threads.some((t) => t.handoff?.originRunId === run.id)) return;
+  const going = Object.values(state.streaming)
+    .filter((item) => item.runId === run.id)
+    .flatMap((item) => Object.values(item.toolCalls ?? {}))
+    .filter(isToolCallGoing);
+  if (!going.length || !going.every((call) => call.background)) return;
+  const request = latestNonAgent(state.messages[thread.id]);
+  if (!request || message.createdAt < request.createdAt || (message.createdAt === request.createdAt && message.id <= request.id)) return;
+  return completionNotice(state, thread, run);
+}
+
+function withoutReplyNotified(current: Record<string, MessageId> | undefined, runId: string): Record<string, MessageId> | undefined {
+  if (!current || !(runId in current)) return undefined;
+  const next = { ...current };
+  delete next[runId];
+  return next;
 }
 
 /** The background handoff whose answer `message` is, when it is news to the chat that started it. */
@@ -757,10 +788,18 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };
       delete streaming[id];
+      const known = state.messages[threadId]?.some((item) => item.id === id);
       const answered = handoffAnswered(state, event.message);
-      const notice = answered && handoffNotice(state, answered);
+      const notice = answered ? handoffNotice(state, answered) : !known ? answerNotice(state, event.message) : undefined;
+      const runId = event.message.runId;
+      const replyNotified = !answered && runId && !known && event.message.authorType === "agent" && event.message.content.trim()
+        ? notice
+          ? { ...state.replyNotified, [runId]: id }
+          : withoutReplyNotified(state.replyNotified, runId)
+        : undefined;
       return {
         ...(notice && { notices: [...state.notices.slice(-2), notice] }),
+        ...(replyNotified && { replyNotified }),
         streaming: withoutPersistedTools(streaming, event.message),
         messages: withCachedMessages(state.messages, threadId, upsert(state.messages[threadId] ?? [], event.message), state.threadId),
       };
@@ -796,23 +835,28 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "run.started":
     case "run.updated": {
       const { run } = event;
+      const terminal = isTerminalRunStatus(run.status);
       // A run that ended without finalizing its reply (cancelled mid-tool-call) must not leave a live row behind. Nor may
       // one the connected pod lost: what it had written since its last saved step is not part of the reply.
       const lost = !!state.connectedPodId && movedFrom(state, run) === state.connectedPodId;
-      const orphaned = (isTerminalRunStatus(run.status) || lost) && Object.values(state.streaming).some((item) => item.runId === run.id);
+      const orphaned = (terminal || lost) && Object.values(state.streaming).some((item) => item.runId === run.id);
+      const replyNotified = terminal ? withoutReplyNotified(state.replyNotified, run.id) : undefined;
       return {
         runs: upsert(state.runs, run),
         movedRuns: noteMoves(state, [run]),
         ...(orphaned && { streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)) }),
+        ...(replyNotified && { replyNotified }),
       };
     }
     case "run.finished": {
       const { run } = event;
       const notice = chatNotice(state, run);
+      const replyNotified = withoutReplyNotified(state.replyNotified, run.id);
       return {
         runs: upsert(state.runs, run),
         streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)),
         ...(notice && { notices: [...state.notices.slice(-2), notice] }),
+        ...(replyNotified && { replyNotified }),
       };
     }
     case "run.checking":
@@ -989,7 +1033,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     ...emptySnapshot(),
     podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, movedRuns: {}, checkingRuns: [], history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, replyNotified: {}, movedRuns: {}, checkingRuns: [], history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatDraft: popoutTarget?.section === "agents" && tabIsNewChat(),
     openChatTabs: readOpenChatTabs(),
     overlayModalCount: 0,

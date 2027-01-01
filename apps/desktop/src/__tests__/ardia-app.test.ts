@@ -125,15 +125,24 @@ test("a named microphone is chosen by name, stays when the devices change, and o
 });
 
 test("a check for updates says what there is, and keeps it for the menu and the settings", async () => {
-  const before = useHelmStore.getState(), status = (latestVersion?: string, desktopPlatforms?: string[]) => ({ repo: "a/b", autoUpdate: false, pods: [], clients: [], ...(latestVersion && { latestVersion }), ...(desktopPlatforms && { desktopPlatforms }) });
-  let answer: unknown; const asked: unknown[] = [];
-  useHelmStore.setState({ updateClient: { clientId: "c", clientKind: "desktop", version: "0.2.1", platform: "darwin-arm64", canSelfUpdate: true } as never, callSystem: (async (method: string) => { asked.push(method); return answer; }) as never });
-  const check = async (next: unknown) => { answer = next; return answerAppCall("update.check", {}); };
+  const before = useHelmStore.getState(), status = (latestVersion?: string, desktopPlatforms?: string[], checkedAt?: string) => ({ repo: "a/b", autoUpdate: false, pods: [], clients: [], ...(latestVersion && { latestVersion }), ...(desktopPlatforms && { desktopPlatforms }), ...(checkedAt && { checkedAt }) });
+  let answer: unknown; const asked: [string, unknown][] = [];
+  useHelmStore.setState({ updateClient: { clientId: "c", clientKind: "desktop", version: "0.2.1", platform: "darwin-arm64", canSelfUpdate: true } as never, callSystem: (async (method: string, params: unknown) => { asked.push([method, params]); return answer; }) as never });
+  const check = async (next: unknown, params: Record<string, unknown> = {}) => { answer = next; return answerAppCall("update.check", params); };
   expect(await check(status("0.2.1"))).toEqual({ latest: "0.2.1", newer: false, fits: false });
-  expect(await check(status("0.2.2"))).toEqual({ latest: "0.2.2", newer: true, fits: true });
+  expect(await check(status("0.2.2", undefined, new Date().toISOString()))).toEqual({ latest: "0.2.2", newer: true, fits: true });
   expect(useHelmStore.getState().updateStatus?.latestVersion).toBe("0.2.2");
-  expect(await check(status("0.2.3", ["linux-x64"]))).toEqual({ latest: "0.2.3", newer: true, fits: false });
-  expect(new Set(asked)).toEqual(new Set(["system.update_check"]));
+  // Quiet check skips RPC while the last check is fresh, and checks again once stale.
+  const beforeQuiet = asked.length;
+  expect(await check(status("0.2.9"), { maxAgeMs: 5 * 60_000 })).toEqual({ latest: "0.2.2", newer: true, fits: true });
+  expect(asked.length).toBe(beforeQuiet);
+  useHelmStore.setState({ updateStatus: status("0.2.2", undefined, new Date(Date.now() - 6 * 60_000).toISOString()) as never });
+  expect(await check(status("0.2.3", ["linux-x64"]), { maxAgeMs: 5 * 60_000 })).toEqual({ latest: "0.2.3", newer: true, fits: false });
+  expect(asked.length).toBe(beforeQuiet + 1);
+  // Installing never pins the remembered version: helmd picks the newest at that moment.
+  answer = { started: true, targetVersion: "0.2.4", targets: [], clientCommandsSent: 1 };
+  expect(await answerAppCall("update.install", {})).toEqual(answer);
+  expect(asked.at(-1)).toEqual(["system.update_apply", { scope: "client" }]);
   useHelmStore.setState({ updateClient: before.updateClient, updateStatus: before.updateStatus });
 });
 

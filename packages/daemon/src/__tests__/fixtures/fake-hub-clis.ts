@@ -4,6 +4,7 @@
  * $FAKE_CLI_LOG and really asks the address it was given for a reply, as the real one does. Its own login is the file
  * $HOME/<name>-login: `ok`, `expired` when the vendor no longer accepts it, `moved` when it is another account
  * now, which cannot read what a session has from the one before, or (Gemini) `asks` when it wants a sign-in instead.
+ * `claude` and `codex` go by the provider that their settings name, as in a terminal.
  */
 import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -26,9 +27,15 @@ const ownReply = (refusal: string) => (login === "ok" || login === "moved" ? { t
 
 async function claude(): Promise<void> {
   if (args[0] === "--version") return console.log("2.1.358 (Claude Code)");
-  if (args[0] === "auth") {
-    print({ loggedIn: login !== "none" });
-    process.exit(login === "none" ? 1 : 0);
+  const opt = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+  // As the real one: the `env` of its settings replaces the environment, and `--settings` the person's own.
+  if (!env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST) {
+    for (const file of [`${env.HOME}/.claude/settings.json`, opt("--settings")]) if (file && existsSync(file)) Object.assign(env, JSON.parse(readFileSync(file, "utf8")).env);
+  }
+  if (args.includes("auth")) {
+    const loggedIn = login !== "none" || !!env.ANTHROPIC_AUTH_TOKEN;
+    print({ loggedIn });
+    process.exit(loggedIn ? 0 : 1);
   }
   // One JSON message per line; the input stays open until the result.
   let stdin = "";
@@ -37,7 +44,6 @@ async function claude(): Promise<void> {
     break;
   }
   log("turn", { stdin });
-  const opt = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
   const out = (o: object) => print({ ...o, session_id: opt("--resume") ?? opt("--session-id") });
   out({ type: "system", subtype: "init", model: "claude-sonnet-5-5", tools: [], mcp_servers: [] });
   const res = env.ANTHROPIC_BASE_URL
@@ -71,13 +77,16 @@ const notify = (method: string, params: unknown) => print({ jsonrpc: "2.0", meth
 
 function codex(): void {
   const config = args.join("\n");
-  const baseUrl = /base_url="([^"]+)"/.exec(config)?.[1];
+  const file = `${env.HOME}/.codex/config.toml`;
+  const settings = existsSync(file) ? Bun.TOML.parse(readFileSync(file, "utf8")) as any : {};
+  const own = settings.model_providers?.[/model_provider="([^"]+)"/.exec(config)?.[1] ?? settings.model_provider];
+  const baseUrl = /base_url="([^"]+)"/.exec(config)?.[1] ?? own?.base_url;
   const keyEnv = /env_key="([^"]+)"/.exec(config)?.[1];
   let n = 0;
   const used = new Set<string>();
   const turn = async (threadId: string, id: string) => {
     const res = baseUrl
-      ? await ask(`${baseUrl}/responses`, { authorization: `Bearer ${env[keyEnv!]}` }, { model: "gpt-6.3-astra", stream: true, input: [{ role: "user", content: "hi" }] })
+      ? await ask(`${baseUrl}/responses`, { authorization: `Bearer ${keyEnv ? env[keyEnv] : own.experimental_bearer_token}` }, { model: "gpt-6.3-astra", stream: true, input: [{ role: "user", content: "hi" }] })
       : used.has(threadId) && readFileSync(`${env.HOME}/codex-login`, "utf8") === "moved" ? { error: "The encrypted content could not be verified. (invalid_encrypted_content)" }
       : ownReply("Your access token could not be refreshed. Please log out and sign in again.");
     used.add(threadId);

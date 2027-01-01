@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Idempotent AWS EC2 + EFS One Zone (us-east-1) + S3 Cloud Pod host provisioner.
+# Idempotent AWS EC2 + EFS One Zone + S3 provisioner for a Cloud Pod host. What the machine needs then is in setup-host.sh.
 # Usage:
-#   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.noscrubs.dev --hub-ip 34.232.38.131
+#   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.example.com --hub-ip 203.0.113.10 [--eip eipalloc-0123456789abcdef0]
+#   Options: --region, --az, --instance-type (default m7g.4xlarge), --volume-gb (default 500), --domain, --hub-ip,
+#            --eip (elastic IP allocation id), --key-name, --ssh-cidr, --efs-id, --no-efs, --s3-bucket.
+#   --eip gives the machine this elastic address, also when another machine has it now. Without one the address changes with each stop.
 set -euo pipefail
 
 REGION="us-east-1"
 AZ=""
-INSTANCE_TYPE="m7g.2xlarge"
-VOLUME_GB="120"
+INSTANCE_TYPE="m7g.4xlarge" # 16 processors and 64 GB, for about 20 people.
+VOLUME_GB="500"              # The pods' own disk. The system has one of 40 GB beside it.
 DOMAIN=""
-HUB_IP="34.232.38.131"
+HUB_IP=""
+EIP=""
 KEY_NAME=""
-MAX_PODS="40"
 SSH_CIDR=""
 WITH_EFS="1"
 EFS_ID=""
@@ -25,14 +28,14 @@ while [[ $# -gt 0 ]]; do
     --volume-gb) VOLUME_GB="$2"; shift 2 ;;
     --domain) DOMAIN="$2"; shift 2 ;;
     --hub-ip) HUB_IP="$2"; shift 2 ;;
+    --eip) EIP="$2"; shift 2 ;;
     --key-name) KEY_NAME="$2"; shift 2 ;;
-    --max-pods) MAX_PODS="$2"; shift 2 ;;
     --ssh-cidr) SSH_CIDR="$2"; shift 2 ;;
     --efs-id) EFS_ID="$2"; shift 2 ;;
     --no-efs) WITH_EFS="0"; shift ;;
     --s3-bucket) S3_BUCKET="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,5p' "$0"
+      sed -n '2,7p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
@@ -43,7 +46,7 @@ echo "==> Checking AWS identity (region=$REGION, type=$INSTANCE_TYPE, efs=$WITH_
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 echo "    AWS Account: $ACCOUNT_ID"
 
-NAME="helm-cloud-host-${REGION}"
+NAME="helm-pods-${REGION}" # Machines for Helm v0.2.18 and older are called helm-cloud-host-<region>. They don't become one of these.
 SG_NAME="helm-cloud-host-${REGION}-sg"
 EFS_SG_NAME="helm-cloud-efs-${REGION}-sg"
 KEY_NAME="${KEY_NAME:-helm-cloud-${REGION}}"
@@ -104,7 +107,9 @@ fi
 
 aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$SSH_CIDR" >/dev/null 2>&1 || true
 aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 80 --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
-aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 443 --cidr "${HUB_IP}/32" >/dev/null 2>&1 || true
+if [[ -n "$HUB_IP" ]]; then
+  aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 443 --cidr "${HUB_IP}/32" >/dev/null 2>&1 || true
+fi
 if [[ -n "$MY_IP" ]]; then
   aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 443 --cidr "${MY_IP}/32" >/dev/null 2>&1 || true
 fi
@@ -157,11 +162,10 @@ else
   EFS_DNS=""
 fi
 
-# 5. Resolve latest Ubuntu 24.04 ARM64 AMI (or x86_64 if non-Graviton instance type).
-ARCH="arm64"
-case "$INSTANCE_TYPE" in
-  t3.*|m6i.*|m7i.*|c6i.*|c7i.*) ARCH="amd64" ;;
-esac
+# 5. Resolve latest Ubuntu 24.04 AMI for the instance type's processor.
+ARCH=$(aws ec2 describe-instance-types --region "$REGION" --instance-types "$INSTANCE_TYPE" \
+  --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures' --output text)
+if [[ "$ARCH" == *arm64* ]]; then ARCH="arm64"; else ARCH="amd64"; fi
 AMI_ID=$(aws ssm get-parameter --region "$REGION" \
   --name "/aws/service/canonical/ubuntu/server/24.04/stable/current/${ARCH}/hvm/ebs-gp3/ami-id" \
   --query 'Parameter.Value' --output text)
@@ -173,35 +177,22 @@ INSTANCE_ID=$(aws ec2 describe-instances --region "$REGION" \
   --query 'Reservations[0].Instances[0].InstanceId' --output text 2>/dev/null || true)
 
 if [[ -z "$INSTANCE_ID" || "$INSTANCE_ID" == "None" ]]; then
-  echo "==> Launching $INSTANCE_TYPE ($NAME, ${VOLUME_GB} GB gp3) in $AZ..."
+  echo "==> Launching $INSTANCE_TYPE ($NAME, ${VOLUME_GB} GB gp3 for pods) in $AZ..."
   USER_DATA=$(cat <<CLOUDINIT
 #!/usr/bin/env bash
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y ca-certificates curl gnupg debian-keyring debian-archive-keyring apt-transport-https nfs-common
-# Docker official repo
-install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-chmod a+r /etc/apt/keyrings/docker.gpg
-echo "deb [arch=\$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \$(. /etc/os-release && echo "\$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
-# Caddy official repo
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin caddy
-usermod -aG docker ubuntu
-mkdir -p /opt/helm /srv/helm-pods /var/lib/helm-cloud-agent /mnt/helm-efs
-chown -R ubuntu:ubuntu /opt/helm
-# Mount EFS One Zone for elastic full-POSIX per-user /workspace
+mkdir -p /opt/helm
+chown ubuntu:ubuntu /opt/helm
+# EFS One Zone for elastic full-POSIX per-user /workspace. The rest is setup-host.sh's.
 if [[ -n "${EFS_DNS}" ]]; then
+  # Ubuntu may be busy with its own updates. apt-get can wait for that only when it installs.
+  for _ in {1..24}; do apt-get update && break; sleep 5; done
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 nfs-common
+  mkdir -p /mnt/helm-efs
   echo "${EFS_DNS}:/ /mnt/helm-efs nfs4 nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev 0 0" >> /etc/fstab
-  mount -a || true
-fi
-# 4 GB swap cushion for browser spikes
-if [[ ! -f /swapfile ]]; then
-  fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
-  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  # The name of a new one is not known at once.
+  for _ in {1..24}; do mount /mnt/helm-efs && break; sleep 5; done
+  mountpoint /mnt/helm-efs
 fi
 CLOUDINIT
 )
@@ -212,18 +203,38 @@ CLOUDINIT
     --instance-type "$INSTANCE_TYPE" \
     --key-name "$KEY_NAME" \
     --security-group-ids "$SG_ID" \
-    --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=${VOLUME_GB},VolumeType=gp3,DeleteOnTermination=false,Encrypted=true}" \
+    --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=false,Encrypted=true}" \
+      "DeviceName=/dev/sdf,Ebs={VolumeSize=${VOLUME_GB},VolumeType=gp3,DeleteOnTermination=false,Encrypted=true}" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${NAME}},{Key=Service,Value=helm-cloud-host},{Key=Region,Value=${REGION}}]" \
     --user-data "$USER_DATA" \
     --query 'Instances[0].InstanceId' --output text)
   echo "    Launched instance: $INSTANCE_ID — waiting for running state..."
-  aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
+else
+  STATE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)
+  echo "    Found instance: $INSTANCE_ID ($STATE)"
+  if [[ "$STATE" == "stopping" ]]; then aws ec2 wait instance-stopped --region "$REGION" --instance-ids "$INSTANCE_ID"; fi
+  if [[ "$STATE" == stop* ]]; then
+    echo "==> Starting it..."
+    aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null
+  fi
+  INSTANCE_TYPE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].InstanceType' --output text)
 fi
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
 
 # One hop: the host can read its instance's credentials, a pod's container can't.
 aws ec2 modify-instance-metadata-options --region "$REGION" --instance-id "$INSTANCE_ID" \
   --http-tokens required --http-put-response-hop-limit 1 >/dev/null
 
+# Ubuntu names it by its id. Without the hyphen.
+PODS_VOLUME=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
+  --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='/dev/sdf'].Ebs.VolumeId | [0]" --output text)
+if [[ -z "$PODS_VOLUME" || "$PODS_VOLUME" == "None" ]]; then
+  echo "ERROR: ${INSTANCE_ID} is called ${NAME} and has no disk for the pods at /dev/sdf, so it was not made by this script. Give it another name in AWS and run this again: that makes a new machine." >&2
+  exit 1
+fi
+PODS_DISK="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${PODS_VOLUME/-/}"
+
+if [[ -n "$EIP" ]]; then aws ec2 associate-address --region "$REGION" --allocation-id "$EIP" --instance-id "$INSTANCE_ID" >/dev/null; fi
 PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
   --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 
@@ -239,9 +250,9 @@ echo "   Domain:      ${DOMAIN:-<point DNS A record to ${PUBLIC_IP}>}"
 echo "================================================================"
 echo ""
 echo "Next steps:"
-echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.noscrubs.dev} -> ${PUBLIC_IP} (DNS-only / unproxied)"
-echo "  2. Deploy the Cloud Pod image + agent to ubuntu@${PUBLIC_IP}:"
-echo "     git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub apps/desktop/ardia-plugin/src/shared deploy/cloud-pods \\"
-echo "       | ssh ubuntu@${PUBLIC_IP} 'tar -xf - -C /opt/helm && cd /opt/helm && sudo sh deploy/cloud-pods/firewall.sh && docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=$(git -C "$(dirname "$0")" describe --tags) -f deploy/cloud-pods/Dockerfile.pod . && HELM_CLOUD_REGION=${REGION} HELM_CLOUD_MAX_PODS=${MAX_PODS} HELM_CLOUD_WORKSPACES_ROOT=/mnt/helm-efs docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build'"
-echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in /opt/helm/deploy/hub/.env on helm.noscrubs.dev"
-echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://helm.noscrubs.dev/dashboard#cloud)"
+echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.example.com} -> ${PUBLIC_IP} (DNS-only / unproxied) before running step 2"
+echo "  2. Set the machine up, from a checkout of Helm. To update it run the same again, without --disk and its value:"
+echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"out=\\\$(cloud-init status --wait --long) || { s=\\\$?; printf '%s\\n' \\\"\\\$out\\\"; [ \\\"\\\$s\\\" = 2 ] || exit 1; case \\\"\\\$out\\\" in *scripts-user*) exit 1;; esac; }; rm -rf /opt/helm/packages /opt/helm/apps; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION} --disk ${PODS_DISK}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
+echo "     It stops when the machine's first start failed (status: error, or degraded in scripts-user). /var/log/cloud-init-output.log there says what: put it right, and restart the machine."
+echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in your Hub's environment (e.g. /opt/helm/deploy/hub/.env)"
+echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://<your-hub>/dashboard#cloud) with Agent URL https://${DOMAIN:-${REGION}.pods.example.com}"

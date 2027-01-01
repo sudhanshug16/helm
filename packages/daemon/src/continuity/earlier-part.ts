@@ -163,10 +163,17 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
   ].join("\n");
 }
 
-/** For another turn of a chat in which an earlier one waits for its computer. */
-export const waitsNote = (core: HelmCore, waiting: AgentRun): string => waiting.podId === NOBODY
-  ? "An earlier turn of this chat has not begun: it waits for a computer that can do it, and starts there by itself. You do not see its message. Do not do its work here, unless the owner asks for that now."
-  : `An earlier turn of this chat waits for the computer "${core.podName(waiting.podId) ?? "another computer"}" and goes on there by itself once that is online. Do not do its remaining steps here, unless the owner asks for that now.`;
+/** For a turn of a chat in which others are left to their own computers, or wait for any computer. */
+export function leftNote(core: HelmCore, left: readonly AgentRun[]): string | undefined {
+  const lines = [...new Set(left.map((run) => run.podId))].map((podId) => {
+    if (podId === NOBODY) {
+      return "An earlier turn of this chat has not begun: it waits for a computer that can do it, and starts there by itself. You do not see its message.";
+    }
+    const messages = left.flatMap((run) => (run.podId === podId ? run.waiting ?? [] : []));
+    return `An earlier part of this chat is left to the computer "${core.podName(podId) ?? "another computer"}" and goes on there by itself once that is online.${messages.length ? ` It answers ${messages.map((id) => `[${id}]`).join(", ")}.` : ""}`;
+  });
+  return lines.length ? [...lines, "Do not do that here, unless the owner asks for it now."].join("\n") : undefined;
+}
 
 /** For a chat whose last turn was on another computer. `history`: what this turn is told. */
 export function computerChangedNote(core: HelmCore, run: AgentRun, history: readonly PromptMessage[]): string | undefined {

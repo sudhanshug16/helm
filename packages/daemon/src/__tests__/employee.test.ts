@@ -1,4 +1,4 @@
-/** One person's time at a company, from the invite to the last day. Only Docker, the AI vendor and the `claude` command are not real. */
+/** One person's time at a company, from the invite to the last day. Only Podman, the AI vendor and the `claude` command are not real. */
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

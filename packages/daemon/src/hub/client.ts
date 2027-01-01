@@ -888,20 +888,22 @@ export class HubClient implements HubAgents, HubLlm {
     })().finally(() => (this.providersLoading = undefined)));
   }
 
-  async agentProvider(type: HubAgentType, maxAgeMs: number): Promise<HubAgentProvider | undefined> {
+  async agentProvider(type: HubAgentType, maxAgeMs: number, prefer?: string): Promise<HubAgentProvider | undefined> {
     if (!this.active()) return undefined;
     await this.loadProviders(maxAgeMs);
-    return this.knownProvider(type);
+    return this.knownProvider(type, prefer);
   }
 
-  /** Pick by type from the Hub's last answer: the first provider that is ready, else why the first one is not. */
-  private knownProvider(type: HubAgentType): HubAgentProvider | undefined {
+  /** Pick by type from the Hub's last answer: the first provider that is ready, `prefer` before others, else why the first one is not. */
+  private knownProvider(type: HubAgentType, prefer?: string): HubAgentProvider | undefined {
     const base = this.active();
     if (!base) return undefined;
-    const items = (this.providers?.list?.items ?? []).filter((p) => p.type === type && p.access);
+    const items = (this.providers?.list?.items ?? []).filter((p) => p.type === type && p.access)
+      .sort((a, b) => Number(b.slug === prefer) - Number(a.slug === prefer));
+    const at = (slug: string) => ({ url: `${base.url}/p/${slug}`, apiKey: base.apiKey });
     const ready = items.find((p) => p.access!.state === "ready");
-    if (ready) return { ready: true, url: `${base.url}/p/${ready.slug}`, apiKey: base.apiKey, unreachable: this.providers?.error };
-    if (items[0]) return { ready: false, message: `${items[0].access!.message}${whenAgain(items[0].access!.resetAt, new Date(this.now()))}` };
+    if (ready) return { ready: true, ...at(ready.slug), unreachable: this.providers?.error };
+    if (items[0]) return { ready: false, message: `${items[0].access!.message}${whenAgain(items[0].access!.resetAt, new Date(this.now()))}`, at: at(items[0].slug) };
     if (!this.providers?.list) return { ready: false, message: this.providers?.error ?? "Helm Hub has not answered yet." };
     return { ready: false, message: `Your Hub has no ${AGENT_LABEL[type]} for you. Whoever runs the Hub can add it.`, absent: true };
   }

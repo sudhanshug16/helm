@@ -239,7 +239,7 @@ inBothThemes("What the chat says about computers", () => {
     const lines = () => [...container.querySelectorAll("[data-run-moved]")].map((line) => line.textContent);
     expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
     expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toContain("It goes on there by itself when desk is online again.");
-    expect(lines()).toEqual(["Went on on cloud-pod after desk went to sleep. Something may be left over on desk."]);
+    expect(lines()).toEqual(["Went on on cloud-pod after desk went offline. Something may be left over on desk."]);
     await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
     await receive({ type: "run.updated", run: { ...waits, status: "running" } });
     expect(container.querySelector("[data-run-pause]")).toBeNull();
@@ -297,7 +297,7 @@ inBothThemes("What the chat says about computers", () => {
     for (const hideRoutineTools of [false, true]) {
       const { container, unmount } = await dom.mount(<ThreadMessages threadId={threadId} hideRoutineTools={hideRoutineTools} />);
       const lines = container.querySelectorAll("[data-run-moved]");
-      expect([...lines].map((line) => line.textContent)).toEqual(["Went on on cloud-pod after this machine went to sleep. Something may be left over on this machine."]);
+      expect([...lines].map((line) => line.textContent)).toEqual(["Went on on cloud-pod after this machine went offline. Something may be left over on this machine."]);
       const all = container.textContent!;
       expect(all.indexOf("Looked at flights.")).toBeLessThan(all.indexOf("Went on on"));
       expect(all.indexOf("Went on on")).toBeLessThan(all.indexOf("Booked the hotel."));
@@ -332,7 +332,7 @@ inBothThemes("A run on another computer", () => {
     await receive({ type: "message.delta", threadId, runId, messageId: reply, delta: "Never saved" });
     await receive({ type: "run.updated", run: run({ podId: cloud, epoch: 2, status: "queued" }) });
     expect(container.textContent).not.toContain("Never saved");
-    expect(text(container, "[data-run-moved]")).toBe("Went on on cloud-pod after this machine went to sleep. Something may be left over on this machine.");
+    expect(text(container, "[data-run-moved]")).toBe("Went on on cloud-pod after this machine went offline. Something may be left over on this machine.");
     await receive({ type: "message.delta", threadId, runId, messageId: message(2).id, delta: "New work" });
     expect(text(container, "[data-streaming]")).toContain("New work");
     // Once: when the new part is in the transcript, the line stands above that part.

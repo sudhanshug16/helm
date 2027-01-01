@@ -1276,7 +1276,7 @@ const SCRIPT = `
       var body = p
         ? '<div class="body"><div class="grid kpis">' +
             kpi("Status", statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status), "Container " + esc(p.containerName)) +
-            kpi("Region", esc(p.region), "Nearest AWS region") +
+            kpi("Region", esc(p.region), "Where it runs") +
             storageKpi +
           "</div>" +
           copyLine("Cloud Pod URL", p.proxyUrl) +
@@ -1299,24 +1299,23 @@ const SCRIPT = `
     var runningCount = pods.filter(function (x) { return x.status === "running"; }).length;
     var totalCap = hosts.reduce(function (acc, h) { return acc + (h.enabled ? h.maxPods : 0); }, 0);
     var summary = '<div class="grid kpis">' +
-      kpi("Regional hosts", num(hosts.length), hosts.filter(function (h) { return h.enabled; }).length + " enabled") +
+      kpi("Hosts", num(hosts.length), hosts.filter(function (h) { return h.enabled; }).length + " enabled") +
       kpi("Cloud Pods", num(pods.length), runningCount + " running") +
       kpi("Total capacity", num(totalCap), Math.max(0, totalCap - pods.length) + " free slots") +
       "</div>";
 
-    var addHostCard = card("Register regional AWS Cloud Host", null,
+    var addHostCard = card("Register a Cloud Pod host", null,
       '<div class="body"><form id="create-cloud-host" class="form-row">' +
-      '<input class="field" name="region" placeholder="AWS region (e.g. ap-south-1, us-east-1)" required>' +
-      '<input class="field" name="label" placeholder="Label (e.g. Mumbai EC2 #1)" required>' +
-      '<input class="field" name="endpointUrl" placeholder="Agent URL (https://ap-south-1.pods.noscrubs.dev)" required>' +
+      '<input class="field" name="region" placeholder="Region (e.g. office, us-east-1)" required>' +
+      '<input class="field" name="label" placeholder="Label (e.g. Office PC, Mumbai #1)" required>' +
+      '<input class="field" name="endpointUrl" placeholder="Agent URL (e.g. http://100.101.102.103:4444)" required>' +
       '<input class="field" name="agentToken" type="password" placeholder="Agent shared secret token" required>' +
-      '<input class="field" name="maxPods" type="number" min="1" max="500" value="40" style="max-width:110px">' +
       '<button class="btn primary" type="submit">Add host</button></form></div>');
 
     var hostsTable = table(
       [{ label: "Region" }, { label: "Label" }, { label: "Endpoint" }, { label: "Pods", num: true }, { label: "Health" }, { label: "Actions" }],
       hosts.map(function (h) {
-        var health = h.lastHealthError ? '<span class="badge danger" title="' + esc(h.lastHealthError) + '">error</span>'
+        var health = h.lastHealthError ? '<span class="badge danger">problem</span><div class="dim" style="color:var(--danger);font-size:12px">' + esc(h.lastHealthError) + "</div>"
           : h.lastHealthAt ? '<span class="badge ok">ok · ' + ago(h.lastHealthAt) + "</span>" : '<span class="muted">not checked</span>';
         return '<tr><td class="mono">' + esc(h.region) + "</td><td>" + esc(h.label) + (h.enabled ? "" : ' <span class="badge warn">disabled</span>') +
           '</td><td class="mono dim">' + esc(h.endpointUrl) + '</td><td class="num">' + num(h.activePods) + " / " + num(h.maxPods) +
@@ -1326,7 +1325,7 @@ const SCRIPT = `
           '<button class="btn small danger" data-act="cloud-host-delete" data-host="' + esc(h.id) + '">Remove</button>' +
           "</div></td></tr>";
       }),
-      "No regional hosts registered yet. Provision an EC2 host with deploy/cloud-pods/provision-aws.sh and register it above."
+      "No hosts registered yet. Set a machine up as in deploy/cloud-pods/README.md and register it above."
     );
 
     var podByUser = {};
@@ -1356,7 +1355,7 @@ const SCRIPT = `
       "No users yet"
     );
 
-    return summary + addHostCard + '<div style="height:14px"></div>' + card("Regional AWS hosts", hosts.length, hostsTable) +
+    return summary + addHostCard + '<div style="height:14px"></div>' + card("Cloud Pod hosts", hosts.length, hostsTable) +
       '<div style="height:14px"></div>' + card("User Cloud Pods", pods.length, podsTable);
   }
 
@@ -1537,15 +1536,14 @@ const SCRIPT = `
     } else if (form.id === "create-cloud-host") {
       ev.preventDefault();
       try {
-        await api("POST", "/api/admin/cloud/hosts", {
+        var added = await api("POST", "/api/admin/cloud/hosts", {
           region: form.region.value.trim().toLowerCase(),
           label: form.label.value.trim(),
           endpointUrl: form.endpointUrl.value.trim(),
           agentToken: form.agentToken.value.trim(),
-          maxPods: Number(form.maxPods.value) || 40,
           enabled: true,
         });
-        toast("Cloud host registered");
+        toast(added.host.lastHealthError || "Cloud host registered");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "cloud-my-ensure") {
@@ -1964,7 +1962,7 @@ const SCRIPT = `
       }
       if (act === "cloud-host-health") {
         var hRes = await api("POST", "/api/admin/cloud/hosts/" + encodeURIComponent(el.dataset.host) + "/health", {});
-        toast(hRes.ok ? "Host healthy" : "Health check failed");
+        toast(hRes.host.lastHealthError || "Host healthy");
         return render();
       }
       if (act === "cloud-host-toggle") {

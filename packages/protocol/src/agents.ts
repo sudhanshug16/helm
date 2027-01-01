@@ -203,6 +203,8 @@ export const AgentRun = z.object({
   epoch: z.number().int().positive().default(1),
   /** The agent said that it can only go on on `podId`: it waits for that computer, and nobody else takes it. */
   stays: z.boolean().optional(),
+  /** Consecutive restarts or handovers without finishing a step. Resets to 0 when progress is made. */
+  stalls: z.number().int().nonnegative().optional(),
   status: AgentRunStatus,
   model: z.string(),
   inputTokens: z.number().int().nonnegative().default(0),
@@ -219,10 +221,13 @@ export const AgentRun = z.object({
   finishedAt: Timestamp.optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
-  /** While it is queued: the messages left for it, the one it was queued for first. */
+  /** The messages it is to answer, the one it was queued for first: those left for it, and those that came into it since it began. */
   waiting: z.array(MessageId).optional(),
 });
 export type AgentRun = z.infer<typeof AgentRun>;
+
+/** Author of the message that brings the result of a background chat. */
+export const HANDOFF_RESULT_AUTHOR_ID = "helm-handoff";
 
 /** Summary of a cancelled run that a new message cut short, as opposed to Stop. */
 export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";

@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, runningCallsText, type AgentRun, type HelmStreamEvent, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingText, type AgentRun, type HelmStreamEvent, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
 import { localTimezone } from "./timezone";
@@ -46,6 +46,8 @@ export interface StreamSnapshot {
   podNamesById: Record<string, string>;
   /** Computers that are off or asleep: a run on one of them waits. */
   awayPods: readonly string[];
+  /** Runs the connected pod holds still until the Hub answers (`run.checking`). */
+  checkingRunIds: readonly string[];
   summaryAt?: number;
 }
 
@@ -143,7 +145,7 @@ export class HelmStreamStore {
       // Whether a run still goes on, only the pod knows.
       lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
       pendingSecrets: [], threads: active ? { active } : {},
-      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {}, awayPods: [],
+      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {}, awayPods: [], checkingRunIds: [],
     };
   }
 
@@ -276,6 +278,9 @@ export class HelmStreamStore {
       }
       case "run.computers":
         this.set(withComputers(state, event.computers));
+        return;
+      case "run.checking":
+        this.set(event.runIds.join() === state.checkingRunIds.join() ? state : { ...state, checkingRunIds: event.runIds });
         return;
       case "secret_request.created":
       case "secret_request.resolved": {
@@ -562,6 +567,11 @@ export class HelmStreamStore {
     return run;
   }
 
+  /** Lets a held run go on on the connected pod without waiting for the Hub's answer. */
+  async continueRunHere(runId: AgentRun["id"]) {
+    await this.pod.callSystem("runs.continue_here", { runId });
+  }
+
   /** Re-wakes a thread's agent (`run.dispatch` without content) after a failed or cancelled run. */
   async retryThread(threadId: string) {
     const timezone = localTimezone();
@@ -643,9 +653,18 @@ function withComputers(state: StreamSnapshot, computers: readonly RunComputer[])
   return awayPods.join() === state.awayPods.join() ? state : { ...state, awayPods };
 }
 
-/** The computer that this run waits for, if it is away. NOBODY is handled separately as waiting for any able computer. */
-export const runWaitsFor = (run: Pick<AgentRun, "podId">, { awayPods, podNamesById }: Pick<StreamSnapshot, "awayPods" | "podNamesById">): string | undefined =>
-  run.podId !== NOBODY && awayPods.includes(run.podId) ? resolveMobilePodLabel(run.podId, podNamesById) : undefined;
+/** Why nothing happens in this run right now: waiting for the Hub (`run.checking`), for any able computer (`NOBODY`), or for a computer that is away. */
+export function runPause(
+  run: Pick<AgentRun, "id" | "podId"> & Partial<Pick<AgentRun, "status">>,
+  { awayPods, checkingRunIds, podNamesById }: Pick<StreamSnapshot, "awayPods" | "checkingRunIds" | "podNamesById">,
+): { checking: boolean; text: string } | undefined {
+  if (checkingRunIds.includes(run.id)) return { checking: true, text: RUN_CHECKING_TEXT };
+  if (run.podId === NOBODY && (!run.status || !isTerminalRunStatus(run.status))) {
+    return { checking: false, text: "Waits for a computer that can do this" };
+  }
+  const computer = awayPods.includes(run.podId) ? resolveMobilePodLabel(run.podId, podNamesById) : undefined;
+  return computer ? { checking: false, text: runWaitingText(computer) } : undefined;
+}
 
 /** Resolve a `podId` to a display name on Mobile (phones never run `helmd`, so always show the machine name). */
 export function resolveMobilePodLabel(

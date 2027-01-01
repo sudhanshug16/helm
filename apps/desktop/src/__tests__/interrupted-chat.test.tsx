@@ -104,6 +104,18 @@ describe("commands that run on", () => {
     expect(html.split("Download model")).toHaveLength(2);
   });
 
+  test("a Claude background command shows its command instead of Claude's receipt", () => {
+    const claudeBg: ToolCall = {
+      id: "toolu_bg", tool: "acp.execute", status: "running", background: true, startedAt: at(1),
+      input: { title: "Bash", input: { command: "fetch-model big", description: "Download model", run_in_background: true } },
+      output: "Command running in background with ID: b1. Output is being written to: /tmp/b1.output",
+    };
+    const html = renderToStaticMarkup(<ToolCallRow call={claudeBg} live background />);
+    expect(text(html)).toContain("Download model");
+    expect(text(html)).toContain("fetch-model big");
+    expect(text(html)).not.toContain("Command running in background");
+  });
+
   test("the one command the agent waits for stays in its place", () => {
     const blocks = (...args: Parameters<typeof live>) => backgroundCommands(streamBlocks(live(...args))).map((call) => call.id);
     expect(blocks([{ kind: "text", text: "Let me look." }, tool("fetch")], [fetching])).toEqual([]);

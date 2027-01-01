@@ -284,18 +284,19 @@ export interface ProcessLike {
 /**
  * Report uncaught exceptions and unhandled rejections, then keep the runtime's
  * default "crash" semantics: print the error and exit 1 after a bounded flush.
- * Only call this for an active reporter, so a build without a DSN behaves
- * exactly as before.
+ * Without an active reporter it does nothing, unless there are errors the
+ * process goes on after: those that `survives` says yes to.
  */
 export function installProcessErrorHandlers(
   reporter: SentryReporter,
   proc: ProcessLike,
-  opts: { log?: (message: string) => void } = {},
+  opts: { log?: (message: string) => void; survives?: (error: unknown) => boolean } = {},
 ): void {
-  if (!reporter.active) return;
+  if (!reporter.active && !opts.survives) return;
   const log = opts.log ?? ((message: string) => console.error(message));
   let exiting = false;
   const fatal = (kind: "uncaughtException" | "unhandledRejection", error: unknown) => {
+    if (opts.survives?.(error)) return;
     reporter.captureException(error, { level: "fatal", mechanism: { type: `onUncaught${kind === "uncaughtException" ? "Exception" : "Rejection"}`, handled: false } });
     log(`${kind}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
     if (exiting) return;

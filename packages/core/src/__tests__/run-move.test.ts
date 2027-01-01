@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, MAX_RUN_EPOCH, newId, type HelmStreamEvent, type OpLogEntry, type PodId } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, MAX_RUN_STALLS, newId, type HelmStreamEvent, type OpLogEntry, type PodId } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { MIGRATIONS } from "../db/schema";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
@@ -190,13 +190,43 @@ describe("moveRun", () => {
     expect(laptop.updateRunStatus(run.id, "running", { epoch: 2 }).status).toBe("running");
   });
 
-  test("a run that never finishes fails instead of starting again for ever", () => {
+  test("a run that never finishes fails after repeated stalls, while progress resets the count", () => {
     const { cores: [laptop], run } = pods(1) as { cores: [HelmCore] } & ReturnType<typeof pods>;
-    for (let epoch = 2; epoch <= MAX_RUN_EPOCH; epoch++) laptop.moveRun(run.id, { podId: laptop.podId, epoch });
+    let epoch = 1;
+    // Ordinary handovers that each make progress never hit the limit, even far past MAX_RUN_STALLS.
+    for (let i = 0; i < MAX_RUN_STALLS + 5; i++) {
+      laptop.updateRunStatus(run.id, "running", { epoch });
+      epoch += 2;
+      expect(laptop.moveRun(run.id, { podId: laptop.podId, epoch, progressed: true })).toMatchObject({ status: "queued", epoch });
+    }
+    // Consecutive starts that actually began and stopped without progress count up and fail past MAX_RUN_STALLS.
+    for (let i = 0; i < MAX_RUN_STALLS; i++) {
+      laptop.updateRunStatus(run.id, "running", { epoch });
+      epoch += 2;
+      expect(laptop.moveRun(run.id, { podId: laptop.podId, epoch })).toMatchObject({ status: "queued", epoch, stalls: i + 1 });
+    }
+    laptop.updateRunStatus(run.id, "running", { epoch });
     const events = heard(laptop);
-    const failed = laptop.moveRun(run.id, { podId: laptop.podId, epoch: MAX_RUN_EPOCH + 1 });
+    const failed = laptop.moveRun(run.id, { podId: laptop.podId, epoch: epoch + 2 });
     expect(failed).toMatchObject({ status: "failed", error: expect.stringContaining("without finishing"), finishedAt: expect.any(String) });
     expect(events).toEqual(["run.finished"]);
+  });
+
+  test("a queued turn handed between computers 12 times without starting still runs", () => {
+    const { cores: [laptop, server], run } = pods(2) as { cores: [HelmCore, HelmCore] } & ReturnType<typeof pods>;
+    // Reset to queued by moving once (from initial queued/running state) or create a fresh queued run.
+    const thread = laptop.createThread({ title: "Queued" });
+    const queued = laptop.startRun({ agentId: run.agentId, threadId: thread.id, targetPodId: laptop.podId });
+    expect(queued.status).toBe("queued");
+    let epoch = 1;
+    for (let i = 0; i < 12; i++) {
+      epoch += 2;
+      const to = i % 2 === 0 ? server.podId : laptop.podId;
+      const moved = laptop.moveRun(queued.id, { podId: to, epoch });
+      expect(moved).toMatchObject({ status: "queued", podId: to, epoch });
+      expect(moved.stalls).toBeUndefined();
+    }
+    expect(laptop.updateRunStatus(queued.id, "running", { epoch }).status).toBe("running");
   });
 });
 

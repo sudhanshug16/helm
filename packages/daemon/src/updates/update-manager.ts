@@ -183,7 +183,7 @@ export class UpdateManager {
   async apply(input: UpdateApplyInput, requestingClient?: string, reason: UpdateReason = "manual"): Promise<UpdateApplyResult> {
     const { scope } = input;
     const { repo } = this.config();
-    const release = await this.resolveRelease(repo, input.targetVersion);
+    const release = await this.resolveRelease(repo, input.targetVersion, reason);
     const result: UpdateApplyResult = { started: false, targetVersion: release.version, targets: [], clientCommandsSent: 0 };
     if (scope === "client") {
       if (input.includeDesktop !== false) {
@@ -316,7 +316,7 @@ export class UpdateManager {
   async accept(input: PeerUpdateRequest): Promise<UpdateApplyResult> {
     const config = this.config();
     if (input.repo && input.repo !== config.repo) throw new Error("The update repository differs from this pod's settings");
-    const release = await this.resolveRelease(config.repo, input.targetVersion);
+    const release = await this.resolveRelease(config.repo, input.targetVersion, input.reason);
     this.assertReleaseAllowed(release, input.reason);
     const local = await this.localStatus();
     const components = this.components(local, release, input.daemon, input.desktop, input.reason);
@@ -351,13 +351,29 @@ export class UpdateManager {
     if (!release.assets.has(CHECKSUM_NAME)) throw new Error(`Release ${release.tag} is missing ${CHECKSUM_NAME}`);
   }
 
-  private async resolveRelease(repo: string, target?: string): Promise<Release> {
+  private async resolveRelease(repo: string, target?: string, reason: UpdateReason = "manual"): Promise<Release> {
     const current = this.latest;
-    const release = current?.repo === repo && (!target || target.replace(/^v/, "") === current.version)
-      ? current : await this.opts.releases.release(repo, target);
-    if (!target && this.config().repo === repo) {
+    if (target || reason === "auto") {
+      const release = current?.repo === repo && (!target || target.replace(/^v/, "") === current.version)
+        ? current : await this.opts.releases.release(repo, target);
+      if (!target && this.config().repo === repo) {
+        this.latest = release;
+        this.checkedAt ??= this.time();
+        this.emitSummary();
+      }
+      return release;
+    }
+    let release: Release;
+    try {
+      release = await this.opts.releases.release(repo);
+    } catch (error) {
+      if (current?.repo === repo) return current;
+      throw new Error(`Could not check GitHub for the latest release, and no release is remembered yet (${errorMessage(error)})`);
+    }
+    if (this.config().repo === repo) {
       this.latest = release;
-      this.checkedAt ??= this.time();
+      this.checkedAt = this.time();
+      if (!this.localJob && !this.restartPending) this.setPhase(restingPhase(release, this.localState()));
       this.emitSummary();
     }
     return release;

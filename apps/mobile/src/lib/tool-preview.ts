@@ -1,4 +1,4 @@
-import type { MessageId, RpcInput, ThreadId, ThreadMessage, ToolCall, ToolValueKey } from "@helm/protocol";
+import type { AgentRun, MessageId, RpcInput, ThreadId, ThreadMessage, ToolCall, ToolValueKey } from "@helm/protocol";
 
 const PAGE = 40;
 /** Characters of a tool call's input, output or error shown when it is expanded. */
@@ -20,6 +20,11 @@ export const TOOL_BUDGET_CHARS = 100_000;
 export const messagePage = (threadId: ThreadId, cursor?: string): RpcInput<"threads.messages"> => ({
   threadId, limit: PAGE, toolBudgetChars: TOOL_BUDGET_CHARS, toolPreviewChars: TOOL_PREVIEW_REQUEST_CHARS,
   ...(cursor !== undefined && { cursor }),
+});
+
+/** Input for one page of a chat's runs, newest first. */
+export const runPage = (threadId: ThreadId, cursor?: string): RpcInput<"runs.list"> => ({
+  threadId, limit: PAGE, ...(cursor !== undefined && { cursor }),
 });
 
 /** Input for the tool values a page left out of one message. */
@@ -65,6 +70,13 @@ export function mergeMessages(...lists: ThreadMessage[][]): ThreadMessage[] {
     byId.set(message.id, known ? keepToolValues(known, message) : message);
   }
   return [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id)));
+}
+
+/** Newest first, de-duplicated by id. Later lists win. */
+export function mergeRuns(...lists: (readonly AgentRun[])[]): AgentRun[] {
+  const byId = new Map<string, AgentRun>();
+  for (const list of lists) for (const run of list) byId.set(run.id, run);
+  return [...byId.values()].sort((a, b) => b.id.localeCompare(a.id));
 }
 
 export function preview(value: unknown, limit = TOOL_PREVIEW_CHARS): string {

@@ -15,23 +15,110 @@ test "only the installed app is updated" {
 test "the one line in the menu" {
     let app = helm.App.new(real())
     assert labels(app) == ["Check for Updates…"]
-    app.updates.checking = true
+    app.updates.check = .Manual
     assert labels(app) == ["Checking for Updates… (off)"]
+    app.updates.check = .None
     take(mut app, NEWER)
-    assert labels(app) == ["Update to 1.3.0"]
+    assert labels(app) == ["Update to Latest (1.3.0)"]
+    // A quiet check keeps the line clickable, while an install check shows Checking… (off).
+    app.updates.check = .Quiet
+    assert labels(app) == ["Update to Latest (1.3.0)"]
+    app.updates.check = .Install
+    assert labels(app) == ["Checking for Updates… (off)"]
+    app.updates.check = .None
     // The state of one pod says nothing about the app, and nor does a call that failed.
     take(mut app, "{\"podId\":\"x\",\"latestVersion\":\"9.0.0\",\"phase\":\"idle\"}")
     take(mut app, "")
-    assert labels(app) == ["Update to 1.3.0"]
+    assert labels(app) == ["Update to Latest (1.3.0)"]
     app.updates.step = .Waiting
     app.updates.want = app.updates.found.clone()
     assert labels(app) == ["Updating to 1.3.0… (off)"]
     app.updates.step = .None
     take(mut app, NEWER.replace(",\"darwin-arm64-small\"", ""))
-    app.updates.checking = false
     assert labels(app) == ["Check for Updates…"]
     take(mut app, NEWER.replace("o/r", "o/../r"))
     assert labels(app) == ["Check for Updates…"]
+}
+
+fn trial(own: str) -> helm.Config {
+    helm.Config { version: "1.2.0", bundle: "dev.helm.mac.test", path: "/tmp/Helm.app", own: own.clone(), env: ["HELM_UPDATE_FROM=http://127.0.0.1:1"] }
+}
+
+test "install checks helmd first, installs the newest release, falls back if the check fails, and says when nothing is newer" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-updates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let newer14 = NEWER.replace("v1.3.0", "v1.4.0")
+        let same12 = NEWER.replace("v1.3.0", "v1.2.0").replace("available", "up_to_date")
+
+        // Remembered 1.3.0, GitHub has 1.4.0 -> shows Checking… meanwhile, then downloads 1.4.0.
+        let app = helm.App.new(trial(dir.path()))
+        take(mut app, NEWER)
+        assert labels(app) == ["Update to Latest (1.3.0)"]
+        hear(mut app, helm.Msg { to: "updates", kind: "menu", data: "install" })
+        assert labels(app) == ["Checking for Updates… (off)"]
+        let jobs = app.take_jobs()
+        assert jobs.len() == 1 && jobs[0].kind == "check"
+        hear(mut app, helm.Msg { to: "updates", kind: "check", data: newer14 })
+        assert labels(app) == ["Updating to 1.4.0… (off)"]
+        let dl = app.take_jobs()
+        assert dl.len() == 1 && dl[0].kind == "download" && dl[0].data == "o/r 1.4.0"
+
+        // Remembered 1.3.0, check fails (empty or error pod) -> falls back to 1.3.0.
+        for failed in ["", "{\"repo\":\"o/r\",\"pods\":[{\"phase\":\"error\"}]}", NEWER.replace("available", "error")] {
+            let app2 = helm.App.new(trial(dir.path()))
+            take(mut app2, NEWER)
+            hear(mut app2, helm.Msg { to: "updates", kind: "menu", data: "install" })
+            let _ = app2.take_jobs()
+            hear(mut app2, helm.Msg { to: "updates", kind: "check", data: failed.clone() })
+            assert labels(app2) == ["Updating to 1.3.0… (off)"]
+            let dl2 = app2.take_jobs()
+            assert dl2.len() == 1 && dl2[0].kind == "download" && dl2[0].data == "o/r 1.3.0"
+        }
+
+        // Remembered 1.3.0, check says nothing is newer any more -> does not install and notifies.
+        let app3 = helm.App.new(trial(dir.path()))
+        take(mut app3, NEWER)
+        hear(mut app3, helm.Msg { to: "updates", kind: "menu", data: "install" })
+        let _ = app3.take_jobs()
+        hear(mut app3, helm.Msg { to: "updates", kind: "check", data: same12 })
+        assert labels(app3) == ["Check for Updates…"]
+        assert app3.take_jobs().is_empty()
+        let notice = std.sys.Fs.read_text("${dir.path()}/notice.json")?
+        assert notice.contains("Helm 1.2.0 is the newest version.")
+    }
+}
+
+test "opening the menu checks quietly when stale, stays silent, and updates the line" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-updates-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let newer14 = NEWER.replace("v1.3.0", "v1.4.0")
+        let app = helm.App.new(trial(dir.path()))
+        app.now = 1_000
+        take(mut app, NEWER)
+        // Opening the tray tells updates, which starts a quiet check while keeping the line clickable.
+        helm.tray.hear(mut app, helm.Msg { to: "tray", kind: "open" })
+        let .Some(forwarded) = app.next() else { assert false; return }
+        assert forwarded.to == "updates" && forwarded.kind == "open"
+        hear(mut app, forwarded)
+        assert labels(app) == ["Update to Latest (1.3.0)"]
+        let jobs = app.take_jobs()
+        assert jobs.len() == 1 && jobs[0].kind == "check"
+        hear(mut app, helm.Msg { to: "updates", kind: "check", data: newer14 })
+        assert labels(app) == ["Update to Latest (1.4.0)"]
+        // Quiet check never writes a notification.
+        let quiet_notice: Option<str> = try std.sys.Fs.read_text("${dir.path()}/notice.json")
+        assert quiet_notice.is_none()
+        // Opening again before 5 minutes does not check again.
+        app.now = 1_000 + STALE_MS - 1
+        hear(mut app, helm.Msg { to: "updates", kind: "open" })
+        assert app.take_jobs().is_empty()
+        // After 5 minutes, opening checks again.
+        app.now = 1_000 + STALE_MS
+        hear(mut app, helm.Msg { to: "updates", kind: "open" })
+        assert app.take_jobs().len() == 1
+    }
 }
 
 test "what a check found, in words" {

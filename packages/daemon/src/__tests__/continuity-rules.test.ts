@@ -415,6 +415,112 @@ describe("who goes on, and who does not", () => {
     expect(w.trail.some((line) => line.includes("A starts"))).toBe(false);
   });
 
+  /** The answer to `what` that `pod` asks for now takes `ms`; what it asks for later comes soon. Call it right after the question. */
+  function slowAnswer(w: World, pod: Computer, what: string, ms: number): void {
+    w.delay = (from, _to, asked) => {
+      if (from !== pod.id || asked !== what) return 0;
+      w.delay = () => 0;
+      return ms;
+    };
+  }
+
+  test("what the Hub said before the lid was closed again lets nothing go on afterwards", async () => {
+    const { w, A, B } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    firstInLine(B);
+    void A.helmd!.continuity.sleeping();
+    await w.play(500);
+    w.cut(B.id, "hub");
+    w.cut(w.pods[2]!.id, "hub");
+    A.helmd!.continuity.woke();
+    slowAnswer(w, A, "beat", 4 * SECOND);
+    await w.play(SECOND);
+    w.cuts.clear();
+    expect(held(A)).toBe(1);
+    // Closed again before the answer came, and somebody goes on. The answer waits for the lid to open.
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(15 * SECOND);
+    expect(at(B, runId)).toMatch(/^[BC]\d running$/);
+    A.wake();
+    A.helmd!.continuity.woke();
+    await w.play(MINUTE);
+    expect(works(w, runId)).toMatch(/^[BC]$/);
+  });
+
+  test("after a sleep the Hub is asked again, also when its answer came right before", async () => {
+    const { w, A } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    // The newest ops are still on their way when it falls asleep.
+    w.delay = (from, _to, what) => (from === A.id && what === "ops" ? 1_500 : 0);
+    A.helmd!.continuity.woke();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(5 * SECOND);
+    w.cut(A.id, "hub");
+    await w.play(8 * SECOND);
+    A.wake();
+    await w.play(3 * SECOND);
+    expect([held(A), works(w, runId)]).toEqual([1, ""]);
+  });
+
+  test("a claim that the Hub granted before the lid was closed is not used afterwards", async () => {
+    const { w, A, B, C } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    firstInLine(B);
+    (C.helmd!.continuity as unknown as { rank: () => number }).rank = () => 1_000;
+    let ways = 0;
+    w.delay = (from, _to, what) => (from === B.id && what === "claim" && ways++ === 1 ? 3 * SECOND : 0);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(20 * SECOND, () => ways === 2);
+    void B.helmd!.continuity.sleeping();
+    await w.play(500);
+    B.sleep();
+    firstInLine(C);
+    await w.play(20 * SECOND, () => at(C, runId).startsWith("C"));
+    // The answer waited for the lid to open.
+    let taken = false;
+    const unsub = B.core.subscribe(() => { taken ||= at(B, runId).startsWith("B"); });
+    B.wake();
+    B.helmd!.continuity.woke();
+    await w.play(MINUTE);
+    unsub();
+    expect([taken, works(w, runId), at(B, runId)]).toEqual([false, "C", at(C, runId)]);
+  });
+
+  test("a new message goes to the computer that is at work on the chat, also while the Hub cannot say yet that it is there", async () => {
+    for (const started of ["the Hub", "helmd"] as const) {
+      const { w, A, B } = stage({ linked: pair, work: ENDLESS });
+      await w.play(MINUTE);
+      if (started === "the Hub") {
+        w.cut(A.id, "hub");
+        w.hub.restart();
+      }
+      const runId = A.say();
+      await w.play(4 * SECOND);
+      expect(at(B, runId)).toBe("A1 running");
+      if (started === "helmd") await B.restart();
+      expect(at(B, B.say(runId))).toBe("A1 queued");
+    }
+  });
+
+  test("a new message does not run beside a turn that went on elsewhere, when only the Hub has said so yet", async () => {
+    const { w, A, B, C } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    firstInLine(B);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    w.delay = (from, _to, what) => (from === C.id && what === "ops" ? 8 * SECOND : 0);
+    await w.play(20 * SECOND, () => inside(C).theirs.get(runId)?.podId === B.id);
+    expect([at(C, runId), at(C, C.say(runId))]).toEqual(["A1 running", "A1 queued"]);
+  });
+
   test("computers that slept and wake together take nothing from the one that worked all the time", async () => {
     for (const place of places) for (let ms = 46; ms < 56; ms++) {
       const { w, A, B, C } = stage(place);
@@ -511,6 +617,47 @@ describe("who goes on, and who does not", () => {
       expect([at(B, runId), at(B, next)].map((s) => s.slice(1))).toEqual(["3 completed", "3 completed"]);
     }
   });
+
+  test("many messages that wait for more than a day cost the other computer nothing, and move with the turn before them", async () => {
+    for (const kept of [true, false]) {
+      // B may not work on the chat: it is kept on A, or B cannot run the agent.
+      const { w, A, B } = stage({ pods: 2, work: ENDLESS, able: (i) => kept || i === 0 });
+      const thread = A.core.createThread({ title: "Chat", ...(kept && { pinnedPodId: A.id }) });
+      await w.play(MINUTE);
+      A.sleep();
+      const say = () => B.core.sendToThread(thread.id, { authorType: "system", authorId: "watcher", content: "A comment", delivery: "followup", targetPodId: A.id }).runId!;
+      const waiting = Array.from({ length: 12 }, say);
+      await w.play(MINUTE);
+      B.sleep();
+      await w.play(25 * 60 * MINUTE);
+      B.wake();
+      await w.play(MINUTE);
+      let reads = 0;
+      const list = B.core.listActiveRuns.bind(B.core);
+      B.core.listActiveRuns = () => { reads++; return list(); };
+      const cost = (fn: () => unknown) => { reads = 0; fn(); return reads; };
+      const { continuity } = B.helmd!;
+      const last = B.core.runs.get(waiting.at(-1)!)!;
+      expect(cost(() => continuity.runBefore(last))).toBe(1);
+      expect(cost(() => continuity.inChat(thread.id))).toBe(1);
+      expect(cost(() => (continuity as unknown as { busy: (now: number) => boolean }).busy(continuity.now + MINUTE))).toBe(1);
+      expect(cost(() => B.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Go" }))).toBeLessThan(10);
+      // Nobody wants the old ones any more, unless one before them goes on.
+      expect(continuity.inChat(thread.id).map((r) => r.id as string).filter((id) => (waiting as string[]).includes(id))).toEqual([]);
+      B.core.listActiveRuns = list;
+    }
+
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    A.sleep();
+    const next = Array.from({ length: 12 }, () => B.say(runId));
+    expect(next.map((id) => at(B, id))).toEqual(Array(12).fill("A1 queued"));
+    B.sleep();
+    await w.play(25 * 60 * MINUTE);
+    B.wake();
+    await w.play(5 * MINUTE);
+    expect([runId, ...next].map((id) => at(B, id).slice(0, 1))).toEqual(Array(13).fill("B"));
+  }, 30_000);
 
   test("a turn that was sent to a computer and given away meanwhile is not started there, whoever brings the message", async () => {
     // B writes to the chat of A, which hears this from B directly, and only later from the Hub that C has the turn.
@@ -634,6 +781,116 @@ describe("who goes on, and who does not", () => {
     w.hub.asleep = false;
     await w.play(MINUTE);
     expect([held(A), ...[one, two, three].map((id) => at(A, id))]).toEqual([0, "A1 running", "A1 running", "A1 running"]);
+  });
+
+  test("six ordinary handovers that each finish a step do not fail the turn", async () => {
+    const { w, A, B } = stage({ pods: 2, work: { steps: 20, stepMs: 3 * SECOND } });
+    const runId = await begin(w, A);
+    let [cur, other] = [A, B];
+    for (let i = 0; i < 6; i++) {
+      void cur.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      cur.sleep();
+      await w.play(15 * SECOND, () => other.core.runs.get(runId)?.podId === other.id && other.core.runs.get(runId)?.status === "running");
+      expect(other.core.runs.get(runId)!.podId).toBe(other.id);
+      // Let at least one step finish on `other` and reach the Hub before handing back.
+      await w.play(8 * SECOND);
+      openLid(w, cur, true);
+      await w.play(5 * SECOND);
+      [cur, other] = [other, cur];
+    }
+    await w.play(3 * MINUTE);
+    expect(cur.core.runs.get(runId)).toMatchObject({ status: "completed", epoch: 13 });
+  });
+
+  test("a turn that nobody goes on with does not hold up a queued message behind it", async () => {
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    // Drop the checkpoint from Hub and B so A's running turn is left to A (nobody else can take it).
+    inside(B).theirs.delete(runId);
+    w.hub.store.raw.query("DELETE FROM hub_runs").run();
+    w.hub.restart();
+    A.sleep();
+    // Send a queued follow-up targeted to A while A is asleep.
+    const threadId = B.core.runs.get(runId)!.threadId;
+    const next = B.core.sendToThread(threadId, { authorType: "owner", authorId: "owner", content: "Follow up", delivery: "followup", targetPodId: A.id }).runId!;
+    expect(at(B, next)).toBe("A1 queued");
+    await w.play(2 * MINUTE);
+    // Even though `runId` stays on A (no checkpoint), `next` moves to B instead of being held up behind it.
+    expect([at(B, runId), at(B, next)]).toEqual(["A1 running", "B3 running"]);
+  });
+
+  test("a waking computer fetches the newest checkpoint before claiming a turn it saw earlier", async () => {
+    const { w, A, B } = stage({ pods: 2, work: { steps: 12, stepMs: 4 * SECOND } });
+    await w.play(MINUTE);
+    const runId = A.say();
+    // B sees step 1 of A's turn, then falls asleep.
+    await w.play(12 * SECOND, () => (inside(B).theirs.get(runId)?.steps.length ?? 0) >= 1);
+    const beforeSleep = inside(B).theirs.get(runId)!.steps.length;
+    B.sleep();
+    // While B sleeps, A finishes several more steps, sends them to the Hub, says goodbye and sleeps.
+    await w.play(26 * SECOND);
+    const stepsOnA = A.helmd!.continuity["records"].get(runId)!.snapshot().steps.filter((s) => s.kind === "tool" && s.call.status === "succeeded").length;
+    expect(stepsOnA).toBeGreaterThan(beforeSleep);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    // B wakes up (bare beat first) and takes over immediately: it must bring all finished steps from the Hub.
+    openLid(w, B, true);
+    await w.play(10 * SECOND, () => B.core.runs.get(runId)?.podId === B.id);
+    expect(B.core.runs.get(runId)?.podId).toBe(B.id);
+    const recorded = B.core.threads.transcript(B.core.runs.get(runId)!.threadId).flatMap((m) => m.toolCalls).filter((c) => c.status === "succeeded");
+    expect(recorded.length).toBeGreaterThanOrEqual(stepsOnA);
+  });
+
+  test("\"go on here\" after a short sleep while the Hub is down is not undone when the old permit expires", async () => {
+    const { w, A, own } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    // Hub goes down, A sleeps briefly (< OWNER_STOPS_MS = 30 s) and wakes up.
+    w.hub.asleep = true;
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(15 * SECOND);
+    A.wake();
+    await w.play(5 * SECOND);
+    expect(held(A)).toBe(1);
+    own.add(runId);
+    expect(A.helmd!.continuity.continueHere(runId)).toBe(true);
+    // Well past the 30 s window from the pre-sleep answer: the turn must stay running without being re-held.
+    for (let i = 0; i < 6; i++) {
+      await w.play(20 * SECOND);
+      expect([held(A), works(w, runId)]).toEqual([0, "A"]);
+    }
+  });
+
+  test("a waking computer that only sent a bare beat waits for checkpoints before letting a newer message jump ahead", async () => {
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const run1 = await begin(w, A);
+    // Let A complete a full beat before sleeping so `HubLink.told` is already true.
+    await w.play(3 * SECOND);
+    // A sleeps with goodbye; B takes over run1, works on it, and sleeps with goodbye too.
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(5 * SECOND);
+    expect(at(B, run1)).toBe("B3 running");
+    void B.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    B.sleep();
+    // A wakes with typical WAN latency (100 ms each way): nudge fires while the bare beat is in flight,
+    // so after settle's bare beat + sync, A knows B is leaving and run1 moved to B3, with no checkpoints yet.
+    w.delay = () => 100;
+    A.wake();
+    A.helmd!.continuity.woke();
+    const run2 = A.say(run1);
+    await w.play(1500, () => at(A, run1) === "B3 running" && !A.helmd!.continuity.online().includes(B.id));
+    expect(at(A, run1)).toBe("B3 running");
+    expect(A.helmd!.continuity.online()).not.toContain(B.id);
+    expect(inside(A).theirs.get(run1)).toBeUndefined();
+    expect<string | undefined>(A.helmd!.continuity.runBefore(A.core.runs.get(run2)!)?.id).toBe(run1);
+    // Once A's full beat fetches checkpoints, A takes over run1.
+    await w.play(5 * SECOND);
+    expect(at(A, run1)).toBe("A5 running");
   });
 });
 
@@ -964,6 +1221,16 @@ describe("who waits for nobody", () => {
     expect([at(A, runId), held(A), works(w, runId)]).toEqual(["A2 running", 0, "A"]);
   });
 
+  test("a Hub that just restarted does not bind a lonely computer", async () => {
+    const { w, A } = stage({ pods: 1, work: ENDLESS });
+    const runId = await begin(w, A);
+    w.hub.restart();
+    await w.play(20 * SECOND);
+    w.hub.asleep = true;
+    await w.play(2 * MINUTE);
+    expect([held(A), works(w, runId)]).toEqual([0, "A"]);
+  });
+
   test("a second computer gets no turn of one that works on without the Hub, also not from a Hub that was started again; once that one is back it can", async () => {
     const { w, A, B } = stage({ pods: 2, work: ENDLESS });
     // The Hub never heard of it.
@@ -1211,10 +1478,10 @@ function desk(post: (answer: unknown) => unknown = (answer) => answer) {
     bodies.push(JSON.parse(text));
     return post(keepers.beat(user, JSON.parse(text) as RunBeatRequest));
   } };
-  const clock = { now: () => time.now, after: () => () => undefined };
-  const link = (podId: string, body = () => SAY_NOTHING, on = () => true) => new HubLink({
+  const clock = { now: () => time.now, after: (_ms: number, fn: () => void) => { const timer = setTimeout(fn); return () => clearTimeout(timer); } };
+  const link = (podId: string, body = () => SAY_NOTHING, on = () => true, moving = () => false) => new HubLink({
     podId: podId as never, body, hub: () => (on() ? hub : undefined), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock, wall: clock.now,
-    memory: { boundHub: () => undefined, bindHub: () => undefined }, leaves: () => undefined, moving: () => false, heard: () => undefined,
+    memory: { boundHub: () => undefined, bindHub: () => undefined }, leaves: () => undefined, moving, heard: () => undefined,
   });
   const ask = (podId: string, have = {}) => {
     const answer = keepers.beat(user, { podId: podId as never, sentAt: time.now, yields: true, checkpoints: [], working: [], ended: [], claims: [], have });
@@ -1280,6 +1547,43 @@ test("a goodbye is the last word, also when a beat was under way", async () => {
   expect(ask(PODS[1]).pods[0]).toMatchObject({ podId: PODS[0], leaving: true });
   // It allows no work: from then on the Hub may give everything away, also to a computer that it never heard of.
   expect([hubLink.free, hubLink.permits]).toEqual([false, false]);
+});
+
+test("the answer to a question from before a goodbye is none", async () => {
+  const answers: (() => void)[] = [];
+  const { time, link, ask } = desk(async (answer) => {
+    await new Promise<void>((done) => answers.push(done));
+    return answer;
+  });
+  ask(PODS[1]);
+  let leaving = false;
+  const working = [{ runId: "run_01MB6QTA25T4ZCYSVC430ZVR9S" as never, epoch: 1 }];
+  const hubLink = link(PODS[0], () => ({ ...SAY_NOTHING, working, ...(leaving && { leaving: "sleep" }) }));
+  const before = hubLink.beat({ now: true, bare: true });
+  time.now += 100;
+  leaving = true;
+  // Nobody hears what the Hub says to this one: the computer sleeps.
+  void hubLink.beat({ now: true, bare: true });
+  time.now += 5_000;
+  leaving = false;
+  answers[0]!();
+  expect([await before, hubLink.permits]).toEqual([false, false]);
+});
+
+test("a computer that leaves a Hub says no more once helmd has stopped", async () => {
+  const { time, bodies, link, ask } = desk();
+  let on = true;
+  // Somebody claims a turn of it, so it keeps asking what becomes of that.
+  const hubLink = link(PODS[0], undefined, () => on, () => true);
+  ask(PODS[1]);
+  for (let i = 0; i < 2; i++) { time.now += 2_000; await hubLink.beat({ bare: true }); }
+  on = false;
+  hubLink.look();
+  await Bun.sleep(10);
+  const before = bodies.length;
+  hubLink.end();
+  await Bun.sleep(10);
+  expect([before > 4, bodies.length]).toEqual([true, before]);
 });
 
 test("the first word to a Hub that a computer leaves says so", async () => {

@@ -2,7 +2,7 @@
 #
 # One person's always-on helmd, with Claude Code, Codex and Chromium (linux/amd64 and linux/arm64).
 #
-#   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=0.2.18 -f deploy/cloud-pods/Dockerfile.pod .
+#   podman build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=0.2.18 -f deploy/cloud-pods/Dockerfile.pod .
 #
 # from the repository root, with the version of what is checked out.
 #
@@ -30,27 +30,73 @@ RUN test -n "$HELM_BUILD_VERSION" || { echo "Add --build-arg HELM_BUILD_VERSION=
   bun run --cwd packages/daemon build:binary
 
 FROM node:24-trixie-slim
-# The Cloud Pod Agent removes images with this label once a newer one has their name and no container uses them.
-LABEL helm.image=cloud-pod
+# What nearly every job needs, and is small. Agents are told what there is, and install the rest: when you change this, change
+# packages/daemon/src/agents/cloud-pod.ts too. The fonts are here because an open Chromium doesn't see new ones, and without them
+# emoji and all but Latin letters are empty boxes in screenshots.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client unzip \
-  && rm -rf /var/lib/apt/lists/*
+  && apt-get install -y --no-install-recommends \
+    ca-certificates chromium curl git openssh-client sudo unzip \
+    bzip2 fd-find file imagemagick jq less lsof make patch poppler-utils procps ripgrep rsync sqlite3 tree wget xz-utils zip \
+    python-is-python3 python3-openpyxl python3-pip python3-venv \
+    fonts-droid-fallback fonts-liberation fonts-nanum fonts-noto-color-emoji fonts-noto-core \
+  && rm -rf /var/lib/apt/lists/* \
+  && ln -s fdfind /usr/bin/fd \
+  # Where Playwright looks for channel "chrome".
+  && install -d /opt/google/chrome && ln -s /usr/bin/chromium /opt/google/chrome/chrome
+
+# Debian's gh is old, and uv it doesn't have.
+ARG GH_VERSION=2.108.0
+ARG UV_VERSION=0.14.0
+RUN set -eu; cd /tmp; \
+  case "$(dpkg --print-architecture)" in \
+    amd64) gh=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e; uv=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;; \
+    arm64) gh=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02; uv=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;; \
+  esac; \
+  curl -fsSL -o gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_$(dpkg --print-architecture).tar.gz"; \
+  curl -fsSL -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-$(uname -m)-unknown-linux-gnu.tar.gz"; \
+  printf '%s  gh.tar.gz\n%s  uv.tar.gz\n' "$gh" "$uv" | sha256sum -c; \
+  tar -xzf gh.tar.gz --no-same-owner --strip-components=2 -C /usr/local/bin --wildcards '*/bin/gh'; \
+  tar -xzf uv.tar.gz --no-same-owner --strip-components=1 -C /usr/local/bin; \
+  rm gh.tar.gz uv.tar.gz; \
+  gh --version; uv --version
 
 ARG CLAUDE_CODE_VERSION=2.1.358
 ARG CODEX_VERSION=0.180.0
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
   && npm cache clean --force \
+  && corepack enable pnpm \
+  # With the image's own Node, also when somebody has an old one at home, which comes first on the PATH.
+  && grep -lIx '#!/usr/bin/env node' $(readlink -f /usr/local/bin/*) | xargs sed -i '1s|^#!/usr/bin/env node$|#!/usr/local/bin/node|' \
   && claude --version && codex --version
 
 COPY --from=build /app/packages/daemon/dist/bin/helmd /usr/local/bin/helmd
+COPY deploy/cloud-pods/start.sh /usr/local/bin/helm-pod-start
+# Codex starts a login shell, which would forget the PATH below.
+RUN chmod 755 /usr/local/bin/helm-pod-start \
+  && echo 'PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/go/bin:$PATH"' >/etc/profile.d/helm.sh
 
 # Not root: Claude Code refuses to skip permission prompts as root, and Chromium to start its sandbox. The home folder,
 # with the CLIs' logins and sessions, is on the data volume; ssh finds it through the user's entry, not through $HOME.
 RUN usermod -l helm -d /data/home node && groupmod -n helm node \
   && install -d -o helm -g helm -m 700 /data /workspace
+
+# But root for the asking, to install what is missing. Root in a pod is nobody on its host (server.ts). helm-packages puts what was
+# installed back into a new container. After everything else with apt, whose settings and lists are the pod's own from here on.
+COPY deploy/cloud-pods/helm-packages /usr/local/bin/
+RUN echo 'helm ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/helm && chmod 440 /etc/sudoers.d/helm \
+  && rm -f /etc/apt/apt.conf.d/docker-clean \
+  && mkdir -p /etc/apt/keyrings /usr/local/share/helm && apt-mark showmanual | sort > /usr/local/share/helm/packages \
+  && printf '%s\n' 'Dir::Cache::Archives "/data/apt/archives";' 'Dir::State::Lists "/data/apt/lists";' \
+    'APT::Keep-Downloaded-Packages "true";' 'Binary::apt::APT::Keep-Downloaded-Packages "true";' 'APT::Sandbox::User "root";' \
+    'DPkg::Lock::Timeout "600";' 'DPkg::Post-Invoke { "helm-packages save"; };' > /etc/apt/apt.conf.d/90helm
 USER 1000:1000
 
+# What agents install for themselves goes into the home folder, and comes first.
 ENV HOME=/data/home \
+    PATH=/data/home/.local/bin:/data/home/.bun/bin:/data/home/.cargo/bin:/data/home/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NPM_CONFIG_PREFIX=/data/home/.local \
+    LANG=C.UTF-8 \
+    HELM_CLOUD_POD=1 \
     HELM_HOST=0.0.0.0 \
     HELM_PORT=4242 \
     HELM_DATA_DIR=/data \
@@ -64,9 +110,6 @@ ENV HOME=/data/home \
 
 VOLUME ["/data", "/workspace"]
 EXPOSE 4242
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:4242/health >/dev/null || exit 1
-
 # Where helmd starts is where an agent works when its chat has no other folder.
 WORKDIR /workspace
-CMD ["sh", "-c", "mkdir -p \"$HOME\" && exec helmd"]
+CMD ["/usr/local/bin/helm-pod-start"]

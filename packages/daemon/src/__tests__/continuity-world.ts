@@ -100,6 +100,11 @@ export class World {
     return task;
   }
 
+  /** What was to happen while its computer slept happens now. */
+  later(task: Task): void {
+    this.add(Object.assign(task, { at: Math.max(task.at, this.now), n: this.n++ }));
+  }
+
   add(task: Task): void {
     let lo = 0;
     for (let hi = this.tasks.length; lo < hi;) {
@@ -299,7 +304,7 @@ export class Computer {
     if (!this.asleep) return;
     this.asleep = false;
     // Everything that is overdue happens at once, in order.
-    for (const task of this.parked.splice(0)) this.world.add({ ...task, at: Math.max(task.at, this.world.now) });
+    for (const task of this.parked.splice(0).sort((a, b) => a.at - b.at || a.n - b.n)) this.world.later(task);
   }
 
   answer(what: string, body: any): unknown {

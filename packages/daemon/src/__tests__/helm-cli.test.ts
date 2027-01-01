@@ -8,7 +8,7 @@ import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
 import { HELMD_VERSION } from "../config";
-import { startHub } from "./hub-helper";
+import { makeMember, startHub } from "./hub-helper";
 import {
   hubCliCredentialsPath,
   isInvokedAsHelmd,
@@ -28,10 +28,12 @@ import {
   setupClaude,
   setupCodex,
   setupOpenAi,
+  setupTool,
   unsetupAntigravity,
   unsetupClaude,
   unsetupCodex,
   unsetupOpenAi,
+  unsetupTool,
   updateCodexConfigToml,
 } from "../hub/tool-config";
 
@@ -272,6 +274,21 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
       ANTHROPIC_BASE_URL: "https://old-proxy.local",
     });
     expect(JSON.parse(readFileSync(claudeJson, "utf8"))).toEqual({ userId: "u_keep", hasCompletedOnboarding: false });
+  });
+
+  test("what comes back is what the person had last, not what was there before the first setup", () => {
+    const home = makeTempHome(), env = { HOME: home, PATH: "" };
+    const [claude, codex] = [join(home, ".claude", "settings.json"), join(home, ".codex", "config.toml")];
+    const run = () => { for (const tool of ["claude", "codex"] as const) setupTool(tool, { homeDir: home, env, hubUrl: "https://hub.example.com", slug: "x", apiKey: "hk_key" }); };
+    run();
+    run();
+    writeFileSync(claude, JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://own-proxy.local", ANTHROPIC_AUTH_TOKEN: "own" } }));
+    writeFileSync(codex, 'model_provider = "mine"\n');
+    run();
+    run();
+    for (const tool of ["claude", "codex"] as const) unsetupTool(tool, { homeDir: home, env });
+    expect(JSON.parse(readFileSync(claude, "utf8")).env).toEqual({ ANTHROPIC_BASE_URL: "https://own-proxy.local", ANTHROPIC_AUTH_TOKEN: "own" });
+    expect(readFileSync(codex, "utf8")).toBe('model_provider = "mine"\n');
   });
 
   test("Codex CLI: preserves TOML comments, top-level keys, tables, idempotency, and restores model_provider", () => {
@@ -1199,6 +1216,22 @@ test("helm hub adds API keys, picks the kind used first and sets a user's accoun
   const added = await run(["add-key", "team", "--label", "Company"], { promptSecret: async () => key });
   expect(added).toMatchObject({ code: 0, stdout: "Added API key 'Company' to 'team'. It is not shown again." });
   expect(hub.store.listProviderAccounts(hub.store.getProvider("team")!.id)).toMatchObject([{ kind: "api_key", label: "Company", accessToken: key }]);
+  // Of several, `setup` takes one that answers, also when one without an account has the name of the tool.
+  for (const slug of ["codex", "codex-paid"]) hub.store.createProvider({ slug, name: slug, type: "codex" });
+  expect((await run(["add-key", "codex-paid"], { promptSecret: async () => "sk-proj-company" })).code).toBe(0);
+  const { stdout: setup } = await makeCliRunner(home, { env: { HOME: home, HELM_HUB_URL: hub.ctx.publicUrl, HELM_HUB_API_KEY: await makeMember(hub, { email: "eve@example.com" }) } }).run(["setup", "codex", "--dry-run"]);
+  expect(setup).toContain("(provider: codex-paid)");
+
+  // An admin with restricted allowedProviders must never get `helm hub setup` pointed at a disallowed provider.
+  const restrictedKey = await makeMember(hub, { email: "ops@example.com", name: "Ops", role: "admin" });
+  const restrictedAdmin = hub.store.getUserByEmail("ops@example.com")!;
+  hub.store.updateUser(restrictedAdmin.id, { allowedProviders: ["codex-paid"] });
+  const opsCli = makeCliRunner(home, { env: { HOME: home, HELM_HUB_URL: hub.ctx.publicUrl, HELM_HUB_API_KEY: restrictedKey } });
+  expect(await opsCli.run(["setup", "codex", "--provider", "codex", "--dry-run"])).toMatchObject({ code: 1, stderr: expect.stringContaining("not allowed for your account") });
+  hub.store.updateProvider("codex-paid", { enabled: false });
+  expect(await opsCli.run(["setup", "codex", "--dry-run"])).toMatchObject({ code: 1, stderr: expect.stringContaining("No enabled 'codex' provider") });
+  hub.store.updateProvider("codex-paid", { enabled: true });
+
   const stats = await run(["providers", "--stats"]);
   expect(stats.stdout).toContain("Company (API key) [active]");
   expect(stats.stdout).not.toContain(key);

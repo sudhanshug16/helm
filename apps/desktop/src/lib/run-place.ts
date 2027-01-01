@@ -1,4 +1,4 @@
-import { isTerminalRunStatus, NOBODY, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
+import { isTerminalRunStatus, NOBODY, RUN_CHECKING_TEXT, RUN_CHECKING_WHY, runWaitingText, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
 import type { HelmState } from "../store/useHelmStore";
 import { podMachineLabel, type PodLabelState } from "./pod-config";
 
@@ -25,11 +25,11 @@ export const podAway = (state: Pick<HelmState, "computers" | "connectedPodId">, 
 /** Why nothing happens in this run now, when that is about computers. */
 export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;
-  if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Waiting for Helm Hub…", why: "While it does not answer, another computer may have gone on with this." };
+  if (state.checkingRuns.includes(run.id)) return { checking: true, text: RUN_CHECKING_TEXT, why: RUN_CHECKING_WHY };
   if (run.podId === NOBODY) return { checking: false, text: "Waits for a computer that can do this", why: "No computer that can run this is online yet." };
   if (!podAway(state, run.podId)) return undefined;
   const { label } = podMachineLabel(run.podId, state)!;
-  const text = `Waiting for ${label}`;
+  const text = runWaitingText(label);
   if (run.stays) return { checking: false, text, why: `The agent needs what is only on ${label}. It goes on there by itself when ${label} is online again. You can write here meanwhile.` };
   const pinned = state.threads.find((thread) => thread.id === run.threadId)?.pinnedPodId === run.podId;
   return { checking: false, text, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back. With Helm Hub, another computer that can do it goes on instead.` };

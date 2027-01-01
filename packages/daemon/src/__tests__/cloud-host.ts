@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { FakeDocker } from "../../../hub/src/__tests__/fake-docker";
+import { FakePodman } from "../../../hub/src/__tests__/fake-podman";
 import { createCloudAgentServer } from "../../../hub/src/cloud-agent/server";
 import { startDaemon, type TestDaemon } from "./helpers";
 
@@ -9,11 +9,11 @@ export const podImage = readFileSync(resolve(import.meta.dir, "../../../../deplo
 export const podImageEnv = Object.fromEntries([...podImage.at(-1)!.match(/^ENV (.+)$/m)![1]!.matchAll(/(\w+)=(\S+)/g)].map(([, name, value]) => [name!, value!]));
 
 /**
- * A Cloud Pod Agent for one person. Only Docker is not real: the pod's container is a helmd here, with the image's and the agent's
+ * A Cloud Pod Agent for one person. Only Podman is not real: the pod's container is a helmd here, with the image's and the agent's
  * environment, on the folders the agent mounts.
  */
 export function startCloudHost(root: string, cleanups: (() => Promise<void>)[]) {
-  const docker = new FakeDocker();
+  const podman = new FakePodman();
   let pod: TestDaemon | undefined;
   cleanups.push(async () => pod?.stop());
   const start = async (args: string[], envFile: string) => {
@@ -30,16 +30,17 @@ export function startCloudHost(root: string, cleanups: (() => Promise<void>)[]) 
   void free.stop(true);
   const agentToken = "hca_test_secret_token_123456";
   const agent = createCloudAgentServer({
-    region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {}, basePort,
-    docker: async (args) => {
-      const isPod = /^helm-pod-(?!.*-(browser|net)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
+    region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {}, basePort, maxPods: 9,
+    diskSpace: () => ({ free: 900e9, total: 1000e9 }),
+    podman: async (args) => {
+      const isPod = /^helm-pod-(?!.*-(browser|net\d+)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
       if (isPod && args[0] === "stop") {
         await pod?.stop();
         pod = undefined;
       }
-      const result = await docker.run(args);
+      const result = await podman.run(args);
       if (isPod && result.ok && ["run", "start"].includes(args[0]!)) {
-        const { args: options, env } = [...docker.containers].find(([name]) => !name.endsWith("-browser"))![1];
+        const { args: options, env } = [...podman.containers].find(([name]) => !name.endsWith("-browser"))![1];
         await start(options, env);
       }
       return result;
@@ -49,5 +50,5 @@ export function startCloudHost(root: string, cleanups: (() => Promise<void>)[]) 
   cleanups.push(() => agent.close());
   /** What an admin enters in the dashboard. */
   const host = { region: "us-east-1", label: "East", endpointUrl, agentToken };
-  return { docker, agent, host, pod: () => pod };
+  return { podman, agent, host, pod: () => pod };
 }

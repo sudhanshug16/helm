@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dataDir, readConfig, readOwnerToken, writeConfig } from "../../electron/pods";
 import { Sidecar, bundledCandidates, fallbackCandidates, firstExecutable, isHelmHealthResponse, probeLocalHealthState, sidecarEnv, sidecarPath } from "../../electron/sidecar";
+import { childEnv } from "../../../../packages/daemon/src/util/child-path";
 import { assetNames, checksumFor, githubReleasePath, installation } from "../../electron/updater";
 import { hostTarget, resolveTarget, sidecarPlan } from "../../scripts/prepare-sidecar";
 
@@ -121,6 +122,19 @@ describe("electron/sidecar", () => {
     expect(sidecarPath("/opt/homebrew/bin:/custom", undefined).split(":").slice(0, 2)).toEqual(["/opt/homebrew/bin", "/custom"]);
     expect(sidecarPath(undefined, undefined).split(":")).not.toContain("");
     expect(sidecarEnv(4242, { PATH: "/usr/bin", HOME: "/Users/t" })).toMatchObject({ HELM_PORT: "4242", HELM_HOST: "auto", PATH: expect.stringContaining("/opt/homebrew/bin") });
+  });
+
+  test("a program started by Helm.app from the Dock finds its own folder's tools before the system's", () => {
+    const home = "/Users/test-nonexistent";
+    const system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+    const dock = sidecarPath(system.join(":"), home);
+    const rest = (own: string) => dock.split(":").filter((dir) => dir !== own);
+    for (const own of ["/opt/homebrew/bin", "/usr/local/bin", `${home}/.bun/bin`, `${home}/.local/bin`]) {
+      expect(childEnv({ PATH: dock, HOME: home }, `${own}/npx`, "darwin").PATH!.split(":")).toEqual([own, ...rest(own)]);
+    }
+    // Opened from a terminal, helmd has the terminal's order, and so has the program. A system program moves nothing.
+    const terminal = sidecarPath([`${home}/.bun/bin`, "/opt/homebrew/bin", ...system].join(":"), home);
+    for (const command of ["/opt/homebrew/bin/npx", "/usr/bin/git", "/bin/sh"]) expect(childEnv({ PATH: terminal, HOME: home }, command, "darwin").PATH).toBe(terminal);
   });
 
   test("reuses an external helmd and never stops it", async () => {

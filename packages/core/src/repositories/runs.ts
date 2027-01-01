@@ -1,7 +1,7 @@
 import {
   AgentRunStatus,
   isTerminalRunStatus,
-  MAX_RUN_EPOCH,
+  MAX_RUN_STALLS,
   newId,
   NOBODY,
   TERMINAL_RUN_STATUSES,
@@ -29,6 +29,7 @@ interface RunRow {
   pod_id: string;
   epoch: number;
   stays: number;
+  stalls: number;
   status: string;
   model: string;
   input_tokens: number;
@@ -55,6 +56,7 @@ const runFromRow = (r: RunRow): AgentRun =>
     podId: r.pod_id as PodId,
     epoch: r.epoch,
     stays: r.stays ? true : undefined,
+    stalls: r.stalls || undefined,
     status: r.status as AgentRunStatus,
     model: r.model,
     inputTokens: r.input_tokens,
@@ -165,6 +167,7 @@ export class RunRepository {
       pod_id: input.podId,
       epoch: 1,
       stays: 0,
+      stalls: 0,
       status,
       model: input.model ?? role.modelConfig.model,
       input_tokens: 0,
@@ -225,18 +228,23 @@ export class RunRepository {
 
   /**
    * Give a run to `podId`, or start it again on the pod that has it: it is queued there under the higher `epoch`.
-   * Past `MAX_RUN_EPOCH` it fails instead. `stays`: nobody else may take it from that pod.
+   * Past `MAX_RUN_STALLS` consecutive starts without progress it fails instead. `stays`: nobody else may take it from
+   * that pod. `progressed`: the previous start finished a step or wrote text, resetting the stall count.
    */
-  move(id: string, { stays = false, ...to }: { podId: PodId; epoch: number; stays?: boolean }): AgentRun {
+  move(id: string, { stays = false, progressed = false, ...to }: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean }): AgentRun {
     return this.ctx.db.tx(() => {
       const run = this.require(id);
       if (isTerminalRunStatus(run.status)) throw conflict(`run ${id} already ${run.status}`);
       if (to.epoch <= run.epoch) throw conflict(`run ${id} is already at epoch ${run.epoch}, on ${run.podId}`);
-      const broken = to.epoch > MAX_RUN_EPOCH;
+      const stalls = progressed ? 0 : run.status === "queued" ? (run.stalls ?? 0) : (run.stalls ?? 0) + 1;
+      const broken = stalls > MAX_RUN_STALLS;
       return this.write({ id: run.id, ...to }, {
         status: broken ? "failed" : "queued",
         // What only that computer has stays there, also when it starts again.
         stays: stays || (run.stays && to.podId === run.podId) ? 1 : 0,
+        stalls,
+        // The messages it has from now on. The pod that had it compares them with the ones it knows of.
+        waiting_json: run.waiting ? JSON.stringify(run.waiting) : null,
         finished_at: broken ? nowOf(this.ctx) : null,
         error: broken ? "started many times without finishing" : null,
         summary: null,

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { checkpointAfter, mergeCheckpoint, newId, pickPod, RunPlacement, type PodId, type RunCheckpoint } from "../index";
+import { checkpointAfter, mergeCheckpoint, newId, pickPod, RUN_CHECKING_TEXT, runMovedText, RunPlacement, runWaitingText, type PodId, type RunCheckpoint } from "../index";
 
 test("only what changed travels, and it is the same checkpoint again on the other side", () => {
   const text = (id: string, rev: number, words: string) => ({ kind: "text" as const, id, rev, messageId: newId("message") as never, text: words });
@@ -35,4 +35,11 @@ test("a computer that is always on comes after the owner's order and before the 
   expect(pick(["pod_x", "pod_a"])).toBe("pod_a");
   expect(pick(["here"], undefined, ["pod_c"])).toBe("pod_d");
   expect(pick(["here"], undefined, ["pod_c", "pod_d"])).toBe("pod_a");
+});
+
+test("shared wording for held, waiting, and moved runs stays true for sleep, quit, and lost network", () => {
+  expect(RUN_CHECKING_TEXT).toBe("Waiting for Helm Hub…");
+  expect(runWaitingText("desk")).toBe("Waiting for desk");
+  expect(runMovedText({ from: "desk", to: "cloud-pod", back: false })).toBe("Went on on cloud-pod after desk went offline. Something may be left over on desk.");
+  expect(runMovedText({ from: "cloud-pod", to: "desk", back: true })).toBe("Back on desk");
 });

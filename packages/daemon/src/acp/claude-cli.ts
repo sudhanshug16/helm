@@ -51,8 +51,9 @@ import type { AttachmentResolver } from "../attachments/prompt";
 import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
+import { killBeforeHelmd } from "../util/oom";
 import type { AcpStopReason } from "./client";
-import { isForeignHistoryError, isLoginError, type HarnessLaunch } from "./access";
+import { isForeignHistoryError, isLoginError, sameLaunch, type HarnessLaunch } from "./access";
 import { findExecutable, type Env } from "./presets";
 import { endedNotice, markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
 import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
@@ -340,6 +341,7 @@ type Attempt = { result?: Result; exit: string; stderr: string; resumeMissing: b
 interface Live {
   child: ChildProcess;
   turn: Turn;
+  login: HarnessLaunch;
   result?: Result;
   version?: string;
   /** Ends the attempt of `turn`. */
@@ -363,11 +365,16 @@ function attemptError(a: Attempt): string | undefined {
   return `Claude Code failed: ${res.errors.join("; ") || res.text || res.subtype}`.slice(0, 1000);
 }
 
+/** How the Hub answers when somebody may not use a provider any more, or it is gone. */
+const REFUSED = /\b40[134]\b/;
+
 interface Turn {
   runId: string;
   thread: AcpTurnInput["thread"];
   requester: ToolContext["requester"];
   messageId: MessageId;
+  /** This result says that the login of a process it took over is not good any more, before the turn did anything. */
+  refused?: (res: Result) => boolean;
   text: string;
   assistantText: string;
   streamed: boolean;
@@ -546,21 +553,26 @@ export class ClaudeCliRunner {
    * Once a thread's turn has answered and only background commands go on, the run queued behind it takes the process over,
    * with those commands. They can go on for ever, and ending them is for the owner.
    */
-  passOn(threadId: string): void {
-    const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
-    const live = turn?.live;
-    if (!live || turn.cancelled || !turn.background || !this.hasNext(threadId)) return;
-    if (!this.sameAgent(turn)) {
-      // The run is for another agent or model, so it waits for the commands, and the chat says so.
-      for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
-      return;
+  passOn(threadId?: string): void {
+    for (const turn of this.turnsByRun.values()) {
+      if (threadId && turn.thread.id !== threadId) continue;
+      const live = turn.live;
+      if (!live || turn.cancelled || !turn.background || !this.hasNext(turn.thread.id)) continue;
+      if (!this.sameAgent(turn)) {
+        // The run is for another agent or model, so it waits for the commands, and the chat says so.
+        for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
+        continue;
+      }
+      if (!turn.idle || !turn.endInput || turn.sent.size) {
+        for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
+        continue;
+      }
+      turn.live = turn.endInput = undefined;
+      this.passedOn.set(turn.thread.id, live);
+      const { settle, result, version } = live;
+      live.settle = () => {};
+      settle({ ...(result ? { result } : {}), exit: "", stderr: "", resumeMissing: false, ...(version ? { version } : {}), passedOn: true });
     }
-    if (!turn.idle || !turn.endInput || turn.sent.size) return;
-    turn.live = turn.endInput = undefined;
-    this.passedOn.set(threadId, live);
-    const { settle, result, version } = live;
-    live.settle = () => {};
-    settle({ ...(result ? { result } : {}), exit: "", stderr: "", resumeMissing: false, ...(version ? { version } : {}), passedOn: true });
   }
 
   private hasNext(threadId: string): boolean {
@@ -617,8 +629,11 @@ export class ClaudeCliRunner {
     // Else it is for the run after this one.
     if (!over || ended.length) this.passedOn.delete(input.thread.id);
     if (over) return cancelled(ended);
-    // One that goes on keeps the prompt and the login it has: a new process would end its commands.
-    if (!goOnIn && existing && existing.key !== keyFor(login)) this.dropSession(input.thread.id);
+    // One that goes on keeps the prompt and the login it has: a new process would end its commands. If the Hub no longer
+    // lets it use that login, it is refused below and starts over.
+    const oldLogin = !!goOnIn && !sameLaunch(goOnIn.login, login);
+    if (goOnIn) login = goOnIn.login;
+    else if (existing && existing.key !== keyFor(login)) this.dropSession(input.thread.id);
 
     const turn: Turn = {
       runId: input.run.id,
@@ -652,7 +667,7 @@ export class ClaudeCliRunner {
     try {
       writeFileSync(mcpConfigPath, JSON.stringify(this.mcpConfig(input)), { mode: 0o600 });
       chmodSync(mcpConfigPath, 0o600);
-      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), key: keyFor(login), mcpConfigPath, config });
+      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), login, loginArgs: login.args, key: keyFor(login), mcpConfigPath, config });
       const startOver = (reason: string) => {
         this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
@@ -665,16 +680,28 @@ export class ClaudeCliRunner {
         return run();
       };
       const resumed = this.hasSession(input.thread.id);
+      const before = goOnIn?.turn.toolCalls.size ?? 0;
+      turn.refused = (res) => oldLogin && REFUSED.test(attemptError({ result: res, exit: "", stderr: "", resumeMissing: false }) ?? "") && turn.toolCalls.size === before && turn.messageId === messageId;
       let attempt = await (goOnIn ? this.goOn(goOnIn, turn, input) : run());
       // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
       if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
       const refused = attemptError(attempt);
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
-      if (refused && !turn.cancelled && !turn.toolCalls.size && turn.messageId === messageId) {
-        const next = isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
+      if (refused && !turn.cancelled && turn.toolCalls.size === before && turn.messageId === messageId) {
+        const next = login.via === "hub"
+          ? await this.opts.access.afterHubFailure("claude-acp", login)
+          : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
         if (next) {
           login = next;
-          if (!turn.cancelled) attempt = await startOver("own Claude login refused");
+          if (goOnIn) {
+            this.end(goOnIn);
+            const stopped = [...turn.toolCalls.values()].filter(isToolCallGoing);
+            ended.push(...finalizeCancelledToolCalls([...turn.toolCalls.values()]));
+            turn.toolCalls.clear();
+            turn.tasks.clear();
+            if (stopped.length) input = { ...input, notice: [input.notice, endedNotice(workEnded(finalizeCancelledToolCalls(stopped)))].filter(Boolean).join("\n\n") };
+          }
+          if (!turn.cancelled) attempt = await startOver(next.via === "hub" ? "Hub provider changed" : "own Claude login refused");
         } else if (resumed && isForeignHistoryError(refused)) attempt = await startOver("claude session belongs to another login");
       }
       // The next run has the calls that go on.
@@ -779,23 +806,24 @@ export class ClaudeCliRunner {
   private attempt(
     turn: Turn,
     input: AcpTurnInput,
-    l: { command: string; cwd: string; env: Env; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
+    l: { command: string; cwd: string; env: Env; login: HarnessLaunch; loginArgs: string[]; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
   ): Promise<Attempt> {
     const existing = this.sessions.get(input.thread.id);
     const fresh = !existing;
     const newSessionId = fresh ? randomUUID() : undefined;
-    const args = buildClaudeCliArgs({
+    const args = [...l.loginArgs, ...buildClaudeCliArgs({
       mcpConfigPath: l.mcpConfigPath,
       model: l.config.model,
       effort: l.config.effort,
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
-    });
+    })];
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const prompt = this.prompt(input, existing, volatile);
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"], ...OWN_GROUP });
+    killBeforeHelmd(child.pid);
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
-    const live: Live = { child, turn, settle: () => {} };
+    const live: Live = { child, turn, login: l.login, settle: () => {} };
     let stderr = "";
     let sawInit = false;
     const recordSession = (sessionId: string) => {
@@ -918,6 +946,8 @@ export class ClaudeCliRunner {
       const sum = (key: keyof ClaudeUsage) => (turn.usage?.[key] ?? 0) + (res.usage?.[key] ?? 0);
       turn.usage = { input_tokens: sum("input_tokens"), output_tokens: sum("output_tokens"), cache_creation_input_tokens: sum("cache_creation_input_tokens"), cache_read_input_tokens: sum("cache_read_input_tokens") };
     }
+    // Its commands may run for hours, and each answer until then would be this error.
+    if (turn.refused?.(res)) return live.settle({ result: res, exit: "", stderr: "", resumeMissing: false });
     // The turn fails with it.
     if (res.isError && !turn.background) return turn.endInput?.();
     // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"), already streamed
@@ -946,8 +976,8 @@ export class ClaudeCliRunner {
         if (sent.message) {
           turn.steered.add(sent.message.id);
           this.cutReply(turn, sent.message);
+          turn.partTaken = true;
         }
-        turn.partTaken = true;
         sent.settle(true);
         return;
       }

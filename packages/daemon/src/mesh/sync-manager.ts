@@ -311,7 +311,18 @@ export class SyncManager implements BrowserPeerDirectory {
       void this.discoverTailscale();
       this.discoverTimer = setInterval(() => void this.discoverTailscale(), 60_000);
     }
-    this.timer = setInterval(() => void this.tick(), this.opts.intervalMs);
+    // It writes to the database each time, which fails while the disk is full. That is said once, not every five seconds.
+    let failure: string | undefined;
+    this.timer = setInterval(() => {
+      void this.tick().then(() => {
+        if (failure) this.opts.logger.info("mesh tick works again");
+        failure = undefined;
+      }, (e) => {
+        const error = errorMessage(e);
+        if (error !== failure) this.opts.logger.warn("mesh tick failed", { error });
+        failure = error;
+      });
+    }, this.opts.intervalMs);
   }
 
   stop(): void {

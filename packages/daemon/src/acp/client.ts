@@ -1,6 +1,7 @@
 import type { Subprocess } from "bun";
 import { OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
+import { killBeforeHelmd } from "../util/oom";
 
 /* -------------------------------------------------------------------------- */
 /* ACP wire types (Agent Client Protocol v1, the subset Helm speaks)          */
@@ -187,6 +188,7 @@ export class AcpProcess {
     } catch (e) {
       throw new Error(`failed to start ACP agent \`${opts.command}\`: ${(e as Error).message}`);
     }
+    killBeforeHelmd(this.proc.pid);
     void this.readStdout();
     void this.readStderr();
     this.exited = this.proc.exited.then((code) => {

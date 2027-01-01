@@ -56,8 +56,8 @@ export const BEAT_RETRY_MS = POD_SILENT_MS / 9;
 export const SLEEP_GAP_MS = 10_000;
 /** What a claim adds to the epoch (rule 5). */
 export const CLAIM_EPOCHS = 2;
-/** A run that got this far without finishing is broken: it fails instead of going on again. */
-export const MAX_RUN_EPOCH = 10;
+/** A run that started this many times in a row without finishing a step is broken: it fails instead of going on again. */
+export const MAX_RUN_STALLS = 5;
 /** Per text and per tool value kept in a checkpoint, and for a whole checkpoint. */
 export const CHECKPOINT_VALUE_CHARS = 8_000;
 export const CHECKPOINT_MAX_CHARS = 1_000_000;
@@ -244,3 +244,10 @@ export function pickPod({ order, off }: RunPlacement, online: readonly string[],
   const on = online.filter((p) => !off.some((podId) => podId === p)).sort();
   return order.map((p) => (p === "here" ? here : p)).find((p) => !!p && on.includes(p)) ?? on.find((p) => alwaysOn.includes(p)) ?? on[0];
 }
+
+/** Shared words for a turn that waits for the Hub, waits for an offline computer, or moved between computers. */
+export const RUN_CHECKING_TEXT = "Waiting for Helm Hub…";
+export const RUN_CHECKING_WHY = "While it does not answer, another computer may have gone on with this.";
+export const runWaitingText = (computer: string): string => `Waiting for ${computer}`;
+export const runMovedText = ({ from, to, back }: { from?: string; to?: string; back: boolean }): string =>
+  back ? `Back on ${to}` : `Went on on ${to} after ${from} went offline. Something may be left over on ${from}.`;

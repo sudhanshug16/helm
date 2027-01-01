@@ -262,7 +262,7 @@ test("CDP actions use refs, dispatch input, honor deadlines and Stop all, and re
   expect(await browser.listTabs()).toMatchObject([{ agentActive: true }]);
   expect(await action({ kind: "click", ref: "e1" })).toMatchObject({ ok: false, error: "Another agent action is active on this tab" });
   expect(await pending).toMatchObject({ ok: true });
-  expect(await action({ kind: "wait", text: "Absent" }, 25)).toMatchObject({ ok: false, error: "Browser action timed out" });
+  expect(await action({ kind: "wait", text: "Absent" }, 25)).toMatchObject({ ok: false, error: "Browser action timed out. It may have worked all the same: look at the page before you do it again." });
   const running = action({ kind: "wait", ms: 10_000 });
   await browser.stopAll("Emergency stop from Helm");
   expect(await running).toMatchObject({ ok: false, error: "Emergency stop from Helm" });

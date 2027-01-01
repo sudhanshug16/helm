@@ -7,7 +7,7 @@ import {
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { errorText, useDictation, useHelm, useActiveRuns, useOutbox, usePolled, useRunWaitsFor, useThreadList } from "../../src/lib/helm";
+import { errorText, useDictation, useHelm, useActiveRuns, useOutbox, usePolled, useRunPause, useThreadList } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
 type Filter = "active" | "unread" | "archived";
@@ -46,7 +46,7 @@ export default function Chat() {
   const c = useThemeColors();
   const s = useUi();
   const { pod, connection, refresh, badges, streamStore } = useHelm("agent");
-  const waitsFor = useRunWaitsFor();
+  const pauseFor = useRunPause();
   const activeRuns = useActiveRuns();
   const outbox = useOutbox();
   const live = connection.state === "online";
@@ -264,7 +264,8 @@ export default function Chat() {
             const run = activeRuns[thread.id];
             const title = thread.title.trim() || `${role?.name ?? "Helm"} · New chat`;
             const unsent = outbox.find((entry) => entry.threadId === thread.id);
-            const detail = unsent ? (unsent.state === "failed" ? "Message not sent" : "Waiting to send") : run ? runStatusLabel(run, { waitsFor: waitsFor(run) }) : thread.firstQuestion;
+            const pause = run ? pauseFor(run) : undefined;
+            const detail = unsent ? (unsent.state === "failed" ? "Message not sent" : "Waiting to send") : run ? runStatusLabel(run, { pause: pause?.text }) : thread.firstQuestion;
             const subtitle = [role?.name, thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined, detail, timeAgo(thread.updatedAt)]
               .filter(Boolean).join(" · ");
             return (
@@ -277,7 +278,7 @@ export default function Chat() {
                 onLongPress={() => setActionThread(thread)}
                 right={
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    {run ? <StatusDot tone={run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
+                    {run ? <StatusDot tone={run.status === "waiting_input" || pause ? "gold" : "green"} pulse={!pause || pause.checking} /> : null}
                     <Badge count={thread.unreadCount} tone="accent" />
                     <Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${title}`} hitSlop={10} onPress={() => setActionThread(thread)}>
                       <Text style={{ color: c.muted, fontSize: 16, fontWeight: "800", letterSpacing: 1 }}>···</Text>
