@@ -1,11 +1,11 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { HelmError, sourceId, type HelmCore, type SetupItemRecord } from "@helm/core";
 import {
   apply,
   canonicalJson,
+  describeLockedNotice,
   DictationPolishProvider,
   DictationProvider,
+  enforceLocks,
   merge,
   sha256Hex,
   staticCheckApp,
@@ -30,6 +30,7 @@ import {
   type WebApp,
   type WebAppUpsertInput,
 } from "@helm/protocol";
+import { purgeCompanyDiskCaches } from "./company-caches";
 import {
   exportMcpServer,
   normalizeTemplateUrl,
@@ -1148,6 +1149,17 @@ export class CompanySetupEngine {
       throw new HelmError("not_found", "No earlier version is saved for this item.");
     }
 
+    // Enforce active company locks so going back never restores a tampered value on a locked field.
+    const shared = this.readSharedState();
+    const itemMeta = shared.itemMeta[key];
+    if (rec && itemMeta?.locked.length) {
+      const enforced = enforceLocks(rec.base, targetData, itemMeta.locked, { itemKind: input.kind });
+      if (enforced.reverted.length > 0) {
+        targetData = enforced.result;
+        this.recordCompanyNews(rec.release, describeLockedNotice(enforced.reverted, itemMeta.label));
+      }
+    }
+
     const currentBefore = this.readLocalItem(input.kind, input.itemId, pod);
     if (currentBefore !== undefined) {
       this.pushHistory(pod, key, rec?.release ?? targetRelease, currentBefore, "Before going back");
@@ -1368,30 +1380,17 @@ export class CompanySetupEngine {
     this.deps.hubApps.clearCaches();
     const pod = this.readPodState();
 
-    // 1. Purge pod-local cached answers.
+    // 1. Purge all pod-local company caches (in-memory + disk directories in COMPANY_CACHE_DIRS).
     let purgedCache = false;
+    if (this.deps.dataDir && purgeCompanyDiskCaches(this.deps.dataDir)) {
+      purgedCache = true;
+    }
     if (this.deps.purgeAppCache) {
       try {
         await this.deps.purgeAppCache();
         purgedCache = true;
       } catch {
         // best effort
-      }
-    }
-    if (this.deps.dataDir) {
-      for (const dirName of ["app-cache", "apps-cache", "answer-cache"]) {
-        const full = join(this.deps.dataDir, dirName);
-        if (existsSync(full)) {
-          try {
-            for (const entry of readdirSync(full)) {
-              rmSync(join(full, entry), { recursive: true, force: true });
-            }
-            rmSync(full, { recursive: true, force: true });
-            purgedCache = true;
-          } catch {
-            // best effort
-          }
-        }
       }
     }
 

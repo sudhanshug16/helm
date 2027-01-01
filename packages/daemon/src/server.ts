@@ -430,13 +430,10 @@ export class HelmDaemon {
       onEvent: (event) => this.hubEventRouter.handleEvent(event),
       deviceName: () => this.config.podName,
       onSignedOut: (message) => {
-        this.apps?.runtime.purgeCache();
-        void this.apps.sync.onLeaveCompany(message).catch(() => undefined);
-        this.hub.publish({ type: "hub.signed_out", message });
+        void this.leaveCompany(message, { publishSignedOut: true }).catch(() => undefined);
       },
       onDisconnected: async (reason) => {
-        this.apps?.runtime.purgeCache();
-        await this.apps.sync.onLeaveCompany(reason);
+        await this.leaveCompany(reason, { publishSignedOut: false });
       },
       onPeriodicSync: () => this.apps.sync.periodicSync(),
       cliKeys: () => {
@@ -758,6 +755,7 @@ export class HelmDaemon {
       hub: this.hubClient,
       mcpClients: this.mcpClients,
       mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
+      secretRequests: this.secretRequests,
     });
     registerChatUiTools(this.tools, {
       core: this.core,
@@ -769,6 +767,7 @@ export class HelmDaemon {
       core: this.core,
       apps: this.apps,
       look: this.appLook,
+      secretRequests: this.secretRequests,
       attachments: this.attachments,
       mcpClients: this.mcpClients,
       mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
@@ -847,8 +846,7 @@ export class HelmDaemon {
         get identity() { return self.hubClient.identity; },
         deviceId: () => self.hubClient.deviceId(),
         onAuthRefused: (message) => {
-          void self.apps.sync.onLeaveCompany(message).catch(() => undefined);
-          self.hub.publish({ type: "hub.signed_out", message });
+          void self.leaveCompany(message, { publishSignedOut: true }).catch(() => undefined);
         },
       },
       fetch: opts.fetch,
@@ -863,6 +861,7 @@ export class HelmDaemon {
       runtime: () => this.runtime,
       ...(this.opts.which ? { which: this.opts.which } : {}),
       dataDir: this.config.dataDir,
+      purgeAppCache: () => this.apps.runtime.purgeCache(),
       onNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "hub" }),
       logger: this.logger,
     });
@@ -919,6 +918,18 @@ export class HelmDaemon {
     this.rpcHandlers = this.withChatTitles(createRpcHandlers(this.core));
     this.mcpServer = new McpServer(this.core, this.tools, (threadId) => this.runtime.acp?.toolContextFor(threadId));
     this.app = this.buildApp();
+  }
+
+  /** Single offboarding / leave-company cleanup used by sign-out, account disable, and disconnect. */
+  private async leaveCompany(reason?: string, opts: { publishSignedOut?: boolean } = {}): Promise<void> {
+    this.apps?.runtime.purgeCache();
+    try {
+      await this.apps?.sync.onLeaveCompany(reason);
+    } finally {
+      if (opts.publishSignedOut) {
+        this.hub.publish({ type: "hub.signed_out", message: reason ?? "Signed out of your company Hub." });
+      }
+    }
   }
 
   /** `threads.send` that also asks the Chat Titler to name a new chat after its first (waking) owner message. */

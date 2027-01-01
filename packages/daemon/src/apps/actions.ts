@@ -24,6 +24,7 @@ import { decodeMcpResult } from "../automations/runner";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
 import { AppAnswerCache, ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
+import { APPS_CACHE_DIR } from "./company-caches";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, toolUiMeta, toolUndoableHint } from "./schema-watch";
 import { classifyMcpFailure, extractStructuredError, matchAppConnections, type RuntimeMcpClient } from "./sources";
 
@@ -65,7 +66,7 @@ export class ActionRequestLedger {
   constructor(opts: { dataDir?: string; clock?: () => Date } = {}) {
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
-      const dir = join(opts.dataDir, "apps-cache");
+      const dir = join(opts.dataDir, APPS_CACHE_DIR);
       ensurePrivateDir0700(dir);
       this.filePath = join(dir, "action-ledger.json");
       this.loadAndRecover();
@@ -255,6 +256,18 @@ function validateFormArgs(
   return errors;
 }
 
+/**
+ * True if ANY `code` component in the saved app declares `actionId` in its `actions` list.
+ * Confirmation rules are always decided from the saved app, never from whether the caller
+ * passed or omitted `componentId`.
+ */
+function isActionUsedByCodePart(doc: AppDoc, actionId: ActionId): boolean {
+  for (const c of Object.values(doc.components)) {
+    if (c.type === "code" && c.actions?.includes(actionId)) return true;
+  }
+  return false;
+}
+
 function resolveActionTarget(
   doc: AppDoc,
   input: AppsActionInput,
@@ -433,6 +446,38 @@ function resolveActionTarget(
     }
   }
 
+  // 5b. Record comments write action: adding a comment goes through the exact same
+  // confirmed, slot-matched, ledger-guarded action path as every other write.
+  if (comp?.type === "recordComments") {
+    if (comp.allowAdd === false) {
+      return { ok: false, message: "Adding comments is turned off on this part." };
+    }
+    const text = typeof args.text === "string" ? args.text.trim() : typeof args.addText === "string" ? args.addText.trim() : "";
+    if (!text) return { ok: false, message: "Write a comment first." };
+    const rawRecId = args.id ?? args.recordId ?? params.id ?? (row ? row.id : undefined);
+    if (rawRecId === undefined || rawRecId === null || rawRecId === "") {
+      return { ok: false, message: "Missing record id for this comment." };
+    }
+    const idVal = typeof rawRecId === "string" && /^\d+$/.test(rawRecId) ? Number(rawRecId) : rawRecId;
+    return {
+      ok: true,
+      spec: {
+        label: "Add comment",
+        connectionSlot: comp.connection,
+        tool: "record_comment_add",
+        args: { resource: comp.resource, id: idVal, text },
+        confirm: {
+          title: `Add comment on ${comp.resource} ${rawRecId}?`,
+          message: `Posts "${text.slice(0, 120)}" to ${comp.resource} #${rawRecId}.`,
+          confirmLabel: "Add comment",
+        },
+        after: { refresh: true },
+        fromCodePart: false,
+        selectionCount: 1,
+      },
+    };
+  }
+
   // 6. Top-level declared action (`doc.actions[actionId]`)
   const topId = (input.actionId ?? input.actionKey) as ActionId;
   const declared = doc.actions?.[topId];
@@ -446,7 +491,7 @@ function resolveActionTarget(
         args: resolveAppActionArgs(declared, { params, args, row, rowIds }),
         confirm: declared.confirm,
         after: declared.after,
-        fromCodePart: false,
+        fromCodePart: isActionUsedByCodePart(doc, topId),
         selectionCount: rowIds?.length ?? 1,
       },
     };

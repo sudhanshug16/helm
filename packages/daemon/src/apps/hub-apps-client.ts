@@ -1,14 +1,21 @@
 import { HelmError } from "@helm/core";
 import {
-  AppDocSchema,
+  HubAppDetailWireSchema,
   HubAppIdSchema,
+  HubAppPartRecallSchema,
+  HubAppRecalledErrorSchema,
+  HubAppReleaseWireSchema,
   HubApprovalItemSchema,
-  HubCatalogueAppSchema,
+  HubAppsCatalogueWireSchema,
   SetupItemKindSchema,
   type AppDoc,
+  type HubAppDetailWire,
   type HubAppId,
+  type HubAppPartRecall,
+  type HubAppReleaseWire,
   type HubApprovalItem,
   type HubCatalogueApp,
+  type HubRecalledApp,
   type HubUserRole,
   type SetupItemKind,
 } from "@helm/protocol";
@@ -23,44 +30,23 @@ import { errorMessage } from "../util/log";
  * Uses `ETag` / `If-None-Match` on mutable listing/latest endpoints and caches
  * immutable numbered releases in memory so polling stays cheap and deterministic.
  * Never uses `git` on user pods.
+ *
+ * All app & recall responses are parsed strictly with the shared schemas from
+ * `@helm/protocol` — no `??` field guessing, and malformed answers fail loudly.
  */
 
-export const HubAppRecallSpecSchema = z.object({
-  targetId: z.string().min(1),
-  kind: z.enum(["app", "page", "component", "action"]).default("component"),
-  mode: z.enum(["remove", "replace"]).default("remove"),
-  replacementId: z.string().min(1).optional(),
-  reason: z.string().default("Removed by your company."),
-});
-export type HubAppRecallSpec = z.infer<typeof HubAppRecallSpecSchema>;
+export type HubAppRecallSpec = HubAppPartRecall;
+export const HubAppRecallSpecSchema = HubAppPartRecallSchema;
+export type HubAppReleasePayload = HubAppReleaseWire;
+export const HubAppReleasePayloadSchema = HubAppReleaseWireSchema;
+export type HubAppDetailResponse = HubAppDetailWire;
+export const HubAppDetailResponseSchema = HubAppDetailWireSchema;
 
-export const HubAppReleasePayloadSchema = z.object({
-  hubAppId: HubAppIdSchema,
-  number: z.number().int().nonnegative(),
-  hash: z.string().min(1),
-  words: z.string().default(""),
-  author: z.string().default(""),
-  approvedBy: z.string().nullable().optional(),
-  at: z.string().default(""),
-  state: z.enum(["waiting", "live", "withdrawn", "recalled"]).default("live"),
-  doc: AppDocSchema.optional(),
-  locks: z.array(z.string()).default([]),
-  recalls: z.array(HubAppRecallSpecSchema).default([]),
-  withdrawnReason: z.string().optional(),
-  recallReason: z.string().optional(),
-});
-export type HubAppReleasePayload = z.infer<typeof HubAppReleasePayloadSchema>;
-
-export const HubAppDetailResponseSchema = z.object({
-  app: HubCatalogueAppSchema.extend({
-    state: z.enum(["waiting", "live", "withdrawn", "recalled"]),
-    withdrawnReason: z.string().optional(),
-    recallReason: z.string().optional(),
-    activeRecalls: z.array(HubAppRecallSpecSchema).optional(),
-  }),
-  latestRelease: HubAppReleasePayloadSchema.optional(),
-});
-export type HubAppDetailResponse = z.infer<typeof HubAppDetailResponseSchema>;
+export class HubAppRecalledClientError extends HelmError {
+  constructor(readonly recall: HubRecalledApp, message?: string) {
+    super("forbidden", message || `An admin turned this off: ${recall.reason || "Removed by your company."}`);
+  }
+}
 
 export const HubAppShareResponseSchema = z.object({
   hubAppId: HubAppIdSchema,
@@ -157,6 +143,16 @@ function refusalMessage(text: string): string | undefined {
 function mapHttpError(status: number, body: string, path: string): HelmError {
   const refused = status === 401 ? refusalMessage(body) : undefined;
   if (refused) return new HelmError("forbidden", refused);
+  if (status === 403) {
+    try {
+      const parsed = HubAppRecalledErrorSchema.safeParse(JSON.parse(body));
+      if (parsed.success) {
+        return new HubAppRecalledClientError(parsed.data.recall, parsed.data.error);
+      }
+    } catch {
+      // fall through to generic 403 handling
+    }
+  }
   let detail = "";
   try {
     const parsed = JSON.parse(body) as { error?: unknown; message?: unknown };
@@ -287,114 +283,57 @@ export class HubAppsClient {
   async listCatalogue(signal?: AbortSignal): Promise<{
     items: HubCatalogueApp[];
     role: HubUserRole | null;
-    recalledApps: { appId: string; name: string; reason: string; updatedAt: string }[];
+    recalls: HubRecalledApp[];
   }> {
-    const raw = await this.requestJson<{ items?: unknown; role?: unknown; recalls?: unknown }>("/api/apps", { useEtag: true, signal });
-    const list = Array.isArray(raw.items) ? raw.items : [];
-    const items: HubCatalogueApp[] = [];
-    for (const entry of list) {
-      const parsed = HubCatalogueAppSchema.safeParse(entry);
-      if (parsed.success) items.push(parsed.data);
-    }
-    const rawRecalls = Array.isArray(raw.recalls) ? raw.recalls : [];
-    const recalledApps: { appId: string; name: string; reason: string; updatedAt: string }[] = [];
-    for (const r of rawRecalls) {
-      if (r && typeof r === "object" && typeof (r as { appId?: unknown }).appId === "string") {
-        const rec = r as { appId: string; name?: unknown; reason?: unknown; updatedAt?: unknown };
-        recalledApps.push({
-          appId: rec.appId,
-          name: typeof rec.name === "string" ? rec.name : rec.appId,
-          reason: typeof rec.reason === "string" ? rec.reason : "Removed by your company.",
-          updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : "",
-        });
-      }
+    const raw = await this.requestJson<unknown>("/api/apps", { useEtag: true, signal });
+    const parsed = HubAppsCatalogueWireSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new HelmError(
+        "unavailable",
+        "Your company Hub returned an unreadable apps catalogue response.",
+      );
     }
     return {
-      items,
-      role: normalizeHubRole(raw.role) ?? this.role,
-      recalledApps,
+      items: parsed.data.items,
+      role: normalizeHubRole(parsed.data.role) ?? this.role,
+      recalls: parsed.data.recalls,
     };
   }
 
-  private normalizeRecallSpecs(raw: unknown): unknown[] {
-    if (!Array.isArray(raw)) return [];
-    return raw.map((entry) => {
-      if (!entry || typeof entry !== "object") return entry;
-      const obj = entry as Record<string, unknown>;
-      return {
-        targetId: obj.targetId,
-        kind: obj.kind ?? (typeof obj.targetId === "string" && obj.targetId.startsWith("pg_") ? "page" : "component"),
-        mode: obj.mode ?? "remove",
-        ...(obj.replacementId ? { replacementId: obj.replacementId } : {}),
-        reason: typeof obj.reason === "string" && obj.reason ? obj.reason : "Removed by your company.",
-      };
-    });
-  }
-
-  private normalizeAppRelease(raw: unknown): HubAppReleasePayload {
-    const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const recalled = obj.recalled === true || obj.state === "recalled";
-    const state = recalled ? "recalled" : (obj.state ?? "live");
-    const stateReason = typeof obj.stateReason === "string" && obj.stateReason ? obj.stateReason : undefined;
-    return HubAppReleasePayloadSchema.parse({
-      ...obj,
-      number: obj.number ?? obj.release,
-      author: obj.author ?? obj.authorName ?? "",
-      state,
-      recalls: this.normalizeRecallSpecs(obj.recalls),
-      ...(recalled ? { recallReason: obj.recallReason ?? stateReason } : {}),
-      ...(!recalled && state === "withdrawn" ? { withdrawnReason: obj.withdrawnReason ?? stateReason } : {}),
-    });
-  }
-
   async getAppDetail(hubAppId: HubAppId, signal?: AbortSignal): Promise<HubAppDetailResponse> {
-    const raw = await this.requestJson<unknown>(`/api/apps/${encodeURIComponent(hubAppId)}`, { useEtag: true, signal });
-    if (raw && typeof raw === "object" && "app" in raw) {
-      const wrapped = raw as { app: Record<string, unknown>; latestRelease?: unknown };
-      return HubAppDetailResponseSchema.parse({
-        app: wrapped.app,
-        ...(wrapped.latestRelease ? { latestRelease: this.normalizeAppRelease(wrapped.latestRelease) } : {}),
-      });
+    let raw: unknown;
+    try {
+      raw = await this.requestJson<unknown>(`/api/apps/${encodeURIComponent(hubAppId)}`, { useEtag: true, signal });
+    } catch (e) {
+      if (e instanceof HubAppRecalledClientError) {
+        return {
+          hubAppId: e.recall.hubAppId,
+          name: e.recall.name,
+          about: "",
+          icon: "",
+          ownerName: "Company",
+          state: "recalled",
+          recalled: true,
+          stateReason: e.recall.reason,
+          release: 0,
+          audience: "opt_in",
+          latestCommit: null,
+          latestHash: null,
+          locks: [],
+          recalls: [],
+          updatedAt: e.recall.at,
+        };
+      }
+      throw e;
     }
-    const flat = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const recalled = flat.recalled === true || flat.state === "recalled";
-    const state = recalled ? "recalled" : (flat.state ?? "live");
-    const stateReason = typeof flat.stateReason === "string" && flat.stateReason ? flat.stateReason : undefined;
-    const activeRecalls = this.normalizeRecallSpecs(flat.activeRecalls ?? flat.recalls);
-    return HubAppDetailResponseSchema.parse({
-      app: {
-        hubAppId: flat.hubAppId,
-        name: flat.name,
-        about: flat.about ?? "",
-        icon: flat.icon ?? "",
-        ownerName: flat.ownerName ?? "Company",
-        state,
-        release: flat.release ?? 0,
-        audience: flat.audience ?? "opt_in",
-        ...(flat.installedRelease !== undefined ? { installedRelease: flat.installedRelease } : {}),
-        updatedAt: flat.updatedAt ?? "",
-        ...(recalled ? { recallReason: flat.recallReason ?? stateReason } : {}),
-        ...(!recalled && state === "withdrawn" ? { withdrawnReason: flat.withdrawnReason ?? stateReason } : {}),
-        ...(activeRecalls.length > 0 ? { activeRecalls } : {}),
-      },
-      ...(typeof flat.latestHash === "string" && flat.latestHash
-        ? {
-            latestRelease: this.normalizeAppRelease({
-              hubAppId: flat.hubAppId,
-              number: flat.release ?? 0,
-              hash: flat.latestHash,
-              words: "",
-              author: flat.ownerName ?? "",
-              at: flat.updatedAt ?? "",
-              state,
-              recalled,
-              stateReason,
-              locks: Array.isArray(flat.locks) ? flat.locks : [],
-              recalls: flat.recalls ?? [],
-            }),
-          }
-        : {}),
-    });
+    const parsed = HubAppDetailWireSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new HelmError(
+        "unavailable",
+        `Your company Hub returned an unreadable response for app "${hubAppId}".`,
+      );
+    }
+    return parsed.data;
   }
 
   async getAppRelease(hubAppId: HubAppId, release: number, signal?: AbortSignal): Promise<HubAppReleasePayload> {
@@ -402,7 +341,14 @@ export class HubAppsClient {
       `/api/apps/${encodeURIComponent(hubAppId)}/releases/${release}`,
       { immutable: true, signal },
     );
-    return this.normalizeAppRelease(raw);
+    const parsed = HubAppReleaseWireSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new HelmError(
+        "unavailable",
+        `Your company Hub returned an unreadable release for app "${hubAppId}".`,
+      );
+    }
+    return parsed.data;
   }
 
   async shareApp(

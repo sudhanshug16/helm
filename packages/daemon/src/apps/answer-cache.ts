@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, sha256Hex, type AppSourceState } from "@helm/protocol";
+import { APPS_CACHE_DIR } from "./company-caches";
 
 export interface AnswerCacheKey {
   userId: string;
@@ -85,7 +86,7 @@ export class AppAnswerCache {
     this.maxStaleMs = opts.maxStaleMs ?? DEFAULT_MAX_STALE_MS;
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
-      this.cacheDir = join(opts.dataDir, "apps-cache", "answers");
+      this.cacheDir = join(opts.dataDir, APPS_CACHE_DIR, "answers");
       ensurePrivateDir0700(this.cacheDir);
     }
   }

@@ -883,6 +883,14 @@ export async function fetchRecordComments(
   deps: Pick<SourcesRuntimeDeps, "mcp" | "schemaWatch">,
   signal?: AbortSignal,
 ): Promise<{ items: { id: string; at: string; by: string; text: string }[] }> {
+  // Adding a comment is a write and MUST go through `apps.action` (slot consent + confirmation + ledger),
+  // never executed unconfirmed via `apps.recordComments`.
+  if (input.addText !== undefined && input.addText.trim() !== "") {
+    throw new HelmError(
+      "forbidden",
+      "Adding a comment requires confirmation through the app's action flow.",
+    );
+  }
   const cfg = deps.mcp.get(input.connection);
   if (!cfg || !cfg.enabled) return { items: [] };
   let tools: McpToolInfo[];
@@ -894,18 +902,12 @@ export async function fetchRecordComments(
   }
 
   const idVal = /^\d+$/.test(input.recordId) ? Number(input.recordId) : input.recordId;
-  const toolName = input.addText ? "record_comment_add" : "record_comments";
-  if (!tools.some((t) => t.name === toolName)) {
-    if (input.addText) {
-      throw new HelmError("forbidden", `You don't have permission to add comments in ${cfg.name || cfg.id}.`);
-    }
+  const readTool = tools.find((t) => t.name === "record_comments");
+  if (!readTool || readTool.annotations?.readOnlyHint === false || readTool.annotations?.destructiveHint === true) {
     return { items: [] };
   }
 
-  const args = input.addText
-    ? { resource: input.resource, id: idVal, text: input.addText }
-    : { resource: input.resource, id: idVal };
-  const res = await deps.mcp.callTool(input.connection, toolName, args, {
+  const res = await deps.mcp.callTool(input.connection, "record_comments", { resource: input.resource, id: idVal }, {
     timeoutMs: 15_000,
     ...(signal ? { signal } : {}),
   });

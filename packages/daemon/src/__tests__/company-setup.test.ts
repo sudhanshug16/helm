@@ -135,7 +135,7 @@ class SetupTestHub {
         return json({ release: rel.release, words: rel.words });
       }
       if (u.pathname === "/api/apps" && method === "GET") {
-        return json({ items: [], role: user.appRole });
+        return json({ items: [], role: user.appRole, recalls: [] });
       }
       return json({ error: "not found" }, 404);
     };

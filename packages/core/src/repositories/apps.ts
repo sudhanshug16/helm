@@ -1,4 +1,5 @@
 import {
+  type ActionId,
   type AppDoc,
   AppDocSchema,
   type AppId,
@@ -7,16 +8,27 @@ import {
   type AppVersionId,
   canonicalAppDoc,
   canonicalAppJson,
+  componentDirectChildren,
+  type ComponentId,
   type Conflict,
   type ConflictAnswer,
   ConflictAnswerSchema,
   ConflictSchema,
   createBlankApp,
+  enforceLocks,
   hashAppDoc,
+  type HubAppPartRecall,
+  type HubRecalledApp,
+  isContainerComponent,
   merge,
+  pageAllComponentIds,
+  type PageId,
+  type QueryId,
   type SetupItemKind,
   SetupItemKindSchema,
   sha256Hex,
+  type StudioComponent,
+  type StudioQuery,
   ulid,
 } from "@helm/protocol";
 import type { AppBlobStore } from "./app-blobs";
@@ -511,6 +523,101 @@ export class AppsRepository {
     return this.require(appId);
   }
 
+  private readSettingJson<T>(key: string): T | null {
+    const row = this.ctx.db.get<{ value_json: string }>("SELECT value_json FROM settings WHERE key = ?", key);
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  private getActiveLocksForHubApp(hubAppId: string): string[] {
+    const appLocks = this.readSettingJson<Record<string, string[]>>("company.apps.locks");
+    const setupState = this.readSettingJson<{ itemMeta?: Record<string, { locked?: string[] }> }>("company.setup.state");
+    const direct = appLocks && Array.isArray(appLocks[hubAppId]) ? appLocks[hubAppId]! : [];
+    const fromSetup = setupState?.itemMeta?.[`app:${hubAppId}`]?.locked ?? [];
+    return [...new Set([...direct, ...fromSetup])];
+  }
+
+  private getWholeRecallForHubApp(hubAppId: string): HubRecalledApp | undefined {
+    const map = this.readSettingJson<Record<string, HubRecalledApp>>("company.apps.recalledApps");
+    return map && typeof map[hubAppId]?.hubAppId === "string" ? map[hubAppId] : undefined;
+  }
+
+  private getPartRecallsForHubApp(hubAppId: string): HubAppPartRecall[] {
+    const map = this.readSettingJson<Record<string, HubAppPartRecall[]>>("company.apps.recalls");
+    return map && Array.isArray(map[hubAppId]) ? map[hubAppId]! : [];
+  }
+
+  private sanitizeCompanyAppDoc(app: AppRecord, doc: AppDoc, origin: AppOrigin | null): AppDoc {
+    const hubAppId = origin?.hubAppId ?? app.origin?.hubAppId;
+    if (!hubAppId) return doc;
+    const whole = this.getWholeRecallForHubApp(hubAppId);
+    if (whole) {
+      throw new Error(`An admin turned this off: ${whole.reason || "Removed by your company."}`);
+    }
+    let next = structuredClone(doc);
+    const partRecalls = this.getPartRecallsForHubApp(hubAppId);
+    for (const r of partRecalls) {
+      if (r.kind === "component") {
+        const cid = r.targetId as ComponentId;
+        if (!next.components[cid]) continue;
+        const ids = new Set<ComponentId>();
+        const walk = (id: ComponentId) => {
+          if (ids.has(id) || !next.components[id]) return;
+          ids.add(id);
+          const c = next.components[id]!;
+          if (isContainerComponent(c)) for (const ch of componentDirectChildren(c)) walk(ch);
+        };
+        walk(cid);
+        for (const p of Object.values(next.pages)) p.components = p.components.filter((x) => !ids.has(x));
+        for (const c of Object.values(next.components)) {
+          if (c.type === "section" || c.type === "dialog") c.children = c.children.filter((x) => !ids.has(x));
+          else if (c.type === "tabs") for (const t of c.tabs) t.children = t.children.filter((x) => !ids.has(x));
+          else if (c.type === "columns") for (const col of c.columns) col.children = col.children.filter((x) => !ids.has(x));
+        }
+        for (const id of ids) delete next.components[id];
+      } else if (r.kind === "action") {
+        const aid = r.targetId as ActionId;
+        if (next.actions?.[aid]) delete next.actions[aid];
+        for (const comp of Object.values(next.components) as StudioComponent[]) {
+          if (comp.type === "widget" && comp.kind === "button" && comp.actionId === aid) {
+            delete (comp as { actionId?: ActionId }).actionId;
+          } else if (comp.type === "code" && comp.actions) {
+            comp.actions = comp.actions.filter((a) => a !== aid);
+            if (comp.actions.length === 0) delete comp.actions;
+          } else if (comp.type === "table" && comp.rowButtons) {
+            comp.rowButtons = comp.rowButtons.filter((b) => b.action?.id !== aid);
+          } else if (comp.type === "detail" && comp.actions) {
+            comp.actions = comp.actions.filter((a) => a.id !== aid);
+          }
+        }
+      } else if (r.kind === "page") {
+        const pid = r.targetId as PageId;
+        const pageIds = Object.keys(next.pages) as PageId[];
+        if (next.pages[pid] && pageIds.length > 1) {
+          if (next.homePageId === pid) next.homePageId = pageIds.find((p) => p !== pid)!;
+          for (const cid of pageAllComponentIds(next, pid)) delete next.components[cid];
+          for (const [qid, q] of Object.entries(next.queries) as [QueryId, StudioQuery][]) {
+            if (q.pageId === pid) delete next.queries[qid];
+          }
+          delete next.pages[pid];
+        }
+      }
+    }
+    const locks = this.getActiveLocksForHubApp(hubAppId);
+    const activeOrigin = app.origin ?? origin;
+    if (locks.length > 0 && activeOrigin) {
+      const baseDoc = this.getBaseVersion(app.id, activeOrigin.hubAppId, activeOrigin.release)?.doc;
+      if (baseDoc) {
+        next = enforceLocks(baseDoc, next, locks, { itemKind: "app" }).result;
+      }
+    }
+    return canonicalAppDoc({ ...next, id: app.id, revision: doc.revision });
+  }
+
   /** Undo the most recent change by committing its parent snapshot as a new forward version. */
   undo(appId: AppId): { app: AppRecord; version: AppVersionRecord; doc: AppDoc } {
     const app = this.require(appId);
@@ -527,14 +634,18 @@ export class AppsRepository {
     if (!target || target.version.appId !== appId) throw notFound("app_version", targetVersionId);
     const currentHead = app.headVersionId ? this.getVersion(app.headVersionId) : undefined;
     const nextRevision = (currentHead?.doc.revision ?? target.doc.revision) + 1;
-    const restoredDoc: AppDoc = { ...target.doc, revision: nextRevision };
+    const restoredDoc = this.sanitizeCompanyAppDoc(
+      app,
+      { ...target.doc, revision: nextRevision },
+      app.origin ?? target.version.origin,
+    );
     return this.commitVersion({
       appId,
       doc: restoredDoc,
       by: "me",
       words: words ?? `Went back to "${target.version.words || targetVersionId}"`,
       parentId: app.headVersionId,
-      origin: target.version.origin,
+      origin: app.origin ?? target.version.origin,
       conflicts: [],
       news: null,
     });
@@ -695,8 +806,14 @@ export class AppsRepository {
         createBlankApp({ id: appId, name: docA.name, homePageId: docA.homePageId });
 
       const remembered = answersRepo ? answersRepo.list({ itemKind: "app", itemId: appId }) : [];
-      const merged = merge(lcaDoc, docA, docB, { itemKind: "app", itemId: appId, remembered });
-      const finalDoc = canonicalAppDoc({ ...merged.result, revision: Math.max(docA.revision, docB.revision) + 1 });
+      const locks = mergedOrigin ? this.getActiveLocksForHubApp(mergedOrigin.hubAppId) : [];
+      const merged = merge(lcaDoc, docA, docB, { itemKind: "app", itemId: appId, locks, remembered });
+      const sanitized = this.sanitizeCompanyAppDoc(
+        app,
+        { ...merged.result, revision: Math.max(docA.revision, docB.revision) + 1 },
+        mergedOrigin,
+      );
+      const finalDoc = canonicalAppDoc(sanitized);
       const docHash = hashAppDoc(finalDoc);
       const mergeId = mergeVersionId(tipA.id, tipB.id, docHash);
 
