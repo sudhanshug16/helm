@@ -47,15 +47,15 @@ afterAll(async () => {
 });
 
 describe("direct-API runtime: live tool calls", () => {
-  test("each tool streams running → done under its iteration's message id; high-impact calls are not paused for approval", async () => {
+  test("each tool streams running → done under the turn's message id with exact order; high-impact calls are not paused for approval", async () => {
     const { runId, threadId } = await t.rpc("run.dispatch", { agent: "live-builder", content: "LIVE_TOOLS please" });
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
 
-    // Iteration 1's commentary was finalized before its tools ran; the tools stream under that same id.
-    const commentary = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Let me look.");
+    // All text and tool calls across iterations share one message id and carry exact order.
+    const final = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Let me look.\n\nDone.");
     const sms = await until(() => toolEvents(runId).find((e) => e.toolCall.id === "toolu_sms_0" && e.toolCall.status === "succeeded"));
     expect(sms.toolCall).toMatchObject({ tool: "android_command", output: { status: "pending" } });
-    expect(sms).toMatchObject({ threadId, messageId: commentary.message.id });
+    expect(sms).toMatchObject({ threadId, messageId: final.message.id, at: 12 });
     expect(toolEvents(runId).map((e) => [e.toolCall.id, e.toolCall.status])).toEqual([
       ["toolu_list", "running"],
       ["toolu_list", "succeeded"],
@@ -64,12 +64,11 @@ describe("direct-API runtime: live tool calls", () => {
     ]);
     expect(toolEvents(runId)[1]!.toolCall.finishedAt).toBeString();
     expect(toolEvents(runId)[1]!.toolCall.output).toBeDefined();
-    const final = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Done.");
     expect(final.message.toolCalls.map((c) => [c.id, c.status])).toEqual([["toolu_list", "succeeded"], ["toolu_sms_0", "succeeded"]]);
-    expect(new Set(toolEvents(runId).map((e) => e.messageId))).toEqual(new Set([commentary.message.id]));
-    // Iteration 2's deltas use its own id, matching its message.created.
+    expect(final.message.order).toEqual([{ text: 12 }, { tool: "toolu_list" }, { tool: "toolu_sms_0" }, { text: 7 }]);
+    expect(new Set(toolEvents(runId).map((e) => e.messageId))).toEqual(new Set([final.message.id]));
     const deltas = stream.frames.flatMap((f) => (f.kind === "event" && f.event.type === "message.delta" && f.event.runId === runId ? [f.event] : []));
-    expect(new Set(deltas.map((d) => d.messageId))).toEqual(new Set([commentary.message.id, final.message.id]));
+    expect(new Set(deltas.map((d) => d.messageId))).toEqual(new Set([final.message.id]));
   });
 
   test("liveToolCall bounds huge input / output / error and leaves small calls untouched", () => {

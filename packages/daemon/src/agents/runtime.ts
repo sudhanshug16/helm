@@ -5,8 +5,10 @@ import {
   INTERNAL_CLOUD_DEFAULT_MODELS,
   INTERNAL_MODEL_DEFAULT_CODEX_MODEL,
   InternalModelConfig,
+  extractUiIdFromToolCall,
   isTerminalRunStatus,
   NOBODY,
+  orderFromLive,
   TERMINAL_RUN_STATUSES,
   mergeInternalModelConfig,
   newId,
@@ -24,6 +26,7 @@ import {
   type HelmStreamEvent,
   type LiveMessage,
   type MessageId,
+  type MessageOrder,
   type PodId,
   type RunId,
   type Thread,
@@ -67,7 +70,7 @@ import {
   type InternalBackend,
 } from "./internal-model";
 import { postAgentMessage } from "./messages";
-import { finalizeCancelledToolCalls, publishToolCall, type ReplyPart } from "./tool-call-stream";
+import { finalizeCancelledToolCalls, OrderTracker, publishToolCall, type ReplyPart } from "./tool-call-stream";
 import { appsAndAutomationsPromptSection } from "./automation-tools";
 import type { McpServerAccessInfo } from "./mcp-access";
 import { toolJsonSchema, workerToolScope, type Requester, type ToolContext, type ToolInvocation, type ToolRegistry } from "./tool-registry";
@@ -84,10 +87,18 @@ interface RunState {
   tools: LlmToolDef[];
   messages: LlmMessage[];
   toolCalls: ToolCall[];
-  /** Message id of the current LLM iteration: its `message.delta` and live `message.tool_call` frames share it. */
-  messageId?: MessageId;
-  /** Text streamed so far in the current LLM iteration (salvaged when the run is cancelled). */
-  partialText: string;
+  /** Message id shared across tool iterations of a direct-API turn (rotates only on steering cuts). */
+  messageId: MessageId;
+  /** Exact interleaved order of streamed text and tool calls for `messageId`. */
+  order: OrderTracker;
+  /** All raw text streamed/emitted for `messageId` so far (aligned with `order`). */
+  rawText: string;
+  /** Text streamed in the current LLM call only (for LLM history when superseded mid-stream). */
+  iterationText: string;
+  /** True once `onTextDelta` emitted at least one chunk in the current LLM call. */
+  streamedThisIteration: boolean;
+  /** True after a tool runs so the next iteration's text begins a new paragraph. */
+  hadToolSinceText: boolean;
   /** Tool call currently executing (not yet in `toolCalls`). */
   inflight?: ToolCall;
   /** A cancelled run's partial output was already persisted. */
@@ -172,6 +183,7 @@ export function isSystemInternalEvent(core: Pick<HelmCore, "getThread">, e: Helm
     if (e.type === "thread.created" || e.type === "thread.updated") return e.thread.kind === "system_internal";
     if (e.type === "run.started" || e.type === "run.updated" || e.type === "run.finished") return core.getThread(e.run.threadId)?.kind === "system_internal";
     if (e.type === "message.created") return core.getThread(e.message.threadId)?.kind === "system_internal";
+    if (e.type === "message.ui") return core.getThread(e.ui.threadId)?.kind === "system_internal";
   } catch {
     return false;
   }
@@ -572,7 +584,7 @@ export class AgentRuntime {
         trace.lastDeltaAt = Date.now();
       } else {
         const { id } = e.toolCall;
-        if (!message.tools.has(id)) message.tools.set(id, message.text.length);
+        if (!message.tools.has(id)) message.tools.set(id, e.at ?? message.text.length);
         trace.toolCalls.delete(id);
         trace.toolCalls.set(id, e.toolCall);
         const old = trace.toolCalls.size - LIVE_TOOL_CALLS;
@@ -614,10 +626,28 @@ export class AgentRuntime {
       if (!run || isTerminalRunStatus(run.status)) return [];
       const shown = new Set([...trace.messages.values()].flatMap((message) => [...message.tools.keys()]));
       const calls = new Map([...trace.toolCalls.values()].reverse().filter((call) => shown.has(call.id)).map((call) => [call.id, fit(call)]));
-      return [...trace.messages].map(([messageId, { text, tools }]) => ({
-        threadId: trace.threadId, runId: run.id, messageId, text,
-        tools: [...tools].map(([callId, at]) => ({ at, call: calls.get(callId)! })),
-      }));
+      const runUis = this.deps.core.chatUis.listByRun(run.id);
+      const multi = trace.messages.size > 1;
+      return [...trace.messages].map(([messageId, { text, tools }]) => {
+        const liveTools = [...tools].map(([callId, at]) => ({ at, call: calls.get(callId)! }));
+        const order = orderFromLive(text.length, liveTools);
+        const msgUis = !runUis.length
+          ? []
+          : !multi
+            ? runUis
+            : runUis.filter((ui) =>
+                liveTools.some(({ call }) => (ui.toolCallId && call.id === ui.toolCallId) || extractUiIdFromToolCall(call) === ui.id),
+              );
+        return {
+          threadId: trace.threadId,
+          runId: run.id,
+          messageId,
+          text,
+          tools: liveTools,
+          ...(order.length ? { order } : {}),
+          ...(msgUis.length ? { uis: msgUis } : {}),
+        };
+      });
     });
   }
 
@@ -931,13 +961,14 @@ export class AgentRuntime {
   }
 
   /** Post a part of the reply of a turn that goes on: what it wrote before the message `next` came into it, or an answer. */
-  private storePart(run: AgentRun, { text, messageId, toolCalls }: ReplyPart, next?: MessageId): ThreadMessage | undefined {
+  private storePart(run: AgentRun, { text, messageId, toolCalls, order }: ReplyPart, next?: MessageId): ThreadMessage | undefined {
     const role = this.deps.core.getRole(run.agentId);
     const thread = this.deps.core.getThread(run.threadId);
     const content = text.trim() === NO_REPLY ? "" : text;
     if (!role || !thread || (!content && !toolCalls.length)) return undefined;
+    const effectiveOrder = content ? order : order?.filter((e) => "tool" in e);
     try {
-      return this.postReply({ run, role, thread, toolCalls }, messageId, content, toolCalls, next);
+      return this.postReply({ run, role, thread, toolCalls }, messageId, content, toolCalls, next, effectiveOrder);
     } catch (e) {
       this.deps.logger.warn("persisting a part of a reply failed", { runId: run.id, error: errorMessage(e) });
       return undefined;
@@ -1342,7 +1373,12 @@ export class AgentRuntime {
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
           messages: toLlmHistory(latest, role, thread, core, this.deps.resolveAttachment),
           toolCalls: [],
-          partialText: "",
+          messageId: newId("message") as MessageId,
+          order: new OrderTracker(),
+          rawText: "",
+          iterationText: "",
+          streamedThisIteration: false,
+          hadToolSinceText: false,
           turns: 0,
           hop,
           abort: new AbortController(),
@@ -1444,16 +1480,19 @@ export class AgentRuntime {
     const now = core.runs.get(run.id)!;
     if (now.status === "cancelled" || res.stopReason === "cancelled") {
       // Stopped (owner / interrupt) or cancelled by the harness: keep the streamed text + tool calls.
-      this.persistCancelled({ run, role, thread, toolCalls: res.toolCalls }, res.text, res.messageId);
+      this.persistCancelled({ run, role, thread, toolCalls: res.toolCalls }, res.text, res.messageId, res.order);
       if (!isTerminalRunStatus(now.status)) core.updateRunStatus(run.id, "cancelled", { summary: "Cancelled by the ACP agent" });
       return;
     }
     if (isTerminalRunStatus(now.status)) return;
     const state: FinishState = { run, role, thread, toolCalls: res.toolCalls };
-    if (res.stopReason === "refusal") this.finish(state, res.text || "The agent declined this request.", res.messageId, "refusal");
-    else if (res.stopReason === "max_turn_requests") this.finish(state, res.text || "Stopped: the ACP agent hit its turn limit.", res.messageId, "turn_limit");
-    else if (res.stopReason === "max_tokens") this.finish(state, `${res.text}\n\n…[stopped: max tokens]`.trim(), res.messageId);
-    else this.finish(state, res.text, res.messageId);
+    if (res.stopReason === "refusal") this.finish(state, res.text || "The agent declined this request.", res.messageId, "refusal", res.order);
+    else if (res.stopReason === "max_turn_requests") this.finish(state, res.text || "Stopped: the ACP agent hit its turn limit.", res.messageId, "turn_limit", res.order);
+    else if (res.stopReason === "max_tokens") {
+      const suffix = `${res.text ? "\n\n" : ""}…[stopped: max tokens]`;
+      const nextOrder = res.order?.length ? [...res.order, { text: suffix.length }] : undefined;
+      this.finish(state, `${res.text}${suffix}`.trim(), res.messageId, undefined, nextOrder);
+    } else this.finish(state, res.text, res.messageId, undefined, res.order);
   }
 
   private fail(run: Pick<AgentRun, "id" | "podId" | "epoch">, e: unknown): void {
@@ -1658,17 +1697,63 @@ export class AgentRuntime {
     return done();
   }
 
+  private emitDirectText(state: RunState, delta: string): void {
+    if (!delta) return;
+    let out = delta;
+    if (state.hadToolSinceText && state.rawText && !state.rawText.endsWith("\n") && !delta.startsWith("\n")) {
+      out = `\n\n${delta}`;
+    }
+    state.hadToolSinceText = false;
+    const { offset, partIndex } = state.order.addText(out);
+    state.rawText += out;
+    state.iterationText += delta;
+    this.deps.hub.publish({
+      type: "message.delta",
+      threadId: state.thread.id,
+      runId: state.run.id,
+      messageId: state.messageId,
+      delta: out,
+      offset,
+      partIndex,
+    });
+  }
+
+  /** Persist what the direct-API turn collected before a steering message and rotate to a fresh message id. */
+  private cutDirectReply(state: RunState, next?: MessageId): boolean {
+    const toolCalls = state.toolCalls;
+    const { content, order } = state.order.finalize(state.rawText, toolCalls.map((c) => c.id));
+    if (!content && !toolCalls.length) {
+      state.rawText = "";
+      state.iterationText = "";
+      state.order.reset();
+      state.hadToolSinceText = false;
+      return false;
+    }
+    const messageId = state.messageId;
+    state.messageId = newId("message") as MessageId;
+    state.rawText = "";
+    state.iterationText = "";
+    state.toolCalls = [];
+    state.order.reset();
+    state.hadToolSinceText = false;
+    try {
+      this.postReply({ ...state, toolCalls }, messageId, content, toolCalls.length ? toolCalls : undefined, next, toolCalls.length && order.length ? order : undefined);
+    } catch (e) {
+      this.deps.logger.warn("persisting superseded reply failed", { runId: state.run.id, error: errorMessage(e) });
+    }
+    return true;
+  }
+
   private async loop(state: RunState): Promise<void> {
-    const { core, llm, hub } = this.deps;
+    const { core, llm } = this.deps;
     const maxTurns = this.deps.maxTurns;
     while (state.turns < maxTurns) {
       if (!(await this.mine(state.run)) || state.abort.signal.aborted) return;
       this.drainSteer(state);
       state.turns++;
       const askedAt = this.deps.continuity().now;
-      const messageId = newId("message") as MessageId;
-      state.messageId = messageId;
-      state.partialText = "";
+      state.iterationText = "";
+      state.streamedThisIteration = false;
       const iteration = new AbortController();
       state.iteration = iteration;
       let res: Awaited<ReturnType<LlmRouter["complete"]>>;
@@ -1681,8 +1766,8 @@ export class AgentRuntime {
           signal: AbortSignal.any([state.abort.signal, iteration.signal]),
           onTextDelta: (delta) => {
             if (!state.abort.signal.aborted && !iteration.signal.aborted) {
-              state.partialText += delta;
-              hub.publish({ type: "message.delta", threadId: state.thread.id, runId: state.run.id, messageId, delta });
+              state.streamedThisIteration = true;
+              this.emitDirectText(state, delta);
             }
           },
         });
@@ -1691,7 +1776,7 @@ export class AgentRuntime {
         if (state.abort.signal.aborted || (!iteration.signal.aborted && !slept)) throw e;
         if (!(await this.mine(state.run))) return;
         // A steering message superseded this response mid-stream, or the computer slept: keep what streamed, continue.
-        if (this.keepSuperseded(state, messageId) && slept) appendUserText(state, "[system] Your answer was cut off when this computer slept. The owner sees what you wrote so far: go on exactly after it.");
+        if (this.keepSuperseded(state) && slept) appendUserText(state, "[system] Your answer was cut off when this computer slept. The owner sees what you wrote so far: go on exactly after it.");
         continue;
       } finally {
         if (state.iteration === iteration) state.iteration = undefined;
@@ -1705,28 +1790,32 @@ export class AgentRuntime {
         costUsd: res.costUsd,
       });
       state.messages.push({ role: "assistant", content: res.content });
-      const text = res.content
+      const iterText = res.content
         .filter((b): b is Extract<LlmBlock, { type: "text" }> => b.type === "text")
         .map((b) => b.text)
         .join("\n")
         .trim();
+      if (!state.streamedThisIteration && iterText) this.emitDirectText(state, iterText);
       const calls = res.content.filter((b): b is ToolUse => b.type === "tool_use");
 
       if (res.stopReason === "refusal") {
-        this.finish(state, text || "The model declined this request.", messageId, "refusal");
+        const raw = state.rawText.trim() ? state.rawText : "The model declined this request.";
+        const { content, order } = state.order.finalize(raw, state.toolCalls.map((c) => c.id));
+        this.finish(state, content, state.messageId, "refusal", state.toolCalls.length && order.length ? order : undefined);
         return;
       }
       if (!calls.length) {
         if (state.steer.length) {
           // The answer landed just as a steering message arrived: post it and keep going with the message.
-          if (text) this.postReply(state, messageId, text, undefined, state.steer[0]!.id);
+          this.cutDirectReply(state, state.steer[0]!.id);
           continue;
         }
-        this.finish(state, text, messageId);
+        const { content, order } = state.order.finalize(state.rawText, state.toolCalls.map((c) => c.id));
+        this.finish(state, content, state.messageId, undefined, state.toolCalls.length && order.length ? order : undefined);
         return;
       }
-      if (text) this.postReply(state, messageId, text);
       if (res.stopReason === "max_tokens") {
+        if (state.rawText) state.hadToolSinceText = true;
         // Tool inputs may be truncated: never execute them.
         state.messages.push({
           role: "user",
@@ -1736,8 +1825,12 @@ export class AgentRuntime {
       }
       const outcome = await this.runTools(state, calls);
       if (outcome === "parked") return;
+      if (state.steer.length) this.cutDirectReply(state, state.steer[0]!.id);
     }
-    this.finish(state, `Stopped after ${maxTurns} turns without a final answer.`, newId("message") as MessageId, "turn_limit");
+    const stopNotice = `Stopped after ${maxTurns} turns without a final answer.`;
+    const raw = state.rawText.trim() ? `${state.rawText}\n\n${stopNotice}` : stopNotice;
+    const { content, order } = state.order.finalize(raw, state.toolCalls.map((c) => c.id));
+    this.finish(state, content, state.messageId, "turn_limit", state.toolCalls.length && order.length ? order : undefined);
   }
 
   /** Append queued steering messages to the conversation as the owner's next words. */
@@ -1752,26 +1845,20 @@ export class AgentRuntime {
     else state.messages.push({ role: "user", content: blocks });
   }
 
-  /** An LLM response superseded by steering: persist its streamed text (if any) and keep it in context. */
-  private keepSuperseded(state: RunState, messageId: MessageId): boolean {
-    const text = state.partialText.trim();
-    state.partialText = "";
-    if (!text) return false;
-    state.messages.push({ role: "assistant", content: [{ type: "text", text }] });
-    try {
-      this.postReply(state, messageId, text, undefined, state.steer[0]?.id);
-    } catch (e) {
-      this.deps.logger.warn("persisting superseded reply failed", { runId: state.run.id, error: errorMessage(e) });
-    }
-    return true;
+  /** An LLM response superseded by steering: persist its streamed text (and prior tool calls) and keep it in context. */
+  private keepSuperseded(state: RunState): boolean {
+    const iterText = state.iterationText.trim();
+    if (iterText) state.messages.push({ role: "assistant", content: [{ type: "text", text: iterText }] });
+    return this.cutDirectReply(state, state.steer[0]?.id);
   }
 
-  private ctxFor(state: RunState): ToolContext {
+  private ctxFor(state: RunState, toolCallId?: string): ToolContext {
     return {
       roleId: state.role.id,
       runId: state.run.id,
       threadId: state.thread.id,
       ...(state.thread.taskId ? { taskId: state.thread.taskId } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
       requester: state.requester,
       signal: state.abort.signal,
     };
@@ -1781,9 +1868,11 @@ export class AgentRuntime {
     const results: ToolResult[] = [];
     for (const call of calls) {
       if (!(await this.mine(state.run)) || state.abort.signal.aborted) return "parked";
+      if (state.rawText) state.hadToolSinceText = true;
       const startedAt = new Date().toISOString();
       let result: ToolResult;
       const record: ToolCall = { id: call.id, tool: call.name, input: call.input, status: "running", startedAt };
+      state.order.addTool(call.id);
       const live = () => this.publishToolCall(state, record);
       if (call.invalidInput !== undefined) {
         result = { type: "tool_result", toolUseId: call.id, toolName: call.name, content: "INVALID_JSON: tool input was not valid JSON; re-issue the call.", isError: true };
@@ -1793,7 +1882,7 @@ export class AgentRuntime {
         live();
         state.inflight = record;
         // A tool that still hangs must not keep the chat from going on here later.
-        const inv = await Promise.race([this.deps.tools.invoke(call.name, call.input, this.ctxFor(state)), wentOnElsewhere(state.abort.signal)]);
+        const inv = await Promise.race([this.deps.tools.invoke(call.name, call.input, this.ctxFor(state, call.id)), wentOnElsewhere(state.abort.signal)]);
         if (!inv) return "parked";
         if (state.abort.signal.aborted) {
           // Cancelled while the tool ran: record its real outcome for the salvaged message.
@@ -1825,16 +1914,16 @@ export class AgentRuntime {
   }
 
   /**
-   * Stream a tool call live under the current iteration's message id. The persisted copy lands on the
-   * run's final message; clients drop the live row once a `message.created` carries the same call id.
+   * Stream a tool call live under the turn's message id with its exact order position.
+   * The persisted copy lands on the same message id so live and stored parts agree by construction.
    */
   private publishToolCall(state: RunState, call: ToolCall): void {
-    if (!state.messageId || state.abort.signal.aborted) return;
-    publishToolCall(this.deps.hub, { threadId: state.thread.id, runId: state.run.id, messageId: state.messageId }, call);
+    if (state.abort.signal.aborted) return;
+    publishToolCall(this.deps.hub, { threadId: state.thread.id, runId: state.run.id, messageId: state.messageId }, call, state.order.placeOf(call.id));
   }
 
   /** Persist agent text (and tool calls) in the run's thread under `messageId`. `next`: the message that came into the run after it. */
-  private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[], next?: MessageId) {
+  private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[], next?: MessageId, order?: MessageOrder) {
     const before = this.firstLeftFor(state.run, next);
     return postAgentMessage(this.deps.core, state.thread.id, messageId, {
       ...(before && { before }),
@@ -1843,6 +1932,7 @@ export class AgentRuntime {
       authorName: state.role.name,
       runId: state.run.id,
       ...(toolCalls ? { toolCalls } : {}),
+      ...(toolCalls?.length && order?.length ? { order } : {}),
     });
   }
 
@@ -1863,7 +1953,7 @@ export class AgentRuntime {
     return messages[read + 1]?.id;
   }
 
-  private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
+  private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit", order?: MessageOrder): void {
     const { core } = this.deps;
     this.states.delete(state.run.id);
     if (text.trim() === NO_REPLY) {
@@ -1873,12 +1963,16 @@ export class AgentRuntime {
       }
       // Silent, but not hidden: whatever it did stays in the transcript.
       text = "";
+      order = order?.filter((e) => "tool" in e);
     }
-    if (text || state.toolCalls.length > 0) this.postReply(state, messageId, text, state.toolCalls);
+    if (text || state.toolCalls.length > 0) this.postReply(state, messageId, text, state.toolCalls, undefined, order);
     if (this.deps.continuity().handBack(state.run)) return;
-    const summary = (reason === "turn_limit" ? text : text.split("\n")[0] ?? "").slice(0, 280);
+    const lastEntry = order?.at(-1);
+    const trailing = lastEntry && "text" in lastEntry ? text.slice(Math.max(0, text.length - lastEntry.text)).trim() : "";
+    const summarySource = reason === "turn_limit" ? text : trailing || text;
+    const summary = (reason === "turn_limit" ? summarySource : summarySource.split("\n")[0] ?? "").slice(0, 280);
     core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
-    this.autoArchive(state, text);
+    this.autoArchive(state, text, order);
   }
 
   /**
@@ -1887,39 +1981,44 @@ export class AgentRuntime {
    * the run keeps its terminal `cancelled` status. No-op when there is nothing to keep
    * or the message already exists.
    */
-  private persistCancelled(state: FinishState, text: string, messageId: MessageId): ThreadMessage | undefined {
+  private persistCancelled(state: FinishState, text: string, messageId: MessageId, order?: MessageOrder): ThreadMessage | undefined {
     const { core, logger } = this.deps;
     const content = text.trim();
     // Another computer may have written down what this turn did when it stopped it.
     const stored = new Set(recentMessages(core, state.thread.id).flatMap((m) => (m.runId === state.run.id ? core.threads.getMessage(m.id)?.toolCalls ?? [] : [])).map((c) => c.id));
     const toolCalls = state.toolCalls.filter((c) => !stored.has(c.id));
     if (!content && !toolCalls.length) return undefined;
+    const allowed = new Set(toolCalls.map((c) => c.id));
+    const filteredOrder = order?.filter((e) => "text" in e || allowed.has(e.tool));
     try {
       if (core.threads.getMessage(messageId)) return undefined;
-      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(toolCalls));
+      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(toolCalls), undefined, filteredOrder);
     } catch (e) {
       logger.warn("persisting cancelled run output failed", { runId: state.run.id, error: errorMessage(e) });
       return undefined;
     }
   }
 
-  /** Direct-API run cancelled: persist the current iteration's streamed text and every tool call it ran. */
+  /** Direct-API run cancelled: persist the streamed text and every tool call it ran with their exact order. */
   private salvageCancelled(state: RunState): void {
     if (state.salvaged) return;
     state.salvaged = true;
     const toolCalls = [...state.toolCalls];
     if (state.inflight && !toolCalls.some((c) => c.id === state.inflight?.id)) toolCalls.push(state.inflight);
-    // An iteration's commentary is posted before its tools run: then only the calls are new.
-    const posted = state.messageId ? !!this.deps.core.threads.getMessage(state.messageId) : true;
-    const messageId = posted || !state.messageId ? (newId("message") as MessageId) : state.messageId;
-    this.persistCancelled({ ...state, toolCalls }, posted ? "" : state.partialText, messageId);
+    const finalizedCalls = finalizeCancelledToolCalls(toolCalls);
+    const posted = !!this.deps.core.threads.getMessage(state.messageId);
+    const messageId = posted ? (newId("message") as MessageId) : state.messageId;
+    const { content, order } = posted
+      ? { content: "", order: finalizedCalls.map((c) => ({ tool: c.id })) }
+      : state.order.finalize(state.rawText, finalizedCalls.map((c) => c.id));
+    this.persistCancelled({ ...state, toolCalls: finalizedCalls }, content, messageId, finalizedCalls.length && order.length ? order : undefined);
   }
 
   /**
    * Side chats linked to a task: when the task landed during the run (core
    * auto-archived the chat), post the outcome to the Task Board.
    */
-  private autoArchive(state: FinishState, text: string): void {
+  private autoArchive(state: FinishState, text: string, order?: MessageOrder): void {
     const { core } = this.deps;
     const thread = core.getThread(state.thread.id);
     if (!thread || thread.kind !== "side_chat" || !thread.taskId) return;
@@ -1934,6 +2033,7 @@ export class AgentRuntime {
           runId: state.run.id,
           content: text,
           toolCalls: state.toolCalls,
+          ...(state.toolCalls.length && order?.length ? { order } : {}),
         });
       }
     } catch (e) {

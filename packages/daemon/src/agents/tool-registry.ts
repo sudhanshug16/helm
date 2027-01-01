@@ -23,6 +23,8 @@ export interface ToolContext {
   runId?: RunId;
   threadId?: ThreadId;
   taskId?: TaskId;
+  /** The LLM tool-call id when invoked by the direct-API loop (omitted over HTTP MCP). */
+  toolCallId?: string;
   /** The human on whose behalf the action happens. */
   requester: Requester;
   signal?: AbortSignal;

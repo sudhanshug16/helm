@@ -156,7 +156,7 @@ describe("joining a reply", () => {
     await finished(runId);
   });
 
-  test("a direct-API run: text stored before its tools run, the tools, and the next text", async () => {
+  test("a direct-API run: text before tools, the tools, and the next text stay in one ordered live reply", async () => {
     const { runId, threadId } = await startReply();
     const steady = await join(hub().lastSeq);
     turns[0]!.say("Let me look.");
@@ -169,7 +169,10 @@ describe("joining a reply", () => {
     await Promise.all([steady.settled(), late.settled()]);
     expect(show(late.frames)).toEqual(show(steady.frames));
     const live = inThread(threadId, late.live()[0]!);
-    expect(live.map((item) => [item.text, item.tools.map((tool) => tool.call.id)])).toEqual([["", ["toolu_1"]], ["Found ", []]]);
+    expect(live.map((item) => [item.text, item.tools.map((tool) => [tool.call.id, tool.at])])).toEqual([
+      ["Let me look.\n\nFound ", [["toolu_1", 12]]],
+    ]);
+    expect(live[0]!.order).toEqual([{ text: 12 }, { tool: "toolu_1" }, { text: 8 }]);
     expect(live[0]!.tools[0]!.call).toMatchObject({ status: "succeeded", output: { found: "x" } });
     turns[1]!.end();
     await finished(runId);

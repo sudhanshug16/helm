@@ -336,8 +336,9 @@ describe("ClaudeCliRunner", () => {
     const res = await h.runner.runTurn(input);
 
     expect(res.stopReason).toBe("end_turn");
-    // Progress before the last tool call is streamed live, then dropped: the reply is the answer.
-    expect(res.text).toBe("All clean.");
+    // Streamed text before and after tool calls is kept in order so stored matches live.
+    expect(res.text).toBe("Let me check.\n\nAll clean.");
+    expect(res.order).toEqual([{ text: 13 }, { tool: "toolu_1" }, { text: 12 }]);
     const deltas = h.events.filter((e) => e.type === "message.delta").map((e: any) => e.delta);
     expect(deltas.join("")).toBe("Let me check.\n\nAll clean.");
     expect(deltas).not.toContain("SUBAGENT");
@@ -521,7 +522,7 @@ describe("ClaudeCliRunner", () => {
     (h.runner as any).sessions.get("thr_1").claudeSessionId = "gone";
     h.say("again");
     const res = await h.runner.runTurn(h.turn());
-    expect(res.text).toBe("All clean.");
+    expect(res.text).toBe("Let me check.\n\nAll clean.");
     const c = calls();
     expect(c).toHaveLength(3);
     expect(argOf(c[1]!, "--resume")).toBe("gone");
@@ -638,7 +639,7 @@ describe("ClaudeCliRunner", () => {
     const stored: string[] = [];
     const done = h.runner.runTurn({ ...second, store: (part) => void stored.push(part.text) });
     await until(() => stored.length, 10_000);
-    expect(stored).toEqual(["All clean."]);
+    expect(stored).toEqual(["Let me check.\n\nAll clean."]);
     expect(calls()).toHaveLength(1);
     process.kill(pid, 0);
     h.runner.cancel(second.run.id);
@@ -648,7 +649,7 @@ describe("ClaudeCliRunner", () => {
   test("when the Hub refuses the provider that such a process has, the turn starts over with the new one and says what ended", async () => {
     const { h, second, pid } = await providerChanges({ MOCK_CLAUDE_REFUSE_MORE: "1" });
     const res = await h.runner.runTurn(second);
-    expect(res).toMatchObject({ stopReason: "end_turn", text: "All clean." });
+    expect(res).toMatchObject({ stopReason: "end_turn", text: "Let me check.\n\nAll clean." });
     expect(calls()).toHaveLength(2);
     expect(calls()[1]!.env.ANTHROPIC_BASE_URL).toBe("https://hub.test/p/claude-b");
     expect(calls()[1]!.stdin).toContain("- serve app\nNone of it is running any more");
@@ -656,7 +657,7 @@ describe("ClaudeCliRunner", () => {
     await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
   }, 20_000);
 
-  test("a run that takes a background process over leaves out progress text from before its tool calls", async () => {
+  test("a run that takes a background process over keeps streamed text and order across tool calls", async () => {
     const h = harness({ MOCK_CLAUDE_MODE: "background", MOCK_CLAUDE_TOOL: "1" });
     h.say("serve it");
     const firstStored: string[] = [];
@@ -665,11 +666,11 @@ describe("ClaudeCliRunner", () => {
     h.say("check git status");
     const secondInput = h.turn();
     h.runner.passOn("thr_1");
-    expect(await first).toMatchObject({ stopReason: "end_turn", text: "" });
-    const secondStored: string[] = [];
-    const second = h.runner.runTurn({ ...secondInput, store: (part) => void secondStored.push(part.text) });
+    expect(await first).toMatchObject({ stopReason: "end_turn", text: "", toolCalls: [] });
+    const secondStored: { text: string; order?: unknown }[] = [];
+    const second = h.runner.runTurn({ ...secondInput, store: (part) => void secondStored.push({ text: part.text, order: part.order }) });
     await until(() => secondStored.length, 10_000);
-    expect(secondStored).toEqual(["All clean."]);
+    expect(secondStored).toEqual([{ text: "Let me check.\n\nAll clean.", order: [{ text: 13 }, { tool: "toolu_2" }, { text: 12 }] }]);
     h.runner.cancel(secondInput.run.id);
     expect(await second).toMatchObject({ stopReason: "cancelled" });
   }, 20_000);

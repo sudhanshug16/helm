@@ -9,6 +9,7 @@ import {
   MAX_UNSENT_FILES,
   mergeCheckpoint,
   NOBODY,
+  orderFromLive,
   outranks,
   pickPod,
   POD_SILENT_MS,
@@ -1307,7 +1308,12 @@ export class RunContinuity {
         if (step.kind === "tool") message.tools.push({ at: message.text.length, call: calls.get(step.id)! });
         else if (!this.deps.core.threads.getMessage(step.messageId)) message.text += step.text;
       }
-      return [...messages.values()].filter((m) => m.text || m.tools.length);
+      return [...messages.values()]
+        .filter((m) => m.text || m.tools.length)
+        .map((m) => {
+          const order = orderFromLive(m.text.length, m.tools);
+          return order.length ? { ...m, order } : m;
+        });
     });
   }
 

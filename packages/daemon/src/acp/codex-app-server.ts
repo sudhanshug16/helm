@@ -37,7 +37,7 @@ import type { Subprocess } from "bun";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, OrderTracker, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
 import { killTrees, OWN_GROUP } from "../continuity/processes";
@@ -553,6 +553,9 @@ interface Turn {
   turnId?: string;
   interruptPending: boolean;
   messageId: MessageId;
+  /** Streamed raw text for the current `messageId`, aligned with `order`. */
+  rawText: string;
+  order: OrderTracker;
   /** Agent message text per item id, in arrival order. */
   messages: Map<string, string>;
   /** The agent message it is in the middle of. */
@@ -992,6 +995,8 @@ export class CodexAppServerRunner {
       codexThreadId: session.codexThreadId,
       interruptPending: false,
       messageId,
+      rawText: "",
+      order: new OrderTracker(),
       messages: new Map(),
       stored: new Set(),
       toolCalls: new Map(),
@@ -1011,10 +1016,11 @@ export class CodexAppServerRunner {
     this.turnsByRun.set(input.run.id, turn);
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
-      const text = this.turnText(turn);
+      const toolCalls = finalizeCancelledToolCalls([...turn.toolCalls.values()]);
+      const { content, order } = turn.order.finalize(turn.rawText || this.turnText(turn), toolCalls.map((c) => c.id));
       session.interrupted = true;
-      if (text || turn.toolCalls.size || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
-      return { text, messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+      if (content || toolCalls.length || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
+      return { text: content, messageId: turn.messageId, toolCalls, ...(toolCalls.length && order.length ? { order } : {}), stopReason: "cancelled" };
     };
     try {
       const params = this.turnStartParams(session, input);
@@ -1038,7 +1044,8 @@ export class CodexAppServerRunner {
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
       markSeen(session, input.history, turn.steered);
-      return { text: this.turnText(turn), messageId: turn.messageId, toolCalls, stopReason: "end_turn" };
+      const { content, order } = turn.order.finalize(turn.rawText || this.turnText(turn), toolCalls.map((c) => c.id));
+      return { text: content, messageId: turn.messageId, toolCalls, ...(toolCalls.length && order.length ? { order } : {}), stopReason: "end_turn" };
     } catch (e) {
       if (turn.cancelled) return partial();
       session.interrupted = true;
@@ -1084,10 +1091,11 @@ export class CodexAppServerRunner {
     const message = turn.cutFor;
     turn.cutFor = turn.writing = undefined;
     if (!message || turn.cancelled) return;
-    const text = this.turnText(turn);
+    const raw = turn.rawText || this.turnText(turn);
+    turn.rawText = "";
     for (const id of turn.messages.keys()) turn.stored.add(id);
     turn.messages.clear();
-    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
+    cutReply(turn, raw, message.storeBefore, (id) => this.publishToolCall(turn, id));
   }
 
   private turnText(turn: Turn): string {
@@ -1351,12 +1359,14 @@ export class CodexAppServerRunner {
     let out = delta;
     if (prior === undefined) {
       // A new agent message after earlier ones (e.g. commentary between tool calls): separate paragraphs.
-      if (this.turnText(turn)) out = `\n\n${delta}`;
+      if (turn.rawText.trim()) out = `\n\n${delta}`;
       turn.messages.set(itemId, delta);
     } else {
       turn.messages.set(itemId, prior + delta);
     }
-    this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: out });
+    const { offset, partIndex } = turn.order.addText(out);
+    turn.rawText += out;
+    this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: out, offset, partIndex });
   }
 
   private onAgentMessageCompleted(turn: Turn, item: CodexThreadItem): void {
@@ -1368,6 +1378,9 @@ export class CodexAppServerRunner {
       turn.messages.set(item.id, text);
     } else if (streamed !== text) {
       turn.messages.set(item.id, text);
+      if (turn.rawText.endsWith(streamed)) {
+        turn.rawText = turn.rawText.slice(0, turn.rawText.length - streamed.length) + text;
+      }
     }
   }
 
@@ -1417,7 +1430,7 @@ export class CodexAppServerRunner {
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
   private publishToolCall(turn: Turn, id: string): void {
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id), turn.order.placeOf(id));
   }
 
   /** Live run telemetry via the run summary (`run.updated`), throttled. */
