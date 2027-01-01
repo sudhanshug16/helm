@@ -435,7 +435,7 @@ export class HelmDaemon {
       desk: () => this.desk,
       onEvent: (event) => this.hubEventRouter.handleEvent(event),
       deviceName: () => this.config.podName,
-      onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
+      onSignedOut: (message) => { this.apps?.runtime.purgeCache(); this.hub.publish({ type: "hub.signed_out", message }); },
       cliKeys: () => {
         const cli = readStoredHubCliCredentials({ dataDir: this.config.dataDir });
         return [cli?.apiKey, cli?.adminKey, ...setupHubKeys({ ...env, HELM_DATA_DIR: this.config.dataDir })];
@@ -466,7 +466,17 @@ export class HelmDaemon {
         reportAutomationRun: (report) => void this.hubClient.reportAutomationRun(report),
       },
     });
-    this.apps = new AppsService(this.core);
+    this.apps = new AppsService(this.core, {
+      runtime: {
+        mcp: this.mcpClients,
+        mcpOAuth: this.mcpOAuth,
+        automationStore: this.automationStore,
+        dataDir: this.config.dataDir,
+        clock: () => this.core.clock(),
+        sites: () => this.webApps.listApps().map((app) => app.id),
+        identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
+      },
+    });
     this.studio = new StudioService({
       dataDir: this.config.dataDir,
       assistant: {
@@ -1522,6 +1532,7 @@ export class HelmDaemon {
     this.runtime.start();
     this.continuity.start(this.opts.background !== false || !!this.opts.runTiming);
     this.t3McpWatcher.start();
+    this.apps.runtime.startSchemaWatch();
     await Promise.all([this.cdpBrowser.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.reconcileMesh();
@@ -1659,6 +1670,7 @@ export class HelmDaemon {
     this.chatTitler.stop();
     this.ardiaHub.shutdown();
     this.appLink.shutdown();
+    this.apps.runtime.stopSchemaWatch();
     this.studio.jobs.stop();
     await this.t3McpWatcher.stop();
     this.mcpClients.close();
