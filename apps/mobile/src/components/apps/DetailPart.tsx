@@ -218,9 +218,25 @@ export function DetailPart({
             <Text style={s.muted}>Loading details…</Text>
           </View>
         ) : state?.status === "error" || (connMatch && connMatch.state !== "matched") ? null : (
-          <View style={s.panel}>
-            <EmptyState title="Record not found" body={component.emptyText ?? "We couldn't find this record."} />
-          </View>
+          (() => {
+            const missingParam = Boolean(
+              queryDef && queryDef.kind === "get" && "param" in queryDef.id && !present(host.params[queryDef.id.param]),
+            );
+            return (
+              <View style={s.panel}>
+                <EmptyState
+                  title={missingParam ? "No record open" : host.offline ? "You're offline" : "Record not found"}
+                  body={
+                    missingParam
+                      ? "Open a record to see its details."
+                      : host.offline
+                        ? "Reconnect to load this record."
+                        : (component.emptyText ?? "We couldn't find this record.")
+                  }
+                />
+              </View>
+            );
+          })()
         )
       ) : (
         <View style={[s.panel, { padding: 16, gap: 12, opacity: host.loading ? 0.65 : 1 }]}>

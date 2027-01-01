@@ -9,27 +9,64 @@ import { useDraft } from "../../lib/drafts";
 import { Banner, Button, EmptyState, Feedback, StatusDot, useUi } from "../ui";
 import { displayValue, present, shortClockTime, sourceRows, type MobileAppHost } from "./types";
 
+function findPageGetState(
+  host: MobileAppHost,
+  connection: string,
+  resource: string,
+  preferredQueryId?: AppRecordHistoryComponent["query"],
+) {
+  if (preferredQueryId) return host.pageData?.sources[preferredQueryId];
+  for (const [qid, q] of Object.entries(host.doc.queries)) {
+    if (q.pageId === host.entry.pageId && q.kind === "get" && q.connection === connection && q.resource === resource) {
+      return host.pageData?.sources[qid];
+    }
+  }
+  for (const [qid, q] of Object.entries(host.doc.queries)) {
+    if (q.pageId === host.entry.pageId && q.kind === "get") {
+      return host.pageData?.sources[qid];
+    }
+  }
+  return undefined;
+}
+
+function readParamFallback(params: Record<string, string | number>): string | undefined {
+  const direct = params.id ?? params.recordId ?? params.record_id;
+  if (present(direct)) return String(direct);
+  const entries = Object.entries(params).filter(([, v]) => present(v));
+  const idLike = entries.find(([k]) => /(?:^id$|_id$|Id$)/.test(k));
+  if (idLike) return String(idLike[1]);
+  if (entries.length === 1) return String(entries[0]![1]);
+  return undefined;
+}
+
 function resolveRecordId(
   host: MobileAppHost,
+  connection: string,
+  resource: string,
   queryId: AppRecordHistoryComponent["query"],
   recordId: StudioLinkValue | undefined,
-): string | undefined {
-  const row = queryId ? sourceRows(host.pageData?.sources[queryId])?.[0] : undefined;
+): { recordId?: string; recordErrored: boolean } {
+  const pageGet = findPageGetState(host, connection, resource, queryId);
+  const row = sourceRows(pageGet)?.[0];
+  const recordErrored = Boolean(pageGet && pageGet.status === "error" && !row);
+
   if (recordId) {
-    if ("const" in recordId) return present(recordId.const) ? String(recordId.const) : undefined;
+    if ("const" in recordId && present(recordId.const)) return { recordId: String(recordId.const), recordErrored };
     if ("param" in recordId) {
       const p = host.params[recordId.param];
-      return present(p) ? String(p) : undefined;
+      if (present(p)) return { recordId: String(p), recordErrored };
     }
     if ("row" in recordId && row) {
       const r = readField(row, recordId.row);
-      return present(r) ? String(r) : undefined;
+      if (present(r)) return { recordId: String(r), recordErrored };
     }
   }
   const fromRow = row ? readField(row, "id") : undefined;
-  if (present(fromRow)) return String(fromRow);
-  const fromParam = host.params.id;
-  return present(fromParam) ? String(fromParam) : undefined;
+  if (present(fromRow)) return { recordId: String(fromRow), recordErrored };
+  const fromAuto = host.entry.auto?.recordId;
+  if (present(fromAuto)) return { recordId: String(fromAuto), recordErrored };
+  const fromParam = readParamFallback(host.params);
+  return { ...(fromParam ? { recordId: fromParam } : {}), recordErrored };
 }
 
 /** Change history timeline of one record (`apps.recordHistory`). */
@@ -42,18 +79,21 @@ export function RecordHistoryPart({
 }) {
   const s = useUi();
   const c = useThemeColors();
-  const recordId = resolveRecordId(host, component.query, component.recordId);
+  const { recordId, recordErrored } = resolveRecordId(host, component.connection, component.resource, component.query, component.recordId);
+  const connMatch = host.pageData?.connections.find((x) => x.slot === component.connection);
+  const connPending = Boolean(connMatch && connMatch.state !== "matched");
+  const effectiveConnection = connMatch?.boundConnectionId ?? component.connection;
   const [items, setItems] = useState<{ id: string; at: string; by: string; summary: string }[]>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
 
   const load = useCallback(async () => {
-    if (!recordId || host.offline) return;
+    if (!recordId || host.offline || connPending) return;
     setLoading(true);
     setError(undefined);
     try {
       const list = await host.loadRecordHistory({
-        connection: component.connection,
+        connection: effectiveConnection,
         resource: component.resource,
         recordId,
       });
@@ -63,9 +103,11 @@ export function RecordHistoryPart({
     } finally {
       setLoading(false);
     }
-  }, [component.connection, component.errorText, component.resource, host, recordId]);
+  }, [component.errorText, component.resource, connPending, effectiveConnection, host, recordId]);
 
   useEffect(() => {
+    setItems(undefined);
+    setError(undefined);
     void load();
   }, [load]);
 
@@ -80,7 +122,22 @@ export function RecordHistoryPart({
         ) : null}
       </View>
 
-      {host.offline && !items ? (
+      {connPending ? (
+        <Text style={s.muted}>Waiting for {connMatch?.name ?? component.connection}.</Text>
+      ) : !recordId ? (
+        host.loading ? (
+          <View style={s.row}>
+            <ActivityIndicator size="small" color={c.muted} />
+            <Text style={s.muted}>Loading history…</Text>
+          </View>
+        ) : recordErrored ? (
+          <Text style={s.muted}>History isn't available until this record loads.</Text>
+        ) : (
+          <Text style={s.muted}>Open a record to see its history.</Text>
+        )
+      ) : null}
+
+      {recordId && host.offline && !items ? (
         <Text style={s.muted}>You're offline. History loads when your computer reconnects.</Text>
       ) : null}
 
@@ -133,7 +190,10 @@ export function RecordCommentsPart({
 }) {
   const s = useUi();
   const c = useThemeColors();
-  const recordId = resolveRecordId(host, component.query, component.recordId);
+  const { recordId, recordErrored } = resolveRecordId(host, component.connection, component.resource, component.query, component.recordId);
+  const connMatch = host.pageData?.connections.find((x) => x.slot === component.connection);
+  const connPending = Boolean(connMatch && connMatch.state !== "matched");
+  const effectiveConnection = connMatch?.boundConnectionId ?? component.connection;
   const [items, setItems] = useState<{ id: string; at: string; by: string; text: string }[]>();
   const [draft, setDraft, clearCommentDraft] = useDraft(
     recordId ? `app.comment.${host.appId}.${component.resource}.${recordId}` : undefined,
@@ -145,12 +205,12 @@ export function RecordCommentsPart({
   const connectionName = host.doc.connections?.[component.connection]?.name ?? component.connection;
 
   const load = useCallback(async () => {
-    if (!recordId || host.offline) return;
+    if (!recordId || host.offline || connPending) return;
     setLoading(true);
     setError(undefined);
     try {
       const list = await host.loadRecordComments({
-        connection: component.connection,
+        connection: effectiveConnection,
         resource: component.resource,
         recordId,
       });
@@ -160,9 +220,11 @@ export function RecordCommentsPart({
     } finally {
       setLoading(false);
     }
-  }, [component.connection, component.errorText, component.resource, host, recordId]);
+  }, [component.errorText, component.resource, connPending, effectiveConnection, host, recordId]);
 
   useEffect(() => {
+    setItems(undefined);
+    setError(undefined);
     void load();
   }, [load]);
 
@@ -206,7 +268,20 @@ export function RecordCommentsPart({
 
       {error ? <Feedback text={error} error /> : null}
 
-      {loading && !items ? (
+      {connPending ? (
+        <Text style={s.muted}>Waiting for {connMatch?.name ?? component.connection}.</Text>
+      ) : !recordId ? (
+        host.loading ? (
+          <View style={s.row}>
+            <ActivityIndicator size="small" color={c.muted} />
+            <Text style={s.muted}>Loading comments…</Text>
+          </View>
+        ) : recordErrored ? (
+          <Text style={s.muted}>Comments aren't available until this record loads.</Text>
+        ) : (
+          <Text style={s.muted}>Open a record to see comments.</Text>
+        )
+      ) : loading && !items ? (
         <View style={s.row}>
           <ActivityIndicator size="small" color={c.muted} />
           <Text style={s.muted}>Loading comments…</Text>
@@ -229,7 +304,7 @@ export function RecordCommentsPart({
         <Text style={s.muted}>You're offline. Comments load when your computer reconnects.</Text>
       ) : null}
 
-      {canAdd ? (
+      {canAdd && recordId ? (
         <View style={[s.divider, { gap: 8 }]}>
           <TextInput
             value={draft}

@@ -167,6 +167,15 @@ export function DetailPart({
   }
 
   if (!record) {
+    const missingParam = Boolean(
+      query && query.kind === "get" && "param" in query.id &&
+      (ctx.params[query.id.param] === undefined || ctx.params[query.id.param] === ""),
+    );
+    const emptyMessage = missingParam
+      ? "Open a record to see its details."
+      : ctx.offline && !source.cached
+        ? "You’re offline — reconnect to load this record."
+        : (detail.emptyText ?? "This record wasn’t found.");
     return (
       <div
         role="status"
@@ -174,7 +183,7 @@ export function DetailPart({
         data-part-id={componentId}
         className="rounded-xl border border-line bg-surface px-4 py-8 text-center text-sm text-fg-2"
       >
-        {detail.emptyText ?? "This record wasn’t found, or you don’t have access to it."}
+        {emptyMessage}
       </div>
     );
   }

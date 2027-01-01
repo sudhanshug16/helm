@@ -166,7 +166,9 @@ export function CollectionPart({
 
         {rows.length === 0 ? (
           <div className="rounded-xl border border-line bg-surface px-4 py-8 text-center text-sm text-fg-2">
-            {emptyText ?? "Nothing to show right now."}
+            {ctx.offline && !source.cached
+              ? "You’re offline — reconnect to load this section."
+              : (emptyText ?? "Nothing to show right now.")}
           </div>
         ) : kind === "kanban" ? (
           <KanbanBoard
@@ -453,7 +455,9 @@ export function RecordWidgetPart({
         <RefreshHairline active={source.refreshing} />
         {rows.length === 0 ? (
           <div className="rounded-xl border border-line bg-surface px-4 py-8 text-center text-sm text-fg-2">
-            Nothing to show right now.
+            {ctx.offline && !source.cached
+              ? "You’re offline — reconnect to load this section."
+              : "Nothing to show right now."}
           </div>
         ) : component.kind === "calendar" ? (
           <CalendarMonthGrid

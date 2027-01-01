@@ -161,7 +161,9 @@ export function ChartPart({
       </header>
 
       {points.length === 0 ? (
-        <p className="py-10 text-center text-xs text-fg-3">No numbers to plot yet.</p>
+        <p className="py-10 text-center text-xs text-fg-3">
+          {ctx.offline && !source.cached ? "You’re offline — reconnect to load this chart." : "No numbers to plot yet."}
+        </p>
       ) : kind === "pieChart" || kind === "donutChart" ? (
         <PieOrDonut
           points={points}
