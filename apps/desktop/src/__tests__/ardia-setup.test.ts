@@ -7,7 +7,7 @@ import { hasModifier } from "../lib/shortcut-recorder";
 
 let dir: string, source: string, config: string;
 const setup = () => new ArdiaSetup({
-  userData: join(dir, "user"), pluginSource: source, pageUrl: "http://helm.localhost:4242", home: dir, env: { HELM_ARDIA_CONFIG: config }, platform: "darwin",
+  userData: join(dir, "user"), pluginSource: source, pageUrl: "http://helm.localhost:4242", home: dir, env: { HELM_ARDIA_CONFIG: config }, platform: "linux",
 });
 const plugin = (name = "src/main.ts") => join(config, "plugins/helm", name);
 beforeEach(() => {
@@ -103,7 +103,7 @@ test("finds Ardia and its config folder where Ardia looks", () => {
   writeFileSync(join(dir, "bin/ardia"), "");
   expect(findArdiaApp(dir, { PATH: `/nowhere:${join(dir, "bin")}` }, "linux")).toBe(join(dir, "bin/ardia"));
   expect(findArdiaApp(dir, { HELM_ARDIA_APP: join(dir, "missing") }, "linux")).toBeUndefined();
-  expect(openArdiaCommand("/Applications/Ardia.app", "http://a", "darwin")).toEqual({ command: "/usr/bin/open", args: ["-a", "/Applications/Ardia.app", "http://a"] });
+  expect(openArdiaCommand(join(dir, "bin/ardia"), "http://a", "linux")).toEqual({ command: join(dir, "bin/ardia"), args: ["http://a"], stays: true });
   expect(openArdiaCommand(undefined, undefined, "linux")).toBeUndefined();
 });
 

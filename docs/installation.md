@@ -6,7 +6,7 @@ Helm ships as an app for your computer (which bundles the `helm` / `helmd` binar
 
 | Platform | Desktop app | Standalone CLI & daemon (`helm` / `helmd`) | Installer command |
 | --- | --- | --- | --- |
-| **macOS Apple Silicon (`darwin-arm64`)** | Yes (signed & notarized `.dmg`) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
+| **macOS Apple Silicon (`darwin-arm64`, macOS 15+)** | Yes (signed & notarized `.dmg`, native Blood + AppKit) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
 | **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
 | **Linux `arm64` (`linux-arm64`)** | — | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash -s -- --cli-only` |
 | **Windows `x64` (`windows-x64`)** | — | Yes, [by hand](#windows-x64) (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
@@ -42,9 +42,7 @@ Options:
 - **Desktop app only:** `... | bash -s -- --desktop-only`
 - **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
 
-### The small Mac app, to try
-
-Every release also has `Helm-Small_<version>_aarch64.dmg`: the same Helm without Electron, about a quarter of the size, for Apple silicon and macOS 15 or newer. To try it, quit Helm and drag this one over the one in Applications. To go back, do the same with `Helm_<version>_aarch64.dmg`, or run `install.sh`. Both use the same data, and each only updates to itself. More in [apps/mac](../apps/mac/README.md#trying-it-and-going-back).
+Helm for macOS (`Helm_<version>_aarch64.dmg`, built from [apps/mac](../apps/mac/README.md)) is a native app written in Blood and requires Apple Silicon and macOS 15 or newer.
 
 ### If you have Helm's Chrome extension
 

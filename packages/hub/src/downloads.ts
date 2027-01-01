@@ -16,7 +16,7 @@ export function systemOf(userAgent: string): System {
   return /linux/i.test(userAgent) && !/aarch64|armv/i.test(userAgent) ? "linux" : "other";
 }
 
-/** The file for each system, by the end of its name. The names come from electron-builder.yml and release.yml. */
+/** The file for each system, by the end of its name. The names come from apps/mac/scripts/build.sh, electron-builder.yml and release.yml. */
 const FILES: Record<string, RegExp> = {
   mac: /^Helm_[\w.-]+_aarch64\.dmg$/,
   linux: /^Helm_[\w.-]+_amd64\.AppImage$/,

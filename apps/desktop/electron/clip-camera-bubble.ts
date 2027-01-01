@@ -14,7 +14,6 @@
  * It stays for the whole session, countdown to stop. With only the camera recorded it is the one place to see yourself.
  */
 import { floatingBubbleBounds, type CameraBubbleCorner, type Rect } from "../src/lib/clip-bubble-geometry";
-import { preventPanelActivation } from "./mac-panel";
 
 export type CameraBubbleMode = "screen-cam" | "camera";
 
@@ -131,11 +130,8 @@ export class ClipCameraBubble {
     if (this.win && !this.win.isDestroyed()) return this.win;
     this.ready = false;
     const win = this.deps.createWindow();
-    // Before the first `showInactive()`: on macOS 26+ an Electron 45 panel activates Helm when clicked
-    // unless the window prevents activation natively (`mac-panel.ts`, electron/electron#53889).
-    if (this.deps.platform === "darwin") preventPanelActivation(win, { appRoot: this.deps.appRoot, platform: "darwin" });
-    // Keep the live preview out of the recording where the OS supports it (macOS NSWindowSharingNone);
-    // elsewhere the composite covers it (see FLOATING_BUBBLE_INSET).
+    // Keep the live preview out of the recording where the OS supports it;
+    // on Linux the composite covers it (see FLOATING_BUBBLE_INSET).
     try { win.setContentProtection(true); } catch { /* unsupported */ }
     try {
       win.setAlwaysOnTop(true, "screen-saver");
@@ -162,7 +158,7 @@ export class ClipCameraBubble {
 
   /** Show (or move) the bubble for a recording session. Safe to call again with new options. */
   show(raw: CameraBubbleShowInput): CameraBubbleShowResult {
-    const contentProtected = this.deps.platform === "darwin";
+    const contentProtected = false;
     if (!raw || (raw.mode !== "screen-cam" && raw.mode !== "camera")) {
       return { ok: false, contentProtected, visible: false };
     }

@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { UpdatePhase } from "@helm/protocol";
-import { checkMacApp, isSmallApp } from "@helm/protocol/mac-app-node";
+import { checkMacApp } from "@helm/protocol/mac-app-node";
 import { withUpdateLock } from "@helm/protocol/update-lock-node";
 import { desktopAsset, platformKey, type DesktopKind, type Release, type ReleaseAsset, type ReleaseClient } from "./release-client";
 import { compareSemver, isNewerVersion } from "./semver";
@@ -106,12 +106,9 @@ export class UpdateInstaller {
   }
 
   async desktop(): Promise<DesktopInstallation | undefined> {
-    if (this.os === "darwin" && existsSync(MAC_APP)) {
-      let kind: "app" | "small";
-      // While it is being replaced or deleted there is nothing to update.
-      try { kind = isSmallApp(MAC_APP) ? "small" : "app"; } catch { return undefined; }
+    if (this.os === "darwin" && existsSync(join(MAC_APP, "Contents/Info.plist"))) {
       const version = await this.run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", join(MAC_APP, "Contents/Info.plist")]).catch(() => undefined);
-      return { path: MAC_APP, version, kind };
+      return { path: MAC_APP, version, kind: "app" };
     }
     if (this.os === "linux") {
       const path = join(this.home, ".local/bin/Helm.AppImage");
@@ -206,7 +203,7 @@ export class UpdateInstaller {
       const download = join(stage, asset.name);
       await this.download(release, asset, sums, download, progress);
       progress("installing", `Installing Helm Desktop ${release.tag}`);
-      if (desktop.kind === "app" || desktop.kind === "small") {
+      if (desktop.kind === "app") {
         await this.installMacApp(release, desktop.path, stage, download, !!options.force);
       } else if (desktop.kind === "appimage") {
         await this.installAppImage(release, desktop.path, download, !!options.force);
@@ -231,14 +228,17 @@ export class UpdateInstaller {
     let pids: number[] = [];
     try {
       await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
-        const installed = await this.desktop();
-        if (!force && installed?.version && !isNewerVersion(release.version, installed.version)) return;
+        const installedVersion = existsSync(join(target, "Contents/Info.plist"))
+          ? await this.run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", join(target, "Contents/Info.plist")]).catch(() => undefined)
+          : undefined;
+        if (!force && installedVersion && !isNewerVersion(release.version, installedVersion)) return;
         const app = join(lock, "Helm.app");
         await this.run("/usr/bin/ditto", [join(mount, "Helm.app"), app]);
         await checkMacApp(this.run, { installed: target, next: app, version: release.version });
         // Only drop quarantine: clearing every xattr can strip data a signed bundle depends on.
         await this.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app]).catch(() => "");
-        pids = (await this.run("/usr/bin/pgrep", ["-f", "^/Applications/Helm\\.app/Contents/MacOS/"]).catch(() => ""))
+        const pattern = `^${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/Contents/MacOS/`;
+        pids = (await this.run("/usr/bin/pgrep", ["-f", pattern]).catch(() => ""))
           .split(/\s+/).map(Number).filter((pid) => pid > 0);
         // Darwin's RENAME_SWAP publishes the entire bundle in a single filesystem operation.
         const { dlopen, FFIType } = await import("bun:ffi");

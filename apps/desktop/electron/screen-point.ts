@@ -1,31 +1,22 @@
 /**
- * Point & Ask: point Helm at anything on screen and ask an agent about it, without leaving the app
- * you are in.
+ * Point & Ask: point Helm at anything on screen and ask an agent about it (Linux Electron app).
  *
  * Flow:
  * 1. A global hotkey (default `CommandOrControl+J`), the menu bar item or "Try it" in Settings calls
- *    {@link ScreenPointManager.start}: the floating composer opens at once (a non-activating panel on
- *    macOS, so the app you were in stays active) and what you were looking at is attached behind it: the front
- *    window of another app (`helm-screen-point front` on macOS), cropped from a screen capture. Over a window of
- *    Helm's own (setup, the recorder panel) nothing is attached.
+ *    {@link ScreenPointManager.start}: the floating composer opens at once and what you were looking at
+ *    is attached behind it. Over a window of Helm's own (setup, the recorder panel) nothing is attached.
  *    The composer's × drops that context. Nothing leaves this computer until a question is sent.
- * 2. "Point at screen" replaces it with something specific: a transparent, content-protected overlay
- *    covers the display. On macOS, hovering hit-tests what is under the cursor with the on-demand
- *    `helm-screen-point` Accessibility helper (`screen-point-helper.ts`); Helm's own windows are never a target.
- *    Click snaps to the highlighted element; a drag > 8px selects any rectangle instead.
+ * 2. "Point at screen" replaces it with a dragged rectangle over the display.
  * 3. On selection the highlight stays anchored (click-through), a cropped screenshot is saved, and
  *    a floating composer opens below it (clamped to the work area). Enter hands the question to
  *    Helm's renderer (`EVENTS.pointAskSubmit`), which posts it with `threads.send` over its existing
  *    pod connection and streams the reply back (`IPC.pointAskUpdate`): no second pod connection.
- *    The composer expands into a draggable mini-chat with Copy / Open in Ardia / ×.
- *
- * The helper runs only while reading the front window or pointing (stopped once that is done).
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import {
-  BrowserWindow, clipboard, desktopCapturer, globalShortcut, screen, shell, systemPreferences,
+  BrowserWindow, clipboard, desktopCapturer, globalShortcut, screen, shell,
   type Display, type NativeImage, type WebContents,
 } from "electron";
 import type {
@@ -44,9 +35,7 @@ import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } fr
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
 import { detectFrontmostWindow, type FrontmostWindowInfo } from "./dictation";
-import { preventPanelActivation } from "./mac-panel";
 import { POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
-import { normalizeBounds, ScreenPointHelper, ScreenPointHelperError, findScreenPointBinary, type ScreenPointElementHit } from "./screen-point-helper";
 import { dataDir } from "./pods";
 
 /** How long Enter waits for the screen context that is still being read. */
@@ -57,9 +46,16 @@ export const COMPOSE_SIZE = popoverWindowSize(POINT_COMPOSE_CARD);
 export const CHAT_SIZE = popoverWindowSize(POINT_CHAT_CARD);
 const MAX_SCREENSHOT_EDGE = 1600;
 const KEEP_SCREENSHOTS = 40;
-const ACCESSIBILITY_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 /* ------------------------------- pure helpers ------------------------------ */
+
+function normalizeBounds(raw: unknown): PointRect | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const x = Number(r.x), y = Number(r.y), width = Number(r.width), height = Number(r.height);
+  if (![x, y, width, height].every(Number.isFinite) || width < 1 || height < 1) return undefined;
+  return { x, y, width, height };
+}
 
 /** The reserved Helm hotkey `shortcut` collides with, if any. */
 export function pointShortcutCollision(
@@ -69,12 +65,6 @@ export function pointShortcutCollision(
 ): DesktopReservedShortcut | undefined {
   if (!shortcut.trim()) return undefined;
   return (reserved ?? []).find((entry) => entry?.shortcut?.trim() && shortcutsCollide(shortcut, entry.shortcut, isMac));
-}
-
-/** `window:1234:0` (macOS `getMediaSourceId`) → 1234 (the CGWindowID). */
-export function parseMediaSourceWindowId(id: string | undefined): number | undefined {
-  const match = /^window:(\d+):/.exec(id ?? "");
-  return match ? Number(match[1]) : undefined;
 }
 
 const text = (value: unknown, max = 600): string | undefined => {
@@ -96,7 +86,10 @@ export function safeExternalUrl(raw: unknown): string | undefined {
 }
 
 /** The front window of another app → a screen target; `display` stands in when its bounds are unknown. */
-export function targetFromFrontWindow(front: Partial<ScreenPointElementHit>, display: PointRect): PointTarget {
+export function targetFromFrontWindow(
+  front: Partial<FrontmostWindowInfo & { bounds?: PointRect; bundleId?: string; snippet?: string; contextText?: string; url?: string }>,
+  display: PointRect,
+): PointTarget {
   return {
     kind: "screen",
     source: "os",
@@ -108,26 +101,6 @@ export function targetFromFrontWindow(front: Partial<ScreenPointElementHit>, dis
     ...(front.snippet && { snippet: front.snippet }),
     ...(front.contextText && { contextText: front.contextText }),
     ...(front.url && { url: front.url }),
-  };
-}
-
-/** Accessibility hit → target; undefined without usable bounds. */
-export function targetFromOsHit(hit: ScreenPointElementHit): PointTarget | undefined {
-  if (!hit.bounds) return undefined;
-  return {
-    kind: "element",
-    source: "os",
-    bounds: hit.bounds,
-    ...(hit.appName && { appName: hit.appName }),
-    ...(hit.bundleId && { bundleId: hit.bundleId }),
-    ...(hit.pid !== undefined && { pid: hit.pid }),
-    ...(hit.windowTitle && { windowTitle: hit.windowTitle }),
-    role: hit.role,
-    ...(hit.title && { title: hit.title }),
-    ...(hit.description && { description: hit.description }),
-    ...(hit.value && { value: hit.value }),
-    ...(hit.snippet && { snippet: hit.snippet }),
-    ...(hit.contextText && { contextText: hit.contextText }),
   };
 }
 
@@ -201,13 +174,12 @@ export interface ScreenPointManagerOptions {
   mainWindow: () => BrowserWindow | undefined;
   /** Show the chat in Ardia. */
   showThread: (threadId: string) => void;
-  /** Frontmost app + window title when the macOS helper cannot tell (tests replace it). */
+  /** Frontmost app + window title (tests replace it). */
   frontmostWindow?: (platform: NodeJS.Platform) => Promise<FrontmostWindowInfo>;
   /** `dist-electron/screen-point-preload.cjs`. */
   preloadPath: string;
   appRoot?: string;
   platform?: NodeJS.Platform;
-  helper?: ScreenPointHelper;
   screenshotDir?: string;
 }
 
@@ -220,7 +192,6 @@ interface ManagerConfig {
 
 export class ScreenPointManager {
   private readonly platform: NodeJS.Platform;
-  private readonly helper: ScreenPointHelper;
   private readonly screenshotDir: string;
   private readonly windows = new WeakMap<BrowserWindow, WindowEntry>();
   private accelerator?: string;
@@ -234,10 +205,6 @@ export class ScreenPointManager {
 
   constructor(private readonly opts: ScreenPointManagerOptions) {
     this.platform = opts.platform ?? process.platform;
-    this.helper = opts.helper ?? new ScreenPointHelper({
-      findBinary: () => findScreenPointBinary(opts.appRoot),
-      onLog: (message, fields) => diag.warn("app", `point & ask: ${message}`, fields),
-    });
     this.screenshotDir = opts.screenshotDir ?? join(dataDir() ?? join(homedir(), ".helm"), "point", "screenshots");
   }
 
@@ -245,7 +212,7 @@ export class ScreenPointManager {
   get shortcut(): string | undefined { return this.lastRegistration?.shortcut; }
 
   private get isMac(): boolean {
-    return this.platform === "darwin";
+    return false;
   }
 
   /* ------------------------------ hotkey -------------------------------- */
@@ -376,17 +343,11 @@ export class ScreenPointManager {
     // Whatever gets picked replaces the screen context; cancelling brings it back.
     session.beforePoint = session.selected;
     session.selected = undefined;
-    // The composer vanishes at once, but on macOS it stays ordered in (invisible, click-through) until the
-    // overlay is up: dropping the only visible panel first leaves nothing of Helm's in front, and the next
-    // window shown could activate Helm. `parkPopover` hides it for real once the overlay shows.
-    if (this.isMac) this.fadePopover(session);
-    else session.popover?.hide();
+    session.popover?.hide();
     session.overlay = this.createPointWindow(session, display.bounds, "overlay");
-    this.setState(session.overlay, { mode: "pointing", theme: this.config.theme, isMac: this.isMac } satisfies PointOverlayState);
+    this.setState(session.overlay, { mode: "pointing", theme: this.config.theme, isMac: false } satisfies PointOverlayState);
     this.setEscape(true);
-    // Warm the helper (spawn + permission probe) while the overlay paints.
-    if (this.isMac && this.helper.available) void this.helper.permission().catch(() => {});
-    diag.info("app", "point & ask started", { display: display.id, helmFocused: Boolean(session.helmWindowAtStart), helper: this.isMac && this.helper.available });
+    diag.info("app", "point & ask started", { display: display.id, helmFocused: Boolean(session.helmWindowAtStart) });
     return { ok: true };
   }
 
@@ -406,8 +367,6 @@ export class ScreenPointManager {
       hasShadow: false,
       alwaysOnTop: true,
       enableLargerThanScreen: kind === "overlay",
-      // A non-activating panel: takes keys and clicks without activating Helm (the app you were in stays frontmost).
-      ...(this.isMac && { type: "panel" as const }),
       webPreferences: {
         preload: this.opts.preloadPath,
         contextIsolation: true,
@@ -417,16 +376,9 @@ export class ScreenPointManager {
       },
     });
     this.windows.set(win, { loaded: false });
-    // Before the first show: clicking an Electron 45 panel activates Helm on macOS 26+ unless the window
-    // prevents activation natively (`mac-panel.ts`, electron/electron#53889).
-    if (this.isMac) preventPanelActivation(win, { appRoot: this.opts.appRoot, platform: this.platform });
-    // Never show up in screenshots / screen shares (incl. our own cropped capture).
+    // Never show up in screenshots / screen shares where supported.
     try { win.setContentProtection(true); } catch { /* unsupported platform */ }
     try { win.setAlwaysOnTop(true, "screen-saver"); } catch { /* ignore */ }
-    if (this.isMac) {
-      // skipTransformProcessType keeps Helm a regular Dock app (see the Dictation HUD).
-      try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
-    }
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (event) => event.preventDefault());
     win.webContents.once("did-finish-load", () => {
@@ -438,14 +390,6 @@ export class ScreenPointManager {
       win.show();
       win.focus();
       session.shownAt = Date.now();
-      if (kind === "overlay" && session.overlay === win && !session.selected) this.parkPopover(session);
-    });
-    win.on("blur", () => {
-      // macOS: pointing ends when another app activates (⌘Tab, Mission Control, …). Elsewhere window
-      // managers send stray blurs around always-on-top windows, so only Esc / right-click cancel there
-      // (Esc is a global shortcut while pointing, so the overlay can never trap you).
-      if (!this.isMac || kind !== "overlay" || this.session !== session || session.selected || Date.now() - session.shownAt < 500) return;
-      this.cancelPoint();
     });
     win.on("closed", () => {
       if (this.session !== session) return;
@@ -469,26 +413,10 @@ export class ScreenPointManager {
     if (session.popoverState) this.setState(session.popover, { ...session.popoverState, agents: [...session.popoverState.agents] });
   }
 
-  /** Pointing starts: make the composer invisible and click-through without ordering it out yet. */
-  private fadePopover(session: PointSession): void {
-    const popover = session.popover;
-    if (!popover || popover.isDestroyed()) return;
-    try { popover.setOpacity(0); } catch { /* ignore */ }
-    try { popover.setIgnoreMouseEvents(true); } catch { /* ignore */ }
-  }
-
-  /** The overlay is up: order the (already invisible) composer out. */
-  private parkPopover(session: PointSession): void {
-    const popover = session.popover;
-    if (popover && !popover.isDestroyed() && popover.isVisible()) popover.hide();
-  }
-
-  /** Bring the composer back (opaque, clickable, key) after pointing is cancelled or something is picked. */
+  /** Bring the composer back after pointing is cancelled or something is picked. */
   private revealPopover(session: PointSession): void {
     const popover = session.popover;
     if (!popover || popover.isDestroyed()) return;
-    try { popover.setOpacity(1); } catch { /* ignore */ }
-    try { popover.setIgnoreMouseEvents(false); } catch { /* ignore */ }
     popover.show();
     popover.focus();
   }
@@ -499,7 +427,6 @@ export class ScreenPointManager {
     const overlay = session.overlay;
     session.overlay = undefined;
     this.setEscape(false);
-    this.helper.stop();
     session.selected = session.beforePoint;
     session.beforePoint = undefined;
     this.pushPopover(session);
@@ -507,14 +434,13 @@ export class ScreenPointManager {
     this.revealPopover(session);
   }
 
-  /** Close the overlay + popover, stop the helper and (on cancel) refocus the Helm window you were in. */
+  /** Close the overlay + popover and (on cancel) refocus the Helm window you were in. */
   closeSession(reason: string): void {
     const session = this.session;
     if (!session) return;
     this.session = undefined;
     this.endAutoCapture(session);
     this.setEscape(false);
-    this.helper.stop();
     if (!session.sent) for (const item of [session.selected, session.beforePoint]) this.discardScreenshot(item?.screenshot);
     for (const win of [session.overlay, session.popover]) {
       if (win && !win.isDestroyed()) {
@@ -632,30 +558,9 @@ export class ScreenPointManager {
     };
   }
 
-  /** What is under a global point: an OS element, or nothing (+ a hint). Never a window of Helm's own. */
-  private async resolveAt(session: PointSession, point: { x: number; y: number }): Promise<Resolved> {
-    if (this.isMac && this.helper.available) {
-      try {
-        const hit = await this.helper.hit(point.x, point.y, { helmPid: process.pid, ignoreWindowIds: this.ownWindowIds(session) });
-        if (!hit || hit.helm) return {};
-        const target = targetFromOsHit(hit);
-        return target ? { target } : {};
-      } catch (error) {
-        if (error instanceof ScreenPointHelperError && error.code === "not_trusted") return { hint: "accessibility" };
-        // Missing / crashed / slow helper: drag-to-select still works.
-      }
-    }
-    return { hint: this.isMac && this.helper.available ? undefined : "region-only" };
-  }
-
-  private ownWindowIds(session: PointSession): number[] {
-    const ids: number[] = [];
-    for (const win of [session.overlay, session.popover]) {
-      if (!win || win.isDestroyed()) continue;
-      const id = parseMediaSourceWindowId(safe(() => win.getMediaSourceId()));
-      if (id !== undefined) ids.push(id);
-    }
-    return ids;
+  /** On Linux pointing selects dragged regions only. */
+  private async resolveAt(_session: PointSession, _point: { x: number; y: number }): Promise<Resolved> {
+    return { hint: "region-only" };
   }
 
   /* ----------------------------- screen context --------------------------- */
@@ -698,10 +603,9 @@ export class ScreenPointManager {
       this.attachScreen(session, { target, ...(screenshot && { screenshot }) });
     };
     if (session.helmWindowAtStart) return;
-    const front = await this.frontWindow(session, live);
+    const front = await this.frontWindow();
     if (!live() || !front) return;
-    // The front window may be on another display than the cursor.
-    const display = (front.bounds && safe(() => screen.getDisplayMatching(roundRect(front.bounds!)))) || session.display;
+    const display = session.display;
     const target = targetFromFrontWindow(front, display.bounds);
     const named = Boolean(target.appName || target.windowTitle || target.contextText);
     if (named) attach(target);
@@ -710,28 +614,10 @@ export class ScreenPointManager {
   }
 
   /** The front window of another app; undefined when it is Helm's own. Every field is best-effort. */
-  private async frontWindow(session: PointSession, live: () => boolean): Promise<Partial<ScreenPointElementHit> | undefined> {
-    if (this.isMac && this.helper.available) {
-      const own = { helmPid: process.pid, ignoreWindowIds: this.ownWindowIds(session) };
-      try {
-        const hit = await this.helper.front(own);
-        return hit?.helm ? undefined : hit ?? {};
-      } catch (error) {
-        // A helper from an older build: what is under the cursor is the closest it can tell.
-        if (live() && error instanceof ScreenPointHelperError && error.code === "bad_cmd" && await this.helper.permission().catch(() => false) && live()) {
-          const cursor = screen.getCursorScreenPoint();
-          const hit = await this.helper.hit(cursor.x, cursor.y, own).catch(() => null);
-          if (hit && !hit.helm) return { appName: hit.appName, bundleId: hit.bundleId, pid: hit.pid, windowTitle: hit.windowTitle, contextText: hit.contextText, role: "AXWindow" };
-        }
-      } finally {
-        // Zero idle cost while you type. Once this read is given up the helper may be serving the pointer.
-        if (live()) this.helper.stop();
-      }
-      if (!live()) return undefined;
-    }
+  private async frontWindow(): Promise<FrontmostWindowInfo | undefined> {
     const info = await (this.opts.frontmostWindow ?? detectFrontmostWindow)(this.platform).catch((): FrontmostWindowInfo => ({}));
-    // Where focus follows the composer, it can already be the active window itself. On macOS it never makes Helm the front app.
-    if (!this.isMac && info.windowTitle === POPOVER_TITLE) return {};
+    // Where focus follows the composer, it can already be the active window itself.
+    if (info.windowTitle === POPOVER_TITLE) return {};
     return info.pid === process.pid ? undefined : info;
   }
 
@@ -810,8 +696,6 @@ export class ScreenPointManager {
     session.beforePoint = undefined;
     session.hits.clear();
     this.setEscape(false);
-    // The helper's job is done: stop it now (zero idle cost while you type / read the answer).
-    this.helper.stop();
     const origin = { x: session.display.bounds.x, y: session.display.bounds.y };
     if (session.overlay && !session.overlay.isDestroyed()) {
       session.overlay.setIgnoreMouseEvents(true);
@@ -949,13 +833,6 @@ export class ScreenPointManager {
 
   private async openAccessibilitySettings(): Promise<void> {
     this.closeSession("accessibility");
-    if (!this.isMac) return;
-    try {
-      if (this.helper.available) await this.helper.prompt().catch(() => systemPreferences.isTrustedAccessibilityClient(true));
-      else systemPreferences.isTrustedAccessibilityClient(true);
-    } catch { /* ignore */ }
-    this.helper.stop();
-    await shell.openExternal(ACCESSIBILITY_SETTINGS_URL).catch(() => {});
   }
 
   /* ------------------------------ screenshot ----------------------------- */
@@ -987,10 +864,8 @@ export class ScreenPointManager {
     return { path, width: final.width, height: final.height, sizeBytes: png.length, thumbDataUrl: thumb.toDataURL() };
   }
 
-  /** Crop the display from a full-resolution desktop capture (the overlay is content-protected). */
+  /** Crop the display from a full-resolution desktop capture. */
   private async captureScreen(session: PointSession, rect: PointRect, display: Display): Promise<NativeImage | undefined> {
-    // macOS: never trigger the Screen Recording prompt from Point & Ask; text context still works.
-    if (this.isMac && safe(() => systemPreferences.getMediaAccessStatus("screen")) !== "granted") return undefined;
     const overlay = session.overlay;
     // Linux has no content protection: hide the highlight while capturing.
     const hide = this.platform === "linux" && overlay && !overlay.isDestroyed() && overlay.isVisible();
@@ -1032,14 +907,11 @@ export class ScreenPointManager {
     this.disposed = true;
     this.closeSession("dispose");
     this.unregisterHotkey();
-    this.helper.stop();
   }
 }
 
 function safe<T>(fn: () => T): T | undefined {
   try { return fn(); } catch { return undefined; }
 }
-
-const roundRect = (rect: PointRect): PointRect => ({ x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

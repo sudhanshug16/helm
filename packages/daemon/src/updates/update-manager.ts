@@ -387,7 +387,7 @@ export class UpdateManager {
     let supportedDesktop = pod.availableComponents?.includes("desktop") ?? false;
     if (platform && desktopKind) supportedDesktop = !!desktopAsset(release, platform, desktopKind);
     let supportedDaemon = platform ? !!daemonAsset(release, platform) : pod.availableComponents?.includes("daemon") ?? false;
-    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app. A release can lack the small one.
+    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app.
     if (local && daemon && this.opts.installer.bundledDesktopApp?.()) {
       desktop = true;
       supportedDaemon &&= supportedDesktop || !pod.desktopInstalled;

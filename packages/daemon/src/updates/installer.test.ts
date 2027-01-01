@@ -101,12 +101,11 @@ test("an unreadable Helm.app version is treated as outdated", async () => {
   expect(await readFile(helmd, "utf8")).toBe("signed helmd");
 });
 
-/** What a test needs of an app in place. `mark`: the small one says that it is one. */
-async function appAt(path: string, mark = "") {
+/** What a test needs of an app in place. */
+async function appAt(path: string) {
   await mkdir(join(path, "Contents"), { recursive: true });
-  await writeFile(join(path, "Contents/Info.plist"), `<dict>${mark}</dict>`);
+  await writeFile(join(path, "Contents/Info.plist"), "<dict/>");
 }
-const SMALL = "<key>HelmSmallApp</key><true/>";
 
 test("the Mac app installer only removes the quarantine attribute", async () => {
   const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
@@ -123,7 +122,12 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
       // Stop before the macOS-only atomic swap; everything up to it ran through the hooks.
       if (command === "/usr/bin/pgrep") throw new Error("stop here");
       if (command === "/usr/bin/ditto") await appAt(args[1]!);
-      return command.endsWith("PlistBuddy") ? (args[2]?.startsWith(root) ? VERSION : "0.1.0") : command === "/bin/sh" ? "TeamIdentifier=ABCDE12345\n" : "";
+      if (command.endsWith("PlistBuddy")) {
+        if (args[2] === join(target, "Contents/Info.plist")) return "0.1.0";
+        return args[1]!.includes("LSMinimumSystemVersion") ? "15.0" : VERSION;
+      }
+      if (command === "/usr/bin/sw_vers") return "15.4";
+      return command === "/bin/sh" ? "TeamIdentifier=ABCDE12345\n" : "";
     },
   });
   const asset = { name: `Helm_${VERSION}_aarch64.dmg`, url: "https://example.invalid/Helm.dmg" };
@@ -134,40 +138,45 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
   expect(calls.some(([command]) => command === "/usr/bin/pgrep")).toBe(true);
 });
 
-test("the Mac app installer puts in only the same one of Helm's two apps, of that version, signed by the same developer", async () => {
+test("the Mac app installer verifies version, minimum macOS, and developer signature before swapping", async () => {
   /** What went wrong, and whether it got as far as the swap. */
-  const install = async (kind: "app" | "small", { inside = kind, version = VERSION, team = "ABCDE12345", signature = true } = {}) => {
+  const install = async ({ version = VERSION, minOs = "15.0", hostOs = "15.4", team = "ABCDE12345", signature = true } = {}) => {
     const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
     temp.push(root);
     const target = join(root, "Helm.app"), calls: string[][] = [];
-    await appAt(target, kind === "small" ? SMALL : "");
+    await appAt(target);
     const installer = new UpdateInstaller({ downloadVerified: async () => {} } as unknown as ReleaseClient, {
       platform: "darwin", arch: "arm64", home: root,
       run: async (command, args) => {
         calls.push([command, ...args]);
-        if (command === "/usr/bin/ditto") await appAt(args[1]!, inside === "small" ? SMALL : "");
+        if (command === "/usr/bin/ditto") await appAt(args[1]!);
         if (command === "/usr/bin/codesign" && !signature) throw new Error("failed to satisfy specified code requirement");
         if (command === "/usr/bin/xattr") throw new Error("it goes in");
         if (command === "/usr/bin/pgrep") return "";
-        return command.endsWith("PlistBuddy") ? (args[2]?.startsWith(root) ? version : "0.1.0") : command === "/bin/sh" ? `Identifier=dev.helm.desktop\nTeamIdentifier=${team}\n` : "";
+        if (command.endsWith("PlistBuddy")) {
+          if (args[2] === join(target, "Contents/Info.plist")) return "0.1.0";
+          return args[1]!.includes("LSMinimumSystemVersion") ? minOs : version;
+        }
+        if (command === "/usr/bin/sw_vers") return hostOs;
+        return command === "/bin/sh" ? `Identifier=dev.helm.desktop\nTeamIdentifier=${team}\n` : "";
       },
     });
     const asset = { name: "Helm.dmg", url: "https://example.invalid/Helm.dmg" };
-    const error: string = await installer.installDesktop(release, asset, new Map(), { path: target, version: "0.1.0", kind }, () => {}).then(() => "", (e: Error) => e.message);
+    const error: string = await installer.installDesktop(release, asset, new Map(), { path: target, version: "0.1.0", kind: "app" }, () => {}).then(() => "", (e: Error) => e.message);
     return { error, goesIn: calls.some(([command]) => command === "/usr/bin/xattr"), asked: calls.find(([command, first]) => command === "/usr/bin/codesign" && first === "--verify")?.[4], left: await readdir(root) };
   };
-  for (const kind of ["app", "small"] as const) {
-    const right = await install(kind);
-    expect(right.goesIn).toBe(true);
-    expect(right.asked).toBe('-R=identifier "dev.helm.desktop" and anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"');
-    for (const [wrong, why] of [
-      [{ inside: kind === "app" ? "small" as const : "app" as const }, "other Mac app"], [{ version: "0.1.5" }, "has Helm 0.1.5 in it, not 0.2.0"],
-      [{ team: "not set" }, "without a developer's signature"], [{ signature: false }, "signature of the new Helm isn't right"],
-    ] as const) {
-      const refused = await install(kind, wrong);
-      expect(refused).toMatchObject({ goesIn: false, left: ["Helm.app"] });
-      expect(refused.error).toContain(why);
-    }
+  const right = await install();
+  expect(right.goesIn).toBe(true);
+  expect(right.asked).toBe('-R=identifier "dev.helm.desktop" and anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"');
+  for (const [wrong, why] of [
+    [{ hostOs: "14.7.1" }, "requires macOS 15.0 or newer (this Mac is running macOS 14.7.1)"],
+    [{ version: "0.1.5" }, "has Helm 0.1.5 in it, not 0.2.0"],
+    [{ team: "not set" }, "without a developer's signature"],
+    [{ signature: false }, "signature of the new Helm isn't right"],
+  ] as const) {
+    const refused = await install(wrong);
+    expect(refused).toMatchObject({ goesIn: false, left: ["Helm.app"] });
+    expect(refused.error).toContain(why);
   }
 });
 

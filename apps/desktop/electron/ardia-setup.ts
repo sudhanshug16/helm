@@ -47,19 +47,15 @@ export function ardiaConfigDir(home: string, env: NodeJS.ProcessEnv = process.en
   return join(base && isAbsolute(base) ? base : join(home, ".config"), "ardia");
 }
 
-export function findArdiaApp(home: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
+export function findArdiaApp(_home: string, env: NodeJS.ProcessEnv = process.env, _platform: NodeJS.Platform = process.platform): string | undefined {
   if (env.HELM_ARDIA_APP) return existsSync(env.HELM_ARDIA_APP) ? env.HELM_ARDIA_APP : undefined;
-  const places = platform === "darwin" ? ["/Applications/Ardia.app", join(home, "Applications/Ardia.app")]
-    : [...(env.PATH ?? "").split(":").filter(Boolean).map((dir) => join(dir, "ardia")), "/usr/bin/ardia"];
+  const places = [...(env.PATH ?? "").split(":").filter(Boolean).map((dir) => join(dir, "ardia")), "/usr/bin/ardia"];
   return places.find((path) => existsSync(path));
 }
 
-/** Whether Ardia is on this computer at all. On a Mac it may also sit outside the usual folders, where macOS still opens it. */
+/** Whether Ardia is on this computer at all. */
 export async function hasArdia(home: string): Promise<boolean> {
-  if (findArdiaApp(home)) return true;
-  if (process.platform !== "darwin" || process.env.HELM_ARDIA_APP) return false;
-  return new Promise((resolve) => execFile("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${ARDIA_BUNDLE_ID}'`], { timeout: 5000 },
-    (error, stdout) => resolve(!error && !!stdout.trim())));
+  return Boolean(findArdiaApp(home));
 }
 
 /**
@@ -68,7 +64,7 @@ export async function hasArdia(home: string): Promise<boolean> {
  */
 export function ardiaRuns(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   const wanted = env.HELM_ARDIA_PROCESS ? ["-f", env.HELM_ARDIA_PROCESS]
-    : platform === "darwin" ? ["-f", "/Ardia\\.app/Contents/MacOS/"] : platform === "linux" ? ["-x", "ardia"] : undefined;
+    : platform === "linux" ? ["-x", "ardia"] : undefined;
   if (!wanted) return Promise.resolve(false);
   return new Promise((resolve) => execFile("/usr/bin/pgrep", wanted, { timeout: 3000 }, (error) => resolve(!error)));
 }
@@ -210,9 +206,8 @@ export class ArdiaSetup {
 
 /** Command that brings Ardia to the front, with an address when given. */
 export interface OpenCommand { command: string; args: string[]; /** The program is Ardia itself, not a helper that ends at once. */ stays?: boolean }
-export function openArdiaCommand(app: string | undefined, url: string | undefined, platform: NodeJS.Platform = process.platform): OpenCommand | undefined {
+export function openArdiaCommand(app: string | undefined, url: string | undefined, _platform: NodeJS.Platform = process.platform): OpenCommand | undefined {
   const args = url ? [url] : [];
-  if (platform === "darwin") return { command: "/usr/bin/open", args: app ? ["-a", app, ...args] : ["-b", ARDIA_BUNDLE_ID, ...args] };
   return app && statSync(app, { throwIfNoEntry: false })?.isFile() ? { command: app, args, stays: true } : undefined;
 }
 

@@ -8,7 +8,6 @@ import {
   inspectCliLink,
   installCliInPath,
   stableCliBinary,
-  type CliShellRunner,
 } from "../../electron/cli-install";
 
 const tempDirs: string[] = [];
@@ -68,7 +67,7 @@ describe("cli-install", () => {
     const { binary, home, userBin, systemBin } = makeFixture();
     const status = ensureCliInPathAuto({
       binaryPath: binary,
-      platform: "darwin",
+      platform: "linux",
       home,
       userBinDir: userBin,
       systemBinDir: systemBin,
@@ -97,7 +96,7 @@ describe("cli-install", () => {
 
     const status = ensureCliInPathAuto({
       binaryPath: binary,
-      platform: "darwin",
+      platform: "linux",
       home,
       userBinDir: userBin,
       systemBinDir: systemBin,
@@ -113,68 +112,21 @@ describe("cli-install", () => {
     expect(status.installedPath).toBe(join(userBin, "helm"));
   });
 
-  test("installCliInPath uses macOS osascript elevation when /usr/local/bin is missing or unwritable", async () => {
-    const { binary, home, userBin, root } = makeFixture();
-    // Non-existent system bin dir triggers elevated mkdir + ln -sfn on macOS.
-    const missingSystemBin = join(root, "needs-sudo-bin");
-    const calls: { program: string; args: string[] }[] = [];
-    const runner: CliShellRunner = async (program, args) => {
-      calls.push({ program, args });
-      // Simulate the elevated shell script creating the dir and symlinks.
-      mkdirSync(missingSystemBin, { recursive: true });
-      symlinkSync(binary, join(missingSystemBin, "helm"));
-      symlinkSync(binary, join(missingSystemBin, "helmd"));
-      return { status: 0, stdout: "", stderr: "" };
-    };
-
-    const status = await installCliInPath({
-      binaryPath: binary,
-      platform: "darwin",
-      home,
-      userBinDir: userBin,
-      systemBinDir: missingSystemBin,
-      run: runner,
-    });
-
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.program).toBe("/usr/bin/osascript");
-    expect(calls[0]!.args[0]).toBe("-e");
-    expect(calls[0]!.args[1]).toContain("with administrator privileges");
-    expect(calls[0]!.args[1]).toContain(`ln -sfn '${binary}' '${join(missingSystemBin, "helm")}'`);
-    expect(status.inSystemPath).toBe(true);
-    expect(status.installedPath).toBe(join(missingSystemBin, "helm"));
-    expect(readlinkSync(join(userBin, "helm"))).toBe(binary);
-  });
-
-  test("installCliInPath refuses elevation when a foreign helm occupies /usr/local/bin and reports cancel cleanly", async () => {
+  test("installCliInPath links user bin and respects foreign /usr/local/bin/helm without elevation on Linux", async () => {
     const { binary, home, userBin, systemBin, root } = makeFixture();
     writeFileSync(join(systemBin, "helm"), "k8s-helm");
-    let invoked = 0;
     const conflictStatus = await installCliInPath({
       binaryPath: binary,
-      platform: "darwin",
+      platform: "linux",
       home,
       userBinDir: userBin,
       systemBinDir: systemBin,
-      run: async () => { invoked++; return { status: 0, stdout: "", stderr: "" }; },
     });
-    expect(invoked).toBe(0);
     expect(conflictStatus.conflictPath).toBe(join(systemBin, "helm"));
     expect(conflictStatus.inSystemPath).toBe(false);
+    expect(readlinkSync(join(userBin, "helm"))).toBe(binary);
 
-    // User cancels macOS password prompt.
     const missingSys = join(root, "root-only-bin");
-    const canceledStatus = await installCliInPath({
-      binaryPath: binary,
-      platform: "darwin",
-      home,
-      userBinDir: userBin,
-      systemBinDir: missingSys,
-      run: async () => ({ status: 1, stdout: "", stderr: "User canceled. (-128)" }),
-    });
-    expect(canceledStatus.installed).toBe(true);
-    expect(canceledStatus.inSystemPath).toBe(false);
-    expect(canceledStatus.detail).toContain("Canceled");
     expect(getCliInstallStatus({ binaryPath: join(root, "missing"), home, systemBinDir: missingSys }).supported).toBe(false);
   });
 });

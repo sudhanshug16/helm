@@ -1,6 +1,6 @@
 /**
- * System-wide Helm Dictation (Wispr Flow alternative) for Electron main process:
- * - Global hotkey registration (`dictationShortcut` in `@helm/protocol` unless one was chosen; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
+ * System-wide Helm Dictation for Electron main process (Linux):
+ * - Global hotkey registration (`dictationShortcut` in `@helm/protocol` unless one was chosen)
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
  * - Non-focus-stealing draggable floating HUD (Dictation Pill) that remembers its last position, with an
  *   in-pill microphone switcher (temporary override, switchable mid-recording)
@@ -11,7 +11,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  app, BrowserWindow, clipboard, globalShortcut, powerSaveBlocker, screen, systemPreferences, type WebContents,
+  app, BrowserWindow, clipboard, globalShortcut, powerSaveBlocker, screen, type WebContents,
 } from "electron";
 import type { DictationHotkey } from "@helm/protocol";
 import type {
@@ -20,14 +20,10 @@ import type {
 import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
-import { frontmostAppName, preventPanelActivation } from "./mac-panel";
 import {
   dictationHudAnchor, dictationHudBounds, dictationHudCanDrag, dictationHudDragMode, dictationHudPopoverHeight,
   HUD_PILL_HEIGHT, HUD_WIDTH, hudHtml, type HudDragLayout, type HudExpansion, type HudRect,
 } from "./dictation-hud-html";
-import {
-  findModifierHotkeyBinary, ModifierHotkeyMonitor, modifierKeyCodeFor, type ModifierHotkeyAction,
-} from "./modifier-hotkey";
 import { dataDir } from "./pods";
 
 const MAX_COMPLETED_SPOOLS = 30;
@@ -55,15 +51,8 @@ function runCommand(cmd: string, args: string[], timeoutMs = 4000): Promise<{ ok
 
 type RunCommand = typeof runCommand;
 
-/** macOS front app through System Events: a slow round-trip, and slower still after a pause. */
-async function systemEventsAppName(run: RunCommand): Promise<string | undefined> {
-  const res = await run("osascript", ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'], 1200);
-  return res.ok && res.stdout ? res.stdout : undefined;
-}
-
 /** Detect the currently focused OS application name (used to adapt dictation tone lightly). */
 async function detectFrontmostAppName(platform: NodeJS.Platform, run: RunCommand): Promise<string | undefined> {
-  if (platform === "darwin") return systemEventsAppName(run);
   if (platform === "linux") {
     const res = await run("xdotool", ["getactivewindow", "getwindowname"], 1000);
     return res.ok && res.stdout ? res.stdout.slice(0, 80) : undefined;
@@ -78,43 +67,10 @@ export interface FrontmostWindowInfo {
   windowTitle?: string;
 }
 
-/**
- * The window title needs Accessibility on macOS; without it System Events throws, which the
- * `try` swallows so the app name still comes back. One osascript round-trip, short timeout.
- */
-const FRONTMOST_WINDOW_SCRIPT = [
-  'tell application "System Events"',
-  "set p to first application process whose frontmost is true",
-  "set i to unix id of p as text",
-  "set n to name of p",
-  'set t to ""',
-  "try",
-  "set t to name of front window of p",
-  "end try",
-  "end tell",
-  "return i & linefeed & n & linefeed & t",
-];
-
 const processId = (text: string): { pid?: number } => (/^\d+$/.test(text) ? { pid: Number(text) } : {});
-
-/** Parse `pid\nname\ntitle` printed by {@link FRONTMOST_WINDOW_SCRIPT} (missing value / empty → undefined). */
-export function parseFrontmostWindowOutput(stdout: string): FrontmostWindowInfo {
-  const [rawPid = "", rawName = "", ...rest] = stdout.split(/\r?\n/);
-  const clean = (value: string, max: number) => {
-    const text = value.trim();
-    return text && text !== "missing value" ? text.slice(0, max) : undefined;
-  };
-  const appName = clean(rawName, 200);
-  const windowTitle = clean(rest.join(" "), 500);
-  return { ...processId(rawPid), ...(appName && { appName }), ...(windowTitle && windowTitle !== appName && { windowTitle }) };
-}
 
 export async function detectFrontmostWindow(platform: NodeJS.Platform): Promise<FrontmostWindowInfo> {
   try {
-    if (platform === "darwin") {
-      const res = await runCommand("osascript", FRONTMOST_WINDOW_SCRIPT.flatMap((line) => ["-e", line]), 1200);
-      return res.ok && res.stdout ? parseFrontmostWindowOutput(res.stdout) : {};
-    }
     if (platform === "linux") {
       const [title, pid] = await Promise.all([
         runCommand("xdotool", ["getactivewindow", "getwindowname"], 800),
@@ -133,14 +89,10 @@ export async function detectFrontmostWindow(platform: NodeJS.Platform): Promise<
 export interface DictationManagerOptions {
   /** Directory for crash-safe local audio spools (defaults to `~/.helm/dictation/recordings`). */
   spoolDir?: string;
-  /** `app.getAppPath()`, used to find a dev-built `resources/bin/helm-modifier-key`. */
+  /** `app.getAppPath()`. */
   appRoot?: string;
-  /** Override for tests. */
-  modifierMonitor?: ModifierHotkeyMonitor;
   /** Override for tests (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
-  /** Override for tests: the in-process macOS front app lookup. */
-  frontmostAppName?: () => string | undefined;
   /** Override for tests: runs the OS command behind a Dictation front app lookup. */
   runCommand?: RunCommand;
   /** `dist-electron/dictation-hud-preload.cjs`: the pill's mic switcher + drag layout bridge. */
@@ -157,14 +109,7 @@ export interface DictationManagerOptions {
   hudIdleDestroyMs?: number;
   /** The hotkey began or stopped working. */
   onHotkey?: () => void;
-  /** Waits between looks for a permission, and before the first restart of a helper that ended (tests). */
-  hotkeyWaits?: { permission: number; restart: number };
 }
-
-/** A helper that keeps ending is left alone after this many restarts in a row. */
-const HELPER_RESTARTS = 5;
-/** Running this long, it counts as healthy again. */
-const HELPER_HEALTHY_MS = 60_000;
 
 const DEFAULT_HUD_IDLE_DESTROY_MS = 60_000;
 
@@ -232,7 +177,6 @@ export class DictationManager {
   private readonly spoolDir: string;
   /** Accelerator currently bound through `globalShortcut`. */
   private accelerator?: string;
-  private readonly modifierMonitor: ModifierHotkeyMonitor;
   private readonly platform: NodeJS.Platform;
   private cancelRegistered = false;
   private hud?: BrowserWindow;
@@ -257,44 +201,32 @@ export class DictationManager {
   private shortcutGeneration = 0;
   private wantedShortcut: DictationShortcutInput = { enabled: false, shortcut: "" };
   private hotkeyStatus: DictationHotkey = { shortcut: "", state: "off" };
-  private hotkeyTimer?: ReturnType<typeof setTimeout>;
-  private helperEnds = 0;
-  private holding = false;
-  private helperSince = 0;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: DictationManagerOptions = {}) {
     this.spoolDir = opts.spoolDir ?? join(dataDir() ?? join(homedir(), ".helm"), "dictation", "recordings");
     this.positionPath = join(this.spoolDir, ".hud-position");
     try { this.hudPosition = JSON.parse(readFileSync(this.positionPath, "utf8")); } catch { /* First use. */ }
     this.platform = opts.platform ?? process.platform;
-    this.modifierMonitor = opts.modifierMonitor ?? new ModifierHotkeyMonitor({
-      findBinary: () => findModifierHotkeyBinary(opts.appRoot),
-      trusted: () => systemPreferences.isTrustedAccessibilityClient(false),
-    });
   }
 
   /* --------------------------- global hotkey ---------------------------- */
 
-  /**
-   * (Re)register the global Dictation hotkey: an Electron accelerator or, on macOS, a bare single
-   * modifier (tap toggles, hold is push-to-talk).
-   */
+  /** (Re)register the global Dictation hotkey (an Electron accelerator). */
   async configureShortcut(input: DictationShortcutInput): Promise<DictationShortcutRegistration> {
-    // helmd came back, or another setting was saved: a key that works stays as it is, also while it is held down.
+    // helmd came back, or another setting was saved: a key that works stays as it is.
     if (input.enabled && this.hotkeyStatus.state === "on" && this.hotkeyStatus.shortcut === (input.shortcut ?? "").trim()) {
       return { ok: true, registered: true, shortcut: this.hotkeyStatus.shortcut };
     }
     const generation = ++this.shortcutGeneration;
     this.unregisterShortcut();
     this.wantedShortcut = input;
-    this.helperEnds = 0;
     const accel = (input.shortcut ?? "").trim();
     if (!input.enabled || this.disposed) {
       this.setHotkey({ shortcut: accel, state: "off" });
       return { ok: true, registered: false, shortcut: accel };
     }
 
-    const result: HotkeyResult = accel ? await this.registerHotkey(accel, generation) : { registered: false };
+    const result: HotkeyResult = accel ? this.registerHotkey(accel) : { registered: false };
     const ok = !accel || result.registered;
     if (generation === this.shortcutGeneration) this.setHotkey(accel ? hotkeyStatusOf(accel, result) : { shortcut: "", state: "off" });
     diag[ok ? "info" : "warn"]("dictation", "hotkeys configured", {
@@ -321,8 +253,14 @@ export class DictationManager {
     this.opts.onHotkey?.();
   }
 
-  private async registerHotkey(accel: string, generation: number): Promise<HotkeyResult> {
-    if (isSingleModifierShortcut(accel)) return this.registerModifierShortcut(accel, generation);
+  private registerHotkey(accel: string): HotkeyResult {
+    if (isSingleModifierShortcut(accel)) {
+      return {
+        registered: false,
+        errorCode: "unsupported_platform",
+        error: `${formatAcceleratorLabel(accel, false)} on its own is not supported on Linux. Pick a key combination like Alt+Space instead.`,
+      };
+    }
     try {
       const ok = globalShortcut.register(accel, () => { void this.triggerToggle(); });
       if (!ok) {
@@ -335,73 +273,7 @@ export class DictationManager {
     }
   }
 
-  /** Bare modifier (e.g. `RightOption`): tap toggles, hold is push-to-talk. macOS only. */
-  private async registerModifierShortcut(shortcut: string, generation: number): Promise<HotkeyResult> {
-    const isMac = this.platform === "darwin";
-    const keyCode = modifierKeyCodeFor(shortcut);
-    if (!isMac || keyCode === undefined) {
-      return {
-        registered: false,
-        errorCode: "unsupported_platform",
-        error: `${formatAcceleratorLabel(shortcut, isMac)} on its own only works as a hotkey on macOS. Pick a key combination like Alt+Space instead.`,
-      };
-    }
-    return this.listenForModifier(shortcut, keyCode, generation);
-  }
-
-  private async listenForModifier(shortcut: string, keyCode: number, generation: number): Promise<HotkeyResult> {
-    const result = await this.modifierMonitor.start(keyCode, (action) => { void this.triggerToggle(action); }, (code, error) => {
-      if (generation !== this.shortcutGeneration) return;
-      diag.warn("dictation", "modifier hotkey stopped", { code, error });
-      this.endHold();
-      const restarting = this.listenAgain(shortcut, keyCode, generation, code);
-      // One that is back in a second or two is no news.
-      if (!restarting || code === "permission_denied") this.setHotkey(hotkeyStatusOf(shortcut, { registered: false, error, errorCode: code }));
-    });
-    if (generation !== this.shortcutGeneration) {
-      return { registered: false, errorCode: "superseded", error: "Hotkey changed while registering." };
-    }
-    if (result.ok) { this.helperSince = Date.now(); return { registered: true }; }
-    this.listenAgain(shortcut, keyCode, generation, result.code);
-    return { registered: false, error: result.error, errorCode: result.code };
-  }
-
-  /**
-   * The helper that hears a bare modifier isn't running. Without a permission it is tried until the permission is there,
-   * which asks macOS nothing. One that ended, or that macOS refuses all the same, is started again a few times. False when nothing more will happen by itself.
-   */
-  private listenAgain(shortcut: string, keyCode: number, generation: number, code: string): boolean {
-    const waits = this.opts.hotkeyWaits ?? { permission: 3000, restart: 1000 };
-    let wait = waits.permission;
-    if (code === "missing_helper") return false;
-    if (code !== "permission_denied") {
-      if (this.helperSince && Date.now() - this.helperSince > HELPER_HEALTHY_MS) this.helperEnds = 0;
-      this.helperSince = 0;
-      if (this.helperEnds >= HELPER_RESTARTS) return false;
-      wait = waits.restart * 2 ** this.helperEnds++;
-    }
-    clearTimeout(this.hotkeyTimer);
-    this.hotkeyTimer = setTimeout(() => {
-      void this.listenForModifier(shortcut, keyCode, generation).then((result) => {
-        if (generation !== this.shortcutGeneration) return;
-        if (result.registered) diag.info("dictation", "modifier hotkey works again", { shortcut, after: code });
-        this.setHotkey(hotkeyStatusOf(shortcut, result));
-      });
-    }, wait);
-    this.hotkeyTimer.unref?.();
-    return true;
-  }
-
-  /** The key was held down to talk, and nobody is left to hear it come up: the microphone must not stay open. */
-  private endHold(): void {
-    if (!this.holding) return;
-    void this.triggerToggle("stop");
-  }
-
   private unregisterShortcut(): void {
-    this.endHold();
-    clearTimeout(this.hotkeyTimer);
-    this.modifierMonitor.stop();
     if (this.accelerator) {
       try { globalShortcut.unregister(this.accelerator); } catch { /* ignore */ }
       this.accelerator = undefined;
@@ -436,39 +308,22 @@ export class DictationManager {
     return undefined;
   }
 
-  private triggerToggle(action: ModifierHotkeyAction = "toggle"): Promise<void> {
+  private triggerToggle(action: "toggle" | "start" | "stop" = "toggle"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return Promise.resolve();
-    this.holding = action === "start";
     const helmFocused = Boolean(this.focusedHelmWindow());
     const run = this.opts.runCommand ?? runCommand;
-    let warmSystemEvents = false;
     // Captured now (in parallel), delivered in order.
     const payload = (async () => {
-      // Stopping needs no target app: the renderer only reads the name when a recording starts. A toggle
-      // hotkey pressed while macOS is listening is that stop press too.
-      const stopping = action === "stop" || (this.platform === "darwin" && this.hudState?.phase === "listening");
-      let appName: string | undefined;
-      if (helmFocused) appName = "Helm";
-      else if (!stopping) {
-        if (this.platform === "darwin") appName = this.nativeFrontmostAppName();
-        if (appName) warmSystemEvents = true;
-        else appName = await detectFrontmostAppName(this.platform, run);
-      }
+      const stopping = action === "stop";
+      const appName = helmFocused ? "Helm" : stopping ? undefined : await detectFrontmostAppName(this.platform, run);
       return { appName, helmFocused, action };
     })();
     const send = this.toggleQueue.then(() => payload).then((message) => {
       if (this.win.isDestroyed()) return;
       this.win.webContents.send(EVENTS.dictationToggle, message);
-      // Pasting goes through System Events, whose first call after a pause is slow. Wake it while the owner
-      // talks; the answer is not used.
-      if (warmSystemEvents) void systemEventsAppName(run).catch(() => {});
     });
     this.toggleQueue = send.catch(() => {});
     return send;
-  }
-
-  private nativeFrontmostAppName(): string | undefined {
-    return this.opts.frontmostAppName ? this.opts.frontmostAppName() : frontmostAppName({ appRoot: this.opts.appRoot, platform: this.platform });
   }
 
   /* ---------------------------- floating HUD ---------------------------- */
@@ -490,7 +345,6 @@ export class DictationManager {
     return {
       width: HUD_WIDTH,
       height: HUD_PILL_HEIGHT,
-      ...(this.platform === "darwin" ? { type: "panel" as const } : {}),
       frame: false,
       transparent: true,
       resizable: false,
@@ -500,7 +354,6 @@ export class DictationManager {
       fullscreenable: false,
       closable: false,
       focusable: false,
-      // macOS: the first click on the (never key) panel reaches the page, so one click opens the mic list.
       acceptFirstMouse: true,
       alwaysOnTop: true,
       skipTaskbar: true,
@@ -524,9 +377,6 @@ export class DictationManager {
     this.hudLayout = undefined;
     this.picker = undefined;
     this.drag = undefined;
-    // Before the first `showInactive()`: on macOS 26+ an Electron 45 panel still activates Helm when
-    // clicked unless the window prevents activation natively (`mac-panel.ts`, electron/electron#53889).
-    if (this.platform === "darwin") preventPanelActivation(hud, { appRoot: this.opts.appRoot, platform: this.platform });
     try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
     const dragMode = dictationHudDragMode(this.platform, {
       waylandDisplay: process.env.WAYLAND_DISPLAY,
@@ -808,28 +658,11 @@ export class DictationManager {
       this.hudIdleTimer = undefined;
     }
 
-    const previousPhase = this.hudState?.phase;
     this.hudState = state;
     const hud = this.ensureHud();
-    const visible = hud.isVisible();
-    // A new recording while the pill still lingers from the last one (`done` timer) starts over on the
-    // display / Space the owner is on now.
-    const restart = visible && state.phase === "listening" && previousPhase !== "listening" && this.platform === "darwin";
-    if (!visible || restart) {
-      if (restart) {
-        this.endDrag();
-        this.rememberHudDrag(this.hudAnchor(hud));
-      }
+    if (!hud.isVisible()) {
       this.picker = undefined;
       this.positionHud(hud);
-      if (this.platform === "darwin") {
-        // Re-join the current Space (incl. full-screen Spaces / secondary Desktops) before showing, so
-        // macOS renders the pill where the owner is instead of on the Space it was first shown on.
-        // CRITICAL: `skipTransformProcessType: true` prevents Electron from switching Helm's entire macOS
-        // activationPolicy from Regular -> Accessory (which hides Helm from the Dock and Cmd+Tab!).
-        try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
-        try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* ignore */ }
-      }
       hud.showInactive();
     }
     if (this.picker) {
@@ -996,16 +829,7 @@ export class DictationManager {
 
     // System-wide paste into any focused external OS application:
     let pasted = false;
-    let needsAccessibility = false;
-    if (process.platform === "darwin") {
-      const trusted = systemPreferences.isTrustedAccessibilityClient(false);
-      if (!trusted) {
-        needsAccessibility = true;
-      } else {
-        const res = await runCommand("osascript", ["-e", 'tell application "System Events" to keystroke "v" using command down'], 2500);
-        pasted = res.ok;
-      }
-    } else if (process.platform === "linux") {
+    if (process.platform === "linux") {
       const xdo = await runCommand("xdotool", ["key", "--clearmodifiers", "ctrl+v"], 2000);
       if (xdo.ok) pasted = true;
       else {
@@ -1021,9 +845,9 @@ export class DictationManager {
     }
 
     diag[pasted ? "info" : "warn"]("dictation", "insert text", {
-      mode: pasted ? "pasted" : "copied", target: "os", platform: process.platform, chars: text.length, needsAccessibility,
+      mode: pasted ? "pasted" : "copied", target: "os", platform: process.platform, chars: text.length,
     });
-    return pasted ? { mode: "pasted" } : { mode: "copied", ...(needsAccessibility && { needsAccessibility: true }) };
+    return pasted ? { mode: "pasted" } : { mode: "copied" };
   }
 
   dispose(): void {

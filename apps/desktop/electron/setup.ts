@@ -32,8 +32,6 @@ export interface SetupOptions {
 }
 
 export const GET_ARDIA_URL = "https://ardia.dev";
-/** By its source Ardia opens its plugin settings for this. On Linux 0.2.53 did not, so there it only comes forward; on a Mac it is untested. */
-const PLUGIN_SETTINGS_URL = "ardia://settings/plugins";
 
 export class SetupController {
   view: SetupView | undefined;
@@ -141,7 +139,7 @@ export class SetupController {
     switch (action.type) {
       case "getArdia": openWeb(GET_ARDIA_URL); break;
       case "addPlugin": this.add(); if (this.pluginError) throw new Error(this.pluginError); break;
-      case "openPlugins": if (!(this.opts.platform === "darwin" && await openArdia(PLUGIN_SETTINGS_URL)) && !(await openArdia())) throw new Error("Ardia didn't open. Open it yourself."); break;
+      case "openPlugins": if (!(await openArdia())) throw new Error("Ardia didn't open. Open it yourself."); break;
       case "openArdia": this.window?.close(); await this.opts.openHome(); break;
       case "permission": await requestPermission(action.kind); break;
       case "skipPermissions": ardia.remember("permissionsSeen"); break;

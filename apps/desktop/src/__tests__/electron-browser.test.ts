@@ -180,15 +180,16 @@ describe("electron/sidecar", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("electron/updater", () => {
-  test("installer names match release-client's desktop asset suffixes", () => {
-    expect(assetNames("1.2.3", "darwin", "arm64")).toEqual(["Helm_1.2.3_aarch64.dmg"]);
+  test("installer names match release-client's Linux desktop asset suffixes", () => {
     expect(assetNames("1.2.3", "linux", "x64")).toEqual(["Helm_1.2.3_amd64.AppImage"]);
+    expect(assetNames("1.2.3", "darwin", "arm64")).toEqual([]);
     expect(assetNames("1.2.3", "freebsd", "x64")).toEqual([]);
   });
 
-  test("electron-builder emits exactly those artifact names", () => {
+  test("electron-builder emits Linux artifact names only", () => {
     const yml = readFileSync(join(import.meta.dir, "../../electron-builder.yml"), "utf8");
-    for (const name of ["Helm_${version}_aarch64.${ext}", "Helm_${version}_amd64.${ext}"]) expect(yml).toContain(name);
+    expect(yml).toContain("Helm_${version}_amd64.${ext}");
+    expect(yml).not.toContain("aarch64");
   });
 
   test("installers ship the helmd folder without source maps", () => {
@@ -217,13 +218,12 @@ describe("electron/updater", () => {
     const appImage = join(dir, "Helm.AppImage");
     writeFileSync(appImage, "x");
     expect(installation({ isPackaged: true, execPath: "/tmp/.mount/helm" }, { APPIMAGE: appImage }, "linux")).toBeDefined();
-    expect(installation({ isPackaged: true, execPath: "/Applications/Helm.app/Contents/MacOS/Helm" }, {}, "darwin")).toBe("/Applications/Helm.app");
-    expect(installation({ isPackaged: true, execPath: "/Users/me/Downloads/Helm.app/Contents/MacOS/Helm" }, {}, "darwin")).toBeUndefined();
+    expect(installation({ isPackaged: true, execPath: "/Applications/Helm.app/Contents/MacOS/Helm" }, {}, "darwin")).toBeUndefined();
   });
 
-  test("prepare:sidecar writes resources/bin/helmd for each target", () => {
+  test("prepare:sidecar writes resources/bin/helmd for Linux", () => {
     expect(sidecarPlan("linux-x64", "/app").outfile).toBe(join("/app", "resources", "bin", "helmd"));
     expect(resolveTarget("plan9-x64")).toBeUndefined();
-    expect(hostTarget("darwin", "arm64")).toBe("darwin-arm64");
+    expect(hostTarget("linux", "x64")).toBe("linux-x64");
   });
 });
