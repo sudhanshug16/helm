@@ -64,9 +64,12 @@ Sizes are like `4g`, `1.5g` or `2560m`. After a change run `sudo systemctl resta
 - **Images and containers, in `/srv/helm/containers`.**
 - **Synced files, on the Hub (S3 with `HELM_HUB_S3_BUCKET`):** Content-addressed blob store on Helm Hub (default **20 GB per user**, editable in Hub Dashboard) keeping laptops (`~/Helm/Cloud`), Cloud Pods (`/workspace`), and Mobile in sync with fleet-wide live transfer status.
 
-## Backup
+## Backup and restore
 
-What to copy: `/srv/helm/pods` without `.reserve`, the `/workspace` folders, `/var/lib/helm-cloud-agent` and `/etc/helm-cloud.env`, with owners as numbers (`rsync -aH --numeric-ids` or `tar --numeric-owner`). Copy from a snapshot of the disk, or while the agent and the pods are stopped (`sudo systemctl stop helm-cloud-agent && sudo podman stop -a`), because a database that is copied while it is in use can be broken. Put files back in the same state and start the agent: it starts the pods, and what you put back counts for each person's limit again. The copy holds everybody's keys and logins, so keep it as safe as the machine.
+What to copy: `/srv/helm/pods` without `.reserve`, the `/workspace` folders (`/mnt/helm-efs` on AWS, `/srv/helm/workspaces` otherwise), `/var/lib/helm-cloud-agent` and `/etc/helm-cloud.env`, with owners as numbers (`rsync -aH --numeric-ids` or `tar --numeric-owner`). Copy from a snapshot of the disk, or while the agent and the pods are stopped (`sudo systemctl stop helm-cloud-agent && sudo podman stop -a`), because a database that is copied while it is in use can be broken; then start the agent again (`sudo systemctl start helm-cloud-agent`). The copy holds everybody's keys and logins, so keep it as safe as the machine.
+
+- **Restore on the same machine:** stop the agent and pods (`sudo systemctl stop helm-cloud-agent && sudo podman stop -a`), put the four paths back with `--numeric-ids` or `--numeric-owner` (leaving `/srv/helm/pods/.reserve` absent or untouched), and run `sudo systemctl start helm-cloud-agent`. It starts the pods, and what you put back counts for each person's limit again.
+- **Restore on a fresh machine:** set the new machine up with `setup-host.sh` first so `/srv/helm` is XFS with `pquota` and Podman, the firewall, Caddy and the images are in place. Then stop the agent (`sudo systemctl stop helm-cloud-agent`), put the four paths back with `--numeric-ids` or `--numeric-owner`, re-run `sudo /opt/helm/deploy/cloud-pods/setup-host.sh` if `/etc/helm-cloud.env` changed `--hub`, `--dns` or `--workspaces`, and run `sudo systemctl start helm-cloud-agent`. Because `/var/lib/helm-cloud-agent/agent-token.txt` comes back too, the Hub keeps using the same token once DNS (or `--eip`) points to the new machine; otherwise update the host's Agent URL in **Helm Hub → Cloud Pods**.
 
 ## Setting a machine up
 
@@ -76,7 +79,13 @@ What to copy: `/srv/helm/pods` without `.reserve`, the `/workspace` folders, `/v
 git archive HEAD | ssh <user>@<machine> "sudo rm -rf /opt/helm/packages /opt/helm/apps; sudo mkdir -p /opt/helm && sudo tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version $(git describe --tags) --region office"
 ```
 
-`--help` lists the other options. Most important is `--disk <device>`, an empty disk, partition or LVM volume for the pods. Without it they get a file on the system's disk, of four fifths of what is free. Then register the machine in **Helm Hub → Cloud Pods** with the token it says where to find. The region can be any name. Auto places people on the nearest AWS region it knows, and elsewhere only when there is no room there, so choose `office` by name for the others.
+`deploy/cloud-pods/setup-host.sh --help` lists the other options. Most important is `--disk <device>`, an empty disk, partition or LVM volume for the pods. Without it they get a file on the system's disk, of four fifths of what is free.
+
+**Registering the machine and the first employee:**
+
+1. Read the machine's token: `sudo cat /var/lib/helm-cloud-agent/agent-token.txt`.
+2. In **Helm Hub → Cloud Pods** (`https://<your-hub>/dashboard#cloud`), fill in **Region** (the `--region` name you chose), **Label**, **Agent URL** (`https://<domain>` with Caddy, or `http://<Tailscale address>:4444` over Tailscale) and **Agent shared secret token**, then click **Add host**. The Hub checks `/agent/health` right away and shows the machine's capacity. Auto places people on the nearest AWS region it knows, and elsewhere only when there is no room there, so choose non-AWS regions like `office` by name.
+3. Add the first employee in **Helm Hub → People**, make sure at least one AI provider is set up under **Providers**, and either click **Provision** beside their name in **Cloud Pods** or let them open Helm (which provisions their pod on first use). `sudo podman ps` on the machine lists the running containers (`helm-pod-<userId>`, also shown in the **Container** column in **Cloud Pods**).
 
 ## A machine in your office
 
@@ -103,19 +112,19 @@ Keeping it up to date:
 
 ## A machine on AWS
 
-An EC2 machine (`m7g.4xlarge`, 16 vCPU, 64 GB, for about 20 people) with a 500 GB disk for the pods, EFS One Zone for `/workspace` and an S3 bucket for the Hub:
+An EC2 machine (`m7g.4xlarge`, 16 vCPU, 64 GB, for about 20 people) with a 500 GB disk for the pods, EFS One Zone for `/workspace` and an S3 bucket for the Hub. Needs AWS CLI credentials, a default VPC in the region, and `~/.ssh/id_ed25519.pub` or `~/.ssh/id_rsa.pub` (or `--key-name <existing>`):
 
 ```bash
 ./deploy/cloud-pods/provision-aws.sh \
   --region us-east-1 \
-  --domain us-east-1.pods.noscrubs.dev \
-  --hub-ip 34.232.38.131 \
+  --domain us-east-1.pods.example.com \
+  --hub-ip 203.0.113.10 \
   --eip <allocation id>
 ```
 
-`--eip` is for an elastic address, which you get once with `aws ec2 allocate-address --region us-east-1`. Your DNS name then stays right when the machine is stopped, gets larger or is replaced. Without it the address is another one after each stop.
+`--eip` is for an elastic address, which you get once with `aws ec2 allocate-address --region us-east-1 --query AllocationId --output text`. Your DNS name then stays right when the machine is stopped, gets larger or is replaced. Without it the address is another one after each stop.
 
-It prints the command that sets the machine up. The machine is called `helm-pods-<region>` in AWS. Run the script again and it finds that one, and starts it if it was stopped. A machine from v0.2.18, `helm-cloud-host-<region>`, is left as it is, and costs money until you delete it in AWS. Ubuntu Pro costs extra there, a few percent of the machine's price. When the disk gets full, enlarge the volume in AWS and run `sudo xfs_growfs /srv/helm`: pods go on meanwhile. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
+It prints the machine's public IP, instance id, S3 bucket name and the command that sets the machine up. Point the DNS A record to that IP first (unproxied) so Caddy can issue its certificate, then run the printed setup command. The machine is called `helm-pods-<region>` in AWS. Run the script again and it finds that one, and starts it if it was stopped. A machine from v0.2.18, `helm-cloud-host-<region>`, is left as it is, and costs money until you delete it in AWS. Ubuntu Pro costs extra there, a few percent of the machine's price. When the disk gets full, enlarge the volume in AWS and run `sudo xfs_growfs /srv/helm`: pods go on meanwhile. Then set `HELM_HUB_S3_BUCKET` and `HELM_HUB_S3_REGION` on your Hub and register the host in **Helm Hub → Cloud Pods** (`https://<your-hub>/dashboard#cloud`) with Agent URL `https://<domain>` and the token from `sudo cat /var/lib/helm-cloud-agent/agent-token.txt`.
 
 **A bigger machine.** Files, pods and settings stay. Choose a quiet moment, because everybody's agents stop for some minutes, and a type with the same kind of processor (`m7g.8xlarge`, but not `m7i.8xlarge`):
 
@@ -125,7 +134,7 @@ aws ec2 wait instance-stopped --region us-east-1 --instance-ids <instance id>
 aws ec2 modify-instance-attribute --region us-east-1 --instance-id <instance id> --instance-type Value=m7g.8xlarge
 ```
 
-Then run `provision-aws.sh` again with the same options: it starts the machine. Without `--eip`, change the address in DNS. The pods that ran come back by themselves, and the machine takes as many as its new memory has room for, unless `HELM_CLOUD_MAX_PODS` says otherwise.
+Then run `provision-aws.sh` again with the same options: it starts the machine. Without `--eip`, change the address in DNS. The pods that ran come back by themselves, and the machine takes as many as its new memory has room for, unless `HELM_CLOUD_MAX_PODS` says otherwise (click **Check** in **Helm Hub → Cloud Pods** to refresh the displayed capacity right away).
 
 ## Update
 
@@ -135,7 +144,7 @@ On your computer, in a checkout of Helm:
 git fetch --tags && git checkout <tag of the release>
 ```
 
-Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. To set it up again with the version it has, run `sudo /opt/helm/deploy/cloud-pods/setup-host.sh` there. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo podman exec helm-pod-<user> helmd --version` on the machine says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
+Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. To set it up again with the version it has, run `sudo /opt/helm/deploy/cloud-pods/setup-host.sh` there. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo podman exec helm-pod-<userId> helmd --version` on the machine says what a pod runs (`sudo podman ps` lists the container names). Helm itself doesn't offer to update a Cloud Pod.
 
 Everything is built anew each time, so that it has Debian's security updates of today. It takes some minutes, and the pods go on until it is done.
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Idempotent AWS EC2 + EFS One Zone + S3 provisioner for a Cloud Pod host. What the machine needs then is in setup-host.sh.
 # Usage:
-#   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.noscrubs.dev --hub-ip 34.232.38.131 [--eip eipalloc-0123456789abcdef0]
+#   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.example.com --hub-ip 203.0.113.10 [--eip eipalloc-0123456789abcdef0]
+#   Options: --region, --az, --instance-type (default m7g.4xlarge), --volume-gb (default 500), --domain, --hub-ip,
+#            --eip (elastic IP allocation id), --key-name, --ssh-cidr, --efs-id, --no-efs, --s3-bucket.
 #   --eip gives the machine this elastic address, also when another machine has it now. Without one the address changes with each stop.
 set -euo pipefail
 
@@ -10,7 +12,7 @@ AZ=""
 INSTANCE_TYPE="m7g.4xlarge" # 16 processors and 64 GB, for about 20 people.
 VOLUME_GB="500"              # The pods' own disk. The system has one of 40 GB beside it.
 DOMAIN=""
-HUB_IP="34.232.38.131"
+HUB_IP=""
 EIP=""
 KEY_NAME=""
 SSH_CIDR=""
@@ -33,7 +35,7 @@ while [[ $# -gt 0 ]]; do
     --no-efs) WITH_EFS="0"; shift ;;
     --s3-bucket) S3_BUCKET="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,5p' "$0"
+      sed -n '2,7p' "$0"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
@@ -105,7 +107,9 @@ fi
 
 aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$SSH_CIDR" >/dev/null 2>&1 || true
 aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 80 --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
-aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 443 --cidr "${HUB_IP}/32" >/dev/null 2>&1 || true
+if [[ -n "$HUB_IP" ]]; then
+  aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 443 --cidr "${HUB_IP}/32" >/dev/null 2>&1 || true
+fi
 if [[ -n "$MY_IP" ]]; then
   aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$SG_ID" --protocol tcp --port 443 --cidr "${MY_IP}/32" >/dev/null 2>&1 || true
 fi
@@ -246,9 +250,9 @@ echo "   Domain:      ${DOMAIN:-<point DNS A record to ${PUBLIC_IP}>}"
 echo "================================================================"
 echo ""
 echo "Next steps:"
-echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.noscrubs.dev} -> ${PUBLIC_IP} (DNS-only / unproxied)"
+echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.example.com} -> ${PUBLIC_IP} (DNS-only / unproxied) before running step 2"
 echo "  2. Set the machine up, from a checkout of Helm. To update it run the same again, without --disk and its value:"
 echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"out=\\\$(cloud-init status --wait --long) || { s=\\\$?; printf '%s\\n' \\\"\\\$out\\\"; [ \\\"\\\$s\\\" = 2 ] || exit 1; case \\\"\\\$out\\\" in *scripts-user*) exit 1;; esac; }; rm -rf /opt/helm/packages /opt/helm/apps; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION} --disk ${PODS_DISK}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
 echo "     It stops when the machine's first start failed (status: error, or degraded in scripts-user). /var/log/cloud-init-output.log there says what: put it right, and restart the machine."
-echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in /opt/helm/deploy/hub/.env on helm.noscrubs.dev"
-echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://helm.noscrubs.dev/dashboard#cloud)"
+echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in your Hub's environment (e.g. /opt/helm/deploy/hub/.env)"
+echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://<your-hub>/dashboard#cloud) with Agent URL https://${DOMAIN:-${REGION}.pods.example.com}"

@@ -84,7 +84,7 @@ DOMAIN=""
 VERSION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,17p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
+    -h|--help) sed -n '2,16p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
     --region) REGION="${2:?}" ;;
     --disk) DISK="${2:?}" ;;
     --hub) HUB="${2:?}" ;;
