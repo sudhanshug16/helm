@@ -77,12 +77,13 @@ pub fn view(f: Facts) -> View {
     let added = f.plugin == .Added || f.connected
     let add = if !f.plugin_error.is_empty() || f.plugin == .Removed { button("Add Helm", "addPlugin") } else { Button {} }
     let why = if !f.plugin_error.is_empty() { f.plugin_error.clone() } else if f.plugin == .Removed { "Helm was taken out of Ardia." } else { "Helm is installing the plugin…" }
+    let ask_key = match std.os.target() { .MacOs => "⌘J", _ => "Ask Helm" }
     let list: Vec<(bool, Step)> = [
         (f.ardia_found || f.connected, step("ardia", "Install Ardia", "Helm runs inside the Ardia browser.", button("Get Ardia", "getArdia")))
         (added, step("add", "Add Helm to Ardia", why, add))
         // A closed Ardia is fine, a plugin that is silent in an open one is not.
         (f.connected || (added && f.turned_on && !f.ardia_running), step("enable", "Turn Helm on", "In Ardia, open Settings › Plugins. If you don’t see Helm, quit and reopen Ardia.", button("Open Ardia", "openPlugins")))
-        (f.permissions_skipped || g.all(), step("permissions", "Allow ⌘J and dictation", "", Button {}))
+        (f.permissions_skipped || g.all(), step("permissions", "Allow $ask_key and dictation", "", Button {}))
     ]
     let v = View {}
     let now = ""
@@ -97,7 +98,7 @@ pub fn view(f: Facts) -> View {
             row("Accessibility", "Use the Right Option key and type what you say", g.accessibility, "accessibility")
             row("Microphone", "Hear you when you dictate", g.microphone, "microphone")
             // macOS tells an app that it may record the screen only after it was opened again.
-            row("Screen Recording", if g.screen { "Let ⌘J see what you point at" } else { "For what you point at. Allowed? Reopen Helm." }, g.screen, "screen")
+            row("Screen Recording", if g.screen { "Let $ask_key see what you point at" } else { "For what you point at. Allowed? Reopen Helm." }, g.screen, "screen")
         ]
         v.skip = button("Not Now", "skipPermissions")
     }

@@ -454,3 +454,8 @@ int32_t helm_report_send(const uint8_t *url, size_t url_len,
     curl_easy_cleanup(curl);
     return (int32_t)status;
 }
+
+int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len, const uint8_t *dst, size_t dst_len) {
+    (void)zip; (void)zip_len; (void)dst; (void)dst_len;
+    return 0;
+}

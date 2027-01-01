@@ -13,7 +13,8 @@ pub struct Places {
 
 /// A test build has folders of its own and never asks.
 priv fn places(c: helm.Config) -> Places needs { std.sys.Fs } {
-    let binary = "${c.resources}/bin/helmd"
+    let exe = if std.os.target() is .Windows { "helmd.exe" } else { "helmd" }
+    let binary = "${c.resources}/bin/$exe"
     let real = c.bundle == helm.RELEASED
     let ephemeral = if std.os.target() is .Linux {
         binary.contains("/tmp/.mount_") || !helm.engine.env_value(c.env, "APPIMAGE").is_empty()
