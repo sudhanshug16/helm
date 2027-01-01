@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Runs the real thing on a throwaway Ubuntu machine, and fails unless it works: setup-host.sh with what it starts, a Hub,
+ * Runs the real thing on a throwaway Ubuntu machine with Docker, and fails unless it works: setup-host.sh with what it starts, a Hub,
  * and pods and their public browsers as the Cloud Pod Agent makes them. CI does this (.github/workflows/cloud-pods.yml).
  * It changes the machine's Docker and firewall and makes folders under /srv and /var/lib/helm-cloud-agent, so it refuses
  * to run anywhere else.
