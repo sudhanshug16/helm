@@ -4,7 +4,7 @@ import type { FetchLike } from "./context";
 const REPO = "sudhanshug16/helm";
 export const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 
-export type System = "mac" | "linux" | "windows" | "android" | "iphone" | "other";
+export type System = "mac" | "linux" | "linux-arm64" | "windows" | "android" | "iphone" | "other";
 
 /** The system a browser says it runs on. */
 export function systemOf(userAgent: string): System {
@@ -12,15 +12,20 @@ export function systemOf(userAgent: string): System {
   if (/iphone|ipad|ipod/i.test(userAgent)) return "iphone";
   if (/macintosh|mac os x/i.test(userAgent)) return "mac";
   if (/windows/i.test(userAgent)) return "windows";
-  // Helm has no app for Linux on ARM.
-  return /linux/i.test(userAgent) && !/aarch64|armv/i.test(userAgent) ? "linux" : "other";
+  if (/linux/i.test(userAgent)) {
+    if (/aarch64|arm64/i.test(userAgent)) return "linux-arm64";
+    return /armv/i.test(userAgent) ? "other" : "linux";
+  }
+  return "other";
 }
 
-/** The file for each system, by the end of its name. The names come from electron-builder.yml and release.yml. */
+/** The file for each system, by the end of its name. The names come from apps/mac/scripts/build.sh, apps/mac/scripts/build-linux.sh, and release.yml. */
 const FILES: Record<string, RegExp> = {
   mac: /^Helm_[\w.-]+_aarch64\.dmg$/,
   linux: /^Helm_[\w.-]+_amd64\.AppImage$/,
   deb: /^Helm_[\w.-]+_amd64\.deb$/,
+  "linux-arm64": /^Helm_[\w.-]+_aarch64\.AppImage$/,
+  "deb-arm64": /^Helm_[\w.-]+_arm64\.deb$/,
   android: /^helm-android-[\w.-]+\.apk$/,
 };
 

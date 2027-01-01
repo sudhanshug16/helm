@@ -45,7 +45,7 @@ test("replies that carry credentials or connection settings are never compressed
   for (const method of [
     "mesh.join_info", "browser.pairing", "mcp.oauth.start", "mcp.servers.list", "connectors.list", "hub.status", "secrets.list",
     "secrets.requests.list", "debug.inspectChat", "debug.publishChat", "system.diagnostics_bundle", "tools.call", "cli.list",
-    "events.list", "automations.get", "slack.session.status", undefined, "constructor",
+    "automations.get", "slack.session.status", undefined, "constructor",
   ]) expect(isCompressible(method)).toBe(false);
   for (const method of ["threads.messages", "threads.list", "tasks.list"]) expect(isCompressible(method)).toBe(true);
 });

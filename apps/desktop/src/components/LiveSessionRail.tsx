@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { chatLabel, earliestOwnerMessage } from "../lib/chat-list";
 import { useDeveloperMode, useIsDeveloperMode } from "../lib/dev-mode";
 import { latestRun, runDuration, shortTime } from "../lib/presentation";
+import { runPause } from "../lib/run-place";
 import {
   compareT3Watches, isT3WatchLive, t3WatchName, t3WatchPhase, t3WatchShortLabel, t3WatchSummary, t3WatchTone,
 } from "../lib/t3-watches";
@@ -99,6 +100,7 @@ export function sessionNowSummary(
   if (run.status === "queued") return "Queued…";
   if (run.status === "waiting_input") return "Waiting for input";
   if (run.status === "failed") return run.error?.trim() || "Run failed";
+  if (run.status === "skipped") return run.error?.trim() || run.summary?.trim() || "Skipped";
   if (run.status === "cancelled") return "Stopped";
   return "Finished";
 }
@@ -127,6 +129,9 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
     tasks: state.tasks,
     openThread: state.openThread,
   })));
+  // One text for each run that waits for a computer or is checked with the others.
+  const paused = useHelmStore(useShallow((state) =>
+    Object.fromEntries(state.runs.flatMap((run) => { const pause = runPause(state, run); return pause ? [[run.id, pause.text]] : []; }))));
 
   const liveByThread = liveRunByThread(runs);
   const projectById = new Map(projects.map((p) => [p.id, p]));
@@ -208,13 +213,14 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
               const project = t.handoff?.projectId ? projectById.get(t.handoff.projectId) : undefined;
               const waiting = active?.status === "waiting_input";
               const failed = !active && run?.status === "failed";
-              const summary = sessionNowSummary(t.id, run, streaming);
+              const pause = active && paused[active.id];
+              const summary = pause ?? sessionNowSummary(t.id, run, streaming);
               const elapsed = run?.startedAt ? runDuration(run, now) : shortTime(t.updatedAt, now);
               return <div key={t.id} data-session-handoff={t.id}
                 className="flex flex-col gap-1 rounded-xl border border-line bg-surface/80 px-2.5 py-2 transition-colors hover:border-line-2 hover:bg-hover/60">
                 <div className="flex min-w-0 items-center gap-1.5">
                   {active
-                    ? <Dot tone={waiting ? "warn" : "info"} pulse={!waiting} />
+                    ? <Dot tone={waiting || pause ? "warn" : "info"} pulse={!waiting && !pause} />
                     : failed
                       ? <Dot tone="bad" />
                       : <Check size={12} aria-hidden className="shrink-0 text-ok" />}
@@ -276,12 +282,13 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
             {activeRuns.map((run) => {
               const thread = threadById.get(run.threadId);
               const waiting = run.status === "waiting_input";
-              const summary = sessionNowSummary(run.threadId, run, streaming);
+              const pause = paused[run.id];
+              const summary = pause ?? sessionNowSummary(run.threadId, run, streaming);
               const elapsed = runDuration(run, now);
               return <div key={run.id} data-session-run={run.id}
                 className="flex flex-col gap-1 rounded-xl border border-line bg-surface/80 px-2.5 py-2 transition-colors hover:border-line-2 hover:bg-hover/60">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <Dot tone={waiting ? "warn" : "info"} pulse={run.status === "running"} />
+                  <Dot tone={waiting || pause ? "warn" : "info"} pulse={run.status === "running" && !pause} />
                   <span className="min-w-0 flex-1 truncate text-xs font-medium text-fg">{titleFor(thread)}</span>
                   <span className="shrink-0 text-2xs text-fg-3 tnum">{elapsed}</span>
                 </div>

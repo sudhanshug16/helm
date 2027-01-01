@@ -8,13 +8,13 @@ export type HelmPlace =
   | { place: "new-chat" | "chats" }
   | { place: "board" | "clips" | "memory"; id?: string }
   | { place: "apps"; id?: string; pageId?: string }
-  /** `scripted`: Apps written as scripts; `automations`: the ones without a page. */
-  | { place: "scripted" | "automations"; id?: string }
+  /** `scripted`: Apps written as scripts; `automations`: the ones without a page; `schedules`: recurring/event triggers. */
+  | { place: "scripted" | "automations" | "schedules"; id?: string }
   /** `join`: a Hub's join link, for the page to ask about. It leaves the address as soon as it was read. */
   | { place: "settings"; tab?: string; join?: string };
 
 const SECTIONS = {
-  chat: "agents", "new-chat": "agents", chats: "agents", board: "board", apps: "apps", scripted: "apps", automations: "apps",
+  chat: "agents", "new-chat": "agents", chats: "agents", board: "board", apps: "apps", scripted: "apps", automations: "apps", schedules: "apps",
   clips: "clips", memory: "memory", settings: "settings",
 } as const satisfies Record<HelmPlace["place"], string>;
 export const placeSection = (target: HelmPlace) => SECTIONS[target.place];
@@ -29,7 +29,7 @@ export function placeHash(target: HelmPlace): string {
     case "chats": return "history";
     case "board": return item("task", target.id);
     case "apps": return [item("app", target.id), target.id ? item("page", target.pageId) : ""].filter(Boolean).join("&");
-    case "scripted": case "automations": return item(target.place, target.id) || target.place;
+    case "scripted": case "automations": case "schedules": return item(target.place, target.id) || target.place;
     case "clips": return item("clip", target.id);
     case "memory": return item("matter", target.id);
     case "settings": return [item("tab", target.tab), item("join", target.join)].filter(Boolean).join("&");
@@ -55,7 +55,7 @@ export function parsePlaceHash(section: string, hash: string): HelmPlace | undef
     }
     case "board": return { place: "board", ...id("task") };
     case "apps": {
-      for (const place of ["scripted", "automations"] as const) if (value.has(place)) return { place, ...id(place) };
+      for (const place of ["scripted", "automations", "schedules"] as const) if (value.has(place)) return { place, ...id(place) };
       const pageId = get("page");
       return { place: "apps", ...id("app"), ...(pageId && { pageId }) };
     }

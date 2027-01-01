@@ -2,14 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ACP_DEFAULT_MODEL, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, type AcpAgentInfo, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
+import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, SLACK_TRIGGER_ID, type AcpAgentInfo, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { chooseMainAgentModel, modelForTurn } from "../agents/default-agent";
-import { hmacSha256Hex } from "../util/crypto";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const SLACK_SECRET = "slack-signing-secret";
 const started: TestDaemon[] = [];
 const tmp: string[] = [];
 afterAll(async () => {
@@ -21,48 +19,29 @@ afterAll(async () => {
 async function pod(opts: Parameters<typeof startDaemon>[0] = {}) {
   const d = await startDaemon({
     script: [{ text: "Hi! Main here." }],
-    config: { slack: { signingSecret: SLACK_SECRET, botUserId: "UHELMBOT", ownerUserId: "UOWNER" } },
+    config: { slack: { botUserId: "UHELMBOT", ownerUserId: "UOWNER" } },
     ...opts,
   });
   started.push(d);
   return d;
 }
 
-const slackDm = (d: TestDaemon, id: string, text: string) => {
-  const body = JSON.stringify({
-    type: "event_callback", team_id: "T1", event_id: id,
-    authorizations: [{ user_id: "UHELMBOT", is_bot: true }],
-    event: { type: "message", channel_type: "im", user: "UTEAM", text, channel: "D-TEAM", ts: `${Date.now() / 1000}` },
-  });
-  const ts = String(Math.floor(Date.now() / 1000));
-  return fetch(`${d.url}/api/webhooks/slack`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-slack-request-timestamp": ts, "x-slack-signature": `v0=${hmacSha256Hex(SLACK_SECRET, `v0:${ts}:${body}`)}` },
-    body,
-  });
-};
-
 describe("fresh daemon defaults", () => {
-  test("boots with the canonical Helm agent + catch-all rule, so a Slack DM wakes Helm instead of staying Pending", async () => {
+  test("boots with the canonical Helm agent, and a Slack DM wakes it", async () => {
     const d = await pod();
     const { roles, defaultRoleId } = await d.rpc("agents.list");
     expect(roles.map((r: { id: string }) => r.id)).toEqual([DEFAULT_MAIN_AGENT_ID]);
     expect(roles[0]).toMatchObject({ slug: "helm", name: "Helm", kind: "permanent", modelConfig: DEFAULT_FLAGSHIP_MODEL });
     expect(defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
-    expect((await d.rpc("routing.rules.list")).rules).toEqual([{
-      id: DEFAULT_CATCH_ALL_RULE_ID, name: "Default catch-all", enabled: true, source: "all", matchPattern: "**",
-      targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "wake_role", priority: -100,
-    }]);
 
-    const res = (await (await slackDm(d, "EvDM1", "can you check the deploy?")).json()) as { eventId: string; runId?: string };
-    expect(res.runId).toMatch(/^run_/);
-    const [event] = (await d.rpc("events.list", { source: "slack" })).items;
-    expect(event).toMatchObject({ id: res.eventId, status: "routed", routedRoleId: DEFAULT_MAIN_AGENT_ID });
-    const { items: runs } = await d.rpc("runs.list", { agentId: DEFAULT_MAIN_AGENT_ID });
-    expect(runs.map((r: { id: string }) => r.id)).toContain(res.runId);
-    expect(runs[0].threadId).toBe("thr_00000000000000000000000001");
+    d.daemon.slack.handleEnvelope({
+      type: "event_callback", authorizations: [{ user_id: "UHELMBOT", is_bot: true }],
+      event: { type: "message", channel_type: "im", user: "UTEAM", text: "can you check the deploy?", channel: "D-TEAM", ts: `${Date.now() / 1000}` },
+    });
+    const [run] = (await d.rpc("runs.list", { triggerId: SLACK_TRIGGER_ID })).items;
+    expect(run).toMatchObject({ threadId: "thr_00000000000000000000000001", topic: "slack.message" });
     // The run actually executes against the (mock) model and replies in Main's thread.
-    await until(async () => (await d.rpc("runs.list", { agentId: DEFAULT_MAIN_AGENT_ID })).items.find((r: { status: string }) => r.status === "completed"));
+    expect((await d.daemon.runtime.waitForRun(run.id)).status).toBe("completed");
     expect(d.llm.callCount).toBeGreaterThan(0);
   });
 
@@ -84,7 +63,7 @@ describe("fresh daemon defaults", () => {
   test("opt out with seedMainAgent: false or HELM_SEED_MAIN_AGENT=0", async () => {
     for (const d of [await pod({ seedMainAgent: false }), await pod({ env: { HELM_SEED_MAIN_AGENT: "0" } })]) {
       expect(await d.rpc("agents.list")).toEqual({ roles: [] });
-      expect((await d.rpc("routing.rules.list")).rules).toEqual([]);
+      expect((await d.rpc("triggers.list")).items).toEqual([]);
     }
   });
 
@@ -95,7 +74,6 @@ describe("fresh daemon defaults", () => {
     expect((await d.rpc("agents.list")).roles).toHaveLength(1);
     const other = await d.rpcRaw("agents.upsert", { id: "agt_01JZZZZZZZZZZZZZZZZZZZZZZZ", role: HELM_ROLE });
     expect(other.body).toMatchObject({ ok: false, error: { code: "not_found" } });
-    expect((await d.rpc("routing.rules.list")).rules[0].targetRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
   });
 });
 

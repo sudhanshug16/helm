@@ -3,7 +3,9 @@ import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { questions } from "./attention";
 import { callApp } from "./helm-app";
 import { onScreen } from "./on-screen";
-import { ON_SCREEN_MS } from "./waiting-notices";
+
+/** Matches `ON_SCREEN_MS` in `apps/mac/src/feed.blood`: how long a chat stays marked on screen before timing out. */
+export const ON_SCREEN_MS = 30_000;
 
 type State = Pick<HelmState, "mode" | "threadId" | "threads" | "runs" | "secretRequests" | "chatDraft" | "chatHistoryOpen">;
 /** The chat with a question that is on screen, and its questions. A tab can show the work a chat handed out: that is the chat's question. */

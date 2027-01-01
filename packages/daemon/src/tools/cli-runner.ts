@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { writePrivateJson } from "../config";
+import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { buildChildPath, childEnv } from "../util/child-path";
 import { killBeforeHelmd } from "../util/oom";
 
@@ -62,6 +63,7 @@ interface CustomCli {
 }
 
 const MAX_OUTPUT = 64 * 1024;
+const TIMEOUT_STEP_MS = 250;
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 /**
@@ -143,7 +145,17 @@ export class CliRunner {
     return path ? { name, path, description: KNOWN_CLIS[name] ?? "", custom: false } : undefined;
   }
 
-  async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<CliRunResult> {
+  private readonly running = new Map<number, string | undefined>();
+  /** An agent's run is held still, and with it what it started: that takes none of its time. */
+  held: (runId: string) => boolean = () => false;
+
+  /** Processes started by `run` that are still going, each with the agent's run that it works for. */
+  processes(): { pid: number; runId?: string }[] {
+    return [...this.running].map(([pid, runId]) => ({ pid, ...(runId && { runId }) }));
+  }
+
+  /** `runId`: the agent's run that asked for it, if one did. `signal`: that run was stopped or went on elsewhere. */
+  async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number }, { runId, signal }: { runId?: string; signal?: AbortSignal } = {}): Promise<CliRunResult> {
     const info = this.resolve(input.cli);
     if (!info && which(input.cli)) throw new Error(`CLI ${input.cli} is on this pod but not registered with Helm: run it in your shell instead, or ask the owner to register it.`);
     if (!info) {
@@ -157,21 +169,32 @@ export class CliRunner {
       stdin: input.stdin !== undefined ? new TextEncoder().encode(input.stdin) : "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      ...(input.signal && { signal: input.signal }),
       env: childEnv({ ...process.env, NO_COLOR: "1", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }, info.path),
+      ...OWN_GROUP,
     });
     killBeforeHelmd(proc.pid);
+    this.running.set(proc.pid, runId);
+    const kill = () => killTrees([proc.pid]);
+    signal?.addEventListener("abort", kill, { once: true });
+    if (signal?.aborted) kill();
     let timedOut = false;
-    const timer = setTimeout(() => {
+    let left = Math.min(Math.max(input.timeoutMs ?? 60_000, 1000), 10 * 60_000);
+    const timer = setInterval(() => {
+      if (runId && this.held(runId)) return;
+      left -= TIMEOUT_STEP_MS;
+      if (left > 0) return;
+      clearInterval(timer);
       timedOut = true;
       proc.kill();
-    }, Math.min(Math.max(input.timeoutMs ?? 60_000, 1000), 10 * 60_000));
+    }, TIMEOUT_STEP_MS);
     const [stdout, stderr] = await Promise.all([
       new Response(proc.stdout as ReadableStream).text(),
       new Response(proc.stderr as ReadableStream).text(),
     ]);
     const exitCode = await proc.exited;
-    clearTimeout(timer);
+    this.running.delete(proc.pid);
+    signal?.removeEventListener("abort", kill);
+    clearInterval(timer);
     const truncated = stdout.length > MAX_OUTPUT || stderr.length > MAX_OUTPUT;
     return {
       cli: info.name,

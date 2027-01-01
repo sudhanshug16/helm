@@ -1,8 +1,7 @@
 /** Joining a Hub in Settings, what the company set up, and the QR code for a phone. */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { HubConfigSchema, HubMasterTemplateSchema, helmJoinUri, type HubAgentMode, type HubStatus } from "@helm/protocol";
-import { deepLinkFromArgv, normalizeDeepLink } from "../../electron/deep-links";
+import { HubConfigSchema, HubMasterTemplateSchema, type HubAgentMode, type HubStatus } from "@helm/protocol";
 import { HubAccountPanel } from "../components/HubAccountPanel";
 import { companyItems, JoinHubPanel } from "../components/HubJoin";
 import { useBrowserTab } from "../lib/browser-tab";
@@ -38,15 +37,6 @@ function fakeApi(answers: Record<string, unknown>) {
 const invite = { hubId: "hub_1", leaves: null, hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z", hubUrl: "https://hub.acme.test", commands: [] as { name: string; command: string }[] };
 
 describe("a join link", () => {
-  test("is a deep link the app takes, and nothing else on helm://join is", () => {
-    const uri = helmJoinUri(LINK);
-    expect(normalizeDeepLink(uri)).toBe(uri);
-    expect(deepLinkFromArgv(["/usr/bin/helm", "--x", uri])).toBe(uri);
-    expect(normalizeDeepLink("helm://join?link=https://hub.acme.test/dashboard")).toBeUndefined();
-    // A web address is not Helm's to take: it stays a page.
-    expect(normalizeDeepLink(LINK)).toBeUndefined();
-  });
-
   test("leaves the address of the page at once, also when that page was open already", async () => {
     const at = (hash: string) => (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL(`http://localhost/app/?popout=section:settings&bare=1${hash}`);
     const target = { kind: "section", section: "settings" } as unknown as Parameters<typeof useBrowserTab>[0];

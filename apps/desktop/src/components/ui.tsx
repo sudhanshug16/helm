@@ -103,7 +103,7 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, cl
   useEffect(() => {
     if (!open) return;
     const away = (event: MouseEvent) => { if (!ref.current?.contains(event.target as Node)) close(false); };
-    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); close(false); } };
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(false); } };
     document.addEventListener("mousedown", away);
     window.addEventListener("keydown", escape, true);
     return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };

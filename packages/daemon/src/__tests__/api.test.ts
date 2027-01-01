@@ -31,7 +31,6 @@ describe("health + canonical RPC", () => {
       expect(typeof body.activeRuns).toBe("number");
       expect(body.browser.capabilities).toEqual([]);
       expect(body.mode).toBe("standalone");
-      expect(body.anchorPodId).toBe(t.daemon.core.podId);
     }
   });
 

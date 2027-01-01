@@ -187,7 +187,7 @@ describe("SystemIntegrations Developer Mode gating", () => {
     // Developer Mode OFF: everyday integrations remain visible, dev panels stay hidden.
     const offHtml = renderToStaticMarkup(<IntegrationsSettings />);
     expect(offHtml).toContain("Event connectors");
-    expect(offHtml).toContain("Routing rules");
+    expect(offHtml).not.toContain("Routing rules");
     expect(offHtml).toContain(">Webhooks<");
     expect(offHtml).toContain("Slack Workspace Tools");
     expect(offHtml).not.toContain("Checking pod health");
@@ -207,7 +207,7 @@ describe("SystemIntegrations Developer Mode gating", () => {
     expect(onHtml).toContain("Checking pod health");
     expect(onHtml).toContain(">GitHub PRs<");
     expect(onHtml).toContain(">T3 Code<");
-    expect(onHtml).toContain(">Recent events<");
+    expect(onHtml).not.toContain(">Recent events<");
     expect(onHtml).toContain(">MCP servers<");
     expect(onHtml).toContain("Linear MCP");
     expect(onHtml).toContain(">Webhooks<");

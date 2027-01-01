@@ -25,7 +25,7 @@ afterEach(() => { useHelmStore.setState(initial, true); });
 
 const run = (overrides: Partial<AgentRun> = {}): AgentRun => ({
   id: newId("run"), agentId: newId("agent"), threadId: newId("thread"), podId: newId("pod"), status: "running", model: "test-model",
-  inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: "2026-12-08T10:00:00.000Z", ...overrides,
+  epoch: 1, inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: "2026-12-08T10:00:00.000Z", ...overrides,
 });
 
 const message = (threadId: ThreadId, n: number): ThreadMessage => ({
@@ -87,7 +87,7 @@ describe("failed agent runs", () => {
       "runs.list": () => ({ items: [run({ id: runId, threadId, status: "queued" })] }),
     });
     await useHelmStore.getState().retryThread(threadId);
-    expect(calls[0]).toEqual({ method: "run.dispatch", params: { threadId } });
+    expect(calls[0]).toEqual({ method: "run.dispatch", params: { threadId, timezone: expect.any(String) } });
     await Bun.sleep(5);
     expect(useHelmStore.getState().runs.find((item) => item.id === runId)?.status).toBe("queued");
   });
@@ -327,9 +327,8 @@ describe("guided connector forms", () => {
     const slack = buildConnectorConfig({
       kind: "slack",
       base: { customKey: 42, appToken: "env:OLD" },
-      slack: { socketMode: true, appToken: "secret:slack_app_token", botToken: "secret:slack_bot_token", signingSecret: "", ownerUserId: "U123", botUserId: "" },
-      github: { webhookSecret: "", reviewerLogin: "" },
-      webhook: { secret: "" },
+      slack: { socketMode: true, appToken: "secret:slack_app_token", botToken: "secret:slack_bot_token", ownerUserId: "U123", botUserId: "" },
+      github: { reviewerLogin: "" },
     });
     expect(slack).toEqual({
       customKey: 42,
@@ -342,11 +341,10 @@ describe("guided connector forms", () => {
     const github = buildConnectorConfig({
       kind: "github",
       base: {},
-      slack: { socketMode: true, appToken: "", botToken: "", signingSecret: "", ownerUserId: "", botUserId: "" },
-      github: { webhookSecret: "secret:github_webhook_secret", reviewerLogin: "codex[bot]" },
-      webhook: { secret: "" },
+      slack: { socketMode: true, appToken: "", botToken: "", ownerUserId: "", botUserId: "" },
+      github: { reviewerLogin: "codex[bot]" },
     });
-    expect(github).toEqual({ webhookSecret: "secret:github_webhook_secret", reviewerLogin: "codex[bot]" });
+    expect(github).toEqual({ reviewerLogin: "codex[bot]" });
     expect(sanitizeSecretSlug("Team Slack!")).toBe("team_slack");
   });
 });
@@ -362,7 +360,6 @@ test("only the originating chat announces requested work once, and only when awa
   const finish = (state: HelmState, job = origin) => receive(state, { type: "run.finished", run: { ...job, status: "completed" } });
   expect(finish(away).notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
   expect(finish(away).notices[0]!.at).toEqual({ place: "chat", id: main.id });
-  expect(finish(away, { ...origin, triggerEventId: newId("event") }).notices).toEqual([]);
   const hour = new Date().getUTCHours();
   expect(finish({ ...away, quiet: { ...initial.quiet, enabled: true, timezone: "UTC", startHour: hour, endHour: (hour + 2) % 24 } }).notices).toEqual([]);
 

@@ -206,25 +206,9 @@ export const HubQueuedEventSchema = z.object({
 });
 export type HubQueuedEvent = z.infer<typeof HubQueuedEventSchema>;
 
-/** One of a user's computers takes an event, for an automation or for one way of handling it, so that it happens once. */
-export const HubEventClaimRequestSchema = z.object({
-  /** An automation's id, or one of `HUB_EVENT_HANDLERS`. */
-  handler: z.string().min(1),
-  deviceId: z.string().min(1),
-});
-/**
- * `linked`: a computer with a chat linked to what the event is about. `unlinked`: one without. The Hub gives an event to
- * `unlinked` only while no computer has it as `linked`, and always to the first `linked`.
- */
-export const HUB_EVENT_HANDLERS = { linked: "hub:linked", unlinked: "hub:unlinked" } as const;
-export type HubEventClaimRequest = z.infer<typeof HubEventClaimRequestSchema>;
-
-export const HubEventClaimResponseSchema = z.object({
-  claimed: z.boolean(),
-  /** Device that holds the claim when `claimed` is false. */
-  claimedBy: z.string().nullable().optional(),
-});
-export type HubEventClaimResponse = z.infer<typeof HubEventClaimResponseSchema>;
+/** `POST /api/events/done`: the Hub has the turns that these events started, so nobody needs them any more. */
+export const HubEventsDoneRequest = z.object({ ids: z.array(z.string().min(1)).min(1).max(100) });
+export type HubEventsDoneRequest = z.infer<typeof HubEventsDoneRequest>;
 
 export const HubNPlusOneSourceSchema = z.enum(["client_loop", "server_meta"]);
 export type HubNPlusOneSource = z.infer<typeof HubNPlusOneSourceSchema>;
@@ -538,21 +522,6 @@ export const HubTemplateWebAppSchema = z.object({
 }).meta(ui("Web App", "A sidebar web app every teammate gets.", { itemLabel: "Web App", summaryFields: ["name", "url"] }));
 export type HubTemplateWebApp = z.infer<typeof HubTemplateWebAppSchema>;
 
-/** An event routing rule that routes matching inbound events into Helm. */
-export const HubTemplateRoutingRuleSchema = z.object({
-  id: itemId("Stable rule id.", "support-channel"),
-  name: z.string().trim().min(1).max(120).meta(ui("Name", undefined, { placeholder: "#support → Helm" })),
-  /** A routing source (`slack`, `github`, `webhook`, … or `all`). */
-  source: z.string().trim().min(1).meta(ui("Source", "Where events come from, or `all`.", {
-    placeholder: "slack", suggestions: ["all", "slack", "github", "webhook", "gmail", "linear"],
-  })),
-  /** Glob over `"<channelOrRepo>:<summary>"`, e.g. `#support:**`. */
-  pattern: z.string().trim().min(1).meta(ui("Match pattern", "Glob over `<channel or repo>:<summary>`; `**` matches everything.", { placeholder: "#support:**" })),
-  priority: z.number().int().optional().meta(ui("Priority", "Higher wins; the default catch-all is −100.", { placeholder: "0" })),
-  enabled: z.boolean().optional().meta(ui("Enabled", "Rules are enabled unless turned off here.")),
-}).meta(ui("Routing Rule", "Routes matching inbound events into Helm.", { itemLabel: "Routing Rule", summaryFields: ["name", "source", "pattern"] }));
-export type HubTemplateRoutingRule = z.infer<typeof HubTemplateRoutingRuleSchema>;
-
 /**
  * A credential an MCP server needs. Each teammate stores their own value under `key` in the pod's
  * secret store; the server config only ever holds the reference (`secret:<key>`, or
@@ -671,7 +640,6 @@ export const HubMasterTemplateSchema = z.object({
   description: z.string().max(2000).optional().meta(ui("Description", "Shown to teammates in Settings → Helm Hub.", { widget: "textarea" })),
   updatedAt: z.string().optional().meta(ui("Updated at", "Stamped by the Hub on save.", { readOnly: true })),
   webApps: z.array(HubTemplateWebAppSchema).default([]).meta(ui("Web Apps", "Sidebar web apps every teammate gets.", { itemLabel: "Web App", summaryFields: ["name", "url"] })),
-  routingRules: z.array(HubTemplateRoutingRuleSchema).default([]).meta(ui("Routing Rules", "Which inbound events wake Helm.", { itemLabel: "Routing Rule", summaryFields: ["name", "source", "pattern"] })),
   mcpServers: z.array(HubTemplateMcpServerSchema).default([]).meta(ui("MCP Servers", "Tools every pod registers; credentials stay per-teammate.", { itemLabel: "MCP Server", summaryFields: ["name", "transport", "url", "command"] })),
   recommendedHarnesses: z.array(HubTemplateHarnessSchema).default([]).meta(ui("Recommended Harnesses", "CLIs and coding harnesses checked on each device.", { itemLabel: "Harness", summaryFields: ["name", "command"] })),
   memory: HubTemplateMemorySchema.default({ facts: [], workingBlocks: [] }),
@@ -708,7 +676,6 @@ export function getHubMasterTemplateJsonSchema(): Record<string, unknown> {
 /** Which pod sections `hub.template.export` snapshots (all on by default). */
 export const HubTemplateExportIncludeSchema = z.object({
   webApps: z.boolean().optional(),
-  routingRules: z.boolean().optional(),
   mcpServers: z.boolean().optional(),
   memory: z.boolean().optional(),
   dictation: z.boolean().optional(),
@@ -727,7 +694,7 @@ export type HubTemplateExportInput = z.infer<typeof HubTemplateExportInputSchema
 
 export const HubTemplateExportResultSchema = z.object({
   template: HubMasterTemplateSchema,
-  /** Items exported per section (`webApps`, `routingRules`, `memoryFacts`, `requiredSecrets`, …). */
+  /** Items exported per section (`webApps`, `memoryFacts`, `requiredSecrets`, …). */
   counts: z.record(z.string(), z.number().int().nonnegative()),
   /** Raw credential values that were stripped and turned into per-teammate `requiredSecrets` prompts. */
   redactedSecrets: z.number().int().nonnegative(),
@@ -751,7 +718,6 @@ export const HubTemplateApplyResultSchema = z.object({
   appliedVersion: z.string(),
   dryRun: z.boolean(),
   addedWebApps: z.number().int().nonnegative(),
-  addedRoutingRules: z.number().int().nonnegative(),
   addedMcpServers: z.number().int().nonnegative(),
   addedMemoryItems: z.number().int().nonnegative(),
   addedHabits: z.number().int().nonnegative(),

@@ -1,8 +1,7 @@
-name: Small Mac app
+name: Mac app
 
-# The Mac app without Electron (apps/mac). Not a part of CI: Release waits for all of CI, and GitHub can take long to find an
-# Apple silicon runner, the only kind the language it is written in has a compiler for. A failure here is red on the commit
-# and holds nothing up; release.yml tests and builds the app again and signs it.
+# Helm's Mac app (apps/mac), written in Blood. Separate from CI so Linux checks stay fast;
+# release.yml tests, builds, signs, notarizes, and verifies it before publishing.
 on:
   push:
     branches: [master]
@@ -20,7 +19,6 @@ permissions:
 
 env:
   BUN_VERSION: "1.4.3"
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   mac-app:
@@ -54,5 +52,5 @@ jobs:
       - name: Build
         run: apps/mac/scripts/build.sh --release --version "$HELM_BUILD_VERSION" --dmg
 
-      - name: Look at what came out
-        run: apps/mac/scripts/verify.sh "apps/mac/build/Helm-Small_${HELM_BUILD_VERSION}_aarch64.dmg" "$HELM_BUILD_VERSION"
+      - name: Verify macOS app
+        run: apps/mac/scripts/verify.sh "apps/mac/build/Helm_${HELM_BUILD_VERSION}_aarch64.dmg" "$HELM_BUILD_VERSION"

@@ -15,7 +15,7 @@ Ask Helm (Cmd+J) makes a chat  --app-->  helmd  --desktop.show event-->  plugin 
 
 - **The app dials helmd,** on this computer only, and signs in with helmd's own token. One app at a time; the newest wins.
 - **helmd only relays** a fixed list of calls. It stores nothing and does nothing itself.
-- **The hidden page stays.** Dictation and Ask Helm live in a page of the app that is never shown.
+- **The hidden page (Linux).** On Linux (Electron), Dictation and Ask Helm live in a page of the app that is never shown; on macOS, the native Blood app (`apps/mac`) handles them directly.
 
 ## What a page may ask for
 
@@ -96,6 +96,6 @@ The app sends Helm's notifications, as a plugin's own can't be clicked (Ardia 0.
   that a chat handed out asks in that chat. Said once for each question, also over a restart, one per chat, and gone once it is
   answered anywhere. A question without a chat leads to Settings › Secrets. What is still open when Quiet Time ends is said then.
   None when a page has the chat on screen, which it tells with `chat.onScreen`, unless on a Mac another app is in front.
-- **The app holds on to them** (`electron/notices.ts`), the last 40. Electron loses the click on one that nothing holds.
+- **Click routing:** On Linux, `apps/mac/native/linux/Notices.c` delivers `org.freedesktop.Notifications` over D-Bus and listens to `ActionInvoked`. On macOS, `UNUserNotificationCenter` (`apps/mac/native/Notices.m`) delivers clicks directly.
 
 `run/app` clicks them for real, for an open, a sleeping and a closed tab.

@@ -343,9 +343,18 @@ export class HubSyncCloudStore {
   // -- OpLog relay ---------------------------------------------------------
 
   getOpLogCursor(userId: string): { cursor: Record<string, number>; latestHubSeq: number } {
+    // Every beat asks this: one index seek per pod instead of reading every op.
     const rows = this.db
-      .query("SELECT origin_pod_id, MAX(seq) AS max_seq FROM hub_sync_ops WHERE user_id = ? GROUP BY origin_pod_id")
-      .all(userId) as { origin_pod_id: string; max_seq: number }[];
+      .query(
+        `WITH RECURSIVE known(pod) AS (
+           SELECT MIN(origin_pod_id) FROM hub_sync_ops WHERE user_id = $user
+           UNION ALL
+           SELECT (SELECT MIN(o.origin_pod_id) FROM hub_sync_ops o WHERE o.user_id = $user AND o.origin_pod_id > known.pod) FROM known WHERE known.pod IS NOT NULL
+         )
+         SELECT pod AS origin_pod_id, (SELECT MAX(o.seq) FROM hub_sync_ops o WHERE o.user_id = $user AND o.origin_pod_id = known.pod) AS max_seq
+         FROM known WHERE pod IS NOT NULL`,
+      )
+      .all({ user: userId }) as { origin_pod_id: string; max_seq: number }[];
     const cursor: Record<string, number> = {};
     for (const r of rows) cursor[r.origin_pod_id] = r.max_seq;
     const latest = this.db
@@ -385,31 +394,18 @@ export class HubSyncCloudStore {
 
   pullSyncOps(userId: string, sinceCursor: Record<string, number>, limit = 500): { ops: OpLogEntry[]; hasMore: boolean; cursor: Record<string, number> } {
     const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
-    const podIds = Object.keys(sinceCursor).filter((id) => Number.isSafeInteger(sinceCursor[id]) && (sinceCursor[id] ?? 0) >= 0);
-
-    // Filter out rows whose (origin_pod_id, seq) the caller already has.
-    // Build a clean parameterized clause so we never interpolate untrusted input.
-    let rows: SyncOpRow[];
-    if (podIds.length === 0) {
-      rows = this.db
-        .query("SELECT * FROM hub_sync_ops WHERE user_id = ? ORDER BY hub_seq ASC LIMIT ?")
-        .all(userId, safeLimit + 1) as SyncOpRow[];
-    } else {
-      const clauses: string[] = [];
-      const params: (string | number)[] = [userId];
-      // Include any op from an origin pod not listed in sinceCursor OR with seq > sinceCursor[pod].
-      const knownPlaceholders = podIds.map(() => "?").join(", ");
-      clauses.push(`origin_pod_id NOT IN (${knownPlaceholders})`);
-      for (const podId of podIds) params.push(podId);
-      for (const podId of podIds) {
-        clauses.push("(origin_pod_id = ? AND seq > ?)");
-        params.push(podId, sinceCursor[podId]!);
-      }
-      params.push(safeLimit + 1);
-      rows = this.db
-        .query(`SELECT * FROM hub_sync_ops WHERE user_id = ? AND (${clauses.join(" OR ")}) ORDER BY hub_seq ASC LIMIT ?`)
-        .all(...params) as SyncOpRow[];
-    }
+    const { cursor } = this.getOpLogCursor(userId);
+    // Only pods with news cost anything, and then only what the page needs: an up-to-date caller reads no op at all.
+    const news = this.db.query("SELECT hub_seq FROM hub_sync_ops WHERE user_id = ? AND origin_pod_id = ? AND seq > ? ORDER BY seq LIMIT ?");
+    const hubSeqs = Object.entries(cursor).flatMap(([podId, newest]) => {
+      const since = Object.hasOwn(sinceCursor, podId) ? sinceCursor[podId]! : -1;
+      return newest > since ? (news.all(userId, podId, since, safeLimit + 1) as { hub_seq: number }[]).map((r) => r.hub_seq) : [];
+    });
+    const rows = hubSeqs.length
+      ? (this.db
+          .query("SELECT * FROM hub_sync_ops WHERE hub_seq IN (SELECT value FROM json_each(?)) ORDER BY hub_seq")
+          .all(JSON.stringify(hubSeqs.sort((a, b) => a - b).slice(0, safeLimit + 1))) as SyncOpRow[])
+      : [];
 
     const hasMore = rows.length > safeLimit;
     const page = hasMore ? rows.slice(0, safeLimit) : rows;
@@ -424,7 +420,7 @@ export class HubSyncCloudStore {
       prevHash: r.prev_hash,
       hash: r.hash,
     }));
-    return { ops, hasMore, cursor: this.getOpLogCursor(userId).cursor };
+    return { ops, hasMore, cursor };
   }
 
   // -- Encrypted secrets relay ---------------------------------------------

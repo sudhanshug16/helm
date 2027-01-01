@@ -39,8 +39,6 @@ permissions:
 env:
   BUN_VERSION: "1.4.3"
   EXPO_NO_TELEMETRY: "1"
-  # electron-builder fetches its own Electron build; the npm postinstall download is never needed here.
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   prepare:
@@ -252,38 +250,31 @@ jobs:
           7z x -y -ohelmd "archives/helmd-$VERSION-windows-x64.zip" > /dev/null # the runner's bash has no unzip
           scripts/release/smoke-helmd.sh helmd/helmd.exe "$VERSION"
 
-  # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) uses macos-15-intel to avoid
-  # GitHub's macOS arm64 runner queue congestion (signIgnore + ULFO keep builds ~3m; swiftc + bun
-  # cross-compile arm64 binaries natively).
-  release-desktop:
-    name: Desktop (${{ matrix.target }})
+  # Helm's Linux app (apps/mac with native/linux), written in Blood: built, tested, and verified on amd64 and arm64.
+  release-linux:
+    name: Desktop (linux-${{ matrix.target }})
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15-intel
-            target: darwin-arm64
-            builder: --mac dmg --arm64
-            electron_cache: |
-              ~/Library/Caches/electron
-              ~/Library/Caches/electron-builder
-          - os: ubuntu-22.04
-            target: linux-x64
-            builder: --linux AppImage deb --x64
-            electron_cache: |
-              ~/.cache/electron
-              ~/.cache/electron-builder
+          - arch: amd64
+            target: x64
+            appimage_arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            target: arm64
+            appimage_arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     defaults:
       run:
         shell: bash
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      # Optional Sentry source-map upload (all three must be set). SENTRY_AUTH_TOKEN also switches the
-      # renderer / main builds to hidden source maps, which are deleted again before packaging.
+      HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
       SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
@@ -296,228 +287,111 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      # Linux only: unpacking this cache's many small files takes ~36s on macOS, far longer than downloading
-      # the packages again.
       - name: Cache Bun install cache
-        if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+          key: bun-${{ runner.os }}-${{ matrix.arch }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ matrix.arch }}-${{ env.BUN_VERSION }}-
 
-      - name: Cache Electron & electron-builder downloads
-        uses: actions/cache@v6
-        with:
-          path: ${{ matrix.electron_cache }}
-          key: electron-${{ matrix.target }}-${{ hashFiles('bun.lock', 'apps/desktop/electron-builder.yml') }}
-          restore-keys: electron-${{ matrix.target }}-
+      - name: Install Linux build and runtime check dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            clang lld libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev libgtk4-layer-shell-dev \
+            libx11-dev dbus sway wtype wl-clipboard ffmpeg pipewire-bin squashfs-tools dpkg-dev binutils
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          blood test
 
       - name: Install dependencies
-        # Only what Desktop and its helmd sidecar need (skips Expo / React Native: 483 packages, not 1013).
         run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
 
-      # The macOS Swift/ObjC++ helpers almost never change, but compiling them costs ~35s. prepare-sidecar.ts
-      # re-checks them by content hash, so a stale cache can only cause a rebuild. helmd itself is always compiled fresh.
-      - name: Cache native helpers
-        uses: actions/cache@v6
-        with:
-          path: apps/desktop/.native-cache
-          key: desktop-native-${{ matrix.target }}-${{ hashFiles('apps/desktop/scripts/*.swift', 'apps/desktop/scripts/*.mm', 'apps/desktop/scripts/prepare-*.ts') }}
-
-      # Compiles helmd for this target as apps/desktop/resources/bin/helmd;
-      # electron-builder ships it via extraResources so Desktop works out of the box.
-      - name: Bundle helmd sidecar
+      - name: Compile helmd and build its pages
         env:
-          HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-          HELM_NATIVE_CACHE_DIR: ${{ github.workspace }}/apps/desktop/.native-cache
-        run: bun run --cwd apps/desktop prepare:sidecar -- --target "${{ matrix.target }}"
-
-      # Mach-O check only on this Intel runner; `verify-macos` runs the signed binary on Apple Silicon.
-      - name: Verify darwin-arm64 helmd sidecar
-        if: matrix.target == 'darwin-arm64'
-        run: |
-          bin="apps/desktop/resources/bin/helmd"
-          kind="$(file -b "$bin")"
-          echo "$bin -> $kind"
-          if ! printf '%s\n' "$kind" | grep -Eq 'Mach-O 64-bit.*arm64'; then
-            echo "::error::Unexpected binary type for darwin-arm64 sidecar: $kind"
-            exit 1
-          fi
-
-      # Crash & error reporting DSN, baked into main.cjs (HELM_SENTRY_DSN) and the renderer (VITE_SENTRY_DSN).
-      # Both are empty when the SENTRY_DSN secret isn't configured, which leaves reporting off.
-      - name: Build renderer and Electron bundles
-        env:
-          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
           VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-        run: bun run --cwd apps/desktop build
+        run: apps/mac/scripts/prepare-linux.sh --arch ${{ matrix.arch }}
 
-      # Debug-id inject + upload the hidden renderer and main-process source maps for release helm@<version>.
-      - name: Upload source maps to Sentry
-        if: ${{ env.SENTRY_AUTH_TOKEN != '' && env.SENTRY_ORG != '' && env.SENTRY_PROJECT != '' }}
+      # Upload hidden renderer source maps once per release (amd64) when Sentry upload secrets are configured.
+      - name: Upload renderer source maps to Sentry
+        if: ${{ matrix.arch == 'amd64' && env.SENTRY_AUTH_TOKEN != '' && env.SENTRY_ORG != '' && env.SENTRY_PROJECT != '' }}
         working-directory: apps/desktop
         run: |
           set -euo pipefail
           sentry_cli() { bun x @sentry/cli@2.58.6 "$@"; }
           release="helm@${VERSION}"
           sentry_cli releases new "$release"
-          sentry_cli sourcemaps inject dist/assets dist-electron/main.cjs dist-electron/main.cjs.map
-          sentry_cli sourcemaps upload --release "$release" dist/assets dist-electron/main.cjs dist-electron/main.cjs.map
+          sentry_cli sourcemaps inject dist/assets
+          sentry_cli sourcemaps upload --release "$release" dist/assets
           sentry_cli releases finalize "$release"
 
-      # Never ship source maps in the installers (no-op when none were generated).
-      - name: Remove source maps before packaging
+      - name: Ensure no source maps are packaged
         run: |
           set -euo pipefail
-          find apps/desktop/dist -name '*.map' -type f -print -delete
-          find apps/desktop/dist-electron -maxdepth 1 -name '*.map' -type f -print -delete
-          leftover="$(grep -rlE '^//# sourceMappingURL=' apps/desktop/dist/assets apps/desktop/dist-electron/main.cjs 2>/dev/null || true)"
+          find apps/desktop/dist apps/desktop/resources/web -name '*.map' -type f -print -delete
+          leftover="$(grep -rlE '^//# sourceMappingURL=' apps/desktop/resources/web/assets 2>/dev/null || true)"
           if [ -n "$leftover" ]; then
-            echo "::error::Bundles still reference source maps: $leftover"
+            echo "::error::Web bundle still references source maps: $leftover"
             exit 1
           fi
 
-      # Artifact names come from electron-builder.yml and match release-client.ts (Helm_<version>_*.dmg/AppImage/deb).
-      # On macOS, uses Developer ID Application signing when CSC_LINK + CSC_KEY_PASSWORD secrets are configured;
-      # otherwise falls back cleanly to an unsigned ad-hoc build (e.g. PRs/forks).
-      - name: Build installers
-        working-directory: apps/desktop
-        env:
-          CSC_LINK: ${{ matrix.target == 'darwin-arm64' && secrets.CSC_LINK || '' }}
-          CSC_KEY_PASSWORD: ${{ matrix.target == 'darwin-arm64' && secrets.CSC_KEY_PASSWORD || '' }}
-        run: |
-          extra_args=()
-          if [ "${{ matrix.target }}" != "darwin-arm64" ] || [ -z "$CSC_LINK" ] || [ -z "$CSC_KEY_PASSWORD" ]; then
-            export CSC_IDENTITY_AUTO_DISCOVERY=false
-            if [ "${{ matrix.target }}" = "darwin-arm64" ]; then
-              extra_args+=("-c.mac.hardenedRuntime=false")
-            fi
-          fi
-          for attempt in 1 2 3; do
-            # shellcheck disable=SC2086 # matrix.builder holds several CLI arguments
-            if bun x electron-builder --publish never ${{ matrix.builder }} -c.extraMetadata.version="$VERSION" "${extra_args[@]}"; then
-              exit 0
-            fi
-            echo "::warning::electron-builder attempt $attempt failed"
-            sleep 20
-          done
-          exit 1
+      - name: Start helmd
+        run: scripts/release/smoke-helmd.sh apps/desktop/resources/bin/helmd "$VERSION"
 
-      # Notarize and staple the signed macOS DMG using the App Store Connect API key so Gatekeeper &
-      # macOS Notification Center trust Helm out of the box.
-      - name: Notarize and staple macOS DMG
-        if: matrix.target == 'darwin-arm64'
+      - name: Build AppImage and .deb
         env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: |
-          if [ -z "$CSC_LINK" ] || [ -z "$APPLE_API_KEY_BASE64" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then
-            echo "Skipping macOS notarization (signing or App Store Connect API key secrets not configured)."
-            exit 0
-          fi
-          dmg="apps/desktop/release/Helm_${VERSION}_aarch64.dmg"
-          codesign --verify --deep --strict --verbose=2 "apps/desktop/release/mac-arm64/Helm.app"
-          key_file="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
-          trap 'rm -f "$key_file"' EXIT
-          printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$key_file"
-          chmod 600 "$key_file"
-          result="$(xcrun notarytool submit "$dmg" \
-            --key "$key_file" \
-            --key-id "$APPLE_API_KEY_ID" \
-            --issuer "$APPLE_API_ISSUER" \
-            --wait \
-            --output-format json)"
-          echo "$result"
-          status="$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))')"
-          submission_id="$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))')"
-          if [ "$status" != "Accepted" ]; then
-            echo "::error::Apple notarization returned status '$status' (id=$submission_id)"
-            if [ -n "$submission_id" ]; then
-              xcrun notarytool log "$submission_id" \
-                --key "$key_file" \
-                --key-id "$APPLE_API_KEY_ID" \
-                --issuer "$APPLE_API_ISSUER" || true
-            fi
-            exit 1
-          fi
-          xcrun stapler staple "$dmg"
-          xcrun stapler validate "$dmg"
+          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
+        run: apps/mac/scripts/build-linux.sh --release --version "$VERSION" --arch ${{ matrix.arch }} --appimage --deb
 
-      - name: Collect installers
+      - name: Run private D-Bus, headless Wayland (sway), and Step 5 checks
         run: |
+          bun apps/mac/scripts/try-linux.ts
+          bun apps/mac/scripts/try-wayland-linux.ts
+          bun apps/mac/scripts/try-step5-linux.ts
+
+      - name: Verify packages and v0.2.25 handover
+        run: |
+          set -euo pipefail
+          appimage="apps/mac/build/linux/Helm_${VERSION}_${{ matrix.appimage_arch }}.AppImage"
+          deb="apps/mac/build/linux/Helm_${VERSION}_${{ matrix.arch }}.deb"
+          apps/mac/scripts/verify-linux.sh "$appimage" "$VERSION" ${{ matrix.arch }}
+          apps/mac/scripts/verify-linux.sh "$deb" "$VERSION" ${{ matrix.arch }}
+          bun apps/mac/scripts/try-handover-linux.ts "$appimage" "$deb" "$VERSION"
+
+      - name: Collect installers and checksums
+        run: |
+          set -euo pipefail
           mkdir -p release-assets
-          out=apps/desktop/release
-          case "${{ matrix.target }}" in
-            darwin-arm64) cp "$out/Helm_${VERSION}_aarch64.dmg" release-assets/ ;;
-            linux-x64)    cp "$out/Helm_${VERSION}_amd64.AppImage" "$out/Helm_${VERSION}_amd64.deb" release-assets/ ;;
-          esac
-          ls -la release-assets
-
-      - name: Checksums
-        working-directory: release-assets
-        run: |
+          out=apps/mac/build/linux
+          cp "$out/Helm_${VERSION}_${{ matrix.appimage_arch }}.AppImage" "$out/Helm_${VERSION}_${{ matrix.arch }}.deb" release-assets/
+          cd release-assets
           for f in *; do
             case "$f" in *.sha256) continue ;; esac
-            if command -v sha256sum > /dev/null; then hash=$(sha256sum "$f" | cut -d' ' -f1); else hash=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+            hash=$(sha256sum "$f" | cut -d' ' -f1)
             echo "$hash  $f" > "$f.sha256"
             cat "$f.sha256"
           done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-desktop-${{ matrix.target }}
+          name: release-desktop-linux-${{ matrix.target }}
           path: release-assets/*
           compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
-  # Runs the helmd inside the signed DMG on Apple Silicon, which the Intel build runner above cannot do.
-  verify-macos:
-    name: Verify macOS app (arm64)
-    needs: [prepare, release-desktop]
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: macos-15
-    timeout-minutes: 10
-    # `publish-release` reads the result itself. Without this, a release that was published because no runner
-    # turned up would still be marked as failed.
-    continue-on-error: true
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      SIGNED: ${{ secrets.CSC_LINK != '' && secrets.CSC_KEY_PASSWORD != '' }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          sparse-checkout: scripts/release
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-desktop-darwin-arm64
-          path: dmg
-
-      - name: Check signature and run helmd
-        run: |
-          set -euo pipefail
-          mount="$RUNNER_TEMP/helm-dmg"
-          hdiutil attach "dmg/Helm_${VERSION}_aarch64.dmg" -nobrowse -readonly -mountpoint "$mount"
-          app="$mount/Helm.app"
-          if [ "$SIGNED" = "true" ]; then codesign --verify --deep --strict --verbose=2 "$app"; fi
-          scripts/release/smoke-helmd.sh "$app/Contents/Resources/bin/helmd" "$VERSION"
-
-  # Helm's Mac app without Electron (apps/mac): a second download beside the one of `release-desktop`, with a name that no
-  # updater, install.sh or download page takes for that one. `publish-release` adds it when it is ready in time.
-  small-mac-app:
-    name: Small Mac app (arm64)
+  # Helm's Mac app (apps/mac), written in Blood: built, tested, signed, notarized, and verified on Apple Silicon.
+  release-macos:
+    name: Desktop (darwin-arm64)
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
-    # Blood, the language it is written in, has no compiler for Intel Macs.
     runs-on: macos-15
     timeout-minutes: 30
-    # What everybody gets doesn't depend on it, except for "Start helmd". Its failure shows here, and as a warning of `publish-release`.
-    continue-on-error: true
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
@@ -535,7 +409,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
 
-      # CI doesn't run its tests and Release doesn't wait for mac-app.yml, so nothing else keeps a broken one back.
+      # CI runs on Linux, so Release tests the Blood Mac app before building it.
       - name: Check and test
         working-directory: apps/mac
         run: |
@@ -547,7 +421,7 @@ jobs:
           VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
         run: apps/mac/scripts/prepare.sh
 
-      # macOS lends helmd its own, older SQLite, which no Linux machine has. wait-for-small-app.sh looks for this step by name.
+      # macOS lends helmd its own, older SQLite, which no Linux machine has.
       - name: Start helmd
         run: scripts/release/smoke-helmd.sh apps/desktop/resources/bin/helmd "$VERSION"
 
@@ -586,7 +460,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$APPLE_API_KEY_BASE64" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then echo "::error::No App Store Connect API key."; exit 1; fi
-          dmg="apps/mac/build/Helm-Small_${VERSION}_aarch64.dmg"
+          dmg="apps/mac/build/Helm_${VERSION}_aarch64.dmg"
           key_file="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
           trap 'rm -f "$key_file"' EXIT
           (umask 077; printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$key_file")
@@ -602,22 +476,21 @@ jobs:
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
 
-      - name: Look at what came out
+      - name: Verify macOS app
         run: |
           set -euo pipefail
           [ -n "$TEAM" ] || { echo "::error::The certificate names no team."; exit 1; }
-          apps/mac/scripts/verify.sh "apps/mac/build/Helm-Small_${VERSION}_aarch64.dmg" "$VERSION" "$TEAM"
-          mkdir small
-          cp "apps/mac/build/Helm-Small_${VERSION}_aarch64.dmg" small/
-          cd small
-          shasum -a 256 "Helm-Small_${VERSION}_aarch64.dmg" | tee "Helm-Small_${VERSION}_aarch64.dmg.sha256"
+          apps/mac/scripts/verify.sh "apps/mac/build/Helm_${VERSION}_aarch64.dmg" "$VERSION" "$TEAM"
+          mkdir -p release-assets
+          cp "apps/mac/build/Helm_${VERSION}_aarch64.dmg" release-assets/
+          cd release-assets
+          shasum -a 256 "Helm_${VERSION}_aarch64.dmg" | tee "Helm_${VERSION}_aarch64.dmg.sha256"
 
-      # Not `release-…`: `publish-release` takes those without asking.
       - uses: actions/upload-artifact@v7
         with:
-          name: small-mac-app
-          path: small/*
-          compression-level: 0 # already compressed
+          name: release-desktop-darwin-arm64
+          path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   release-android:
@@ -772,80 +645,20 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, verify-windows, release-desktop, release-android]
-    # `verify-macos` is not in `needs`: GitHub can take 15 minutes to give up on finding an Apple Silicon runner, and a
-    # newer push cancels a release that is still waiting. The first step waits for it, but not for a runner. Nor is
-    # `small-mac-app`, which may fail or be late without holding up the rest, unless helmd itself didn't start there.
+    needs: [prepare, release-daemon, verify-windows, release-linux, release-macos, release-android]
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      actions: read
       contents: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-          sparse-checkout: |
-            scripts/release
-            apps/mac
-
-      - name: Wait for the macOS check, but at most 4 minutes for its runner
-        env:
-          GH_TOKEN: ${{ github.token }}
-          POLL_SECONDS: 10
-        run: |
-          deadline=$((SECONDS + 240))
-          while :; do
-            # "<status> <conclusion> <has a runner>"; an API error or a missing job reads as "unknown".
-            job="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
-              [.jobs[] | select(.name == "Verify macOS app (arm64)")][0]
-              | "\(.status) \(.conclusion) \((.runner_name // "") != "" or (.steps // [] | length) > 0)"' 2>/dev/null || echo unknown)"
-            case "$job" in
-              "completed success "*) exit 0 ;;
-              completed*true) echo "::error::The macOS app failed its checks; not publishing."; exit 1 ;;
-              completed*false) break ;;
-              *true) ;; # Running: it has its own timeout, and so does this job.
-              queued*false | waiting*false | pending*false) if [ "$SECONDS" -ge "$deadline" ]; then break; fi ;;
-              *) if [ "$SECONDS" -ge "$deadline" ]; then echo "::error::Could not read the macOS check: $job"; exit 1; fi ;;
-            esac
-            sleep "$POLL_SECONDS"
-          done
-          echo "::warning::No Apple Silicon runner was available, so the macOS app was published without its start check."
-
-      - name: Wait for the small Mac app, but not long
-        id: small
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # 3: helmd didn't start on a Mac, so nothing may be published.
-        run: scripts/release/wait-for-small-app.sh >> "$GITHUB_OUTPUT" || { [ $? -ne 3 ] || exit 3; echo "there=false" >> "$GITHUB_OUTPUT"; }
-
-      - uses: actions/download-artifact@v8
-        if: steps.small.outputs.there == 'true'
-        continue-on-error: true
-        with:
-          name: small-mac-app
-          path: small
-
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-assets
           merge-multiple: true
-
-      # With its words in the release notes, or neither.
-      - name: Add the small Mac app
-        run: |
-          touch notes.md
-          if (cd small 2> /dev/null && sha256sum -c "Helm-Small_${VERSION}_aarch64.dmg.sha256"); then
-            mv small/* release-assets/
-            sed "s/VERSION/$VERSION/g" apps/mac/release-notes.md > notes.md
-          else
-            echo "Published without the small Mac app. See the job \"Small Mac app (arm64)\"." >> "$GITHUB_STEP_SUMMARY"
-          fi
 
       - name: Aggregate checksums
         working-directory: release-assets
@@ -854,8 +667,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           ls -la
 
-      # Creates the tag on the exact built commit if it does not exist yet; release notes are
-      # generated from the previous tag, and come after those of the small Mac app.
+      # Creates the tag on the exact built commit if it does not exist yet.
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
@@ -863,7 +675,6 @@ jobs:
           target_commitish: ${{ needs.prepare.outputs.sha }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           make_latest: ${{ !contains(needs.prepare.outputs.tag, '-') }}
-          body_path: notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { REPLICATION_EVENT_LIMIT, type HelmStreamEvent, type Thread } from "@helm/protocol";
+import { NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, type HelmStreamEvent, type PodId, type RunId, type Thread } from "@helm/protocol";
 import { messageFixture, now, runFixture, secretFixture, taskFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
-import { HelmStreamStore, resolveMobilePodLabel, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
+import { HelmStreamStore, resolveMobilePodLabel, runPause, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
 
 type Snapshot = ReturnType<StreamPod["getSnapshot"]>;
 
@@ -188,6 +188,14 @@ test("runs move from active to last run, and terminal runs clear streaming", () 
   expect(state.lastRunByThread[run.threadId]).toMatchObject({ status: "failed", error: "boom" });
   expect(state.streamingByThread[run.threadId]).toBeUndefined();
   expect(state.badges.activeRuns).toBe(0);
+
+  // Skipped (missed or called off) is also terminal and clears active state.
+  const skipped = runFixture({ threadId: run.threadId, status: "queued" });
+  emit({ type: "run.started", run: skipped });
+  expect(store.getSnapshot().activeRunsByThread[run.threadId]?.id).toBe(skipped.id);
+  emit({ type: "run.finished", run: { ...skipped, status: "skipped", error: "Laptop was offline" } });
+  expect(store.getSnapshot().activeRunsByThread[run.threadId]).toBeUndefined();
+  expect(store.getSnapshot().lastRunByThread[run.threadId]).toMatchObject({ id: skipped.id, status: "skipped", error: "Laptop was offline" });
   store.stop();
 });
 
@@ -318,7 +326,9 @@ test("actions route through runs.cancel, run.dispatch and secrets.requests.*", a
   expect(store.getSnapshot().activeRunsByThread[run.threadId]).toBeUndefined();
   expect(store.getSnapshot().lastRunByThread[run.threadId]?.status).toBe("cancelled");
   await store.retryThread(run.threadId);
-  expect(calls.find((call) => call.method === "run.dispatch")!.params).toEqual({ threadId: run.threadId });
+  expect(calls.find((call) => call.method === "run.dispatch")!.params).toEqual({
+    threadId: run.threadId, from: "phone", timezone: expect.any(String),
+  });
   await store.submitSecret(request.id, { key: "v" });
   expect(store.getSnapshot().pendingSecrets).toEqual([]);
   store.stop();
@@ -592,19 +602,53 @@ test("summary refresh learns pod names from mesh.pods.list and resolves machine 
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "mesh.pods.list": () => ({
-      pods: [{ id: "pod_01MAC", name: "sudhanshu-mba.local" }],
+      pods: [{ id: "pod_01MAC", name: "studio.local" }],
       podNames: { pod_01CLOUD: "cloud-pod" },
+      computers: [{ podId: "pod_01MAC", online: false }, { podId: "pod_01CLOUD", online: true }],
     }),
   });
   const store = new HelmStreamStore(pod, 5);
   store.start();
   await waitFor(() => Boolean(store.getSnapshot().summaryAt));
   const names = store.getSnapshot().podNamesById;
-  expect(names).toEqual({ pod_01MAC: "sudhanshu-mba.local", pod_01CLOUD: "cloud-pod" });
-  expect(resolveMobilePodLabel("pod_01MAC", names)).toBe("sudhanshu-mba.local");
+  expect(names).toEqual({ pod_01MAC: "studio.local", pod_01CLOUD: "cloud-pod" });
+  expect(resolveMobilePodLabel("pod_01MAC", names)).toBe("studio.local");
   expect(resolveMobilePodLabel("pod_01CLOUD", names)).toBe("cloud-pod");
   expect(resolveMobilePodLabel("pod_01SAVED", names, [{ podId: "pod_01SAVED", name: "debian-vm" }])).toBe("debian-vm");
   expect(resolveMobilePodLabel("pod_01UNKNOWN999999999", names)).toBe("pod_01UNKNOW…");
   expect(resolveMobilePodLabel(undefined, names)).toBeUndefined();
+  expect(resolveMobilePodLabel(NOBODY, names)).toBeUndefined();
+  // A run on a computer that is away waits for it, until the pod says that it is back.
+  const pauseFor = (podId: string, id = "run_01TEST" as RunId) => runPause({ id, podId: podId as PodId }, store.getSnapshot());
+  expect(pauseFor("pod_01MAC")).toEqual({ checking: false, text: "Waiting for studio.local" });
+  expect(pauseFor("pod_01CLOUD")).toBeUndefined();
+  expect(pauseFor(NOBODY)).toEqual({ checking: false, text: "Waits for a computer that can do this" });
+  store.handle({ type: "run.computers", computers: [{ podId: "pod_01MAC" as PodId, online: true }] });
+  expect(pauseFor("pod_01MAC")).toBeUndefined();
+  store.stop();
+});
+
+test("run.checking marks held runs with the shared Hub waiting text and continueRunHere releases them", async () => {
+  const { pod, calls } = fakePod({
+    "secrets.requests.list": () => ({ items: [] }),
+    "runs.list": () => ({ items: [] }),
+    "mesh.pods.list": () => ({ pods: [{ id: "pod_01MAC", name: "Mac" }], computers: [{ podId: "pod_01MAC", online: false }] }),
+    "runs.continue_here": () => ({}),
+  });
+  const store = new HelmStreamStore(pod, 5);
+  store.start();
+  await waitFor(() => Boolean(store.getSnapshot().summaryAt));
+  const run = runFixture({ podId: "pod_01MAC" as PodId });
+  store.handle({ type: "run.started", run });
+  expect(runPause(run, store.getSnapshot())).toEqual({ checking: false, text: "Waiting for Mac" });
+  store.handle({ type: "run.checking", runIds: [run.id] });
+  expect(runPause(run, store.getSnapshot())).toEqual({ checking: true, text: RUN_CHECKING_TEXT });
+  await store.continueRunHere(run.id);
+  expect(calls.find((call) => call.method === "runs.continue_here")).toEqual({ method: "runs.continue_here", params: { runId: run.id } });
+  store.handle({ type: "run.checking", runIds: [] });
+  expect(runPause(run, store.getSnapshot())).toEqual({ checking: false, text: "Waiting for Mac" });
+  store.handle({ type: "run.checking", runIds: [run.id] });
+  store.reset();
+  expect(store.getSnapshot().checkingRunIds).toEqual([]);
   store.stop();
 });

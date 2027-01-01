@@ -2,10 +2,11 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { HelmCore } from "@helm/core";
-import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
+import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, newId, type PodId } from "@helm/protocol";
 import { SecretStore } from "../secrets";
 import { SecretRequestManager } from "../secrets/secret-requests";
 import { EventHub } from "../stream/event-hub";
+import { silentLogger } from "../util/log";
 import { cleanupDirs, openStream, startDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
@@ -72,7 +73,7 @@ test("file delivery protects credentials on disk and removes files on stop", asy
   const core = new HelmCore();
   const secrets = new SecretStore(undefined, {});
   const hub = new EventHub();
-  const manager = new SecretRequestManager(core, secrets, hub);
+  const manager = new SecretRequestManager(core, secrets, hub, silentLogger);
   try {
     const waiting = manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "file" });
     const [request] = manager.list();
@@ -116,7 +117,7 @@ test("owner cancellation resolves the tool call and cannot be overwritten", asyn
 
 test("abort and expiry resolve pending requests with distinct stream metadata", async () => {
   const core = new HelmCore();
-  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub());
+  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub(), silentLogger);
   try {
     const controller = new AbortController();
     const aborted = manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID }, controller.signal);
@@ -151,6 +152,25 @@ test("cancelling a run clears the card and preserves its terminal status", async
   }
 });
 
+test("the card goes away when another computer went on with the run, which stays as that one left it", async () => {
+  const core = new HelmCore();
+  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub(), silentLogger);
+  try {
+    core.ensureDefaultMainAgent();
+    const run = core.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: core.ensureRoleMainThread(DEFAULT_MAIN_AGENT_ID).id });
+    core.updateRunStatus(run.id, "running");
+    const waiting = manager.createAndWait({ ...card, runId: run.id, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "secretRef" });
+    const elsewhere = newId("pod") as PodId;
+    core.moveRun(run.id, { podId: elsewhere, epoch: 2 });
+    expect(await Promise.race([waiting, Bun.sleep(500)])).toMatchObject({ status: "cancelled" });
+    expect(manager.list()).toMatchObject([{ status: "cancelled" }]);
+    expect(core.runs.get(run.id)).toMatchObject({ podId: elsewhere, status: "queued" });
+  } finally {
+    manager.stop();
+    core.close();
+  }
+});
+
 test("the role-scoped MCP transport returns only the reference from a submitted card", async () => {
   const t = await startDaemon();
   const stream = await openStream(t.url);
@@ -176,5 +196,46 @@ test("the role-scoped MCP transport returns only the reference from a submitted 
   } finally {
     stream.close();
     await t.stop();
+  }
+});
+
+test("a form can be answered on another computer, and only the one that asks can read the answer", async () => {
+  const pods = [0, 1].map(() => {
+    const core = new HelmCore();
+    const secrets = new SecretStore(undefined, {});
+    return { core, secrets, manager: new SecretRequestManager(core, secrets, new EventHub(), silentLogger) };
+  });
+  const [asks, answers] = pods as [typeof pods[0], typeof pods[0]];
+  try {
+    const waiting = asks.manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "secretRef" });
+    const show = () => answers.manager.setForeign(asks.manager.asks().map((ask) => ({ podId: asks.core.podId, ask })), new Set([asks.core.podId]));
+    show();
+    const [request] = answers.manager.list();
+    const values = Object.fromEntries(request!.fields.map((field) => [field.name, "synthetic-value"]));
+    expect(() => answers.manager.submit(request!.id, {})).toThrow("Missing required field");
+    answers.manager.submit(request!.id, values);
+    expect(() => answers.manager.submit(request!.id, values)).toThrow("already resolved");
+    const [sealed] = answers.manager.answers();
+    expect(JSON.stringify(sealed)).not.toContain("synthetic-value");
+
+    // For another form, or changed on the way: it asks on.
+    const parts = sealed!.sealed.split(".");
+    asks.manager.receive({ ...sealed!, sealed: [...parts.slice(0, 3), Buffer.from("changed").toString("base64")].join(".") });
+    answers.manager.receive(sealed!);
+    expect(asks.manager.list()[0]!.status).toBe("pending");
+    asks.manager.receive(sealed!);
+    asks.manager.receive(sealed!);
+    expect(await waiting).toMatchObject({ status: "submitted" });
+    show();
+    expect(answers.manager.answers()).toEqual([]);
+
+    // Cancelled from there, too.
+    const second = asks.manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID });
+    show();
+    answers.manager.cancel(answers.manager.list()[0]!.id);
+    asks.manager.receive(answers.manager.answers()[0]!);
+    expect(await second).toMatchObject({ status: "cancelled" });
+  } finally {
+    for (const { manager, core } of pods) { manager.stop(); core.close(); }
   }
 });

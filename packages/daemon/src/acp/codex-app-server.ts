@@ -22,7 +22,6 @@
  */
 import {
   ACP_DEFAULT_MODEL,
-  isTerminalRunStatus,
   newId,
   toolCallText,
   type AcpModelOption,
@@ -41,6 +40,7 @@ import { join } from "node:path";
 import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
+import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { killBeforeHelmd } from "../util/oom";
@@ -49,7 +49,7 @@ import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch,
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
+import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
@@ -193,6 +193,7 @@ export class CodexAppServerProcess {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        ...OWN_GROUP,
       });
     } catch (e) {
       throw new Error(`failed to start \`${opts.command} ${args.join(" ")}\`: ${(e as Error).message}`);
@@ -895,6 +896,20 @@ export class CodexAppServerRunner {
     );
   }
 
+  processes(): { pid: number; runIds: string[] }[] {
+    // One with an older login lives on until its turns are over.
+    const conns = new Set([this.conn, ...[...this.turnsByRun.values()].map((t) => t.conn)]);
+    return [...conns].flatMap((c) => (c?.proc.alive ? [{ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }] : []));
+  }
+
+  /** Kill the app-server of a run's turn and everything it started. */
+  abandon(runId: string): void {
+    const turn = this.turnsByRun.get(runId);
+    if (!turn) return;
+    this.releaseTurn(turn);
+    if (turn.conn.proc.alive) killTrees([turn.conn.proc.pid]);
+  }
+
   /**
    * Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. Codex leaves the turn's
    * commands running when it is interrupted, so they are ended one by one.
@@ -931,7 +946,7 @@ export class CodexAppServerRunner {
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
-    core.updateRunStatus(current.id, "running");
+    core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     let login = await this.opts.access.launch("codex-acp");
     const resumed = this.hasSession(input.thread.id);
@@ -945,7 +960,7 @@ export class CodexAppServerRunner {
           : isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined
         : undefined;
       const foreign = !(e instanceof StartedWorkError) && resumed && isForeignHistoryError(message);
-      if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e);
+      if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e, { started: e instanceof StartedWorkError });
       this.opts.logger.info(next ? (login.via === "hub" ? "Hub provider failed; starting over on new login" : "own Codex login refused; starting over on Helm Hub") : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
       if (next) login = next;
       this.dropSession(input.thread.id);
@@ -953,7 +968,7 @@ export class CodexAppServerRunner {
     try {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
-      throw await this.opts.access.explain("codex-acp", login, e);
+      throw await this.opts.access.explain("codex-acp", login, e, { started: e instanceof StartedWorkError });
     }
   }
 
@@ -991,8 +1006,7 @@ export class CodexAppServerRunner {
       fail,
       completed,
     };
-    const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
+    if (!stillRuns(core, input.run)) return cancelled();
     conn.turns.set(session.codexThreadId, turn);
     this.turnsByRun.set(input.run.id, turn);
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.

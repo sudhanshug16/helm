@@ -153,7 +153,7 @@ describe("SettingsView", () => {
   test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const pages: Record<string, string> = {
-      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "see and change its permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "AI accounts", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Write-only · never shown again", updates: "Check now",
+      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "see and change its permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "AI accounts", integrations: "Event connectors", skills: "New skill", harnesses: "ACP harnesses", secrets: "Write-only · never shown again", updates: "Check now",
     };
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "memory", "quiet", "permissions", "dictation", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {
@@ -171,12 +171,12 @@ describe("SettingsView", () => {
       {
         id: "run_00000000000000000000000001" as const, agentId: "agt_00000000000000000000000001" as const, threadId: "thr_00000000000000000000000001" as const,
         podId: "pod_00000000000000000000000001" as const, status: "completed" as const, model: "claude-opus-4-6",
-        inputTokens: 1200, outputTokens: 300, cachedTokens: 0, estimatedCostUsd: 0.42, startedAt: now, finishedAt: now,
+        epoch: 1, inputTokens: 1200, outputTokens: 300, cachedTokens: 0, estimatedCostUsd: 0.42, startedAt: now, finishedAt: now,
       },
       {
         id: "run_00000000000000000000000002" as const, agentId: "agt_00000000000000000000000001" as const, threadId: "thr_00000000000000000000000001" as const,
         podId: "pod_00000000000000000000000001" as const, status: "running" as const, model: "gpt-5.4",
-        inputTokens: 500, outputTokens: 100, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now,
+        epoch: 1, inputTokens: 500, outputTokens: 100, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now,
       },
     ];
     const prevRuns = initial.runs;

@@ -2,16 +2,15 @@
 namespace helm.install
 
 const IMAGE: str = "0123456789"
-const NEW: str = "Helm-Small_2.0.0_aarch64.dmg"
+const NEW: str = "Helm_2.0.0_aarch64.dmg"
 const HASH: str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
 
 priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 priv fn write(path: str, text: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.write_text(path, text) }
 
-/// Which of Helm's two apps one is.
-priv fn mark(app: str, small: bool) needs { std.sys.Fs } {
+priv fn make_bundle(app: str) needs { std.sys.Fs } {
     let _: Option<()> = try std.sys.Fs.make_dir_all("$app/Contents")
-    write("$app/Contents/Info.plist", if small { "<key>HelmSmallApp</key><true/>" } else { "<dict/>" })
+    write("$app/Contents/Info.plist", "<dict/>")
 }
 
 /// `how` names the step that goes wrong, or the way the server behaves. What was done is in `<dir>/steps`.
@@ -20,7 +19,7 @@ layer Pretend(dir: str, how: str): Tools needs { std.sys.Fs } {
         let p = program.split("/")
         let step = match p[p.len() - 1] {
             "hdiutil" => if args[1] == "-force" { "force" } else { args[0].clone() }
-            "codesign" => if args[0] == "-dv" { "who" } else { "codesign" }, "PlistBuddy" => "plist", "ditto" => "ditto", "xattr" => "xattr", "sysctl" => "sysctl", other => other.clone()
+            "codesign" => if args[0] == "-dv" { "who" } else { "codesign" }, "PlistBuddy" => if args[1].contains("LSMinimumSystemVersion") { "minos" } else { "plist" }, "sw_vers" => "sw_vers", "ditto" => "ditto", "xattr" => "xattr", "sysctl" => "sysctl", other => other.clone()
         }
         write("$dir/steps", "${read("$dir/steps")}$step ")
         if step == how { return Ran { code: 1, err: "tool: WARNING: use another one.\nit broke\n" } }
@@ -29,10 +28,12 @@ layer Pretend(dir: str, how: str): Tools needs { std.sys.Fs } {
                 let new = args[2].contains(".helm-update")
                 Ran { out: if how == "there" || (new && how != "other version") { "2.0.0\n" } else { "1.0.0\n" } }
             }
+            "minos" => Ran { out: "15.0\n" }
+            "sw_vers" => Ran { out: if how == "old macos" { "14.7.1\n" } else { "15.4\n" } }
             "who" => Ran { err: "Identifier=dev.helm.mac.test\nTeamIdentifier=${if how == "signed" { "ABCDE12345" } else { "not set" }}\n" }
             // An app of somebody else's, or nobody's.
             "codesign" => if how == "signed" && !args[3].contains("ABCDE12345") { Ran { code: 3, err: "no" } } else { Ran {} }
-            "ditto" => { let _: Option<()> = try std.sys.Fs.make_dir_all(args[1]); write("${args[1]}/version", "new"); mark(args[1], how != "other inside"); Ran {} }
+            "ditto" => { let _: Option<()> = try std.sys.Fs.make_dir_all(args[1]); write("${args[1]}/version", "new"); make_bundle(args[1]); Ran {} }
             "sysctl" => Ran { out: "boot-now\n" }
             "ps" => Ran { out: if how == "copying" { "ditto ${helm.lock.folder("$dir/Helm.app")}/x" } else { "/sbin/launchd\n" } }
             _ => Ran {}
@@ -76,7 +77,7 @@ priv fn update_in(dir: str, how: str) -> (str, str, str, u64) needs { std.sys.Fs
     let c = helm.Config { bundle: "dev.helm.mac.test", own: "$dir/own" }
     for d in ["$dir/own", "$dir/Helm.app"] { let _: Option<()> = try std.sys.Fs.make_dir_all(d) }
     write("$dir/Helm.app/version", "old")
-    mark("$dir/Helm.app", how != "other there")
+    make_bundle("$dir/Helm.app")
     let want = Want { repo: "example/helm", version: "2.0.0", target: "$dir/Helm.app" }
     if how == "held" || how == "dead" || how == "copying" || how == "rebooted" {
         let pid = if how == "held" || how == "rebooted" { std.sys.Process.pid().to_u64() } else { 999_999 }
@@ -98,7 +99,7 @@ priv fn update_in(dir: str, how: str) -> (str, str, str, u64) needs { std.sys.Fs
     out
 }
 
-const PUT: str = "attach sysctl plist ditto plist who codesign xattr detach"
+const PUT: str = "attach sysctl plist ditto plist minos sw_vers who codesign xattr detach"
 
 @target(os: "macos")
 test "a download that breaks off goes on, and the new app is in place" {
@@ -111,7 +112,7 @@ test "a download that breaks off goes on, and the new app is in place" {
 @target(os: "macos")
 test "what fails leaves the old app, and nothing beside it" {
     provide { std.sys.Host } {
-        for m in [("attach", "attach"), ("plist", "attach sysctl plist detach"), ("ditto", "attach sysctl plist ditto detach"), ("who", "attach sysctl plist ditto plist who detach"), ("codesign", "attach sysctl plist ditto plist who codesign detach")] {
+        for m in [("attach", "attach"), ("plist", "attach sysctl plist detach"), ("ditto", "attach sysctl plist ditto detach"), ("who", "attach sysctl plist ditto plist minos sw_vers who detach"), ("codesign", "attach sysctl plist ditto plist minos sw_vers who codesign detach")] {
             let (why, there, steps, left) = update(m.0)
             assert why.ends_with(": it broke")
             assert there == "old"
@@ -151,14 +152,18 @@ test "another version than the release says is never put in" {
 }
 
 @target(os: "macos")
-test "the Electron app never takes its place, nor the other way round" {
+test "a Mac below the new app's minimum macOS keeps what it has and says why" {
     provide { std.sys.Host } {
-        for (how, said, done) in [("other inside", "has Helm's other Mac app in it", "attach sysctl plist ditto detach"), ("other there", "other Mac app is in its place now", "attach sysctl plist detach")] {
-            let (why, there, steps, left) = update(how)
-            assert why.contains(said) && there == "old" && left == 0
-            assert steps == "get:0 get:0 get:9 $done"
-        }
+        let (why, there, steps, left) = update("old macos")
+        assert why == "Helm 2.0.0 requires macOS 15.0 or newer (this Mac has macOS 14.7.1)."
+        assert there == "old" && left == 0
+        assert steps == "get:0 get:0 get:9 attach sysctl plist ditto plist minos sw_vers detach"
     }
+    assert os_at_least("15.0", "15.0")
+    assert os_at_least("15.4.1", "15.0")
+    assert os_at_least("26.0", "15.0")
+    assert !os_at_least("14.7.1", "15.0")
+    assert !os_at_least("14.0", "15.0")
 }
 
 @target(os: "macos")

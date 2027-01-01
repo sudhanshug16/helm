@@ -5,7 +5,6 @@ import { applyEvent, type HelmState, type StreamingMessage } from "../store/useH
 import {
   formatToolDuration, LiveToolFeed, selectStreamSignal, streamBlocks, ThreadMessages, ToolCallRow, toolCallUnsettled,
 } from "../components/ThreadMessages";
-import { buildPointChatSnapshot } from "../lib/point-ask";
 import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -235,17 +234,5 @@ describe("ThreadMessages: live tool feed while streaming", () => {
     expect(formatToolDuration(72_000)).toBe("1m 12s");
     expect(formatToolDuration(2 * 3_600_000 + 5 * 60_000)).toBe("2h 5m");
     expect(formatToolDuration(Number.NaN)).toBe("");
-  });
-});
-
-describe("Point & Ask: live tool status", () => {
-  test("a running live tool call drives the popover status before any text streams", () => {
-    let state = receive({ ...initial, runs: [run("running")] }, tool(call("c1")));
-    const snapshot = buildPointChatSnapshot({ state, sessionId: "pt_1", threadId });
-    expect(snapshot).toMatchObject({ phase: "working", status: "Clicking…" });
-    state = receive(state, tool(call("c1", { status: "succeeded" })));
-    expect(buildPointChatSnapshot({ state, sessionId: "pt_1", threadId }).status).toBe("Thinking…");
-    state = receive(state, delta("Refunded."));
-    expect(buildPointChatSnapshot({ state, sessionId: "pt_1", threadId }).status).toBeUndefined();
   });
 });

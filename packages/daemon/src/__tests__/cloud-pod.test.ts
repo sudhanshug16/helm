@@ -67,8 +67,12 @@ test("what an agent installs at home comes before the image's own, in Claude's s
 });
 
 test("an agent in a pod is told what it has there, and to install what is missing; on another computer it isn't", async () => {
-  const pod = await startDaemon({ env: { HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD } }), laptop = await startDaemon({ env: {} });
+  expect(imageEnv.HELM_CLOUD_POD).toBe("1");
+  const pod = await startDaemon({ env: { HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD }, runTiming: { beatMs: 50, idleBeatMs: 50, silentMs: 500, gapMs: 400 } });
+  const laptop = await startDaemon({ env: {}, runTiming: { beatMs: 50, idleBeatMs: 50, silentMs: 500, gapMs: 400 } });
   cleanups.push(() => pod.stop(), () => laptop.stop());
+  await until(() => pod.daemon.core.listPods().computers.find((c) => c.podId === pod.daemon.core.podId)?.alwaysOn);
+  expect(laptop.daemon.core.listPods().computers.find((c) => c.podId === laptop.daemon.core.podId)?.alwaysOn).toBeUndefined();
   const [inPod, elsewhere] = [pod, laptop].map(({ daemon: { core, runtime, cli } }) => {
     (cli as unknown as { missing: unknown }).missing = { at: Date.now(), names: ["kubectl"] };
     const role = core.roles.list()[0]!;

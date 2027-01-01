@@ -1,10 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { HelmCore } from "@helm/core";
 import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, helmAgentTemplate } from "@helm/protocol";
-import { AutoCorrector } from "../events/auto-correct";
-import { EventBus } from "../events/bus";
-import { SecretStore } from "../secrets";
-import { silentLogger } from "../util/log";
 import { cleanupDirs, openStream, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -54,16 +49,9 @@ test("connector tools reject raw credentials, sanitize output, and trigger live 
   }
 });
 
-test("disabling or deleting built-in event connectors takes effect without restarting", async () => {
+test("disabling a built-in event connector takes effect without restarting", async () => {
   const t = await startDaemon();
   try {
-    const cron = t.daemon.cron.connector!;
-    t.daemon.cron.upsert({ name: "every-minute", schedule: "* * * * *" });
-    const at = new Date();
-    expect(await t.daemon.cron.tick(at)).toEqual(["every-minute"]);
-    await tool(t, "connector_delete", { id: cron.id });
-    expect(await t.daemon.cron.tick(new Date(at.getTime() + 60_000))).toEqual([]);
-
     const android = t.daemon.core.events.getConnectorByKind("android", "Android")!;
     await tool(t, "connector_upsert", { id: android.id, enabled: false });
     const response = await fetch(`${t.url}/api/events/android`, {
@@ -71,36 +59,11 @@ test("disabling or deleting built-in event connectors takes effect without resta
       headers: { authorization: `Bearer ${OWNER_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({
         type: "notification_received", notificationKey: "notification", packageName: "com.example",
-        appName: "Example", title: "Hello", text: "Test", canInlineReply: false, postedAt: at.toISOString(),
+        appName: "Example", title: "Hello", text: "Test", canInlineReply: false, postedAt: new Date().toISOString(),
       }),
     });
     expect(response.status).toBe(403);
-    expect(t.daemon.core.listEvents({ source: "android_notification" }).items).toEqual([]);
-  } finally {
-    await t.stop();
-  }
-});
-
-test("routing tools update and list rules, and event tools filter by status and source", async () => {
-  const t = await startDaemon();
-  try {
-    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
-    const { rule } = await tool(t, "routing_upsert", {
-      name: "Billing", source: "slack", matchPattern: "C123:**", targetRoleId: role.id,
-      action: "ignore", priority: 12,
-    });
-    await tool(t, "routing_upsert", { ...rule, name: "Ignore billing", priority: 35 });
-    const { rules } = await tool(t, "routing_list");
-    expect(rules[0]).toMatchObject({ id: rule.id, name: "Ignore billing", targetRoleName: role.name, priority: 35 });
-    const { event } = t.daemon.bus.ingest({
-      source: "slack", connectorId: t.daemon.slack.connector!.id,
-      dedupeKey: "routing-test", channelOrRepo: "C123", summary: "Billing note",
-    });
-    expect((await tool(t, "event_list", { status: "filtered", source: "slack", limit: 1 })).items)
-      .toEqual([expect.objectContaining({ id: event.id, summary: "Billing note" })]);
-    expect((await tool(t, "event_list", { status: "pending", source: "slack" })).items).toEqual([]);
-    await tool(t, "routing_delete", { id: rule.id });
-    expect((await tool(t, "routing_list")).rules.map((entry: { id: string }) => entry.id)).not.toContain(rule.id);
+    expect(t.daemon.core.runs.list().items).toEqual([]);
   } finally {
     await t.stop();
   }
@@ -141,10 +104,10 @@ test("MCP configuration tools reuse local registration and keep credentials refe
   }
 });
 
-test("tool and RPC report identical diagnostics for credentials, routing, connector and run failures", async () => {
+test("tool and RPC report identical diagnostics for credentials, connector and run failures", async () => {
   const t = await startDaemon({ seedMainAgent: false });
   try {
-    const { core, bus } = t.daemon;
+    const { core } = t.daemon;
     const { role } = core.upsertRole({ role: HELM_ROLE });
     const slack = t.daemon.slack.connector!;
     await tool(t, "connector_upsert", { id: slack.id, config: { botToken: "secret:missing-slack" } });
@@ -152,7 +115,6 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
     await tool(t, "mcp_server_upsert", {
       id: "billing", transport: "http", url: "https://billing.example/mcp", headers: { Authorization: "secret:missing-mcp" },
     });
-    const { event } = bus.ingest({ source: "slack", connectorId: slack.id, dedupeKey: "pending", channelOrRepo: "C123", summary: "Check billing" });
     const thread = core.ensureRoleMainThread(role.id);
     const run = core.startRun({ agentId: role.id, threadId: thread.id });
     core.updateRunStatus(run.id, "failed", { error: "Unknown model ID" });
@@ -165,63 +127,14 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
       expect.objectContaining({ kind: "missing_secret", target: `Agent ${role.name}` }),
       expect.objectContaining({ kind: "missing_secret", target: "MCP server billing" }),
       expect.objectContaining({ kind: "connector_unavailable", target: "Connector Slack", cause: expect.stringContaining("secret:missing-slack") }),
-      expect.objectContaining({ kind: "pending_event", target: event.id, cause: expect.stringContaining("No enabled rule") }),
       expect.objectContaining({ kind: "failed_run", target: run.id, message: "Unknown model ID", cause: expect.stringContaining("invalid") }),
-      expect.objectContaining({ kind: "missing_catch_all" }),
     ]));
-    const { rule } = await tool(t, "routing_upsert", {
-      name: "Billing", source: "slack", matchPattern: "C123:**", action: "wake_role", targetRoleId: role.id,
-    });
-    expect((await tool(t, "diagnostics")).issues).toContainEqual(expect.objectContaining({
-      kind: "pending_event", target: event.id, cause: `The rule "${rule.name}" matches this event now.`,
-    }));
   } finally {
     await t.stop();
   }
 });
 
-test("auto-correction reconnects eligible Slack only after the age and cooldown windows", async () => {
-  let now = Date.now();
-  const core = new HelmCore({ clock: () => new Date(now) });
-  const bus = new EventBus(core, silentLogger);
-  const secrets = new SecretStore(undefined, {});
-  const connector = bus.ensureConnector("slack", "Slack", { socketMode: true, appToken: "secret:app", botToken: "secret:bot" });
-  let reloads = 0;
-  const corrector = new AutoCorrector({
-    core, bus, secrets, logger: silentLogger,
-    isAnchor: () => true,
-    slackConnector: () => core.events.getConnector(connector.id),
-    reloadSlack: async () => { reloads++; },
-  });
-  try {
-    corrector.start();
-    await corrector.runCheck();
-
-    secrets.set("app", "valid-app");
-    now += 120_001;
-    await corrector.runCheck();
-    expect(reloads).toBe(0);
-    secrets.set("bot", "valid-bot");
-    core.setConnectorStatus(connector.id, "error");
-    now += 119_999;
-    await corrector.runCheck();
-    expect(reloads).toBe(0);
-    now += 1;
-    await corrector.runCheck();
-    expect(reloads).toBe(1);
-    now += 599_999;
-    await corrector.runCheck();
-    expect(reloads).toBe(1);
-    now += 1;
-    await corrector.runCheck();
-    expect(reloads).toBe(2);
-  } finally {
-    corrector.stop();
-    core.close();
-  }
-});
-
-test("a live agent configures Slack and routes a channel using only references from the secret card", async () => {
+test("a live agent connects Slack using only references from the secret card", async () => {
   let openedWith: string | null = null;
   let socket: SlackSocket | undefined;
   class SlackSocket {
@@ -254,13 +167,10 @@ test("a live agent configures Slack and routes a channel using only references f
     const slack = t.daemon.slack.connector!;
     t.llm.setScript([
       { toolCalls: [{ name: "helm_request_secret", input: {
-        title: "Set up Slack", reason: "Connect channel C123",
+        title: "Set up Slack", reason: "Connect the workspace",
         fields: [{ name: "app", label: "Slack app token", secretName: "slack-app" }],
       } }] },
       { toolCalls: [{ name: "helm_connector_upsert", input: { id: slack.id, config: { socketMode: true, appToken: "secret:slack-app" } } }] },
-      { toolCalls: [{ name: "helm_routing_upsert", input: {
-        name: "Ops", source: "slack", matchPattern: "C123:**", targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "create_task",
-      } }] },
       { text: "Slack setup saved." },
     ]);
     const { runId } = await t.rpc("run.dispatch", { agent: "helm", content: "Hook up Slack #ops" });
@@ -272,15 +182,6 @@ test("a live agent configures Slack and routes a channel using only references f
       status: "connected", config: { appToken: "secret:slack-app" },
     });
     expect(socket).toBeDefined();
-    socket?.receive({
-      type: "events_api", payload: {
-        type: "event_callback", event: { type: "message", channel: "C123", user: "U123", ts: "123", text: "Create a billing task" },
-      },
-    });
-    expect(t.daemon.core.listEvents({ source: "slack" }).items).toEqual([
-      expect.objectContaining({ status: "routed", routedRoleId: DEFAULT_MAIN_AGENT_ID }),
-    ]);
-    expect(t.daemon.core.listTasks({}).items.some((task) => task.title === "Create a billing task")).toBe(true);
     expect(JSON.stringify(t.llm.requests)).not.toContain(raw);
   } finally {
     stream.close();

@@ -33,10 +33,10 @@ interface RoleRow {
   deleted_at: string | null;
 }
 
-type StoredModelConfig = ModelConfig & Pick<AgentRole, "preferredPodId" | "podOverrides">;
+type StoredModelConfig = ModelConfig & Pick<AgentRole, "podOverrides">;
 
 const roleFromRow = (r: RoleRow): AgentRole => {
-  const { preferredPodId, podOverrides, ...modelConfig } = parseJson<StoredModelConfig>(
+  const { podOverrides, ...modelConfig } = parseJson<StoredModelConfig>(
     r.model_config_json, {} as StoredModelConfig,
   );
   return compact({
@@ -48,7 +48,6 @@ const roleFromRow = (r: RoleRow): AgentRole => {
     defaultDomain: r.default_domain as TaskDomain,
     systemInstructions: r.system_instructions,
     modelConfig,
-    preferredPodId,
     podOverrides,
     allowedTools: parseJson<string[]>(r.allowed_tools_json, []),
     allowedMcpServers: parseJson<string[]>(r.allowed_mcp_servers_json, []),
@@ -85,7 +84,7 @@ const roleFields = (role: AgentRoleTemplate) => ({
   kind: role.kind,
   default_domain: role.defaultDomain,
   system_instructions: role.systemInstructions,
-  model_config_json: toJson({ ...role.modelConfig, preferredPodId: role.preferredPodId, podOverrides: role.podOverrides }),
+  model_config_json: toJson({ ...role.modelConfig, podOverrides: role.podOverrides }),
   allowed_tools_json: toJson(role.allowedTools),
   allowed_mcp_servers_json: toJson(role.allowedMcpServers),
   auto_archive_side_chats: role.autoArchiveSideChats ? 1 : 0,

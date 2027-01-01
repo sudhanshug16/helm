@@ -68,7 +68,7 @@ if [ $bare = 0 ]; then
   mkdir "$app/Contents/Resources/bin"
   cp "$resources/bin/helmd" "$app/Contents/Resources/bin/helmd"
   rsync -a --exclude '*.map' "$resources/web" "$app/Contents/Resources/"
-  codesign "${hard[@]}" --entitlements "$desktop/assets/entitlements.mac.plist" "$app/Contents/Resources/bin/helmd"
+  codesign "${hard[@]}" --entitlements "$here/helmd.entitlements" "$app/Contents/Resources/bin/helmd"
 fi
 codesign "${hard[@]}" --entitlements "$here/Helm.entitlements" "$app"
 codesign --verify --deep --strict "$app"
@@ -78,9 +78,9 @@ rm -rf "$out/stage"
 echo "$out/$name.app"
 
 if [ $dmg = 1 ]; then
-  # The name updaters look for: desktopFiles in packages/daemon/src/updates/release-client.ts, `asset` in src/install.blood. Never
-  # `Helm_…`, which is the Electron app's for every updater, install.sh and the Hub's download page.
-  image=$out/Helm-Small_${version}_aarch64.dmg
+  # The name updaters, install.sh and the Hub's download page look for: `desktopFiles` in
+  # packages/daemon/src/updates/release-client.ts and `asset` in src/install.blood.
+  image=$out/Helm_${version}_aarch64.dmg
   mkdir "$out/stage"
   cp -c -R "$out/$name.app" "$out/stage/" 2>/dev/null || cp -R "$out/$name.app" "$out/stage/"
   ln -s /Applications "$out/stage/Applications"

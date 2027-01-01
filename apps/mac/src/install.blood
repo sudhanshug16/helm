@@ -68,8 +68,8 @@ pub struct Want {
     pub version: str = ""
     pub target: str = ""
 }
-/// This app's file, as `desktopFiles` in packages/daemon/src/updates/release-client.ts has it. `Helm_…` is the Electron app.
-pub fn asset(version: str) -> str { "Helm-Small_${version}_aarch64.dmg" }
+/// This app's file, as `desktopFiles` in packages/daemon/src/updates/release-client.ts has it.
+pub fn asset(version: str) -> str { "Helm_${version}_aarch64.dmg" }
 pub fn asset_for(version: str, arch: str) -> str {
     match std.os.target() {
         .Linux => if arch == "arm64" { "Helm_${version}_aarch64.AppImage" } else { "Helm_${version}_amd64.AppImage" }
@@ -390,11 +390,15 @@ priv fn unmount(mount: str) needs { Tools } {
 priv fn swap(c: helm.Config, want: Want, mount: str, lock: str) needs { helm.install.Needs } fails { Failed } {
     if helm.updates.is_at_least(version_of(want.target)?, want.version) { return }
     let new = "$lock/Helm.app"
-    // Somebody put the Electron app in meanwhile: that is what they want.
-    if !is_small(want.target) { fail Failed { why: "Helm's other Mac app is in its place now. Open Helm again." } }
     let _ = must("/usr/bin/ditto", ["$mount/${helm.lock.name(want.target)}", new.clone()], 600)?
-    if !is_small(new) { fail Failed { why: "The release's disk image has Helm's other Mac app in it." } }
     if version_of(new)? != want.version { fail Failed { why: "The release's disk image has another version of Helm in it." } }
+    let need = min_os(new)
+    if !need.is_empty() {
+        let have = current_os()
+        if !have.is_empty() && !os_at_least(have, need) {
+            fail Failed { why: "Helm ${want.version} requires macOS $need or newer (this Mac has macOS $have)." }
+        }
+    }
     let right = requirement(c, team_of(want.target)?)?
     let sign = Tools.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=$right", new.clone()], [], 600)
     if sign.code != 0 { fail Failed { why: "The signature of the new Helm isn't right: ${words(sign.err)}" } }
@@ -403,8 +407,25 @@ priv fn swap(c: helm.Config, want: Want, mount: str, lock: str) needs { helm.ins
     exchange(new, want.target, "$lock/${helm.lock.PREVIOUS}")?
 }
 
-/// Helm's two Mac apps have one id, one place and one signature. This one says what it is (packages/protocol/src/mac-app-node.ts).
-priv fn is_small(app: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$app/Contents/Info.plist") catch { _ => "" }).contains("HelmSmallApp") }
+priv fn min_os(app: str) -> str needs { Tools } {
+    let r = Tools.run("/usr/libexec/PlistBuddy", ["-c", "Print :LSMinimumSystemVersion", "$app/Contents/Info.plist"], [], 30)
+    if r.code == 0 { r.out.trim().clone() } else { "" }
+}
+priv fn current_os() -> str needs { Tools } {
+    let r = Tools.run("/usr/bin/sw_vers", ["-productVersion"], [], 30)
+    if r.code == 0 { r.out.trim().clone() } else { "" }
+}
+/// True when dotted numeric version `have` is at least `need` (e.g. `15.4` >= `15.0`, `14.7.1` < `15.0`).
+pub fn os_at_least(have: str, need: str) -> bool {
+    let (a, b) = (have.split("."), need.split("."))
+    let n = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let av = if i < a.len() { std.num.parse_u64(a[i]) ?? 0 } else { 0 }
+        let bv = if i < b.len() { std.num.parse_u64(b[i]) ?? 0 } else { 0 }
+        if av != bv { return av > bv }
+    }
+    true
+}
 priv fn version_of(app: str) -> str needs { Tools } fails { Failed } {
     must("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", "$app/Contents/Info.plist"], 30)?.trim().clone()
 }

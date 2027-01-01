@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useHelmApp } from "../lib/helm-app";
@@ -7,9 +7,7 @@ import { ClipsView } from "../views/ClipsView";
 import { PermissionsSettings } from "../views/PermissionsSettings";
 import { installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
-import { installMockElectron, mockShell, mockSystemPreferences } from "./mock-electron";
 
-installMockElectron();
 const { renderState } = storeHarness();
 
 test("ClipsView renders local-first Loom workspace cleanly", () => {
@@ -61,49 +59,5 @@ describe("Settings → Permissions", () => {
   test("without the app it says so", async () => {
     const { container } = await dom.mount(<PermissionsSettings />);
     expect(container.textContent).toContain("Helm app not connected");
-  });
-});
-
-describe("PermissionsManager on macOS", () => {
-  const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  let opened: string[], status: string, tests: number;
-  const make = async () => {
-    const { PermissionsManager } = await import("../../electron/permissions-manager");
-    return new PermissionsManager({ onSendTestNotification: () => { tests++; } });
-  };
-  beforeEach(() => {
-    opened = []; status = "not-determined"; tests = 0;
-    Object.defineProperty(process, "platform", { ...realPlatform, value: "darwin" });
-    mockSystemPreferences.getMediaAccessStatus = () => status;
-    mockSystemPreferences.isTrustedAccessibilityClient = () => false;
-    mockShell.openExternal = async (url) => { opened.push(url); };
-  });
-  afterEach(() => {
-    Object.defineProperty(process, "platform", realPlatform);
-    for (const key of Object.keys(mockSystemPreferences)) delete mockSystemPreferences[key];
-    delete mockShell.openExternal;
-  });
-
-  test("macOS is asked once for the microphone, and a refusal is passed on", async () => {
-    let asks = 0;
-    mockSystemPreferences.askForMediaAccess = async () => { asks++; await Bun.sleep(5); status = "denied"; return false; };
-    const manager = await make();
-    const [a, b] = await Promise.all([manager.requestOsPermission("microphone"), manager.requestOsPermission("microphone")]);
-    expect([a.microphone, b.microphone]).toEqual(["denied", "denied"]);
-    expect(asks).toBe(1);
-    expect(opened).toEqual([]);
-  });
-
-  test("macOS asks only once ever: after a refusal its settings open instead", async () => {
-    status = "denied";
-    mockSystemPreferences.askForMediaAccess = async () => { throw new Error("must not ask"); };
-    expect((await (await make()).requestOsPermission("camera")).camera).toBe("denied");
-    expect(opened).toEqual(["x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"]);
-  });
-
-  test("notifications are tried with a real one", async () => {
-    await (await make()).requestOsPermission("notifications");
-    expect(tests).toBe(1);
-    expect(opened).toEqual([]);
   });
 });

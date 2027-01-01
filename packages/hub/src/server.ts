@@ -9,6 +9,7 @@ import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
 import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
+import { RunKeepers } from "./run-keeper";
 import { adminRoutes } from "./routes/admin";
 import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import {
@@ -160,6 +161,8 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : MAX_SYNC_FILE_BYTES),
     blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
     activeTransfers: new Map(),
+    // As in helmd: a simulation shortens it.
+    runKeepers: new RunKeepers(store, undefined, env.HELM_RUN_TIMING ? (JSON.parse(env.HELM_RUN_TIMING) as { silentMs?: number }).silentMs : undefined),
     ensuringPods: new Map(),
     deletingAccounts: new Map(),
     sweepErrors: new Map(),

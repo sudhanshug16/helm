@@ -1,12 +1,9 @@
-import { getDesktopBridge } from "./desktop-bridge";
+import { NOBODY } from "@helm/protocol";
 import { normalizeDaemonUrl } from "./helm-client";
 
 /**
- * Shared pod config: `~/.helm/pods.json`, written by helmd (itself, paired
- * peers, the mesh token) and by Helm's app (pods it sees, with their tokens).
- * The app's hidden page reads / writes it through the Electron main process
- * (`electron/pods.ts`); in a browser or tests it falls back to localStorage,
- * which never stores tokens.
+ * Pod config stored in localStorage by Helm's web pages (without tokens; the
+ * Helm app and helmd manage `~/.helm/pods.json` directly on disk).
  */
 export interface SharedPod {
   podId?: string;
@@ -58,37 +55,13 @@ export function parsePodConfig(raw: unknown): SharedPodConfig {
   return config;
 }
 
-/** Overlay `extra` onto `base` (base wins on tokens / ids; extra fills gaps and adds pods). */
-function overlay(base: SharedPodConfig, extra: SharedPodConfig): SharedPodConfig {
-  const pods = base.pods.map((pod) => ({ ...pod }));
-  for (const pod of extra.pods) {
-    const existing = pods.find((item) => item.baseUrl === pod.baseUrl);
-    if (!existing) pods.push({ ...pod });
-    else {
-      existing.name ||= pod.name;
-      existing.podId ??= pod.podId;
-      existing.token ??= pod.token;
-    }
-  }
-  return { ...base, pods };
-}
-
 /** Synchronous best-effort read (localStorage only). */
 export function readCachedPodConfig(): SharedPodConfig {
   try { return parsePodConfig(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")); } catch { return emptyPodConfig(); /* storage may be disabled or corrupt */ }
 }
 
 export async function loadPodConfig(): Promise<SharedPodConfig> {
-  const local = readCachedPodConfig();
-  const bridge = getDesktopBridge();
-  if (!bridge) return local;
-  try {
-    const file = parsePodConfig(await bridge.pods.read());
-    // The file decides the tokens; localStorage only adds pods it never saw.
-    return overlay(file, { ...local, pods: local.pods.map(({ token: _token, ...pod }) => pod) });
-  } catch {
-    return local;
-  }
+  return readCachedPodConfig();
 }
 
 export async function savePodConfig(config: SharedPodConfig): Promise<void> {
@@ -96,7 +69,6 @@ export async function savePodConfig(config: SharedPodConfig): Promise<void> {
     const { meshToken: _mesh, ...rest } = config;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...rest, pods: rest.pods.map(({ token: _token, ...pod }) => pod) }));
   } catch { /* storage may be disabled */ }
-  await getDesktopBridge()?.pods.write(JSON.stringify(config));
 }
 
 export function isLoopbackUrl(url: string): boolean {
@@ -186,7 +158,7 @@ export function activePodName(state: { pods: { id: string; name: string }[]; con
 export interface PodMachineLabel {
   /** `"this machine"` for this computer's local pod, otherwise the pod's display name (or short id). */
   label: string;
-  /** Detailed hover text (e.g. `This machine (sudhanshu-mba.local)` or `cloud-pod (pod_01...)`). */
+  /** Detailed hover text (e.g. `This machine (studio.local)` or `cloud-pod (pod_01...)`). */
   title: string;
   isLocal: boolean;
 }
@@ -208,9 +180,15 @@ export function localPodId(state: Pick<PodLabelState, "origin" | "connectedPodId
   return undefined;
 }
 
+/** The computer's name where it stands alone, in a list or on a button. */
+export function computerName(podId: string, state: PodLabelState): string {
+  const { label, isLocal } = podMachineLabel(podId, state)!;
+  return isLocal ? "This machine" : label;
+}
+
 /** Resolve any `podId` to its quiet machine label (`"this machine"` for the local computer, else pod name). */
 export function podMachineLabel(podId: string | undefined, state: PodLabelState): PodMachineLabel | undefined {
-  if (!podId) return undefined;
+  if (!podId || podId === NOBODY) return undefined;
   const rawName = (
     state.pods.find((item) => item.id === podId)?.name
     ?? state.podNames?.[podId]

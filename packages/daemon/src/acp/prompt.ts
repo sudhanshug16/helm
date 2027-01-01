@@ -132,6 +132,8 @@ export interface PromptInput {
   history: PromptMessage[];
   role: Pick<AgentRole, "id">;
   thread: Pick<Thread, "id">;
+  /** Last line of the prompt: how to go on with a run that began elsewhere or before a restart. */
+  goOn?: string;
   /** Something Helm has to say about this turn only, which a resumed session has to hear too. */
   notice?: string;
 }
@@ -184,7 +186,8 @@ export function promptTurn(
   }
   if (input.notice) lines.push(`[system] ${input.notice}`);
   lines.push(...msgs.map(fmt));
-  if (!msgs.length) {
+  if (input.goOn) lines.push(input.goOn);
+  else if (!msgs.length) {
     lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
   }
   return { lines, messages: msgs };

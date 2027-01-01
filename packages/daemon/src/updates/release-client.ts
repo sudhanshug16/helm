@@ -29,12 +29,11 @@ export function daemonAsset(release: Release, platform: string): ReleaseAsset | 
   return release.assets.get(`helmd-${release.version}-${suffix}`);
 }
 
-/** Which app is installed. `small`: the Mac app without Electron (apps/mac), which only updates to itself. */
-export type DesktopKind = "app" | "small" | "appimage" | "deb" | "windows";
+/** Which app is installed. */
+export type DesktopKind = "app" | "appimage" | "deb" | "windows";
 /** The files of the apps that can update themselves, as `<name>_<version>_<rest>`. A .deb is apt's. */
 const desktopFiles: Record<string, Partial<Record<DesktopKind, readonly [name: string, rest: string]>>> = {
-  "darwin-arm64": { app: ["Helm", "aarch64.dmg"], small: ["Helm-Small", "aarch64.dmg"] },
-  "darwin-x64": { app: ["Helm", "x64.dmg"] },
+  "darwin-arm64": { app: ["Helm", "aarch64.dmg"] },
   "linux-x64": { appimage: ["Helm", "amd64.AppImage"] },
   "linux-arm64": { appimage: ["Helm", "aarch64.AppImage"] },
   "win32-x64": { windows: ["Helm", "x64.zip"] },
@@ -43,11 +42,10 @@ export function desktopAsset(release: Release, platform: string, kind: DesktopKi
   const file = desktopFiles[platform]?.[kind];
   return file && release.assets.get(`${file[0]}_${release.version}_${file[1]}`);
 }
-/** For the apps themselves. The small one goes by a platform of its own, `darwin-arm64-small`, so that neither takes the other's file. */
 export function desktopCommandAssets(release: Release) {
   return Object.entries(desktopFiles).flatMap(([platform, kinds]) => (Object.keys(kinds) as DesktopKind[]).flatMap((kind) => {
     const asset = desktopAsset(release, platform, kind);
-    return asset ? [{ platform: kind === "small" ? `${platform}-small` : platform, name: asset.name, url: asset.url }] : [];
+    return asset ? [{ platform, name: asset.name, url: asset.url }] : [];
   }));
 }
 

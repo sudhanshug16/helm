@@ -43,14 +43,12 @@ test("selects the exact versioned assets published by the release workflow", asy
   expect(desktopCommandAssets(release).map((asset) => asset.name)).not.toContain(assetNames[6]!);
 });
 
-test("the small Mac app and the other one never get each other's file, also when one of them is missing", () => {
-  const names = ["Helm-Small_1.0.0_aarch64.dmg", "Helm_1.0.0_aarch64.dmg"];
+test("selects Helm_<version>_aarch64.dmg for macOS and never treats a second DMG name as macOS", () => {
   const made = (...some: string[]) => ({ repo: REPO, version: "1.0.0", tag: "v1.0.0", url: "", stable: true, assets: new Map(some.map((name) => [name, { name, url: name }])) });
-  const pick = (release: ReturnType<typeof made>) => (["app", "small"] as const).map((kind) => desktopAsset(release, "darwin-arm64", kind)?.name);
-  expect(pick(made(...names))).toEqual(["Helm_1.0.0_aarch64.dmg", "Helm-Small_1.0.0_aarch64.dmg"]);
-  expect(pick(made(names[1]!))).toEqual(["Helm_1.0.0_aarch64.dmg", undefined]);
-  expect(pick(made(names[0]!))).toEqual([undefined, "Helm-Small_1.0.0_aarch64.dmg"]);
-  expect(desktopCommandAssets(made(...names)).map(({ platform, name }) => [platform, name])).toEqual([["darwin-arm64", names[1]!], ["darwin-arm64-small", names[0]!]]);
+  expect(desktopAsset(made("Helm_1.0.0_aarch64.dmg"), "darwin-arm64", "app")?.name).toBe("Helm_1.0.0_aarch64.dmg");
+  expect(desktopAsset(made("Helm_1.0.0_amd64.AppImage"), "darwin-arm64", "app")).toBeUndefined();
+  expect(desktopCommandAssets(made("Helm_1.0.0_aarch64.dmg", "Helm_1.0.0_amd64.AppImage")).map(({ platform, name }) => [platform, name]))
+    .toEqual([["darwin-arm64", "Helm_1.0.0_aarch64.dmg"], ["linux-x64", "Helm_1.0.0_amd64.AppImage"]]);
 });
 
 test("uses ETag, supports target tags, and only sends bearer authentication to the API", async () => {

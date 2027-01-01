@@ -223,7 +223,7 @@ test("an interrupted reply names what was stopped; a waiting message stands belo
   await Bun.sleep(2);
   say("go on");
   await Bun.sleep(2);
-  const base = { agentId: newId("agent"), threadId, podId: newId("pod"), model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
+  const base = { agentId: newId("agent"), threadId, podId: newId("pod"), epoch: 1, model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
   const going: AgentRun = { ...base, id: newId("run"), status: "running", startedAt: new Date().toISOString() };
   await Bun.sleep(2);
   const waits = say("how long will it take?");
@@ -265,7 +265,7 @@ test("no waits-for row when a background command does not hold the message up; C
   const ownerWaits = say("owner", "how much is left?");
   await Bun.sleep(2);
   const systemWaits = say("system", "background note");
-  const base = { agentId: newId("agent"), threadId, podId: newId("pod"), model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
+  const base = { agentId: newId("agent"), threadId, podId: newId("pod"), epoch: 1, model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
   const going: AgentRun = { ...base, id: newId("run"), status: "running", startedAt: new Date().toISOString() };
   const queued: AgentRun = { ...base, id: newId("run"), status: "queued", waiting: [ownerWaits.id] };
   const claudeBg: ToolCall = {
@@ -302,7 +302,7 @@ test("no waits-for row when a background command does not hold the message up; C
 test("a reply in two parts, with a question between them, says only under the last part that it was stopped", async () => {
   const { core } = daemon.daemon;
   const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
-  const run: AgentRun = { id: newId("run"), agentId: newId("agent"), threadId, podId: newId("pod"), model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, status: "cancelled" };
+  const run: AgentRun = { id: newId("run"), agentId: newId("agent"), threadId, podId: newId("pod"), epoch: 1, model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, status: "cancelled" };
   for (const [authorType, content] of [["owner", "download it"], ["agent", "Download started."], ["owner", "how much is left?"], ["agent", "Half of it."]] as const) {
     await Bun.sleep(2);
     core.replyToThread(threadId, { content, authorType, authorId: authorType, ...(authorType === "agent" && { runId: run.id }) });

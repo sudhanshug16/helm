@@ -1,9 +1,9 @@
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, Laptop, ListTodo, MessageSquare, Play, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import {
-  cutShortNotes, formatToolCall, HANDOFF_RESULT_AUTHOR_ID, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
+  cutShortNotes, formatToolCall, HANDOFF_RESULT_AUTHOR_ID, isTerminalRunStatus, lastOutputLine, nonZeroExit, runMovedText, runningCommands, waitingMessages,
   type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -19,8 +19,9 @@ import {
   type ComposerQuote,
   type MessageCitation,
 } from "../lib/composer-quotes";
-import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
+import { dateTime, formatScheduleTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { podMachineLabel, type PodMachineLabel } from "../lib/pod-config";
+import { freshMove } from "../lib/run-place";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { parsePointContext } from "../lib/point-context";
 import {
@@ -149,6 +150,13 @@ function ToolElapsed({ call }: { call: ToolCall }) {
   return label ? <span data-tool-elapsed className="shrink-0 text-2xs text-fg-3 tnum">{label}</span> : null;
 }
 
+/** The one line that says that a turn changed computers. */
+function RunMovedRow({ from, to, back }: { from: string; to: string; back: boolean }) {
+  const before = usePodMachineLabel(from), after = usePodMachineLabel(to);
+  return <p data-run-moved title={`${before?.title} → ${after?.title}`} className="flex min-w-0 items-start gap-1.5 text-xs text-fg-3">
+    <Laptop size={12} className="mt-0.5 shrink-0" /><span className="min-w-0">{runMovedText({ from: before?.label, to: after?.label, back })}</span></p>;
+}
+
 /** Called when a disclosure in the transcript was opened, filled or closed, so following the newest reply does not move what is being read. */
 const TranscriptResized = createContext<(open: boolean) => void>(() => {});
 const useResized = (open: boolean, ...changes: unknown[]) => {
@@ -274,7 +282,8 @@ function ToolCallInspector({ call, source }: { call: ToolCall; source?: ToolCall
   useResized(true, !!whole, loadError);
   return <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
     <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolOutcome(call).label || toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
-    {!whole && (loadError
+    {/* A live call has no message to load them from yet: its pod sends large values only with the finished reply. */}
+    {!whole && (!source ? <p data-tool-details="later" className="font-sans text-fg-3 select-none">The details come with the finished reply.</p> : loadError
       ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
         <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
         <button type="button" className="btn h-6 shrink-0 px-2 text-2xs" onClick={retry}><RotateCcw size={11} /> Retry</button>
@@ -406,12 +415,15 @@ export function ToolCallsGroup({ calls, sources, between = false, flush = false,
 
 export type TranscriptItem =
   | { kind: "message"; message: ThreadMessage }
-  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] };
+  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] }
+  /** The turn went on on another computer here. */
+  | { kind: "moved"; key: string; from: string; to: string; back: boolean; createdAt: string };
 
 /**
  * Split a sorted message list into conversational messages and grouped tool-call rows placed
  * chronologically BEFORE the response they produced. Consecutive tool-only messages merge cleanly
  * with the following message's pre-response tools so tool traffic never breaks up the conversation.
+ * What a turn did on one computer stays apart from what it did on the next one.
  */
 export function groupTranscriptItems(messages: readonly ThreadMessage[]): TranscriptItem[] {
   const out: TranscriptItem[] = [];
@@ -428,7 +440,14 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
     }
     out.push({ kind: "tools", key, anchorIds: anchorId ? [anchorId] : [], calls: [...calls], sources });
   };
+  /** The computers each run was on, the present one last. */
+  const podsOfRun = new Map<string, string[]>();
   for (const message of messages) {
+    if (message.authorType === "agent" && message.runId && message.podId) {
+      const pods = podsOfRun.get(message.runId) ?? [], from = pods.at(-1), to: string = message.podId;
+      if (from && from !== to) out.push({ kind: "moved", key: `moved:${message.id}`, from, to, back: pods.includes(to), createdAt: message.createdAt });
+      if (from !== to) podsOfRun.set(message.runId, [...pods, to]);
+    }
     const toolOnly = !message.content.trim() && message.attachments.length === 0 && message.toolCalls.length > 0;
     if (toolOnly) {
       pushTools(message.id, message, message.id);
@@ -1013,6 +1032,33 @@ export function FailedRunBanner({ run }: { run: AgentRun }) {
   </div>;
 }
 
+/** Quiet notice + Run now when the thread's most recent turn was missed (`skipped` with a reason). */
+export function MissedRunBanner({ run }: { run: AgentRun }) {
+  const { retryThread, callSystem, notify } = useHelmStore(useShallow((state) => ({
+    retryThread: state.retryThread, callSystem: state.callSystem, notify: state.notify,
+  })));
+  const action = useAction();
+  const when = run.dueAt ? formatScheduleTime(run.dueAt) : run.finishedAt ? dateTime(run.finishedAt) : undefined;
+  const runNow = () => void action.run(async () => {
+    if (run.triggerId) {
+      await callSystem("triggers.runNow", { id: run.triggerId });
+      notify("Started the schedule");
+    } else {
+      await retryThread(run.threadId);
+    }
+  });
+  return <div role="status" data-missed-run={run.id} className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)] bg-warn-soft px-4 py-3 shadow-card">
+    <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
+    <div className="min-w-0 flex-1">
+      <p className="text-sm font-semibold text-fg">Turn missed</p>
+      <p className="mt-0.5 text-sm whitespace-pre-wrap text-fg-2 selectable">{run.error?.trim()}</p>
+      {when && <p className="mt-1 text-2xs text-fg-3 tnum">{when}</p>}
+    </div>
+    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={runNow}>
+      {action.busy ? <Spinner size={11} /> : <Play size={11} />} Run now</button>
+  </div>;
+}
+
 /** Everything the transcript needs, selected so unrelated frames (other threads' deltas, sync progress) don't re-render it. */
 export function selectThreadView(threadId?: ThreadId) {
   return (state: HelmState) => {
@@ -1026,6 +1072,7 @@ export function selectThreadView(threadId?: ThreadId) {
       pendingIds: Object.keys(state.streaming).filter((id) => state.streaming[id]!.threadId === threadId).join("\n"),
       hasOlder: !!threadId && !!state.messageCursors[threadId],
       failedRun: run?.status === "failed" ? run : undefined,
+      missedRun: run?.status === "skipped" && run.error?.trim() ? run : undefined,
       loadOlder: state.loadOlderMessages,
     };
   };
@@ -1348,7 +1395,7 @@ export function ThreadMessages({
     t3Watches: s.t3Watches,
   })));
   const streamed = useHelmStore(selectStreamSignal(threadId));
-  const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun } = view;
+  const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun, missedRun } = view;
   const pending = useMemo(() => view.pendingIds ? view.pendingIds.split("\n") : [], [view.pendingIds]);
   const timeline = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -1362,7 +1409,7 @@ export function ThreadMessages({
     // Never under a pointer that selects, or away from what is selected. It follows again with the next words after that.
     if (Date.now() < pressed.current + SELECTION_MULTI_CLICK_INTERVAL_MS || selectedIn(node)) setAtBottom(node.scrollHeight - node.scrollTop - node.clientHeight < 80);
     else { node.scrollTop = node.scrollHeight; setAtBottom(true); }
-  }, [threadId, messagesForThread, streamed, failedRun]);
+  }, [threadId, messagesForThread, streamed, failedRun, missedRun]);
   useEffect(() => {
     const node = timeline.current;
     if (!node) return;
@@ -1383,6 +1430,7 @@ export function ThreadMessages({
   const timelineItems = useMemo(() => groupTranscriptItems(items), [items]);
   const visibleTimelineItems = useMemo(() => {
     return timelineItems.filter((entry) => {
+      if (entry.kind === "moved") return true;
       if (entry.kind === "message" && !developerMode && isT3CodeEvent(entry.message) && !isHandoffResult(entry.message)) {
         return false;
       }
@@ -1403,7 +1451,7 @@ export function ThreadMessages({
     const out: ChronologicalEntry[] = visibleTimelineItems.map((entry, idx) => ({
       kind: "timeline",
       entry,
-      createdAt: entry.kind === "message" ? entry.message.createdAt : (entry.sources[0]?.createdAt ?? ""),
+      createdAt: entry.kind === "message" ? entry.message.createdAt : entry.kind === "moved" ? entry.createdAt : (entry.sources[0]?.createdAt ?? ""),
       order: idx,
     }));
     if (!threadId) return out;
@@ -1467,12 +1515,16 @@ export function ThreadMessages({
     }
     return new Map([...byRun.values()].flatMap((entry) => entry.last ? [[entry.last, entry.tools] as const] : []));
   }, [items]);
+  const movedRuns = useHelmStore((state) => state.movedRuns);
+  const moved = useMemo(() => allRuns.flatMap((run) => run.threadId === threadId ? freshMove(run, items, movedRuns) ?? [] : [])[0],
+    [allRuns, threadId, items, movedRuns]);
   /** What to say under turns that were cut short, by the id of their last message. */
   const cutShort = useMemo(() => cutShortNotes(items, allRuns), [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
   const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
-  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
+  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure or miss.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
+  const showMissed = missedRun && !items.some((message) => message.createdAt > (missedRun.finishedAt ?? missedRun.dueAt ?? missedRun.startedAt ?? ""));
 
   const loadOlder = () => {
     if (!threadId) return;
@@ -1515,6 +1567,7 @@ export function ThreadMessages({
       return <SettledT3Row key={`t3:${item.watch.id}`} watch={item.watch} timestamp={item.createdAt} />;
     }
     const { entry } = item;
+    if (entry.kind === "moved") return <RunMovedRow key={entry.key} from={entry.from} to={entry.to} back={entry.back} />;
     if (entry.kind === "tools") {
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
@@ -1546,13 +1599,15 @@ export function ThreadMessages({
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
-    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
+    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && !showMissed && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
       Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
+    {moved && <RunMovedRow {...moved} />}
     {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}
     {waitingRows.length > 0 && <div data-waiting-messages className="mt-3 flex min-w-0 flex-col gap-3">{waitingRows}</div>}
     {waitingRows.length > 0 && going && <WaitingNote run={going} />}
     {showFailure && <FailedRunBanner run={failedRun} />}
+    {showMissed && <MissedRunBanner run={missedRun} />}
   </div>;
 
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">

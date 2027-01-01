@@ -1,6 +1,6 @@
 import type {
   HubNPlusOneWarning, IssueAttachment, IssueKind, IssueReportInput, IssueSeverity, AutomationLogEntry, AutomationRunRecord, AutomationRunTelemetry,
-  AutomationSource, AutomationSummary, AutomationTrigger, AutomationUiActionDef, AutomationUiColumnKind, AutomationUiField, AutomationUiTone,
+  AutomationSource, AutomationSummary, AutomationUiActionDef, AutomationUiColumnKind, AutomationUiField, AutomationUiTone,
 } from "@helm/protocol";
 import { slugify } from "@helm/protocol";
 import type { Tone } from "../components/ui";
@@ -318,12 +318,6 @@ export function filterAutomations(items: readonly AutomationSummary[], filter: A
     .sort((a, b) => Number(b.manifest.enabled) - Number(a.manifest.enabled) || a.manifest.name.localeCompare(b.manifest.name));
 }
 
-export function triggerLabel(trigger: AutomationTrigger): string {
-  if (trigger.kind === "manual") return "Manual";
-  if (trigger.kind === "webhook") return `Webhook · ${trigger.topicPattern}`;
-  return `Cron · ${trigger.expression}${trigger.timezone ? ` (${trigger.timezone})` : ""}`;
-}
-
 /** Lowercase slug usable as an automation id (2–64 chars). */
 export function slugifyAutomationId(name: string): string {
   const slug = slugify(name, 64, "");
@@ -557,19 +551,19 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
   },
   {
     id: "webhook-alert", name: "Webhook alert",
-    description: "Runs headless when a Hub webhook topic matches, enriches the event, and posts an alert.",
+    description: "Enriches an incoming event and posts an alert. Attach it to a Schedule to run automatically.",
     build: (id, name) => ({
-      manifest: { ...manifestBase(id, name), description: "Alert on matching webhook events.", kind: "headless",
-        triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*" }], requiredMcps: ["backend", "slack"] },
+      manifest: { ...manifestBase(id, name), description: "Alert on matching events.", kind: "headless",
+        triggers: [{ kind: "manual" }], requiredMcps: ["backend", "slack"] },
       code: WEBHOOK_CODE,
     }),
   },
   {
     id: "scheduled-report", name: "Scheduled report",
-    description: "Runs on a cron schedule, aggregates one query, and posts a summary.",
+    description: "Aggregates one query and posts a summary. Attach it to a Schedule to run on a cadence.",
     build: (id, name) => ({
       manifest: { ...manifestBase(id, name), description: "Daily summary report.", kind: "headless",
-        triggers: [{ kind: "cron", expression: "0 9 * * 1-5" }, { kind: "manual" }], requiredMcps: ["backend", "slack"] },
+        triggers: [{ kind: "manual" }], requiredMcps: ["backend", "slack"] },
       code: SCHEDULED_CODE,
     }),
   },

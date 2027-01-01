@@ -37,15 +37,6 @@ export class AutomationMcpToolError extends Error {
   }
 }
 
-export interface AutomationNotification {
-  automationId: string;
-  automationName: string;
-  runId: string;
-  title: string;
-  body?: string;
-  tone?: "neutral" | "accent" | "ok" | "warn" | "danger";
-}
-
 export interface AutomationRunnerHubHooks {
   userId(): string | undefined;
   deviceId(): string;
@@ -63,15 +54,13 @@ export interface AutomationRunnerDeps {
   /** This pod's name, used to say where a required MCP server is missing. */
   podName?: string;
   logger?: Logger;
-  notify?: (n: AutomationNotification) => void;
-  emit?: (topic: string, payload: Record<string, unknown>, source: { automationId: string; runId: string }) => void;
   hub?: AutomationRunnerHubHooks;
 }
 
 export interface AutomationTriggerInput {
   kind: AutomationTriggerKind;
   eventId?: string;
-  /** Webhook / cron payload exposed as `ctx.event`. */
+  /** What happened, exposed as `ctx.event`. */
   event?: Record<string, unknown>;
 }
 
@@ -223,22 +212,6 @@ export class AutomationRunner {
     const source = this.deps.store.require(id);
     const { record } = await this.execute(source, { trigger: opts.trigger ?? { kind: "manual" }, input: opts.input, entry: "run", allowServer: opts.allowServer });
     return record;
-  }
-
-  /** Same as `run` for an already-loaded source. */
-  async runSource(source: AutomationSource, opts: { trigger: AutomationTriggerInput; input?: Record<string, unknown> }): Promise<AutomationRunRecord> {
-    return (await this.execute(source, { ...opts, entry: "run" })).record;
-  }
-
-  /**
-   * Cron path. A missing required MCP server fails every tick the same way, so it is recorded once: while the
-   * newest stored run already gives this exact reason, the tick is skipped and returns undefined. The state is
-   * read from history, so it survives restarts and clears itself once the servers are registered.
-   */
-  async runScheduled(source: AutomationSource, opts: { trigger: AutomationTriggerInput }): Promise<AutomationRunRecord | undefined> {
-    const blocked = this.missingServersError(source.manifest);
-    if (blocked && this.deps.core.automationRuns.list({ automationId: source.manifest.id, limit: 1 })[0]?.error === blocked) return undefined;
-    return this.runSource(source, opts);
   }
 
   /** Why this automation cannot run on this pod, or undefined when every required server is registered. Sorted, so the text only depends on the set. */
@@ -471,21 +444,11 @@ export class AutomationRunner {
         delete: async (key: string) => kv.delete(manifest.id, key),
         list: async (prefix?: string) => kv.list(manifest.id, prefix),
       }),
-      notify: async (msg: string | { title: string; body?: string; tone?: AutomationNotification["tone"] }) => {
+      /** Only in the run's log: whoever runs it tells the owner. */
+      notify: async (msg: string | { title: string; body?: string }) => {
         const n = typeof msg === "string" ? { title: msg } : msg;
         if (!n?.title) throw new TypeError("ctx.notify needs a title");
-        log("info", `notify: ${n.title}`);
-        this.deps.notify?.({
-          automationId: manifest.id, automationName: manifest.name, runId,
-          title: String(n.title).slice(0, 200),
-          ...(n.body ? { body: String(n.body).slice(0, 2_000) } : {}),
-          ...(n.tone ? { tone: n.tone } : {}),
-        });
-      },
-      emit: async (topic: string, payload: Record<string, unknown> = {}) => {
-        if (typeof topic !== "string" || !topic.trim()) throw new TypeError("ctx.emit needs a topic");
-        log("debug", `emit: ${topic}`);
-        this.deps.emit?.(topic.trim(), (jsonSafe(payload) ?? {}) as Record<string, unknown>, { automationId: manifest.id, runId });
+        log("info", `notify: ${n.title}${n.body ? `: ${n.body}` : ""}`);
       },
       log: logFn,
     });

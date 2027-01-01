@@ -103,8 +103,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       const chars = p.toolPreviewChars;
       return { message: chars === undefined ? message : mapToolCalls(message, (call) => previewToolCall(call, chars)) };
     },
-    "threads.send": async (p, ctx) =>
-      core.sendToThread(p.threadId, {
+    "threads.send": async (p, ctx) => {
+      if (p.timezone) core.noteTimezone(p.timezone);
+      return core.sendToThread(p.threadId, {
         ...(p.messageId && { id: p.messageId }),
         content: p.content,
         attachments: p.attachments,
@@ -114,7 +115,9 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
         wake: p.wake,
         targetPodId: p.targetPodId,
         ...(p.delivery ? { delivery: p.delivery } : {}),
-      }),
+        fromPhone: p.from === "phone",
+      });
+    },
     "threads.search": async (p) => core.searchThreads(p),
     "threads.markRead": async (p) => {
       core.markThreadRead(p.threadId);
@@ -125,6 +128,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ok: true as const };
     },
     "threads.unarchive": async (p) => ({ thread: core.unarchiveThread(p.threadId) }),
+    "threads.setPod": async (p) => ({ thread: core.setThreadPod(p.threadId, p.podId, p.only) }),
     "threads.linkTask": async (p) => {
       const { thread, task } = core.linkThreadToTask(p.threadId, p.taskId);
       return task ? { thread, task } : { thread };
@@ -145,6 +149,8 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "agents.upsert": async (p) => core.upsertRole(p),
     "runs.list": async (p) => core.listRuns(p),
     "runs.cancel": async (p) => ({ run: core.cancelRun(p.runId) }),
+    "runPlacement.get": async () => ({ placement: core.getRunPlacement() }),
+    "runPlacement.set": async (p) => ({ placement: core.setRunPlacement(p.placement) }),
 
     "quietTime.get": async () => ({ config: core.getQuietTime() }),
     "quietTime.set": async (p) => ({ config: core.setQuietTime(p.config) }),
@@ -175,13 +181,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     }),
     "memory.matters.archive": async (p) => ({ matter: core.matters.archive(p) }),
 
-    "events.list": async (p) => core.listEvents(p),
-    "routing.rules.list": async () => core.listRoutingRules(),
-    "routing.rules.upsert": async (p) => core.upsertRoutingRule(p),
-    "routing.rules.delete": async (p) => {
-      core.deleteRoutingRule(p.id);
-      return { ok: true as const };
-    },
     "connectors.list": async () => core.listConnectors(),
     "connectors.upsert": async (p) => core.upsertConnector(p),
 

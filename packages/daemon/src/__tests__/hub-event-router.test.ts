@@ -1,23 +1,30 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_MAIN_AGENT_ID, HUB_EVENT_HANDLERS, newId, type HubQueuedEvent, type HubWebhookId } from "@helm/protocol";
-import { HubClient, HUB_LAST_EVENT_SEQ_KEY } from "../hub/client";
-import { HubEventRouter } from "../hub/event-router";
+import { DEFAULT_MAIN_AGENT_ID, NOBODY, SLACK_TRIGGER_ID, type TriggerId, type When } from "@helm/protocol";
+import { TokenBucket } from "../hub/client";
 import { hmacSha256Hex } from "../util/crypto";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 import { makeMember, startHub } from "./hub-helper";
 
 afterAll(cleanupDirs);
 
-const WEBHOOK = newId("hubWebhook") as HubWebhookId;
+const TIMING = { beatMs: 100, idleBeatMs: 100, silentMs: 900, gapMs: 1_500 };
 
-async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string, config: { syncData?: boolean } = {}) {
+async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string, config: { syncData?: boolean; maxEventsPerMinute?: number; maxEventsPerBatch?: number } = {}) {
   t.daemon.secrets.set("hub_api_key", apiKey);
   const status = await t.rpc("hub.configure", {
     config: { url: hubUrl, apiKeyRef: "secret:hub_api_key", enabled: true, ...config },
   });
   expect(status.connected).toBe(true);
+  await until(() => t.daemon.desk.decides().then((who) => who === "hub"));
+}
+
+async function meetAtHub(...pods: TestDaemon[]) {
+  await until(() => pods.every((p) => {
+    const online = new Set(p.daemon.core.listPods().computers.filter((c) => c.online).map((c) => c.podId));
+    return pods.every((other) => online.has(other.daemon.core.podId));
+  }));
 }
 
 describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
@@ -25,6 +32,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     const h = await startHub("member@example.com");
     const t = await startDaemon({
       script: [{ text: "Handled Hub event." }],
+      runTiming: TIMING,
       config: { slack: { botUserId: "UHELMBOT", ownerUserId: "UOWNER" } },
     });
 
@@ -94,7 +102,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         watchEnabled: true,
       });
 
-      // Also link a second chat to the whole webhook AND add a create_task routing rule for EventBus.
+      // Also link a second chat to the whole webhook, and one trigger for what it takes in.
       const allChat = core.createThread({
         roleId: DEFAULT_MAIN_AGENT_ID,
         kind: "side_chat",
@@ -106,16 +114,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         externalId: linearCreated.webhook.id,
         watchEnabled: true,
       });
-      await t.rpc("routing.rules.upsert", {
-        rule: {
-          name: "Linear P0 rule",
-          source: "webhook",
-          matchPattern: "Linear Issues:*P0*",
-          targetRoleId: DEFAULT_MAIN_AGENT_ID,
-          action: "create_task",
-          priority: 100,
-        },
-      });
+      const { item: trigger } = await t.rpc("triggers.save", { name: "Linear", say: "Look at it", when: { kind: "event", topic: "webhook.**", about: ["Linear Issues"] } });
 
       // 3. Send signed webhooks to Hub while pod has NOT polled yet!
       const postGh = async (event: string, delivery: string, payload: unknown) => {
@@ -189,7 +188,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         authorizations: [{ user_id: "UHELMBOT", is_bot: true }],
         event: { type: "message", user: "UTEAM", text: "Customer confirmed the workaround works", channel: "C-INC", ts: "1700000102.000100", thread_ts: "1700000100.000200" },
       });
-      // Unlinked Slack message -> falls back to SlackConnector.handleEnvelope -> EventBus
+      // A Slack message that no chat is linked to goes to Helm's main chat.
       await postSlack({
         type: "event_callback",
         team_id: "T1",
@@ -227,15 +226,15 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       expect(core.getThreadLink(ghLink.id)!.meta.merged).toBe(true);
       expect(core.tasks.get(ghTask.id)!.status).toBe("shipped");
 
-      // Verify Slack linked thread received human message (not bot echo) and unlinked went to EventBus.
+      // The linked chat has the human message (not the bot's), and only that chat; the other one went to Helm's main chat.
       const slackMsgs = core.listThreadMessages(slackChat.id).items.filter((m) => m.authorId === "UTEAM");
       expect(slackMsgs).toHaveLength(1);
       expect(slackMsgs[0]!.content).toContain("Customer confirmed the workaround works");
       expect(core.listThreadMessages(slackChat.id).items.some((m) => m.content.includes("bot echo"))).toBe(false);
-      const slackEvents = core.events.list({ source: "slack" }).items;
-      expect(slackEvents.some((e) => e.channelOrRepo === "C-GENERAL" && e.summary.includes("General channel update"))).toBe(true);
+      const main = core.threads.transcript(core.ensureRoleMainThread().id).filter((m) => m.authorType === "team_member");
+      expect(main.map((m) => m.content)).toEqual([expect.stringContaining("[slack C-GENERAL] General channel update")]);
 
-      // Verify Generic webhook delivered to BOTH `(linear_issue, ENG-77)` chat AND `(webhook, <its id>)` chat AND fired EventBus create_task rule!
+      // The generic webhook went to both the chat of ENG-77 and the chat of the whole webhook, and started the trigger.
       const linearMsgs = core.listThreadMessages(linearChat.id).items.filter((m) => m.authorId === `hub-webhook:${linearCreated.webhook.id}`);
       expect(linearMsgs).toHaveLength(1);
       expect(linearMsgs[0]!.content).toContain("P0 regression on checkout");
@@ -245,13 +244,13 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       expect(allMsgs).toHaveLength(1);
       expect(allMsgs[0]!.content).toContain("P0 regression on checkout");
 
-      const createdTasks = core.listTasks({ query: "P0 regression" }).items;
-      expect(createdTasks.length).toBeGreaterThanOrEqual(1);
+      const [started] = core.runs.list({ triggerId: trigger.id as TriggerId }).items;
+      expect(started).toMatchObject({ topic: "webhook.linear-issues", threadId: trigger.threadId });
+      expect(core.threads.transcript(trigger.threadId)[0]!.content).toContain("P0 regression on checkout");
 
-      // Let all woken AgentRuntime runs settle cleanly.
-      for (const run of core.listActiveRuns()) {
-        await t.daemon.runtime.waitForRun(run.id);
-      }
+      // With a Hub every one of these turns waits for whoever the Hub gives it to.
+      expect(core.listRuns().items.every((run) => run.podId === NOBODY || run.epoch > 1)).toBe(true);
+      expect(await t.daemon.hubClient.pollEvents()).toBe(0);
     } finally {
       await t.stop();
       await h.stop();
@@ -279,97 +278,132 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     t.daemon.core.attachThreadLink({ threadId: chat.id, kind: "github_pr", externalId: `acme/app#${number}`, watchEnabled: true });
     return () => t.daemon.core.threads.transcript(chat.id).filter((m) => m.authorId === "github-pr-watcher").map((m) => m.content.split("\n\n")[1]);
   };
-  const settle = async (...pods: TestDaemon[]) => { for (const t of pods) for (const run of t.daemon.core.listActiveRuns()) await t.daemon.runtime.waitForRun(run.id); };
+  const watch = (t: TestDaemon, when: Partial<Extract<When, { kind: "event" }>>) => {
+    const { core } = t.daemon;
+    const trigger = core.saveTrigger({ name: "PRs", say: "Look at it", threadId: core.createThread({ title: "PRs" }).id, when: { kind: "event", topic: "github.**", about: [], ...when } });
+    const said = () => core.threads.transcript(trigger.threadId).filter((m) => m.authorType !== "agent").map((m) => m.content.split(": ").at(-1)!.split("\n")[0]);
+    return { trigger, said };
+  };
+  /** On whichever computer is the one that asks at that moment. */
+  const poll = (t: TestDaemon) => {
+    t.daemon.desk.leads = () => true;
+    return t.daemon.hubClient.pollEvents();
+  };
+  const ids = (t: TestDaemon) => t.daemon.core.listRuns({ limit: 200 }).items.map((run) => run.id).sort();
 
-  test("two computers of one person: the one with the chat gets the event whoever polls first, once, also after a failure", async () => {
+  test("S16, S19: what waited while all were off is read in order, each once; the computer that takes over sees only the new one", async () => {
     const h = await startHub("me@example.com");
-    const [laptop, desktop] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    const [a, b] = [await startDaemon({ script: replies(), runTiming: TIMING }), await startDaemon({ script: replies(), runTiming: TIMING })];
     try {
-      // Their chats stay apart. With sync on, both would know the chat, and one of them alone would poll.
-      for (const t of [laptop, desktop]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey, { syncData: false });
-      const target = await laptop.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
-      const events = (t: TestDaemon) => t.daemon.core.events.list({ source: "github" }).items.length;
+      for (const t of [a, b]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey, { maxEventsPerMinute: 200, maxEventsPerBatch: 50 });
+      await meetAtHub(a, b);
+      (a.daemon.hubClient as unknown as { bucket: TokenBucket }).bucket = new TokenBucket(200, Date.now);
+      const target = await a.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
+      const [all, other] = [watch(a, { topic: "github.issue_comment.*" }), watch(a, { topic: "github.pull_request.*", about: ["acme/*"] })];
+      const texts = Array.from({ length: 40 }, (_, n) => `comment ${n}`);
+      for (const text of texts) await sendComment(target, 1, text);
+      await send(target, "pull_request", { action: "opened", repository: { full_name: "acme/app" }, sender: { login: "alice" }, pull_request: { number: 2, title: "two" } });
+      expect(await poll(a)).toBe(41);
+      expect(all.said()).toEqual(texts);
+      expect(other.said()).toEqual(["two"]);
 
-      // The computer without the chat polls first. The other one still gets it.
-      const onLaptop = linkPr(laptop, 1);
-      await sendComment(target, 1, "first");
-      expect(await desktop.daemon.hubClient.pollEvents()).toBe(1);
-      expect(await laptop.daemon.hubClient.pollEvents()).toBe(1);
-      expect(onLaptop()).toEqual(["first"]);
-
-      // The computer with the chat polls first. The other one leaves it alone.
-      const before = events(desktop);
-      await sendComment(target, 1, "second");
-      await laptop.daemon.hubClient.pollEvents(); await desktop.daemon.hubClient.pollEvents();
-      expect([onLaptop(), events(desktop)]).toEqual([["first", "second"], before]);
-
-      // Both have a chat for it, and the first one fails: it lets go, keeps its place, and the other takes it.
-      const [here, there] = [linkPr(laptop, 2), linkPr(desktop, 2)];
-      const place = laptop.daemon.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0), handle = laptop.daemon.github.handleParsedEvent.bind(laptop.daemon.github);
-      (laptop.daemon.github as any).handleParsedEvent = () => { (laptop.daemon.github as any).handleParsedEvent = handle; throw new Error("database busy"); };
-      await sendComment(target, 2, "third");
-      expect(await laptop.daemon.hubClient.pollEvents()).toBe(0);
-      expect(laptop.daemon.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)).toBe(place);
-      expect([await desktop.daemon.hubClient.pollEvents(), await laptop.daemon.hubClient.pollEvents()]).toEqual([1, 1]);
-      expect([here(), there()]).toEqual([[], ["third"]]);
-      await settle(laptop, desktop);
+      // `a` goes away. `b` knows the triggers from the Hub, and gets only what nobody was done with.
+      await sendComment(target, 1, "a new one");
+      expect(await poll(b)).toBe(1);
+      const there = b.daemon.core.threads.transcript(all.trigger.threadId).filter((m) => m.authorType !== "agent");
+      expect(there.map((m) => m.content)).toHaveLength(41);
+      expect(there.at(-1)!.content).toContain("a new one");
     } finally {
-      await laptop.stop(); await desktop.stop(); await h.stop();
+      await a.stop(); await b.stop(); await h.stop();
     }
   });
 
-  test("tasks and links are brought up to date on every computer, whoever polls first; only one tells a chat, and only what came after it was linked", async () => {
+  test("S17: a computer that dies after it got an event, before it wrote, before the sync, or before it said so, leaves it to the next one: one turn each time", async () => {
     const h = await startHub("me@example.com");
-    const [first, second] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    const [a, b] = [await startDaemon({ script: replies(), runTiming: TIMING }), await startDaemon({ script: replies(), runTiming: TIMING })];
     try {
-      for (const t of [first, second]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey, { syncData: false });
-      const target = await first.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
-      const both = async () => { await first.daemon.hubClient.pollEvents(); await second.daemon.hubClient.pollEvents(); };
-      const { core } = second.daemon, pull = (number: number, extra: object) => ({ number, title: `PR ${number}`, head: { sha: "1234567abc", ref: "b" }, base: { ref: "main" }, html_url: `https://github.com/acme/app/pull/${number}`, ...extra });
+      for (const t of [a, b]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey);
+      await meetAtHub(a, b);
+      const target = await a.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
+      const { trigger, said } = watch(a, {});
+      const chat = linkPr(a, 3);
+      expect(await a.daemon.desk.sync()).toBe(true);
+      const turns = (t: TestDaemon) => t.daemon.core.runs.list({ triggerId: trigger.id }).items.map((run) => run.id);
+
+      // Before it wrote anything.
+      const { handleEvent } = a.daemon.hubEventRouter;
+      a.daemon.hubEventRouter.handleEvent = () => { throw new Error("killed"); };
+      await sendComment(target, 3, "first");
+      expect(await poll(a)).toBe(0);
+      a.daemon.hubEventRouter.handleEvent = handleEvent;
+      expect(await poll(b)).toBe(1);
+      expect(turns(b)).toHaveLength(1);
+
+      // After it wrote, before the Hub had it; and after the Hub had it, before it said that the event is done.
+      for (const [n, syncs] of [[2, 1], [3, 2]] as const) {
+        const { sync } = a.daemon.desk;
+        let left: number = syncs;
+        a.daemon.desk.sync = async () => left-- > 0 && await sync() && (syncs === 1 || left > 0);
+        await sendComment(target, 3, `time ${n}`);
+        expect(await poll(a)).toBe(0);
+        a.daemon.desk.sync = sync;
+        expect(turns(a)).toHaveLength(n);
+        expect(await poll(b)).toBe(1);
+        expect(turns(b)).toHaveLength(n);
+        expect(await poll(a)).toBe(0);
+      }
+      // The one that died is back. The same turns, and each chat has each comment once.
+      expect(await a.daemon.desk.sync() && await b.daemon.desk.sync() && await a.daemon.desk.sync()).toBe(true);
+      expect(ids(a)).toEqual(ids(b));
+      expect([chat().sort(), said().sort()]).toEqual([["first", "time 2", "time 3"], ["first", "time 2", "time 3"]]);
+    } finally {
+      await a.stop(); await b.stop(); await h.stop();
+    }
+  });
+
+  test("tasks and links are brought up to date once, and a chat gets only what came after it was linked", async () => {
+    const h = await startHub("me@example.com");
+    const t = await startDaemon({ script: replies(), runTiming: TIMING });
+    try {
+      await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey);
+      const target = await t.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
+      const { core } = t.daemon, pull = (number: number, extra: object) => ({ number, title: `PR ${number}`, head: { sha: "1234567abc", ref: "b" }, base: { ref: "main" }, html_url: `https://github.com/acme/app/pull/${number}`, ...extra });
       const event = (action: string, number: number, extra: object = {}) => send(target, "pull_request", { action, repository: { full_name: "acme/app" }, sender: { login: "alice" }, pull_request: pull(number, extra) });
 
-      // A new PR that names a task the first computer doesn't have.
       const task = core.createTask({ title: "Fix it", status: "working" });
-      await event("opened", 5, { title: `${task.key} fix it` }); await both();
+      await event("opened", 5, { title: `${task.key} fix it` }); await poll(t);
       expect(core.tasks.get(task.id)!.pr).toMatchObject({ repo: "acme/app", number: 5 });
-
-      // The task here, the chat there.
-      const chat = linkPr(first, 5);
-      await sendComment(target, 5, "for the chat"); await second.daemon.hubClient.pollEvents(); await first.daemon.hubClient.pollEvents();
-      expect(chat()).toEqual(["for the chat"]);
 
       // A link nobody watches still learns of the merge, and its task ships.
       const quiet = core.createTask({ title: "Quiet", status: "working" }), side = core.createThread({ roleId: DEFAULT_MAIN_AGENT_ID, kind: "side_chat", title: "Quiet", taskId: quiet.id });
       const link = core.attachThreadLink({ threadId: side.id, kind: "github_pr", externalId: "acme/app#8", watchEnabled: false }).link;
-      await event("closed", 8, { merged: true }); await both();
+      await event("closed", 8, { merged: true }); await poll(t);
       expect([core.getThreadLink(link.id)!.status, core.tasks.get(quiet.id)!.status]).toEqual(["merged", "shipped"]);
 
-      // Opened again after it shipped, a task stays open when a computer that is behind sees the merge.
+      // Opened again after it shipped, a task stays open when the merge comes late.
       const again = core.createTask({ title: "Again", status: "working" });
       core.updateTask(again.id, { pr: { ...core.tasks.get(task.id)!.pr!, number: 6 } }, "owner");
       core.moveTaskStatus(again.id, "ready"); core.moveTaskStatus(again.id, "shipped"); core.moveTaskStatus(again.id, "working");
-      await event("closed", 6, { merged: true, merged_at: "2026-01-01T00:00:00Z" }); await both();
+      await event("closed", 6, { merged: true, merged_at: "2026-01-01T00:00:00Z" }); await poll(t);
       expect(core.tasks.get(again.id)!.status).toBe("working");
 
-      // Slack sends a mention twice. One computer answers the two.
-      const slack = await first.rpc("hub.webhooks.create", { name: "S", kind: "slack", slackSecret: "slack-signing-secret" });
-      const mention = async (type: string) => {
+      // Slack sends a mention twice. Helm answers once.
+      const slack = await t.rpc("hub.webhooks.create", { name: "S", kind: "slack", slackSecret: "slack-signing-secret" });
+      for (const type of ["message", "app_mention"]) {
         const raw = JSON.stringify({ type: "event_callback", team_id: "T", event_id: type, event: { type, user: "U", text: "hello there", channel: "C1", ts: "1700000000.000100" } }), ts = String(Math.floor(Date.now() / 1000));
         expect((await fetch(slack.webhook.url, { method: "POST", body: raw, headers: { "content-type": "application/json", "x-slack-request-timestamp": ts, "x-slack-signature": `v0=${hmacSha256Hex("slack-signing-secret", `v0:${ts}:${raw}`)}` } })).status).toBe(200);
-      };
-      const heard = () => [first, second].map((t) => t.daemon.core.events.list({ source: "slack" }).items.length);
-      await mention("message"); await first.daemon.hubClient.pollEvents(); await mention("app_mention"); await second.daemon.hubClient.pollEvents(); await first.daemon.hubClient.pollEvents();
-      expect(heard()).toEqual([1, 0]);
+        expect(await poll(t)).toBe(1);
+      }
+      expect(core.runs.list({ triggerId: SLACK_TRIGGER_ID }).items).toHaveLength(1);
 
-      // A chat linked later doesn't get what went before, from a computer that is behind.
-      await sendComment(target, 9, "long ago"); await first.daemon.hubClient.pollEvents();
+      // What waited since before the chat was linked is not for it.
+      await sendComment(target, 9, "long ago");
       h.hub.store.raw.run("UPDATE hub_events SET received_at = '2026-01-01T00:00:00.000Z' WHERE payload_json LIKE '%long ago%'");
-      const late = linkPr(second, 9);
-      await sendComment(target, 9, "from now on"); await second.daemon.hubClient.pollEvents();
+      const late = linkPr(t, 9);
+      await sendComment(target, 9, "from now on"); await poll(t);
       expect(late()).toEqual(["from now on"]);
-      await settle(first, second);
     } finally {
-      await first.stop(); await second.stop(); await h.stop();
+      await t.stop(); await h.stop();
     }
   });
 
@@ -406,7 +440,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
   test("two people on the same repo each get what their own webhook took in, and nothing of the other's", async () => {
     const h = await startHub("alice@example.com");
     const bobKey = await makeMember(h.hub, { email: "bob@example.com", role: "admin" });
-    const [alice, bob] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    const [alice, bob] = [await startDaemon({ script: replies(), runTiming: TIMING }), await startDaemon({ script: replies(), runTiming: TIMING })];
     try {
       await connectPodToHub(alice, h.hub.ctx.publicUrl, h.memberKey); await connectPodToHub(bob, h.hub.ctx.publicUrl, bobKey);
       const [hers, his] = [await alice.rpc("hub.webhooks.create", { name: "PRs", kind: "github" }), await bob.rpc("hub.webhooks.create", { name: "PRs", kind: "github" })];
@@ -416,213 +450,9 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       await sendComment(hers, 1, "for alice"); await sendComment(his, 1, "for bob");
       expect([await bob.daemon.hubClient.pollEvents(), await alice.daemon.hubClient.pollEvents()]).toEqual([1, 1]);
       expect([aliceSaw(), bobSaw()]).toEqual([["for alice"], ["for bob"]]);
-      await settle(alice, bob);
     } finally {
       await alice.stop(); await bob.stop(); await h.stop();
     }
   });
 
-  test("HubClient.pollOnce stops advancing lastSeq on the failing event while still acking earlier successful events in the batch", async () => {
-    const t = await startDaemon();
-    try {
-      const { core } = t.daemon;
-      const acks: number[] = [];
-      const events: HubQueuedEvent[] = [
-        { seq: 10, id: "evt_10", topic: "custom.ok", source: "demo", webhookId: WEBHOOK, payload: {}, headers: {}, receivedAt: "2026-12-26T00:00:00Z" },
-        { seq: 11, id: "evt_11", topic: "custom.boom", source: "demo", webhookId: WEBHOOK, payload: {}, headers: {}, receivedAt: "2026-12-26T00:01:00Z" },
-        { seq: 12, id: "evt_12", topic: "custom.later", source: "demo", webhookId: WEBHOOK, payload: {}, headers: {}, receivedAt: "2026-12-26T00:02:00Z" },
-      ];
-      let fail11 = true;
-      const handled: string[] = [];
-
-      const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
-        const u = new URL(String(url));
-        if (u.pathname === "/api/me") {
-          return new Response(
-            JSON.stringify({
-              hubId: "hub_1",
-              userId: "u1",
-              email: "a@b.c",
-              name: "A",
-              role: "member",
-              gitUserRepoUrl: "https://hub.test/git/u1.git",
-              gitOrgRepoUrl: "https://hub.test/git/org.git",
-              allowedProviders: [],
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        if (u.pathname === "/api/events/poll") {
-          const after = Number(u.searchParams.get("afterSeq") ?? "0");
-          return new Response(JSON.stringify({ events: events.filter((e) => e.seq > after) }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        if (u.pathname === "/api/events/ack") {
-          const body = JSON.parse(String(init?.body)) as { lastSeq: number };
-          acks.push(body.lastSeq);
-          return new Response(JSON.stringify({ ok: true, lastAckSeq: body.lastSeq }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
-        }
-        return new Response("not found", { status: 404 });
-      }) as typeof fetch;
-
-      const client = new HubClient({
-        core,
-        secrets: { resolveRef: () => "hk_test", set: () => {} },
-        fetch: mockFetch,
-        onEvent: async (ev) => {
-          if (ev.id === "evt_11" && fail11) {
-            fail11 = false;
-            throw new Error("transient outage");
-          }
-          handled.push(ev.id);
-        },
-      });
-      await client.configure({ url: "https://hub.test", apiKeyRef: "secret:k", enabled: true });
-
-      // First poll: evt_10 succeeds and is acked; evt_11 fails -> stops before advancing past 10.
-      expect(await client.pollEvents()).toBe(1);
-      expect(handled).toEqual(["evt_10"]);
-      expect(acks).toEqual([10]);
-      expect(core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)).toBe(10);
-
-      // Next poll: retries evt_11 and processes evt_12, then acks 12!
-      expect(await client.pollEvents()).toBe(2);
-      expect(handled).toEqual(["evt_10", "evt_11", "evt_12"]);
-      expect(acks).toEqual([10, 12]);
-      expect(core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)).toBe(12);
-    } finally {
-      await t.stop();
-    }
-  });
-
-  test("HubEventRouter lets go of an event when a handler throws, and marks a chat only after it got the message", async () => {
-    const t = await startDaemon();
-    try {
-      const released: Array<{ eventId: string; key: string }> = [];
-      const router = new HubEventRouter({
-        core: t.daemon.core,
-        bus: t.daemon.bus,
-        hubClient: {
-          claimEvent: async () => ({ claimed: true, claimedBy: null }),
-          releaseEventClaim: async (eventId, key) => {
-            released.push({ eventId, key });
-            return { ok: true, released: true };
-          },
-        },
-        github: {
-          handleParsedEvent: () => {
-            throw new Error("db locked");
-          },
-        },
-        slack: t.daemon.slack,
-      });
-
-      await expect(
-        router.handleEvent({
-          seq: 1,
-          id: "evt_fail",
-          topic: "github.issue_comment.created",
-          source: "github",
-          webhookId: WEBHOOK,
-          payload: {},
-          headers: { "x-github-event": "issue_comment", "x-helm-webhook-kind": "github" },
-          receivedAt: "2026-12-26T00:00:00Z",
-        }),
-      ).rejects.toThrow("db locked");
-      expect(released).toEqual([{ eventId: "evt_fail", key: HUB_EVENT_HANDLERS.unlinked }]);
-
-      // Transient sendToThread failure in routeSlack & routeGeneric must NOT markSeen before delivery succeeds,
-      // so subsequent retries deliver cleanly.
-      const retryChat = t.daemon.core.createThread({ kind: "side_chat", title: "Retry durability chat" });
-      const slackLink = t.daemon.core.attachThreadLink({
-        threadId: retryChat.id,
-        kind: "slack_thread",
-        externalId: "C-RETRY:1700000900.000100",
-        watchEnabled: true,
-      }).link;
-      const genericLink = t.daemon.core.attachThreadLink({
-        threadId: retryChat.id,
-        kind: "linear_issue",
-        externalId: "ENG-RETRY",
-        watchEnabled: true,
-      }).link;
-
-      let failOnce = true;
-      const origSend = t.daemon.core.sendToThread.bind(t.daemon.core);
-      const flakyCore = Object.create(t.daemon.core, {
-        sendToThread: {
-          value: (...args: Parameters<typeof origSend>) => {
-            if (failOnce) {
-              failOnce = false;
-              throw new Error("transient send failure");
-            }
-            return origSend(...args);
-          },
-        },
-      }) as typeof t.daemon.core;
-      const retryRouter = new HubEventRouter({
-        core: flakyCore,
-        bus: t.daemon.bus,
-        hubClient: {
-          claimEvent: async () => ({ claimed: true, claimedBy: null }),
-          releaseEventClaim: async (eventId, key) => {
-            released.push({ eventId, key });
-            return { ok: true, released: true };
-          },
-        },
-        github: t.daemon.github,
-        slack: t.daemon.slack,
-      });
-
-      const slackEv = {
-        seq: 3,
-        id: "evt_slack_retry",
-        topic: "slack.message",
-        source: "slack",
-        webhookId: WEBHOOK,
-        payload: {
-          type: "event_callback",
-          team_id: "T1",
-          event_id: "EvRetry1",
-          event: { type: "message", user: "U1", text: "Retry me", channel: "C-RETRY", ts: "1700000901.000100", thread_ts: "1700000900.000100" },
-        },
-        headers: { "x-helm-webhook-kind": "slack" },
-        receivedAt: new Date().toISOString(),
-      };
-      await expect(retryRouter.handleEvent(slackEv)).rejects.toThrow("transient send failure");
-      expect(t.daemon.core.threadLinks.hasSeen(slackLink.id, "slack:C-RETRY:1700000901.000100")).toBe(false);
-      const slackRetryRes = await retryRouter.handleEvent(slackEv);
-      expect(slackRetryRes).toMatchObject({ route: "slack", deliveredLinks: 1 });
-      expect(t.daemon.core.threadLinks.hasSeen(slackLink.id, "slack:C-RETRY:1700000901.000100")).toBe(true);
-
-      failOnce = true;
-      const genericEv = {
-        seq: 4,
-        id: "evt_generic_retry",
-        dedupeKey: "gen-retry-1",
-        topic: "linear.issue.updated",
-        source: "webhook",
-        webhookId: WEBHOOK,
-        payload: { summary: "Retry generic event" },
-        headers: {
-          "x-helm-webhook-kind": "generic",
-          "x-helm-link-kind": "linear_issue",
-          "x-helm-external-id": "ENG-RETRY",
-        },
-        receivedAt: new Date().toISOString(),
-      };
-      await expect(retryRouter.handleEvent(genericEv)).rejects.toThrow("transient send failure");
-      expect(t.daemon.core.threadLinks.hasSeen(genericLink.id, "wh:gen-retry-1")).toBe(false);
-      const genericRetryRes = await retryRouter.handleEvent(genericEv);
-      expect(genericRetryRes).toMatchObject({ route: "generic", deliveredLinks: 1 });
-      expect(t.daemon.core.threadLinks.hasSeen(genericLink.id, "wh:gen-retry-1")).toBe(true);
-    } finally {
-      await t.stop();
-    }
-  });
 });

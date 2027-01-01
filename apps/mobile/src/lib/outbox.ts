@@ -1,6 +1,6 @@
-import { newId, type Attachment, type MessageId, type PodId, type ThreadId } from "@helm/protocol";
+import { newId, type Attachment, type MessageId, type PodId, type RunOn, type ThreadId } from "@helm/protocol";
 import type { ChatStore } from "./chat-store";
-import { PodRpcError, type PodClient } from "./pod-client";
+import { localTimezone, PodRpcError, type PodClient } from "./pod-client";
 
 /** A file on the phone that goes with a message or to the Cloud folder. */
 export interface LocalFile {
@@ -22,8 +22,10 @@ export interface OutboxEntry {
   threadId: ThreadId;
   content: string;
   files: OutboxFile[];
-  /** Run on this machine instead of the one Helm picks. */
-  targetPodId?: PodId;
+  /** The owner chose with this message where the chat runs: only on that computer, or (`null`) wherever Helm picks. */
+  pinnedPodId?: PodId | null;
+  /** Computer choice with `only` on (waits for it) or off (tries it first); `null` clears to Auto. */
+  runOn?: RunOn | null;
   createdAt: string;
   state: "waiting" | "sending" | "failed";
   /** Where the last attempt went, while it is unknown whether that pod got it. */
@@ -78,10 +80,12 @@ export class ChatOutbox {
     this.off = undefined;
   }
 
-  send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; targetPodId?: PodId }): OutboxEntry {
+  send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; pinnedPodId?: PodId | null; runOn?: RunOn | null }): OutboxEntry {
     const entry: OutboxEntry = {
       id: newId("message"), threadId: draft.threadId, content: draft.content, files: (draft.files ?? []).map((file) => this.files.keep(file)),
-      ...(draft.targetPodId && { targetPodId: draft.targetPodId }), createdAt: new Date().toISOString(), state: "waiting",
+      ...(draft.pinnedPodId !== undefined && { pinnedPodId: draft.pinnedPodId }),
+      ...(draft.runOn !== undefined && { runOn: draft.runOn }),
+      createdAt: new Date().toISOString(), state: "waiting",
     };
     this.store.putOutbox(entry);
     this.set([...this.entries, entry]);
@@ -153,7 +157,7 @@ export class ChatOutbox {
 
   /** False when the message still waits. */
   private async attempt(entry: OutboxEntry): Promise<boolean> {
-    const { id, threadId, content, targetPodId } = entry;
+    const { id, threadId, content, pinnedPodId, runOn } = entry;
     const { url } = this.pod.getSnapshot();
     const triedElsewhere = this.mayBeElsewhere(entry);
     try {
@@ -177,9 +181,22 @@ export class ChatOutbox {
         this.patch(id, { state: "waiting" });
         return false;
       }
+      if (runOn !== undefined || pinnedPodId !== undefined) {
+        const podId = runOn !== undefined ? (runOn?.podId ?? null) : (pinnedPodId ?? null);
+        const only = podId === null ? undefined : (runOn !== undefined ? runOn!.only : true);
+        const { thread } = await this.pod.rpc("threads.setPod", only === undefined ? { threadId, podId } : { threadId, podId, only });
+        this.pod.emit({ type: "thread.updated", thread });
+        if (moved()) {
+          this.patch(id, { state: "waiting" });
+          return false;
+        }
+      }
       // On disk before the request leaves, for when the app is closed before the answer.
       this.patch(id, { triedPodUrl: url });
-      this.sent(entry, await this.pod.sendMessage({ threadId, messageId: id, content, attachments, wake: true, ...(targetPodId && { targetPodId }) }));
+      const timezone = localTimezone();
+      this.sent(entry, await this.pod.sendMessage({
+        threadId, messageId: id, content, attachments, wake: true, from: "phone", ...(timezone && { timezone }),
+      }));
       return true;
     } catch (error) {
       if (triedElsewhere) {

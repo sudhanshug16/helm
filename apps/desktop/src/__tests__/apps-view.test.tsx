@@ -33,10 +33,11 @@ describe("Apps section frame", () => {
     expect(html).toContain('data-apps-mode="apps"');
     expect(html).toContain(">Apps</h1>");
     expect(html).toContain('role="group" aria-label="Apps section"');
-    expect(APPS_MODES.map((mode) => mode.label)).toEqual(["Apps", "Scripted", "Automations"]);
+    expect(APPS_MODES.map((mode) => mode.label)).toEqual(["Apps", "Scripted", "Automations", "Schedules"]);
     expect(switchButton(html, "Apps")).toBe("true");
     expect(switchButton(html, "Scripted")).toBe("false");
     expect(switchButton(html, "Automations")).toBe("false");
+    expect(switchButton(html, "Schedules")).toBe("false");
     // The default slot is Studio, not the automation list.
     expect(html).toContain('aria-label="Apps library"');
     expect(html).not.toContain("Search scripted apps");

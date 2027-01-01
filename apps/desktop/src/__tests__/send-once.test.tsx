@@ -6,7 +6,6 @@ import { askAgentToFix } from "../components/DiagnosticsPanel";
 import { addPendingAttachments, clearAllPendingAttachments, getPendingAttachments } from "../lib/attachments";
 import { clearAllDrafts, clearDraft, clearSendId, getDraft, moveDraft, sendIdFor, setDraft } from "../lib/drafts";
 import { HelmRpcError } from "../lib/helm-client";
-import { submitPointAsk } from "../lib/point-ask";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
 import { BoardView } from "../views/BoardView";
@@ -228,7 +227,7 @@ describe("every sender", () => {
       if (method !== "board.dispatch") return new Promise(() => {});
       dispatches.push(params);
       if (!dropped) { dropped = true; throw new Error("Daemon request timed out."); }
-      return { task: store.get(params.taskId), matchedRuleId: newId("rule") };
+      return { task: store.get(params.taskId), threadId: newId("thread"), runId: newId("run") };
     }) as unknown as HelmState["callSystem"] });
     lose = "reply";
     const { container } = await dom.mount(<BoardView addFocus={0} />);
@@ -243,22 +242,6 @@ describe("every sender", () => {
     expect(dispatches[1]).toEqual(dispatches[0]);
     expect(dispatches[0].requestId).toBe(sends[0].id);
     expect(JSON.stringify(useHelmStore.getState().notices)).not.toContain("failed");
-  });
-
-  test("Point & Ask: asking again posts once, with the pointed-at context", async () => {
-    lose = "reply, then the check";
-    const ask = { sessionId: "s1", text: "What is this?", target: { source: "screen", kind: "element", appName: "Notes", contextText: "Budget", bounds: { x: 0, y: 0, width: 10, height: 10 } } } as never;
-    await submitPointAsk(ask);
-    lose = undefined;
-    await submitPointAsk(ask);
-    expect(sends).toHaveLength(2);
-    expect(sends[1]).toEqual(sends[0]);
-    expect(sends[0].content).toContain("<helm_point_context>");
-    expect(posted()).toHaveLength(1);
-    // The same words once more are a new question.
-    await submitPointAsk(ask);
-    expect(posted()).toHaveLength(2);
-    expect(sends[2].content).toBe("What is this?");
   });
 
   test("Ask agent to fix: one chat, one message", async () => {

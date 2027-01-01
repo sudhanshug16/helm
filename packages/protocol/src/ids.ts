@@ -32,6 +32,7 @@ export const ID_PREFIXES = {
   habit: "hab",
   threadLink: "lnk",
   hubWebhook: "whs",
+  trigger: "trg",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -49,6 +50,10 @@ function randomChars(n: number): number[] {
   if (!globalThis.crypto?.getRandomValues) return Array.from({ length: n }, () => Math.floor(Math.random() * 32));
   return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b & 31);
 }
+
+/** When an id was made, in ms. */
+export const idTime = (id: string): number =>
+  [...id.slice(id.lastIndexOf("_") + 1).slice(0, 10)].reduce((ms, char) => ms * 32 + CROCKFORD.indexOf(char), 0);
 
 /**
  * Monotonic ULID: strictly increasing across calls in this process. If `now`
@@ -150,6 +155,7 @@ export const MatterEventId = idSchema("mev");
 export const MatterEdgeId = idSchema("medg");
 export const ThreadLinkId = idSchema("lnk");
 export const HubWebhookId = idSchema("whs");
+export const TriggerId = idSchema("trg");
 
 export type TaskId = z.infer<typeof TaskId>;
 export type ThreadId = z.infer<typeof ThreadId>;
@@ -170,6 +176,15 @@ export type MatterEventId = z.infer<typeof MatterEventId>;
 export type MatterEdgeId = z.infer<typeof MatterEdgeId>;
 export type ThreadLinkId = z.infer<typeof ThreadLinkId>;
 export type HubWebhookId = z.infer<typeof HubWebhookId>;
+export type TriggerId = z.infer<typeof TriggerId>;
+
+/** Holds a turn that no computer has yet, at epoch 1. Never a computer: not in lists, not online, never the target of a move. */
+export const NOBODY = "pod_00000000000000000000000000" as PodId;
+
+/** The trigger for Slack that every Helm starts with. Not `…01`: the chat with that tail is Helm's main chat, not this trigger's own. */
+export const SLACK_TRIGGER_ID = "trg_00000000000000000000000011" as TriggerId;
+/** For channels where only messages that name @helm wake it. Made once, from the routing rules of earlier versions. */
+export const SLACK_MENTIONS_TRIGGER_ID = "trg_00000000000000000000000012" as TriggerId;
 
 /* ------------------------------------------------------------------------ */
 /* Human-readable task keys: T-1, T-2, ...                                  */

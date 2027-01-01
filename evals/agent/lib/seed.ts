@@ -36,16 +36,12 @@ export function t3Settled({ core }: SeedContext, threadId: string, t3: { id: str
 
 export const only = (threadId: string, ...messages: string[]): Seeded => ({ threadId, messages });
 
-/** A Slack message reaches Helm's main chat through the real event bus and routing rules. */
+/** A Slack message reaches Helm's main chat as it does from Slack. */
 export async function slackEvent({ daemon, core }: SeedContext, from: string, text: string, channel = "C0OPS") {
-  const bus = daemon.bus as any;
   const ts = `${1798170000 + Math.floor(performance.now())}.000100`;
-  const connector = bus.ensureConnector("slack", "Slack");
-  const r = bus.ingest(
-    { source: "slack", connectorId: connector.id, dedupeKey: `${channel}:${ts}`, actorId: `U${from.toUpperCase()}`, actorName: from, isOwner: false, channelOrRepo: channel, summary: text, payload: { channel, ts, threadTs: ts, text } },
-    { body: `${text}\n\n(Slack ${channel}, thread_ts ${ts}; reply with slack_post_message)` },
-  );
+  daemon.slack.handleEnvelope({
+    type: "event_callback", event: { type: "message", channel, ts, user: `U${from.toUpperCase()}`, user_profile: { display_name: from }, text },
+  });
   while (core.listActiveRuns().length) await Bun.sleep(150);
-  return r;
 }
 export const mainThread = ({ core, roleId }: SeedContext) => core.ensureRoleMainThread(roleId as any).id;

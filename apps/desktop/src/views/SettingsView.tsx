@@ -3,7 +3,7 @@ import {
   Activity, AppWindow, ArrowUpRight, BookOpen, Bot, Brain, Check, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
-import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
+import { isSyncActive, isTerminalRunStatus, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
 import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
@@ -18,6 +18,7 @@ import { HabitsSettings } from "./HabitsSettings";
 import { MemoryView } from "./MemoryView";
 import { PermissionsSettings } from "./PermissionsSettings";
 import { QuietTimeSettings } from "./QuietTimeSettings";
+import { RunPlacementSettings } from "./RunPlacementSettings";
 import { HubSettings } from "./HubSettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
@@ -222,7 +223,6 @@ export function PodsPanel() {
             <p className="flex items-center gap-1.5 text-sm font-medium">
               <span className="truncate">{pod?.name ?? peer?.podName ?? urlHost(peer?.baseUrl ?? "")}</span>
               {row.self && <span className="text-2xs font-normal text-fg-3">This pod</span>}
-              {pod?.isAnchor && <Pill title="Holds the anchor lease (runs cron and connectors)">Anchor</Pill>}
               {pod?.capabilities.browsers.map((browser) => <Pill key={browser} tone="info">{browserLabel[browser]}</Pill>)}
             </p>
             <p className="truncate font-mono text-2xs text-fg-3" title={peer?.lastError ?? peer?.baseUrl ?? pod?.baseUrl}>
@@ -275,11 +275,14 @@ export function PodsPanel() {
   </Panel>;
 }
 
-const finishedTone: Partial<Record<AgentRun["status"], Tone>> = { completed: "ok", failed: "bad", cancelled: "quiet" };
+const finishedTone: Partial<Record<AgentRun["status"], Tone>> = { completed: "ok", failed: "bad", cancelled: "quiet", skipped: "warn" };
 
 function RecentRunRow({ run, task, pod, openThread }: {
   run: AgentRun; task?: { key: string; title: string }; pod?: PodNode; openThread: (id: AgentRun["threadId"]) => void;
 }) {
+  const skippedMissed = run.status === "skipped" && !!run.error?.trim();
+  const statusLabel = run.status === "skipped" ? (skippedMissed ? "Missed" : "Called off") : textLabel(run.status);
+  const statusTone: Tone = run.status === "skipped" ? (skippedMissed ? "warn" : "quiet") : finishedTone[run.status] ?? "quiet";
   return <tr className="group border-b border-line align-top last:border-0 hover:bg-hover">
     <td className="max-w-[200px] px-4 py-2.5"><span className="block truncate font-mono text-xs text-fg">{run.model}</span></td>
     <td className="max-w-[300px] px-4 py-2.5">
@@ -287,9 +290,10 @@ function RecentRunRow({ run, task, pod, openThread }: {
         {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
         <span className="truncate text-fg-2">{task?.title ?? run.summary ?? "Thread run"}</span><ArrowUpRight size={11} className="shrink-0 text-fg-3" /></button>
       {run.status === "failed" && <p className="mt-1 line-clamp-2 text-xs text-bad selectable" title={run.error}>{run.error?.trim() || "Failed without an error message"}</p>}
+      {skippedMissed && <p className="mt-1 line-clamp-2 text-xs text-warn selectable" title={run.error}>{run.error}</p>}
     </td>
-    <td className="px-4 py-2.5 text-fg-2">{pod?.name ?? "—"}</td>
-    <td className="px-4 py-2.5"><Pill tone={finishedTone[run.status] ?? "quiet"}>{textLabel(run.status)}</Pill></td>
+    <td className="px-4 py-2.5 text-fg-2">{run.podId === NOBODY ? "—" : pod?.name ?? "—"}</td>
+    <td className="px-4 py-2.5"><Pill tone={statusTone}>{statusLabel}</Pill></td>
     <td className="px-4 py-2.5 text-right text-fg-2 tnum">{runDuration(run)}</td>
     <td className="px-4 py-2.5 text-right text-2xs text-fg-3 tnum">{shortTime(run.finishedAt ?? run.startedAt)}</td>
   </tr>;
@@ -369,8 +373,8 @@ function RunsOverview() {
               <td className="max-w-[260px] px-4 py-2.5"><button className="flex max-w-full items-center gap-1.5 text-left hover:text-fg" onClick={() => run.taskId ? openTask(run.taskId) : openThread(run.threadId)}>
                 {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
                 <span className="truncate text-fg-2">{task?.title ?? run.summary ?? "Thread run"}</span><ArrowUpRight size={11} className="shrink-0 text-fg-3" /></button></td>
-              <td className="px-4 py-2.5 text-fg-2">{pods.find((pod) => pod.id === run.podId)?.name ?? "—"}</td>
-              <td className="px-4 py-2.5"><Pill tone={run.status === "running" ? "info" : "quiet"}>{textLabel(run.status)}</Pill>
+              <td className="px-4 py-2.5 text-fg-2">{run.podId === NOBODY ? "—" : pods.find((pod) => pod.id === run.podId)?.name ?? "—"}</td>
+              <td className="px-4 py-2.5"><Pill tone={run.podId === NOBODY ? "warn" : run.status === "running" ? "info" : "quiet"}>{run.podId === NOBODY ? "Waiting" : textLabel(run.status)}</Pill>
                 {run.startedAt && <span className="ml-2 text-2xs text-fg-3 tnum">{age(run.startedAt)}</span>}</td>
               <td className="px-4 py-2.5 text-right text-fg-2 tnum">{compact.format(run.inputTokens + run.outputTokens)}</td>
               <td className="px-4 py-2.5 text-right"><button className="btn btn-danger h-6 px-2 text-xs opacity-60 group-hover:opacity-100 focus-visible:opacity-100" disabled={action.busy} onClick={() => void action.run(async () => {
@@ -379,7 +383,7 @@ function RunsOverview() {
               })}><Square size={9} fill="currentColor" /> Stop</button></td>
             </tr>;
           })}</tbody>
-        </table></div> : <EmptyState compact icon={Activity} title="No runs in flight">Helm starts runs when you dispatch a task, send a message, or an event triggers a rule.</EmptyState>
+        </table></div> : <EmptyState compact icon={Activity} title="No runs in flight">Helm starts runs when you dispatch a task, send a message, or a schedule triggers.</EmptyState>
           : !allRuns ? historyPending : recent.length ? <div className="max-h-[420px] overflow-auto"><table className="w-full text-sm">
             <thead className="sticky top-0 bg-surface"><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
               <th className="px-4 py-2 font-medium">Model</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
@@ -408,9 +412,9 @@ export const SETTINGS_TABS = [
   { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and recordings to try again. The Helm app does the listening." },
-  { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
+  { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, which computer works, mesh sync, and browser routing." },
   { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, LLM / dictation proxy, shared scripts, and issue reports." },
-  { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
+  { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, webhooks, Slack workspaces, and MCP servers." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
   { id: "secrets", label: "Secrets", icon: KeyRound, description: "Pending secret requests and write-only pod secrets." },
@@ -426,7 +430,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "memory": return <MemoryView embedded />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
-    case "pods": return <><PodsPanel /><BrowserControlPanel /></>;
+    case "pods": return <><PodsPanel /><RunPlacementSettings /><BrowserControlPanel /></>;
     case "hub": return <HubSettings />;
     case "integrations": return <IntegrationsSettings />;
     case "skills": return <SkillsSettings />;
@@ -456,7 +460,7 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
   }, [developerMode, tab, onSelect]);
   const current = visibleTabs.find((item) => item.id === tab) ?? visibleTabs[0]!;
   const currentDescription = current.id === "integrations" && !developerMode
-    ? "Event connectors, routing rules, webhooks, and Slack workspaces."
+    ? "Event connectors, webhooks, and Slack workspaces."
     : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">

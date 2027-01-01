@@ -1,8 +1,8 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
   DEFAULT_MAIN_AGENT_ID,
-  AgentRoleTemplate, ConnectorConfig, ConnectorId, EventRoutingRule, InboundEventStatus,
-  JsonObject, McpServerConfig, ModelConfig, RpcMethods, RuleId, SecretRequestInput, TaskDomain, newId,
+  AgentRoleTemplate, ConnectorConfig, ConnectorId,
+  JsonObject, McpServerConfig, ModelConfig, SecretRequestInput, TaskDomain, newId,
   type ConnectorConfig as Connector, type DiagnosticsResult,
 } from "@helm/protocol";
 import { z } from "zod";
@@ -51,8 +51,7 @@ const ConnectorInput = ConnectorConfig.pick({ id: true, kind: true, name: true }
   enabled: z.boolean().optional(),
   config: JsonObject.optional(),
 }).refine((input) => !hasInlineToken(input), useSecretCard);
-const SINGLE_CONNECTOR_NAMES = { slack: "Slack", github: "GitHub", cron: "Cron", android: "Android" } as const;
-const RoutingInput = EventRoutingRule.partial({ id: true });
+const SINGLE_CONNECTOR_NAMES = { slack: "Slack", github: "GitHub", android: "Android" } as const;
 const AgentPatch = AgentRoleTemplate.omit({ policyProfile: true, isDefaultPack: true }).partial().extend({
   defaultDomain: TaskDomain.optional(),
   allowedTools: z.array(z.string()).optional(),
@@ -61,7 +60,6 @@ const AgentPatch = AgentRoleTemplate.omit({ policyProfile: true, isDefaultPack: 
   modelConfig: z.object(ModelConfig.shape).partial().optional(),
 }).refine((input) => !hasInlineToken(input), useSecretCard);
 const McpInput = McpServerConfig.refine((input) => !hasInlineToken(input), useSecretCard);
-const EventInput = RpcMethods["events.list"].input.extend({ status: InboundEventStatus.optional() });
 
 interface SelfConfigServices {
   core: HelmCore;
@@ -119,34 +117,6 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
       return { ok: true };
     });
 
-  register("routing_list", "List rules in priority order with their agent and project names.", Empty, true,
-    () => ({
-      rules: core.listRoutingRules().rules.sort((a, b) => b.priority - a.priority).map((rule) => ({
-        ...rule,
-        targetRoleName: core.getRole(rule.targetRoleId)?.name,
-        projectName: rule.projectId ? core.getProject(rule.projectId)?.name : undefined,
-      })),
-    }));
-  register("routing_upsert", "Create or update a rule for matching inbound events.", RoutingInput, false,
-    (rule) => {
-      if (!core.getRole(rule.targetRoleId)) throw new HelmError("not_found", "Target agent not found.");
-      if (rule.projectId && !core.getProject(rule.projectId)) throw new HelmError("not_found", "Target project not found.");
-      return core.upsertRoutingRule({ rule });
-    });
-  register("routing_delete", "Delete a routing rule.", z.object({ id: RuleId }), false,
-    (p) => {
-      core.deleteRoutingRule(p.id);
-      return { ok: true };
-    });
-  register("event_list", "List recent inbound events by source and status.", EventInput, true,
-    (p) => {
-      const { items, nextCursor } = core.listEvents(p);
-      return {
-        items: items.map(({ payload: _payload, ...event }) => ({ ...event, summary: redactTokens(event.summary) })),
-        nextCursor,
-      };
-    });
-
   register("agent_update", "Update Helm's own configuration (model, harness, instructions, pod overrides).", z.object({ id: Id.optional(), patch: AgentPatch }), false,
     ({ patch }) => {
       const role = core.getRole(DEFAULT_MAIN_AGENT_ID);
@@ -164,5 +134,5 @@ export function registerSelfConfigTools(registry: ToolRegistry, s: SelfConfigSer
     (p, ctx) => ({ server: mcpView(s.mcpClients.register({ ...p, registeredBy: ctx.roleId ?? "owner" })) }));
   register("mcp_server_remove", "Remove an MCP server.", z.object({ id: Id }), false,
     (p) => ({ ok: s.mcpClients.remove(p.id) }));
-  register("diagnostics", "Check connectors, routing, credentials, and recent run failures.", Empty, true, s.diagnostics);
+  register("diagnostics", "Check connectors, credentials, and recent run failures.", Empty, true, s.diagnostics);
 }

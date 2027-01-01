@@ -4,7 +4,7 @@ import { ConnectorKind, type ConnectorConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { connectorLabel, placeLabel, storedConnectorName } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
-import { cx, Modal, Pill, Segmented, Spinner, Toggle, useAction } from "./ui";
+import { cx, Modal, Pill, Spinner, Toggle, useAction } from "./ui";
 
 export interface SecretFieldValue {
   /** Existing `secret:<name>` or `env:<VAR>` reference (when not pasting a new raw value). */
@@ -17,11 +17,11 @@ const emptySecret = (ref = ""): SecretFieldValue => ({ ref, raw: "" });
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
-const KNOWN_KEYS: Record<ConnectorKind, readonly string[]> = {
-  slack: ["socketMode", "appToken", "botToken", "signingSecret", "ownerUserId", "botUserId"],
-  github: ["webhookSecret", "reviewerLogin"],
-  webhook: ["secret"],
-  cron: [],
+const EDITABLE_KINDS: ConnectorKind[] = [...ConnectorKind.options];
+
+const KNOWN_KEYS: Partial<Record<ConnectorKind, readonly string[]>> = {
+  slack: ["socketMode", "appToken", "botToken", "ownerUserId", "botUserId"],
+  github: ["reviewerLogin"],
   android: [],
   board: [],
   internal: [],
@@ -34,13 +34,12 @@ export function sanitizeSecretSlug(name: string): string {
 export function buildConnectorConfig(input: {
   kind: ConnectorKind;
   base: Record<string, unknown>;
-  slack: { socketMode: boolean; appToken: string; botToken: string; signingSecret: string; ownerUserId: string; botUserId: string };
-  github: { webhookSecret: string; reviewerLogin: string };
-  webhook: { secret: string };
+  slack: { socketMode: boolean; appToken: string; botToken: string; ownerUserId: string; botUserId: string };
+  github: { reviewerLogin: string };
 }): Record<string, unknown> {
   // Preserve unknown/custom keys from base while overwriting known fields cleanly.
   const next: Record<string, unknown> = {};
-  const known = new Set(KNOWN_KEYS[input.kind]);
+  const known = new Set(KNOWN_KEYS[input.kind] ?? []);
   for (const [k, v] of Object.entries(input.base)) {
     if (!known.has(k)) next[k] = v;
   }
@@ -52,14 +51,10 @@ export function buildConnectorConfig(input: {
     next.socketMode = input.slack.socketMode;
     setOpt("appToken", input.slack.appToken);
     setOpt("botToken", input.slack.botToken);
-    setOpt("signingSecret", input.slack.signingSecret);
     setOpt("ownerUserId", input.slack.ownerUserId);
     setOpt("botUserId", input.slack.botUserId);
   } else if (input.kind === "github") {
-    setOpt("webhookSecret", input.github.webhookSecret);
     setOpt("reviewerLogin", input.github.reviewerLogin);
-  } else if (input.kind === "webhook") {
-    setOpt("secret", input.webhook.secret);
   }
   return next;
 }
@@ -151,8 +146,8 @@ function SecretRefInput({
 }
 
 export function ConnectorEditor({ connector, close }: { connector?: ConnectorConfig; close: () => void }) {
-  const { call, callSystem, origin, notify } = useHelmStore(useShallow((state) => ({
-    call: state.call, callSystem: state.callSystem, origin: state.origin, notify: state.notify,
+  const { call, callSystem, notify } = useHelmStore(useShallow((state) => ({
+    call: state.call, callSystem: state.callSystem, notify: state.notify,
   })));
   const initial = (connector?.config ?? {}) as Record<string, unknown>;
   const [name, setName] = useState(connector ? connectorLabel(connector) : "");
@@ -163,17 +158,12 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
   const [rawJson, setRawJson] = useState(() => JSON.stringify(initial, null, 2));
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const [socketMode, setSocketMode] = useState<boolean>(initial.socketMode !== false);
   const [slackAppToken, setSlackAppToken] = useState<SecretFieldValue>(() => emptySecret(str(initial.appToken)));
   const [slackBotToken, setSlackBotToken] = useState<SecretFieldValue>(() => emptySecret(str(initial.botToken)));
-  const [slackSigningSecret, setSlackSigningSecret] = useState<SecretFieldValue>(() => emptySecret(str(initial.signingSecret)));
   const [slackOwnerUserId, setSlackOwnerUserId] = useState(() => str(initial.ownerUserId));
   const [slackBotUserId, setSlackBotUserId] = useState(() => str(initial.botUserId));
 
-  const [githubWebhookSecret, setGithubWebhookSecret] = useState<SecretFieldValue>(() => emptySecret(str(initial.webhookSecret)));
   const [githubReviewerLogin, setGithubReviewerLogin] = useState(() => str(initial.reviewerLogin));
-
-  const [webhookSecret, setWebhookSecret] = useState<SecretFieldValue>(() => emptySecret(str(initial.secret)));
 
   const rawJsonError = (() => {
     if (!showRaw) return undefined;
@@ -210,7 +200,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
 
   return <Modal
     title={connector ? `Edit ${connectorLabel(connector)}` : "Add connector"}
-    description="Connect Slack, GitHub, webhooks, cron, or Android to Helm's zero-LLM event bus."
+    description="Connect Slack, GitHub, or Android to receive events in Helm."
     onClose={close}
     width={560}
   >
@@ -223,15 +213,11 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
         } else {
           const appToken = kind === "slack" ? await resolveSecret(slackAppToken, defaultSecret("app_token")) : "";
           const botToken = kind === "slack" ? await resolveSecret(slackBotToken, defaultSecret("bot_token")) : "";
-          const signingSecret = kind === "slack" ? await resolveSecret(slackSigningSecret, defaultSecret("signing_secret")) : "";
-          const ghSecret = kind === "github" ? await resolveSecret(githubWebhookSecret, defaultSecret("webhook_secret")) : "";
-          const whSecret = kind === "webhook" ? await resolveSecret(webhookSecret, defaultSecret("secret")) : "";
           config = buildConnectorConfig({
             kind,
             base: initial,
-            slack: { socketMode, appToken, botToken, signingSecret, ownerUserId: slackOwnerUserId, botUserId: slackBotUserId },
-            github: { webhookSecret: ghSecret, reviewerLogin: githubReviewerLogin },
-            webhook: { secret: whSecret },
+            slack: { socketMode: true, appToken, botToken, ownerUserId: slackOwnerUserId, botUserId: slackBotUserId },
+            github: { reviewerLogin: githubReviewerLogin },
           });
         }
         const trimmedName = name.trim() || placeLabel(kind);
@@ -253,45 +239,26 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
             setKind(nextKind);
             if (!name.trim()) setName(placeLabel(nextKind));
           }}>
-            {ConnectorKind.options.map((item) => <option key={item} value={item}>{placeLabel(item)}</option>)}
+            {EDITABLE_KINDS.map((item) => <option key={item} value={item}>{placeLabel(item)}</option>)}
           </select>
         </label>
       </div>
 
       {!showRaw && kind === "slack" && <div className="flex flex-col gap-3">
-        <div className="flex items-center gap-3">
-          <span className="text-xs font-medium text-fg-2">Connection mode</span>
-          <span className="ml-auto">
-            <Segmented
-              label="Slack mode"
-              size="sm"
-              value={socketMode ? "socket" : "webhook"}
-              onChange={(v) => setSocketMode(v === "socket")}
-              options={[
-                { value: "socket", label: "Socket Mode (recommended)" },
-                { value: "webhook", label: "Events Webhook" },
-              ]}
-            />
-          </span>
-        </div>
-        <p className="-mt-1.5 text-2xs text-fg-3">
-          {socketMode
-            ? "Outbound WebSocket from the anchor pod — no public URL or open port required."
-            : <>Slack sends HTTP events to <span className="font-mono text-fg-2">{origin}/api/events/slack</span> (requires Signing Secret).</>}
+        <p className="text-2xs text-fg-3">
+          Outbound WebSocket using Socket Mode — no public URL or open port required. For Hub webhooks, set up a webhook under Settings › Integrations › Webhooks.
         </p>
 
-        {socketMode && (
-          <SecretRefInput
-            label="App-Level Token (xapp-…)"
-            required
-            value={slackAppToken}
-            onChange={setSlackAppToken}
-            secrets={secrets}
-            defaultSecretName={defaultSecret("app_token")}
-            placeholder="xapp-1-…"
-            hint="Slack app → Basic Information → App-Level Tokens (scope: connections:write)."
-          />
-        )}
+        <SecretRefInput
+          label="App-Level Token (xapp-…)"
+          required
+          value={slackAppToken}
+          onChange={setSlackAppToken}
+          secrets={secrets}
+          defaultSecretName={defaultSecret("app_token")}
+          placeholder="xapp-1-…"
+          hint="Slack app → Basic Information → App-Level Tokens (scope: connections:write)."
+        />
 
         <SecretRefInput
           label="Bot Token (xoxb-…)"
@@ -303,19 +270,6 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
           placeholder="xoxb-…"
           hint="OAuth & Permissions → Bot User OAuth Token (chat:write, app_mentions:read, im/mpim/channels/groups:history)."
         />
-
-        {!socketMode && (
-          <SecretRefInput
-            label="Signing Secret"
-            required
-            value={slackSigningSecret}
-            onChange={setSlackSigningSecret}
-            secrets={secrets}
-            defaultSecretName={defaultSecret("signing_secret")}
-            placeholder="32-char Slack signing secret"
-            hint="Basic Information → App Credentials → Signing Secret (verifies X-Slack-Signature)."
-          />
-        )}
 
         <div className="grid grid-cols-2 gap-3">
           <label className="label">Your Slack Member ID <span className="font-normal text-fg-3">(optional)</span>
@@ -344,48 +298,14 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
 
       {!showRaw && kind === "github" && <div className="flex flex-col gap-3">
         <p className="text-xs text-fg-3">
-          For an internet-exposed, durable endpoint that queues events while pods sleep, use a webhook on Helm Hub: Settings › Integrations › Webhooks.
+          GitHub webhooks arrive through Helm Hub (Settings › Integrations › Webhooks) so events are queued while computers sleep.
         </p>
-        <p className="text-xs text-fg-3">
-          For direct pod delivery instead, point your GitHub repository or organization webhook to <span className="font-mono text-fg-2 selectable">{origin}/api/webhooks/github</span> (Content type: <span className="font-mono">application/json</span>). Tracks PRs by <span className="font-mono">T-N</span> keys, CI status, and automated reviews with zero LLM calls.
-        </p>
-        <SecretRefInput
-          label="Webhook Secret"
-          required
-          value={githubWebhookSecret}
-          onChange={setGithubWebhookSecret}
-          secrets={secrets}
-          defaultSecretName={defaultSecret("webhook_secret")}
-          placeholder="Shared webhook secret"
-          hint="Must match the Secret set in GitHub → Settings → Webhooks (verifies X-Hub-Signature-256)."
-        />
         <label className="label">Automated reviewer login <span className="font-normal text-fg-3">(optional)</span>
           <input className="field font-mono text-sm" value={githubReviewerLogin} onChange={(e) => setGithubReviewerLogin(e.target.value)}
             placeholder="chatgpt-codex-connector[bot]" spellCheck={false} />
           <span className="text-2xs font-normal text-fg-3">GitHub login whose review comments flip a PR's automated review state to clean.</span>
         </label>
       </div>}
-
-      {!showRaw && kind === "webhook" && <div className="flex flex-col gap-3">
-        <p className="text-xs text-fg-3">
-          Accepts generic JSON POST events at <span className="font-mono text-fg-2 selectable">{origin}/api/events/webhook</span> and passes them through your routing rules.
-        </p>
-        <SecretRefInput
-          label="Shared Secret"
-          value={webhookSecret}
-          onChange={setWebhookSecret}
-          secrets={secrets}
-          defaultSecretName={defaultSecret("secret")}
-          placeholder="Optional verification secret"
-          hint="Optional Bearer / HMAC secret required from callers posting to this webhook."
-        />
-      </div>}
-
-      {!showRaw && kind === "cron" && (
-        <p className="rounded-lg border border-line bg-field/40 p-3 text-xs leading-5 text-fg-3">
-          Scheduled jobs run automatically on the mesh anchor pod with fenced leases (so jobs never fire twice across pods). No credentials are needed — just keep this connector enabled and add routing rules for <span className="font-mono text-fg-2">cron</span> events.
-        </p>
-      )}
 
       {!showRaw && kind === "android" && (
         <p className="rounded-lg border border-line bg-field/40 p-3 text-xs leading-5 text-fg-3">
@@ -412,9 +332,8 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
             const preview = buildConnectorConfig({
               kind,
               base: initial,
-              slack: { socketMode, appToken: slackAppToken.ref, botToken: slackBotToken.ref, signingSecret: slackSigningSecret.ref, ownerUserId: slackOwnerUserId, botUserId: slackBotUserId },
-              github: { webhookSecret: githubWebhookSecret.ref, reviewerLogin: githubReviewerLogin },
-              webhook: { secret: webhookSecret.ref },
+              slack: { socketMode: true, appToken: slackAppToken.ref, botToken: slackBotToken.ref, ownerUserId: slackOwnerUserId, botUserId: slackBotUserId },
+              github: { reviewerLogin: githubReviewerLogin },
             });
             setRawJson(JSON.stringify(preview, null, 2));
           }

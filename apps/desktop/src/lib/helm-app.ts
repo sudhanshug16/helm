@@ -3,14 +3,88 @@
  * Only settings and a few visible actions, never a capture: see `DESKTOP_CALLS` in `@helm/protocol`.
  */
 import { useEffect } from "react";
-import { APP_KEY_HEADER, type DesktopCall, type DictationHotkey, type MicrophoneChoice, type SavedRecording } from "@helm/protocol";
+import { APP_KEY_HEADER, type DesktopCall, type DiagLogEntry, type DictationHotkey, type MicrophoneChoice, type SavedRecording } from "@helm/protocol";
 import { create } from "zustand";
 import { isBrowserTab } from "./browser-tab-flag";
-import type {
-  DesktopDiagnosticsBundle, DesktopPointAskRegistration, DesktopShortcutRegistration, DesktopTelemetryStatus,
-} from "./desktop-bridge";
 import type { OsPermissionKey, OsPermissionsSnapshot } from "./permissions";
 import type { PointAskConfig } from "./point-context";
+
+export interface DesktopCliInstallStatus {
+  supported: boolean;
+  installed: boolean;
+  installedPath?: string;
+  linkedPaths: string[];
+  binaryPath?: string;
+  inSystemPath: boolean;
+  conflictPath?: string;
+  detail?: string;
+}
+
+export interface DesktopShortcutRegistration {
+  registered: boolean;
+  shortcut: string;
+  error?: string;
+  /** `permission_denied` (Accessibility / Input Monitoring), `unsupported_platform`, `missing_helper`, … */
+  errorCode?: string;
+  ok?: boolean;
+}
+
+export interface DesktopReservedShortcut { label: string; shortcut: string }
+
+export interface DesktopPointAskRegistration {
+  ok: boolean;
+  registered: boolean;
+  shortcut: string;
+  error?: string;
+  errorCode?: string;
+}
+
+export interface DesktopTelemetryStatus {
+  configured: boolean;
+  enabled: boolean;
+  active: boolean;
+  environment: "development" | "production";
+  release: string;
+}
+
+export type DesktopProcessKind = "main" | "gpu" | "network" | "shell" | "hud" | "renderer" | "utility";
+
+export interface DesktopProcessMemoryEntry {
+  pid: number;
+  kind: DesktopProcessKind;
+  type: string;
+  label: string;
+  redactedLabel: string;
+  memoryMB: number;
+  cpuPercent?: number;
+  webContentsCount?: number;
+}
+
+export interface DesktopMemorySnapshot {
+  capturedAt: string;
+  totalMB: number;
+  mainMB: number;
+  gpuMB: number;
+  rendererMB: number;
+  processCount: number;
+  rendererCount: number;
+  processes: DesktopProcessMemoryEntry[];
+}
+
+/** `diagnostics.get`: the Helm app's half of the 1-click Diagnostics bundle (already redacted). */
+export interface DesktopDiagnosticsBundle {
+  generatedAt: string;
+  appVersion: string;
+  electronVersion?: string;
+  chromeVersion?: string;
+  platform: string;
+  arch: string;
+  osRelease?: string;
+  osPermissions: OsPermissionsSnapshot | null;
+  memory?: DesktopMemorySnapshot | null;
+  logDir: string | null;
+  mainEntries: DiagLogEntry[];
+}
 
 export interface HelmAppStatus { version: string; platform: string }
 interface HelmAppState { state: "checking" | "ready" | "offline"; status?: HelmAppStatus; problem?: string }

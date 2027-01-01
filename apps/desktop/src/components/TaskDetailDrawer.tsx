@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput, type Thread,
+  canTransitionTask, isPRReadyToShip, isTerminalRunStatus, runOnOf, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type RunOn, type Task, type TaskUpdateInput, type Thread,
 } from "@helm/protocol";
 import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
 import { useIsDeveloperMode } from "../lib/dev-mode";
@@ -17,6 +17,7 @@ import { ChatPane } from "./ChatPane";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ProjectSelect } from "./ProjectPicker";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
+import { RunOnPicker } from "./RunOnPicker";
 import { T3StatusPill, T3ThreadList } from "./T3Status";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
@@ -207,14 +208,31 @@ function TaskDescription({ editor }: { editor: TaskEditor }) {
   </section>;
 }
 
-/** Status, Priority, Project, Due date, Labels (all live-editable) and Updated. */
+/** Status, Priority, Project, Run on, Due date, Labels (all live-editable) and Updated. */
 function TaskProperties({ editor, strip = false }: {
   editor: TaskEditor;
   /** A compact wrapping metadata strip (Chat's top task panel) instead of the drawer's labelled rows. */
   strip?: boolean;
 }) {
   const { task, action, update } = editor;
+  const { call, computers, primaryThread } = useHelmStore(useShallow((state) => ({
+    call: state.call,
+    computers: state.computers,
+    primaryThread: task ? taskPrimaryThread(task, state.threads, task.id) : undefined,
+  })));
   if (!task) return null;
+  const currentRunOn = primaryThread ? runOnOf(primaryThread) : undefined;
+  const showRunOn = computers.length >= 2 || !!currentRunOn;
+  const pickRunOn = async (next: RunOn | undefined) => {
+    let thread = primaryThread;
+    if (!thread) {
+      const created = await call("threads.create", { kind: "task_thread", taskId: task.id, title: task.title });
+      thread = created.thread;
+      useHelmStore.setState((state) => applyEvent(state, { type: "thread.created", thread: created.thread }));
+    }
+    const { thread: updated } = await call("threads.setPod", { threadId: thread.id, podId: next?.podId ?? null, only: next?.only ?? true });
+    useHelmStore.setState((state) => applyEvent(state, { type: "thread.updated", thread: updated }));
+  };
   const Row = strip ? StripProp : PropRow;
   return <section data-task-properties={strip ? "strip" : "rows"} aria-label={strip ? "Properties" : undefined}
     className={strip ? "flex flex-wrap items-end gap-x-4 gap-y-2" : "flex flex-col gap-0.5"}>
@@ -234,6 +252,7 @@ function TaskProperties({ editor, strip = false }: {
       </select></div></Row>
     <Row label="Project"><ProjectSelect value={task.projectId ?? null} disabled={action.busy}
       onChange={(projectId) => void action.run(() => update({ projectId }))} /></Row>
+    {showRunOn && <Row label="Run on"><RunOnPicker value={currentRunOn} onPick={pickRunOn} disabled={action.busy} placement="down" noun="task" /></Row>}
     <Row label="Due"><div className="flex items-center gap-1">
       <input key={task.dueAt ?? "none"} type="datetime-local" className="field h-7 min-w-0 flex-1 text-xs tnum" aria-label="Due date" defaultValue={toLocalInput(task.dueAt)}
         disabled={action.busy} onBlur={(e) => {

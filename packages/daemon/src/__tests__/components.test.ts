@@ -1,11 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DEFAULT_FLAGSHIP_MODEL, type ModelConfig } from "@helm/protocol";
-import { cronMatches, parseCron } from "../events/connectors/cron";
 import { estimateCostUsd, LlmRouter, lookupPrice } from "../llm/router";
 import { SecretStore } from "../secrets";
 import { CliRunner } from "../tools/cli-runner";
 import { McpClientManager } from "../tools/mcp-client";
-import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until } from "./helpers";
 
 afterAll(() => cleanupDirs());
@@ -225,36 +223,6 @@ describe("LLM router adapters (native fetch, streaming)", () => {
   });
 });
 
-describe("cron", () => {
-  test("5-field parsing, ranges, steps, names, dom/dow OR semantics", () => {
-    const at = (iso: string) => new Date(iso);
-    expect(cronMatches("*/15 9-17 * * mon-fri", at("2026-12-07T09:30:00Z"))).toBe(true); // Monday
-    expect(cronMatches("*/15 9-17 * * mon-fri", at("2026-12-06T09:30:00Z"))).toBe(false); // Sunday
-    expect(cronMatches("0 0 1 * 0", at("2026-12-06T00:00:00Z"))).toBe(true); // Sunday, not the 1st
-    expect(cronMatches("@daily", at("2026-12-07T00:00:00Z"))).toBe(true);
-    expect(cronMatches("0 9 * * *", at("2026-12-07T14:00:00Z"), "America/New_York")).toBe(true);
-    expect(() => parseCron("61 * * * *")).toThrow();
-    expect(() => parseCron("* * *")).toThrow();
-  });
-
-  test("scheduler emits one deduped cron event per tick on the anchor; rules decide what happens", async () => {
-    const t = await startDaemon({ coreOptions: { seedDefaults: true } });
-    try {
-      await t.rpc("cron.jobs.upsert", { name: "daily-digest", schedule: "0 9 * * *", summary: "digest" });
-      const { roles } = await t.rpc("agents.list");
-      const orch = roles[0]; // Helm, the one agent
-      await t.rpc("routing.rules.upsert", { rule: { name: "digest", source: "cron", matchPattern: "daily-digest:**", targetRoleId: orch.id, action: "create_task" } });
-      expect((await t.rpc("cron.tick", { at: "2026-12-07T08:59:10Z" })).fired).toEqual([]);
-      expect((await t.rpc("cron.tick", { at: "2026-12-07T09:00:05Z" })).fired).toEqual(["daily-digest"]);
-      expect((await t.rpc("cron.tick", { at: "2026-12-07T09:00:40Z" })).fired).toEqual([]);
-      const tasks = (await t.rpc("tasks.list", {})).items.filter((x: { title: string }) => x.title === "digest");
-      expect(tasks.length).toBe(1);
-    } finally {
-      await t.stop();
-    }
-  });
-});
-
 describe("MCP client + CLI discovery", () => {
   test("registers an HTTP MCP server (another helmd), discovers and calls its tools", async () => {
     const remote = await startDaemon();
@@ -307,8 +275,8 @@ describe("MCP client + CLI discovery", () => {
 });
 
 describe("Slack Socket Mode", () => {
-  test("connects via apps.connections.open, acks envelopes, ingests events", async () => {
-    const acks: string[] = [];
+  test("connects via apps.connections.open, and confirms an event once it is stored", async () => {
+    const acks: string[] = [], ts = `${Math.floor(Date.now() / 1000)}.000100`;
     const slackWs = Bun.serve({
       port: 0,
       fetch(req, server) {
@@ -322,7 +290,7 @@ describe("Slack Socket Mode", () => {
             JSON.stringify({
               envelope_id: "env-1",
               type: "events_api",
-              payload: { type: "event_callback", event_id: "EvS1", event: { type: "app_mention", user: "UTEAM", text: "<@UB> status?", channel: "C-OPS", ts: "1.0001" } },
+              payload: { type: "event_callback", event_id: "EvS1", event: { type: "app_mention", user: "UTEAM", text: "<@UB> status?", channel: "C-OPS", ts } },
             }),
           );
         },
@@ -341,8 +309,8 @@ describe("Slack Socket Mode", () => {
     const t = await startDaemon({ fetch: fakeFetch, background: true, config: { slack: { appToken: "xapp-test", botUserId: "UB", apiBaseUrl: "https://slack.test/api" } } });
     try {
       await until(() => acks.includes("env-1"));
-      const ev = await until(async () => (await t.rpc("events.list", { source: "slack" })).items[0]);
-      expect(ev).toMatchObject({ actorId: "UTEAM", channelOrRepo: "C-OPS", summary: "@helm status?" });
+      const [said] = t.daemon.core.threads.transcript(t.daemon.core.ensureRoleMainThread().id);
+      expect(said).toMatchObject({ authorType: "team_member", authorId: "UTEAM", content: `[slack C-OPS] @helm status?\n\n(Slack C-OPS, thread_ts ${ts}; reply with slack_post_message)` });
     } finally {
       await t.stop();
       slackWs.stop(true);
@@ -350,32 +318,3 @@ describe("Slack Socket Mode", () => {
   });
 });
 
-describe("anchor failover", () => {
-  test("when the anchor pod stops heartbeating, the survivor takes the anchor lease", async () => {
-    const p1 = await startDaemon({ coreOptions: { podOfflineAfterMs: 250 } });
-    const p2 = await startDaemon({ config: { peers: [p1.url] }, coreOptions: { podOfflineAfterMs: 250, seedDefaults: false } });
-    try {
-      await p2.rpc("mesh.sync");
-      await p1.rpc("mesh.sync");
-      const anchor = [p1.daemon.core.podId, p2.daemon.core.podId].sort()[0];
-      expect((await p1.rpc("mesh.status")).anchorPodId).toBe(anchor);
-      expect((await p2.rpc("mesh.status")).anchorPodId).toBe(anchor);
-      const [dead, survivor] = anchor === p1.daemon.core.podId ? [p1, p2] : [p2, p1];
-      await dead.stop();
-      await Bun.sleep(300);
-      await survivor.rpc("mesh.sync");
-      const status = await survivor.rpc("mesh.status");
-      expect(status.anchorPodId).toBe(survivor.daemon.core.podId);
-      expect(status.isAnchor).toBe(true);
-    } finally {
-      await p1.stop().catch(() => undefined);
-      await p2.stop().catch(() => undefined);
-    }
-  });
-});
-
-describe("Slack signature helper", () => {
-  test("hmac matches Slack's documented v0 scheme", () => {
-    expect(hmacSha256Hex("8f742231b10e8888abcd99yyyzzz85a5", "v0:1531420618:token=xyz")).toBe("7d1e505747e16b2e9a5cb99318cbd784d12290a7129487637e0b023164e4aafb");
-  });
-});

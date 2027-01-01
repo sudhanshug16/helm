@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Install or update Helm on Apple Silicon macOS or Linux (x86_64 desktop + CLI; arm64 CLI & daemon).
+Install or update Helm on Apple Silicon macOS (15+) or Linux (x86_64 and arm64).
 
   --version <tag>    Release to install (default: latest stable release)
   --cli-only         Install the helm / helmd CLI & daemon only (alias: --daemon-only)
@@ -291,20 +291,15 @@ main() {
   [[ $repo =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ && ${repo#*/} != . && ${repo#*/} != .. ]] || die "Expected --repo <owner/name>."
   bin_dir=$(absolute_dir "${bin_dir:-$HOME/.local/bin}")
   app_dir=$(absolute_dir "${app_dir:-/Applications}")
-  local os arch platform desktop_suffix
+  local os arch platform desktop_suffix deb_suffix=''
   local -a hash_command apt_command
   os=$(uname -s)
   arch=$(uname -m)
   case "$os/$arch" in
     Darwin/arm64) platform=darwin-arm64; desktop_suffix=aarch64.dmg; hash_command=(shasum -a 256) ;;
-    Linux/x86_64) platform=linux-x64; desktop_suffix=amd64.AppImage; hash_command=(sha256sum) ;;
-    Linux/aarch64|Linux/arm64)
-      platform=linux-arm64; desktop_suffix=''; hash_command=(sha256sum)
-      if [[ $mode != daemon-only ]]; then
-        die "Linux arm64 releases currently ship the helm / helmd CLI & daemon only. Re-run with --cli-only (or --daemon-only)."
-      fi
-      ;;
-    *) die "Unsupported platform: $os/$arch. Use Apple Silicon macOS or Linux (x86_64, or arm64 with --cli-only)." ;;
+    Linux/x86_64) platform=linux-x64; desktop_suffix=amd64.AppImage; deb_suffix=amd64.deb; hash_command=(sha256sum) ;;
+    Linux/aarch64|Linux/arm64) platform=linux-arm64; desktop_suffix=aarch64.AppImage; deb_suffix=arm64.deb; hash_command=(sha256sum) ;;
+    *) die "Unsupported platform: $os/$arch. Use Apple Silicon macOS or Linux (x86_64 or arm64)." ;;
   esac
   require "${hash_command[0]}"
   if [[ $mode != desktop-only ]]; then
@@ -315,6 +310,14 @@ main() {
   if [[ $os == Darwin ]]; then
     require xattr
     if [[ $mode != daemon-only ]]; then
+      if command -v sw_vers >/dev/null 2>&1; then
+        local macos_version macos_major
+        macos_version=$(sw_vers -productVersion 2>/dev/null || true)
+        macos_major=${macos_version%%.*}
+        if [[ $macos_major =~ ^[0-9]+$ ]] && (( macos_major < 15 )); then
+          die "Helm for macOS requires macOS 15 or newer (this Mac is running macOS $macos_version). Re-run with --cli-only for helm/helmd alone."
+        fi
+      fi
       require hdiutil
       require ditto
     fi
@@ -327,7 +330,7 @@ main() {
       require sudo
       apt_command=(sudo -- apt-get)
     fi
-    desktop_suffix=amd64.deb
+    desktop_suffix=$deb_suffix
   fi
 
   # EXIT also runs after a signal, and keeps the disk image mounted only during installation.

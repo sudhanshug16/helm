@@ -22,7 +22,7 @@ function flakyPod() {
   const results: Record<string, () => unknown> = {
     "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
     "tasks.list": () => ({ items: [] }), "agents.list": () => ({ roles: [] }), "projects.list": () => ({ projects: [] }),
-    "threads.list": () => ({ items: threads }), "runs.list": () => ({ items: [] }), "events.list": () => ({ items: [] }),
+    "threads.list": () => ({ items: threads }), "runs.list": () => ({ items: [] }), "triggers.list": () => ({ items: [] }),
     "browser.tabs.list": () => ({ tabs: [tab], available: true, running: true }),
   };
   const server = Bun.serve({
@@ -116,8 +116,8 @@ describe("parts of a pod's data that fail to load", () => {
   }, 10_000);
 
   test("methods an older pod lacks, and parts that may fail quietly, are not reported", async () => {
-    await connect((pod) => pod.failing.add("events.list"));
-    expect(store()).toMatchObject({ notLoaded: [], notices: [], events: [], connectors: [] });
+    await connect((pod) => pod.failing.add("triggers.list"));
+    expect(store()).toMatchObject({ notLoaded: [], notices: [], triggers: [], connectors: [] });
   });
 
   test("reconnect: keeps what was loaded, says nothing, and catches up", async () => {

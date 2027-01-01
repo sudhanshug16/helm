@@ -1,4 +1,4 @@
-/// Keys that work in every app: combinations, a lone modifier, and Escape while something is on screen (`electron/modifier-hotkey.ts`).
+/// Keys that work in every app: combinations, a lone modifier, and Escape while something is on screen.
 ///
 /// Who wants a key calls `want`, and hears `key` when it is pressed: "toggle" for a combination or a quick tap, "start" and
 /// "stop" around a lone modifier that is held. `hotkey` means that the key began or stopped working: read it with `state_of`.
@@ -342,7 +342,7 @@ priv fn did(mut app: helm.App, what: Did) {
 pub const HOLD_MS: u64 = 350
 priv const TAP_MS: u64 = 1_500
 
-/// One modifier key on its own, as `helm-modifier-key.swift` read it.
+/// One modifier key on its own (tap toggles, hold is push-to-talk).
 pub struct Tap {
     priv down: bool = false
     priv at: u64 = 0

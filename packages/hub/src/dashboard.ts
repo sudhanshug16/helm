@@ -288,7 +288,7 @@ const SCRIPT = `
     return '<div class="feed">' + events.map(function (e) {
       return '<div class="item"><div class="row1"><span class="mono">#' + esc(e.seq) + "</span><strong>" + esc(e.topic) + "</strong>" +
         '<span class="muted">' + esc(e.source) + "</span>" +
-        (e.claims ? '<span class="badge ok">claimed ×' + esc(e.claims) + "</span>" : '<span class="badge warn">waiting for Helm</span>') +
+        (e.doneAt ? '<span class="badge ok">done ' + ago(e.doneAt) + "</span>" : '<span class="badge warn">waiting for Helm</span>') +
         (e.dedupeKey ? '<span class="muted mono">dedupe ' + esc(e.dedupeKey) + "</span>" : "") +
         '<span class="spacer"></span><span class="muted">' + ago(e.receivedAt) + "</span></div>" +
         "<details><summary>Payload</summary><pre>" + esc(JSON.stringify(e.payload, null, 2)) + "</pre></details></div>";
@@ -383,7 +383,7 @@ const SCRIPT = `
         kpi("N+1 warnings · 7d", num(o.nPlusOneWarnings), num(o.runs.nPlusOneRunsLast7d) + " runs affected", o.nPlusOneWarnings ? "warn" : "") +
         kpi("Open issues", num(o.openIssues), num(o.issues.acknowledged) + " acknowledged", o.openIssues ? "danger" : "") +
         kpi("Token spend · month", usd(o.usage.totals.estimatedCostUsd), num(o.usage.totals.inputTokens + o.usage.totals.outputTokens) + " tokens · " + num(o.usage.totals.requests) + " req") +
-        kpi("Queued events", num(o.events.total), "webhook deliveries") +
+        kpi("Waiting events", num(o.events.waiting), "webhook deliveries that no Helm has taken yet") +
         "</div>";
       html += '<div class="grid two">' +
         card("Spend by user", null, table([{ label: "User" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Est. cost", num: true }],

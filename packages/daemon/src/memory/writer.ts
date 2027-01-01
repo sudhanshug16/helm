@@ -1,11 +1,11 @@
 import type { HelmCore, MatterAssociationSpec } from "@helm/core";
-import { MatterEntityType, type InboundEvent, type Matter, type Thread } from "@helm/protocol";
+import { MatterEntityType, type Matter, type Thread } from "@helm/protocol";
 import { z } from "zod";
 import type { CompleteInput, CompleteResult } from "../agents/runtime";
 import { errorMessage, type Logger } from "../util/log";
 
 /**
- * Background Memory Writer: turns finished foreground conversations and inbound events into
+ * Background Memory Writer: turns finished foreground conversations into
  * Matters (unified memory), without ever interrupting the user.
  *
  *   1. Deterministic noise filter ($0): empty / trivial chatter ("ok", "thanks", heartbeats) is ignored.
@@ -21,7 +21,7 @@ import { errorMessage, type Logger } from "../util/log";
 
 export const MEMORY_WRITER_MAX_CANDIDATES = 10;
 export const MEMORY_WRITER_SETTLE_MS = 30_000;
-/** Maximum wait before flushing an active thread / event queue even if messages keep arriving (5 min). */
+/** Maximum wait before flushing an active thread even if messages keep arriving (5 min). */
 export const MEMORY_WRITER_MAX_WAIT_MS = 5 * 60_000;
 /** Messages per thread batch (processed oldest-first so none are skipped). */
 export const MEMORY_WRITER_MAX_ITEMS = 40;
@@ -64,10 +64,10 @@ export const MemoryWriterPlanSchema = z.object({
 });
 export type MemoryWriterPlan = z.infer<typeof MemoryWriterPlanSchema>;
 
-/** One piece of source material in a batch (a thread message or an inbound event). */
+/** One message of a batch. */
 export interface WriterItem {
-  kind: "thread_message" | "event";
-  /** Message / event id (evidence `sourceKey`). */
+  kind: "thread_message";
+  /** Evidence `sourceKey`. */
   id: string;
   author: string;
   authorType?: string;
@@ -197,9 +197,6 @@ const evidenceBody = (items: WriterItem[]): string =>
     .join("\n\n")
     .slice(0, EVIDENCE_CHARS);
 
-const isOwnerAuthor = (i: Pick<WriterItem, "authorType">): boolean =>
-  i.authorType === "owner" || Boolean(i.authorType?.startsWith("owner,"));
-
 const SLACK_USER_ID_RE = /^[UW][A-Z0-9]{6,}$/;
 const SLACK_MENTION_RE = /<@([UW][A-Z0-9]{6,})(?:\|[^>]*)?>/g;
 
@@ -213,22 +210,21 @@ export function applyMemoryPlan(core: HelmCore, plan: MemoryWriterPlan, readSet:
     core.matters.batch(() => {
       for (const op of plan.operations) {
         const items = op.items.map((n) => batch.items[n - 1] as WriterItem);
-        const kind = items[0]?.kind ?? "thread_message";
         const occurredAt = items.reduce((max, i) => (i.occurredAt > max ? i.occurredAt : max), items[0]?.occurredAt ?? "");
         const evidence = {
-          sourceKind: kind,
+          sourceKind: "thread_message" as const,
           sourceKey: items.map((i) => i.id).join(","),
           body: evidenceBody(items),
           occurredAt: occurredAt || undefined,
           justification: op.justification,
           metadata: { ids: items.map((i) => i.id), ...(batch.thread ? { threadId: batch.thread.id } : {}) },
         };
-        // Never let an LLM mis-tag `person:owner` on a memory built solely from non-owner events.
-        const hasOwnerSource = items.some(isOwnerAuthor);
+        // Never let an LLM mis-tag `person:owner` on a memory built solely from what others wrote (in Slack, say).
+        const fromOthers = items.every((i) => i.authorType === "team_member");
         const associations: MatterAssociationSpec[] = [
           ...batch.sourceFacts.map((a) => ({ ...a, state: "confirmed" as const, origin: "source_fact" as const })),
           ...op.associations
-            .filter((a) => !(a.entityType === "person" && a.entityId.trim().toLowerCase() === "owner" && !hasOwnerSource && items.every((i) => i.kind === "event")))
+            .filter((a) => !(a.entityType === "person" && a.entityId.trim().toLowerCase() === "owner" && fromOthers))
             .map((a) => ({ entityType: a.entityType, entityId: a.entityId.trim(), state: a.state, origin: "model_inference" as const })),
         ];
         let id: string;
@@ -264,10 +260,10 @@ export function applyMemoryPlan(core: HelmCore, plan: MemoryWriterPlan, readSet:
 /* --------------------------------- prompt --------------------------------- */
 
 export const MEMORY_WRITER_SYSTEM = [
-  "You are Helm's background memory writer. You read a short batch of conversation messages or inbound events and decide whether anything in it is worth remembering long-term, then file it into Matters.",
+  "You are Helm's background memory writer. You read a short batch of conversation messages and decide whether anything in it is worth remembering long-term, then file it into Matters.",
   "A Matter is one remembered thing: a decision, a preference, a person or relationship, a commitment / deadline, an ongoing situation or project fact. Each has a concise title (<= 80 chars) and a one-line summary (<= 200 chars) that will be shown to every agent.",
   "Remember only durable, reusable information: explicit preferences and rules, decisions and their reasons, facts about people / customers / systems, commitments with dates, recurring problems. Ignore small talk, acknowledgements, transient single-day status or one-off meeting absences, tool chatter, and anything already fully captured by a candidate.",
-  "Attribution: ONLY items labeled (owner) or (owner, …) are written by the owner. Items labeled (team_member) or (teammate, NOT owner, …) are written by someone else — NEVER attribute their words, actions, or first-person pronouns ('I', 'my', 'I'm', 'we') to the owner or tag them with person:owner. Attribute them to that item's author (or 'a teammate' / their ID if unresolved).",
+  "Attribution: ONLY items labeled (owner) are written by the owner. Items labeled (team_member) are written by someone else — NEVER attribute their words, actions, or first-person pronouns ('I', 'my', 'I'm', 'we') to the owner or tag them with person:owner. Attribute them to that item's author (or 'a teammate' / their ID if unresolved).",
   "Prefer `append` to an existing candidate Matter when the batch is about the same thing (update its title / summary only if the new evidence changes them); `create` only for genuinely new Matters. Never invent matter ids: use only candidate ids given to you.",
   "Associations: add `project`, `task`, `thread`, `role` associations only with ids given to you; use `person`, `customer`, `system`, `topic` etc. with a short lowercase id (e.g. person:alice-chen). Use state `confirmed` only when the batch states the link explicitly, else `tentative`.",
   "Links: `same_matter` when a candidate is clearly a duplicate of the Matter you write, `related` for a meaningful connection.",
@@ -302,11 +298,11 @@ export interface MemoryWriterOptions {
   /** `AgentRuntime.complete`: the only way the writer talks to a model. */
   complete: <T>(input: CompleteInput<T>) => Promise<CompleteResult<T>>;
   logger: Logger;
-  /** Best-effort Slack user ID → display name lookup so inbound Slack events attribute real names. */
-  resolveSlackUsers?: (ids: readonly string[], teamId?: string) => Promise<Map<string, string>>;
-  /** Per-thread debounce after the last finished run / event (default 30s). */
+  /** Names for Slack user ids, as far as they can be found. */
+  resolveSlackUsers?: (ids: readonly string[]) => Promise<Map<string, string>>;
+  /** Per-thread debounce after the last finished run (default 30s). */
   settleMs?: number;
-  /** Maximum wait before flushing an active chat / queue even while messages keep arriving (default 5m). */
+  /** Maximum wait before flushing an active chat even while messages keep arriving (default 5m). */
   maxWaitMs?: number;
 }
 
@@ -314,13 +310,10 @@ export type WriterOutcome =
   | { status: "empty" | "noise" | "ignored" | "invalid" | "stale" | "unavailable" | "failed"; detail?: string }
   | { status: "applied"; created: string[]; appended: string[] };
 
-const EVENTS_KEY = "\u0000events";
-
 export class MemoryWriter {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly maxWaitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly inflight = new Map<string, Promise<WriterOutcome>>();
-  private readonly pendingEvents = new Map<string, InboundEvent>();
   private readonly abort = new AbortController();
   private readonly settleMs: number;
   private readonly maxWaitMs: number;
@@ -332,7 +325,7 @@ export class MemoryWriter {
     this.maxWaitMs = opts.maxWaitMs ?? MEMORY_WRITER_MAX_WAIT_MS;
   }
 
-  /** Listen for finished local foreground runs, owner messages (max-wait throttle), and locally ingested events. */
+  /** Listen for finished local foreground runs and owner messages (max-wait throttle). */
   start(): void {
     this.unsubscribe = this.opts.core.subscribe((e, remote) => {
       if (remote || this.stopped) return;
@@ -342,9 +335,6 @@ export class MemoryWriter {
       } else if (e.type === "message.created" && e.message.authorType === "owner") {
         const thread = this.opts.core.getThread(e.message.threadId);
         if (thread && thread.kind !== "system_internal") this.ensureMaxWait(thread.id);
-      } else if (e.type === "event.received" && e.event.status !== "filtered" && e.event.source !== "internal") {
-        this.pendingEvents.set(e.event.id, e.event);
-        this.schedule(EVENTS_KEY);
       }
     });
   }
@@ -377,7 +367,7 @@ export class MemoryWriter {
     this.maxWaitTimers.set(key, timer);
   }
 
-  /** (Re)start the trailing settle timer for a thread (or the event queue) and ensure the max-wait throttle is armed. */
+  /** (Re)start the trailing settle timer for a thread and ensure the max-wait throttle is armed. */
   schedule(key: string): void {
     if (this.stopped) return;
     const prev = this.timers.get(key);
@@ -391,10 +381,9 @@ export class MemoryWriter {
     this.ensureMaxWait(key);
   }
 
-  /** Keys with a pending settle or max-wait timer (tests / diagnostics). */
+  /** Threads with a pending settle or max-wait timer (tests / diagnostics). */
   pending(): string[] {
-    const keys = new Set<string>([...this.timers.keys(), ...this.maxWaitTimers.keys()]);
-    return [...keys].map((k) => (k === EVENTS_KEY ? "events" : k));
+    return [...new Set([...this.timers.keys(), ...this.maxWaitTimers.keys()])];
   }
 
   /** Process a thread now (skipping its settle / max-wait timers). */
@@ -403,19 +392,13 @@ export class MemoryWriter {
     return this.run(threadId);
   }
 
-  /** Process queued inbound events now. */
-  flushEvents(): Promise<WriterOutcome> {
-    this.clearTimers(EVENTS_KEY);
-    return this.run(EVENTS_KEY);
-  }
-
   private run(key: string): Promise<WriterOutcome> {
     const running = this.inflight.get(key);
     if (running) {
       // A pass is already running: process again once it finishes (new messages may have arrived).
       return running.then(() => this.run(key));
     }
-    const p = (key === EVENTS_KEY ? this.processEvents() : this.processThread(key))
+    const p = this.processThread(key)
       .catch((e): WriterOutcome => {
         this.opts.logger.warn("memory writer pass failed", { area: "memory_writer", key, error: errorMessage(e) });
         return { status: "failed", detail: errorMessage(e) };
@@ -456,14 +439,14 @@ export class MemoryWriter {
     const chunk = fresh.slice(0, MEMORY_WRITER_MAX_ITEMS);
     const last = chunk[chunk.length - 1];
     if (!last) return { status: "empty" };
-    const items: WriterItem[] = chunk.map((m) => ({
-      kind: "thread_message",
+    const items = await this.withSlackNames(chunk.map((m) => ({
+      kind: "thread_message" as const,
       id: m.id,
       author: m.authorName || m.authorId,
       authorType: m.authorType,
       text: m.content,
       occurredAt: m.createdAt,
-    }));
+    })));
     const sourceFacts: MatterAssociationSpec[] = [{ entityType: "thread", entityId: thread.id }];
     const projectId = thread.projectId ?? thread.handoff?.projectId ?? (thread.taskId ? core.tasks.get(thread.taskId)?.projectId : undefined);
     if (projectId) sourceFacts.push({ entityType: "project", entityId: projectId });
@@ -477,59 +460,13 @@ export class MemoryWriter {
     return outcome;
   }
 
-  private async resolveSlackEventNames(events: readonly InboundEvent[]): Promise<Map<string, string>> {
-    const out = new Map<string, string>();
-    if (!this.opts.resolveSlackUsers) return out;
-    const byTeam = new Map<string, Set<string>>();
-    for (const e of events) {
-      if (e.source !== "slack") continue;
-      const team = typeof e.payload?.team === "string" && e.payload.team.trim() ? e.payload.team.trim() : "";
-      const bucket = byTeam.get(team) ?? new Set<string>();
-      if (e.actorId && SLACK_USER_ID_RE.test(e.actorId) && (!e.actorName || e.actorName === e.actorId || SLACK_USER_ID_RE.test(e.actorName))) {
-        bucket.add(e.actorId);
-      }
-      for (const m of e.summary.matchAll(SLACK_MENTION_RE)) if (m[1]) bucket.add(m[1]);
-      if (bucket.size) byTeam.set(team, bucket);
-    }
-    for (const [team, ids] of byTeam) {
-      try {
-        const resolved = await this.opts.resolveSlackUsers([...ids], team || undefined);
-        for (const [id, name] of resolved) out.set(id, name);
-      } catch {
-        // Best-effort only: fall back to raw IDs with explicit non-owner attribution.
-      }
-    }
-    return out;
-  }
-
-  private async processEvents(): Promise<WriterOutcome> {
-    const events = [...this.pendingEvents.values()].slice(-MEMORY_WRITER_MAX_ITEMS);
-    this.pendingEvents.clear();
-    if (!events.length) return { status: "empty" };
-    const slackNames = await this.resolveSlackEventNames(events);
-    const items: WriterItem[] = events.map((e) => {
-      const resolvedAuthor = e.source === "slack" && e.actorId ? slackNames.get(e.actorId) : undefined;
-      const author = resolvedAuthor || e.actorName || e.actorId || e.source;
-      const text = e.source === "slack" && slackNames.size
-        ? e.summary.replace(SLACK_MENTION_RE, (full, id: string) => {
-            const name = slackNames.get(id);
-            return name ? `@${name}` : full;
-          })
-        : e.summary;
-      const roleTag = e.isOwner ? "owner" : "teammate, NOT owner";
-      const where = `${e.source}${e.channelOrRepo ? ` ${e.channelOrRepo}` : ""}`;
-      return {
-        kind: "event",
-        id: e.id,
-        author,
-        authorType: `${roleTag}, ${where}`,
-        text,
-        occurredAt: e.receivedAt,
-      };
-    });
-    const outcome = await this.plan({ items, sourceFacts: [] }, "events");
-    if (outcome.status === "stale" || outcome.status === "unavailable") for (const e of events) this.pendingEvents.set(e.id, e);
-    return outcome;
+  /** What came from Slack names people by their ids. */
+  private async withSlackNames(items: WriterItem[]): Promise<WriterItem[]> {
+    const ids = new Set(items.flatMap((i) => [...(SLACK_USER_ID_RE.test(i.author) ? [i.author] : []), ...[...i.text.matchAll(SLACK_MENTION_RE)].map((m) => m[1] as string)]));
+    const names = ids.size ? await this.opts.resolveSlackUsers?.([...ids]).catch(() => undefined) : undefined;
+    return names ? items.map((i) => ({
+      ...i, author: names.get(i.author) ?? i.author, text: i.text.replace(SLACK_MENTION_RE, (full, id: string) => (names.has(id) ? `@${names.get(id)}` : full)),
+    })) : items;
   }
 
   private async plan(batch: WriterBatch, label: string): Promise<WriterOutcome> {

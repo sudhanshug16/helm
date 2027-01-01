@@ -19,13 +19,13 @@ function healthPod(name: string) {
   let selfUrl = "";
   const node = (): PodNode => ({
     id: podId as PodNode["id"], name, baseUrl: selfUrl, capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "linux", arch: "x64", labels: [] },
-    status: "online", isAnchor: false, lastHeartbeatAt: nowIso(), version: "test",
+    status: "online", lastHeartbeatAt: nowIso(), version: "test",
   });
   const handlers: Partial<Record<RpcMethod, () => unknown>> = {
     "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
     "tasks.list": () => ({ items: [] }),
     "agents.list": () => ({ roles: [] }),
-    "mesh.pods.list": () => ({ pods: [node()] }),
+    "mesh.pods.list": () => ({ pods: [node()], computers: [] }),
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",

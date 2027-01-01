@@ -260,7 +260,7 @@ function verifySlackSignature(headers: Headers, secret: string, rawBytes: Uint8A
 }
 
 /** What one delivery means: an answer to give right away, or an event to queue. */
-type Taken = Response | { topic: string; source: string; linkKind: string; externalId: string | null; dedupeKey: string | null; payload: Record<string, unknown>; status: 200 | 202; /** The dedupe key of the same thing under another topic. */ otherCopy?: string };
+type Taken = Response | { topic: string; source: string; linkKind: string; externalId: string | null; dedupeKey: string | null; payload: Record<string, unknown>; status: 200 | 202 };
 
 function takeGithub(c: Context, webhook: HubWebhookRecord, body: Uint8Array): Taken {
   if (!verifyHmacHeader(c.req.header("x-hub-signature-256") ?? null, webhook.secret, body, true)) return c.json({ error: "invalid github webhook signature" }, 401);
@@ -283,14 +283,11 @@ function takeSlack(c: Context, webhook: HubWebhookRecord, body: Uint8Array): Tak
   if (payload.type === "url_verification" && typeof payload.challenge === "string") return c.json({ challenge: payload.challenge });
   const message = asRecord(payload.event);
   const type = [message?.type, payload.type].find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "event";
-  // Slack sends a mention twice, as `message` and as `app_mention`, each with an id of its own. Both have their topic, and
-  // the second one names the first, so that one computer answers the two.
-  const twice = (type === "message" || type === "app_mention") && !message?.subtype && typeof message?.channel === "string" && typeof message.ts === "string";
-  const key = (of: string) => `${of}:${message!.channel}:${message!.ts}`;
+  // Slack sends a mention twice, as `message` and as `app_mention`, each with an id of its own. Helm answers the two once.
+  const posted = (type === "message" || type === "app_mention") && !message?.subtype && typeof message?.channel === "string" && typeof message.ts === "string";
   return {
     topic: `slack.${type}`, source: "slack", linkKind: "slack_thread", externalId: extractSlackExternalId(payload),
-    dedupeKey: twice ? key(type) : typeof payload.event_id === "string" ? payload.event_id : null, payload, status: 200,
-    ...(twice && { otherCopy: key(type === "message" ? "app_mention" : "message") }),
+    dedupeKey: posted ? `${type}:${message!.channel}:${message!.ts}` : typeof payload.event_id === "string" ? payload.event_id : null, payload, status: 200,
   };
 }
 
@@ -372,7 +369,6 @@ export function webhookRoutes(ctx: HubContext): Hono<HubEnv> {
     if (body === "too_large") return c.json({ error: `payload exceeds ${ctx.maxWebhookBytes} bytes` }, 413);
     const taken = { github: takeGithub, slack: takeSlack, generic: takeGeneric }[webhook.kind](c, webhook, body);
     if (taken instanceof Response) return taken;
-    const other = taken.otherCopy && ctx.store.findEvent(webhook.id, taken.otherCopy);
     const { event, duplicate } = ctx.store.enqueueEvent({
       userId: webhook.userId,
       webhookId: webhook.id,
@@ -386,7 +382,6 @@ export function webhookRoutes(ctx: HubContext): Hono<HubEnv> {
         "x-helm-webhook-kind": webhook.kind,
         "x-helm-link-kind": taken.linkKind,
         ...(taken.externalId && { "x-helm-external-id": taken.externalId }),
-        ...(other && { "x-helm-same-as": other.id }),
       },
       dedupeKey: taken.dedupeKey?.trim().slice(0, 200) || null,
     });

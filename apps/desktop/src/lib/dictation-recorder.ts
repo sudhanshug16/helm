@@ -1,7 +1,4 @@
-import { dictationShortcut, type DictationConfig, type DictationEngine } from "@helm/protocol";
-import {
-  getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMicState, type DesktopShortcutRegistration,
-} from "./desktop-bridge";
+import { type DictationConfig, type DictationEngine } from "@helm/protocol";
 import {
   enumerateLiveAudioInputs, readMicProfiles, resolveActiveDictationMic, shortMicLabel,
   type ActiveDictationMic, type AudioInputDevice, type TemporaryMicOverride,
@@ -16,17 +13,30 @@ export type DictationHotkeyAction = "toggle" | "start" | "stop";
 
 export interface DictationErrorInfo {
   message: string;
-  spoolId?: string;
+}
+
+export interface DictationMicDevice {
+  deviceId: string;
+  label: string;
+}
+
+export interface DictationMicState {
+  activeId?: string;
+  activeLabel?: string;
+  defaultId?: string;
+  isTemporary?: boolean;
+  switching?: boolean;
+  error?: string;
+  devices: DictationMicDevice[];
 }
 
 export interface DictationLiveState {
-  phase: DesktopDictationHudState["phase"];
+  phase: "idle" | "listening" | "transcribing" | "polishing" | "done" | "error";
   durationMs: number;
   level: number;
   detail?: string;
   lastError?: DictationErrorInfo;
-  /** Mic switcher state shown on the Dictation Pill. */
-  mic?: DesktopDictationMicState;
+  mic?: DictationMicState;
 }
 
 type Listener = (state: DictationLiveState) => void;
@@ -36,13 +46,6 @@ let state: DictationLiveState = { phase: "idle", durationMs: 0, level: 0 };
 
 function emit(next: Partial<DictationLiveState>) {
   state = { ...state, ...next };
-  getDesktopBridge()?.dictation?.updateHud({
-    phase: state.phase,
-    level: state.level,
-    durationMs: state.durationMs,
-    detail: state.detail,
-    ...(state.mic && { mic: state.mic }),
-  });
   for (const listener of listeners) listener(state);
 }
 
@@ -150,8 +153,6 @@ interface ActiveSession {
   removeDeviceListener?: () => void;
   meterTimer?: ReturnType<typeof setInterval>;
   chunks: Blob[];
-  spoolQueue: Promise<unknown>;
-  spooled: boolean;
   stopping: boolean;
   cancelled: boolean;
   /** Meter loop saw at least one sample (adaptive tail drain is trustworthy). */
@@ -174,40 +175,12 @@ interface ActiveSession {
   /** Chunks were transcribed without polish; `dictation.finalize` polishes the joined text once. */
   chunkRawOnly: boolean;
   chunkJobs: Array<Promise<ChunkOutcome>>;
-  /** Background `finishSpool` started on Stop; spool status updates queue behind it. */
-  spoolFinish?: Promise<{ audioBase64: string; audioPath?: string } | undefined>;
 }
 
 let active: ActiveSession | undefined;
 let cachedConfig: DictationConfig | undefined;
 /** Engine the pod resolved last time `dictation.get` was read here (`auto` → concrete provider). */
 let cachedActiveProvider: DictationEngine | undefined;
-let lastShortcutRegistration: DesktopShortcutRegistration | undefined;
-
-/** Result of the most recent global hotkey sync (e.g. a missing Input Monitoring permission for Right Option). */
-export function getLastShortcutRegistration(): DesktopShortcutRegistration | undefined {
-  return lastShortcutRegistration;
-}
-
-/** Keep the latest dictation config synced with the Electron global shortcut. */
-export async function syncDictationShortcut(config?: DictationConfig): Promise<DesktopShortcutRegistration | undefined> {
-  const desktop = getDesktopBridge()?.dictation;
-  if (!desktop) return undefined;
-  let cfg = config;
-  if (!cfg) {
-    try {
-      const res = await useHelmStore.getState().callSystem("dictation.get", {});
-      cfg = res.config;
-      cachedActiveProvider = res.status.activeProvider;
-    } catch {
-      return undefined;
-    }
-  }
-  cachedConfig = cfg;
-  const result = await desktop.configureShortcut({ enabled: cfg.enabled, shortcut: dictationShortcut(cfg, getDesktopBridge()!.platform) });
-  lastShortcutRegistration = result;
-  return result;
-}
 
 export function setCachedDictationConfig(config: DictationConfig): void {
   cachedConfig = config;
@@ -458,7 +431,7 @@ export function getTemporaryMic(devices: readonly AudioInputDevice[] | undefined
   return temporaryMic;
 }
 
-function buildMicState(extra: { switching?: boolean; error?: string } = {}): DesktopDictationMicState {
+function buildMicState(extra: { switching?: boolean; error?: string } = {}): DictationMicState {
   const devices = knownDevices ?? [];
   const choice = resolveMicChoice(devices);
   const session = active;
@@ -700,7 +673,6 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
     return failStart("Microphone unavailable", "Microphone recording is not available in this environment.");
   }
 
-  const desktop = getDesktopBridge()?.dictation;
   let chosenDeviceId: string | undefined;
   let chosenMicLabel: string | undefined;
   try {
@@ -753,25 +725,12 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
   const id = makeSpoolId();
   const startedAt = Date.now();
 
-  let spooled = false;
-  let audioPath: string | undefined;
-  if (desktop) {
-    try {
-      const started = await desktop.startSpool({ id, mimeType, appName: options.appName });
-      spooled = true;
-      audioPath = started.audioPath;
-    } catch {
-      spooled = false;
-    }
-  }
-
   const discard = () => {
     stopTracks(stream);
-    if (spooled) void desktop?.deleteSpool(id).catch(() => {});
   };
   if (aborted()) return discard();
 
-  // Record through Web Audio when possible so the pill can switch mics mid-recording.
+  // Record through Web Audio when possible so mid-recording mic switches stay seamless.
   const graph = await createAudioGraph(stream);
   if (aborted()) {
     void graph?.ctx.close().catch(() => {});
@@ -791,7 +750,6 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
     mimeType: recorder.mimeType || mimeType,
     startedAt,
     appName: options.appName,
-    audioPath,
     onText: options.onText,
     recorder,
     stream,
@@ -800,8 +758,6 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
     ...(graph && { graph }),
     micQueue: Promise.resolve(),
     chunks: [],
-    spoolQueue: Promise.resolve(),
-    spooled,
     stopping: false,
     cancelled: false,
     pcmChunks: [],
@@ -855,14 +811,6 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
   recorder.ondataavailable = (event) => {
     if (!event.data || event.data.size === 0) return;
     session.chunks.push(event.data);
-    if (session.spooled && desktop) {
-      const chunk = event.data;
-      const elapsed = Date.now() - session.startedAt;
-      session.spoolQueue = session.spoolQueue
-        .then(() => blobToBase64(chunk))
-        .then((chunkBase64) => desktop.appendSpoolChunk({ id: session.id, chunkBase64, durationMs: elapsed }))
-        .catch(() => { /* keep in-memory chunks as secondary safety net */ });
-    }
   };
 
   recorder.start(2000);
@@ -880,10 +828,6 @@ export async function cancelDictation(): Promise<void> {
     if (session.recorder.state !== "inactive") session.recorder.stop();
   } catch { /* ignore */ }
   cleanupAudio(session);
-  const desktop = getDesktopBridge()?.dictation;
-  if (session.spooled && desktop) {
-    void session.spoolQueue.finally(() => { void desktop.deleteSpool(session.id).catch(() => {}); });
-  }
   emit({ phase: "idle", level: 0, durationMs: 0, detail: undefined });
 }
 
@@ -892,22 +836,15 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
   const session = active;
   if (!session || session.stopping) return;
   session.stopping = true;
-  finishing.add(session.id);
-  try { await finishDictation(session, options); } finally { finishing.delete(session.id); }
+  await finishDictation(session, options);
 }
-
-/** Recordings between Stop and their transcript. */
-const finishing = new Set<string>();
-/** This recording is being made or transcribed right now, so it is not one to retry or delete. */
-export const isSpoolInUse = (id: string): boolean => active?.id === id || finishing.has(id);
 
 async function finishDictation(session: ActiveSession, options: { tailDrainMs?: number }): Promise<void> {
   const initialDurationMs = Math.max(0, Date.now() - session.startedAt);
   emit({ phase: "transcribing", level: 0, durationMs: initialDurationMs, detail: "Finishing…" });
 
-  // Keep mic + MediaRecorder capturing briefly after the Stop hotkey so trailing words in the OS
-  // audio buffer are never clipped when the user hits Stop immediately after finishing a sentence
-  // (shortened when the meter shows they already went quiet).
+  // Keep mic + MediaRecorder capturing briefly after Stop so trailing words in the OS audio buffer
+  // are never clipped (shortened when the meter shows the speaker already went quiet).
   const drainMs = resolveTailDrainMs(session, options.tailDrainMs);
   if (drainMs > 0 && session.recorder.state === "recording") {
     await new Promise<void>((resolve) => setTimeout(resolve, drainMs));
@@ -927,19 +864,6 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
   cleanupAudio(session);
   if (session.cancelled) return;
 
-  // Transcribe from RAM; the crash-safe disk spool is finalized in the background, never in the way.
-  const desktop = getDesktopBridge()?.dictation;
-  const audioPath = session.audioPath;
-  if (session.spooled && desktop) {
-    session.spoolFinish = session.spoolQueue
-      .then(() => desktop.finishSpool({ id: session.id, durationMs }))
-      .then((finished) => ({ audioBase64: finished.audioBase64, audioPath: finished.spool.audioPath }), () => undefined);
-  }
-  const markSpool = (input: Parameters<NonNullable<typeof desktop>["markSpool"]>[0]) => {
-    if (!session.spooled || !desktop) return;
-    void (session.spoolFinish ?? Promise.resolve()).then(() => desktop.markSpool(input)).catch(() => {});
-  };
-
   try {
     if (!cachedConfig) {
       try {
@@ -955,7 +879,7 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
     }
 
     const transcribeStartedAt = Date.now();
-    const transcribed = await transcribeSession(session, durationMs, audioPath);
+    const transcribed = await transcribeSession(session, durationMs);
     if (!transcribed) {
       emit({ phase: "idle", durationMs: 0, level: 0 });
       return;
@@ -968,7 +892,6 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
       provider: result.provider, model: cachedConfig?.model, polished: result.polished, latencyMs: result.latencyMs, textChars: result.text.length,
     });
 
-    markSpool({ id: session.id, status: "completed", text: result.text, rawText: result.rawText });
     if (!result.text.trim()) {
       emit({ phase: "done", durationMs, level: 0, detail: "No speech detected", lastError: undefined });
       return;
@@ -980,21 +903,7 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
       return;
     }
 
-    if (desktop) {
-      const inserted = await desktop.insertText({
-        text: result.text,
-        autoPaste: cachedConfig?.autoPaste ?? true,
-        restoreClipboard: cachedConfig?.restoreClipboard ?? true,
-      });
-      if (inserted.mode === "pasted") {
-        emit({ phase: "done", durationMs, level: 0, detail: "Pasted", lastError: undefined });
-      } else if (inserted.needsAccessibility) {
-        emit({ phase: "done", durationMs, level: 0, detail: "Copied · Enable Accessibility to paste", lastError: undefined });
-        useHelmStore.getState().notify("Transcript copied. Allow Accessibility in Settings → Permissions for auto-paste.", { place: "settings", tab: "permissions" });
-      } else {
-        emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", lastError: undefined });
-      }
-    } else if (typeof navigator !== "undefined" && navigator.clipboard) {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
       await navigator.clipboard.writeText(result.text);
       emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", lastError: undefined });
       useHelmStore.getState().notify("Dictation copied to clipboard");
@@ -1002,20 +911,14 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
   } catch (error) {
     const message = errorText(error);
     noteDiagnostic("dictation", "transcription failed", { durationMs, error: message }, "warn");
-    markSpool({ id: session.id, status: "failed", error: message });
     emit({
       phase: "error",
       durationMs,
       level: 0,
-      detail: session.spooled ? "Saved locally · Retry in Dictation" : "Transcription failed",
-      lastError: { message, ...(session.spooled && { spoolId: session.id }) },
+      detail: "Transcription failed",
+      lastError: { message },
     });
-    useHelmStore.getState().notify(
-      session.spooled
-        ? `Dictation saved safely to disk (${message}). Retry anytime in Settings → Dictation or ask an agent.`
-        : `Dictation failed: ${message}`,
-      { place: "settings", tab: "dictation" },
-    );
+    useHelmStore.getState().notify(`Dictation failed: ${message}`, { place: "settings", tab: "dictation" });
   }
 }
 
@@ -1027,36 +930,31 @@ interface SessionTranscript {
   chunks?: number;
 }
 
-/** The full WebM/Opus recording from RAM (disk spool readback only when RAM has nothing). */
-async function fullRecordingBase64(session: ActiveSession): Promise<{ audioBase64: string; audioPath?: string }> {
-  if (session.chunks.length > 0) {
-    return { audioBase64: await blobToBase64(new Blob(session.chunks, { type: session.mimeType })) };
-  }
-  const finished = await session.spoolFinish;
-  return { audioBase64: finished?.audioBase64 ?? "", ...(finished?.audioPath && { audioPath: finished.audioPath }) };
+/** The full WebM/Opus recording from RAM. */
+async function fullRecordingBase64(session: ActiveSession): Promise<string> {
+  if (session.chunks.length === 0) return "";
+  return blobToBase64(new Blob(session.chunks, { type: session.mimeType }));
 }
 
 /**
  * Pick the fastest route: finalize pause-chunked pre-transcriptions; else send compacted 16kHz WAV;
  * else (or when any chunk failed) the full recording. `undefined` = no audio at all.
  */
-async function transcribeSession(session: ActiveSession, durationMs: number, audioPath: string | undefined): Promise<SessionTranscript | undefined> {
+async function transcribeSession(session: ActiveSession, durationMs: number): Promise<SessionTranscript | undefined> {
   const callSystem = useHelmStore.getState().callSystem;
   const common = { entryId: session.id, ...(session.appName && { appName: session.appName }) };
   const usablePcm = !session.pcmOverflow && session.pcmSamples > 0;
 
   const transcribeRecording = async (): Promise<SessionTranscript | undefined> => {
-    const full = await fullRecordingBase64(session);
-    if (!full.audioBase64) return undefined;
-    const path = full.audioPath ?? audioPath;
+    const audioBase64 = await fullRecordingBase64(session);
+    if (!audioBase64) return undefined;
     const result = await callSystem("dictation.transcribe", {
       ...common,
-      audioBase64: full.audioBase64,
+      audioBase64,
       mimeType: session.mimeType,
       durationMs,
-      ...(path && { audioPath: path }),
     });
-    return { result, route: "recording", audioBytes: Math.floor(full.audioBase64.length * 0.75) };
+    return { result, route: "recording", audioBytes: Math.floor(audioBase64.length * 0.75) };
   };
 
   if (session.chunkJobs.length > 0 && usablePcm) {
@@ -1076,7 +974,6 @@ async function transcribeSession(session: ActiveSession, durationMs: number, aud
           provider,
           durationMs,
           alreadyPolished,
-          ...(audioPath && { audioPath }),
           mimeType: session.mimeType,
         });
         return { result, route: "chunks", audioBytes: 0, chunks: done.length };
@@ -1102,28 +999,9 @@ async function transcribeSession(session: ActiveSession, durationMs: number, aud
         mimeType: "audio/wav",
         // Duration of the audio actually sent (Sarvam routes >28s clips to its slower batch API).
         durationMs: Math.max(0, Math.round(compacted.compactedMs)),
-        ...(audioPath && { audioPath }),
       });
       return { result, route: "wav", audioBytes: wavBytes };
     }
   }
   return transcribeRecording();
-}
-
-/** Retry transcribing a locally-spooled Electron recording (e.g. after a Wi-Fi disconnect). */
-export async function retryLocalSpool(id: string): Promise<string> {
-  const desktop = getDesktopBridge()?.dictation;
-  if (!desktop) throw new Error("Local audio spool is only available in Helm Desktop.");
-  const { spool, audioBase64 } = await desktop.readSpoolAudio(id);
-  const result = await useHelmStore.getState().callSystem("dictation.transcribe", {
-    entryId: spool.id,
-    audioBase64,
-    mimeType: spool.mimeType,
-    durationMs: spool.durationMs,
-    ...(spool.appName && { appName: spool.appName }),
-    audioPath: spool.audioPath,
-  });
-  await desktop.markSpool({ id: spool.id, status: "completed", text: result.text, rawText: result.rawText });
-  clearDictationError();
-  return result.text;
 }
