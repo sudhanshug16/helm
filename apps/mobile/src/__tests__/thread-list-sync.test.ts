@@ -119,8 +119,8 @@ async function phone(seed: number, counts: { active: number; archived: number },
     for (const status of ["active", "archived"] as const) {
       const fresh = core.listThreads({ status, limit: 100 });
       const shown = store.getSnapshot().threads[status]!;
-      // Reading a chat that has nothing unread moves only `lastReadAt`, without an event. The app never shows it.
-      const plain = (items: Thread[]) => items.map(({ lastReadAt: _, ...thread }) => thread);
+      // Reading a chat that has nothing unread moves only `lastReadAt`; stream events also carry derived `notices` copy.
+      const plain = (items: Thread[]) => items.map(({ lastReadAt: _, notices: __, ...thread }) => thread);
       expect({ context, status, items: plain(shown.items) }).toEqual({ context, status, items: plain(fresh.items) });
       if (status === "active") expect(store.getSnapshot().badges.unreadThreads).toBe(fresh.items.filter((t) => t.unreadCount > 0).length);
     }

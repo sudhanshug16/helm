@@ -274,7 +274,12 @@ export const MessageRow = memo(function MessageRow({
   const isAgent = message.authorType === "agent";
   const authorName = isAgent ? "Helm" : message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");
   const fork = onFork ? () => void action.run(() => onFork(message)) : undefined;
-  const copyText = useMemo(() => plainText(parts, { mode: "copy" }), [parts]);
+  const copyText = useMemo(
+    () => (parts.some((p) => p.kind === "text" || p.kind === "citation" || p.kind === "ui" || p.kind === "event")
+      ? plainText(parts, { mode: "copy" })
+      : ""),
+    [parts],
+  );
 
   // Standalone system event (handoff report, T3 Code update, continuity notice)
   if (parts.length === 1 && parts[0]!.kind === "event") {
