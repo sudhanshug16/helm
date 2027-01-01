@@ -65,6 +65,14 @@ export const desktopUpdates: DesktopUpdateRuntime = {
   },
 };
 
+export const UPDATE_STALE_MS = 5 * 60_000;
+
+export function isUpdateStale(checkedAt: string | undefined, now = Date.now(), maxAgeMs = UPDATE_STALE_MS): boolean {
+  if (!checkedAt) return true;
+  const time = Date.parse(checkedAt);
+  return !Number.isFinite(time) || now - time >= maxAgeMs;
+}
+
 export function canUpdateClient(status: MeshUpdateStatus, client: ClientUpdateRegistration): boolean {
   return client.canSelfUpdate && isNewerVersion(status.latestVersion, client.version) &&
     (status.desktopPlatforms?.includes(client.platform) ?? true);

@@ -35,6 +35,10 @@ export interface ArdiaTrayHost {
   installUpdate: () => void;
   checkingForUpdate: () => boolean;
   checkForUpdate: () => void;
+  /** Quiet background check when the menu opens (or on a timer where menu-will-show does not fire). */
+  refreshUpdate?: () => void;
+  /** Platform override for tests; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
   /** The chats the number counts: see `news` in the hidden page. */
   news: () => readonly NewsItem[];
   openNews: (item: NewsItem) => void;
@@ -99,12 +103,18 @@ export function updateNotice({ latest, newer, fits }: UpdateCheck, version: stri
   return fits ? `Helm ${latest} is out. You can update from Helm's menu or in its settings.` : `Helm ${latest} is out, but there is no download for this computer yet.`;
 }
 
+export const UPDATE_STALE_MS = 5 * 60_000;
+/** Electron's Tray context menu on Linux (AppIndicator/DBusMenu) does not emit `menu-will-show`, so Linux polls quietly instead. */
+export const LINUX_UPDATE_CHECK_MS = 15 * 60_000;
+
 /** The one line about updates, always there. */
 export function updateLine(host: Pick<ArdiaTrayHost, "canUpdate" | "update" | "installUpdate" | "checkingForUpdate" | "checkForUpdate">): MenuItemConstructorOptions[] {
   if (!host.canUpdate) return [];
   const update = host.update();
-  if (update) return [{ label: update.installing ? `Updating to ${update.version}…` : `Update to ${update.version}`, enabled: !update.installing, click: host.installUpdate }];
-  return [host.checkingForUpdate() ? { label: "Checking for Updates…", enabled: false } : { label: "Check for Updates…", click: host.checkForUpdate }];
+  if (update?.installing) return [{ label: `Updating to ${update.version}…`, enabled: false }];
+  if (host.checkingForUpdate()) return [{ label: "Checking for Updates…", enabled: false }];
+  if (update) return [{ label: `Update to Latest (${update.version})`, click: host.installUpdate }];
+  return [{ label: "Check for Updates…", click: host.checkForUpdate }];
 }
 
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
@@ -156,9 +166,13 @@ export class CalmMenu<T> {
 
 export class ArdiaTray {
   private readonly tray: Tray;
+  private readonly fallbackTimer?: ReturnType<typeof setInterval>;
   private readonly menu = new CalmMenu<MenuItemConstructorOptions[]>((template) => {
     const menu = Menu.buildFromTemplate(template);
-    menu.on("menu-will-show", () => this.menu.opened());
+    menu.on("menu-will-show", () => {
+      this.menu.opened();
+      this.maybeRefreshUpdate();
+    });
     // After the click that closed it has been handled.
     menu.on("menu-will-close", () => setTimeout(() => { if (!this.tray.isDestroyed()) this.menu.closed(); }, 0));
     this.tray.setContextMenu(menu);
@@ -168,6 +182,14 @@ export class ArdiaTray {
     this.tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 18, height: 18 }));
     this.tray.setToolTip("Helm");
     this.refresh();
+    if (host.canUpdate && host.refreshUpdate && (host.platform ?? process.platform) === "linux") {
+      this.fallbackTimer = setInterval(() => this.maybeRefreshUpdate(), LINUX_UPDATE_CHECK_MS);
+      this.fallbackTimer.unref?.();
+    }
+  }
+  private maybeRefreshUpdate(): void {
+    if (!this.host.canUpdate || !this.host.refreshUpdate || this.host.checkingForUpdate() || this.host.update()?.installing) return;
+    this.host.refreshUpdate();
   }
   refresh(): void {
     if (this.tray.isDestroyed()) return;
@@ -176,5 +198,8 @@ export class ArdiaTray {
     this.tray.setToolTip(!title ? "Helm" : clip ? `Helm: ${title}` : `Helm: ${title} new`);
     this.menu.want(trayTemplate(this.host));
   }
-  destroy(): void { this.tray.destroy(); }
+  destroy(): void {
+    if (this.fallbackTimer) clearInterval(this.fallbackTimer);
+    this.tray.destroy();
+  }
 }

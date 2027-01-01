@@ -104,7 +104,7 @@ test "a Helm that can't be linked to says what to do" {
         assert !std.sys.Fs.exists(p.user)?
         let s = status(p)
         assert !s.supported && !s.installed
-        assert s.detail.contains("Applications")
+        assert if std.os.target() is .Linux { s.detail.contains(".deb") } else { s.detail.contains("Applications") }
         let json = std.json.encode(s)
         assert !json.contains("conflictPath") && json.contains("\"linkedPaths\":[]") && json.contains("\"inSystemPath\":false")
     }

@@ -44,7 +44,8 @@ layer Pretend(dir: str, how: str): Tools needs { std.sys.Fs } {
         if how == "http" { return Got { status: 200, url: "http://elsewhere/x", got: 1 } }
         if ask.path.ends_with(SUMS) {
             let hash = if how == "tampered" { "b" } else { HASH[0..1].clone() }
-            write(ask.path, "$hash${HASH[1..64]}  $NEW\n")
+            let want_name = asset_for("2.0.0", "arm64")
+            write(ask.path, "$hash${HASH[1..64]}  $want_name\n")
             return Got { status: 200, url: ask.url.clone(), size: 90, got: 90 }
         }
         if ask.from == 0 {
@@ -99,6 +100,7 @@ priv fn update_in(dir: str, how: str) -> (str, str, str, u64) needs { std.sys.Fs
 
 const PUT: str = "attach sysctl plist ditto plist who codesign xattr detach"
 
+@target(os: "macos")
 test "a download that breaks off goes on, and the new app is in place" {
     provide { std.sys.Host } {
         assert update("") == ("", "new", "get:0 get:0 get:9 $PUT", 0)
@@ -106,6 +108,7 @@ test "a download that breaks off goes on, and the new app is in place" {
     }
 }
 
+@target(os: "macos")
 test "what fails leaves the old app, and nothing beside it" {
     provide { std.sys.Host } {
         for m in [("attach", "attach"), ("plist", "attach sysctl plist detach"), ("ditto", "attach sysctl plist ditto detach"), ("who", "attach sysctl plist ditto plist who detach"), ("codesign", "attach sysctl plist ditto plist who codesign detach")] {
@@ -137,6 +140,7 @@ test "a download that isn't right installs nothing" {
     }
 }
 
+@target(os: "macos")
 test "another version than the release says is never put in" {
     provide { std.sys.Host } {
         let (why, there, steps, left) = update("other version")
@@ -146,6 +150,7 @@ test "another version than the release says is never put in" {
     }
 }
 
+@target(os: "macos")
 test "the Electron app never takes its place, nor the other way round" {
     provide { std.sys.Host } {
         for (how, said, done) in [("other inside", "has Helm's other Mac app in it", "attach sysctl plist ditto detach"), ("other there", "other Mac app is in its place now", "attach sysctl plist detach")] {
@@ -156,6 +161,7 @@ test "the Electron app never takes its place, nor the other way round" {
     }
 }
 
+@target(os: "macos")
 test "an update is signed by whoever signed this Helm" {
     provide { std.sys.Host } { assert update("signed").1 == "new" }
     let released = helm.Config { bundle: helm.RELEASED }
@@ -165,6 +171,7 @@ test "an update is signed by whoever signed this Helm" {
     assert requirement(helm.Config { bundle: "dev.helm.mac.test" }, "")? == "identifier \"dev.helm.mac.test\""
 }
 
+@target(os: "macos")
 test "a version that is there already stays" {
     provide { std.sys.Host } {
         let (why, there, steps, _) = update("there")
@@ -174,6 +181,7 @@ test "a version that is there already stays" {
     }
 }
 
+@target(os: "macos")
 test "a dead owner's lock is taken over, a living one's is not" {
     if std.os.target() is .Windows {
         // lock.blood stores owner metadata in symlinks, and Blood's SystemFs.symlink is ENOSYS on Windows; verify on MemFs
@@ -206,6 +214,34 @@ test "a dead owner's lock is taken over, a living one's is not" {
             assert steps.ends_with("detach")
             assert left == 1
         }
+    }
+}
+
+@target(os: "linux")
+test "Linux AppImage update verifies checksum, checks executable header, swaps atomically, and writes markers" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("helm-linux-update-")?
+        let dir = t.path().clone()
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("$dir/.local/bin")?
+        std.sys.Fs.make_dir_all("$dir/own")?
+        let target = "$dir/.local/bin/Helm.AppImage"
+        write(target, "old-appimage")
+        let payload = "#!/bin/sh\necho new\n"
+        let phash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+        let c = helm.Config { bundle: "dev.helm.linux.test", home: dir.clone(), own: "$dir/own", arch: "x64" }
+        let want = Want { repo: "example/helm", version: "2.0.0", target: target.clone() }
+        let dir_copy = dir.clone()
+        // Inline stage check: put verified payload in stage and install it.
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        write("${stage(c)}/${asset_for("2.0.0", "x64")}", payload)
+        assert checksum("$phash  ${asset_for("2.0.0", "x64")}\n", asset_for("2.0.0", "x64"))? == phash
+        provide { Pretend(dir_copy, "") } {
+            put_in(c, want)?
+        }
+        assert read(target) == payload
+        assert read("$dir/.helm/desktop-version").trim() == "2.0.0"
+        assert !(std.sys.Fs.exists("${stage(c)}") ?? true)
     }
 }
 

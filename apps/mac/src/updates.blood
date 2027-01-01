@@ -12,10 +12,24 @@ priv enum Step {
     Installing
 }
 
+@derive(Copy, Eq)
+priv enum Check {
+    None
+    /// Quiet check started when the menu opened: no "Checking…" line and no notification.
+    Quiet
+    /// The person clicked "Check for Updates…".
+    Manual
+    /// The person clicked "Update to Latest (…)": check first, then install the newest found.
+    Install
+}
+
 pub struct State {
     /// The newest version this app can put in, and where from.
     priv found: helm.install.Want = helm.install.Want {}
-    priv checking: bool = false
+    priv check: Check = .None
+    /// `app.now` when the last check finished (or helmd reported a fresher `checkedAt`).
+    priv checked_at: Option<u64> = .None
+    priv seen_checked: str = ""
     priv step: Step = .None
     /// The one on its way.
     priv want: helm.install.Want = helm.install.Want {}
@@ -24,15 +38,33 @@ pub struct State {
 pub fn State.new() -> State { State {} }
 
 /// helmd looks at GitHub by itself, and tells whoever listens to it. This is for the time nobody does.
-priv const LOOK_MS: u64 = 3_600_000
+priv const LOOK_MS: u64 = 900_000
+/// Opening the menu starts a quiet check when the last check is at least this old.
+priv const STALE_MS: u64 = 300_000
 /// Its own, so that helmd never hands it the Electron app's file (`desktopCommandAssets`).
 priv const PLATFORM: str = "darwin-arm64-small"
 
+/// Platform key reported to helmd (`darwin-arm64-small` on macOS, `linux-x64` / `linux-arm64` on Linux).
+pub fn platform(c: helm.Config) -> str {
+    if std.os.target() is .Linux { "linux-${c.arch}" } else { PLATFORM.clone() }
+}
+
 /// The app an update takes the place of. Empty: this one can't be updated from here.
 pub fn target(c: helm.Config) -> str {
+    if std.os.target() is .Linux {
+        let appimage = helm.engine.env_value(c.env, "APPIMAGE")
+        let real = c.bundle == helm.RELEASED && std.path.is_abs(appimage) && appimage.ends_with(".AppImage")
+        let trial = c.bundle != helm.RELEASED && !helm.engine.env_value(c.env, "HELM_UPDATE_FROM").is_empty()
+        return if real { appimage } else if trial { if !appimage.is_empty() { appimage } else { c.path.clone() } } else { "" }
+    }
     let real = c.bundle == helm.RELEASED && c.path == "/Applications/Helm.app"
     let trial = c.bundle != helm.RELEASED && !helm.engine.env_value(c.env, "HELM_UPDATE_FROM").is_empty()
     if real || trial { c.path.clone() } else { "" }
+}
+
+/// True for a `.deb` package on Linux, which is updated via `apt` rather than self-updated.
+pub fn is_deb(c: helm.Config) -> bool {
+    std.os.target() is .Linux && target(c).is_empty() && c.install_kind == "deb"
 }
 
 /// No recording may begin now: a restart follows.
@@ -43,37 +75,75 @@ pub fn under_way(app: helm.App) -> bool { app.updates.step == .Installing }
 pub fn registration(c: helm.Config, pod: str) -> str {
     let version = ""
     std.url.encode_component(mut version, c.version)
-    "clientId=app-$pod&clientKind=desktop&clientVersion=$version&clientPlatform=$PLATFORM&canSelfUpdate=${!target(c).is_empty()}"
+    "clientId=app-$pod&clientKind=desktop&clientVersion=$version&clientPlatform=${platform(c)}&canSelfUpdate=${!target(c).is_empty()}"
 }
 
 /// `status` and `command` are helmd's events `system.update.status` and `system.update.client_command`, for whoever hears them.
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
-    if target(app.config).is_empty() { return }
+    let deb = is_deb(app.config)
+    if target(app.config).is_empty() && !deb { return }
     match msg.kind {
-        "started" => app.work("updates", "tidy", "")
+        "started" => if !deb { app.work("updates", "tidy", "") }
         "link" => if msg.data == "up" { app.tell("updates", "look", "") }
         "look" => { app.work_long("updates", "status", ""); app.after(LOOK_MS, "updates", "look", "") }
         "status" => take(mut app, msg.data)
+        "open" => if app.updates.step == .None && !app.updates.ending && app.updates.check == .None && is_stale(app) {
+            app.updates.check = .Quiet
+            app.work_long("updates", "check", "")
+        }
         "menu" => match msg.data {
-            "check" => if !app.updates.checking {
-                app.updates.checking = true
-                app.menu_changed()
-                app.work_long("updates", "check", "")
+            "check" => if app.updates.step == .None && !app.updates.ending {
+                let idle = app.updates.check == .None
+                if idle || app.updates.check == .Quiet {
+                    app.updates.check = .Manual
+                    app.menu_changed()
+                    if idle { app.work_long("updates", "check", "") }
+                }
             }
-            "install" => begin(mut app, app.updates.found.clone())
+            "install" => if !deb && app.updates.step == .None && !app.updates.ending {
+                let idle = app.updates.check == .None
+                if idle || app.updates.check == .Quiet {
+                    app.updates.check = .Install
+                    app.menu_changed()
+                    if idle { app.work_long("updates", "check", "") }
+                }
+            }
             _ => {}
         }
-        // The menu closes on the click, so the answer comes as a notification.
+        // The menu closes on the click, so the answer comes as a notification (unless quiet or installing).
         "check" => {
-            app.updates.checking = false
-            app.menu_changed()
+            let mode = app.updates.check
+            app.updates.check = .None
+            if !msg.data.is_empty() { app.updates.checked_at = .Some(app.now) }
+            let remembered = app.updates.found.clone()
+            let failed = check_failed(msg.data)
             if msg.data.is_empty() { helm.log.warn(app.config, "app", "update check failed", "") }
-            take(mut app, msg.data)
-            say(mut app, answer(msg.data, app.config.version))
+            if !failed { take(mut app, msg.data) }
+            app.menu_changed()
+            match mode {
+                .Quiet => {}
+                .Manual => {
+                    if failed { take(mut app, msg.data) }
+                    say(mut app, answer_for(msg.data, app.config.version, app.config))
+                }
+                .Install => {
+                    if failed {
+                        if !remembered.version.is_empty() { begin(mut app, remembered) }
+                        else { say(mut app, answer_for(msg.data, app.config.version, app.config)) }
+                    } else if !app.updates.found.version.is_empty() {
+                        begin(mut app, app.updates.found.clone())
+                    } else {
+                        say(mut app, answer_for(msg.data, app.config.version, app.config))
+                    }
+                }
+                .None => {}
+            }
         }
-        "command" => match command(msg.data) {
-            .Ok(want) => begin(mut app, want)
-            .Err(why) => failed(mut app, why)
+        "command" => if !deb {
+            match command_for(msg.data, app.config) {
+                .Ok(want) => begin(mut app, want)
+                .Err(why) => failed(mut app, why)
+            }
         }
         "ending" => app.updates.ending = true
         "download" => {
@@ -153,13 +223,25 @@ priv fn say(mut app: helm.App, text: str) needs { helm.Quick } {
     helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), section: "settings", hash: "tab=updates" })
 }
 
-/// The one line about updates. None in an app that can't put one in.
+/// The one line about updates. A `.deb` install tells the person that `apt` updates it.
 pub fn menu(app: helm.App) -> Vec<helm.Item> {
     let u = app.updates
+    if is_deb(app.config) {
+        if !u.found.version.is_empty() { return [helm.Item.read("Helm ${u.found.version} is out — update with apt")] }
+        return [helm.Item.read("Updates are managed by apt")]
+    }
     if target(app.config).is_empty() { return [] }
     if u.step != .None { return [helm.Item.read("Updating to ${u.want.version}…")] }
-    if !u.found.version.is_empty() { return [helm.Item.press("updates", "install", "Update to ${u.found.version}")] }
-    [if u.checking { helm.Item.read("Checking for Updates…") } else { helm.Item.press("updates", "check", "Check for Updates…") }]
+    if u.check == .Manual || u.check == .Install { return [helm.Item.read("Checking for Updates…")] }
+    if !u.found.version.is_empty() { return [helm.Item.press("updates", "install", "Update to Latest (${u.found.version})")] }
+    [helm.Item.press("updates", "check", "Check for Updates…")]
+}
+
+priv fn is_stale(app: helm.App) -> bool {
+    match app.updates.checked_at {
+        .None => true
+        .Some(at) => app.now >= at && app.now - at >= STALE_MS
+    }
 }
 
 // --- What helmd says ----------------------------------------------------------------------------------------------------
@@ -169,6 +251,7 @@ pub fn menu(app: helm.App) -> Vec<helm.Item> {
 priv struct Status {
     repo: str = ""
     @std.Json(rename: "latestVersion") latest: str = ""
+    @std.Json(rename: "checkedAt") checked_at: str = ""
     @std.Json(rename: "desktopPlatforms") platforms: Option<Vec<str>> = .None
     pods: Vec<Pod> = []
 }
@@ -179,22 +262,35 @@ priv fn status(json: str) -> Option<Status> {
     let s = std.json.decode<Status>(json) catch { std.json.Bad { .. } => return .None }
     if is_repo(s.repo) { .Some(s) } else { .None }
 }
-priv fn fits(s: Status) -> bool { if s.platforms is .Some(all) { all.contains(PLATFORM) } else { true } }
+priv fn fits(s: Status, c: helm.Config) -> bool { if s.platforms is .Some(all) { all.contains(platform(c)) } else { true } }
+priv fn check_failed(json: str) -> bool {
+    let .Some(s) = status(json) else { return true }
+    s.latest.is_empty() || (s.pods.len() > 0 && s.pods[0].phase == "error")
+}
 
 priv fn take(mut app: helm.App, json: str) {
     let .Some(s) = status(json) else { return }
-    let new = is_newer(s.latest, app.config.version) && fits(s)
+    if !s.checked_at.is_empty() {
+        if !app.updates.seen_checked.is_empty() && s.checked_at != app.updates.seen_checked {
+            app.updates.checked_at = .Some(app.now)
+        }
+        app.updates.seen_checked = s.checked_at.clone()
+    }
+    if s.latest.is_empty() && s.pods.len() > 0 && s.pods[0].phase == "error" { return }
+    let new = is_newer(s.latest, app.config.version) && (is_deb(app.config) || fits(s, app.config))
     app.updates.found = if new { helm.install.Want { repo: s.repo.clone(), version: bare(s.latest) } } else { helm.install.Want {} }
     app.menu_changed()
 }
 
 /// What a check found, in words.
-pub fn answer(json: str, version: str) -> str {
+pub fn answer(json: str, version: str) -> str { answer_for(json, version, helm.Config {}) }
+pub fn answer_for(json: str, version: str, c: helm.Config) -> str {
     let none = "Helm could not look for an update. Is this computer online? You can try again from Helm's menu."
     let .Some(s) = status(json) else { return none }
     if is_newer(s.latest, version) {
         let latest = bare(s.latest)
-        return if fits(s) { "Helm $latest is out. You can update from Helm's menu or in its settings." } else { "Helm $latest is out, but there is no download for this computer yet." }
+        if is_deb(c) { return "Helm $latest is out. Update it with apt." }
+        return if fits(s, c) { "Helm $latest is out. You can update from Helm's menu or in its settings." } else { "Helm $latest is out, but there is no download for this computer yet." }
     }
     // helmd answers also when it couldn't reach GitHub. This computer is the first in its list.
     if s.latest.is_empty() || (s.pods.len() > 0 && s.pods[0].phase == "error") { return none }
@@ -209,13 +305,16 @@ priv struct Command {
     assets: Vec<File> = []
 }
 /// helmd's `UpdateClientCommand`, when it is about a release this app can put in.
-pub fn command(json: str) -> Result<helm.install.Want, str> {
-    let c = std.json.decode<Command>(json) catch { std.json.Bad { .. } => return .Err("Helm didn't understand its engine.") }
-    let version = bare(c.version)
-    for f in c.assets {
-        if f.platform != PLATFORM { continue }
-        if f.name != helm.install.asset(version) { return .Err("The release's file isn't for this app.") }
-        let (one, two) = (repo_of(f.url, f.name, version), repo_of(c.sums, helm.install.SUMS, version))
+pub fn command(json: str) -> Result<helm.install.Want, str> { command_for(json, helm.Config {}) }
+pub fn command_for(json: str, c: helm.Config) -> Result<helm.install.Want, str> {
+    let cmd = std.json.decode<Command>(json) catch { std.json.Bad { .. } => return .Err("Helm didn't understand its engine.") }
+    let version = bare(cmd.version)
+    let want_plat = platform(c)
+    let want_file = helm.install.asset_for(version, c.arch)
+    for f in cmd.assets {
+        if f.platform != want_plat { continue }
+        if f.name != want_file { return .Err("The release's file isn't for this app.") }
+        let (one, two) = (repo_of(f.url, f.name, version), repo_of(cmd.sums, helm.install.SUMS, version))
         if one.is_empty() || one != two { return .Err("The release isn't one of Helm's on GitHub.") }
         return .Ok(helm.install.Want { repo: one, version })
     }

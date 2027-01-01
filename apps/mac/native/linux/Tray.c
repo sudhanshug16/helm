@@ -1,32 +1,163 @@
-// Linux tray over D-Bus: org.kde.StatusNotifierItem (/StatusNotifierItem) + com.canonical.dbusmenu (/MenuBar)
-// + org.freedesktop.Notifications. Uses libdbus-1 directly (no GTK/Qt/Electron).
+// Linux tray over D-Bus: org.kde.StatusNotifierItem (/StatusNotifierItem) + com.canonical.dbusmenu (/MenuBar).
+// Also owns the shared session DBusConnection, watches StatusNotifierWatcher restarts, and fires ("tray", "open", "")
+// on com.canonical.dbusmenu.AboutToShow so menu opens trigger a quiet update check just like native/Tray.m.
 #define _GNU_SOURCE
 #include "HelmLinux.h"
-#include "MenuJson.h"
 
-#include <dbus/dbus.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#define MAX_MENU_ITEMS 128
+
+typedef struct {
+    int32_t db_id;
+    char to[64];
+    char id[128];
+    char label[256];
+    bool on;
+} MenuItem;
+
 static pthread_mutex_t tray_mu = PTHREAD_MUTEX_INITIALIZER;
 static DBusConnection *bus = NULL;
 static int bus_fd = -1;
+static char service_name[128] = "";
 
-static HelmMenuItem items[HELM_MAX_MENU_ITEMS];
+static MenuItem items[MAX_MENU_ITEMS];
 static int item_count = 0;
 static uint32_t menu_rev = 1;
 static char tray_title[128] = "";
 static char tray_tip[256] = "Helm";
 static bool dirty_menu = false;
 static bool dirty_title = false;
-static char pending_notice_title[256] = "";
-static char pending_notice_body[512] = "";
-static bool has_pending_notice = false;
 
-// --- D-Bus helpers ------------------------------------------------------------------------------------------------------
+// --- Shared minimal JSON helpers ----------------------------------------------------------------------------------------
+
+const char *HelmJsonSkipWs(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+const char *HelmJsonParseStr(const char *p, const char *end, char *out, size_t cap) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (p < end && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            switch (e) {
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case '"': c = '"'; break;
+                case '\\': c = '\\'; break;
+                case '/': c = '/'; break;
+                case 'u': {
+                    unsigned int cp = 0;
+                    if (p + 4 <= end && sscanf(p, "%4x", &cp) == 1) {
+                        p += 4;
+                        if (out && cap) {
+                            if (cp < 0x80) {
+                                if (n + 1 < cap) out[n++] = (char)cp;
+                            } else if (cp < 0x800) {
+                                if (n + 2 < cap) { out[n++] = (char)(0xC0 | (cp >> 6)); out[n++] = (char)(0x80 | (cp & 0x3F)); }
+                            } else {
+                                if (n + 3 < cap) {
+                                    out[n++] = (char)(0xE0 | (cp >> 12));
+                                    out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                                    out[n++] = (char)(0x80 | (cp & 0x3F));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                default: c = e; break;
+            }
+        }
+        if (out && cap && n + 1 < cap) out[n++] = c;
+    }
+    if (out && cap) out[n] = '\0';
+    return (p < end && *p == '"') ? p + 1 : NULL;
+}
+
+const char *HelmJsonSkipVal(const char *p, const char *end) {
+    p = HelmJsonSkipWs(p, end);
+    if (p >= end) return end;
+    if (*p == '"') return HelmJsonParseStr(p, end, NULL, 0) ?: end;
+    if (*p == '{' || *p == '[') {
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') { p = HelmJsonParseStr(p, end, NULL, 0) ?: end; continue; }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+const char *HelmJsonRawVal(const char *p, const char *end, const char **start_out, size_t *len_out) {
+    p = HelmJsonSkipWs(p, end);
+    const char *s = p;
+    const char *e = HelmJsonSkipVal(p, end);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n' || e[-1] == '\r')) e--;
+    if (start_out) *start_out = s;
+    if (len_out) *len_out = (size_t)(e - s);
+    return e;
+}
+
+static void parse_menu_items(const char *json, size_t len) {
+    const char *p = json, *end = json + len;
+    int count = 0;
+    p = HelmJsonSkipWs(p, end);
+    if (p >= end || *p != '[') return;
+    p++;
+    while (p < end && count < MAX_MENU_ITEMS) {
+        p = HelmJsonSkipWs(p, end);
+        if (p >= end || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') break;
+        p++;
+        MenuItem it;
+        memset(&it, 0, sizeof(it));
+        it.db_id = count + 1;
+        while (p < end) {
+            p = HelmJsonSkipWs(p, end);
+            if (p >= end || *p == '}') { if (p < end) p++; break; }
+            if (*p == ',') { p++; continue; }
+            char k[64] = "";
+            p = HelmJsonParseStr(p, end, k, sizeof(k));
+            if (!p) break;
+            p = HelmJsonSkipWs(p, end);
+            if (p >= end || *p != ':') break;
+            p = HelmJsonSkipWs(p + 1, end);
+            if (strcmp(k, "to") == 0 && p < end && *p == '"') {
+                p = HelmJsonParseStr(p, end, it.to, sizeof(it.to)) ?: end;
+            } else if (strcmp(k, "id") == 0 && p < end && *p == '"') {
+                p = HelmJsonParseStr(p, end, it.id, sizeof(it.id)) ?: end;
+            } else if (strcmp(k, "label") == 0 && p < end && *p == '"') {
+                p = HelmJsonParseStr(p, end, it.label, sizeof(it.label)) ?: end;
+            } else if (strcmp(k, "on") == 0) {
+                it.on = (p + 4 <= end && strncmp(p, "true", 4) == 0);
+                p = HelmJsonSkipVal(p, end);
+            } else {
+                p = HelmJsonSkipVal(p, end);
+            }
+        }
+        items[count++] = it;
+    }
+    item_count = count;
+    menu_rev++;
+}
+
+// --- D-Bus helpers & 22x22 ARGB32 fallback tray icon --------------------------------------------------------------------
 
 static void append_variant_str(DBusMessageIter *dict, const char *key, const char *val) {
     DBusMessageIter entry, var;
@@ -68,8 +199,38 @@ static void append_variant_objpath(DBusMessageIter *dict, const char *key, const
     dbus_message_iter_close_container(dict, &entry);
 }
 
+static void append_icon_pixmap_value(DBusMessageIter *iter) {
+    // 22x22 ARGB32 (network byte order) monochrome ring-and-dot mark so trays always show an icon even without a theme file.
+    enum { S = 22 };
+    uint8_t px[S * S * 4];
+    memset(px, 0, sizeof(px));
+    for (int y = 0; y < S; y++) {
+        for (int x = 0; x < S; x++) {
+            int dx = x * 2 - (S - 1), dy = y * 2 - (S - 1);
+            int r2 = dx * dx + dy * dy;
+            // Outer ring (r ~ 8..9.5 px) and center dot (r ~ 2.5 px).
+            bool on = (r2 >= 220 && r2 <= 360) || (r2 <= 30);
+            if (on) {
+                size_t off = (size_t)(y * S + x) * 4;
+                px[off + 0] = 0xFF; px[off + 1] = 0xF3; px[off + 2] = 0xF4; px[off + 3] = 0xF6;
+            }
+        }
+    }
+    DBusMessageIter arr, st, bytes;
+    int32_t w = S, h = S;
+    const uint8_t *ptr = px;
+    dbus_message_iter_open_container(iter, DBUS_TYPE_ARRAY, "(iiay)", &arr);
+    dbus_message_iter_open_container(&arr, DBUS_TYPE_STRUCT, NULL, &st);
+    dbus_message_iter_append_basic(&st, DBUS_TYPE_INT32, &w);
+    dbus_message_iter_append_basic(&st, DBUS_TYPE_INT32, &h);
+    dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "y", &bytes);
+    dbus_message_iter_append_fixed_array(&bytes, DBUS_TYPE_BYTE, &ptr, (int)sizeof(px));
+    dbus_message_iter_close_container(&st, &bytes);
+    dbus_message_iter_close_container(&arr, &st);
+    dbus_message_iter_close_container(iter, &arr);
+}
+
 static void append_tooltip_value(DBusMessageIter *iter, const char *tip) {
-    // (sa(iiay)ss) = (iconName, pixmap[], title, description)
     DBusMessageIter st, pix;
     const char *empty = "";
     dbus_message_iter_open_container(iter, DBUS_TYPE_STRUCT, NULL, &st);
@@ -93,6 +254,7 @@ static const char *SNI_INTROSPECT =
     "    <property name=\"Title\" type=\"s\" access=\"read\"/>\n"
     "    <property name=\"Status\" type=\"s\" access=\"read\"/>\n"
     "    <property name=\"IconName\" type=\"s\" access=\"read\"/>\n"
+    "    <property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/>\n"
     "    <property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>\n"
     "    <property name=\"Menu\" type=\"o\" access=\"read\"/>\n"
     "    <property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/>\n"
@@ -157,6 +319,10 @@ static DBusHandlerResult handle_sni(DBusConnection *conn, DBusMessage *msg, void
             dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "o", &var);
             dbus_message_iter_append_basic(&var, DBUS_TYPE_OBJECT_PATH, &mp);
             dbus_message_iter_close_container(&it, &var);
+        } else if (strcmp(prop, "IconPixmap") == 0) {
+            dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "a(iiay)", &var);
+            append_icon_pixmap_value(&var);
+            dbus_message_iter_close_container(&it, &var);
         } else if (strcmp(prop, "ToolTip") == 0) {
             dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "(sa(iiay)ss)", &var);
             append_tooltip_value(&var, tip_copy);
@@ -190,13 +356,23 @@ static DBusHandlerResult handle_sni(DBusConnection *conn, DBusMessage *msg, void
         append_variant_str(&dict, "IconName", "helm");
         append_variant_bool(&dict, "ItemIsMenu", TRUE);
         append_variant_objpath(&dict, "Menu", "/MenuBar");
-        const char *k = "ToolTip";
+
+        const char *kpix = "IconPixmap";
         dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &k);
+        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &kpix);
+        dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "a(iiay)", &var);
+        append_icon_pixmap_value(&var);
+        dbus_message_iter_close_container(&entry, &var);
+        dbus_message_iter_close_container(&dict, &entry);
+
+        const char *ktip = "ToolTip";
+        dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry);
+        dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &ktip);
         dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "(sa(iiay)ss)", &var);
         append_tooltip_value(&var, tip_copy);
         dbus_message_iter_close_container(&entry, &var);
         dbus_message_iter_close_container(&dict, &entry);
+
         dbus_message_iter_close_container(&it, &dict);
         dbus_connection_send(conn, reply, NULL);
         dbus_message_unref(reply);
@@ -221,6 +397,15 @@ static const char *MENU_INTROSPECT =
     "      <arg name=\"revision\" type=\"u\" direction=\"out\"/>\n"
     "      <arg name=\"layout\" type=\"(ia{sv}av)\" direction=\"out\"/>\n"
     "    </method>\n"
+    "    <method name=\"GetGroupProperties\">\n"
+    "      <arg name=\"ids\" type=\"ai\" direction=\"in\"/>\n"
+    "      <arg name=\"propertyNames\" type=\"as\" direction=\"in\"/>\n"
+    "      <arg name=\"properties\" type=\"a(ia{sv})\" direction=\"out\"/>\n"
+    "    </method>\n"
+    "    <method name=\"AboutToShow\">\n"
+    "      <arg name=\"id\" type=\"i\" direction=\"in\"/>\n"
+    "      <arg name=\"needUpdate\" type=\"b\" direction=\"out\"/>\n"
+    "    </method>\n"
     "    <method name=\"Event\">\n"
     "      <arg name=\"id\" type=\"i\" direction=\"in\"/>\n"
     "      <arg name=\"eventId\" type=\"s\" direction=\"in\"/>\n"
@@ -237,6 +422,19 @@ static const char *MENU_INTROSPECT =
     "  </interface>\n"
     "</node>\n";
 
+static void append_item_props(DBusMessageIter *dict, const MenuItem *it) {
+    if (it->label[0] == '\0') {
+        append_variant_str(dict, "type", "separator");
+    } else {
+        append_variant_str(dict, "label", it->label);
+        append_variant_bool(dict, "enabled", it->id[0] != '\0' ? TRUE : FALSE);
+        if (it->on) {
+            append_variant_str(dict, "toggle-type", "checkmark");
+            append_variant_i32(dict, "toggle-state", 1);
+        }
+    }
+}
+
 static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, void *user) {
     (void)user;
     if (dbus_message_is_method_call(msg, "org.freedesktop.DBus.Introspectable", "Introspect")) {
@@ -246,12 +444,47 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
         dbus_message_unref(reply);
         return DBUS_HANDLER_RESULT_HANDLED;
     }
+    if (dbus_message_is_method_call(msg, "com.canonical.dbusmenu", "AboutToShow")) {
+        // Same as menuWillOpen: in native/Tray.m — starts a quiet update check when stale.
+        HelmLinuxPost("tray", "open", "");
+        dbus_bool_t need_update = FALSE;
+        DBusMessage *reply = dbus_message_new_method_return(msg);
+        dbus_message_append_args(reply, DBUS_TYPE_BOOLEAN, &need_update, DBUS_TYPE_INVALID);
+        dbus_connection_send(conn, reply, NULL);
+        dbus_message_unref(reply);
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (dbus_message_is_method_call(msg, "com.canonical.dbusmenu", "GetGroupProperties")) {
+        pthread_mutex_lock(&tray_mu);
+        int n = item_count;
+        MenuItem copy[MAX_MENU_ITEMS];
+        if (n > 0) memcpy(copy, items, (size_t)n * sizeof(MenuItem));
+        pthread_mutex_unlock(&tray_mu);
+
+        DBusMessage *reply = dbus_message_new_method_return(msg);
+        DBusMessageIter it, arr;
+        dbus_message_iter_init_append(reply, &it);
+        dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "(ia{sv})", &arr);
+        for (int i = 0; i < n; i++) {
+            DBusMessageIter st, props;
+            dbus_message_iter_open_container(&arr, DBUS_TYPE_STRUCT, NULL, &st);
+            dbus_message_iter_append_basic(&st, DBUS_TYPE_INT32, &copy[i].db_id);
+            dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "{sv}", &props);
+            append_item_props(&props, &copy[i]);
+            dbus_message_iter_close_container(&st, &props);
+            dbus_message_iter_close_container(&arr, &st);
+        }
+        dbus_message_iter_close_container(&it, &arr);
+        dbus_connection_send(conn, reply, NULL);
+        dbus_message_unref(reply);
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
     if (dbus_message_is_method_call(msg, "com.canonical.dbusmenu", "GetLayout")) {
         pthread_mutex_lock(&tray_mu);
         uint32_t rev = menu_rev;
         int n = item_count;
-        HelmMenuItem copy[HELM_MAX_MENU_ITEMS];
-        if (n > 0) memcpy(copy, items, (size_t)n * sizeof(HelmMenuItem));
+        MenuItem copy[MAX_MENU_ITEMS];
+        if (n > 0) memcpy(copy, items, (size_t)n * sizeof(MenuItem));
         pthread_mutex_unlock(&tray_mu);
 
         DBusMessage *reply = dbus_message_new_method_return(msg);
@@ -269,18 +502,9 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
             DBusMessageIter cvar, cst, cprops, csub;
             dbus_message_iter_open_container(&children, DBUS_TYPE_VARIANT, "(ia{sv}av)", &cvar);
             dbus_message_iter_open_container(&cvar, DBUS_TYPE_STRUCT, NULL, &cst);
-            dbus_message_iter_append_basic(&cst, DBUS_TYPE_INT32, &copy[i].item_id);
+            dbus_message_iter_append_basic(&cst, DBUS_TYPE_INT32, &copy[i].db_id);
             dbus_message_iter_open_container(&cst, DBUS_TYPE_ARRAY, "{sv}", &cprops);
-            if (copy[i].label[0] == '\0') {
-                append_variant_str(&cprops, "type", "separator");
-            } else {
-                append_variant_str(&cprops, "label", copy[i].label);
-                append_variant_bool(&cprops, "enabled", copy[i].id[0] != '\0' ? TRUE : FALSE);
-                if (copy[i].on) {
-                    append_variant_str(&cprops, "toggle-type", "checkmark");
-                    append_variant_i32(&cprops, "toggle-state", 1);
-                }
-            }
+            append_item_props(&cprops, &copy[i]);
             dbus_message_iter_close_container(&cst, &cprops);
             dbus_message_iter_open_container(&cst, DBUS_TYPE_ARRAY, "v", &csub);
             dbus_message_iter_close_container(&cst, &csub);
@@ -307,7 +531,7 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
             char to[64] = "", item_id[128] = "";
             pthread_mutex_lock(&tray_mu);
             for (int i = 0; i < item_count; i++) {
-                if (items[i].item_id == id && items[i].to[0] && items[i].id[0]) {
+                if (items[i].db_id == id && items[i].to[0] && items[i].id[0]) {
                     snprintf(to, sizeof(to), "%s", items[i].to);
                     snprintf(item_id, sizeof(item_id), "%s", items[i].id);
                     break;
@@ -315,6 +539,8 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
             }
             pthread_mutex_unlock(&tray_mu);
             if (to[0] && item_id[0]) HelmLinuxPost(to, "menu", item_id);
+        } else if (ev && strcmp(ev, "opened") == 0) {
+            HelmLinuxPost("tray", "open", "");
         }
         DBusMessage *reply = dbus_message_new_method_return(msg);
         dbus_connection_send(conn, reply, NULL);
@@ -349,6 +575,35 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
+static void register_with_watcher(DBusConnection *conn) {
+    if (!conn || !service_name[0]) return;
+    DBusMessage *reg = dbus_message_new_method_call(
+        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem");
+    if (!reg) return;
+    const char *svc = service_name;
+    dbus_message_append_args(reg, DBUS_TYPE_STRING, &svc, DBUS_TYPE_INVALID);
+    dbus_connection_send(conn, reg, NULL);
+    dbus_message_unref(reg);
+}
+
+static DBusHandlerResult watcher_filter(DBusConnection *conn, DBusMessage *msg, void *user) {
+    (void)user;
+    if (dbus_message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
+        const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
+        if (dbus_message_get_args(msg, NULL,
+                                  DBUS_TYPE_STRING, &name,
+                                  DBUS_TYPE_STRING, &old_owner,
+                                  DBUS_TYPE_STRING, &new_owner,
+                                  DBUS_TYPE_INVALID)) {
+            if (name && strcmp(name, "org.kde.StatusNotifierWatcher") == 0 && new_owner && new_owner[0]) {
+                register_with_watcher(conn);
+            }
+        }
+    }
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+}
+
 static const DBusObjectPathVTable sni_vtable = { .message_function = handle_sni };
 static const DBusObjectPathVTable menu_vtable = { .message_function = handle_menu };
 
@@ -365,35 +620,28 @@ void HelmLinuxTrayStart(void) {
     }
     dbus_connection_set_exit_on_disconnect(bus, FALSE);
 
-    char name[128];
-    snprintf(name, sizeof(name), "dev.helm.desktop.StatusNotifierItem-%d", (int)getpid());
-    dbus_bus_request_name(bus, name, DBUS_NAME_FLAG_REPLACE_EXISTING, &err);
+    snprintf(service_name, sizeof(service_name), "dev.helm.desktop.StatusNotifierItem-%d", (int)getpid());
+    dbus_bus_request_name(bus, service_name, DBUS_NAME_FLAG_REPLACE_EXISTING, &err);
     dbus_error_free(&err);
 
-    // Also claim stable alias for easy inspection/testing on a private session bus.
     dbus_bus_request_name(bus, "dev.helm.desktop.Tray", DBUS_NAME_FLAG_REPLACE_EXISTING, &err);
     dbus_error_free(&err);
 
     dbus_connection_register_object_path(bus, "/StatusNotifierItem", &sni_vtable, NULL);
     dbus_connection_register_object_path(bus, "/MenuBar", &menu_vtable, NULL);
 
-    // Best-effort registration with org.kde.StatusNotifierWatcher (KDE, GNOME AppIndicator, Waybar, etc.).
-    DBusMessage *reg = dbus_message_new_method_call(
-        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
-        "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem");
-    if (reg) {
-        const char *service = name;
-        dbus_message_append_args(reg, DBUS_TYPE_STRING, &service, DBUS_TYPE_INVALID);
-        dbus_connection_send(bus, reg, NULL);
-        dbus_message_unref(reg);
-    }
+    dbus_bus_add_match(bus, "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'", &err);
+    dbus_error_free(&err);
+    dbus_connection_add_filter(bus, watcher_filter, NULL, NULL);
 
+    register_with_watcher(bus);
     dbus_connection_get_unix_fd(bus, &bus_fd);
     dbus_connection_flush(bus);
 }
 
 void HelmLinuxTrayStop(void) {
     if (bus) {
+        dbus_connection_remove_filter(bus, watcher_filter, NULL);
         dbus_connection_unref(bus);
         bus = NULL;
     }
@@ -401,22 +649,16 @@ void HelmLinuxTrayStop(void) {
 }
 
 int HelmLinuxTrayFd(void) { return bus_fd; }
+DBusConnection *HelmLinuxSessionBus(void) { return bus; }
 
 void HelmLinuxTrayPump(void) {
     if (!bus) return;
 
-    bool emit_menu = false, emit_title = false, emit_notice = false;
+    bool emit_menu = false, emit_title = false;
     uint32_t rev = 0;
-    char ntitle[256] = "", nbody[512] = "";
     pthread_mutex_lock(&tray_mu);
     if (dirty_menu) { emit_menu = true; dirty_menu = false; rev = menu_rev; }
     if (dirty_title) { emit_title = true; dirty_title = false; }
-    if (has_pending_notice) {
-        emit_notice = true;
-        has_pending_notice = false;
-        snprintf(ntitle, sizeof(ntitle), "%s", pending_notice_title);
-        snprintf(nbody, sizeof(nbody), "%s", pending_notice_body);
-    }
     pthread_mutex_unlock(&tray_mu);
 
     if (emit_menu) {
@@ -434,30 +676,6 @@ void HelmLinuxTrayPump(void) {
         DBusMessage *s2 = dbus_message_new_signal("/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewToolTip");
         if (s2) { dbus_connection_send(bus, s2, NULL); dbus_message_unref(s2); }
     }
-    if (emit_notice) {
-        DBusMessage *call = dbus_message_new_method_call(
-            "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications", "Notify");
-        if (call) {
-            const char *app_name = "Helm", *icon = "helm", *summary = ntitle[0] ? ntitle : "Helm", *body = nbody;
-            uint32_t replaces = 0;
-            int32_t expire = -1;
-            DBusMessageIter it, acts, hints;
-            dbus_message_iter_init_append(call, &it);
-            dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &app_name);
-            dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &replaces);
-            dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &icon);
-            dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &summary);
-            dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &body);
-            dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "s", &acts);
-            dbus_message_iter_close_container(&it, &acts);
-            dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &hints);
-            dbus_message_iter_close_container(&it, &hints);
-            dbus_message_iter_append_basic(&it, DBUS_TYPE_INT32, &expire);
-            dbus_connection_send(bus, call, NULL);
-            dbus_message_unref(call);
-        }
-    }
 
     dbus_connection_read_write(bus, 0);
     while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS) {}
@@ -466,8 +684,7 @@ void HelmLinuxTrayPump(void) {
 
 void HelmLinuxTrayApplyMenu(const char *json, size_t len) {
     pthread_mutex_lock(&tray_mu);
-    item_count = HelmParseMenuJson(json, len, items, HELM_MAX_MENU_ITEMS);
-    menu_rev++;
+    parse_menu_items(json, len);
     dirty_menu = true;
     pthread_mutex_unlock(&tray_mu);
     HelmLinuxWake();
@@ -484,25 +701,4 @@ void HelmLinuxTrayApplyTitle(const char *title, size_t title_len, const char *ti
     dirty_title = true;
     pthread_mutex_unlock(&tray_mu);
     HelmLinuxWake();
-}
-
-void HelmLinuxNotifyShow(const char *json, size_t len) {
-    // Extract "title" and "body" fields from Notice JSON and queue D-Bus Notify.
-    char t[256] = "Helm", b[512] = "";
-    HelmParseJsonString(json, len, "title", t, sizeof(t));
-    HelmParseJsonString(json, len, "body", b, sizeof(b));
-    pthread_mutex_lock(&tray_mu);
-    snprintf(pending_notice_title, sizeof(pending_notice_title), "%s", t);
-    snprintf(pending_notice_body, sizeof(pending_notice_body), "%s", b);
-    has_pending_notice = true;
-    pthread_mutex_unlock(&tray_mu);
-    HelmLinuxWake();
-}
-
-void helm_notices_show(const uint8_t *notice, size_t length) {
-    HelmLinuxNotifyShow((const char *)notice, length);
-}
-
-void helm_notices_drop(const uint8_t *id, size_t length) {
-    (void)id; (void)length;
 }

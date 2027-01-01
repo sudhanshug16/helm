@@ -1,7 +1,7 @@
 import type { DictationHotkey } from "@helm/protocol";
 import type { AppUpdate, DesktopClipHudState } from "../lib/desktop-bridge";
 import { appUpdate } from "../lib/desktop-updates";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +10,10 @@ import { Engine, engineReason } from "../../electron/engine";
 import { SetupController } from "../../electron/setup";
 import type { LocalPodStatus } from "../../electron/sidecar";
 import { setupView, type EngineFacts, type SetupFacts } from "../lib/setup-state";
-import { installMockElectron } from "./mock-electron";
+import { installMockElectron, mockTrayMenus } from "./mock-electron";
 
 installMockElectron();
-const { CalmMenu, menuTitle, newsLines, trayStatus, trayTemplate, trayTitle, updateNotice } = await import("../../electron/ardia-tray");
+const { ArdiaTray, CalmMenu, LINUX_UPDATE_CHECK_MS, menuTitle, newsLines, trayStatus, trayTemplate, trayTitle, updateNotice } = await import("../../electron/ardia-tray");
 
 const ready: EngineFacts = { state: "ready", port: 4242 };
 const facts = (more: Partial<SetupFacts> = {}): SetupFacts => ({
@@ -239,7 +239,7 @@ test("there is always one line about updates, and only a build that can't have a
   const update = (installing: boolean): Partial<MenuHost> => ({ update: (): AppUpdate => ({ version: "0.2.2", installing }) });
   const lines = [line({}), line({ checkingForUpdate: () => true }), line(update(false)), line({ ...update(false), checkingForUpdate: () => true }), line(update(true))];
   expect(lines.map((all) => all.map(({ label, enabled }) => [label, enabled ?? true]))).toEqual([
-    [["Check for Updates…", true]], [["Checking for Updates…", false]], [["Update to 0.2.2", true]], [["Update to 0.2.2", true]], [["Updating to 0.2.2…", false]],
+    [["Check for Updates…", true]], [["Checking for Updates…", false]], [["Update to Latest (0.2.2)", true]], [["Checking for Updates…", false]], [["Updating to 0.2.2…", false]],
   ]);
   for (const [item] of [lines[0]!, lines[2]!]) (item!.click as () => void)();
   expect(pressed).toEqual(["check", "install"]);
@@ -248,6 +248,56 @@ test("there is always one line about updates, and only a build that can't have a
   expect(appUpdate({ updateStatus: status, updateClient: client })).toEqual({ version: "0.2.2", installing: false });
   expect(appUpdate({ updateStatus: status, updateClient: client, clientUpdating: "0.2.2" })).toEqual({ version: "0.2.2", installing: true });
   expect([appUpdate({ updateStatus: null }), appUpdate({ updateStatus: { latestVersion: "0.2.1", pods: [], clients: [] } as never, updateClient: client })]).toEqual([undefined, undefined]);
+});
+
+test("opening the tray menu triggers a quiet update refresh and updates the line; Linux falls back to a 15-minute timer", async () => {
+  mockTrayMenus.length = 0;
+  let refreshes = 0;
+  let current: AppUpdate | undefined = { version: "0.2.24", installing: false };
+  const tray = new ArdiaTray({
+    ...menuHost,
+    platform: "darwin",
+    update: () => current,
+    refreshUpdate: () => {
+      refreshes++;
+      current = { version: "0.2.25", installing: false };
+      tray.refresh();
+    },
+  });
+  const firstMenu = mockTrayMenus.at(-1)!;
+  expect((firstMenu.template as { label?: string }[]).some((item) => item.label === "Update to Latest (0.2.24)")).toBe(true);
+  firstMenu.emit("menu-will-show");
+  expect(refreshes).toBe(1);
+  // While open, CalmMenu waits to rebuild until close, then shows the newer release.
+  firstMenu.emit("menu-will-close");
+  await Bun.sleep(10);
+  expect((mockTrayMenus.at(-1)!.template as { label?: string }[]).some((item) => item.label === "Update to Latest (0.2.25)")).toBe(true);
+  // While installing, opening the menu does not trigger another refresh.
+  current = { version: "0.2.25", installing: true };
+  tray.refresh();
+  mockTrayMenus.at(-1)!.emit("menu-will-show");
+  expect(refreshes).toBe(1);
+  tray.destroy();
+
+  // On Linux, Tray context menus do not emit menu-will-show, so a 15-minute timer polls quietly.
+  jest.useFakeTimers();
+  try {
+    let linuxRefreshes = 0;
+    const linuxTray = new ArdiaTray({
+      ...menuHost,
+      platform: "linux",
+      refreshUpdate: () => { linuxRefreshes++; },
+    });
+    jest.advanceTimersByTime(LINUX_UPDATE_CHECK_MS - 1);
+    expect(linuxRefreshes).toBe(0);
+    jest.advanceTimersByTime(1);
+    expect(linuxRefreshes).toBe(1);
+    linuxTray.destroy();
+    jest.advanceTimersByTime(LINUX_UPDATE_CHECK_MS);
+    expect(linuxRefreshes).toBe(1);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 test("what a check found is said in plain words", () => {
