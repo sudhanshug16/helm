@@ -247,6 +247,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 
@@ -274,49 +275,92 @@ public static class MockHelmd {
         return json.Substring(q1 + 1, q2 - q1 - 1);
     }
 
+    private static void HandleClient(TcpClient client) {
+        using (client) {
+            try {
+                client.ReceiveTimeout = 5000;
+                client.SendTimeout = 5000;
+                var stream = client.GetStream();
+                var ms = new MemoryStream();
+                var buf = new byte[4096];
+                int hdrEnd = -1;
+                while (hdrEnd < 0 && ms.Length < 65536) {
+                    int n = stream.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                    byte[] arr = ms.ToArray();
+                    for (int k = 0; k + 3 < arr.Length; k++) {
+                        if (arr[k] == 13 && arr[k + 1] == 10 && arr[k + 2] == 13 && arr[k + 3] == 10) {
+                            hdrEnd = k + 4;
+                            break;
+                        }
+                    }
+                }
+                if (hdrEnd < 0) return;
+                byte[] all = ms.ToArray();
+                string hdrText = Encoding.ASCII.GetString(all, 0, hdrEnd);
+                string[] lines = hdrText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                string[] reqParts = lines[0].Split(' ');
+                string path = reqParts.Length >= 2 ? reqParts[1] : "/";
+                int qIdx = path.IndexOf('?');
+                if (qIdx >= 0) path = path.Substring(0, qIdx);
+
+                int contentLen = 0;
+                foreach (string ln in lines) {
+                    if (ln.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) {
+                        int.TryParse(ln.Substring(15).Trim(), out contentLen);
+                    }
+                }
+                while (ms.Length < hdrEnd + contentLen) {
+                    int n = stream.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                }
+                all = ms.ToArray();
+                string body = contentLen > 0 && all.Length >= hdrEnd + contentLen
+                    ? Encoding.UTF8.GetString(all, hdrEnd, contentLen)
+                    : "";
+
+                string reply = "{\"result\":{}}";
+                if (path == "/health") {
+                    reply = "{\"service\":\"helmd\",\"podId\":\"pod-win-mock\",\"version\":\"0.0.0-mock\"}";
+                } else if (path == "/api/rpc") {
+                    string method = ExtractMethod(body);
+                    if (!string.IsNullOrEmpty(method)) Log(method);
+                    if (method == "power.sleeping") {
+                        Thread.Sleep(300);
+                        Log("power.sleeping.done");
+                        reply = "{\"result\":{\"ok\":true}}";
+                    } else if (method == "power.woke") {
+                        reply = "{\"result\":{\"ok\":true}}";
+                    } else if ((method == "system.update_status" || method == "system.update_check") && !string.IsNullOrEmpty(LatestVersion)) {
+                        reply = "{\"result\":{\"repo\":\"example/helm\",\"latestVersion\":\"v" + LatestVersion + "\",\"checkedAt\":\"2027-01-01T00:00:00Z\",\"desktopPlatforms\":[\"win32-x64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}}";
+                    } else if (method == "threads.list") {
+                        reply = "{\"result\":{\"threads\":[]}}";
+                    }
+                }
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(reply);
+                string respHdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + bodyBytes.Length + "\r\nConnection: close\r\n\r\n";
+                byte[] hdrBytes = Encoding.ASCII.GetBytes(respHdr);
+                stream.Write(hdrBytes, 0, hdrBytes.Length);
+                stream.Write(bodyBytes, 0, bodyBytes.Length);
+                stream.Flush();
+            } catch {}
+        }
+    }
+
     public static int Main(string[] args) {
         int port = int.Parse(args[0]);
         LogPath = args[1];
         if (args.Length > 2) LatestVersion = args[2];
 
-        var listener = new HttpListener();
-        listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+        var listener = new TcpListener(IPAddress.Loopback, port);
         listener.Start();
         while (true) {
-            HttpListenerContext ctx;
-            try { ctx = listener.GetContext(); }
+            TcpClient c;
+            try { c = listener.AcceptTcpClient(); }
             catch { break; }
-            ThreadPool.QueueUserWorkItem(_ => {
-                try {
-                    string path = ctx.Request.Url.AbsolutePath;
-                    string reply = "{\"result\":{}}";
-                    if (path == "/health") {
-                        reply = "{\"service\":\"helmd\",\"podId\":\"pod-win-mock\",\"version\":\"0.0.0-mock\"}";
-                    } else if (path == "/api/rpc") {
-                        string body;
-                        using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) body = sr.ReadToEnd();
-                        string method = ExtractMethod(body);
-                        if (!string.IsNullOrEmpty(method)) Log(method);
-                        if (method == "power.sleeping") {
-                            Thread.Sleep(300);
-                            Log("power.sleeping.done");
-                            reply = "{\"result\":{\"ok\":true}}";
-                        } else if (method == "power.woke") {
-                            reply = "{\"result\":{\"ok\":true}}";
-                        } else if ((method == "system.update_status" || method == "system.update_check") && !string.IsNullOrEmpty(LatestVersion)) {
-                            reply = "{\"result\":{\"repo\":\"example/helm\",\"latestVersion\":\"v" + LatestVersion + "\",\"checkedAt\":\"2027-01-01T00:00:00Z\",\"desktopPlatforms\":[\"win32-x64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}}";
-                        } else if (method == "threads.list") {
-                            reply = "{\"result\":{\"threads\":[]}}";
-                        }
-                    }
-                    byte[] buf = Encoding.UTF8.GetBytes(reply);
-                    ctx.Response.StatusCode = 200;
-                    ctx.Response.ContentType = "application/json";
-                    ctx.Response.ContentLength64 = buf.Length;
-                    ctx.Response.OutputStream.Write(buf, 0, buf.Length);
-                    ctx.Response.OutputStream.Close();
-                } catch {}
-            });
+            ThreadPool.QueueUserWorkItem(_ => HandleClient(c));
         }
         return 0;
     }
