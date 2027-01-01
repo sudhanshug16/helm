@@ -321,8 +321,7 @@ export class HelmDaemon {
   private harnessTimer?: ReturnType<typeof setInterval>;
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
-  /** This start took over a `helm hub login` made while helmd was not running. */
-  /** The commands of the company's template that the person agreed to in `helm hub login`, when this start took that login over. */
+  /** The commands of the company's template that the person agreed to in `helm hub login`, when this start took over a login made while helmd was not running. */
   private cliLoginAgreed?: readonly string[];
   private readonly streamId = crypto.randomUUID();
   private readonly env: Record<string, string | undefined>;

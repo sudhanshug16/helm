@@ -60,8 +60,8 @@ function terminal(answer?: string) {
   const dataDir = join(homeDir, ".helm");
   const lines: string[] = [], asked: string[] = [];
   const say = (line: string) => { lines.push(line); };
-  const login = (args: string[], pod?: TestDaemon) => runHubCli(["login", ...args], {
-    homeDir, dataDir, env: {}, daemonUrl: pod?.url ?? null, daemonToken: OWNER_TOKEN, stdout: say, stderr: say,
+  const login = (args: string[], pod?: Pick<TestDaemon, "url">, fetch?: typeof globalThis.fetch) => runHubCli(["login", ...args], {
+    homeDir, dataDir, env: {}, daemonUrl: pod?.url ?? null, daemonToken: OWNER_TOKEN, stdout: say, stderr: say, ...(fetch ? { fetch } : {}),
     ...(answer === undefined ? {} : { promptLine: async (text: string) => { asked.push(text); return answer; } }),
   });
   return { dataDir, login, asked, file: join(dataDir, "hub-cli.json"), text: () => lines.join("\n") };
@@ -571,5 +571,40 @@ describe("joining a Hub with a link", () => {
       expect(yes.text()).toContain(shown);
       expect(await (await start(yes)).list()).toEqual(["files"]);
     }
+  }, 30_000);
+
+  test("a helmd that answers late is not taken for one that does not run", async () => {
+    const { link, url, inviteFor, saveTemplate, accepted } = await startHub();
+    await saveTemplate({ version: "1.0.1", mcpServers: [{ id: "files", name: "Files", transport: "stdio", command: "sh", args: ["-c", "true"] }] });
+    const first = terminal();
+    expect(await first.login([link, "--yes"])).toBe(0);
+    const { apiKey: key } = JSON.parse(readFileSync(first.file, "utf8")) as { apiKey: string };
+
+    // helmd asks a slow Hub before it answers. It has the key by then, so nobody is asked as if it came to that at its next start.
+    const pod = await computer((async (input: string, init?: RequestInit) => {
+      await Bun.sleep(3_000);
+      return fetch(input, init);
+    }) as typeof fetch);
+    const slow = terminal();
+    expect([await slow.login(["--url", url, "--key", key], pod), slow.text()]).toEqual([0, expect.stringContaining("synced Hub configuration to local helmd")]);
+    expect(pod.daemon.hubClient.getActiveConnection()?.apiKey).toBe(key);
+
+    // And one that gives no answer at all.
+    const silent = (method: string) => ((input: string, init?: RequestInit) => {
+      if (!input.startsWith("http://helmd.test/")) return fetch(input, init);
+      if ((JSON.parse(String(init?.body)) as { method: string }).method === method) return Promise.reject(new DOMException("The operation timed out.", "TimeoutError"));
+      return Promise.resolve(Response.json({ ok: true, result: { hubId: "hub_1", hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "", commands: [], hubUrl: url, leaves: null } }));
+    }) as typeof globalThis.fetch;
+    const unused = await inviteFor("Sam"), before = accepted();
+    for (const [method, args, says] of [
+      ["hub.configure", ["--url", url, "--key", key], "It may have taken the key"],
+      ["hub.invite", [unused], "Nothing was changed, and the link still works"],
+      ["hub.join", [unused], "It may have joined"],
+    ] as const) {
+      const cli = terminal();
+      expect([await cli.login([...args], { url: "http://helmd.test" }, silent(method)), cli.text()]).toEqual([1, expect.stringContaining(`did not answer in time. ${says}`)]);
+      expect([cli.asked, existsSync(cli.file)]).toEqual([[], false]);
+    }
+    expect(accepted()).toBe(before);
   }, 30_000);
 });

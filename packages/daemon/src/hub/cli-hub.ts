@@ -566,8 +566,8 @@ function extractHttpErrorMessage(body: unknown): string | undefined {
 
 type DaemonAnswer = { ok?: boolean; result?: unknown; error?: { code?: string; message?: string } };
 
-/** Calls the helmd of this computer. Undefined when there is none, or it does not answer. */
-async function askLocalDaemon(deps: HubCliDeps, method: string, params: Record<string, unknown>, timeoutMs = 2500): Promise<DaemonAnswer | undefined> {
+/** Calls the helmd of this computer. Undefined when there is none. Throws, with `unsure`, when one runs but gives no answer: what it did is not known then. */
+async function askLocalDaemon(deps: HubCliDeps, method: string, params: Record<string, unknown>, opts: { timeoutMs: number; unsure: string }): Promise<DaemonAnswer | undefined> {
   if (deps.daemonUrl === null) return undefined;
   const dataDir = resolveDataDir(deps);
   const env = resolveEnv(deps);
@@ -588,16 +588,21 @@ async function askLocalDaemon(deps: HubCliDeps, method: string, params: Record<s
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ id: `helm-cli-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, method, params }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(opts.timeoutMs),
     });
     return (await res.json()) as DaemonAnswer;
-  } catch {
+  } catch (error) {
+    const { name, code } = error as { name?: string; code?: unknown };
+    if (name === "TimeoutError" || code === "ECONNRESET") throw new Error(`Helm on this computer did not answer in time. ${opts.unsure}`);
     return undefined;
   }
 }
 
 async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps): Promise<"synced" | "skipped"> {
-  const configured = await askLocalDaemon(deps, "hub.configure", { config: { url: normalizeHubUrl(url), enabled: true }, apiKey });
+  const configured = await askLocalDaemon(deps, "hub.configure", { config: { url: normalizeHubUrl(url), enabled: true }, apiKey }, {
+    timeoutMs: 45_000, // It asks the Hub before it answers.
+    unsure: "It may have taken the key: see Settings, Helm Hub. This command is not logged in yet: run it again, with --no-daemon-sync to leave Helm out.",
+  });
   return configured?.ok ? "synced" : "skipped";
 }
 
@@ -617,16 +622,18 @@ async function agreeToJoin(invite: Pick<HubInvite, "commands" | "email" | "hubNa
 
 /**
  * Lets the helmd of this computer join, which checks whose chats it holds and takes what the company set up. False when
- * no helmd answers; the link is not used then.
+ * no helmd runs; the link is not used then.
  */
 async function joinWithLocalDaemon(link: HubJoinLink, yes: boolean, deps: HubCliDeps): Promise<boolean> {
-  const read = await askLocalDaemon(deps, "hub.invite", { link: link.link }, 45_000);
+  const read = await askLocalDaemon(deps, "hub.invite", { link: link.link }, { timeoutMs: 45_000, unsure: "Nothing was changed, and the link still works: try again." });
   if (!read) return false;
   if (!read.ok) throw new Error(read.error?.message ?? "Helm on this computer did not take the link.");
   const invite = HubInviteForPodSchema.parse(read.result);
   await agreeToJoin(invite, yes, deps);
-  const joined = await askLocalDaemon(deps, "hub.join", { link: link.link, agreed: invite.commands.map(({ command }) => command) }, 120_000);
-  if (!joined) throw new Error("Helm on this computer did not answer in time. It may have joined: see Settings, Helm Hub.");
+  const joined = await askLocalDaemon(deps, "hub.join", { link: link.link, agreed: invite.commands.map(({ command }) => command) }, {
+    timeoutMs: 120_000, unsure: "It may have joined: see Settings, Helm Hub.",
+  });
+  if (!joined) throw new Error("Helm on this computer stopped meanwhile, and has not joined. Run this again.");
   if (!joined.ok) throw new Error(joined.error?.message ?? "Helm on this computer could not join.");
   return true;
 }
