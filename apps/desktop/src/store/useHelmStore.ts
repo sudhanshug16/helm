@@ -11,6 +11,7 @@ import {
 } from "@helm/protocol";
 import { create } from "zustand";
 import { hasDetectedT3, useDeveloperMode } from "../lib/dev-mode";
+import { clearCompanyAppDrafts } from "../lib/drafts";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
 import { DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, type HelmTransport } from "../lib/helm-client";
 import { isLoopbackUrl, loadPodConfig, mergePodsIntoConfig, readCachedPodConfig, savePodConfig, tokenForPod, type SharedPodConfig } from "../lib/pod-config";
@@ -1095,7 +1096,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         if (session === get().session) set({ triggers: items });
       }).catch(() => {});
     }
-    if (event.type === "hub.signed_out") get().notify(event.message, { place: "settings", tab: "hub" });
+    if (event.type === "hub.signed_out") {
+      clearCompanyAppDrafts();
+      get().notify(event.message, { place: "settings", tab: "hub" });
+    }
     if (event.type === "hub.notice") get().notify(event.message, event.place === "automations" ? { place: "automations" } : { place: "settings", tab: "hub" });
     if (event.type === "t3.watch.updated") {
       useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));

@@ -147,6 +147,55 @@ export function clearAllDrafts(): void {
   asyncHydrateStarted = false;
 }
 
+const APP_DRAFT_RE = /^app\.(?:form|comment|share)\.([^.]+)/;
+
+/**
+ * Clear saved form, comment, and share drafts belonging to company apps (memory, web sessionStorage, and AsyncStorage).
+ * Company-installed apps have deterministic `app_h...` ids; pass `companyAppIds` to include others,
+ * or `includeAllAppDrafts: true` when disconnecting a pod completely.
+ */
+export async function clearCompanyAppDrafts(opts: {
+  companyAppIds?: Iterable<string>;
+  includeAllAppDrafts?: boolean;
+} = {}): Promise<void> {
+  restoreWeb();
+  const extra = new Set(opts.companyAppIds ?? []);
+  const shouldClear = (key: string): boolean => {
+    const m = APP_DRAFT_RE.exec(key);
+    if (!m) return false;
+    if (opts.includeAllAppDrafts) return true;
+    const appId = m[1]!;
+    return appId.startsWith("app_h") || extra.has(appId);
+  };
+  for (const key of [...drafts.keys()]) {
+    if (shouldClear(key)) remove(key);
+  }
+  const store = webStorage();
+  if (store) {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const name = store.key(i);
+        if (name?.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(name.slice(DRAFT_STORAGE_PREFIX.length))) {
+          toRemove.push(name);
+        }
+      }
+      for (const name of toRemove) store.removeItem(name);
+    } catch {
+      // Best-effort
+    }
+  }
+  try {
+    const allKeys = await AsyncStorage.getAllKeys();
+    const doomed = allKeys.filter(
+      (k) => k.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(k.slice(DRAFT_STORAGE_PREFIX.length)),
+    );
+    if (doomed.length > 0) await AsyncStorage.multiRemove(doomed);
+  } catch {
+    // Best-effort
+  }
+}
+
 function subscribe(key: string, listener: () => void) {
   ensureHydrated();
   let set = listeners.get(key);

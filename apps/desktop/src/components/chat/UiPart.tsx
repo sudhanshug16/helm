@@ -25,8 +25,10 @@ export interface UiPartProps {
   call?: ToolCall;
   /** Compact spacing for side chats or narrow panes. */
   compact?: boolean;
-  /** Forward a follow-up message from an interactive MCP App (`ui/message`). */
-  onSendMessage?: (text: string) => void | Promise<void>;
+  /** Place a follow-up message from an interactive HTML / MCP App into the composer as a draft (never auto-sent). */
+  onDraftMessage?: (text: string) => void;
+  /** Override opening an external URL after the person explicitly clicks Helm's "Open" button. */
+  onOpenLink?: (url: string) => void | Promise<void>;
   /** Override action RPC (defaults to `chats.uiAction` on the active pod). */
   onRunAction?: (input: {
     uiId: ChatUi["id"];
@@ -284,7 +286,8 @@ interface PendingConfirmation {
 export function UiPart({
   ui: initialUi,
   compact = false,
-  onSendMessage,
+  onDraftMessage,
+  onOpenLink,
   onRunAction,
   onKeepAsApp,
   onRefreshApp,
@@ -607,8 +610,8 @@ export function UiPart({
           hasTools={hasActions}
           className="block w-full border-0 bg-transparent"
           onToolCall={runActionWithConfirm}
-          onOpenLink={(url) => void openExternal(url)}
-          onSendMessage={onSendMessage}
+          onOpenLink={onOpenLink ?? ((url) => void openExternal(url))}
+          onDraftMessage={onDraftMessage}
           onDisplayModeChange={handleDisplayModeChange}
           onHeightChange={(h) => { if (mode === "inline") setLastHeight(h); }}
           onToast={(text) => setNotice({ tone: "neutral", text })}

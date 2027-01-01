@@ -6,6 +6,7 @@ import { runOnOf, type AgentRun, type PodId, type RunOn, type ThreadId, type Thr
 import { AndroidBridge } from "./android-bridge";
 import { ChatStore } from "./chat-store";
 import { ChatSync } from "./chat-sync";
+import { purgeMobileCompanyData, type MobileCompanyPurgeReason } from "./company-data";
 import { outboxFiles } from "./device-files";
 import { DictationController, type DictationSnapshot } from "./dictation";
 import { openDb } from "./open-db";
@@ -28,6 +29,19 @@ const streamStore: HelmStreamStore = new HelmStreamStore(chatSync, undefined, un
 const outbox = new ChatOutbox(pod, chats, outboxFiles(pod));
 const dictation = new DictationController(pod, bridge);
 let initialized: Promise<void> | undefined;
+
+/** Purge every company cache on this phone (disk + memory) via the single canonical list. */
+export function purgeCompanyDataOnPhone(reason: MobileCompanyPurgeReason, podUrl?: string): Promise<void> {
+  return purgeMobileCompanyData({
+    reason,
+    podUrl: podUrl ?? (pod.getSnapshot().url || undefined),
+    pod,
+    chats,
+    streamStore,
+  });
+}
+
+pod.onPurgeCompanyData = (reason, podUrl) => purgeCompanyDataOnPhone(reason, podUrl);
 
 export { pod, bridge, chats, chatSync, outbox, streamStore, dictation };
 export const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong";

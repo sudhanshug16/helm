@@ -95,6 +95,14 @@ export function setDraft(key: string, value: string): void {
   else store(key, value);
 }
 
+/** Append text suggested by an inline view below what the person already typed, never replacing it. */
+export function appendDraftFromView(existing: string, incoming: string): string {
+  const clean = incoming.trim();
+  if (!clean) return existing;
+  if (!existing.trim()) return clean;
+  return `${existing.replace(/\s+$/, "")}\n${clean}`;
+}
+
 export function clearDraft(key: string): void {
   restore();
   remove(key);
@@ -147,6 +155,46 @@ export const isSending = (key: string): boolean => getDraft(key + SEND_ID) !== u
 export function clearAllDrafts(): void {
   restore();
   for (const key of [...drafts.keys()]) remove(key);
+}
+
+const COMPANY_APP_DRAFT_RE = /^app\.(?:form|comment|share)\.([^.]+)/;
+
+/**
+ * Clear saved form, comment, and share drafts belonging to company apps (in memory and sessionStorage).
+ * Company-installed apps have deterministic `app_h...` ids; pass `companyAppIds` to include others,
+ * or `includeAllAppDrafts: true` when disconnecting from a pod completely.
+ */
+export function clearCompanyAppDrafts(opts: {
+  companyAppIds?: Iterable<string>;
+  includeAllAppDrafts?: boolean;
+} = {}): void {
+  restore();
+  const extra = new Set(opts.companyAppIds ?? []);
+  const shouldClear = (key: string): boolean => {
+    const m = COMPANY_APP_DRAFT_RE.exec(key);
+    if (!m) return false;
+    if (opts.includeAllAppDrafts) return true;
+    const appId = m[1]!;
+    return appId.startsWith("app_h") || extra.has(appId);
+  };
+  for (const key of [...drafts.keys()]) {
+    if (shouldClear(key)) remove(key);
+  }
+  const store = storage();
+  if (store) {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const name = store.key(i);
+        if (name?.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(name.slice(DRAFT_STORAGE_PREFIX.length))) {
+          toRemove.push(name);
+        }
+      }
+      for (const name of toRemove) store.removeItem(name);
+    } catch {
+      // Best-effort
+    }
+  }
 }
 
 function subscribe(key: string, listener: () => void) {

@@ -14,7 +14,7 @@ import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
 import { clearQuoteDrafts, formatQuotesForMessage, getQuoteDrafts, removeQuoteDraft, updateQuoteComment, useQuoteDrafts, type MessageCitation } from "../lib/composer-quotes";
-import { clearSentDraft, useDraft } from "../lib/drafts";
+import { appendDraftFromView, clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { isMac, roleIcons } from "../lib/presentation";
@@ -405,6 +405,7 @@ type FailedSendAttempt = {
  */
 export function Composer({
   placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, commandsRunning = 0, draftKey, inputRef, uploadFile, attachRef,
+  appendDraftRef, draftNote, onDismissDraftNote,
   onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
@@ -422,6 +423,12 @@ export function Composer({
   uploadFile?: UploadFile;
   /** Receives the function that attaches files, for a parent that is the drop zone instead of the composer. */
   attachRef?: RefObject<((files: File[]) => void) | null>;
+  /** Receives the function that appends text from an inline view below the current draft and focuses the box. */
+  appendDraftRef?: RefObject<((text: string) => void) | null>;
+  /** Short quiet note shown above the field (e.g. "From the view above") when a view populated a draft. */
+  draftNote?: string;
+  /** Dismiss `draftNote` (also called when the draft is cleared or sent). */
+  onDismissDraftNote?: () => void;
   /** Jump to and pulse-highlight a cited message passage in the transcript. */
   onJumpToCitation?: (citation: MessageCitation) => void;
   /** Controlled active citation comment editor (opened directly when clicking Cite). */
@@ -525,6 +532,26 @@ export function Composer({
     attachRef.current = attach;
     return () => { if (attachRef.current === attach) attachRef.current = null; };
   });
+  useEffect(() => {
+    if (!appendDraftRef) return;
+    const append = (incoming: string) => {
+      if (disabled || action.busy) return;
+      setValue((prev) => appendDraftFromView(prev, incoming));
+      const focusEnd = () => {
+        const node = area.current;
+        if (!node || node.disabled) return;
+        node.focus({ preventScroll: true });
+        node.setSelectionRange(node.value.length, node.value.length);
+      };
+      focusEnd();
+      requestAnimationFrame(focusEnd);
+    };
+    appendDraftRef.current = append;
+    return () => { if (appendDraftRef.current === append) appendDraftRef.current = null; };
+  });
+  useEffect(() => {
+    if (draftNote && !value.trim()) onDismissDraftNote?.();
+  }, [draftNote, value, onDismissDraftNote]);
   const drop = useFileDrop(canAttach && !attachRef ? attach : undefined);
   const onPaste = (e: ClipboardEvent) => {
     const files = filesFromClipboard(e.clipboardData);
@@ -552,6 +579,7 @@ export function Composer({
         clearQuoteDrafts(quotes.key, attempt.quoteIds);
         if (attempt.submitKey === undefined) setValue("");
         else clearSentDraft(attempt.submitKey, attempt.draftValue);
+        onDismissDraftNote?.();
       } catch (error) {
         setFailedSend({ ...attempt, error: errorText(error) });
         throw error;
@@ -638,6 +666,26 @@ export function Composer({
     />
     {uploadFile && <PendingAttachments items={pending.items} disabled={action.busy} onRemove={(id) => removePendingAttachments(pending.key, [id])}
       onRetry={(id) => retryPendingAttachment(pending.key, id, uploadFile)} />}
+    {draftNote && value.trim() && (
+      <div
+        role="status"
+        data-composer-draft-note
+        className="flex cursor-default items-center justify-between gap-2 border-b border-line bg-field px-3.5 py-1.5 text-xs text-fg-2 first:rounded-t-[15px]"
+      >
+        <span className="min-w-0 truncate">{draftNote}</span>
+        {onDismissDraftNote && (
+          <button
+            type="button"
+            aria-label="Dismiss note"
+            title="Dismiss"
+            onClick={onDismissDraftNote}
+            className="grid size-5 shrink-0 place-items-center rounded-md text-fg-3 transition-colors hover:bg-hover hover:text-fg"
+          >
+            <X size={11} />
+          </button>
+        )}
+      </div>
+    )}
     {failedSend && (
       <div
         role="alert"

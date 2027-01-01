@@ -12,6 +12,7 @@ import { JoinHubPanel } from "../components/HubJoin";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
 import { openAppCloudFolder } from "../lib/helm-app";
+import { clearCompanyAppDrafts } from "../lib/drafts";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
@@ -242,6 +243,7 @@ export function HubSettings({ initial, api: apiOverride }: {
     setError("");
     try {
       const next = await api.hubConfigure(hubPatch(draft), draft.apiKey.trim());
+      if (!next.config.enabled) clearCompanyAppDrafts();
       setStatus(next);
       setDraft(hubDraft(next));
       setDirty(false);
