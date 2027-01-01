@@ -1,7 +1,7 @@
 import { badRequest, MAX_JOINED_MESSAGES, notFound } from "@helm/core";
-import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type RunId, type Trigger, type TriggerId, type TriggerInput, type TriggerView } from "@helm/protocol";
+import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type PodId, type RunId, type RunOn, type Trigger, type TriggerId, type TriggerInput, type TriggerView } from "@helm/protocol";
 import { errorMessage } from "../util/log";
-import { TriggerClock, type ClockDeps } from "./clock";
+import { homeOf, isThere, TriggerClock, type ClockDeps } from "./clock";
 import type { Desk } from "./desk";
 
 export type { Desk };
@@ -57,9 +57,11 @@ export class Triggers {
       const chat = runOnOf(core.threads.require(threadId));
       if (chat?.podId !== runOn?.podId || chat?.only !== runOn?.only) threadId = own;
     }
+    // Read before the chat is given another computer.
+    const homePodId = known && this.homeThatStays(known, threadId, runOn);
     if (threadId === own && !core.getThread(own)) core.createThread({ id: own, title: input.name ?? known?.name ?? "" });
     if (runOn !== undefined && threadId === own) core.setThreadPod(own, runOn?.podId ?? null, runOn?.only);
-    const trigger = core.saveTrigger({ ...input, id, threadId });
+    const trigger = core.saveTrigger({ ...input, id, threadId, homePodId });
     if (threadId === own && !core.threads.require(own).title) core.retitleThread(own, trigger.name);
     return this.view(trigger);
   }
@@ -78,6 +80,20 @@ export class Triggers {
       content: say, authorType: "system", authorId: id, authorName: name, delivery: "followup", triggerId: id,
     });
     return { threadId: message.threadId, runId: runId! };
+  }
+
+  /**
+   * Without a Hub the home computer starts what is due and asks nobody. If it does not know that the home has moved, both
+   * start it. So another name, other words or another time never move it, and another chat or order only while it is there.
+   * Only a chat that is kept on one computer is at home there, whatever this says. `undefined`: where the chat's messages go.
+   */
+  private homeThatStays(known: Trigger, threadId: ThreadId, runOn: RunOn | null | undefined): PodId | undefined {
+    const { core, desk } = this.deps;
+    if (desk.hubSetUp()) return undefined;
+    const home = homeOf(core, known);
+    const chat = core.getThread(known.threadId);
+    const elsewhere = runOn ? runOn.podId !== home : runOn === null && !!chat && !!runOnOf(chat);
+    return (threadId !== known.threadId || elsewhere) && isThere(core, home) ? undefined : home;
   }
 
   private require(id: TriggerId): Trigger {
