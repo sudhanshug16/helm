@@ -1,5 +1,6 @@
 import {
   cellValue,
+  plainErrorMessage,
   readField,
   rowIdOf,
   ulid,
@@ -151,12 +152,13 @@ export function formatDateTimeHuman(
   };
 }
 
-/** Quiet relative freshness ("just now", "2m ago", "9:41 AM", "Dec 15"). */
+/** Quiet relative freshness ("just now", "2m ago", "9:41 AM", "Dec 15"). Future times count as old. */
 export function formatFreshness(isoOrMs: string | number | undefined, nowMs: number = Date.now()): string {
   if (isoOrMs === undefined || isoOrMs === "") return "";
   const date = parseTimestamp(isoOrMs);
   if (!date) return "";
   const diffSec = Math.round((nowMs - date.getTime()) / 1000);
+  if (diffSec < -5) return formatClockTime(date.getTime(), nowMs);
   if (diffSec < 45) return "just now";
   if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))}m ago`;
   if (isSameLocalDay(date, new Date(nowMs))) {
@@ -358,17 +360,11 @@ export function newActionRequestId(): string {
 }
 
 /**
- * Strip technical jargon and garbled prose field lists (Fixes UX fault #8 & #10).
- * Keeps the message short, plain, and actionable for non-technical readers.
+ * Turn any technical error into calm, plain English via the shared `@helm/protocol` function.
  */
 export function cleanPlainError(raw: string | undefined, fallback = "Something went wrong. Try again."): string {
   if (!raw || !raw.trim()) return fallback;
-  let text = raw.trim();
-  // Strip garbled "(fields: ...)" suffixes caused by greedy prose regexes on older servers.
-  text = text.replace(/\s*\(fields:\s*[^)]+\)\s*$/i, "");
-  // Keep concise.
-  if (text.length > 260) text = `${text.slice(0, 257).trimEnd()}…`;
-  return text || fallback;
+  return plainErrorMessage(raw, { fallback });
 }
 
 /** Format a tool/field identifier into readable plain words (`orders_update_status` -> `Orders update status`). */

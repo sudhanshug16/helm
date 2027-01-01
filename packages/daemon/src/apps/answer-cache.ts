@@ -41,16 +41,29 @@ export function hashSourceArgs(args: unknown): string {
   return sha256Hex(canonicalJson(args ?? null)).slice(0, 24);
 }
 
-/** Write a JSON file atomically with strict 0600 permissions (pod-local only). */
+/** Write a JSON file atomically with strict 0600 permissions (pod-local only). Never leaves `.tmp` behind. */
 export function writePrivateFile0600(filePath: string, content: string): void {
   const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, filePath);
   try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    // ignore on platforms without chmod support
+    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600 });
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      // ignore on platforms without chmod support
+    }
+    renameSync(tmp, filePath);
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // ignore on platforms without chmod support
+    }
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore if tmp was never created or already moved
+    }
+    throw err;
   }
 }
 
@@ -86,7 +99,11 @@ export class AppAnswerCache {
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
       this.cacheDir = join(opts.dataDir, "apps-cache", "answers");
-      ensurePrivateDir0700(this.cacheDir);
+      try {
+        ensurePrivateDir0700(this.cacheDir);
+      } catch {
+        // An unwritable cache is only a slower app, never a crash.
+      }
     }
   }
 
@@ -139,10 +156,13 @@ export class AppAnswerCache {
       this.deleteKey(key);
       return null;
     }
-    return { entry, stale: now > entry.expiresAtMs };
+    // Times that lie in the future (e.g. after a backward clock correction) always count as old.
+    const fetchedMs = Date.parse(entry.fetchedAt);
+    const inFuture = !Number.isFinite(fetchedMs) || fetchedMs > now;
+    return { entry, stale: inFuture || now > entry.expiresAtMs };
   }
 
-  /** Keep the last good answer for a source + person. */
+  /** Keep the last good answer for a source + person. Disk write failures degrade quietly to in-memory cache. */
   set(key: AnswerCacheKey, state: AppSourceState, ttlMs = this.defaultTtlMs): void {
     const now = this.clock();
     const nowMs = now.getTime();
@@ -160,8 +180,12 @@ export class AppAnswerCache {
     this.memory.set(id, entry);
     const fp = this.filePath(key);
     if (fp && this.cacheDir) {
-      ensurePrivateDir0700(this.cacheDir);
-      writePrivateFile0600(fp, serialized);
+      try {
+        ensurePrivateDir0700(this.cacheDir);
+        writePrivateFile0600(fp, serialized);
+      } catch {
+        // Cache persistence is best-effort; never fail a live page load when disk is full or unwritable.
+      }
     }
   }
 
@@ -205,7 +229,11 @@ export class AppAnswerCache {
   purgeAll(): void {
     this.memory.clear();
     if (!this.cacheDir || !existsSync(this.cacheDir)) return;
-    rmSync(this.cacheDir, { recursive: true, force: true });
-    ensurePrivateDir0700(this.cacheDir);
+    try {
+      rmSync(this.cacheDir, { recursive: true, force: true });
+      ensurePrivateDir0700(this.cacheDir);
+    } catch {
+      // ignore on unwritable disk
+    }
   }
 }

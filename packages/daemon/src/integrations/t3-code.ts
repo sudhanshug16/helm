@@ -136,7 +136,7 @@ export function t3ConnectionHint(target: { hostname: string; port: number }, opt
  * adopt the T3 MCP server, and writes the agent prompt's delegation section.
  */
 export class T3CodeIntegration {
-  private cache?: { key: string; expiresAt: number; status: Promise<T3CodeStatus> };
+  private cache?: { key: string; cachedAt: number; expiresAt: number; status: Promise<T3CodeStatus> };
   private knownProjects: T3CodeProject[] = [];
   /** Same-host HTTPS URL the last status probe found for a refused server (reused in agent hints). */
   private lastSuggestion?: { serverId: string; url?: string };
@@ -194,11 +194,14 @@ export class T3CodeIntegration {
     const server = this.activeServer(config);
     const key = `${config.mcpServerName ?? ""}|${server?.id ?? ""}|${server?.url ?? ""}`;
     const cached = this.cache;
-    if (!refresh && cached && cached.key === key && cached.expiresAt > Date.now()) return cached.status;
-    const entry = { key, expiresAt: Infinity, status: this.probe(config, server) };
+    const now = Date.now();
+    if (!refresh && cached && cached.key === key && cached.cachedAt <= now && cached.expiresAt > now) return cached.status;
+    const entry = { key, cachedAt: now, expiresAt: Infinity, status: this.probe(config, server) };
     this.cache = entry;
     const status = await entry.status;
-    entry.expiresAt = Date.now() + 30_000;
+    const doneAt = Date.now();
+    entry.cachedAt = doneAt;
+    entry.expiresAt = doneAt + 30_000;
     return status;
   }
 

@@ -649,15 +649,20 @@ async function introspectResource(
   resource: string,
   deps: SourcesRuntimeDeps,
   signal?: AbortSignal,
+  deadline?: number,
 ): Promise<{ connectionName: string; tools: McpToolInfo[]; described: DescribedResource | null; knownResources: string[] }> {
   const cfg = deps.mcp.get(connection);
   if (!cfg || !cfg.enabled) {
     throw new HelmError("not_found", `Connection "${connection}" is not connected.`);
   }
   const connectionName = cfg.name || cfg.id;
+  const remaining = () => (deadline !== undefined ? Math.max(1, deadline - Date.now()) : 15_000);
   let tools: McpToolInfo[];
   try {
-    tools = await deps.mcp.discoverTools(connection);
+    tools = await deps.mcp.discoverTools(connection, {
+      timeoutMs: remaining(),
+      ...(signal ? { signal } : {}),
+    });
     deps.schemaWatch.observeTools(connection, tools);
   } catch (e) {
     const classified = classifyMcpFailure(connectionName, e);
@@ -669,9 +674,10 @@ async function introspectResource(
 
   if (tools.some((t) => t.name === STUDIO_METADATA_TOOL)) {
     try {
+      const callTimeout = Math.min(10_000, remaining());
       const [listRes, descRes] = await Promise.all([
-        deps.mcp.callTool(connection, STUDIO_METADATA_TOOL, {}, { timeoutMs: 10_000, ...(signal ? { signal } : {}) }),
-        deps.mcp.callTool(connection, STUDIO_METADATA_TOOL, { resource }, { timeoutMs: 10_000, ...(signal ? { signal } : {}) }),
+        deps.mcp.callTool(connection, STUDIO_METADATA_TOOL, {}, { timeoutMs: callTimeout, ...(signal ? { signal } : {}) }),
+        deps.mcp.callTool(connection, STUDIO_METADATA_TOOL, { resource }, { timeoutMs: callTimeout, ...(signal ? { signal } : {}) }),
       ]);
       if (!listRes.isError) {
         const listVal = decodeMcpResult(listRes) as Record<string, unknown> | unknown[];
@@ -707,11 +713,14 @@ export async function runAutoPage(
   deps: SourcesRuntimeDeps,
   signal?: AbortSignal,
 ): Promise<AppsAutoPageResult> {
+  const pageTimeoutMs = deps.pageTimeoutMs ?? 30_000;
+  const deadline = Date.now() + pageTimeoutMs;
   const { connectionName, tools, described, knownResources } = await introspectResource(
     input.connection,
     input.resource,
     deps,
     signal,
+    deadline,
   );
   const { doc, pageId } = buildAutoPageDoc({
     connection: input.connection,
@@ -754,8 +763,8 @@ export async function runAutoPage(
       ...(input.filters ? { filters: input.filters } : {}),
       ...(Object.keys(paging).length ? { paging } : {}),
     },
-    deps,
-    { signal },
+    { ...deps, pageTimeoutMs: Math.max(1, deadline - Date.now()) },
+    { signal, skipOutputDriftCheck: !described },
   );
 
   return {
@@ -837,7 +846,7 @@ export async function fetchRecordHistory(
   if (!cfg || !cfg.enabled) return { items: [] };
   let tools: McpToolInfo[];
   try {
-    tools = await deps.mcp.discoverTools(input.connection);
+    tools = await deps.mcp.discoverTools(input.connection, { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
   } catch (e) {
     const err = classifyMcpFailure(cfg.name || cfg.id, e);
     throw new HelmError(err.kind === "not_signed_in" ? "unauthorized" : "unavailable", err.message);
@@ -887,7 +896,7 @@ export async function fetchRecordComments(
   if (!cfg || !cfg.enabled) return { items: [] };
   let tools: McpToolInfo[];
   try {
-    tools = await deps.mcp.discoverTools(input.connection);
+    tools = await deps.mcp.discoverTools(input.connection, { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
   } catch (e) {
     const err = classifyMcpFailure(cfg.name || cfg.id, e);
     throw new HelmError(err.kind === "not_signed_in" ? "unauthorized" : "unavailable", err.message);

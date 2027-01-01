@@ -1049,7 +1049,7 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
       expect(pageText).not.toContain(bad);
     }
 
-    const fixBtn = [...errCard!.querySelectorAll("button")].find((b) => b.textContent?.includes("Fix with Helm"))!;
+    const fixBtn = [...errCard!.querySelectorAll("button")].find((b) => b.textContent?.includes("Ask Helm to fix it"))!;
     await act(async () => fixBtn.click());
     expect(fixedWithHelm).toBe(true);
 

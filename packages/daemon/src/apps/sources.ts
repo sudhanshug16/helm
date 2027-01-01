@@ -26,6 +26,7 @@ import {
   type StudioQuery,
   type StudioRow,
   type StudioToolCall,
+  toPlainError,
   ulid,
 } from "@helm/protocol";
 import { decodeMcpResult, inferRows, parseResponseMeta } from "../automations/runner";
@@ -35,12 +36,12 @@ import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from
 import { McpOAuthError, type McpOAuthManager } from "../tools/mcp-oauth";
 import { stripeListResult, stripeResources } from "./stripe";
 import { AppAnswerCache, hashSourceArgs } from "./answer-cache";
-import { AppSchemaWatch, checkToolArgsAgainstSchema } from "./schema-watch";
+import { AppSchemaWatch, checkToolArgsAgainstSchema, detectOutputFieldDrift } from "./schema-watch";
 
 export interface RuntimeMcpClient {
   get(serverId: string): McpServerConfig | undefined;
   list(): McpServerConfig[];
-  discoverTools(serverId: string, opts?: { refresh?: boolean }): Promise<McpToolInfo[]>;
+  discoverTools(serverId: string, opts?: { refresh?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<McpToolInfo[]>;
   callTool(serverId: string, tool: string, args?: Record<string, unknown>, opts?: McpCallOptions): Promise<McpCallResult>;
   cachedTools?(serverId: string): readonly McpToolInfo[] | undefined;
 }
@@ -272,6 +273,7 @@ export function matchAppConnections(
 export interface ClassifiedError {
   kind: AppSourceErrorKind;
   message: string;
+  details?: string;
   schemaDiff?: string;
   canRetry: boolean;
   canFixWithHelm: boolean;
@@ -311,85 +313,141 @@ export function classifyMcpFailure(
   opts: { structured?: { code?: string; message?: string }; schemaDiff?: string } = {},
 ): ClassifiedError {
   const raw = opts.structured?.message ?? (err instanceof Error ? err.message : String(err ?? ""));
-  const code = opts.structured?.code?.toLowerCase();
-  const lower = raw.toLowerCase();
-
-  if (opts.schemaDiff) {
-    return {
-      kind: "changed",
-      message: `${label} changed what it expects. This page needs an update.`,
-      schemaDiff: opts.schemaDiff,
-      canRetry: false,
-      canFixWithHelm: true,
-    };
-  }
-
-  if (
-    err instanceof McpOAuthError ||
-    code === "unauthorized" ||
-    code === "unauthenticated" ||
-    /\b401\b|oauth sign-in required|sign in required|unauthorized/.test(lower)
-  ) {
-    return {
-      kind: "not_signed_in",
-      message: `Sign in to ${label} to see this.`,
-      canRetry: true,
-      canFixWithHelm: false,
-    };
-  }
-
-  if (
-    code === "forbidden" ||
-    /\b403\b|forbidden|not authorized|do not have permission|permission denied|not allowed/.test(lower)
-  ) {
-    return {
-      kind: "not_allowed",
-      message: `You don't have permission to view this in ${label}. Ask your admin if you need access.`,
-      canRetry: false,
-      canFixWithHelm: false,
-    };
-  }
-
-  if (
-    code === "timeout" ||
-    /timed out|timeout|deadline passed|deadline exceeded|took too long/.test(lower)
-  ) {
-    return {
-      kind: "too_slow",
-      message: `${label} took too long to answer. Try again in a moment.`,
-      canRetry: true,
-      canFixWithHelm: false,
-    };
-  }
-
-  if (
-    code === "unavailable" ||
-    /\b(502|503|504)\b|econnrefused|enotfound|ehostunreach|econnreset|socket hang up|fetch failed|network|service unavailable|unreachable|server exited/.test(lower)
-  ) {
-    return {
-      kind: "server_away",
-      message: `Can't reach ${label} right now. Check your connection or try again shortly.`,
-      canRetry: true,
-      canFixWithHelm: false,
-    };
-  }
-
-  if (code === "invalid_input" && /schema changed|missing required argument|unknown argument|additional properties/.test(lower)) {
-    return {
-      kind: "changed",
-      message: `${label} changed what it expects. This page needs an update.`,
-      schemaDiff: raw.slice(0, 400),
-      canRetry: false,
-      canFixWithHelm: true,
-    };
-  }
-
+  const plain = toPlainError(raw || err, {
+    subject: label,
+    ...(opts.structured?.code ? { code: opts.structured.code } : {}),
+    ...(opts.schemaDiff ? { schemaDiff: opts.schemaDiff } : {}),
+    ...(err instanceof McpOAuthError ? { kind: "not_signed_in" } : {}),
+  });
   return {
-    kind: "broken",
-    message: raw ? raw.slice(0, 300) : `Something went wrong loading data from ${label}.`,
-    canRetry: true,
-    canFixWithHelm: true,
+    kind: plain.kind,
+    message: plain.message,
+    ...(plain.details ? { details: plain.details } : {}),
+    ...(plain.schemaDiff ? { schemaDiff: plain.schemaDiff } : {}),
+    canRetry: plain.canRetry,
+    canFixWithHelm: plain.canFixWithHelm,
   };
+}
+
+function decodeAndValidateMcpResult(
+  rawResult: McpCallResult,
+  slotLabel: string,
+): { ok: true; value: unknown } | { ok: false; error: ClassifiedError } {
+  if (rawResult.structuredContent !== undefined) {
+    return { ok: true, value: rawResult.structuredContent };
+  }
+  const texts = rawResult.content
+    .filter((c) => c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text as string);
+  if (texts.length === 1) {
+    const text = texts[0]!;
+    const trimmed = text.trim();
+    try {
+      return { ok: true, value: JSON.parse(text) };
+    } catch {
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        return {
+          ok: false,
+          error: classifyMcpFailure(slotLabel, new Error(`Truncated JSON response: ${trimmed.slice(0, 180)}`)),
+        };
+      }
+      return { ok: true, value: text };
+    }
+  }
+  if (texts.length > 1) {
+    const joined = texts.join("\n");
+    const trimmed = joined.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        return { ok: true, value: JSON.parse(joined) };
+      } catch {
+        return {
+          ok: false,
+          error: classifyMcpFailure(slotLabel, new Error(`Truncated JSON response: ${trimmed.slice(0, 180)}`)),
+        };
+      }
+    }
+    return { ok: true, value: joined };
+  }
+  return { ok: true, value: rawResult.content };
+}
+
+function extractValidatedRowList(
+  list: readonly unknown[],
+  slotLabel: string,
+): { ok: true; rows: StudioRow[] } | { ok: false; error: ClassifiedError } {
+  const rows: StudioRow[] = [];
+  for (const item of list) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        ok: false,
+        error: classifyMcpFailure(slotLabel, new Error("Unexpected shape: corrupt row in response")),
+      };
+    }
+    rows.push(item as StudioRow);
+  }
+  return { ok: true, rows };
+}
+
+function queryExpectsRows(doc: AppDoc, queryId: QueryId): boolean {
+  for (const comp of Object.values(doc.components)) {
+    if (comp.type === "table") {
+      if (comp.query === queryId || comp.columns.some((c) => c.from === queryId)) return true;
+    } else if (comp.type === "detail" || comp.type === "media" || comp.type === "custom") {
+      if (comp.query === queryId) return true;
+    } else if (comp.type === "widget" && "query" in comp && comp.query === queryId) {
+      if (
+        comp.kind === "list" ||
+        comp.kind === "cards" ||
+        comp.kind === "kanban" ||
+        comp.kind === "barChart" ||
+        comp.kind === "lineChart" ||
+        comp.kind === "areaChart" ||
+        comp.kind === "pieChart" ||
+        comp.kind === "donutChart" ||
+        comp.kind === "map" ||
+        comp.kind === "calendar" ||
+        comp.kind === "timeline" ||
+        comp.kind === "recordTabs" ||
+        comp.kind === "accordion" ||
+        comp.kind === "tagList"
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function raceWithDeadline<T>(
+  promise: Promise<T>,
+  deadline: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw new Error("Page load was cancelled.");
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error(`${label} timed out`);
+  return await new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new Error("Page load was cancelled."));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`${label} timed out`));
+    }, Math.max(1, remaining));
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void promise.then(
+      (v) => { cleanup(); resolve(v); },
+      (e) => { cleanup(); reject(e); },
+    );
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -949,6 +1007,8 @@ export async function runAppPage(
     isCompanyApp?: boolean;
     signal?: AbortSignal;
     onSourceReady?: (queryId: QueryId, state: AppSourceState) => void;
+    /** Set by un-described `auto:` fallback pages whose placeholder columns are guessed before first load. */
+    skipOutputDriftCheck?: boolean;
   } = {},
 ): Promise<AppsPageResult> {
   const page = doc.pages[input.pageId];
@@ -1005,7 +1065,7 @@ export async function runAppPage(
     }
   }
 
-  // Pre-discover tools once per matched connection in parallel.
+  // Pre-discover tools once per matched connection in parallel within the single page deadline.
   const toolsByConn = new Map<string, { ok: true; tools: McpToolInfo[] } | { ok: false; error: ClassifiedError }>();
   const matchedConnIds = new Set<string>();
   for (const m of connections) {
@@ -1013,13 +1073,27 @@ export async function runAppPage(
   }
   await Promise.all(
     [...matchedConnIds].map(async (connId) => {
+      const label = deps.mcp.get(connId)?.name ?? connId;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        toolsByConn.set(connId, { ok: false, error: classifyMcpFailure(label, new Error("timed out")) });
+        return;
+      }
       try {
-        const tools = await deps.mcp.discoverTools(connId);
+        const tools = await raceWithDeadline(
+          deps.mcp.discoverTools(connId, {
+            ...(input.fresh ? { refresh: true } : {}),
+            timeoutMs: Math.max(1, remaining),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          }),
+          deadline,
+          label,
+          opts.signal,
+        );
         const changes = deps.schemaWatch.observeTools(connId, tools);
         for (const ch of changes) warnings.push(ch.summary);
         toolsByConn.set(connId, { ok: true, tools });
       } catch (e) {
-        const label = deps.mcp.get(connId)?.name ?? connId;
         toolsByConn.set(connId, { ok: false, error: classifyMcpFailure(label, e) });
       }
     }),
@@ -1058,7 +1132,8 @@ export async function runAppPage(
     cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
     err: ClassifiedError,
   ): AppSourceState => {
-    if (err.kind === "server_away" || err.kind === "too_slow") {
+    // Keep last good rows visible for every failure except auth/permission refusals (401/403).
+    if (err.kind !== "not_signed_in" && err.kind !== "not_allowed") {
       const kept = deps.answerCache.get(cacheKey);
       if (kept) {
         return {
@@ -1070,6 +1145,8 @@ export async function runAppPage(
           fetchedAt: kept.entry.fetchedAt,
           errorKind: err.kind,
           errorMessage: err.message,
+          ...(err.details ? { errorDetails: err.details } : {}),
+          ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
           canRetry: err.canRetry,
           canFixWithHelm: err.canFixWithHelm,
           canTellOwner,
@@ -1081,6 +1158,7 @@ export async function runAppPage(
       status: "error",
       errorKind: err.kind,
       errorMessage: err.message,
+      ...(err.details ? { errorDetails: err.details } : {}),
       ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
       canRetry: err.canRetry,
       canFixWithHelm: err.canFixWithHelm,
@@ -1279,11 +1357,16 @@ export async function runAppPage(
 
     let rawResult: McpCallResult;
     try {
-      rawResult = await deps.mcp.callTool(connId, call.tool, call.args, {
-        meta: makeMeta(maxRows, remainingMs, remainingCalls),
-        timeoutMs: Math.max(1, Math.floor(remainingMs)),
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      });
+      rawResult = await raceWithDeadline(
+        deps.mcp.callTool(connId, call.tool, call.args, {
+          meta: makeMeta(maxRows, remainingMs, remainingCalls),
+          timeoutMs: Math.max(1, Math.floor(remainingMs)),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        }),
+        deadline,
+        slotLabel,
+        opts.signal,
+      );
     } catch (e) {
       const err = classifyMcpFailure(slotLabel, e);
       if (err.kind === "server_away") offlineSources++;
@@ -1296,12 +1379,18 @@ export async function runAppPage(
     }
     for (const w of responseMeta.warnings ?? []) warnings.push(`${slotLabel}: ${w}`);
 
-    const decoded = decodeMcpResult(rawResult);
     if (rawResult.isError) {
-      const structured = extractStructuredError(decoded);
+      const decodedErr = decodeMcpResult(rawResult);
+      const structured = extractStructuredError(decodedErr);
       const err = classifyMcpFailure(slotLabel, structured.message ?? "Tool error", { structured });
       return fallbackWithCache(qid, cacheKey, err);
     }
+
+    const validated = decodeAndValidateMcpResult(rawResult, slotLabel);
+    if (!validated.ok) {
+      return fallbackWithCache(qid, cacheKey, validated.error);
+    }
+    const decoded = validated.value;
 
     // Unwrap `{ item: {...} }` for `records_get` when server returns an envelope
     let normalizeInput = decoded;
@@ -1317,26 +1406,35 @@ export async function runAppPage(
 
     const normalized = normalizeQueryResult(q, normalizeInput);
     if (normalized.status !== "ok") {
-      return {
-        queryId: qid,
-        status: "error",
-        errorKind: "broken",
-        errorMessage: normalized.status === "error" ? normalized.message : "Could not read rows from the server reply.",
-        canRetry: true,
-        canFixWithHelm: true,
-        canTellOwner,
-      };
+      const err = classifyMcpFailure(
+        slotLabel,
+        new Error(normalized.status === "error" ? normalized.message : "Unexpected shape in records response"),
+      );
+      return fallbackWithCache(qid, cacheKey, err);
     }
 
     const rows = normalized.rows.length > maxRows ? normalized.rows.slice(0, maxRows) : normalized.rows;
     const hasMore = normalized.rows.length > maxRows ? true : normalized.hasMore;
-    const total = extractTotal(decoded);
+    const total = extractTotal(decoded) ?? (normalized.rows.length > maxRows ? normalized.rows.length : undefined);
+
+    const drift = opts.skipOutputDriftCheck ? null : detectOutputFieldDrift(doc, input.pageId, qid, rows, slotLabel);
+    if (drift) {
+      return fallbackWithCache(qid, cacheKey, {
+        kind: "changed",
+        message: drift.message,
+        schemaDiff: drift.schemaDiff,
+        details: drift.schemaDiff,
+        canRetry: false,
+        canFixWithHelm: true,
+      });
+    }
+
     const fetchedAt = deps.clock().toISOString();
 
     const state: AppSourceState = {
       queryId: qid,
       status: "ok",
-      data: q.kind === "get" ? rows[0] : decoded,
+      ...(q.kind === "get" ? { data: rows[0] } : {}),
       rows,
       ...(total !== undefined ? { total } : {}),
       ...(hasMore !== undefined ? { hasMore } : {}),
@@ -1360,13 +1458,25 @@ export async function runAppPage(
   ): Promise<AppSourceState> => {
     let toolDef = tools.find((t) => t.name === q.tool);
     if (!toolDef) {
-      // Refresh once to distinguish removed/changed tool vs permission.
-      try {
-        const fresh = await deps.mcp.discoverTools(connId, { refresh: true });
-        deps.schemaWatch.observeTools(connId, fresh);
-        toolDef = fresh.find((t) => t.name === q.tool);
-      } catch {
-        // ignore
+      // Refresh once within the page deadline to distinguish removed/changed tool vs permission.
+      const rem = deadline - Date.now();
+      if (rem > 0) {
+        try {
+          const fresh = await raceWithDeadline(
+            deps.mcp.discoverTools(connId, {
+              refresh: true,
+              timeoutMs: Math.max(1, rem),
+              ...(opts.signal ? { signal: opts.signal } : {}),
+            }),
+            deadline,
+            slotLabel,
+            opts.signal,
+          );
+          deps.schemaWatch.observeTools(connId, fresh);
+          toolDef = fresh.find((t) => t.name === q.tool);
+        } catch {
+          // ignore
+        }
       }
     }
     if (!toolDef) {
@@ -1415,7 +1525,7 @@ export async function runAppPage(
     const args: Record<string, unknown> = { ...planned.call.args };
     const reqPaging = input.paging?.[qid];
     const pageNum = reqPaging?.page ?? 1;
-    const pageSize = q.paging?.pageSize ?? STUDIO_DEFAULT_PAGE_SIZE;
+    const pageSize = Math.max(1, Math.min(STUDIO_LIMITS.maxPageSize, q.paging?.pageSize ?? STUDIO_DEFAULT_PAGE_SIZE));
 
     if (q.paging?.mode === "page") {
       if (q.paging.pageArg) args[q.paging.pageArg] = pageNum;
@@ -1436,19 +1546,17 @@ export async function runAppPage(
       if (q.sort.dirArg) args[q.sort.dirArg] = reqPaging.sort.dir;
     }
 
-    // Deterministic changed-tool detection on open!
+    // Deterministic changed-tool detection on open (keep last good rows visible!).
     const preDiff = checkToolArgsAgainstSchema(toolDef, args);
     if (preDiff) {
-      return {
-        queryId: qid,
-        status: "error",
-        errorKind: "changed",
-        errorMessage: `${slotLabel} changed what "${q.tool}" expects. Needs update.`,
+      return fallbackWithCache(qid, cacheKey, {
+        kind: "changed",
+        message: `${slotLabel} changed what "${q.tool}" expects. Ask Helm to fix it.`,
         schemaDiff: preDiff,
+        details: preDiff,
         canRetry: false,
         canFixWithHelm: true,
-        canTellOwner,
-      };
+      });
     }
 
     const remainingMs = deadline - Date.now();
@@ -1460,11 +1568,16 @@ export async function runAppPage(
 
     let rawResult: McpCallResult;
     try {
-      rawResult = await deps.mcp.callTool(connId, q.tool, args, {
-        meta: makeMeta(pageSize, remainingMs, remainingCalls),
-        timeoutMs: Math.max(1, Math.floor(remainingMs)),
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      });
+      rawResult = await raceWithDeadline(
+        deps.mcp.callTool(connId, q.tool, args, {
+          meta: makeMeta(pageSize, remainingMs, remainingCalls),
+          timeoutMs: Math.max(1, Math.floor(remainingMs)),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        }),
+        deadline,
+        slotLabel,
+        opts.signal,
+      );
     } catch (e) {
       const err = classifyMcpFailure(slotLabel, e);
       if (err.kind === "server_away") offlineSources++;
@@ -1475,14 +1588,27 @@ export async function runAppPage(
     if (responseMeta.nPlusOne) warnings.push(`${slotLabel} (${q.tool}): ${responseMeta.nPlusOne.message}`);
     for (const w of responseMeta.warnings ?? []) warnings.push(`${slotLabel}: ${w}`);
 
-    const decoded = decodeMcpResult(rawResult);
     if (rawResult.isError) {
-      const structured = extractStructuredError(decoded);
-      // On tool failure, refresh `tools/list` once to detect whether the tool schema changed.
+      const decodedErr = decodeMcpResult(rawResult);
+      const structured = extractStructuredError(decodedErr);
+      // On tool failure, refresh `tools/list` once within the remaining page deadline to detect schema drift.
       let schemaDiff: string | undefined;
-      if (structured.code === "invalid_input" || structured.code === "validation_failed" || /required|unknown|schema/i.test(structured.message ?? "")) {
+      const remAfterErr = deadline - Date.now();
+      if (
+        remAfterErr > 0 &&
+        (structured.code === "invalid_input" || structured.code === "validation_failed" || /required|unknown|schema/i.test(structured.message ?? ""))
+      ) {
         try {
-          const freshTools = await deps.mcp.discoverTools(connId, { refresh: true });
+          const freshTools = await raceWithDeadline(
+            deps.mcp.discoverTools(connId, {
+              refresh: true,
+              timeoutMs: Math.max(1, remAfterErr),
+              ...(opts.signal ? { signal: opts.signal } : {}),
+            }),
+            deadline,
+            slotLabel,
+            opts.signal,
+          );
           const changes = deps.schemaWatch.observeTools(connId, freshTools);
           const freshTool = freshTools.find((t) => t.name === q.tool);
           schemaDiff =
@@ -1496,14 +1622,44 @@ export async function runAppPage(
       return fallbackWithCache(qid, cacheKey, err);
     }
 
+    const validated = decodeAndValidateMcpResult(rawResult, slotLabel);
+    if (!validated.ok) {
+      return fallbackWithCache(qid, cacheKey, validated.error);
+    }
+    const decoded = validated.value;
+
+    // Validate expected response shape BEFORE replacing any cached good answer.
+    if (q.resultPath && (decoded === null || typeof decoded !== "object")) {
+      return fallbackWithCache(
+        qid,
+        cacheKey,
+        classifyMcpFailure(slotLabel, new Error(`Unexpected shape: expected object containing "${q.resultPath}"`)),
+      );
+    }
     const picked = q.resultPath ? readField(decoded, q.resultPath) : decoded;
-    const total = extractTotal(decoded, q.paging?.totalPath) ?? extractTotal(picked);
+    if (q.resultPath && picked === undefined) {
+      return fallbackWithCache(
+        qid,
+        cacheKey,
+        classifyMcpFailure(slotLabel, new Error(`Unexpected shape: missing "${q.resultPath}" in response`)),
+      );
+    }
+    if (!q.resultPath && queryExpectsRows(doc, qid) && (picked === null || typeof picked !== "object")) {
+      return fallbackWithCache(
+        qid,
+        cacheKey,
+        classifyMcpFailure(slotLabel, new Error("Unexpected shape: expected structured rows")),
+      );
+    }
+
+    let total = extractTotal(decoded, q.paging?.totalPath) ?? extractTotal(picked);
     const serverPaged = q.paging?.mode === "page" || q.paging?.mode === "cursor";
     const fetchedAt = deps.clock().toISOString();
 
     let rows: StudioRow[] | undefined;
     let scanned: number | undefined;
     let hasMore: boolean | undefined;
+    let isListPayload = false;
 
     const querySearch =
       typeof input.filters?.[`search:${qid}`] === "string" && String(input.filters[`search:${qid}`]).trim()
@@ -1515,7 +1671,10 @@ export async function runAppPage(
     const inMemorySearch = querySearch ?? (!q.search && !anyServerSearchOnPage ? flatSearch : undefined);
 
     if (Array.isArray(picked)) {
-      const rawRows = picked.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
+      isListPayload = true;
+      const checked = extractValidatedRowList(picked, slotLabel);
+      if (!checked.ok) return fallbackWithCache(qid, cacheKey, checked.error);
+      const rawRows = checked.rows;
       if (!serverPaged) {
         const sliced = applyInMemorySearchSortPage(rawRows, {
           search: inMemorySearch,
@@ -1526,6 +1685,12 @@ export async function runAppPage(
         rows = sliced.rows;
         scanned = sliced.scanned;
         hasMore = sliced.hasMore;
+        if (total === undefined) total = sliced.total;
+      } else if (rawRows.length > pageSize) {
+        // Misbehaving server ignored page_size: always cut to one page on the computer.
+        rows = rawRows.slice(0, pageSize);
+        hasMore = true;
+        if (total === undefined) total = rawRows.length;
       } else {
         rows = rawRows;
       }
@@ -1533,7 +1698,10 @@ export async function runAppPage(
       const obj = picked as Record<string, unknown>;
       const list = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.rows) ? obj.rows : null;
       if (list) {
-        const rawRows = list.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
+        isListPayload = true;
+        const checked = extractValidatedRowList(list, slotLabel);
+        if (!checked.ok) return fallbackWithCache(qid, cacheKey, checked.error);
+        const rawRows = checked.rows;
         if (!serverPaged && typeof obj.hasMore !== "boolean" && typeof obj.total !== "number") {
           const sliced = applyInMemorySearchSortPage(rawRows, {
             search: inMemorySearch,
@@ -1544,6 +1712,11 @@ export async function runAppPage(
           rows = sliced.rows;
           scanned = sliced.scanned;
           hasMore = sliced.hasMore;
+          if (total === undefined) total = sliced.total;
+        } else if (rawRows.length > pageSize) {
+          rows = rawRows.slice(0, pageSize);
+          hasMore = true;
+          if (total === undefined) total = rawRows.length;
         } else {
           rows = rawRows;
           if (typeof obj.hasMore === "boolean") hasMore = obj.hasMore;
@@ -1553,10 +1726,24 @@ export async function runAppPage(
       }
     }
 
+    if (!opts.skipOutputDriftCheck && rows && rows.length > 0) {
+      const drift = detectOutputFieldDrift(doc, input.pageId, qid, rows, slotLabel);
+      if (drift) {
+        return fallbackWithCache(qid, cacheKey, {
+          kind: "changed",
+          message: drift.message,
+          schemaDiff: drift.schemaDiff,
+          details: drift.schemaDiff,
+          canRetry: false,
+          canFixWithHelm: true,
+        });
+      }
+    }
+
     const state: AppSourceState = {
       queryId: qid,
       status: "ok",
-      data: picked,
+      ...(!isListPayload ? { data: picked } : {}),
       ...(rows ? { rows } : {}),
       ...(total !== undefined ? { total } : {}),
       ...(scanned !== undefined ? { scanned } : {}),
@@ -1640,10 +1827,18 @@ export async function runAppPage(
         const connId = match?.state === "matched" && match.boundConnectionId ? match.boundConnectionId : slotOrId;
         const cfg = deps.mcp.get(connId);
         if (!cfg || !cfg.enabled) throw new Error(`Connection "${slotOrId}" is not connected.`);
-        // Discover tools and strictly enforce read-only!
+        // Discover tools within the page deadline and strictly enforce read-only!
         let cachedAccess = toolsByConn.get(connId);
         if (!cachedAccess) {
-          const discovered = await deps.mcp.discoverTools(connId);
+          const discovered = await raceWithDeadline(
+            deps.mcp.discoverTools(connId, {
+              timeoutMs: Math.max(1, budget.timeoutMs),
+              ...(opts.signal ? { signal: opts.signal } : {}),
+            }),
+            deadline,
+            slotOrId,
+            opts.signal,
+          );
           cachedAccess = { ok: true, tools: discovered };
           toolsByConn.set(connId, cachedAccess);
         }
@@ -1687,21 +1882,72 @@ export async function runAppPage(
     }
 
     const picked = q.resultPath ? readField(result.value, q.resultPath) : result.value;
-    const rows = Array.isArray(picked)
-      ? picked.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r))
+    if (q.resultPath && picked === undefined) {
+      return fallbackWithCache(
+        qid,
+        cacheKey,
+        classifyMcpFailure("this script", new Error(`Unexpected shape: missing "${q.resultPath}" in script result`)),
+      );
+    }
+
+    const reqPaging = input.paging?.[qid];
+    const pageNum = reqPaging?.page ?? 1;
+    const pageSize = STUDIO_DEFAULT_PAGE_SIZE;
+    let rows: StudioRow[] | undefined;
+    let scanned: number | undefined;
+    let hasMore: boolean | undefined;
+    let total: number | undefined;
+    let isListPayload = false;
+
+    const rawList = Array.isArray(picked)
+      ? picked
       : picked && typeof picked === "object" && Array.isArray((picked as Record<string, unknown>).items)
-        ? ((picked as Record<string, unknown>).items as StudioRow[])
+        ? ((picked as Record<string, unknown>).items as unknown[])
         : picked && typeof picked === "object" && Array.isArray((picked as Record<string, unknown>).rows)
-          ? ((picked as Record<string, unknown>).rows as StudioRow[])
-          : picked && typeof picked === "object"
-            ? [picked as StudioRow]
-            : undefined;
+          ? ((picked as Record<string, unknown>).rows as unknown[])
+          : null;
+
+    if (rawList) {
+      isListPayload = true;
+      const checked = extractValidatedRowList(rawList, "this script");
+      if (!checked.ok) return fallbackWithCache(qid, cacheKey, checked.error);
+      const sliced = applyInMemorySearchSortPage(checked.rows, {
+        sort: reqPaging?.sort,
+        page: pageNum,
+        pageSize: Math.min(STUDIO_LIMITS.maxPageSize, pageSize),
+      });
+      rows = sliced.rows;
+      scanned = sliced.scanned;
+      total = sliced.total;
+      hasMore = sliced.hasMore;
+    } else if (picked && typeof picked === "object") {
+      rows = [picked as StudioRow];
+    }
+
+    if (!opts.skipOutputDriftCheck && rows && rows.length > 0 && (isListPayload || Boolean(deps.answerCache.get(cacheKey)))) {
+      const drift = detectOutputFieldDrift(doc, input.pageId, qid, rows, "this script");
+      if (drift) {
+        return fallbackWithCache(qid, cacheKey, {
+          kind: "changed",
+          message: drift.message,
+          schemaDiff: drift.schemaDiff,
+          details: drift.schemaDiff,
+          canRetry: false,
+          canFixWithHelm: true,
+        });
+      }
+    }
 
     const state: AppSourceState = {
       queryId: qid,
       status: "ok",
-      data: picked,
+      ...(!isListPayload ? { data: picked } : {}),
       ...(rows ? { rows } : {}),
+      ...(total !== undefined ? { total } : {}),
+      ...(scanned !== undefined ? { scanned } : {}),
+      ...(hasMore !== undefined ? { hasMore } : {}),
+      page: pageNum,
+      pageSize,
       fetchedAt: deps.clock().toISOString(),
       cached: false,
       stale: false,

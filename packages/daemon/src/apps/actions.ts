@@ -12,6 +12,7 @@ import {
   type AppsActionInput,
   type AppsActionResult,
   HELM_MCP_META_KEY,
+  looksTechnicalError,
   readField,
   renderConfirmText,
   STUDIO_LIMITS,
@@ -66,7 +67,11 @@ export class ActionRequestLedger {
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
       const dir = join(opts.dataDir, "apps-cache");
-      ensurePrivateDir0700(dir);
+      try {
+        ensurePrivateDir0700(dir);
+      } catch {
+        // Handled cleanly when a write tries to record its journal entry.
+      }
       this.filePath = join(dir, "action-ledger.json");
       this.loadAndRecover();
     }
@@ -94,7 +99,13 @@ export class ActionRequestLedger {
     } catch {
       // Ignore corrupt ledger file
     }
-    if (mutated) this.persist();
+    if (mutated) {
+      try {
+        this.persist();
+      } catch {
+        // Keep recovered state in memory if disk is full at boot.
+      }
+    }
   }
 
   private persist(): void {
@@ -123,11 +134,13 @@ export class ActionRequestLedger {
 
   setInFlightPromise(requestId: string, promise: Promise<AppsActionResult>): void {
     this.inFlightPromises.set(requestId, promise);
-    void promise.finally(() => {
-      if (this.inFlightPromises.get(requestId) === promise) {
-        this.inFlightPromises.delete(requestId);
-      }
-    });
+    promise
+      .finally(() => {
+        if (this.inFlightPromises.get(requestId) === promise) {
+          this.inFlightPromises.delete(requestId);
+        }
+      })
+      .catch(() => {});
   }
 
   markInFlight(entry: Omit<ActionLedgerEntry, "status" | "startedAt">): ActionLedgerEntry {
@@ -137,7 +150,12 @@ export class ActionRequestLedger {
       startedAt: this.clock().toISOString(),
     };
     this.entries.set(full.requestId, full);
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      this.entries.delete(full.requestId);
+      throw err;
+    }
     return full;
   }
 
@@ -146,14 +164,22 @@ export class ActionRequestLedger {
     if (!cur) return undefined;
     const next: ActionLedgerEntry = { ...cur, ...patch, finishedAt: this.clock().toISOString() };
     this.entries.set(requestId, next);
-    this.persist();
+    try {
+      this.persist();
+    } catch {
+      // Keep the settled status in memory so retries with the same requestId still deduplicate.
+    }
     return next;
   }
 
   purgeAll(): void {
     this.entries.clear();
     if (this.filePath && existsSync(this.filePath)) {
-      writePrivateFile0600(this.filePath, "[]");
+      try {
+        writePrivateFile0600(this.filePath, "[]");
+      } catch {
+        // ignore on unwritable disk
+      }
     }
   }
 }
@@ -625,7 +651,10 @@ async function runAppActionInner(
   // 3. Discover tools & verify caller has access + schema compatibility
   let tools: McpToolInfo[];
   try {
-    tools = await deps.mcp.discoverTools(connId);
+    tools = await deps.mcp.discoverTools(connId, {
+      timeoutMs: ACTION_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
+    });
     deps.schemaWatch.observeTools(connId, tools);
   } catch (e) {
     const classified = classifyMcpFailure(connLabel, e);
@@ -712,16 +741,27 @@ async function runAppActionInner(
     sendArgs.idempotencyKey = input.requestId;
   }
 
-  // Persist `in_flight` BEFORE sending to the server!
-  deps.ledger.markInFlight({
-    requestId: input.requestId,
-    appId: doc.id,
-    actionKey: input.actionKey,
-    connection: connLabel,
-    tool: toolDef.name,
-    args: spec.args,
-    undoable: isUndoable,
-  });
+  // Persist `in_flight` BEFORE sending to the server! If the journal cannot be written,
+  // refuse cleanly without sending so a write is never left unjournaled.
+  try {
+    deps.ledger.markInFlight({
+      requestId: input.requestId,
+      appId: doc.id,
+      actionKey: input.actionKey,
+      connection: connLabel,
+      tool: toolDef.name,
+      args: spec.args,
+      undoable: isUndoable,
+    });
+  } catch {
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      summary,
+      message: "This computer's disk is full. Nothing was sent. Free up some space and try again.",
+    };
+  }
 
   const userId = deps.identity?.userId();
   const deviceId = deps.identity?.deviceId();
@@ -773,7 +813,9 @@ async function runAppActionInner(
     const msg =
       classified.kind === "not_allowed"
         ? `You don't have permission to do this in ${connLabel}. Ask your admin if you need access.`
-        : structured.message ?? classified.message;
+        : structured.message && !looksTechnicalError(structured.message)
+          ? structured.message
+          : classified.message;
     deps.ledger.update(input.requestId, {
       status: "error",
       message: msg,

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Text, View } from "react-native";
-import type { AppConnectionMatch, AppSourceState, ComponentId, QueryId } from "@helm/protocol";
+import { toPlainError, type AppConnectionMatch, type AppSourceState, type ComponentId, type QueryId } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, useUi, type Tone } from "../ui";
 import { shortClockTime, type MobileAppHost } from "./types";
@@ -22,27 +22,17 @@ function titleForError(state: AppSourceState, noun: string): { title: string; to
   }
 }
 
-function bodyForError(state: AppSourceState, customErrorText?: string): string {
-  const base = state.errorMessage?.trim() || customErrorText?.trim();
-  if (state.errorKind === "not_signed_in") {
-    return base || "Sign in to your account to view this.";
-  }
-  if (state.errorKind === "not_allowed") {
-    return base || "Your account can't open this right now. Ask your admin if you need access.";
-  }
-  if (state.errorKind === "server_away") {
-    return base || "The service isn't answering right now. Try again in a moment.";
-  }
-  if (state.errorKind === "too_slow") {
-    return base || "It timed out before finishing. Try again or narrow your filters.";
-  }
-  if (state.errorKind === "changed") {
-    const diff = state.schemaDiff?.trim();
-    return diff
-      ? `${base ? `${base} ` : ""}(${diff})`
-      : base || "The service changed what it expects. Helm can fix this part for you.";
-  }
-  return base || "Something went wrong while loading this part.";
+function bodyForError(state: AppSourceState, customErrorText?: string): { body: string; details?: string } {
+  const plain = toPlainError(state.errorMessage?.trim() || customErrorText?.trim() || "", {
+    ...(state.errorKind ? { kind: state.errorKind } : {}),
+    ...(state.errorDetails ? { details: state.errorDetails } : {}),
+    ...(state.schemaDiff ? { schemaDiff: state.schemaDiff } : {}),
+    ...(customErrorText?.trim() ? { fallback: customErrorText.trim() } : {}),
+  });
+  return {
+    body: plain.message,
+    ...(plain.details ? { details: plain.details } : {}),
+  };
 }
 
 /**
@@ -167,10 +157,11 @@ export function PartErrorCard({
   const s = useUi();
   const c = useThemeColors();
   const [reported, setReported] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
 
   if (state.status === "ok") return null;
 
-  if (state.status === "cached") {
+  if (state.status === "cached" && !state.errorKind && !state.errorMessage) {
     const when = shortClockTime(state.fetchedAt);
     return (
       <View
@@ -201,8 +192,8 @@ export function PartErrorCard({
   }
 
   const { title, tone } = titleForError(state, noun);
-  const body = bodyForError(state, customErrorText);
-  const when = hasLastGood && state.fetchedAt ? shortClockTime(state.fetchedAt) : "";
+  const { body, details } = bodyForError(state, customErrorText);
+  const when = (hasLastGood || state.status === "cached") && state.fetchedAt ? shortClockTime(state.fetchedAt) : "";
   const canRetry = state.canRetry !== false && !host.offline;
   const canFix = (state.canFixWithHelm || state.errorKind === "changed" || state.errorKind === "broken") && !host.offline;
   const canTell = Boolean(state.canTellOwner ?? host.isCompanyApp) && !host.offline;
@@ -213,45 +204,60 @@ export function PartErrorCard({
       title={title}
       body={`${body}${when ? ` Showing what was there at ${when} below.` : ""}`}
       action={
-        <View style={s.actions}>
-          {canRetry ? (
-            <Button
-              size="sm"
-              tone="primary"
-              label="Try again"
-              onPress={() => (queryId ? host.retrySource(queryId) : host.refresh())}
-            />
-          ) : null}
-          {canFix ? (
-            <Button
-              size="sm"
-              tone="violet"
-              label="Ask Helm to fix it"
-              onPress={() =>
-                host.fixWithHelm({
-                  componentId,
-                  queryId,
-                  label: noun,
-                  detail: `${title}: ${body}`,
-                })
-              }
-            />
-          ) : null}
-          {canTell ? (
-            <Button
-              size="sm"
-              label={reported ? "Owner told" : "Tell the owner"}
-              disabled={reported}
-              onPress={() => {
-                setReported(true);
-                host.tellOwner({
-                  componentId,
-                  sourceId: queryId,
-                  title,
-                  detail: body,
-                });
-              }}
-            />
+        <View style={{ gap: 8 }}>
+          <View style={s.actions}>
+            {canRetry ? (
+              <Button
+                size="sm"
+                tone="primary"
+                label="Try again"
+                onPress={() => (queryId ? host.retrySource(queryId) : host.refresh())}
+              />
+            ) : null}
+            {canFix ? (
+              <Button
+                size="sm"
+                tone="violet"
+                label="Ask Helm to fix it"
+                onPress={() =>
+                  host.fixWithHelm({
+                    componentId,
+                    queryId,
+                    label: noun,
+                    detail: `${title}: ${body}`,
+                  })
+                }
+              />
+            ) : null}
+            {canTell ? (
+              <Button
+                size="sm"
+                label={reported ? "Owner told" : "Tell the owner"}
+                disabled={reported}
+                onPress={() => {
+                  setReported(true);
+                  host.tellOwner({
+                    componentId,
+                    sourceId: queryId,
+                    title,
+                    detail: body,
+                  });
+                }}
+              />
+            ) : null}
+            {details ? (
+              <Button
+                size="sm"
+                tone="ghost"
+                label={showDetails ? "Hide details" : "Details"}
+                onPress={() => setShowDetails((v) => !v)}
+              />
+            ) : null}
+          </View>
+          {showDetails && details ? (
+            <Text style={{ color: c.muted, fontSize: 11, lineHeight: 16 }}>
+              {details}
+            </Text>
           ) : null}
         </View>
       }
