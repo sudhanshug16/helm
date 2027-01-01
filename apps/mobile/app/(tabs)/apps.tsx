@@ -57,15 +57,17 @@ function scheduleLastSummary(item: TriggerView): { label: string; tone: Tone; de
   const run = item.lastRun;
   if (!run) return undefined;
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return { label: "Waits for a computer that can do this", tone: "gold" };
+    return item.waits ? undefined : { label: "Waits for a computer that can do this", tone: "gold" };
   }
   switch (run.status) {
     case "completed": return { label: `Done · ${timeAgo(run.finishedAt ?? run.startedAt)}`, tone: "green" };
     case "failed": return { label: "Failed", tone: "red", detail: run.error?.trim() };
-    case "skipped":
-      return run.error?.trim()
-        ? { label: "Missed", tone: "gold", detail: run.error.trim() }
-        : { label: "Called off", tone: "neutral", detail: run.summary?.trim() };
+    case "skipped": {
+      const err = run.error?.trim();
+      if (err) return /^missed\b/i.test(err) ? { label: err, tone: "gold" } : { label: "Missed", tone: "gold", detail: err };
+      const summary = run.summary?.trim();
+      return { label: "Called off", tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
+    }
     case "cancelled": return { label: "Stopped", tone: "neutral" };
     case "running": return { label: "Running", tone: "accent" };
     case "waiting_input": return { label: "Needs input", tone: "gold" };

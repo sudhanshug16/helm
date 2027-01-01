@@ -204,3 +204,33 @@ test("New schedule screen hides cron under More and saves a repeating schedule v
     when: { kind: "repeat", cron: "0 9 * * 1-5" },
   });
 });
+
+test("Schedules tab does not duplicate Missed prefix when error already starts with Missed", async () => {
+  const missed = triggerFixture({
+    name: "Standup summary",
+    lastRun: runFixture({
+      status: "skipped",
+      error: "Missed 2 times since Thu 31 December, 9:30: no computer was there.",
+      podId: NOBODY,
+    }),
+  });
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "studio.list": () => ({ items: [] }),
+    "automations.list": () => ({ items: [] }),
+    "triggers.list": () => ({ items: [missed] }),
+    "mesh.pods.list": () => ({ pods: [], computers: [] }),
+  });
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppsScreen));
+  await until(() => screen!.text().includes("Schedules"));
+  const tab = [...document.querySelectorAll<HTMLElement & { press?: () => void }>('[data-view="Pressable"]')]
+    .find((el) => el.textContent?.trim() === "Schedules")!;
+  tab.press!();
+  await until(() => screen!.text().includes("Standup summary"));
+  expect(screen.text()).toContain("Missed 2 times since Thu 31 December");
+  expect(screen.text()).not.toContain("Missed · Missed");
+});
