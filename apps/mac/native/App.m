@@ -206,6 +206,23 @@ static void drawWindows(NSString *folder) {
     }
 }
 
+/// Test builds only: a key pressed in the front one of the app's panels, as if the person had: a name from the list, or letters.
+/// It goes to that panel and nowhere else, and the keyboard stays where it is.
+static void pressKey(NSString *name) {
+    NSWindow *panel = nil;
+    for (NSWindow *each in NSApp.windows) if (each.visible && each.canBecomeKeyWindow && [each isKindOfClass:NSPanel.class] && each.level >= panel.level) panel = each;
+    NSDictionary *named = @{@"escape": @[@53, @"\x1b", @0], @"return": @[@36, @"\r", @0], @"down": @[@125, @"\uF701", @(NSEventModifierFlagFunction)], @"up": @[@126, @"\uF700", @(NSEventModifierFlagFunction)],
+        @"cmd-p": @[@35, @"p", @(NSEventModifierFlagCommand)], @"cmd-a": @[@0, @"a", @(NSEventModifierFlagCommand)]};
+    NSMutableArray *keys = [NSMutableArray new];
+    if (named[name]) [keys addObject:named[name]];
+    else for (NSUInteger i = 0; i < name.length; i++) [keys addObject:@[@0, [name substringWithRange:NSMakeRange(i, 1)], @0]];
+    for (NSArray *key in keys) {
+        NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:[key[2] unsignedIntegerValue] timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:panel.windowNumber context:nil characters:key[1] charactersIgnoringModifiers:key[1] isARepeat:NO keyCode:[key[0] unsignedShortValue]];
+        if (![panel performKeyEquivalent:event] && ![NSApp.mainMenu performKeyEquivalent:event]) [panel sendEvent:event];
+    }
+}
+
 /// Gives the main thread to AppKit. It doesn't come back: `helm_exit` ends the program.
 void helm_run(void) { @autoreleasepool {
     NSApplication *app = NSApplication.sharedApplication;
@@ -224,6 +241,7 @@ void helm_run(void) { @autoreleasepool {
             NSArray<NSString *> *words = [note.object componentsSeparatedByString:@"\n"];
             if (words.count < 4 || ![words[0] isEqualToString:path]) return;
             if ([words[2] isEqualToString:@"draw"]) drawWindows(words[3]);
+            else if ([words[2] isEqualToString:@"type"]) pressKey(words[3]);
             else
                 HelmPost(words[1], words[2], [[words subarrayWithRange:NSMakeRange(3, words.count - 3)] componentsJoinedByString:@"\n"]);
         }];
@@ -296,6 +314,14 @@ void helm_private_file(const uint8_t *path, size_t length) { @autoreleasepool {
         attributes:@{NSFilePosixPermissions: @0700} error:nil];
     int made = open(file.fileSystemRepresentation, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
     if (made >= 0) close(made);
+}}
+
+int32_t helm_hour(const uint8_t *zone, size_t length) { @autoreleasepool {
+    NSCalendar *calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    NSTimeZone *place = [NSTimeZone timeZoneWithName:HelmText(zone, length)];
+    if (!place) return -1;
+    calendar.timeZone = place;
+    return (int32_t)[calendar component:NSCalendarUnitHour fromDate:NSDate.date];
 }}
 
 /// Shows a folder or a file in Finder. Never starts anything.

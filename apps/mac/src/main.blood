@@ -36,8 +36,10 @@ pub fn is_real(folder: str, home: str) -> bool {
 pub linear struct Ways {
     config: Config
     engine: std.sync.Sink<helm.engine.Order>
-    link: std.sync.Sink<helm.link.Out>
-    waker: std.sys.Waker
+    link: std.sync.Sink<helm.socket.Out>
+    feed: std.sync.Sink<helm.socket.Out>
+    link_waker: std.sys.Waker
+    feed_waker: std.sys.Waker
     jobs: std.sync.Sink<Job>
     long: std.sync.Sink<Job>
 }
@@ -55,10 +57,11 @@ priv fn core(move w: Ways) needs { Quick } {
         for job in app.take_jobs() { let _ = if job.long { w.long.send(job.clone()) } else { w.jobs.send(job.clone()) } }
         let frames = app.take_frames()
         for f in frames { if app.link.up { let _ = w.link.send(.Text(f.clone())) } }
-        if app.is_link_over() { let _ = w.link.send(.Stop) }
         let dial = app.take_dial()
-        if dial { let _ = w.link.send(.Dial) }
-        if frames.len() > 0 || dial || app.is_link_over() { w.waker.wake() }
+        if dial { let _ = w.link.send(.Dial); let _ = w.feed.send(.Dial) }
+        if app.is_link_over() { let _ = w.link.send(.Stop); let _ = w.feed.send(.Stop) }
+        if frames.len() > 0 || dial || app.is_link_over() { w.link_waker.wake() }
+        if dial || app.is_link_over() { w.feed_waker.wake() }
         if ready && app.take_stale() { helm.tray.draw(mut app) }
         let n = Mac.next(app.idle_ms(), mut room)
         if n < 0 { room = Vec.filled((-n).to_u64(), 0); continue }
@@ -67,14 +70,16 @@ priv fn core(move w: Ways) needs { Quick } {
         let msg = parse(room[0..n.to_u64()])
         if msg.to == "app" { ready = true; from_mac(mut app, msg) } else { helm.modules.hear(mut app, msg) }
     }
-    let Ways { config: _, engine, link, waker, jobs, long } = move w
+    let Ways { config: _, engine, link, feed, link_waker, feed_waker, jobs, long } = move w
     engine.release()
     link.release()
+    feed.release()
     jobs.close()
     jobs.release()
     long.close()
     long.release()
-    waker.release()
+    link_waker.release()
+    feed_waker.release()
 }
 
 /// What macOS tells the app itself.
@@ -130,6 +135,7 @@ pub fn main() -> u8 {
 
 // HTTP keeps something of its own, so each thread has to have its own.
 priv fn with_http_slow(config: Config, jobs: std.sync.Receiver<Job>) needs { All } { provide { http.ClientFetch(HTTP) } { slow(config, jobs) } }
+priv fn with_http_socket(move w: helm.socket.Wire) needs { All } { provide { http.ClientFetch(HTTP) } { helm.socket.run(move w) } }
 priv fn with_http_engine(config: Config, move orders: std.sync.Receiver<helm.engine.Order>) needs { All } {
     provide { http.ClientFetch(HTTP) } { helm.engine.run(config, helm.engine.Times {}, move orders) }
 }
@@ -159,10 +165,14 @@ priv fn start_slow(config: Config, jobs: std.sync.Channel<Job>) -> std.sys.Threa
 
 /// Starts every thread, and gives this one to AppKit, which keeps it to the end.
 priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let link_poller = std.sys.Poll.open()?
+    let link_waker = link_poller.waker(std.sys.WAKE_TOKEN)?
+    errdefer link_waker.release()
+    let feed_poller = std.sys.Poll.open()?
+    let feed_waker = feed_poller.waker(std.sys.WAKE_TOKEN)?
     let orders = std.sync.Channel.unbounded<helm.engine.Order>()
-    let out = std.sync.Channel.unbounded<helm.link.Out>()
+    let link_out = std.sync.Channel.unbounded<helm.socket.Out>()
+    let feed_out = std.sync.Channel.unbounded<helm.socket.Out>()
     let jobs = std.sync.Channel.unbounded<Job>()
     let long = std.sync.Channel.unbounded<Job>()
 
@@ -170,14 +180,13 @@ priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
         let EngineArgs { config, orders } = move a
         with_http_engine(config, move orders)
     })
-    let link = start("helm link", helm.link.Wire.new(config, out.with_receiver { r => r.share() }, move poller), { move w =>
-        helm.link.run(move w)
-    })
+    let link = start("helm link", helm.socket.Wire.new(.Link, config, link_out.with_receiver { r => r.share() }, move link_poller), { move w => with_http_socket(move w) })
+    let feed = start("helm feed", helm.socket.Wire.new(.Feed, config, feed_out.with_receiver { r => r.share() }, move feed_poller), { move w => with_http_socket(move w) })
     // Two kinds, so that what takes minutes never holds up a small question.
     let threads: Vec<std.sys.Thread<()>> = []
     for _ in 0..3 { threads.push(start_slow(config, jobs)) }
     for _ in 0..4 { threads.push(start_slow(config, long)) }
-    let core = start("helm core", Ways { config: config.clone(), engine: orders.sink(), link: out.sink(), waker: move waker, jobs: jobs.sink(), long: long.sink() }, { move w =>
+    let core = start("helm core", Ways { config: config.clone(), engine: orders.sink(), link: link_out.sink(), feed: feed_out.sink(), link_waker: move link_waker, feed_waker: move feed_waker, jobs: jobs.sink(), long: long.sink() }, { move w =>
         core(move w)
     })
     Mac.run()
@@ -185,9 +194,11 @@ priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
     std.sys.Thread.join(move core)
     std.sys.Thread.join(move engine)
     std.sys.Thread.join(move link)
+    std.sys.Thread.join(move feed)
     for t in move threads { std.sys.Thread.join(move t) }
     orders.release()
-    out.release()
+    link_out.release()
+    feed_out.release()
     jobs.release()
     long.release()
 }

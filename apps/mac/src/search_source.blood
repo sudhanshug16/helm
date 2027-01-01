@@ -1,0 +1,223 @@
+/// Helm's things for the search panel, as helmd lists them (`src/lib/search-source.ts`).
+namespace helm.search
+
+@derive(std.Json)
+priv struct Chat {
+    id: str = ""
+    title: str = ""
+    kind: str = ""
+    status: str = "active"
+    @std.Json(rename: "taskId") task: str = ""
+    handoff: Option<helm.feed.Handoff> = .None
+    @std.Json(rename: "firstQuestion") question: str = ""
+    @std.Json(rename: "updatedAt") updated: str = ""
+}
+@derive(std.Json) priv struct Pr { repo: str = "", number: u64 = 0 }
+@derive(std.Json)
+priv struct Task {
+    id: str = ""
+    key: str = ""
+    title: str = ""
+    status: str = ""
+    @std.Json(rename: "threadId") thread: str = ""
+    labels: Vec<str> = []
+    pr: Option<Pr> = .None
+    @std.Json(rename: "updatedAt") updated: str = ""
+}
+@derive(std.Json) priv struct Project { id: str = "", name: str = "", description: str = "" }
+@derive(std.Json) priv struct Matter { id: str = "", title: str = "", summary: str = "", @std.Json(rename: "lastOccurredAt") at: str = "" }
+@derive(std.Json) priv struct Studio { id: str = "", name: str = "", description: str = "", @std.Json(rename: "updatedAt") updated: str = "" }
+@derive(std.Json) priv struct Manifest { id: str = "", name: str = "", description: str = "", kind: str = "", tags: Vec<str> = [], @std.Json(rename: "updatedAt") updated: str = "" }
+@derive(std.Json) priv struct Automation { manifest: Manifest = Manifest {} }
+@derive(std.Json) priv struct Clip { id: str = "", title: str = "", summary: str = "", @std.Json(rename: "createdAt") created: str = "" }
+
+/// All lists. None: helmd didn't answer that one.
+@derive(std.Json)
+pub struct Lists {
+    chats: Option<Vec<Chat>> = .None
+    tasks: Option<Vec<Task>> = .None
+    projects: Option<Vec<Project>> = .None
+    matters: Option<Vec<Matter>> = .None
+    apps: Option<Vec<Studio>> = .None
+    automations: Option<Vec<Automation>> = .None
+    clips: Option<Vec<Clip>> = .None
+}
+/// One that didn't come stays as it was.
+fn Lists.update(mut l: Lists, move new: Lists) {
+    let Lists { chats, tasks, projects, matters, apps, automations, clips } = move new
+    if chats.is_some() { l.chats = chats }
+    if tasks.is_some() { l.tasks = tasks }
+    if projects.is_some() { l.projects = projects }
+    if matters.is_some() { l.matters = matters }
+    if apps.is_some() { l.apps = apps }
+    if automations.is_some() { l.automations = automations }
+    if clips.is_some() { l.clips = clips }
+}
+
+// --- Rows ---------------------------------------------------------------------------------------------------------------
+
+/// Helm's settings pages, as `SettingsView` names them, each with other words for it. Harnesses & Runs shows only with Developer Mode.
+pub const SETTINGS: [(str, str, str); 12] = [
+    ("general", "General", "typing|theme|crash reports|developer mode"), ("habits", "Habits", "always ask|approvals"), ("memory", "Memory", "remember|facts")
+    ("quiet", "Quiet Time", "do not disturb|notifications"), ("permissions", "Permissions", "microphone|camera|screen recording|accessibility")
+    ("dictation", "Dictation", "voice|hotkey|ask helm shortcut"), ("pods", "Pods & Mesh", "tailscale|sync"), ("hub", "Helm Hub", "team|api key")
+    ("integrations", "Integrations", "connectors|mcp|slack|github"), ("skills", "Skills", "runbooks"), ("secrets", "Secrets", "api keys|passwords"), ("updates", "Updates", "version|release")
+]
+priv const PLACES: [(str, str, str, str, str); 8] = [
+    ("new-chat", "New Chat", "ask|start", "agents", "new"), ("board", "Work", "tasks|board", "board", ""), ("apps", "Apps", "studio", "apps", "")
+    ("automations", "Automations", "schedule", "apps", "automations"), ("chats", "All Chats", "history|archive", "agents", "history")
+    ("clips", "Clips", "recordings|videos", "clips", ""), ("memory", "Memory", "remember", "memory", ""), ("settings", "Settings", "preferences|options", "settings", "")
+]
+priv fn commands() -> Vec<Item> {
+    let out: Vec<Item> = []
+    for p in PLACES { out.push(Item { key: "place:${p.0}", group: .Helm, title: p.1.clone(), words: p.2.split("|"), lift: 2.0, target: .Page(p.3.clone(), p.4.clone()) }.ready()) }
+    out.push(Item { key: "action:ask", group: .Helm, title: "Ask Helm", words: ["screen", "question", "voice"], lift: 2.0, target: .Ask }.ready())
+    out.push(Item { key: "action:record", group: .Helm, title: "Record a Clip", words: ["screen recording", "video"], lift: 2.0, target: .Record }.ready())
+    for s in SETTINGS { out.push(Item { key: "settings:${s.0}", group: .Helm, title: s.1.clone(), detail: "Settings", words: "settings|${s.2}".split("|"), target: .Page("settings", "tab=${s.0}") }.ready()) }
+    out
+}
+
+priv fn ms(at: str) -> u64 { let t = std.time.parse_rfc3339(at) catch { std.Malformed { .. } => return 0 }; if t.ns > 0 { (t.ns / 1_000_000).to_u64() } else { 0 } }
+/// One line of it.
+priv fn line(text: str, most: u64) -> str { helm.cut(std.text.join(helm.feed.words(text), " "), most) }
+priv fn page(section: str, name: str, id: str) -> Target {
+    let hash = "$name="
+    std.url.encode_component(mut hash, id)
+    .Page(section.clone(), hash)
+}
+
+/// The name a list shows for a chat (`chatLabel` in `chat-list.ts`).
+fn label(title: str, kind: str, id: str, question: str, task: Option<Task>) -> str {
+    let low = std.text.lower(title)
+    let about = if low.starts_with("ask · ") { title["Ask · ".len()..title.len()].clone() } else if low.starts_with("point & ask · ") { title["Point & Ask · ".len()..title.len()].clone() } else { "" }
+    let generic = !about.is_empty() || title.is_empty() || title == "Main"
+    if task is .Some(t) && !t.title.is_empty() && (kind == "task_thread" || t.thread == id || generic || title == "New chat") { return "${t.key}: ${t.title}" }
+    if generic && !question.is_empty() { question.clone() } else if !about.is_empty() { about } else if title.is_empty() { "Untitled chat" } else { title.clone() }
+}
+
+fn task_item(t: Task, chats: [str]) -> Item {
+    let words = t.labels.clone()
+    if t.pr is .Some(p) { words.push("${p.repo} #${p.number}") }
+    let over = t.status == "shipped" || t.status == "archived"
+    Item { key: "task:${t.id}", also: chats.to_vec().map({ id => "chat:$id" }), group: .Work, title: t.title.clone(), detail: t.key.clone(), words, at: ms(t.updated), lift: if over { -4.0 } else { 2.0 }, target: page("board", "task", t.id) }.ready()
+}
+priv fn matter_item(m: Matter) -> Item { Item { key: "memory:${m.id}", group: .Memory, title: m.title.clone(), words: [line(m.summary, 300)], at: ms(m.at), target: page("memory", "matter", m.id) }.ready() }
+
+/// Everything Helm has, each thing once.
+fn Lists.items(l: Lists) -> Vec<Item> {
+    let out = commands()
+    let (tasks, chats, projects) = (l.tasks.clone() ?? [], l.chats.clone() ?? [], l.projects.clone() ?? [])
+    // The chat a task has of its own is the task, and the chat of a project is the project.
+    let task_at: Map<str, u64> = Map.new()
+    let own: Vec<Vec<str>> = []
+    let taken: Set<str> = Set.new()
+    for n in 0..tasks.len() {
+        task_at.insert(tasks[n].id.clone(), n)
+        if tasks[n].thread.is_empty() { own.push([]) } else { own.push([tasks[n].thread.clone()]); let _ = taken.insert(tasks[n].thread.clone()) }
+    }
+    for c in chats { if c.kind == "task_thread" && !taken.contains(c.id) && task_at.get_cloned(c.task) is .Some(n) { own[n].push(c.id.clone()); let _ = taken.insert(c.id.clone()) } }
+    for p in projects { let _ = taken.insert(project_chat(p.id)) }
+    for c in chats {
+        if c.handoff.is_some() || c.kind == "system_internal" || taken.contains(c.id) { continue }
+        let task: Option<Task> = if task_at.get_cloned(c.task) is .Some(n) { .Some(tasks[n].clone()) } else { .None }
+        let archived = c.status == "archived"
+        let (key, words): (str, Vec<str>) = if task is .Some(t) { (t.key.clone(), [t.title.clone()]) } else { ("", []) }
+        out.push(Item { key: "chat:${c.id}", group: .Chats, title: label(c.title, c.kind, c.id, c.question, task), detail: if archived { "Archived" } else { key }, words, at: ms(c.updated), lift: if archived { -6.0 } else { 0.0 }, target: .Chat(c.id.clone()) }.ready())
+    }
+    for n in 0..tasks.len() { out.push(task_item(tasks[n], own[n])) }
+    for p in projects { out.push(Item { key: "project:${p.id}", also: ["chat:${project_chat(p.id)}"], group: .Projects, title: p.name.clone(), words: [line(p.description, 120)], lift: 1.0, target: .Project(p.id.clone()) }.ready()) }
+    for a in l.apps.clone() ?? [] { out.push(Item { key: "app:${a.id}", group: .Apps, title: a.name.clone(), words: [line(a.description, 120)], at: ms(a.updated), target: page("apps", "app", a.id) }.ready()) }
+    for a in l.automations.clone() ?? [] {
+        let m = a.manifest
+        let words: Vec<str> = [line(m.description, 120)]
+        for t in m.tags { words.push(t.clone()) }
+        let has_page = m.kind == "ui"
+        out.push(Item { key: "automation:${m.id}", group: if has_page { Group.Apps } else { Group.Automations }, title: m.name.clone(), words, at: ms(m.updated), target: page("apps", if has_page { "scripted" } else { "automations" }, m.id) }.ready())
+    }
+    for c in l.clips.clone() ?? [] { out.push(Item { key: "clip:${c.id}", group: .Clips, title: c.title.clone(), words: [line(c.summary, 120)], at: ms(c.created), target: page("clips", "clip", c.id) }.ready()) }
+    for m in l.matters.clone() ?? [] { out.push(matter_item(m)) }
+    out
+}
+/// `projectThreadId` in packages/protocol/src/projects.ts.
+fn project_chat(project: str) -> str { if project.starts_with("prj_") { "thr_${project[4..project.len()]}" } else { "" } }
+
+// --- From helmd. Only in work -------------------------------------------------------------------------------------------
+
+@derive(std.Json) priv struct ChatPage { items: Vec<Chat> = [], @std.Json(rename: "nextCursor") next: str = "" }
+@derive(std.Json) priv struct TaskPage { items: Vec<Task> = [], @std.Json(rename: "nextCursor") next: str = "" }
+@derive(std.Json) priv struct ProjectList { projects: Vec<Project> = [] }
+@derive(std.Json) priv struct MatterPage { items: Vec<Matter> = [], matters: Vec<Matter> = [] }
+@derive(std.Json) priv struct StudioList { items: Vec<Studio> = [] }
+@derive(std.Json) priv struct AutomationList { items: Vec<Automation> = [] }
+@derive(std.Json) priv struct ClipList { clips: Vec<Clip> = [] }
+
+layer helm.search.Ask = { http.Client, std.sys.Fs, helm.helmd.Native }
+priv fn one<T: std.Json>(c: helm.Config, method: str, params: str) -> Option<T> needs { Ask } {
+    let .Ok(got) = helm.helmd.rpc(c, method, params, 10_000) else { return .None }
+    let out: Option<T> = try std.json.decode<T>(got)
+    out
+}
+priv fn after(at: str) -> str { if at.is_empty() { "" } else { ",\"cursor\":${helm.quote(at)}" } }
+
+fn ask_lists(c: helm.Config) -> Lists needs { Ask } {
+    let out = Lists {}
+    let (chats, at): (Vec<Chat>, str) = ([], "")
+    for _ in 0..200 {
+        let .Some(p) = one<ChatPage>(c, "threads.list", "{\"limit\":500,\"includeQuestions\":true${after(at)}}") else { at = "?"; break }
+        for x in p.items { chats.push(x.clone()) }
+        if p.next.is_empty() || p.next == at { at = ""; break }
+        at = p.next.clone()
+    }
+    // Half a list would hide chats.
+    if at.is_empty() { out.chats = .Some(chats) }
+    let (tasks, at): (Vec<Task>, str) = ([], "")
+    for _ in 0..200 {
+        let .Some(p) = one<TaskPage>(c, "tasks.list", "{\"status\":[\"backlog\",\"working\",\"needs_decision\",\"blocked\",\"in_review\",\"parked\",\"ready\"],\"limit\":500${after(at)}}") else { at = "?"; break }
+        for x in p.items { tasks.push(x.clone()) }
+        if p.next.is_empty() || p.next == at { at = ""; break }
+        at = p.next.clone()
+    }
+    if at.is_empty() { out.tasks = .Some(tasks) }
+    if one<ProjectList>(c, "projects.list", "{}") is .Some(p) { out.projects = .Some(p.projects.clone()) }
+    if one<MatterPage>(c, "memory.matters.list", "{\"limit\":200,\"includeArchived\":false}") is .Some(p) { out.matters = .Some(p.items.clone()) }
+    if one<StudioList>(c, "studio.list", "{}") is .Some(p) { out.apps = .Some(p.items.clone()) }
+    if one<AutomationList>(c, "automations.list", "{}") is .Some(p) { out.automations = .Some(p.items.clone()) }
+    if one<ClipList>(c, "clips.list", "{}") is .Some(p) { out.clips = .Some(p.clips.clone()) }
+    out
+}
+
+@derive(std.Json)
+priv struct Hit { @std.Json(rename: "threadId") id: str = "", title: str = "", kind: str = "", @std.Json(rename: "messageId") message: str = "", snippet: str = "", @std.Json(rename: "updatedAt") updated: str = "" }
+@derive(std.Json) priv struct Hits { items: Vec<Hit> = [] }
+/// What only helmd can find: words inside chats, finished tasks, older memory.
+@derive(std.Json)
+pub struct Found { pub typed: str = "", chats: Vec<Hit> = [], tasks: Vec<Task> = [], matters: Vec<Matter> = [] }
+
+fn ask_found(c: helm.Config, typed: str) -> Found needs { Ask } {
+    let query = "{\"query\":${helm.quote(typed)},\"limit\":"
+    Found {
+        typed: typed.clone()
+        chats: (one<Hits>(c, "threads.search", "${query}12}") ?? Hits {}).items.clone()
+        tasks: (one<TaskPage>(c, "tasks.list", "${query}12}") ?? TaskPage {}).items.clone()
+        matters: (one<MatterPage>(c, "memory.matters.search", "${query}8}") ?? MatterPage {}).matters.clone()
+    }
+}
+
+/// `is_chat` says no for work that was handed on, which helmd finds too.
+fn Found.items(f: Found, is_chat: |str| -> bool) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for t in f.tasks {
+        let own: Vec<str> = if t.thread.is_empty() { [] } else { [t.thread.clone()] }
+        out.push(task_item(t, own))
+    }
+    for h in f.chats {
+        if h.kind == "system_internal" || !is_chat(h.id) { continue }
+        let hash = "thread="
+        std.url.encode_component(mut hash, h.id)
+        if !h.message.is_empty() { hash.push("&message="); std.url.encode_component(mut hash, h.message) }
+        out.push(Item { key: "chat:${h.id}", group: .Chats, title: if h.title.is_empty() { "Untitled chat" } else { h.title.clone() }, detail: line(h.snippet, 120), at: ms(h.updated), target: if h.message.is_empty() { Target.Chat(h.id.clone()) } else { Target.Page("agents", hash) } }.ready())
+    }
+    for m in f.matters { out.push(matter_item(m)) }
+    for i in 0..out.len() { out[i].found = f.typed.clone() }
+    out
+}

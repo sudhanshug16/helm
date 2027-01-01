@@ -1,17 +1,422 @@
-/// What helmd tells everyone: chats with something new, notices, the newest version, settings (the store of `src/background.ts`).
+/// What helmd tells everyone: which chats wait or have something new, when a notification is due, and news for other modules
+/// (`src/background.ts`, `attention.ts`, `app-notices.ts` and the store of the Electron app's hidden page).
 ///
-/// Not built yet: README.md lists what it owes.
+/// `helm.socket` listens. What is there already comes from `work`; events that arrive meanwhile wait for it.
 namespace helm.feed
 
-pub struct State {}
+@derive(std.Json)
+pub struct Handoff { @std.Json(rename: "originRunId") pub origin: str = "" }
+
+@derive(std.Json)
+pub struct Thread {
+    pub id: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub status: str = "active"
+    @std.Json(rename: "parentThreadId") pub parent: str = ""
+    @std.Json(rename: "taskId") pub task: str = ""
+    /// Work that was handed on. It reports in the chat it came from, and isn't a chat of its own.
+    pub handoff: Option<Handoff> = .None
+    @std.Json(rename: "unreadCount") pub unread: u64 = 0
+    @std.Json(rename: "updatedAt") pub updated: str = ""
+}
+/// A chat a person sees in a list.
+pub fn Thread.is_listed(t: Thread) -> bool { t.status == "active" && t.is_chat() }
+pub fn Thread.is_chat(t: Thread) -> bool { t.handoff.is_none() && t.kind != "system_internal" }
+
+/// A question for a secret. Never the value.
+@derive(std.Json)
+priv struct Ask {
+    id: str = ""
+    title: str = ""
+    status: str = "pending"
+    @std.Json(rename: "threadId") thread: str = ""
+    @std.Json(rename: "taskId") task: str = ""
+}
+
+@derive(std.Json)
+priv struct Run {
+    id: str = ""
+    @std.Json(rename: "threadId") thread: str = ""
+    status: str = ""
+    /// An event started it, not the person.
+    @std.Json(rename: "triggerEventId") trigger: str = ""
+    error: str = ""
+}
+priv fn Run.is_over(r: Run) -> bool { r.status == "completed" || r.status == "failed" || r.status == "cancelled" }
+
+@derive(std.Json)
+priv struct Quiet {
+    enabled: bool = false
+    @std.Json(rename: "startHour") start: i32 = 0
+    @std.Json(rename: "endHour") end: i32 = 0
+    @std.Json(rename: "timezone") zone: str = ""
+}
+
+/// One line of the menu. Without a chat it is a question that belongs to none.
+@derive(Eq)
+pub struct News { pub waits: bool, pub chat: str = "", pub title: str }
+
+/// A notification about work that was handed on, until it is known who started that.
+priv struct Answer { origin: str, parent: str, failed: bool }
+
+pub struct State {
+    priv threads: Map<str, Thread> = Map.new()
+    priv asks: Vec<Ask> = []
+    priv runs: Map<str, Run> = Map.new()
+    priv quiet: Quiet = Quiet {}
+    /// Who wrote last in a chat, apart from Helm, as far as this app has seen.
+    priv writers: Map<str, str> = Map.new()
+    /// When a chat's news was read, on the clock of `App.now`.
+    priv read: Map<str, u64> = Map.new()
+    /// Answers of handed-on work that were looked at: helmd can send a message twice.
+    priv seen: Vec<str> = []
+    priv answers: Vec<Answer> = []
+    /// What came while `work` still asks helmd for the lists.
+    priv waiting: Option<Vec<str>> = .None
+    priv misses: u64 = 0
+    /// What the menu shows, and what it will show in a moment.
+    priv shown: Vec<News> = []
+    priv next: Vec<News> = []
+}
 pub fn State.new() -> State { State {} }
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+/// How long a reply waits for the page that shows its chat to say it was read.
+priv const READ_WAIT_MS: u64 = 1_500
+/// The answer comes a moment before the run is over.
+priv const READ_BEFORE_MS: u64 = 3_000
+priv const RETRY_MS: u64 = 3_000
+priv const LONGEST_RETRY_MS: u64 = 300_000
+/// Runs are only kept to know which one just ended.
+priv const MOST_RUNS: u64 = 2_000
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "up" => { helm.log.info(app.config, "app", "listening to events", ""); app.feed.misses = 0; load(mut app) }
+        "load" => load(mut app)
+        "down" => app.cancel("feed", "load")
+        "event" => {
+            if app.feed.waiting is .Some(_) { let all = app.feed.waiting.take() ?? []; all.push(msg.data.clone()); app.feed.waiting = .Some(move all) }
+            else { event(mut app, msg.data); changed(mut app) }
+        }
+        "lists" => lists(mut app, msg.data)
+        "shown" => if app.feed.shown != app.feed.next { app.feed.shown = app.feed.next.clone(); app.menu_changed() }
+        "origin" => origin(mut app, msg.data)
+        "menu" => match msg.data {
+            "all" => helm.ardia.open_page(mut app, "agents", "history")
+            "read" => app.work("feed", "read", std.json.encode(unread(app)))
+            "secrets" => helm.ardia.open_page(mut app, "settings", "tab=secrets")
+            chat => helm.ardia.open_chat(mut app, chat)
+        }
+        "read" => if !msg.data.is_empty() { helm.notices.show(mut app, helm.notices.Notice { text: "The chats could not be marked as read: ${msg.data}" }) }
+        _ if msg.kind.starts_with("reply ") => say_reply(mut app, msg.kind[6..msg.kind.len()], msg.data)
+        _ => {}
+    }
+}
+
+// --- What is there already ----------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct Lists { threads: Vec<Thread> = [], asks: Vec<Ask> = [], quiet: Quiet = Quiet {}, runs: Vec<Run> = [] }
+
+priv fn load(mut app: helm.App) {
+    if app.feed.waiting.is_some() { return }
+    app.feed.waiting = .Some([])
+    app.work_long("feed", "lists", "")
+}
 
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
-pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    match job.kind {
+        "lists" => { let got: Option<Lists> = ask_lists(config); if got is .Some(l) { std.json.encode(l) } else { "" } }
+        "origin" => helm.helmd.rpc(config, "runs.get", "{\"runId\":${helm.quote(job.data)}}", 10_000).unwrap_or("")
+        // helmd takes 500 at a time.
+        "read" => {
+            let ids: Vec<str> = std.json.decode<Vec<str>>(job.data) ?? []
+            let at = 0u64
+            while at < ids.len() {
+                let some = std.json.encode(ids.slice(at, std.num.min(at + 500, ids.len())))
+                if helm.helmd.rpc(config, "threads.bulk", "{\"threadIds\":$some,\"action\":\"mark_read\"}", 15_000) is .Err(why) { return why }
+                at += 500
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+@derive(std.Json) priv struct Threads { items: Vec<Thread> = [], @std.Json(rename: "nextCursor") next: str = "" }
+@derive(std.Json) priv struct Asks { items: Vec<Ask> = [] }
+@derive(std.Json) priv struct Runs { items: Vec<Run> = [] }
+@derive(std.Json) priv struct Config { config: Quiet = Quiet {} }
+
+priv const CALL_MS: u64 = 30_000
+priv fn ask_lists(c: helm.Config) -> Option<Lists> needs { http.Client, std.sys.Fs, helm.helmd.Native } {
+    let out = Lists {}
+    let at = ""
+    // A list of a million chats would have another problem.
+    for _ in 0..200 {
+        let cursor = if at.is_empty() { "" } else { ",\"cursor\":${helm.quote(at)}" }
+        let .Ok(got) = helm.helmd.rpc(c, "threads.list", "{\"limit\":500$cursor}", CALL_MS) else { return .None }
+        let page = std.json.decode<Threads>(got) catch { std.json.Bad { .. } => return .None }
+        for t in page.items { out.threads.push(t.clone()) }
+        if page.next.is_empty() || page.next == at { break }
+        at = page.next.clone()
+    }
+    let .Ok(asks) = helm.helmd.rpc(c, "secrets.requests.list", "{\"status\":[\"pending\"]}", CALL_MS) else { return .None }
+    out.asks = (std.json.decode<Asks>(asks) ?? Asks {}).items.clone()
+    let .Ok(quiet) = helm.helmd.rpc(c, "quietTime.get", "{}", CALL_MS) else { return .None }
+    out.quiet = (std.json.decode<Config>(quiet) ?? Config {}).config.clone()
+    for which in ["{\"limit\":100}", "{\"status\":[\"queued\",\"running\",\"waiting_input\"],\"limit\":500}"] {
+        let .Ok(runs) = helm.helmd.rpc(c, "runs.list", which, CALL_MS) else { return .None }
+        for r in (std.json.decode<Runs>(runs) ?? Runs {}).items { out.runs.push(r.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn lists(mut app: helm.App, json: str) needs { helm.Quick } {
+    let waited = app.feed.waiting.take() ?? []
+    let found: Option<Lists> = try std.json.decode<Lists>(json)
+    if found is .Some(l) {
+        app.feed.misses = 0
+        let before = app.feed.threads.values()
+        app.feed.threads = Map.new()
+        for t in l.threads { app.feed.threads.insert(t.id.clone(), t.clone()) }
+        // Read while nobody listened.
+        for old in before { if old.unread > 0 && app.feed.threads.get_cloned(old.id) is .Some(now) { look(mut app, old, now) } }
+        app.feed.asks = l.asks.clone()
+        app.feed.quiet = l.quiet.clone()
+        // One that ended while nobody listened is still told by its event, so what is known of it stays.
+        for r in l.runs { if !app.feed.runs.contains(r.id) { app.feed.runs.insert(r.id.clone(), r.clone()) } }
+    } else {
+        helm.log.warn(app.config, "app", "helmd didn't give its lists", "")
+        app.after(std.num.min(RETRY_MS << std.num.min(app.feed.misses, 10), LONGEST_RETRY_MS), "feed", "load", "")
+        app.feed.misses += 1
+    }
+    for e in waited { event(mut app, e) }
+    changed(mut app)
+}
+
+// --- Events -------------------------------------------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct Message { id: str = "", @std.Json(rename: "threadId") thread: str = "", @std.Json(rename: "authorType") author: str = "", @std.Json(rename: "runId") run: str = "" }
+
+/// What an event carries. Which it is depends on its type.
+@derive(std.Json)
+priv struct Event {
+    @std.Json(rename: "type") kind: str = ""
+    thread: Thread = Thread {}
+    message: Message = Message {}
+    run: Run = Run {}
+    request: Ask = Ask {}
+    config: Quiet = Quiet {}
+}
+
+fn event(mut app: helm.App, json: str) needs { helm.Quick } {
+    let c = std.json.Cursor.new(json)
+    // Not ours to read: `updates` knows their form.
+    for (kind, field, to) in [("system.update.status", "status", "status"), ("system.update.client_command", "command", "command")] {
+        if (c.str_or("type", "") ?? "") == kind {
+            if (try c.field(field)) is .Ok(part) { app.tell("updates", to, helm.helmd.raw(part)) }
+            return
+        }
+    }
+    let e = std.json.decode<Event>(json) catch { std.json.Bad { .. } => { helm.log.warn(app.config, "app", "an event of helmd's that can't be read", "{\"kind\":${helm.quote(c.str_or("type", "") ?? "")}}"); return } }
+    match e.kind {
+        "thread.created" | "thread.updated" => {
+            if app.feed.threads.get_cloned(e.thread.id) is .Some(old) && old.unread > 0 { look(mut app, old, e.thread) }
+            app.feed.threads.insert(e.thread.id.clone(), e.thread.clone())
+        }
+        "message.created" => message(mut app, e.message)
+        "run.started" | "run.updated" => keep(mut app, e.run)
+        "run.finished" => { let about = ended(mut app, e.run); keep(mut app, e.run); if about is .Some(n) { send(mut app, n) } }
+        "secret_request.created" | "secret_request.resolved" => {
+            app.feed.asks.retain { a => a.id != e.request.id }
+            if e.request.status == "pending" { app.feed.asks.push(e.request.clone()) }
+        }
+        "quiet_time.changed" => app.feed.quiet = e.config.clone()
+        _ => {}
+    }
+}
+
+priv fn keep(mut app: helm.App, r: Run) {
+    if app.feed.runs.len() >= MOST_RUNS {
+        let all = std.mem.take(mut app.feed.runs)
+        app.feed.runs = (move all).filter { _, run => !run.is_over() }
+    }
+    app.feed.runs.insert(r.id.clone(), r.clone())
+}
+
+/// Chats whose news was read, here or on another computer, need no notification any more.
+priv fn look(mut app: helm.App, was: Thread, now: Thread) needs { helm.Quick } {
+    if was.unread == 0 || (now.unread > 0 && now.status == "active") { return }
+    app.feed.read.insert(now.id.clone(), app.now)
+    helm.notices.read(app, now.id)
+}
+
+// --- Notifications ------------------------------------------------------------------------------------------------------
+
+/// `reply`: an answer, which needs no notification when it is being read.
+priv struct Due { text: str, chat: str, reply: bool }
+
+/// What a run that has ended is worth. Said once, in the chat that asked, and never about what Helm does by itself.
+priv fn ended(mut app: helm.App, r: Run) -> Option<Due> needs { helm.Quick } {
+    let before = app.feed.runs.get_cloned(r.id)
+    if before is .Some(b) && b.is_over() { return .None }
+    let thread = app.feed.threads.get_cloned(r.thread)
+    if !r.trigger.is_empty() || r.status == "cancelled" { return .None }
+    if thread is .Some(t) && t.handoff.is_some() { return .None }
+    if r.status == "failed" {
+        let why = r.error.trim()
+        let text = "Agent run failed: ${if why.is_empty() { "unknown error" } else { helm.cut(why, 200) }}"
+        return .Some(Due { text, chat: if thread is .Some(t) { t.id.clone() } else { "" }, reply: false })
+    }
+    let .Some(t) = thread else { return .None }
+    if before.is_none() || r.status != "completed" { return .None }
+    // Its work was handed on, and the answer comes later.
+    for id in app.feed.threads.keys_view() { if app.feed.threads.get_view(id) is .Some(one) && one.handoff is .Some(h) && h.origin == r.id { return .None } }
+    done(app, t, r)
+}
+
+priv fn done(app: helm.App, t: Thread, r: Run) -> Option<Due> needs { helm.Quick } {
+    if !r.trigger.is_empty() || (app.feed.writers.get_cloned(t.id) ?? "") != "owner" || is_quiet(app.feed.quiet) { return .None }
+    let title = if t.title.is_empty() { "Chat" } else { t.title }
+    .Some(Due { text: if t.kind == "role_main" { "Your reply is ready in Chat" } else { "Reply ready · $title" }, chat: t.id.clone(), reply: true })
+}
+
+/// A zone macOS doesn't know means no notification, as an error does.
+priv fn is_quiet(q: Quiet) -> bool needs { helm.Mac } { if !q.enabled { false } else { let hour = helm.Mac.hour(q.zone); hour < 0 || falls_in(q.start, q.end, hour) } }
+/// From `start` up to `end`, which may be on the next day.
+pub fn falls_in(start: i32, end: i32, hour: i32) -> bool { if start < end { hour >= start && hour < end } else { hour >= start || hour < end } }
+
+priv fn message(mut app: helm.App, m: Message) needs { helm.Quick } {
+    // The answer of handed-on work, in the chat that it came from.
+    let run = app.feed.runs.get_cloned(m.run)
+    let source: Option<Thread> = if run is .Some(r) { app.feed.threads.get_cloned(r.thread) } else { .None }
+    if run is .Some(r) && source is .Some(s) && s.handoff is .Some(h) && s.parent == m.thread && app.feed.threads.contains(m.thread) && !app.feed.seen.contains(m.id) {
+        app.feed.seen.push(m.id.clone())
+        if app.feed.seen.len() > 200 { let _ = app.feed.seen.remove(0) catch { NotFound {} => "" } }
+        let a = Answer { origin: h.origin.clone(), parent: m.thread.clone(), failed: r.status == "failed" }
+        if app.feed.runs.contains(h.origin) { answered(mut app, a) } else { app.work("feed", "origin", h.origin); app.feed.answers.push(a) }
+    }
+    if m.author != "agent" { app.feed.writers.insert(m.thread.clone(), m.author.clone()) }
+}
+
+/// The run that handed it on was from before this app was started.
+priv fn origin(mut app: helm.App, json: str) needs { helm.Quick } {
+    let run = try { std.json.Cursor.new(json).field("run")?.decode<Run>()? } catch { std.json.Bad { .. } => Run {} }
+    if !run.id.is_empty() { keep(mut app, run) }
+    for a in std.mem.take(mut app.feed.answers) { if app.feed.runs.contains(a.origin) { answered(mut app, a) } else if run.id.is_empty() { continue } else { app.feed.answers.push(a.clone()) } }
+}
+
+priv fn answered(mut app: helm.App, a: Answer) needs { helm.Quick } {
+    let (.Some(r), .Some(t)) = (app.feed.runs.get_cloned(a.origin), app.feed.threads.get_cloned(a.parent)) else { return }
+    if !r.trigger.is_empty() { return }
+    if a.failed { send(mut app, Due { text: "Background work needs attention in Chat", chat: t.id.clone(), reply: false }); return }
+    if done(app, t, r) is .Some(n) { send(mut app, n) }
+}
+
+@derive(std.Json) priv struct Waits { text: str = "", since: u64 = 0 }
+
+priv fn send(mut app: helm.App, n: Due) needs { helm.Quick } {
+    if !n.reply { helm.notices.show(mut app, helm.notices.Notice { text: n.text.clone(), chat: n.chat.clone() }); return }
+    // A chat on screen marks its news as read at once.
+    let since = if app.now > READ_BEFORE_MS { app.now - READ_BEFORE_MS } else { 0 }
+    app.after(READ_WAIT_MS, "feed", "reply ${n.chat}", std.json.encode(Waits { text: n.text.clone(), since }))
+}
+
+priv fn say_reply(mut app: helm.App, chat: str, json: str) needs { helm.Quick } {
+    let w: Waits = std.json.decode<Waits>(json) ?? Waits {}
+    let has_new = if app.feed.threads.get_view(chat) is .Some(t) { t.unread > 0 } else { false }
+    let read = !has_new && app.feed.read.get_cloned(chat) is .Some(at) && at >= w.since
+    helm.notices.show(mut app, helm.notices.Notice { text: w.text.clone(), chat: chat.clone(), read })
+}
+
+// --- The menu -----------------------------------------------------------------------------------------------------------
+
+/// A new one counts after a moment, in case its chat is on screen and says it was read. What is gone goes at once.
+priv fn changed(mut app: helm.App) {
+    let now = news(app.feed)
+    if now == app.feed.next { return }
+    let more = now.len() > app.feed.shown.len()
+    app.feed.next = now
+    if more { app.after(READ_WAIT_MS, "feed", "shown", "") } else { app.cancel("feed", "shown"); app.tell("feed", "shown", "") }
+}
+
+/// The chat a question shows in: the one it was asked in, the one that handed the work on, or the one of its task.
+priv fn asked_in(s: State, a: Ask) -> Option<Thread> {
+    if s.threads.get_cloned(a.thread) is .Some(t) {
+        let chat: Option<Thread> = if t.handoff.is_some() && !t.parent.is_empty() { s.threads.get_cloned(t.parent) } else { .Some(t) }
+        if chat is .Some(c) && c.is_listed() { return .Some(c) }
+    }
+    if a.task.is_empty() { return .None }
+    for id in s.threads.keys_view() { if s.threads.get_view(id) is .Some(t) && t.task == a.task && t.is_listed() { return .Some(t.to_owned()) } }
+    .None
+}
+
+/// What the number counts, each chat once: those that wait for the person, then those with something new, newest first.
+pub fn news(s: State) -> Vec<News> {
+    let (waiting, fresh): (Vec<Thread>, Vec<Thread>) = ([], [])
+    let loose: Vec<News> = []
+    for a in s.asks {
+        if a.status != "pending" { continue }
+        if asked_in(s, a) is .Some(t) { if !waiting.any({ w => w.id == t.id }) { waiting.push(t) } } else { loose.push(News { waits: true, title: a.title.clone() }) }
+    }
+    for id in s.threads.keys_view() {
+        if s.threads.get_view(id) is .Some(t) && t.unread > 0 && t.is_listed() && !waiting.any({ w => w.id == t.id }) { fresh.push(t.to_owned()) }
+    }
+    let out = lines(true, waiting)
+    for l in loose { out.push(l.clone()) }
+    for l in lines(false, fresh) { out.push(l.clone()) }
+    out
+}
+priv fn lines(waits: bool, threads: [Thread]) -> Vec<News> {
+    let all = threads.to_vec()
+    all.sort_by({ a, b => if a.updated != b.updated { b.updated.cmp(a.updated) } else { b.id.cmp(a.id) } })
+    all.map { t => News { waits, chat: t.id.clone(), title: if t.title.is_empty() { "Chat" } else { t.title.clone() } } }
+}
+
+/// Whether it is a chat and not work that was handed on. One that isn't known counts as one.
+pub fn is_chat(s: State, id: str) -> bool { if s.threads.get_view(id) is .Some(t) { t.is_chat() } else { true } }
+
+/// Without helmd nothing is known, and the menu says why.
+priv fn listed(app: helm.App) -> Vec<News> { if app.engine.facts.phase == .Failed { [] } else { app.feed.shown.clone() } }
+priv fn unread(app: helm.App) -> Vec<str> { let out: Vec<str> = []; for n in app.feed.shown { if !n.waits && !n.chat.is_empty() { out.push(n.chat.clone()) } }; out }
 
 /// How many chats have something new, or wait for the person.
-pub fn count(_app: helm.App) -> u64 { 0 }
+pub fn count(app: helm.App) -> u64 { listed(app).len() }
+
+priv const MOST: u64 = 8
+priv const TITLE: u64 = 44
 /// Those chats by name, then Show All Chats and Mark All as Read, and a line between.
-pub fn menu(_app: helm.App) -> Vec<helm.Item> { [] }
+pub fn menu(app: helm.App) -> Vec<helm.Item> {
+    let all = listed(app)
+    let out: Vec<helm.Item> = []
+    if all.len() == 0 { return out }
+    for (waits, heading) in [(true, "Waiting for You"), (false, "New")] {
+        let first = true
+        let n = 0u64
+        for one in all {
+            n += 1
+            if n > MOST { break }
+            if one.waits != waits { continue }
+            if first { out.push(helm.Item.read(heading)); first = false }
+            let title = helm.cut(std.text.join(words(one.title), " "), TITLE)
+            out.push(helm.Item.press("feed", if one.chat.is_empty() { "secrets" } else { one.chat }, if title.is_empty() { "Chat" } else { title }))
+        }
+    }
+    out.push(helm.Item.gap())
+    let some = all.any({ n => !n.waits })
+    if all.len() > MOST { out.push(helm.Item.press("feed", "all", "Show All Chats")) }
+    if some { out.push(helm.Item.press("feed", "read", "Mark All as Read")) }
+    if all.len() > MOST || some { out.push(helm.Item.gap()) }
+    out
+}
+
+/// The words of a text, whatever is between them.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}

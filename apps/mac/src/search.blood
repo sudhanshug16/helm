@@ -1,14 +1,228 @@
-/// The search panel, Cmd+P in Ardia (`electron/search-panel.ts`).
+/// The search panel, Cmd+P in Ardia (`electron/search-panel.ts`, `SearchPanel.tsx`). Helm's plugin there has the key, and hands
+/// over the open tabs with the call that opens the panel.
 ///
-/// Not built yet: README.md lists what it owes.
+/// The browser's tabs and bookmarks are only for the one time the panel is open. They are never logged or written down, and there
+/// is nothing here to ask for them with. `search_list.blood` has the rules, `search_source.blood` Helm's own things.
 namespace helm.search
 
-pub struct State {}
+pub shareable extern service Native {
+    /// `View` below. Closed: the panel goes, and the keyboard is where it was.
+    fn show(json: [u8]) = "helm_search_show"
+    /// The part of a display without menu bar and Dock, as `Area`: of the one most of `frame` is on, or the one with the pointer.
+    fn area(frame: [u8], mut out: [u8]) -> i64 = "helm_search_area"
+}
+
+pub struct State {
+    /// Helm's own things, kept for the next time.
+    priv lists: Lists = Lists {}
+    priv open: bool = false
+    /// Everything there is, while the panel is open.
+    priv items: Vec<Item> = []
+    priv tabs: Vec<Tab> = []
+    priv bookmarks: Vec<Bookmark> = []
+    priv visits: Vec<Visit> = []
+    priv typed: str = ""
+    priv found: Vec<Item> = []
+    /// What is shown, and the row the arrows went to. Without one it is the first, whatever comes in later.
+    priv sections: Vec<Section> = []
+    priv picked: str = ""
+    priv dark: bool = false
+    priv x: i64 = 0
+    priv y: i64 = 0
+}
 pub fn State.new() -> State { State {} }
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+/// The plugin gives up after 1.5 seconds and prints: a panel must not come over that after all.
+priv const LATE_MS: u64 = 1_400
+/// helmd searches inside chats, so it is asked once the person pauses.
+priv const PAUSE_MS: u64 = 90
+pub const WIDTH: i64 = 640
+pub const HEIGHT: i64 = 480
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        // Ahead of the first press, when helmd is over its start.
+        "link" => if msg.data == "up" { app.after(2_000, "search", "ahead", "") }
+        "ahead" => app.work_long("search", "lists", "")
+        "lists" => {
+            app.search.lists.update(std.json.decode<Lists>(msg.data) ?? Lists {})
+            if app.search.open { gather(mut app); draw(mut app) }
+        }
+        "went" => if msg.data != "yes" { helm.log.warn(app.config, "app", "what was chosen in search is gone", "") }
+        "project" => if msg.data.is_empty() { helm.log.warn(app.config, "app", "a project's chat could not be opened", "") } else { helm.ardia.open_chat(mut app, msg.data) }
+        "ending" => close(mut app)
+        _ if !app.search.open => {}
+
+        "typed" => {
+            app.search.typed = helm.cut(msg.data, 200)
+            app.search.picked = ""
+            if app.search.typed.trim().len() >= 2 { app.after(PAUSE_MS, "search", "ask", "") } else { app.cancel("search", "ask") }
+            draw(mut app)
+        }
+        "ask" => app.work("search", "find", app.search.typed.trim())
+        "find" => {
+            let f: Found = std.json.decode<Found>(msg.data) ?? Found {}
+            if f.typed != app.search.typed.trim() { return }
+            let state = app.feed
+            app.search.found = f.items({ id => helm.feed.is_chat(state, id) })
+            draw(mut app)
+        }
+        "move" => step(mut app, msg.data == "down")
+        "over" => if find(app.search, msg.data).is_some() && app.search.picked != msg.data { app.search.picked = msg.data.clone(); draw(mut app) }
+        "close" => close(mut app)
+        "enter" => { let key = app.search.at(); choose(mut app, key) }
+        "press" => choose(mut app, msg.data)
+        _ => {}
+    }
+}
 
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
-pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    match job.kind {
+        "lists" => std.json.encode(ask_lists(config))
+        "find" => std.json.encode(ask_found(config, job.data))
+        "project" => {
+            let .Ok(got) = helm.helmd.rpc(config, "projects.thread", "{\"projectId\":${helm.quote(job.data)}}", 10_000) else { return "" }
+            try { std.json.Cursor.new(got).field("thread")?.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+        }
+        _ => ""
+    }
+}
 
-pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+@derive(std.Json)
+priv struct Opening { sent: f64 = 0.0, frame: Option<Vec<f64>> = .None, dark: bool = false, tabs: Vec<Tab> = [] }
+@derive(std.Json)
+priv struct More { bookmarks: Vec<Bookmark> = [], visits: Vec<Visit> = [] }
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    match call.method {
+        // The second press closes it.
+        "search.open" => {
+            let o = std.json.decode<Opening>(call.params) catch { std.json.Bad { .. } => return .No("Helm can't read what to search.") }
+            if is_late(time(o.sent), wall()) { return .Now("{\"open\":false}") }
+            if app.search.open { close(mut app); return .Now("{\"open\":false}") }
+            open(mut app, move o)
+            .Now("{\"open\":true}")
+        }
+        // What the browser takes a moment to read. Dropped when the panel was closed in the meantime.
+        _ => {
+            if app.search.open {
+                let m: More = std.json.decode<More>(call.params) ?? More {}
+                app.search.bookmarks = m.bookmarks.clone()
+                app.search.visits = m.visits.clone()
+                gather(mut app)
+                draw(mut app)
+            }
+            .Now("{\"ok\":true}")
+        }
+    }
+}
+priv fn wall() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+pub fn is_late(sent: u64, now: u64) -> bool { now > sent && now - sent > LATE_MS }
+
+priv fn open(mut app: helm.App, move o: Opening) needs { helm.Quick } {
+    app.search.open = true
+    app.search.dark = o.dark
+    app.search.tabs = o.tabs.clone()
+    let frame: Option<Area> = if o.frame is .Some(f) && f.len() == 4 { .Some(Area { x: whole(f[0]), y: whole(f[1]), w: whole(f[2]), h: whole(f[3]) }) } else { .None }
+    let room: Vec<u8> = Vec.filled(400, 0)
+    let n = Native.area(if frame is .Some(f) { std.json.encode(f) } else { "" }, mut room)
+    let area: Area = if n > 0 && n <= 400 { std.json.decode<Area>(std.text.from_utf8_lossy(room[0..n.to_u64()])) ?? Area {} } else { Area {} }
+    let (x, y) = place_over(frame ?? area, area)
+    app.search.x = x
+    app.search.y = y
+    gather(mut app)
+    draw(mut app)
+    app.work_long("search", "lists", "")
+}
+
+/// Everything of the browser's is forgotten here.
+priv fn close(mut app: helm.App) needs { helm.Quick } {
+    if !app.search.open { return }
+    app.cancel("search", "ask")
+    app.search = State { lists: std.mem.replace(mut app.search.lists, Lists {}) }
+    draw(mut app)
+}
+
+priv fn gather(mut app: helm.App) { app.search.items = merge(app.config.page(), app.search.lists.items(), app.search.tabs, app.search.bookmarks, app.search.visits) }
+
+priv fn choose(mut app: helm.App, key: str) needs { helm.Quick } {
+    let .Some(target) = find(app.search, key) else { return }
+    // First, so the keyboard is back in the browser when it goes to the tab.
+    close(mut app)
+    match target {
+        // The plugin opens a bookmark too: given to Ardia from outside, an address gets a small window of its own.
+        .Tab(id) => helm.link.show(mut app, .Tab(id.clone()), "search", "went")
+        .Chat(id) => helm.ardia.open_chat(mut app, id)
+        .Page(section, hash) => helm.ardia.open_page(mut app, section, hash)
+        // helmd makes its chat when there is none yet.
+        .Project(id) => app.work("search", "project", id)
+        .Ask => app.tell("point", "start", "")
+        .Record => app.tell("clips", "menu", "record")
+    }
+}
+
+// --- The rows -----------------------------------------------------------------------------------------------------------
+
+priv fn find(s: State, key: str) -> Option<Target> {
+    for part in s.sections { for i in part.items { if i.key == key { return .Some(i.target.clone()) } } }
+    .None
+}
+priv fn State.keys(s: State) -> Vec<str> { let out: Vec<str> = []; for part in s.sections { for i in part.items { out.push(i.key.clone()) } }; out }
+/// The row that Return chooses.
+fn State.at(s: State) -> str { let keys = s.keys(); if keys.contains(s.picked) { s.picked.clone() } else if keys.is_empty() { "" } else { keys[0].clone() } }
+
+priv fn step(mut app: helm.App, down: bool) needs { helm.Quick } {
+    let keys = app.search.keys()
+    if keys.is_empty() { return }
+    let at = keys.find_index({ k => k == app.search.at() }) ?? 0
+    app.search.picked = keys[(if down { at + 1 } else { at + keys.len() - 1 }) % keys.len()].clone()
+    draw(mut app)
+}
+
+@derive(std.Json) priv struct Row { key: str, title: str, detail: str, icon: str }
+@derive(std.Json) priv struct Rows { title: str, rows: Vec<Row> }
+/// What the panel looks like. `x` and `y`: its top left corner, from that of the first display.
+@derive(std.Json)
+priv struct View { open: bool, dark: bool, x: i64, y: i64, w: i64, h: i64, at: str, note: str, sections: Vec<Rows> }
+
+priv fn draw(mut app: helm.App) needs { helm.Quick } {
+    if app.search.open { app.search.sections = sections(app.search.items, app.search.typed, app.search.found, wall()) }
+    let json = std.json.encode(app.search.view())
+    // So that a test can read what a test build shows.
+    if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.write_text("${app.config.own}/search.json", json) }
+    Native.show(json)
+}
+
+fn State.view(s: State) -> View {
+    let out = View { open: s.open, dark: s.dark, x: s.x, y: s.y, w: WIDTH, h: HEIGHT, at: s.at(), note: if s.sections.is_empty() && !s.typed.trim().is_empty() { "Nothing found" } else { "" }, sections: [] }
+    for part in s.sections { out.sections.push(Rows { title: part.title.clone(), rows: part.items.map({ i => Row { key: i.key.clone(), title: i.title.clone(), detail: i.detail.clone(), icon: icon(i) } }) }) }
+    out
+}
+
+/// Apple's names for the pictures.
+priv fn icon(i: Item) -> str {
+    match i.key {
+        "place:new-chat" => return "square.and.pencil", "place:chats" => return "clock", "place:board" => return "rectangle.split.3x1", "place:apps" => return "square.grid.2x2"
+        "place:automations" => return "bolt", "place:clips" | "action:record" => return "video", "place:memory" => return "brain"
+        _ => {}
+    }
+    if i.key.starts_with("settings:") || i.key == "place:settings" { return "gearshape" }
+    match i.group {
+        .Tabs => "globe", .Chats => "message", .Work => "rectangle.split.3x1", .Projects => "folder", .Apps => "square.grid.2x2", .Automations => "bolt"
+        .Clips => "video", .Memory => "brain", .Bookmarks => "bookmark", .Helm => "viewfinder"
+    }
+}
+
+// --- Where it goes ------------------------------------------------------------------------------------------------------
+
+/// Measured from the top left corner of the first display, as the browser does.
+@derive(std.Json, Copy, Eq)
+pub struct Area { pub x: i64 = 0, pub y: i64 = 0, pub w: i64 = 0, pub h: i64 = 0 }
+priv fn whole(v: f64) -> i64 { if v > -1_000_000.0 && v < 1_000_000.0 { v.to_i64() } else { 0 } }
+
+/// Over the upper half of the browser window, inside the display that is on.
+pub fn place_over(frame: Area, area: Area) -> (i64, i64) {
+    (inside(frame.x + (frame.w - WIDTH) / 2, area.x, area.w, WIDTH), inside(frame.y + frame.h * 14 / 100, area.y, area.h, HEIGHT))
+}
+priv fn inside(at: i64, from: i64, size: i64, own: i64) -> i64 { std.num.max(from, std.num.min(at, from + size - own)) }

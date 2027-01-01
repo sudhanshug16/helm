@@ -1,0 +1,235 @@
+/// The app's two WebSockets to its helmd: the link (`helm.link`) and the events (`helm.feed`). Each has a thread of its own, and
+/// signs in again and again for as long as the app runs.
+namespace helm.socket
+
+@derive(Copy, Eq)
+pub enum Which {
+    /// `/ws/desktop`: helmd lets one app in at a time. The core hears `up`, `down` and `frame`.
+    Link
+    /// `/ws/events`: what happens in helmd. The core hears `up` with helmd's id, `down` and `event`.
+    Feed
+}
+pub fn Which.name(w: Which) -> str { match w { .Link => "link", .Feed => "feed" } }
+
+pub enum Out {
+    Text(str)
+    /// helmd is there: try now, without the wait.
+    Dial
+    Stop
+}
+
+/// What the thread is made of. The poller comes from outside because the core wakes it.
+pub linear struct Wire {
+    pub which: Which
+    pub config: helm.Config
+    pub out: std.sync.Receiver<Out>
+    pub poller: std.sys.Poller
+}
+
+pub fn Wire.new(which: Which, config: helm.Config, move out: std.sync.Receiver<Out>, move poller: std.sys.Poller) -> Wire {
+    Wire { which, config: config.clone(), out: move out, poller: move poller }
+}
+
+priv const FIRST_WAIT_MS: u64 = 1_000
+priv const LONGEST_WAIT_MS: u64 = 15_000
+/// A search over 3,000 tabs is the largest thing that comes.
+priv const LARGEST: u64 = 67_108_864
+/// helmd says something on the events every 25 seconds.
+priv const QUIET_NS: u64 = 60_000_000_000
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+
+layer helm.socket.Needs = { helm.helmd.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, helm.Core, http.Client }
+
+/// Where the events go on after a connection that broke. helmd keeps the last few thousand, and numbers them from one again
+/// when it starts, under another `stream`.
+priv struct Place { stream: str = "", seq: Option<u64> = .None }
+
+/// Each try comes after a longer wait.
+pub fn run(move w: Wire) needs { helm.socket.Needs } {
+    let Wire { which, config, out, poller } = move w
+    let wait = FIRST_WAIT_MS
+    let place = Place {}
+    loop {
+        let token = helm.helmd.token(config)
+        if !token.is_empty() {
+            let was_in = false
+            let stop = talk(which, config, token, out, mut poller, mut place, mut was_in)
+            helm.Core.post(which.name(), "down", "")
+            if stop { break }
+            if was_in { wait = FIRST_WAIT_MS }
+        }
+        match rest(out, mut poller, wait) {
+            .Over => break
+            .Now => wait = FIRST_WAIT_MS
+            .Later => wait = std.num.min(wait * 2, LONGEST_WAIT_MS)
+        }
+    }
+    out.release()
+    let _: Option<()> = try std.sys.Poll.close(mut poller)
+}
+
+@derive(Copy) priv enum Rested { Later, Now, Over }
+
+/// Whatever was meant for a socket that is gone goes with it.
+priv fn rest(out: std.sync.Receiver<Out>, mut poller: std.sys.Poller, ms: u64) -> Rested needs { std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        loop { match out.try_recv() { .Ok(.Stop) | .Err(.Closed) => return .Over, .Ok(.Dial) => return .Now, .Ok(.Text(_)) => {}, .Err(.Empty) => break } }
+        let now = std.sys.Clock.now()
+        if now >= until { return .Later }
+        let _: Option<u64> = try std.sys.Poll.wait(mut poller, mut events, .Some(until - now))
+    }
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } {
+    let r = std.sys.Random.bytes(4) catch { _ => [] }
+    if r.len() < 4 { return [0, 0, 0, 0] }
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// The address and what goes with it. helmd has to know who listens to its events, to reach this app with an update.
+priv fn door(which: Which, config: helm.Config, token: str) -> Option<(str, Vec<(str, str)>)> needs { http.Client } {
+    if which == .Link { return .Some(("/ws/desktop", [])) }
+    let health = helm.helmd.send(config.port, "/health", "", "", 2_000) catch { _ => return .None }
+    let pod = std.json.Cursor.new(health.body).str_or("podId", "") ?? ""
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer $token")]
+    .Some(("/ws/events?${helm.updates.registration(config, pod)}", headers))
+}
+
+/// One connection, from the call to its end. True when the app ends.
+priv fn talk(which: Which, config: helm.Config, token: str, out: std.sync.Receiver<Out>, mut poller: std.sys.Poller, mut place: Place, mut was_in: bool) -> bool needs { helm.socket.Needs } {
+    let .Some((path, headers)) = door(which, config, token) else { return false }
+    let soon: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 2, nsec: 0 })
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(config.port), soon) catch { std.sys.IoError { .. } => return false }
+    defer close(move fd)
+    let nonce: [u8; 16] = [0; 16]
+    let r = std.sys.Random.bytes(16) catch { _ => return false }
+    for i in 0..16 { nonce[i] = r[i] }
+    let limits = http.WsClientConfig { max_frame_bytes: LARGEST, max_message_bytes: LARGEST }
+    let ws = http.WsClient.connect("127.0.0.1:${config.port}", path, nonce, headers, .None, limits) catch { _ => return false }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+    } catch { std.sys.IoError { .. } => return false }
+    let stop = turn(which, config, token, out, mut poller, fd, mut ws, mut place, mut was_in)
+    let _: Option<()> = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    stop
+}
+
+priv fn close(move fd: std.os.Fd) needs { std.sys.Net } { let _: Option<()> = try std.sys.Net.close(move fd) }
+
+priv fn turn(which: Which, config: helm.Config, token: str, out: std.sync.Receiver<Out>, mut poller: std.sys.Poller, fd: std.os.Fd, mut ws: http.WsClient, mut place: Place, mut was_in: bool) -> bool needs { helm.socket.Needs } {
+    let events: Vec<std.sys.PollEvent> = []
+    let got = std.bytes.Bytes.new()
+    let news: Vec<http.WsEvent> = []
+    loop {
+        // What the core wants to say, once helmd listens.
+        if was_in {
+            loop {
+                match out.try_recv() {
+                    .Ok(.Text(text)) => { let _: Option<()> = try ws.send_text(text, mask()) }
+                    .Ok(.Dial) => {}
+                    .Ok(.Stop) | .Err(.Closed) => return true
+                    .Err(.Empty) => break
+                }
+            }
+        }
+        if !flush(mut ws, fd) { return false }
+        let patient = was_in && which == .Link
+        // A full socket is tried again soon; that only happens with an answer of megabytes.
+        let wait: Option<u64> = if ws.has_tx() { .Some(10_000_000) } else if patient { .None } else if was_in { .Some(QUIET_NS) } else { .Some(5_000_000_000) }
+        let n = std.sys.Poll.wait(mut poller, mut events, wait) catch { std.sys.IoError { .. } => return false }
+        // helmd took the call and said nothing.
+        if n == 0 && !patient && !ws.has_tx() { return false }
+        loop {
+            got.clear()
+            let n = std.sys.Net.recv_upto(fd, mut got, 65_536) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break
+                std.sys.IoError { .. } => return false
+            }
+            if n == 0 { return false }
+            let whole: Option<()> = try ws.receive(got.view_of(), mut news)
+            while ws.has_pending_reply() { let _ = ws.encode_next_reply(mask()) }
+            for e in news {
+                match e {
+                    .Opened { .. } => if which == .Link {
+                        let hello = "{\"type\":\"hello\",\"token\":${helm.quote(token)},\"version\":${helm.quote(config.version)},\"platform\":\"darwin\"}"
+                        let _: Option<()> = try ws.send_text(hello, mask())
+                    }
+                    .Message(.Text(text)) => match which {
+                        .Link => if !was_in && is_ready(text) { was_in = true; helm.Core.post("link", "up", "") } else { helm.Core.post("link", "frame", text) }
+                        .Feed => match hear(mut place, text) {
+                            .Hello(pod) => if !was_in {
+                                was_in = true
+                                let _: Option<()> = try ws.send_text(subscribe(place.seq), mask())
+                                helm.Core.post("feed", "up", pod)
+                            }
+                            .Event(json) => helm.Core.post("feed", "event", json)
+                            .Nothing => {}
+                        }
+                    }
+                    .Closed(_) => return false
+                    _ => {}
+                }
+            }
+            news.clear()
+            if whole.is_none() { return false }
+        }
+    }
+}
+
+priv fn is_ready(text: str) -> bool { (std.json.Cursor.new(text).str_or("type", "") ?? "") == "ready" }
+
+/// What helmd sends to everyone who listens, by what `helm.feed` makes of it. Only these: an answer as it is written comes in
+/// hundreds of pieces.
+pub const EVENTS: [str; 11] = [
+    "thread.created", "thread.updated", "message.created", "run.started", "run.updated", "run.finished", "secret_request.created"
+    "secret_request.resolved", "quiet_time.changed", "system.update.status", "system.update.client_command"
+]
+pub fn subscribe(seq: Option<u64>) -> str {
+    let topics = std.json.encode(EVENTS.to_vec())
+    let since = if seq is .Some(n) { ",\"sinceSeq\":$n" } else { "" }
+    "{\"kind\":\"subscribe\",\"topics\":$topics$since}"
+}
+
+pub enum Heard { Nothing, Hello(str), Event(str) }
+
+/// A frame of the events. One that was heard before the connection broke comes only once.
+pub fn hear(mut place: Place, text: str) -> Heard {
+    let c = std.json.Cursor.new(text)
+    try {
+        match c.str_or("kind", "")? {
+            "hello" => {
+                let stream = c.str_or("streamId", "")?
+                if stream != place.stream { place.seq = .None }
+                place.stream = stream
+                .Hello(c.str_or("podId", "")?)
+            }
+            "event" => {
+                let seq = c.u64_or("seq", 0)?
+                let event = c.field("event")?
+                if event.str_or("type", "")? == "heartbeat" { return .Nothing }
+                if place.seq is .Some(last) && seq <= last { return .Nothing }
+                place.seq = .Some(seq)
+                .Event(helm.helmd.raw(event))
+            }
+            _ => .Nothing
+        }
+    } catch { std.json.Bad { .. } => .Nothing }
+}
+
+/// Sends what fits. False when helmd is gone.
+priv fn flush(mut ws: http.WsClient, fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    while ws.has_tx() {
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(ws.tx_view())
+        let n = std.sys.Net.send_from(fd, all, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return true }
+        ws.consume_tx(n)
+    }
+    true
+}

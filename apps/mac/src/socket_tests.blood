@@ -1,0 +1,16 @@
+namespace helm.socket
+
+test "after a connection that broke the events go on where they ended, unless helmd started again" {
+    let place = Place {}
+    assert hear(mut place, "{\"kind\":\"hello\",\"podId\":\"pod_1\",\"streamId\":\"s1\",\"seq\":9}") is .Hello(p) && p == "pod_1"
+    assert !subscribe(place.seq).contains("sinceSeq")
+    assert hear(mut place, "{\"kind\":\"event\",\"seq\":10,\"event\":{\"type\":\"thread.updated\",\"a\":1}}") is .Event(e) && e == "{\"type\":\"thread.updated\",\"a\":1}"
+    assert hear(mut place, "{\"kind\":\"event\",\"seq\":10,\"event\":{\"type\":\"thread.updated\"}}") is .Nothing
+    assert hear(mut place, "{\"kind\":\"event\",\"seq\":12,\"event\":{\"type\":\"heartbeat\"}}") is .Nothing
+    let _ = hear(mut place, "{\"kind\":\"hello\",\"streamId\":\"s1\"}")
+    assert subscribe(place.seq).ends_with(",\"sinceSeq\":10}")
+    let _ = hear(mut place, "{\"kind\":\"hello\",\"streamId\":\"s2\"}")
+    assert !subscribe(place.seq).contains("sinceSeq")
+    assert hear(mut place, "{\"kind\":\"event\",\"seq\":1,\"event\":{\"type\":\"thread.updated\"}}") is .Event(_)
+    for odd in ["", "[]", "{\"kind\":\"event\"}", "{\"kind\":5}"] { assert hear(mut place, odd) is .Nothing }
+}

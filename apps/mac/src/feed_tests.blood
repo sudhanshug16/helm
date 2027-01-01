@@ -1,0 +1,171 @@
+namespace helm.feed
+
+priv fn thread(id: str, unread: u64, updated: str) -> Thread { Thread { id: id.clone(), title: id.clone(), kind: "side_chat", unread, updated: updated.clone() } }
+priv fn state(threads: [Thread], asks: [Ask]) -> State {
+    let s = State.new()
+    for t in threads { s.threads.insert(t.id.clone(), t.clone()) }
+    s.asks = asks.to_vec()
+    s
+}
+priv fn seen(all: [News]) -> Vec<str> { all.to_vec().map { n => "${if n.waits { "waits" } else { "new" }} ${n.chat} ${n.title}" } }
+
+test "the number counts chats with something new, not messages or hidden chats, newest first" {
+    let threads = [
+        thread("a", 5, "2026-01-01"), thread("b", 1, "2026-01-03"), thread("read", 0, "2026-01-01")
+        Thread { status: "archived", ..thread("archived", 2, "2026-01-01") }
+        Thread { handoff: .Some(Handoff {}), ..thread("worker", 3, "2026-01-01") }
+        Thread { kind: "system_internal", ..thread("title", 1, "2026-01-01") }
+        Thread { title: "", ..thread("c", 1, "2026-01-02") }
+    ]
+    assert seen(news(state(threads, []))) == ["new b b", "new c Chat", "new a a"]
+    assert news(State.new()).is_empty()
+}
+
+test "a chat that waits for an answer comes first and counts once, however much is asked in it" {
+    let at = "2026-01-01"
+    let threads = [
+        thread("a", 2, at), thread("b", 1, at), Thread { task: "t1", ..thread("work", 0, at) }
+        Thread { handoff: .Some(Handoff {}), parent: "b", ..thread("inner", 0, at) }
+    ]
+    let asks = [
+        Ask { thread: "a" }, Ask { thread: "a" }, Ask { thread: "inner" }, Ask { task: "t1" }, Ask { title: "Hub key" }, Ask { thread: "a", status: "provided" }
+    ]
+    assert seen(news(state(threads, asks))) == ["waits work work", "waits b b", "waits a a", "waits  Hub key"]
+}
+
+test "the menu names eight of them, and has no line that does nothing" {
+    let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test" })
+    assert menu(app).is_empty() && count(app) == 0
+    app.feed.shown = [News { waits: true, title: "A key" }]
+    assert menu(app).map({ i => "${i.label}|${i.id}" }) == ["Waiting for You|", "A key|secrets", "|"]
+    app.feed.shown = []
+    for i in 0..9 { app.feed.shown.push(News { waits: false, chat: "thr_$i", title: "Number\n  $i" }) }
+    let all = menu(app)
+    assert all.len() == 13 && count(app) == 9
+    assert all[1].label == "Number 0" && all[1].id == "thr_0"
+    assert all[10].label == "Show All Chats" && all[11].label == "Mark All as Read" && all[12].label == ""
+    app.engine.facts = helm.engine.Facts { phase: .Failed }
+    assert menu(app).is_empty() && count(app) == 0
+}
+
+test "quiet hours may go past midnight" {
+    assert falls_in(22, 7, 23) && falls_in(22, 7, 3) && !falls_in(22, 7, 7) && !falls_in(22, 7, 12)
+    assert falls_in(9, 17, 9) && !falls_in(9, 17, 17)
+}
+
+/// Hears what was told and what is due within `ms`, as the core does.
+priv fn settle(mut app: helm.App, ms: u64) needs { helm.Quick } {
+    app.now += ms
+    while app.next() is .Some(m) { if m.to == "feed" { hear(mut app, m) } }
+}
+priv fn tell(mut app: helm.App, json: str) needs { helm.Quick } { hear(mut app, helm.Msg { to: "feed", kind: "event", data: json.clone() }) }
+/// What the last notification said, which a test build writes down.
+priv fn said(app: helm.App) -> helm.notices.Notice needs { helm.Quick } {
+    let file = "${app.config.own}/notice.json"
+    let text = std.sys.Fs.read_text(file) catch { _ => return helm.notices.Notice {} }
+    let _: Option<()> = try std.sys.Fs.remove(file)
+    try {
+        let c = std.json.Cursor.new(text)
+        helm.notices.Notice { text: c.str_or("body", "")?, chat: c.field("at")?.str_or("chat", "")?, read: !c.str_or("unless_front", "")?.is_empty() }
+    } catch { std.json.Bad { .. } => helm.notices.Notice {} }
+}
+priv fn with_app(folder: str) -> helm.App {
+    let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", own: folder.clone() })
+    app.now = 100_000
+    app.feed = state([Thread { title: "Trip", ..thread("a", 0, "1") }, Thread { handoff: .Some(Handoff { origin: "r1" }), parent: "a", ..thread("w", 0, "1") }], [])
+    app
+}
+
+test "a reply is said after a moment, once, and a chat that is on screen says it was read" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"m1\",\"threadId\":\"a\",\"authorType\":\"owner\"}}")
+        tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"running\"}}")
+        let over = "{\"type\":\"run.finished\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"completed\"}}"
+        tell(mut app, over)
+        settle(mut app, 1_000)
+        assert said(app).text == ""
+        settle(mut app, 600)
+        let first = said(app)
+        assert first.text == "Reply ready · Trip" && first.chat == "a" && !first.read
+        // helmd says the same again.
+        tell(mut app, over)
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+        // The next one is read at once.
+        for json in [
+            "{\"type\":\"run.updated\",\"run\":{\"id\":\"r3\",\"threadId\":\"a\",\"status\":\"running\"}}"
+            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"kind\":\"side_chat\",\"unreadCount\":1}}"
+            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"kind\":\"side_chat\",\"unreadCount\":0}}"
+            "{\"type\":\"run.finished\",\"run\":{\"id\":\"r3\",\"threadId\":\"a\",\"status\":\"completed\"}}"
+        ] { tell(mut app, json) }
+        assert count(app) == 0
+        settle(mut app, 1_600)
+        assert said(app).read
+    }
+}
+
+test "a failed run is always said; what Helm does by itself, or hands on, isn't" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"x\",\"threadId\":\"a\",\"status\":\"failed\",\"error\":\" no key \"}}")
+        assert said(app).text == "Agent run failed: no key"
+        for run in [
+            "\"id\":\"y\",\"threadId\":\"a\",\"status\":\"failed\",\"triggerEventId\":\"e\"", "\"id\":\"z\",\"threadId\":\"w\",\"status\":\"failed\""
+            "\"id\":\"c\",\"threadId\":\"a\",\"status\":\"cancelled\"", "\"id\":\"u\",\"threadId\":\"a\",\"status\":\"completed\""
+        ] { tell(mut app, "{\"type\":\"run.finished\",\"run\":{$run}}") }
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+        // Its work was handed on: the answer of that is the reply.
+        tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"m1\",\"threadId\":\"a\",\"authorType\":\"owner\"}}")
+        for run in ["\"id\":\"r1\",\"threadId\":\"a\",\"status\":\"running\"", "\"id\":\"r9\",\"threadId\":\"w\",\"status\":\"running\""] { tell(mut app, "{\"type\":\"run.started\",\"run\":{$run}}") }
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"r1\",\"threadId\":\"a\",\"status\":\"completed\"}}")
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+        tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"m2\",\"threadId\":\"a\",\"authorType\":\"agent\",\"runId\":\"r9\"}}")
+        settle(mut app, 2_000)
+        assert said(app).text == "Reply ready · Trip"
+    }
+}
+
+test "nothing is said in quiet hours" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        tell(mut app, "{\"type\":\"quiet_time.changed\",\"config\":{\"enabled\":true,\"startHour\":5,\"endHour\":5,\"timezone\":\"Europe/Paris\"}}")
+        tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"m1\",\"threadId\":\"a\",\"authorType\":\"owner\"}}")
+        for (kind, status) in [("run.started", "running"), ("run.finished", "completed")] { tell(mut app, "{\"type\":\"$kind\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"$status\"}}") }
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+    }
+}
+
+test "what comes while helmd is asked for its lists counts on top of them" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", own: "/nowhere" })
+        hear(mut app, helm.Msg { to: "feed", kind: "up" })
+        tell(mut app, "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Newer\",\"unreadCount\":1}}")
+        assert app.feed.threads.is_empty()
+        hear(mut app, helm.Msg { to: "feed", kind: "lists", data: std.json.encode(Lists { threads: [thread("a", 0, "1"), thread("b", 1, "1")] }) })
+        settle(mut app, 1_600)
+        assert seen(app.feed.shown) == ["new b b", "new a Newer"]
+        // helmd's answer didn't come: what came still counts, and it is asked again.
+        hear(mut app, helm.Msg { to: "feed", kind: "up" })
+        hear(mut app, helm.Msg { to: "feed", kind: "lists" })
+        assert app.idle_ms() == 3_000 && count(app) == 2
+    }
+}
+
+test "an update that helmd tells about goes to the module that knows it" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", own: "/nowhere" })
+        tell(mut app, "{\"type\":\"system.update.client_command\",\"command\":{\"targetVersion\":\"9.0.0\"}}")
+        let .Some(m) = app.next() else { assert false; return }
+        assert m.to == "updates" && m.kind == "command" && m.data == "{\"targetVersion\":\"9.0.0\"}"
+    }
+}

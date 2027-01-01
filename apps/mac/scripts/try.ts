@@ -95,7 +95,18 @@ const { appendFileSync } = require("node:fs");
 const how = process.env.HELM_PRETEND;
 /** What the app said, for a test to read; and what the test wants it to hear, by a POST to /pretend. */
 const heard = (text) => appendFileSync(process.env.HELM_DATA_DIR + "/heard", text + "\\n");
-let link, woke = 0;
+let link, events, seq = 0, woke = 0;
+const chat = (id, title, unreadCount, more) => ({ id, title, kind: "side_chat", status: "active", unreadCount, updatedAt: "2026-12-30T10:0" + unreadCount + ":00.000Z", ...more });
+/** What the lists say when it has news. */
+const lists = {
+  "threads.list": { items: [chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZA", "Trip to Oslo", 0), chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZB", "Taxes & more", 2), chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZC", "Handed on", 1, { handoff: { originRunId: "run_0" }, parentThreadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZB" })] },
+  "secrets.requests.list": { items: [{ id: "s1", title: "A key for the Hub", status: "pending" }] }, "quietTime.get": { config: { enabled: false } }, "runs.list": { items: [] },
+  "tasks.list": { items: [{ id: "tsk_1", key: "HLM-7", title: "Book the harbour hotel", status: "working", labels: ["travel"], updatedAt: "2026-12-30T10:00:00.000Z" }] },
+  "projects.list": { projects: [{ id: "prj_01JZZZZZZZZZZZZZZZZZZZZZZD", name: "Norway", description: "Two weeks in June" }] }, "memory.matters.list": { items: [] }, "studio.list": { items: [] },
+  "automations.list": { items: [] }, "clips.list": { clips: [{ id: "clp_1", title: "Harbour at night", createdAt: "2026-12-30T10:00:00.000Z" }] }, "memory.matters.search": { matters: [] },
+  "threads.search": { items: [{ threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", title: "Trip to Oslo", kind: "side_chat", messageId: "msg_1", snippet: "a room\\n by the fjord", updatedAt: "2026-12-30T10:00:00.000Z" }] },
+  "projects.thread": { thread: { id: "thr_01JZZZZZZZZZZZZZZZZZZZZZZD" } },
+};
 if (how === "dies") { console.error("Error: pretended"); process.exit(3); }
 if (how === "stubborn") process.on("SIGTERM", () => {});
 await Bun.write(process.env.HELM_DATA_DIR + "/credentials.json", JSON.stringify({ ownerToken: "pretended" }));
@@ -106,6 +117,9 @@ Bun.serve({
     const { pathname } = new URL(request.url);
     if (pathname === "/health") return Response.json({ service: "helmd", podId: "here" });
     if (pathname === "/ws/desktop") return server.upgrade(request) ? undefined : new Response("no", { status: 400 });
+    if (pathname === "/ws/events") return request.headers.get("authorization") === "Bearer pretended" && server.upgrade(request, { data: "events" }) ? undefined : new Response("no", { status: 401 });
+    if (pathname === "/happens") { events?.send(JSON.stringify({ kind: "event", seq: ++seq, at: "", event: await request.json() })); return new Response("ok"); }
+    if (pathname === "/breaks") { events?.close(); return new Response("ok"); }
     if (pathname === "/app/") return new Response("Helm", { status: how === "nopages" ? 404 : 200 });
     if (pathname === "/pretend") { link?.send(await request.text()); return new Response("ok"); }
     // What a clip meets: a full disk, said before the body is there, then a helmd that ends in the middle, then a good one.
@@ -120,6 +134,7 @@ Bun.serve({
     }
     const { method, params } = await request.json();
     heard(method);
+    if (how === "news" && lists[method]) return Response.json({ result: lists[method] });
     if (method === "power.woke" && how === "wakes" && ++woke < 3) return new Response("not yet", { status: 503 });
     if (method === "power.sleeping") await Bun.sleep(300);
     if (method === "hub.files.status") return Response.json({ result: { folderPath: "not/a/whole/path" } });
@@ -142,7 +157,7 @@ Bun.serve({
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
-  websocket: { message(socket, text) { link = socket; if (!text.includes("pretended")) heard(text); if (how !== "refuses" && JSON.parse(text).token === "pretended") socket.send('{"type":"ready"}'); } },
+  websocket: { open(socket) { if (socket.data === "events") { events = socket; socket.send('{"kind":"hello","podId":"here","streamId":"s","protocolVersion":1}'); } }, message(socket, text) { if (socket.data === "events") { heard(text); return; } link = socket; if (!text.includes("pretended")) heard(text); if (how !== "refuses" && JSON.parse(text).token === "pretended") socket.send('{"type":"ready"}'); } },
 });
 `;
 
@@ -317,7 +332,109 @@ async function record(mode: "both" | "screen" | "camera"): Promise<void> {
   await until("it records", () => menu().includes("Stop Recording") && spools().some((spool) => spool.status === "recording"));
 }
 
+/** Something happens in the pretended helmd. */
+const happens = (event: object) => fetch(`${origin}/happens`, { method: "POST", body: JSON.stringify(event) });
+const thread = (letter: string, title: string, unreadCount: number, more: object = {}) => happens({ type: "thread.updated", thread: { id: `thr_01JZZZZZZZZZZZZZZZZZZZZZZ${letter}`, title, kind: "side_chat", status: "active", unreadCount, updatedAt: "2026-12-31T10:00:00.000Z", ...more } });
+const noticed = () => { try { return JSON.parse(read(join(own(), "notice.json"))) as { body: string; at: { chat: string }; unless_front: string }; } catch { return undefined; } };
+/** What the search panel shows, its rows as `<section>: <title>`. */
+const search = () => { try { return JSON.parse(read(join(own(), "search.json"))) as { open: boolean; at: string; note: string; x: number; y: number; sections: { title: string; rows: { key: string; title: string; detail: string }[] }[] }; } catch { return undefined; } };
+const rows = () => search()?.sections.flatMap((part) => part.rows.map((row) => `${part.title}: ${row.title}`)) ?? [];
+const types = (key: string) => say("app", "type", key);
+
 const parts: Record<string, () => Promise<void>> = {
+  /** What happens in helmd: the number and the chats in the menu, notifications, and a connection that breaks. */
+  async news() {
+    await settle("news");
+    await tells({ type: "browser", connected: true });
+    const listed = () => menu().slice(0, menu().indexOf("Record a Clip…")).filter(Boolean).slice(1);
+    await until("the menu names them", () => listed().join() === "Waiting for You,A key for the Hub,New,Taxes & more,Mark All as Read", 8000);
+    await thread("A", "Trip to Oslo", 1);
+    await wait(500);
+    check("one that is new waits a moment", !listed().includes("Trip to Oslo"));
+    await until("then it is there, the newest first", () => listed()[3] === "Trip to Oslo", 3000);
+    await thread("A", "Trip to Oslo", 0);
+    await until("read, it is gone at once", () => !listed().includes("Trip to Oslo"), 500);
+    // A reply, from the question on.
+    await happens({ type: "message.created", message: { id: "m1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", authorType: "owner" } });
+    await happens({ type: "run.started", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "running" } });
+    await happens({ type: "run.finished", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "completed" } });
+    await until("its notification", () => noticed()?.body === "Reply ready · Trip to Oslo", 3000);
+    // The connection breaks: it goes on where it was.
+    const subscribed = () => heard().filter((line) => line.startsWith('{"kind":"subscribe"'));
+    check("only what it needs", subscribed().length === 1 && !subscribed()[0]!.includes("delta") && !subscribed()[0]!.includes("sinceSeq"));
+    await fetch(`${origin}/breaks`);
+    await until("it listens again", () => subscribed().length === 2, 5000);
+    check(`from where it was (${subscribed()[1]})`, subscribed()[1]!.endsWith(',"sinceSeq":5}'));
+    await happens({ type: "run.finished", run: { id: "run_2", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "failed", error: "no key" } });
+    await until("a failure is said", () => noticed()?.body === "Agent run failed: no key", 3000);
+    say("feed", "menu", "read");
+    await until("they are marked as read", () => heard().includes("threads.bulk"), 3000);
+    const before = opened().length;
+    say("feed", "menu", "secrets");
+    await until("the question's page", () => opened().length > before || heard().some((line) => line.includes("show_page") && line.includes("tab=secrets")), 5000);
+  },
+  /** The search panel, by the calls of Helm's plugin and by keys that go to the panel alone. Nothing takes the person's keyboard. */
+  async search() {
+    await settle("news");
+    await tells({ type: "browser", connected: true });
+    await until("Helm's lists are here", () => heard().includes("clips.list"), 8000);
+    const front = inFront();
+    const tabs = [{ id: "tab_1", title: "Weather in Oslo", url: "https://www.weather.test/oslo", at: Date.now() - 60_000 }, { id: "tab_2", title: "Here", url: "https://here.test/", at: Date.now(), here: true }, { id: "tab_3", title: "Helm", url: `http://helm.localhost:${PORT}/app/?popout=section:agents&bare=1#thread=thr_01JZZZZZZZZZZZZZZZZZZZZZZB`, at: Date.now() - 120_000 }];
+    const opens = (sent = Date.now()) => asks("search.open", { sent, frame: [100, 100, 1200, 800], dark: false, tabs });
+    check("too late", (await opens(Date.now() - 2000)).result.open === false && !search()?.open);
+    const from = Date.now();
+    check("it opens", (await opens()).result.open === true);
+    console.log(`      open after ${Date.now() - from} ms`);
+    await until("where the person was last, without the tab in front", () => rows().join() === "Recent: Weather in Oslo,Recent: Taxes & more", 2000);
+    check("over the browser's window", search()!.x === 380 && search()!.y === 212);
+    await wait(300); await picture("search-recent");
+    await asks("search.more", { bookmarks: [{ id: "bm_1", title: "Harbour webcam", url: "https://cam.test/" }], visits: [] });
+    types("harbour");
+    await until("all kinds of things", () => ["Work: Book the harbour hotel", "Clips: Harbour at night", "Bookmarks: Harbour webcam", "Chats: Trip to Oslo"].every((row) => rows().includes(row)), 3000);
+    const first = search()!.at;
+    types("down");
+    await until("the next row", () => search()!.at !== first, 1000);
+    types("up"); types("up");
+    await until("round to the last", () => search()!.at === search()!.sections.at(-1)!.rows.at(-1)!.key, 1000);
+    await wait(300); await picture("search-typed");
+    types("return");
+    await until("it closes", () => !search()!.open && rows().length === 0, 1000);
+    check("nothing of the browser's is left", !/weather|webcam/i.test(read(join(own(), "logs/main.jsonl")) + read(join(own(), "search.json"))));
+    await opens();
+    types("escape"); await until("Escape closes it", () => !search()!.open, 1000);
+    await opens(); types("cmd-p"); await until("so does ⌘P", () => !search()!.open, 1000);
+    await opens(); check("and the plugin's second call", (await opens()).result.open === false && !search()!.open);
+    await opens(); types("weather"); await until("the tab", () => rows()[0] === "Tabs: Weather in Oslo", 2000);
+    types("return");
+    await until("the browser is asked for it", () => heard().some((line) => line.includes("show_tab") && line.includes("tab_1")), 2000);
+    await opens(); types("norway"); await until("the project", () => rows()[0] === "Projects: Norway", 2000);
+    types("return");
+    await until("its chat is made and shown", () => heard().includes("projects.thread") && heard().some((line) => line.includes("show_chat") && line.includes("ZZD")), 3000);
+    await opens(); types("zzzz"); await until("nothing", () => search()!.note === "Nothing found", 2000);
+    await wait(300); await picture("search-nothing");
+    types("escape");
+    check("the app in front stayed it", inFront() === front);
+  },
+  /** With a real helmd: its events arrive, and search finds what was just made. */
+  async events() {
+    const key = "k".repeat(43);
+    prepare();
+    writeFileSync(join(own(), "ardia.json"), JSON.stringify({ added: true, key }));
+    open(); await ready();
+    await until("it listens", () => log().some((line) => line.msg === "listening to events"), 8000);
+    check("helmd gives its lists", !log().some((line) => line.msg === "helmd didn't give its lists"));
+    const { roles } = await rpc("agents.list", {}), { thread: made } = await rpc("threads.create", { roleId: roles?.[0]?.id, title: "Harbour plan", kind: "side_chat" });
+    await rpc("tasks.create", { title: "Paint the harbour", status: "backlog" });
+    check("the chat", made?.id);
+    check("the panel opens", (await call("search.open", key, { sent: Date.now(), dark: true, tabs: [] })).result?.open === true);
+    types("harbour");
+    await until("both are found", () => rows().includes("Chats: Harbour plan") && rows().includes("Work: Paint the harbour"), 5000);
+    await wait(300); await picture("search-dark");
+    types("escape");
+    await rpc("threads.send", { threadId: made.id, content: "Hello" });
+    await wait(4000);
+    console.log(`      a run without a model: ${JSON.stringify(noticed())} ${JSON.stringify(menu())}`);
+  },
   /** A clip from Record to Clips: on the disk while it runs, a pause that isn't in it, and Restart and Discard leave nothing. */
   async clip() {
     env.HELM_CLIPS_PRETEND = "1";

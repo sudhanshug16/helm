@@ -1,0 +1,263 @@
+/// What the search panel shows for what was typed: Helm's things and the browser's tabs and bookmarks in one list, each thing
+/// once. The same rules as `src/lib/search-list.ts`, which the panel on Linux uses.
+namespace helm.search
+
+@derive(Copy, Eq, Show)
+pub enum Group { Tabs, Chats, Work, Projects, Apps, Automations, Clips, Memory, Bookmarks, Helm }
+pub fn Group.title(g: Group) -> str {
+    match g {
+        .Tabs => "Tabs", .Chats => "Chats", .Work => "Work", .Projects => "Projects", .Apps => "Apps", .Automations => "Automations"
+        .Clips => "Clips", .Memory => "Memory", .Bookmarks => "Bookmarks", .Helm => "Helm"
+    }
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    /// A tab or a bookmark, by the id the browser gave.
+    Tab(str)
+    Chat(str)
+    /// One of Helm's pages: its section, and what comes after the `#`.
+    Page(str, str)
+    Project(str)
+    /// Ask Helm.
+    Ask
+    /// The recorder panel.
+    Record
+}
+
+pub struct Item {
+    /// `chat:<id>`, `task:<id>`, `place:board`, `url:<address>`: the same thing has the same key, wherever it comes from.
+    pub key: str
+    /// Another key it answers to: the chat of a task is that task.
+    pub also: Vec<str> = []
+    pub group: Group
+    pub title: str
+    /// Faint, at the end of the row.
+    pub detail: str = ""
+    pub words: Vec<str> = []
+    /// The last change, and the last time the person was there, in milliseconds. 0: not known.
+    pub at: u64 = 0
+    pub seen: u64 = 0
+    pub lift: f64 = 0.0
+    /// helmd found it for exactly this text, such as in a chat's messages.
+    pub found: str = ""
+    /// The tab in front.
+    pub here: bool = false
+    pub target: Target
+    /// Made by `ready`, so that a key press only has to look: the title in small letters, the first letters of its words, and
+    /// detail and words in small letters.
+    priv low: str = ""
+    priv firsts: str = ""
+    priv more: Vec<str> = []
+}
+
+fn Item.ready(move i: Item) -> Item {
+    let out = move i
+    out.low = std.text.lower(out.title)
+    out.firsts = ""
+    for w in words_of(out.title) { for c in w.chars() { out.firsts.push_char(c); break } }
+    out.more = [std.text.lower(out.detail)]
+    for w in out.words { out.more.push(std.text.lower(w)) }
+    out
+}
+
+@derive(std.Json)
+pub struct Tab { pub id: str = "", pub title: str = "", pub url: str = "", pub at: f64 = 0.0, pub here: bool = false }
+@derive(std.Json)
+pub struct Bookmark { pub id: str = "", pub title: str = "", pub url: str = "" }
+@derive(std.Json)
+pub struct Visit { pub url: str = "", pub at: f64 = 0.0 }
+
+/// Milliseconds as JSON has them. What makes no sense is no time at all.
+pub fn time(at: f64) -> u64 { if at > 0.0 && at < 9_000_000_000_000_000.0 { at.to_u64() } else { 0 } }
+
+/// `thread`, when `#thread=…&message=…` has it. Empty: it hasn't.
+priv fn part(hash: str, name: str) -> str { std.url.query_param(hash, name) catch { _ => "" } }
+priv fn has(hash: str, name: str) -> bool { for p in hash.split("&") { if p == name || p.starts_with("$name=") { return true } }; false }
+
+priv fn one_of(hash: str, name: str, kind: str, page: str) -> str { let id = part(hash, name); if id.is_empty() { "place:$page" } else { "$kind:$id" } }
+
+/// Which of Helm's things an address is, or the address itself (`parsePlaceHash` in `places-url.ts`).
+pub fn url_key(base: str, url: str) -> str {
+    let own = "$base/app/?"
+    let plain = "url:${if url.ends_with("/") { url[0..url.len() - 1] } else { url[0..url.len()] }}"
+    if base.is_empty() || !url.starts_with(own) { return plain }
+    let rest = url[own.len()..url.len()].clone().split("#")
+    let hash = if rest.len() > 1 { rest[1].clone() } else { "" }
+    match part(rest[0], "popout").replace("section:", "") {
+        "agents" => {
+            let thread = part(hash, "thread")
+            if !thread.is_empty() { "chat:$thread" } else if has(hash, "history") { "place:chats" } else if has(hash, "new") { "place:new-chat" } else { plain }
+        }
+        "board" => one_of(hash, "task", "task", "board")
+        "apps" => if has(hash, "scripted") { one_of(hash, "scripted", "automation", "apps") } else if has(hash, "automations") { one_of(hash, "automations", "automation", "automations") } else { one_of(hash, "app", "app", "apps") }
+        "clips" => one_of(hash, "clip", "clip", "clips")
+        "memory" => one_of(hash, "matter", "memory", "memory")
+        "settings" => one_of(hash, "tab", "settings", "settings")
+        _ => plain
+    }
+}
+
+/// `www.example.com:8080` without the `www.`, and the path.
+priv fn host_and_path(url: str) -> (str, str) {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return ("", "") }
+    let host = if u.port is .Some(p) { "${u.host}:$p" } else { "${u.host}" }
+    (if host.starts_with("www.") { host[4..host.len()].clone() } else { host }, "${u.path}")
+}
+priv fn first_of(a: str, b: str, c: str) -> str { let t = a.trim().clone(); if !t.is_empty() { t } else if !b.is_empty() { b.clone() } else { c.clone() } }
+
+/// Everything once. A thing with an open tab goes to that tab.
+pub fn merge(base: str, own: [Item], tabs: [Tab], bookmarks: [Bookmark], visits: [Visit]) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let places: Map<str, u64> = Map.new()
+    for i in own { add(mut items, mut places, i.clone()) }
+    for v in visits { if places.get_cloned(url_key(base, v.url)) is .Some(n) { items[n].seen = std.num.max(items[n].seen, time(v.at)) } }
+    // The one used last first: of two tabs with the same page that is the one to go to.
+    let tabs = tabs.to_vec()
+    tabs.sort_by({ a, b => time(b.at).cmp(time(a.at)) })
+    for t in tabs {
+        if t.url.is_empty() || t.url == "ardia://newtab" || t.url == "ardia://newtab/" || t.url == "about:blank" { continue }
+        let key = url_key(base, t.url)
+        if places.get_cloned(key) is .Some(n) {
+            items[n].seen = std.num.max(items[n].seen, time(t.at))
+            if t.here { items[n].here = true }
+            if items[n].target is .Tab(_) { continue }
+            items[n].target = .Tab(t.id.clone())
+            items[n].lift = std.num.max(items[n].lift, 0.0) + 3.0
+        } else {
+            let (host, path) = host_and_path(t.url)
+            add(mut items, mut places, Item { key, group: .Tabs, title: first_of(t.title, host, t.url), detail: host.clone(), words: ["$host$path"], seen: time(t.at), lift: 3.0, here: t.here, target: .Tab(t.id.clone()) }.ready())
+        }
+    }
+    for b in bookmarks {
+        let key = url_key(base, b.url)
+        if places.contains(key) { continue }
+        let (host, path) = host_and_path(b.url)
+        add(mut items, mut places, Item { key, group: .Bookmarks, title: first_of(b.title, host, b.url), detail: host.clone(), words: ["$host$path"], target: .Tab(b.id.clone()) }.ready())
+    }
+    items
+}
+priv fn add(mut items: Vec<Item>, mut places: Map<str, u64>, move i: Item) {
+    let n = items.len()
+    if !places.contains(i.key) { places.insert(i.key.clone(), n) }
+    for k in i.also { if !places.contains(k) { places.insert(k.clone(), n) } }
+    items.push(move i)
+}
+
+// --- How well something fits --------------------------------------------------------------------------------------------
+
+/// Its words in small letters. "fixLogin" is two.
+pub fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let small = false
+    for c in text.chars() {
+        let u: u32 = c
+        let large = u >= 65 && u <= 90
+        if !std.text.is_alphanumeric(c) || (large && small) { if !word.is_empty() { out.push(std.mem.take(mut word)) } }
+        if std.text.is_alphanumeric(c) { word.push_char(c) }
+        small = (u >= 97 && u <= 122) || (u >= 48 && u <= 57)
+    }
+    if !word.is_empty() { out.push(word) }
+    out.map { w => std.text.lower(w) }
+}
+
+/// How well one typed word fits one text, 0 to 100. `low`: the same text in small letters.
+pub fn fits(text: str, low: str, typed: str) -> f64 {
+    if !low.contains(typed) { return 0.0 }
+    if low == typed { return 100.0 }
+    if low.starts_with(typed) { return 85.0 }
+    let words = words_of(text)
+    if words.contains(typed) { 78.0 } else if words.any({ w => w.starts_with(typed) }) { 70.0 } else if typed.len() > 1 { 45.0 } else { 0.0 }
+}
+
+/// The letters in order, such as "slk" for Slack, or the first ones of its words.
+pub fn loosely(low: str, firsts: str, typed: str) -> f64 {
+    let want: Vec<std.text.Char> = []
+    for c in typed.chars() { want.push(c) }
+    if want.len() < 2 { return 0.0 }
+    if firsts.starts_with(typed) { return 60.0 }
+    let (have, span) = (0u64, 0u64)
+    let apart = true
+    for c in low.chars() {
+        if have > 0 { span += 1 }
+        if have == 0 { if apart && c == want[0] { have = 1; span = 1 } } else if c == want[have] { have += 1 }
+        if have == want.len() { break }
+        if span > want.len() * 2 { return 0.0 }
+        apart = !std.text.is_alphanumeric(c)
+    }
+    if have < want.len() || span > want.len() * 2 { 0.0 } else { (32.0 * want.len().to_f64() / span.to_f64() + 0.5).to_u64().to_f64() }
+}
+
+priv const HOUR: u64 = 3_600_000
+priv fn fresh(at: u64, now: u64) -> f64 {
+    let ago = if now > at { now - at } else { 0 }
+    if at == 0 { 0.0 } else if ago < HOUR { 0.1 } else if ago < 24 * HOUR { 0.06 } else if ago < 7 * 24 * HOUR { 0.03 } else { 0.0 }
+}
+
+/// 0: it doesn't fit. Every typed word has to fit somewhere. `typed`: trimmed, `tokens`: its words in small letters.
+pub fn score(i: Item, typed: str, tokens: [str], now: u64) -> f64 {
+    if tokens.len() == 0 { return 0.0 }
+    let recent = 1.0 + fresh(std.num.max(i.at, i.seen), now)
+    let (total, in_title) = (0.0f64, 0u64)
+    for t in tokens {
+        let best = fits(i.title, i.low, t)
+        if best == 0.0 { best = loosely(i.low, i.firsts, t) }
+        if best > 0.0 { in_title += t.len() }
+        for n in 0..i.more.len() { if best < 70.0 { best = std.num.max(best, fits(if n == 0 { i.detail } else { i.words[n - 1] }, i.more[n], t) * 0.7) } }
+        if best == 0.0 { return if !i.found.is_empty() && i.found == typed { 25.0 * recent } else { 0.0 } }
+        total += best
+    }
+    let phrase = if tokens.len() > 1 && i.low.contains(std.text.join(tokens.to_vec(), " ")) { 12.0 } else { 0.0 }
+    (total / tokens.len().to_f64() + phrase + 8.0 * std.num.min(1.0, in_title.to_f64() / std.num.max(1, i.low.len()).to_f64())) * recent + i.lift
+}
+
+pub const RECENT: u64 = 8
+pub const PER_GROUP: u64 = 5
+pub const IN_ALL: u64 = 14
+pub struct Section { pub title: str, pub items: Vec<Item> }
+
+priv struct Ranked { score: f64, n: u64, found: bool }
+
+/// `found`: what helmd found for the text, beside `items`. With nothing typed: where the person was last, without the tab they are in.
+pub fn sections(items: [Item], typed: str, found: [Item], now: u64) -> Vec<Section> {
+    let typed = typed.trim().clone()
+    if typed.is_empty() { return recent(items) }
+    let tokens = helm.feed.words(std.text.lower(typed))
+    let ranked: Vec<Ranked> = []
+    let taken: Set<str> = Set.new()
+    for n in 0..items.len() {
+        let s = score(items[n], typed, tokens, now)
+        if s > 0.0 { ranked.push(Ranked { score: s, n, found: false }); take(mut taken, items[n]) }
+    }
+    for n in 0..found.len() {
+        if taken.contains(found[n].key) || found[n].also.any({ k => taken.contains(k) }) { continue }
+        let s = score(found[n], typed, tokens, now)
+        if s > 0.0 { ranked.push(Ranked { score: s, n, found: true }); take(mut taken, found[n]) }
+    }
+    // Of two that fit as well, the one that came first.
+    ranked.sort_by({ a, b => if a.score > b.score { Ordering.Less } else if a.score < b.score { Ordering.Greater } else if a.found != b.found { if b.found { Ordering.Less } else { Ordering.Greater } } else { a.n.cmp(b.n) } })
+    let out: Vec<Section> = []
+    let count = 0u64
+    for r in ranked {
+        let item = if r.found { found[r.n].clone() } else { items[r.n].clone() }
+        let title = item.group.title()
+        let at = out.find_index({ s => s.title == title }) ?? out.len()
+        if at == out.len() { out.push(Section { title, items: [] }) }
+        if out[at].items.len() == PER_GROUP { continue }
+        out[at].items.push(move item)
+        count += 1
+        if count == IN_ALL { break }
+    }
+    out
+}
+priv fn take(mut taken: Set<str>, i: Item) { let _ = taken.insert(i.key.clone()); for k in i.also { let _ = taken.insert(k.clone()) } }
+
+priv fn recent(items: [Item]) -> Vec<Section> {
+    let last: Vec<u64> = []
+    for n in 0..items.len() { if items[n].seen > 0 && !items[n].here { last.push(n) } }
+    last.sort_by({ a, b => if items[a].seen != items[b].seen { items[b].seen.cmp(items[a].seen) } else { a.cmp(b) } })
+    let out: Vec<Item> = []
+    for n in last { if out.len() < RECENT { out.push(items[n].clone()) } }
+    if out.is_empty() { [] } else { [Section { title: "Recent", items: out }] }
+}

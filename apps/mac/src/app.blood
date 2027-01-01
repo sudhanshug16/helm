@@ -203,21 +203,14 @@ pub enum Reply {
 /// Text as JSON.
 pub fn quote(text: str) -> str { std.json.encode(text) }
 
-/// `text` cut to `most` letters, with "…" for what is gone.
+/// `text` cut to `most` letters, with "…" for what is gone. A letter is what a person sees as one, such as a whole emoji.
 pub fn cut(text: str, most: u64) -> str {
-    let out = ""
-    let n = 0u64
-    for c in text.chars() {
+    let (n, at, short) = (0u64, 0u64, 0u64)
+    while at < text.len() {
+        at = std.text.next_grapheme(text, at)
         n += 1
-        if n > most { break }
-        out.push_char(c)
+        if n + 1 == most { short = at }
+        if n > most { return "${text[0..short].trim_end()}…" }
     }
-    if n <= most { return out }
-    let (short, k) = ("", 0u64)
-    for c in out.chars() {
-        k += 1
-        if k >= most { break }
-        short.push_char(c)
-    }
-    "${short.trim_end()}…"
+    "$text"
 }
