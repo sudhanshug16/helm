@@ -13,7 +13,7 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 
 - **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. Only its own sandbox is between a hostile page in it and what is in `/data`, including the vault.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
-- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
+- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. So does a new Hub key, which the pod gets whenever its owner signs out a device: whoever had that device may have something running in it. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
 - **Synced folder.** `/workspace` is the owner's Cloud folder. helmd keeps its mark (`.helm-cloud-folder`) in it and its record of the last sync in `/data`. When the network disk isn't mounted, the pod gets an empty folder without the mark: it stops syncing, and nothing is deleted anywhere. Mount the disk and restart the pod; don't set the folder up again in Helm's settings.
 
@@ -42,6 +42,8 @@ docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<user>/workspace/
 chown -R 1000:1000 /mnt/helm-efs/<user>/workspace/<folder>
 docker rm helm-pod-<user>-old                                   # when nothing in it is needed any more
 ```
+
+When the Hub deletes an account, the agent removes both containers, the old one and the person's folders.
 
 ## Test
 

@@ -10,8 +10,8 @@ var HelmPeople = (function () {
   }
   function activity(p, h) {
     var time = function (label, iso, none) { return "<div>" + label + " " + (iso ? '<span title="' + h.esc(new Date(iso).toLocaleString()) + '">' + h.ago(iso) + "</span>" : none) + "</div>"; };
-    return '<div class="muted" style="white-space:nowrap">' + (p.joinedAt ? time("Joined", p.joinedAt) : "<div>Has not joined yet</div>") + time("Online", p.lastSeenAt, "never") +
-      time("Used AI", p.lastAgentUseAt, "not in 30 days") + (p.cloudPod ? "<div>Container " + h.esc(p.cloudPod) + "</div>" : "") + "</div>";
+    return '<div class="muted">' + (p.joinedAt ? time("Joined", p.joinedAt) + time("Online", p.lastSeenAt) + time("Used AI", p.lastAgentUseAt, "not in 30 days") : "<div>Has not joined yet</div>") +
+      (p.cloudPod ? "<div>Container " + h.esc(p.cloudPod) + "</div>" : "") + "</div>";
   }
   return { kpis: kpis, activity: activity };
 })();

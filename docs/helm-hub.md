@@ -53,28 +53,25 @@ Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade
 
 ### 1. Invite people
 
-An admin makes an invite link on the Hub dashboard, under **People**, and sends it. The link opens a page with the right download and a button that opens Helm; Helm asks once and is connected. It then shows what the company set up: AI accounts, connectors to sign in to, habits and skills.
+An admin makes an invite link on the Hub dashboard, under **People**, and sends it. The link opens a page with the right download and a button that opens Helm. Helm asks once, connects, and adds what the company's template has: sites, connectors, habits and skills. **Settings → Helm Hub** then shows the company's AI accounts, whether agents on this computer use them, and what is left to do, such as signing in to a connector.
 
-- **Phone:** on a computer that has joined, open **Settings → Helm Hub → Show QR code** and point the phone's camera at it. The code works once, for 10 minutes. The phone works through the person's always-on container.
-- **Always-on container:** starts by itself once an admin has added a server under **Cloud Pods**. One an admin removed stays off until someone asks for it: with **Provision Cloud Pod** in Settings or on the dashboard, or by joining with a phone. If the server does not answer, the container stays on the list with an error; disable the server first when it is gone for good.
-- **People** shows who has joined, who is active and what each person spends. It never shows what someone wrote.
+- **Phone, or another computer:** in Helm on a computer that has joined, press **Settings → Helm Hub → Your devices → Add a device**. Point the phone's camera at the code, or open the link on the other computer. The phone works through the person's always-on container.
+- **Always-on container:** starts by itself once the Hub has a server for containers (**Cloud Pods** tab). One that an admin removed stays off until someone asks for it: with **Provision Cloud Pod** in Settings or on the dashboard, or by joining with a phone. If its server does not answer, the container stays on the list with an error; the dashboard then asks whether that server is gone for good.
+- **People** also shows who has joined, who is active and what each person spends, never what someone wrote.
 
-Links hold a token that works once, never a key. Every phone, computer and container gets a key of its own, which stays on it. A Helm that already holds one person's chats does not take a link of someone else on the same Hub, whatever address the link has: every Hub has an ID of its own and says it. Nor does it take an `http://` link to a Hub it reaches over `https://`. A link to another Hub says first which account this computer leaves.
+How links, keys and accounts work, and what happens when somebody leaves, is under [Accounts, devices and invites](#accounts-devices-and-invites).
 
 ### 2. Log in with the `helm` CLI
 
 Install the CLI first ([docs/installation.md](installation.md#cli--daemon-only--headless-linux)). You do **not** need `helm d` running.
 
 ```sh
-# With the one-time invite link from your admin, or from another of your devices. Keep the quotes.
-helm hub login 'https://hub.example.com/invite#...'
+# With an invite link, from your admin or from another of your devices. Keep the quotes.
+# When helmd runs on this computer, it joins and takes the company's template; otherwise it does both when it starts.
+# Moving to another account asks first (--yes to skip).
+helm hub login 'https://hub.example.com/join#...'
 
-# With a key you made for this device in the Hub Dashboard → Your account
-# With the invite link you were sent. When helmd runs on this computer, it joins and takes the company's template;
-# otherwise it does both when it starts. Moving to another account asks first (--yes to skip).
-helm hub login https://hub.example.com/join/...
-
-# With a key from Hub Dashboard → Users & keys
+# With a key you made for this device in the Hub dashboard, under Your account
 helm hub login --url https://hub.example.com --key <your-hub-api-key>
 
 # Admin who will also add providers & connect OAuth accounts
@@ -177,7 +174,7 @@ helm hub unsetup all
 
 ## Per-user rolling budgets & team usage
 
-In **Hub Dashboard → Users**, admins can set per-user spend guardrails:
+In **Hub Dashboard → People**, admins can set per-user spend guardrails:
 
 - **Accounts** — subscriptions and API keys, or only one of them
 - **5-hour rolling USD limit (`limit5hUsd`)** — matches subscription 5-hour windows
@@ -201,24 +198,31 @@ The Hub keeps what was replaced or deleted in the synced Cloud folder for 30 day
 curl -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/versions?namespace=workspace"                                  # all, or add &path=notes/plan.md
 curl -X POST -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/restore?namespace=workspace&path=notes/plan.md&version=3"  # every device gets it at its next sync
 ```
+
+---
+
 ## Accounts, devices and invites
 
-**Getting in.** An admin creates your account and gets an invite link, which they send to you. It works once, within 7 days. Open it on your own computer: paste it in Helm under **Settings → Helm Hub**, give it to `helm hub login`, or make a key on the page it opens. The key goes to your device only. No admin ever sees one or can make one for you. If the link says it was already used and that was not you, tell your admin at once: somebody else has a key to your account.
+**Getting in.** An admin invites you and sends you the link. It works once, within 7 days. Open it on your own computer: its page opens Helm, which trades the link for a key of its own. You can also paste the link in Helm under **Settings → Helm Hub**, or give it to `helm hub login`. Who only needs the dashboard can sign in that browser on the page instead. The key goes to your device only: no admin ever sees one or can make one for you. If the link says it was already used and that was not you, tell your admin at once: somebody else has a key to your account.
+
+The part of a link after the `#` is the secret. Browsers do not send it along, so it is in no server's log. A newer link for the same person ends the one before.
+
+**Whose chats a computer holds.** A Helm that already holds one person's chats does not take a link of someone else on the same Hub, whatever address the link has: every Hub has an ID of its own and says it. Nor does it take an `http://` link to a Hub it reaches over `https://`. A link to another Hub says first which account this computer leaves. Only links are checked this way, not a key that somebody enters by hand.
 
 **One key per device.** Every computer, phone or tool has a key of its own, with a name and when it was last used. In Helm (**Settings → Helm Hub → Your devices**) or in the dashboard (**Your account**) you can:
 
-- add a device, with a link that works once within an hour
+- add a device, with a link that works once within an hour; Helm also shows it as a code for a phone
 - sign out a device you lost or gave away; its key stops at once and for good, what it has open is cut, a link it made for another device stops too, and it no longer syncs with your other computers
 
 An admin sees the names of your devices and can sign one out too. A signed-out device shows why. What was already copied to it stays on it: the Hub cannot wipe a computer. If it was stolen, also change the passwords and keys you had in Helm's secrets, and sign out devices in the list that you do not know: whoever had it could add one before you signed it out.
 
-Your cloud container has a key of its own. It never has admin rights, also when you are an admin, and it cannot add or sign out devices. Anybody who can open a terminal in the container can read that key, so it stops with every device you sign out. The container then starts anew with another key: agents that run in it stop, and its files stay, with the sessions and logins of Claude and Codex. Programs you installed in it are gone. If its cloud host does not answer, the Hub tries again every minute. With no device left, the container stays off until you sign in again. Whoever had a lost device could also have changed files or automations in the container, and the Hub does not undo that: look through them if the device was stolen.
+Your cloud container has a key of its own. It never has admin rights, also when you are an admin, and it cannot add or sign out devices. Anybody who can open a terminal in the container can read that key, so it stops with every device you sign out. The container then starts anew with another key: agents that run in it stop, also in the middle of their work, and its files stay, with the sessions and logins of Claude and Codex. Programs you installed in it are gone. If its cloud host does not answer, the Hub tries again every minute. With no device left, the container stays off until you sign in again. Whoever had a lost device could also have changed files or automations in the container, and the Hub does not undo that: look through them if the device was stolen.
 
 **You lost every device.** An admin can **Reset** your account. All keys stop, the cloud container stops, and there is a new invite for you. Your data stays. Devices that still run are told about the reset.
 
 **The log.** Under **Your account** you see what was done to your account, when and by whom: invites, devices signed in and out, resets, changed limits, your container stopped or started. Admins have an **Audit log** of everything admins changed on the Hub.
 
-**Leaving the company.** When an admin disables an account, its keys, open connections, running agents in the cloud container, webhooks, and public clip and debug links stop at once. If the cloud host does not answer, the Hub tries again every minute, and the container's key has stopped anyway. The data stays for 30 days, in case it was a mistake, and is then deleted: chats, files, secrets, clips, automations, webhooks, issue reports and the cloud container with its files, on every cloud host that has some, also from a container that was deleted earlier. An admin can also delete it at once. If a cloud host does not answer, the account stays disabled and the Hub tries again every minute; an admin can still enable it between two tries, but part of the data may be gone. While a deletion runs, nobody can enable the account. What stays is what the account spent, under an id without a name, and the audit log, which has the email address. Backups of the server are not touched. Helm on the person's own computers keeps what it has there.
+**Leaving the company.** When an admin disables an account, its keys, open connections, running agents in the cloud container, AI accounts of the company, webhooks, and public clip and debug links stop at once. If the cloud host does not answer, the Hub tries again every minute, and the container's key has stopped anyway. The data stays for 30 days, in case it was a mistake, and is then deleted: chats, files with their kept versions, secrets, clips, automations, webhooks, issue reports and the cloud container with its files, on every cloud host that has some, also from a container that was deleted earlier. An admin can also delete it at once. If a cloud host does not answer, the account stays disabled and the Hub tries again every minute; an admin can still enable it between two tries, but part of the data may be gone. While a deletion runs, nobody can enable the account. What stays is what the account spent, under an id without a name, and the audit log, which has the email address. Backups of the server are not touched. Helm on the person's own computers keeps what it has there.
 
 ## What the people who run the Hub can still read
 

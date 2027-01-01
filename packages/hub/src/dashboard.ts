@@ -740,7 +740,7 @@ const SCRIPT = `
       "</div></form></div>");
     html += '<div style="height:14px"></div>';
     html += card("People", users.length, table(
-      [{ label: "Person" }, { label: "Role" }, { label: "Activity" }, { label: "Devices" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
+      [{ label: "Person" }, { label: "Role" }, { label: "Devices" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
       users.map(function (u) {
         var tokens = u.usage.inputTokens + u.usage.outputTokens;
         var summary = formatUserLimitsSummary(u);
@@ -749,10 +749,10 @@ const SCRIPT = `
           : u.disabled ? "" : '<div class="muted">Nobody is signed in' + (u.invite && !u.invite.usedAt ? ". Invited until " + esc(until(u.invite.expiresAt)) : "") + "</div>";
         var btn = function (act, label, tone) { return '<button type="button" class="btn small ' + (tone || "") + '" data-act="' + act + '" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '">' + label + "</button>"; };
         var gone = !u.disabled ? "" : '<div class="muted">' + (u.deleteAt ? "Everything is deleted on " + esc(until(u.deleteAt)) : "The data stays until you delete the account") + "</div>";
-        return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" + gone +
+        return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" + gone + (activity[u.id] ? HelmPeople.activity(activity[u.id], ui) : "") +
           (u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
           '<td><span class="badge ' + (u.role === "admin" ? "accent" : "") + '">' + esc(u.role) + "</span></td>" +
-          "<td>" + (activity[u.id] ? HelmPeople.activity(activity[u.id], ui) : "") + "</td><td>" + keyList + "</td>" +
+          "<td>" + keyList + "</td>" +
           '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
             '<div class="usr-limits-grid">' +
               '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="∞"></label>' +
