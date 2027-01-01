@@ -726,11 +726,43 @@ describe("daemon RPC", () => {
         },
       });
       // Old times in a file are kept until somebody saves it, and no agent takes them for a schedule.
-      t.daemon.automationStore.save({ manifest: manifest({ id: "old", triggers: [{ kind: "cron", expression: "0 9 * * *" }] }), code: "export function run() { return 1 }" });
+      t.daemon.automationStore.save({
+        manifest: manifest({
+          id: "old",
+          triggers: [
+            { kind: "cron", expression: "0 9 * * 1-5", timezone: "Asia/Kolkata" },
+            { kind: "webhook", topicPattern: "github.pull_request.merged" },
+          ],
+        }),
+        code: "export function run() { return 1 }",
+      });
       const old = await t.rpc("tools.call", { name: "helm_automation_get", arguments: { id: "old" } });
       expect(old.output).toMatchObject({ source: { manifest: { id: "old" } }, summary: { lastRunAt: null } });
       const items = await t.rpc("tools.call", { name: "helm_automation_list", arguments: {} });
       expect(JSON.stringify([old.output, items.output, t.daemon.tools.get("helm_automation_save")!.description, toolJsonSchema(t.daemon.tools.get("helm_automation_save")!)])).not.toMatch(/triggers|cron/);
+
+      // Saving an automation that still had old times or webhook patterns names them and tells the agent to offer a schedule.
+      const resaved = await t.rpc("tools.call", {
+        name: "helm_automation_save",
+        asRole: mainId,
+        arguments: { manifest: { id: "old", name: "Old", kind: "headless" }, code: "export function run() { return 2 }" },
+      });
+      expect(resaved.status).toBe("ok");
+      expect(resaved.output.removedTriggers).toEqual([
+        'cron "0 9 * * 1-5" (Asia/Kolkata)',
+        'webhook "github.pull_request.merged"',
+      ]);
+      expect(resaved.output.note).toContain('cron "0 9 * * 1-5" (Asia/Kolkata)');
+      expect(resaved.output.note).toContain('webhook "github.pull_request.merged"');
+      expect(resaved.output.note).toContain("helm_schedule_save");
+      // Saving again once dropped does not warn again.
+      const savedAgain = await t.rpc("tools.call", {
+        name: "helm_automation_save",
+        asRole: mainId,
+        arguments: { manifest: { id: "old", name: "Old", kind: "headless" }, code: "export function run() { return 3 }" },
+      });
+      expect(savedAgain.output.removedTriggers).toBeUndefined();
+      expect(savedAgain.output.note).toBeUndefined();
       const rendered = await t.rpc("tools.call", { name: "helm_automation_render", arguments: { id: "orders", params: { limit: 5 } }, asRole: mainId });
       expect(rendered.status).toBe("ok");
       expect(rendered.output).toMatchObject({ mode: "structured", error: null, spec: { title: "Orders", blocks: [{ type: "table", rows: [{ id: "o1", total: 42 }] }] } });

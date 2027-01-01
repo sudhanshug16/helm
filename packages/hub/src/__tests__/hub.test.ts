@@ -606,12 +606,12 @@ describe("master template schema-driven form", () => {
 
     const draft = JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE));
     const html = form.renderForm(schema, draft, { isItemOpen: () => true });
-    for (const key of ["webApps.0.url", "routingRules.0.pattern", "mcpServers.0.requiredSecrets.0.key", "memory.facts.0.content", "dictation.defaultProvider", "onboardingSteps.3.kind"]) {
+    for (const key of ["webApps.0.url", "mcpServers.0.requiredSecrets.0.key", "recommendedHarnesses.0.command", "memory.facts.0.content", "dictation.defaultProvider", "onboardingSteps.3.kind"]) {
       expect(html).toContain(`data-sf-path="${key}"`);
     }
     expect(html).toContain('data-sf-tags="dictation.dictionaryWords"');
     expect(html).toContain("+ Add MCP Server");
-    expect(html).toContain('<datalist id="sf-dl-routingRules_0_source">');
+    expect(html).toContain('<datalist id="sf-dl-dictation_defaultProvider">');
     expect(html).toContain("Enable OAuth 2.1");
     expect(html).not.toContain('data-sf-path="updatedAt"');
     // visibleWhen: an http server shows url / oauth, not command / args.
@@ -623,11 +623,11 @@ describe("master template schema-driven form", () => {
     expect(stdio).not.toContain('data-sf-path="mcpServers.0.url"');
 
     // Validation issues land on the offending field and flag its item + section.
-    const errors = form.issueMap([{ path: ["routingRules", 0, "pattern"], message: "pattern is required" }]);
+    const errors = form.issueMap([{ path: ["webApps", 0, "url"], message: "url is required" }]);
     const withErr = form.renderForm(schema, JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)), { errors, isItemOpen: () => true });
-    expect(withErr).toMatch(/sf-has-err" data-sf-field="routingRules\.0\.pattern"/);
-    expect(withErr).toContain("pattern is required");
-    expect(withErr).toMatch(/class="sf-item open sf-has-err" data-sf-item="routingRules\.0"/);
+    expect(withErr).toMatch(/sf-has-err" data-sf-field="webApps\.0\.url"/);
+    expect(withErr).toContain("url is required");
+    expect(withErr).toMatch(/class="sf-item open sf-has-err" data-sf-item="webApps\.0"/);
   });
 
   test("defaults and pruning produce schema-valid templates and keep unknown fields", () => {

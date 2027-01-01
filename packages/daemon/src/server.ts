@@ -599,6 +599,8 @@ export class HelmDaemon {
       session: this.slackSession,
       filesDir: slackFilesDir(this.config.dataDir),
       fetch: opts.fetch,
+      onMessageSending: (channel, text) => this.slack.noteSending(channel, text),
+      onMessagePosted: (msg) => this.slack.notePosted(msg),
       // A custom Slack API base (tests / proxies) also disables per-workspace browser endpoints.
       ...(this.config.slack.apiBaseUrl.replace(/\/$/, "") !== "https://slack.com/api" ? { apiBaseUrl: this.config.slack.apiBaseUrl } : {}),
     });

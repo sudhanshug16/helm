@@ -54,6 +54,16 @@ const IGNORED_SUBTYPES = new Set([
   "group_join",
 ]);
 
+const POSTED_SETTING_PREFIX = "slack.posted.";
+const MAX_POSTED_MEMORY = 200;
+const SCHEDULED_MATCH_WINDOW_S = 120;
+
+interface PendingSlackSend {
+  channel: string;
+  text: string;
+  postAt?: number;
+}
+
 /**
  * Slack: takes in the messages of the workspace, through Socket Mode (an outbound WebSocket, held by one pod) or the
  * owner's Hub, and posts for Helm.
@@ -66,6 +76,9 @@ export class SlackConnector {
   private retries = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private status: ConnectorStatus = "disconnected";
+  private readonly posted = new Set<string>();
+  private readonly sending = new Set<PendingSlackSend>();
+  private readonly scheduled: PendingSlackSend[] = [];
 
   constructor(private readonly opts: SlackConnectorOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -108,6 +121,61 @@ export class SlackConnector {
     return this.status;
   }
 
+  /** Remember an outbound send while its HTTP request is in flight (catches Socket Mode events arriving before the response). */
+  noteSending(channel: string, text: string): () => void {
+    const entry: PendingSlackSend = { channel, text: text.trim() };
+    this.sending.add(entry);
+    return () => this.sending.delete(entry);
+  }
+
+  /**
+   * Remember a message Helm itself posted to Slack (including through the owner's browser session), and replicate the
+   * key so another computer polling the Hub or holding the socket does not treat it as written by the owner.
+   */
+  notePosted(msg: { channel: string; ts?: string; text?: string; postAt?: number }): void {
+    if (msg.ts) {
+      const ref = `${msg.channel}:${msg.ts}`;
+      this.posted.add(ref);
+      while (this.posted.size > MAX_POSTED_MEMORY) {
+        const oldest = this.posted.values().next().value;
+        if (oldest === undefined) break;
+        this.posted.delete(oldest);
+      }
+      const key = `${POSTED_SETTING_PREFIX}${this.opts.core.podId}`;
+      const existing = this.opts.core.settings.get<string[]>(key, []);
+      const next = [...existing.filter((x) => x !== ref), ref].slice(-MAX_POSTED_MEMORY);
+      this.opts.core.settings.set(key, next);
+    } else if (msg.text && msg.postAt !== undefined) {
+      this.scheduled.push({ channel: msg.channel, text: msg.text.trim(), postAt: msg.postAt });
+      if (this.scheduled.length > MAX_POSTED_MEMORY) this.scheduled.splice(0, this.scheduled.length - MAX_POSTED_MEMORY);
+    }
+  }
+
+  private postedByHelm(channel: string, ts: string, rawText: string, normalizedText: string): boolean {
+    const ref = `${channel}:${ts}`;
+    if (this.posted.has(ref)) return true;
+    for (const value of Object.values(this.opts.core.settings.list(POSTED_SETTING_PREFIX))) {
+      if (Array.isArray(value) && value.includes(ref)) {
+        this.posted.add(ref);
+        return true;
+      }
+    }
+    const raw = rawText.trim();
+    const matchesText = (t: string) => t === raw || t === normalizedText;
+    for (const s of this.sending) {
+      if (s.channel === channel && matchesText(s.text)) return true;
+    }
+    const tsSec = Number(ts);
+    const idx = this.scheduled.findIndex((s) =>
+      s.channel === channel && matchesText(s.text) && s.postAt !== undefined && Math.abs(tsSec - s.postAt) <= SCHEDULED_MATCH_WINDOW_S,
+    );
+    if (idx >= 0) {
+      this.scheduled.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+
   /* ------------------------------ messages --------------------------------- */
 
   /** Undefined for what Helm wrote itself, for joins, edits and the like, and while Slack is switched off. */
@@ -125,6 +193,7 @@ export class SlackConnector {
     if (!user || !channel || !(Number(ts) > 0)) return undefined;
     const raw = String(event.text ?? "");
     const text = (botUser ? raw.replaceAll(`<@${botUser}>`, "@helm") : raw).trim();
+    if (this.postedByHelm(channel, ts, raw, text)) return undefined;
     const profile = event.user_profile as Raw | undefined;
     return {
       channel, ts, threadTs: String(event.thread_ts ?? ts), user, text,
@@ -285,13 +354,19 @@ export class SlackConnector {
   async postMessage(input: { channel: string; text: string; threadTs?: string }): Promise<{ ok: boolean; ts?: string; channel?: string; error?: string }> {
     const token = this.secret(this.connector, "botToken");
     if (!token) throw new Error("Slack posting is disabled or missing a bot token");
-    const res = await this.fetchImpl(`${this.apiBase}/chat.postMessage`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify({ channel: input.channel, text: input.text, ...(input.threadTs ? { thread_ts: input.threadTs } : {}) }),
-    });
-    const body = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as { ok: boolean; ts?: string; channel?: string; error?: string };
-    if (!body.ok) throw new Error(`slack chat.postMessage failed: ${body.error ?? "unknown"}`);
-    return body;
+    const done = this.noteSending(input.channel, input.text);
+    try {
+      const res = await this.fetchImpl(`${this.apiBase}/chat.postMessage`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ channel: input.channel, text: input.text, ...(input.threadTs ? { thread_ts: input.threadTs } : {}) }),
+      });
+      const body = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as { ok: boolean; ts?: string; channel?: string; error?: string };
+      if (!body.ok) throw new Error(`slack chat.postMessage failed: ${body.error ?? "unknown"}`);
+      if (body.ts) this.notePosted({ channel: body.channel ?? input.channel, ts: body.ts });
+      return body;
+    } finally {
+      done();
+    }
   }
 }

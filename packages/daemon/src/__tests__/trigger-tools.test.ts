@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { DEFAULT_MAIN_AGENT_ID, newId, type AgentRun, type PodId, type ThreadId, type Trigger, type TriggerId, type TriggerView } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, newId, SLACK_TRIGGER_ID, type AgentRun, type PodId, type ThreadId, type Trigger, type TriggerId, type TriggerView } from "@helm/protocol";
+import { eventKey } from "@helm/core";
 import type { ToolContext } from "../agents/tool-registry";
 import { momentOf, triggerInOneLine } from "../agents/trigger-tools";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -206,10 +207,13 @@ test("a schedule does not start itself again through other chats, whatever comes
     await ended(threadId, 2); // its own turn, and the one that reads the report
     const worker = core.listThreads().items.find((x) => x.handoff)!;
     const [own, report] = runsOf(threadId);
+    const workerRun = runsOf(worker.id)[0]!;
     expect(own!.id).toBe(runId);
     expect(first(report!)).toContain(`(${worker.id}) finished.`);
+    // The report message carries the worker's run id directly so lineage never parses prose.
+    expect(core.threads.getMessage(report!.waiting![0]!)!.runId).toBe(workerRun.id);
     await refused(own!);
-    await refused(runsOf(worker.id)[0]!);
+    await refused(workerRun);
     await refused(report!);
 
     // Another chat that it opened, one it writes to, and a result that only Helm passes on.
@@ -221,6 +225,30 @@ test("a schedule does not start itself again through other chats, whatever comes
     const chat = core.createThread({ title: "Plans" });
     await refused(await runtime.waitForRun((await tools.invoke("helm_thread_send", { threadId: chat.id, content: "Go on" }, ctx) as { output: { runId: string } }).output.runId));
     await refused(await runtime.waitForRun(send(threadId, { authorType: "system", authorId: "t3-mcp-watcher" }, "T3 Code thread settled: **completed**.")));
+
+    // The same lineage holds for startedByHelm: a helm.* event's worker report, opened chat and messaged chat all count.
+    const onFail = await saved(t, { name: "On fail", say: "Investigate", event: { topic: "helm.run.failed" } });
+    let helmHanded = false;
+    t.llm.setScript(() => {
+      if (helmHanded) return { text: "Done." };
+      helmHanded = true;
+      return { toolCalls: [{ name: "helm_handoff", input: { title: "Check", brief: "Inspect failure" } }] };
+    });
+    const helmRun = core.startOnce({
+      threadId: onFail.threadId, key: eventKey(onFail.id, "run.failed:lineage"), triggerId: onFail.id, topic: "helm.run.failed", podId: core.podId,
+      message: { content: "[helm run.failed] boom", authorType: "system", authorId: "helm", authorName: "Helm" },
+    })!;
+    await ended(onFail.threadId, 2);
+    const helmWorkerThread = core.listThreads().items.find((x) => x.handoff?.originRunId === helmRun.id)!;
+    const helmWorkerRun = runsOf(helmWorkerThread.id)[0]!;
+    const helmReport = runsOf(onFail.threadId)[1]!;
+    const helmCtx = { requester: OWNER, roleId: helmRun.agentId, runId: helmRun.id, threadId: onFail.threadId };
+    const helmOpened = (await tools.invoke("helm_thread_create", { title: "Side", brief: "Look apart" }, helmCtx) as { output: { runId: string } }).output;
+    await runtime.waitForRun(helmOpened.runId);
+    const helmSent = (await tools.invoke("helm_thread_send", { threadId: chat.id, content: "Also check" }, helmCtx) as { output: { runId: string } }).output;
+    await runtime.waitForRun(helmSent.runId);
+    expect([helmRun.id, helmWorkerRun.id, helmReport.id, helmOpened.runId, helmSent.runId].map((id) => core.startedByHelm(id)))
+      .toEqual([true, true, true, true, true]);
 
     // What the owner writes begins something new, also in these chats, and so does a worker he asked for.
     const count = core.runs.list({ triggerId: id }).items.length;
@@ -265,6 +293,85 @@ test("an automation that was scheduled is run by the agent, once, and not when t
     expect(runs()).toHaveLength(1);
     expect(answer).toContain("switched off");
   } finally {
+    await t.stop();
+  }
+});
+
+test("the owner asking in Slack can run a schedule now, while what Helm itself posts to Slack never counts as the owner's", async () => {
+  const postedTs = "1700000500.000100";
+  const channel = "C0OPS1234";
+  const fakeSlackFetch = (async (url: string, init?: RequestInit) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith("/chat.postMessage")) {
+      const ch = init?.body instanceof FormData ? String(init.body.get("channel") ?? channel)
+        : init?.body instanceof URLSearchParams ? init.body.get("channel") ?? channel
+          : typeof init?.body === "string" && init.body.startsWith("{") ? JSON.parse(init.body).channel ?? channel
+            : new URLSearchParams(String(init?.body ?? "")).get("channel") ?? channel;
+      return Response.json({ ok: true, channel: ch, ts: postedTs });
+    }
+    return Response.json({ ok: true });
+  }) as unknown as typeof fetch;
+
+  const t = await startDaemon({
+    script: () => ({ text: "Done." }),
+    fetch: fakeSlackFetch,
+    config: { slack: { ownerUserId: "UOWNER", botUserId: "UHELM", apiBaseUrl: "https://slack.test/api" } },
+  });
+  const peer = await startDaemon({
+    script: () => ({ text: "Done." }),
+    config: { slack: { ownerUserId: "UOWNER", botUserId: "UHELM" } },
+  });
+  try {
+    const { core, runtime, tools, slack, slackSession } = t.daemon;
+    core.setRunPlacement(ANY);
+    const { id } = await saved(t, { name: "Morning", say: "Check mail", repeat: "0 9 * * *" });
+
+    // Owner writes in Slack -> turn has SLACK_TRIGGER_ID, yet helm_schedule_run_now is allowed.
+    slack.handleEnvelope({
+      type: "event_callback",
+      event: { type: "message", channel, user: "UOWNER", text: "run morning now", ts: "1700000100.000100" },
+    });
+    const ownerRun = core.runs.list({ triggerId: SLACK_TRIGGER_ID, limit: 1 }).items[0]!;
+    await runtime.waitForRun(ownerRun.id);
+    const ownerCall = await tools.invoke("helm_schedule_run_now", { id }, { requester: OWNER, roleId: ownerRun.agentId, runId: ownerRun.id, threadId: ownerRun.threadId });
+    expect(ownerCall).toMatchObject({ status: "ok" });
+    await runtime.waitForRun((ownerCall as { output: { runId: string } }).output.runId);
+
+    // Teammate writes in Slack -> still refused.
+    slack.handleEnvelope({
+      type: "event_callback",
+      event: { type: "message", channel, user: "UTEAM", text: "run morning now", ts: "1700000200.000100" },
+    });
+    const teamRun = core.runs.list({ triggerId: SLACK_TRIGGER_ID, limit: 1 }).items[0]!;
+    expect(teamRun.id).not.toBe(ownerRun.id);
+    await runtime.waitForRun(teamRun.id);
+    const teamCall = await tools.invoke("helm_schedule_run_now", { id }, { requester: { type: "team_member", id: "UTEAM", name: "Team" }, roleId: teamRun.agentId, runId: teamRun.id, threadId: teamRun.threadId });
+    expect(teamCall).toMatchObject({ status: "error", error: expect.stringContaining("starts no other one") });
+
+    // Helm posts to Slack using the owner's browser session (no bot_id, user === ownerUserId when echoed back).
+    slackSession.sync({
+      cookieD: "xoxd-test-cookie-1234567890",
+      workspaces: [{ teamId: "T0ACME01", name: "Acme", url: "https://acme.slack.com/", token: "xoxc-111111111111-222222222222-333333333333-abcdef0123456789" }],
+    });
+    const sent = await tools.invoke("slack_send", { target: channel, text: "Scheduled update: run morning" }, { requester: OWNER, roleId: ownerRun.agentId });
+    expect(sent).toMatchObject({ status: "ok", output: { channel, ts: postedTs } });
+
+    const slackTurnsBefore = core.runs.list({ triggerId: SLACK_TRIGGER_ID }).items.length;
+    const echo = {
+      type: "event_callback",
+      event: { type: "message", channel, user: "UOWNER", text: "Scheduled update: run morning", ts: postedTs },
+    };
+    slack.handleEnvelope(echo);
+    expect(core.runs.list({ triggerId: SLACK_TRIGGER_ID }).items).toHaveLength(slackTurnsBefore);
+
+    // Syncing to a second computer carries the posted ref, so the peer also ignores the echoed message.
+    peer.daemon.core.applyRemoteOps(core.exportOpsSince({}));
+    peer.daemon.core.seedSlackTrigger();
+    const peerBefore = peer.daemon.core.runs.list({ triggerId: SLACK_TRIGGER_ID }).items.length;
+    peer.daemon.slack.handleEnvelope(echo);
+    expect(peer.daemon.core.runs.list({ triggerId: SLACK_TRIGGER_ID }).items).toHaveLength(peerBefore);
+  } finally {
+    await peer.stop();
     await t.stop();
   }
 });

@@ -509,7 +509,7 @@ export class AgentRuntime {
     // A worker writes for Helm, not for the owner: file the report as a system event and wake the parent
     // chat to act on it (as T3 Code results do), queued behind any run already active there.
     core.sendToThread(parent.id, {
-      authorType: "system", authorId: HANDOFF_RESULT_AUTHOR_ID, authorName: "Background chat", delivery: "followup", wake: true,
+      authorType: "system", authorId: HANDOFF_RESULT_AUTHOR_ID, authorName: "Background chat", delivery: "followup", wake: true, runId: run.id,
       content: `Background chat "${child.title}" (${child.id}) ${state}.${goesOn && ` Still running there: ${goesOn}. You get another report if it answers again.`}\n\nThe owner sees only a collapsed row, so tell them what it means in your own words: check it answers what was asked, lead with the outcome, leave out file paths and steps, and act on or ask for whatever comes next.\n\n${content}`,
     });
   }

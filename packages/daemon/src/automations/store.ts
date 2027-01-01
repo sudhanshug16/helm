@@ -399,6 +399,30 @@ export class AutomationStore {
     return source;
   }
 
+  /** Old cron times or webhook patterns still sitting in `automation.json` that a save will drop. */
+  legacyTriggers(id: string, scope: AutomationScope = "personal"): string[] {
+    if (!AutomationIdSchema.safeParse(id).success) return [];
+    const file = join(this.scopeDir(scope), id, MANIFEST_FILE);
+    if (!existsSync(file)) return [];
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as { triggers?: unknown };
+      if (!Array.isArray(raw.triggers)) return [];
+      return raw.triggers.flatMap((t) => {
+        if (!t || typeof t !== "object") return [];
+        const r = t as Record<string, unknown>;
+        if (r.kind === "cron" && typeof r.expression === "string" && r.expression) {
+          return [`cron "${r.expression}"${typeof r.timezone === "string" && r.timezone ? ` (${r.timezone})` : ""}`];
+        }
+        if (r.kind === "webhook" && typeof r.topicPattern === "string" && r.topicPattern) {
+          return [`webhook "${r.topicPattern}"`];
+        }
+        return [];
+      });
+    } catch {
+      return [];
+    }
+  }
+
   /** Validate, lint, write and commit an automation. Throws `bad_request` on syntax errors. */
   save(input: AutomationSaveInput): AutomationSaveResult {
     const result = this.write(input, false);

@@ -298,14 +298,48 @@ describe("joinQueued", () => {
   });
 });
 
-test("S20: the turn that caused a change is known, and whether an event of Helm itself is behind it", () => {
-  const { cores: [core], trigger, thread } = pods(1, FAILED) as { cores: [HelmCore] } & ReturnType<typeof pods>;
+test("S20: the turn that caused a change is known, and whether an event of Helm itself or a trigger is behind it", () => {
+  const { cores: [core], time, trigger, thread } = pods(1, FAILED) as { cores: [HelmCore] } & ReturnType<typeof pods>;
   const run = happened(core, trigger, "run.failed:1", core.podId)!;
+  core.updateRunStatus(run.id, "running");
   const handoff = { originRunId: run.id, skill: "general", effort: "low" } as never;
   const worker = core.createThread({ title: "Worker", parentThreadId: thread.id, handoff });
   const start = (threadId: string) => core.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId }).id;
+  const workerRun = start(worker.id);
   const plain = start(thread.id);
-  expect([run.id, start(worker.id), plain, newId("run")].map((id) => core.startedByHelm(id))).toEqual([true, true, false, false]);
+
+  // Worker's report (carries the worker's runId), a separate chat opened by the turn, another chat it wrote to, and a watcher follow-up.
+  const report = core.sendToThread(thread.id, { authorType: "system", authorId: "helm-handoff", content: "Done.", runId: workerRun, delivery: "followup" }).runId!;
+  const separate = core.createThread({ title: "Separate" });
+  const opened = core.sendToThread(separate.id, { authorType: "owner", authorId: "owner", content: "Brief", runId: run.id, delivery: "followup" }).runId!;
+  const other = core.createThread({ title: "Other" });
+  const messaged = core.sendToThread(other.id, { authorType: "agent", authorId: DEFAULT_MAIN_AGENT_ID, content: "Follow up", runId: run.id, delivery: "followup" }).runId!;
+  time.advance(1_000);
+  const watched = core.sendToThread(thread.id, { authorType: "system", authorId: "t3-mcp-watcher", content: "Settled.", delivery: "followup" }).runId!;
+
+  // A message the owner wrote begins something new, even in the same chat or through a Slack trigger; an external webhook trigger does not.
+  const ownerInChat = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Run it", delivery: "followup" }).runId!;
+  core.seedSlackTrigger();
+  const ownerInSlack = core.startOnce({
+    threadId: core.getTrigger(SLACK_TRIGGER_ID)!.threadId, key: eventKey(SLACK_TRIGGER_ID, "slack:C1:1"),
+    triggerId: SLACK_TRIGGER_ID, topic: "slack.message", podId: core.podId,
+    message: { content: "[slack C1] run morning", authorType: "owner", authorId: "UOWNER", authorName: "Owner" },
+  })!.id;
+  const teammateInSlack = core.startOnce({
+    threadId: core.getTrigger(SLACK_TRIGGER_ID)!.threadId, key: eventKey(SLACK_TRIGGER_ID, "slack:C1:2"),
+    triggerId: SLACK_TRIGGER_ID, topic: "slack.message", podId: core.podId,
+    message: { content: "[slack C1] hi", authorType: "team_member", authorId: "UTEAM", authorName: "Team" },
+  })!.id;
+  const webhookTrigger = core.saveTrigger({ name: "PRs", when: { kind: "event", topic: "github.**", about: [] }, say: "Review", threadId: other.id });
+  const fromWebhook = core.startOnce({
+    threadId: other.id, key: eventKey(webhookTrigger.id, "github:d1"), triggerId: webhookTrigger.id, topic: "github.pull_request.opened", podId: core.podId,
+    message: { content: "[github acme/app] opened", authorType: "team_member", authorId: "bot", authorName: "Bot" },
+  })!.id;
+
+  expect([run.id, workerRun, report, opened, messaged, watched, plain, ownerInChat, ownerInSlack, teammateInSlack, fromWebhook, newId("run")].map((id) => core.startedByHelm(id)))
+    .toEqual([true, true, true, true, true, true, false, false, false, false, false, false]);
+  expect([run.id, workerRun, report, opened, messaged, watched, plain, ownerInChat, ownerInSlack, teammateInSlack, fromWebhook, newId("run")].map((id) => core.startedByTrigger(id)))
+    .toEqual([true, true, true, true, true, true, false, false, false, true, true, false]);
 
   const task = core.createTask({ title: "Fix it", status: "working" });
   const events = streamed(core);

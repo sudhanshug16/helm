@@ -1238,16 +1238,46 @@ export class HelmCore {
     return !!trigger?.enabled && !trigger.deletedAt && !(run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt));
   }
 
-  /** The turn began because of an event of Helm itself, or works for one that did. What it causes starts no trigger. */
-  startedByHelm(runId: string): boolean {
+  /**
+   * Walks from `runId` back through the turns that led to it: the worker that reported back, the turn that handed work
+   * over or wrote to this chat, or the turn in this chat that a system follow-up (such as a watcher) continues. A message
+   * a person wrote begins something new. Stops as soon as `match` says yes.
+   */
+  private causedByRun(runId: string, match: (run: AgentRun) => boolean): boolean {
     const seen = new Set<string>();
-    for (let run = this.runs.get(runId); run && !seen.has(run.id);) {
-      if (run.topic?.startsWith("helm.")) return true;
+    const look: (string | undefined)[] = [runId];
+    while (look.length) {
+      const run = this.runs.get(look.pop() ?? "");
+      if (!run || seen.has(run.id)) continue;
       seen.add(run.id);
-      const origin = this.threads.get(run.threadId)?.handoff?.originRunId;
-      run = origin && this.runs.get(origin);
+      const messages = (run.waiting ?? []).flatMap((id) => this.threads.getMessage(id) ?? []);
+      // A message the owner wrote begins something new, even when it arrived through a Slack trigger.
+      if (messages.some((m) => !m.runId && m.authorType === "owner")) continue;
+      if (match(run)) return true;
+      // A person in this chat (not an automated event trigger) begins something new too.
+      if (!run.triggerId && messages.some((m) => !m.runId && m.authorType === "team_member")) continue;
+      look.push(this.threads.get(run.threadId)?.handoff?.originRunId);
+      // A trigger or inbound event starts on its own, not as a follow-up to an earlier turn in that chat.
+      if (run.triggerId || run.topic) continue;
+      for (const m of messages) look.push(m.runId ?? this.beforeSystemMessage(run.id, m));
     }
     return false;
+  }
+
+  /** The turn in this chat that a system follow-up without a `runId` (such as a watcher) continues. */
+  private beforeSystemMessage(runId: RunId, { threadId, createdAt }: ThreadMessage): RunId | undefined {
+    const { items } = this.runs.list({ threadId, limit: 200 });
+    return items.find((r) => r.id !== runId && r.startedAt && r.startedAt <= createdAt)?.id;
+  }
+
+  /** The turn began because of an event of Helm itself, or works for one that did. What it causes starts no trigger. */
+  startedByHelm(runId: string): boolean {
+    return this.causedByRun(runId, (run) => !!run.topic?.startsWith("helm."));
+  }
+
+  /** A schedule, reminder or automated event is behind this turn (not a message the owner wrote). */
+  startedByTrigger(runId: string): boolean {
+    return this.causedByRun(runId, (run) => !!run.triggerId);
   }
 
   /** The time zone the owner means: that of the app he wrote in last, else this computer's. */

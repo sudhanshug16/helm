@@ -1,11 +1,10 @@
 import { badRequest, type HelmCore } from "@helm/core";
 import {
   formatChatDebugUri, ThreadId, TriggerId, TriggerInput,
-  type PodId, type RunId, type RunOn, type ThreadMessage, type TriggerView, type When,
+  type PodId, type RunOn, type TriggerView, type When,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { Triggers } from "../triggers";
-import { HANDOFF_RESULT_AUTHOR_ID } from "./runtime";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 const LocalTime = z.iso.datetime({ local: true });
@@ -99,33 +98,6 @@ export function triggerInOneLine(view: TriggerView, now: Date, podName: (podId: 
     enabled && next && when.kind === "repeat" && `next ${dayOf(next, when)}`,
     !over && name && (runOn && !runOn.only ? `on ${name} if it is there, else on another computer` : `${runOn ? "only " : ""}on ${name}`),
   ].filter(Boolean).join(", ") + (waits ? `. ${waits}` : "");
-}
-
-/**
- * A schedule is behind this turn: it started it, or a turn that handed this work over, wrote here, or began what now
- * reports back. What a person writes begins something new.
- */
-function fromSchedule(core: HelmCore, runId: string): boolean {
-  const seen = new Set<string>();
-  const look: (string | undefined)[] = [runId];
-  while (look.length) {
-    const run = core.runs.get(look.pop() ?? "");
-    if (!run || seen.has(run.id)) continue;
-    if (run.triggerId) return true;
-    seen.add(run.id);
-    look.push(core.getThread(run.threadId)?.handoff?.originRunId);
-    const messages = (run.waiting ?? []).flatMap((id) => core.threads.getMessage(id) ?? []);
-    if (messages.some((m) => !m.runId && (m.authorType === "owner" || m.authorType === "team_member"))) continue;
-    for (const m of messages) look.push(m.runId ?? beforeSystemMessage(core, m));
-  }
-  return false;
-}
-
-/** The turn whose work a message of Helm itself goes on with: the last one that had begun then, of the worker that reports or else of this chat. */
-function beforeSystemMessage(core: HelmCore, { threadId, authorId, content, createdAt }: ThreadMessage): RunId | undefined {
-  const worker = authorId === HANDOFF_RESULT_AUTHOR_ID && /^Background chat ".*" \((thr_\w+)\) \w+\./.exec(content)?.[1];
-  const { items } = core.runs.list({ threadId: worker || threadId, limit: 200 });
-  return items.find((r) => r.startedAt && r.startedAt <= createdAt)?.id;
 }
 
 const link = (threadId: ThreadId): string => formatChatDebugUri({ kind: "thread", threadId });
@@ -230,7 +202,7 @@ export function registerTriggerTools(registry: ToolRegistry, { core, triggers }:
     input: z.object({ id: TriggerId }),
     run: async ({ id }, ctx) => {
       // Else schedules could start each other for ever.
-      if (ctx.runId && fromSchedule(core, ctx.runId)) throw badRequest("A schedule is behind this turn, and such a turn starts no other one. Do here what is needed.");
+      if (ctx.runId && core.startedByTrigger(ctx.runId)) throw badRequest("A schedule is behind this turn, and such a turn starts no other one. Do here what is needed.");
       const { threadId, runId } = triggers.runNow(id);
       return { runId, chat: link(threadId), status: "started" };
     },

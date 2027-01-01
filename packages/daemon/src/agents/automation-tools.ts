@@ -141,8 +141,17 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
       "It does not start by itself: helm_schedule_save does that. No fetch/process/imports. Syntax errors are rejected; N+1 lint warnings are returned.",
     input: SaveInput,
     run: async (i) => {
+      const dropped = store.legacyTriggers(i.manifest.id, i.manifest.scope);
       const res = store.save(i);
-      return { source: withoutTriggers(res.source), warnings: res.warnings, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
+      return {
+        source: withoutTriggers(res.source),
+        warnings: res.warnings,
+        ...(res.commitSha ? { commitSha: res.commitSha } : {}),
+        ...(dropped.length ? {
+          removedTriggers: dropped,
+          note: `Removed old schedules/webhooks from automation.json that automations no longer run on their own: ${dropped.join(", ")}. Tell the owner and offer to create a schedule with helm_schedule_save for them.`,
+        } : {}),
+      };
     },
   });
 
