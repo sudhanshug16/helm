@@ -1,13 +1,11 @@
-# Helm's small Mac app, without Electron
+# Helm for macOS
 
-**To try it, and to go back: [below](#trying-it-and-going-back).** It comes out with every release as a second download,
-`Helm-Small_<version>_aarch64.dmg`. What everybody gets and updates to is the Electron app, `Helm_<version>_aarch64.dmg`.
+Helm's Mac app, written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that version; `~/.blood/bin/blood`) with a thin
+Objective-C layer for what only Apple's frameworks offer. It ships with every release as `Helm_<version>_aarch64.dmg` and requires a Mac
+with Apple silicon and macOS 15 or newer.
 
 The menu bar item, the setup window, dictation, Ask Helm, the clip recorder, search, updates, and the bundled helmd. Helm's
 interface isn't here: it is web pages that helmd serves inside the Ardia browser ([docs/ardia](../../docs/ardia/README.md)).
-
-Written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that version; `~/.blood/bin/blood`), with a thin
-Objective-C layer for what only Apple's frameworks offer.
 
 ```
 scripts/build.sh                 a test build: build/Helm Test.app (--release --dmg: what a release has)
@@ -18,18 +16,15 @@ scripts/prepare.sh               helmd and its pages, which build.sh puts in
 scripts/install-blood.sh <dir>   the one compiler, as CI gets it
 ```
 
-## Trying it, and going back
+## Installing and verifying on a real Mac
 
 It needs a Mac with Apple silicon and macOS 15 or newer.
 
-- **To try it:** quit Helm in its menu, open `Helm-Small_<version>_aarch64.dmg` from the
-  [latest release](https://github.com/sudhanshug16/helm/releases/latest), and drag Helm into Applications, over the one there.
-- **To go back:** quit it, and do the same with `Helm_<version>_aarch64.dmg` of the same release or a newer one. `install.sh` puts in
-  that one, too.
-
-Both are `/Applications/Helm.app` with the same id and signature, and use the same folders: chats, settings and recordings stay, also
-clips that weren't sent yet. What each keeps for itself is under "Gone with Electron". Each updates only to itself, from its own menu, from
-Settings › Updates, by itself or with "Update entire network". A release can lack the small one; then it waits for the next.
+- Install with `install.sh` or drag `Helm.app` from `Helm_<version>_aarch64.dmg` in the
+  [latest release](https://github.com/sudhanshug16/helm/releases/latest) into `/Applications`.
+- Updating from an older Electron build of Helm (`v0.2.25`) replaces `/Applications/Helm.app` in place with the same bundle id
+  (`dev.helm.desktop`) and developer signature: chats, settings, recordings, unsent clips, setup, Open at Login and macOS
+  permissions carry over. What does not carry over is listed under "Gone with Electron".
 
 What to look at, as only a person at a real Mac can:
 
@@ -43,8 +38,7 @@ What to look at, as only a person at a real Mac can:
 8. An agent's question and a finished reply each come as a notification, and a click leads to that chat.
 9. Open an invite link of a Hub: Helm asks in Settings, and joins only when you press Join.
 10. Close the lid for a minute, and log out and in: Helm is there again, and only once.
-11. With the next release, press Update in the menu: it is still the small app. Once also with Settings › Updates.
-12. Go back with the other .dmg, and look that your chats, settings and microphone choice are there.
+11. With the next release, press Update in the menu (and once in Settings › Updates): Helm updates cleanly in place.
 
 Measured on macOS 27 (Apple silicon) with every module here, before Helm is set up and with no chats:
 
@@ -225,11 +219,11 @@ Ardia, or with any of macOS's permissions: that is what the list above is for.
 | The same, but done by this app when helmd tells it to | done | Tried with a pretended helmd |
 | An update waits for a recording | done | One that helmd puts in itself only waits until what was recorded is saved |
 | Crash reports with their switch, diagnostics, a cleaned log | done | A real crash of the app; `logs.open`. Hangs and caught errors are no longer reported |
-| Release: build, sign, notarize as a second download | not tried | The jobs have never run on GitHub |
-| Remembered microphones, Ask Helm's key, the recorder's last choices | **not carried over** | They are in the hidden page's storage |
+| Release: build, sign, notarize, verify as `Helm_<version>_aarch64.dmg` | not tried | Runs on GitHub macOS arm64 runner |
+| Remembered microphones, Ask Helm's key, the recorder's last choices | **not carried over** | They were in Electron's hidden page storage |
 | What the Electron app saved: setup, Open at Login, crash reports off | done | The same folder is used, also for clips that weren't sent. not tried: with a real one |
-| macOS 13 and 14 | **not supported** | The owner decided that macOS 15 is enough. The Electron app stays for the others |
-| Linux | stays Electron | This app is for Macs with Apple silicon, as the released one is |
+| macOS 13 and 14 | **not supported** | Requires macOS 15 or newer (`LSMinimumSystemVersion = 15.0`); updaters and `install.sh` check this before replacing an existing app |
+| Linux | stays Electron (for now) | Linux Electron stays in `apps/desktop` until the Blood Linux layer is ready |
 
 ### engine: helmd (`sidecar.ts`, `engine.ts`): done
 
@@ -421,21 +415,18 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - Downloads the disk image from Helm's GitHub releases only, through `NSURLSession`, and goes on where a broken connection
   stopped. Checks `SHA256SUMS.txt`, then the signature, swaps the app while holding the lock, puts the old one back if that fails,
   and starts again quietly. Falls back to `gh` for a private repository.
-- Puts in only this app, not the Electron one, with its id, signed by the developer who signed this one, and of the version that was
-  asked for. A `--release` build without a developer's signature can't update itself.
+- Puts in only an app with Helm's bundle id (`dev.helm.desktop`), of the requested version, compatible with this Mac's macOS version
+  (`LSMinimumSystemVersion`), and signed by the developer who signed the installed one. A `--release` build without a developer's
+  signature can't update itself.
 - Waits for a recording. Quit during the swap waits for it, and then Helm starts again. Only for `/Applications/Helm.app`.
-- helmd knows this app by the address it listens to its events with (`registration`), and tells it to update itself by an event
-  (`command`).
+- helmd knows this app by the address it listens to its events with (`registration`, platform `darwin-arm64`), and tells it to update
+  itself by an event (`command`).
 - **helmd updates this app, too, without asking it.** It counts `/Applications/Helm.app` as part of this computer: with automatic
   updates on, after "Update entire network", or after "Update" beside this computer it swaps the app itself
   (`installMacApp` in packages/daemon/src/updates/installer.ts), ends it with SIGTERM and opens the new one. So there is no line in
   the menu, no waiting for a recording to end, and it isn't a quiet start, so Ardia comes to the front. What is being
   recorded is saved (25 seconds at most), and the new one waits for that.
-- **Two apps in one place.** `HelmSmallApp` in Info.plist says which one it is. helmd reads it, takes `Helm-Small_…` or `Helm_…`, and both
-  its updater and the Electron app's check the same four things as this app before they put one in
-  (packages/protocol/src/mac-app-node.ts). For helmd this app runs on `darwin-arm64-small`, so a command has its own file. A helmd
-  from before this app came out, installed beside it, knows nothing of this and would put in the Electron app: update that one first.
-- Left out: progress in percent, which only the hidden page got; locks from before they had owners.
+- Left out: progress in percent, which only Electron's hidden page got; locks from before they had owners.
 - A test build updates itself only from `HELM_UPDATE_FROM`, a pretended GitHub on this computer (`try.ts update`).
 
 ### report (`sentry.ts`, `telemetry.ts`, `diagnostics.ts`, `process-memory.ts`): done
@@ -450,10 +441,9 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 
 ### Releases
 
-- `.github/workflows/release.yml`, job `small-mac-app`: builds, signs with the Developer ID, notarizes and staples the app, then opens the
-  disk image again and checks it (`scripts/verify.sh`). `publish-release` adds it, its checksum and the words in `release-notes.md`.
-- It holds nothing up: the others wait only while it is under way, four minutes at most (`scripts/release/wait-for-small-app.sh`). When it
-  fails, the job is red, the run has a warning, and the release comes out without it.
+- `.github/workflows/release.yml`, job `release-macos`: tests (`blood check`, `blood test`), compiles `helmd` and web pages,
+  builds and signs with the Developer ID, notarizes and staples `Helm_<version>_aarch64.dmg`, and verifies the DMG
+  (`scripts/verify.sh`). `publish-release` requires it — when it fails, there is no release.
 - `.github/workflows/mac-app.yml`: checks, tests and builds it unsigned, on pull requests and master. Apart from CI, as releases wait for that.
 - The compiler is the version in `package.blood`, from Blood's releases on GitHub, checked against `blood.sha256`. A new version needs
   both changed, `bun test scripts/release` says so.
@@ -478,9 +468,8 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 The hidden page, its origin rewriting and crash restarts; `helm-mac-panel.mm` (a real `NSPanel` doesn't activate the app);
 the helper processes; IPC channels; preload scripts; writing `pods.json` back (`pods.ts`), which helmd keeps current itself.
 
-The folder is Electron's, `~/Library/Application Support/@helm/desktop`, so that `ardia.json`, `telemetry.json` and clips that weren't
-sent are found by both. The small app leaves Chromium's own files in it alone.
+The folder stays `~/Library/Application Support/@helm/desktop`, so that `ardia.json`, `telemetry.json` and clips that weren't
+sent are preserved across the upgrade from Electron. Any leftover Chromium files in it are left alone.
 
-**Not shared:** remembered and named microphones (their ids are Chromium's own and mean nothing outside it), Ask Helm's key and choices, and
-the recorder's last choices. The Electron app has them in its hidden page's storage, and finds them there again after a change back; this
-app starts with its own.
+**Not shared:** remembered and named microphones (Electron's ids were Chromium's own and mean nothing outside it), Ask Helm's key and choices, and
+the recorder's last choices. This app stores its own in `microphones.json`, `ask.json`, and `clips/choices.json`.

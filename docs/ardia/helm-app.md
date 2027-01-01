@@ -27,9 +27,9 @@ Helm's interface is Ardia. The Helm app has a menu bar item, one small setup win
 Plugins that are off are told apart from an Ardia that is closed: "off" is only said when Ardia runs and the plugin,
 once switched on, has been quiet for 40 seconds.
 
-## What still needs a hidden page
+## What still needs a hidden page (Linux)
 
-`background.html` is never shown and has no Helm interface. Three things keep it:
+On macOS, Helm is a native Blood + AppKit app (`apps/mac`) with no Chromium or hidden page. On Linux (Electron), `background.html` is never shown and has no Helm interface. Three things keep it:
 
 1. Recording: the microphone for dictation, and clips. Only this truly needs a page.
 2. Ask Helm: it posts the question and streams the answer, through Helm's store.
@@ -99,7 +99,7 @@ tabs and bookmarks. Each thing shows once, and one that has a tab goes to that t
 person was last. Arrows and Enter choose; Esc, ⌘P again or a click elsewhere close it, and the keyboard is where it was. Web
 search and addresses stay with ⌘L.
 
-- **It is a window of the app** (`electron/search-panel.ts`), made at the start and only hidden. A plugin of Ardia 0.2.53 has no
+- **It is a window of the app** (`apps/mac/native/Search.m` on macOS, `electron/search-panel.ts` on Linux), made at the start and only hidden. A plugin of Ardia 0.2.53 has no
   text field that can take the keyboard over a web page.
 - **The plugin has the key,** registered while it runs: in `plugin.json` a new shortcut would have Ardia ask for approval again.
   Print keeps its place in Ardia's menu, which still shows ⌘P beside it. ⌘P is Print again in private windows, when the app
