@@ -1115,17 +1115,55 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     expect(hasComments).toBe(true);
     expect(Object.values(autoDetail.sources).every((s) => s.status === "ok")).toBe(true);
 
-    // Record history & comments RPCs
+    // Record history & comments RPCs (reads work directly; comment writes go through confirmed apps.action)
     const hist = await env.runtime.recordHistory({ connection: "laundry", resource: "orders", recordId: "1" });
     expect(hist.items.length).toBeGreaterThanOrEqual(2);
     const cmtsBefore = await env.runtime.recordComments({ connection: "laundry", resource: "orders", recordId: "1" });
     expect(cmtsBefore.items.length).toBe(2);
-    const cmtsAfter = await env.runtime.recordComments({
-      connection: "laundry",
-      resource: "orders",
-      recordId: "1",
-      addText: "Confirmed gate code with customer",
+    await expect(
+      env.runtime.recordComments({
+        connection: "laundry",
+        resource: "orders",
+        recordId: "1",
+        addText: "Unconfirmed direct write must be refused",
+      }),
+    ).rejects.toThrow();
+
+    const commentApp = saveApp(env.core, {
+      name: "Order Comments",
+      connections: { laundry: { name: "Laundry", url: "http://127.0.0.1/laundry", why: "Orders" } },
+      homePageId: "pg_home01",
+      pages: { pg_home01: { name: "Home", components: ["cmp_cmts01"] } },
+      components: {
+        cmp_cmts01: {
+          type: "recordComments",
+          label: "Comments",
+          connection: "laundry",
+          resource: "orders",
+          allowAdd: true,
+        },
+      },
+      queries: {},
     });
+    const confirmCmt = await env.runtime.action({
+      appId: commentApp.id,
+      componentId: "cmp_cmts01",
+      actionKey: "add_comment",
+      requestId: "req_cmt_1",
+      args: { recordId: "1", text: "Confirmed gate code with customer" },
+      confirmed: false,
+    });
+    expect(confirmCmt.status).toBe("needs_confirm");
+    const doneCmt = await env.runtime.action({
+      appId: commentApp.id,
+      componentId: "cmp_cmts01",
+      actionKey: "add_comment",
+      requestId: "req_cmt_1",
+      args: { recordId: "1", text: "Confirmed gate code with customer" },
+      confirmed: true,
+    });
+    expect(doneCmt.status).toBe("done");
+    const cmtsAfter = await env.runtime.recordComments({ connection: "laundry", resource: "orders", recordId: "1" });
     expect(cmtsAfter.items.length).toBe(3);
 
     // Promote free page into a real saved app ("Change this page")

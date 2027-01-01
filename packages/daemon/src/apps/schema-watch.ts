@@ -11,6 +11,7 @@ import {
 } from "@helm/protocol";
 import type { McpToolInfo } from "../tools/mcp-client";
 import { ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
+import { APPS_CACHE_DIR } from "./company-caches";
 
 export interface ToolSchemaSnapshot {
   name: string;
@@ -334,7 +335,7 @@ export class AppSchemaWatch {
   constructor(opts: { dataDir?: string; clock?: () => Date } = {}) {
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
-      const dir = join(opts.dataDir, "apps-cache");
+      const dir = join(opts.dataDir, APPS_CACHE_DIR);
       try {
         ensurePrivateDir0700(dir);
       } catch {

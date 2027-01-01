@@ -1764,23 +1764,23 @@ export async function runAppPage(
     cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
   ): Promise<AppSourceState> => {
     totalAttempted++;
-    if (!input.fresh) {
-      const kept = deps.answerCache.get(cacheKey);
-      if (kept && !kept.stale) {
-        return { ...kept.entry.state, queryId: qid, status: "cached", cached: true, stale: false, fetchedAt: kept.entry.fetchedAt };
-      }
-    }
 
     const loaded =
       deps.loadScript?.(q.automationId) ??
       (() => {
         const src = deps.automationStore?.get(q.automationId);
         if (!src) return null;
+        const isShared = src.manifest.scope === "shared";
+        // A shared script runs only if it is the person's own (`scope !== "shared"`)
+        // or came approved from the Hub (tracked in company setup_items with state === "on").
+        const approved = isShared
+          ? deps.core.setupItems.get("automation", q.automationId)?.state === "on"
+          : true;
         return {
           code: src.code,
           entryFile: src.manifest.entryFile,
           scope: src.manifest.scope,
-          approved: src.manifest.scope !== "shared" || true,
+          approved,
           budget: src.manifest.budget,
         };
       })();
@@ -1797,21 +1797,31 @@ export async function runAppPage(
       };
     }
 
-    if (loaded.scope === "shared" && loaded.approved === false) {
+    if (loaded.scope === "shared" && loaded.approved !== true) {
       return {
         queryId: qid,
         status: "error",
         errorKind: "not_allowed",
-        errorMessage: `Shared script "${q.automationId}" needs admin approval before it can run.`,
+        errorMessage: `Shared script "${q.automationId}" needs admin approval from your company Hub before it can run.`,
         canRetry: false,
         canFixWithHelm: false,
         canTellOwner,
       };
     }
 
+    // Never serve cached rows if any declared connection has lost access/consent/sign-in.
+    const allDeclaredMatched = [...connBySlot.values()].every((m) => m.state === "matched");
+    if (!input.fresh && allDeclaredMatched) {
+      const kept = deps.answerCache.get(cacheKey);
+      if (kept && !kept.stale) {
+        return { ...kept.entry.state, queryId: qid, status: "cached", cached: true, stale: false, fetchedAt: kept.entry.fetchedAt };
+      }
+    }
+
     const planned = buildQueryCall(doc, qid, { params, state: pageState });
     const scriptInput = planned.kind === "call" ? planned.call.args : {};
     const remainingMs = Math.max(100, deadline - Date.now());
+    let scriptAccessRefused: "not_allowed" | "not_signed_in" | null = null;
 
     const result = await runIsolatedScriptSource({
       code: loaded.code,
@@ -1823,10 +1833,30 @@ export async function runAppPage(
       maxRowsReturned: loaded.budget?.maxRowsReturned ?? DEFAULT_SCRIPT_MAX_ROWS,
       signal: opts.signal,
       callReadOnlyMcp: async (slotOrId, toolName, args, budget) => {
+        // Scripts may ONLY reach connections declared by the app that are matched and consented.
         const match = connBySlot.get(slotOrId);
-        const connId = match?.state === "matched" && match.boundConnectionId ? match.boundConnectionId : slotOrId;
+        if (!match) {
+          scriptAccessRefused = "not_allowed";
+          throw new Error(`Connection "${slotOrId}" is not declared by this app.`);
+        }
+        if (match.state !== "matched" || !match.boundConnectionId) {
+          if (match.state === "needs_consent" || match.state === "ambiguous") {
+            scriptAccessRefused = "not_allowed";
+            throw new Error(`Connection "${match.name}" needs your permission before this app can read it.`);
+          }
+          if (match.state === "needs_signin") {
+            scriptAccessRefused = "not_signed_in";
+            throw new Error(`Sign in to "${match.name}" before this app can read it.`);
+          }
+          scriptAccessRefused = "not_allowed";
+          throw new Error(`Connection "${match.name}" is not connected.`);
+        }
+        const connId = match.boundConnectionId;
         const cfg = deps.mcp.get(connId);
-        if (!cfg || !cfg.enabled) throw new Error(`Connection "${slotOrId}" is not connected.`);
+        if (!cfg || !cfg.enabled) {
+          scriptAccessRefused = "not_allowed";
+          throw new Error(`Connection "${match.name}" is not connected.`);
+        }
         // Discover tools within the page deadline and strictly enforce read-only!
         let cachedAccess = toolsByConn.get(connId);
         if (!cachedAccess) {
@@ -1846,6 +1876,7 @@ export async function runAppPage(
         const toolDef = cachedAccess.tools.find((t) => t.name === toolName);
         if (!toolDef) throw new Error(`Tool "${toolName}" is not available on "${slotOrId}".`);
         if (toolDef.annotations?.readOnlyHint !== true) {
+          scriptAccessRefused = "not_allowed";
           throw new Error(`Refused: script sources may only call read-only tools ("${toolName}" can change data).`);
         }
 
@@ -1857,7 +1888,12 @@ export async function runAppPage(
         const decoded = decodeMcpResult(raw);
         if (raw.isError) {
           const structured = extractStructuredError(decoded);
-          throw new Error(structured.message ?? `Tool "${toolName}" failed.`);
+          const msg = structured.message ?? `Tool "${toolName}" failed.`;
+          const classified = classifyMcpFailure(match.name, new Error(msg));
+          if (classified.kind === "not_allowed" || classified.kind === "not_signed_in") {
+            scriptAccessRefused = classified.kind;
+          }
+          throw new Error(msg);
         }
         const rmeta = parseResponseMeta(raw._meta ?? raw.meta);
         const rows = rmeta.rowsReturned ?? inferRows(decoded);
@@ -1872,12 +1908,19 @@ export async function runAppPage(
     for (const w of result.warnings) warnings.push(w);
 
     if (!result.ok) {
-      const err: ClassifiedError = {
-        kind: result.timedOut ? "too_slow" : "broken",
-        message: result.error,
-        canRetry: !result.budgetExceeded,
-        canFixWithHelm: true,
-      };
+      const err: ClassifiedError = scriptAccessRefused
+        ? {
+            kind: scriptAccessRefused,
+            message: result.error,
+            canRetry: false,
+            canFixWithHelm: false,
+          }
+        : {
+            kind: result.timedOut ? "too_slow" : "broken",
+            message: result.error,
+            canRetry: !result.budgetExceeded,
+            canFixWithHelm: true,
+          };
       return fallbackWithCache(qid, cacheKey, err);
     }
 
