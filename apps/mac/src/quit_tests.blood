@@ -16,3 +16,15 @@ test "the question says how many" {
     assert question(1).contains("Helm is working in a chat.")
     assert question(3).contains("Helm is working in 3 chats.")
 }
+
+test "Quit waits for helmd's answer only so long, and never behind a recording that is being written down" {
+    let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", port: 4342 })
+    app.engine.facts = helm.engine.Facts { phase: .Ready, owned: true }
+    ask(mut app, false)
+    let jobs = app.take_jobs()
+    assert jobs.len() == 1 && jobs[0].kind == "chats" && !jobs[0].long
+    assert app.idle_ms() == ASK_MS.to_i64()
+    app.now += ASK_MS
+    let .Some(m) = app.next() else { assert false; return }
+    assert m.to == "quit" && m.kind == "unknown"
+}

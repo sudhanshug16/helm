@@ -22,7 +22,7 @@ priv const LOOK_MS: u64 = 10_000
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     match msg.kind {
         "started" => { app.report.enabled = is_enabled(app.config); app.after(LOOK_MS, "report", "look", "") }
-        "look" => app.work("report", "crash", "")
+        "look" => app.work_long("report", "crash", "")
         // The data is the call's id, a line, and the answer.
         "diagnostics" => {
             let at = msg.data.find("\n") catch { NotFound {} => return }

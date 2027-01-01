@@ -376,3 +376,17 @@ test "the menu's line for a key that doesn't work" {
     assert problem("Alt+Space", .Failed) == "⌥ Space Is Used by Another App…"
     assert problem("Alt+Space", .On) == ""
 }
+
+test "old recordings are tried one after the other, away from what has to be quick" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        for id in ["one", "two"] { retry(mut app, id) }
+        let first = app.take_jobs()
+        assert first.len() == 1 && first[0].data == "one" && first[0].long
+        let _ = tell(mut app, "retry", done("one", "Hello"))
+        let second = app.take_jobs()
+        assert second.len() == 1 && second[0].data == "two"
+        let _ = tell(mut app, "retry", done("two", "Hello"))
+        assert app.take_jobs().is_empty() && app.dictation.retrying.is_empty()
+    }
+}

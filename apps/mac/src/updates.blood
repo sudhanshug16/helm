@@ -51,13 +51,13 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     match msg.kind {
         "started" => app.work("updates", "tidy", "")
         "link" => if msg.data == "up" { app.tell("updates", "look", "") }
-        "look" => { app.work("updates", "status", ""); app.after(LOOK_MS, "updates", "look", "") }
+        "look" => { app.work_long("updates", "status", ""); app.after(LOOK_MS, "updates", "look", "") }
         "status" => take(mut app, msg.data)
         "menu" => match msg.data {
             "check" => if !app.updates.checking {
                 app.updates.checking = true
                 app.menu_changed()
-                app.work("updates", "check", "")
+                app.work_long("updates", "check", "")
             }
             "install" => begin(mut app, app.updates.found.clone())
             _ => {}
@@ -89,7 +89,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
             app.updates.step = .Installing
             app.hold("updates")
             helm.log.info(app.config, "app", "installing the update", "{\"version\":${helm.quote(app.updates.want.version)}}")
-            app.work("updates", "install", job(app.updates.want))
+            app.work_long("updates", "install", job(app.updates.want))
         }
         "install" => {
             if msg.data.is_empty() {
@@ -137,7 +137,7 @@ priv fn begin(mut app: helm.App, want: helm.install.Want) needs { helm.Quick } {
     app.updates.want = want.clone()
     app.menu_changed()
     helm.log.info(app.config, "app", "downloading an update", "{\"version\":${helm.quote(want.version)}}")
-    app.work("updates", "download", job(want))
+    app.work_long("updates", "download", job(want))
 }
 
 priv fn failed(mut app: helm.App, why: str) needs { helm.Quick } {

@@ -46,6 +46,8 @@ pub struct Job {
     pub to: str
     pub kind: str
     pub data: str
+    /// It has other threads than what is over in seconds.
+    pub long: bool = false
 }
 
 /// Everything the core knows. Each module has its part under its own name.
@@ -103,9 +105,15 @@ pub fn App.cancel(mut app: App, to: str, kind: str) {
     app.timers.retain { t => !(t.msg.to == to && t.msg.kind == kind) }
 }
 
-/// Something slow: a request, a big file, a program that has to end. `kind` comes back to `to` with what `work` made of it.
+/// Something slow: a request, a file, a program that has to end. `kind` comes back to `to` with what `work` made of it. Seconds at
+/// most: Quit's question, the settings and the message before the Mac sleeps wait in the same line.
 pub fn App.work(mut app: App, to: str, kind: str, data: str) {
     app.jobs.push(Job { to: to.clone(), kind: kind.clone(), data: data.clone() })
+}
+
+/// The same for what may take longer: sound that becomes words, a download, an administrator who has to be asked.
+pub fn App.work_long(mut app: App, to: str, kind: str, data: str) {
+    app.jobs.push(Job { to: to.clone(), kind: kind.clone(), data: data.clone(), long: true })
 }
 
 /// One frame to helmd, over the link. Lost when there is no link.

@@ -506,7 +506,7 @@ priv fn piece(mut app: helm.App, least: u64) needs { std.sys.Fs, std.sys.Clock }
     app.dictation.take.from = to
     let p = helm.transcribe.Piece { id: app.dictation.take.id.clone(), n: app.dictation.take.parts.len(), from, to, least, raw_only: app.dictation.take.raw_only, app: app.dictation.take.app.clone() }
     app.dictation.take.parts.push(Part {})
-    app.work("dictation", "piece", std.json.encode(p))
+    app.work_long("dictation", "piece", std.json.encode(p))
 }
 priv fn piece_done(mut app: helm.App, data: str) {
     let h = std.json.decode<helm.transcribe.Heard>(data) catch { std.json.Bad { .. } => return }
@@ -665,7 +665,7 @@ priv fn send_when_ready(mut app: helm.App) {
         join(app.dictation.take.parts, mut t)
         if t.provider.is_empty() || !app.dictation.take.pieces { t.words = ""; t.whole = true; log(mut app, false, "chunk pre-transcription failed; transcribing full recording", "{\"chunks\":${app.dictation.take.parts.len()}}") }
     }
-    app.work("dictation", "whole", std.json.encode(t))
+    app.work_long("dictation", "whole", std.json.encode(t))
 }
 /// The words of all pieces, in order. No provider: one of them went wrong.
 priv fn join(parts: [Part], mut t: helm.transcribe.Task) {
@@ -836,8 +836,7 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick
             if call.method == "recordings.delete" { helm.recordings.delete(app.config, id) }
             else {
                 // It can outlast the call, so the list tells how it went. The words reach the page only through helmd's history.
-                app.dictation.retrying.push(id.clone())
-                app.work("dictation", "retry", id)
+                retry(mut app, id)
             }
             .Now("{\"ok\":true}")
         }
@@ -870,9 +869,15 @@ pub fn list(app: helm.App) -> str needs { std.sys.Fs } {
     }
     "[${std.text.join(out, ",")}]"
 }
+/// One after the other, so that what somebody says now doesn't wait for old ones.
+priv fn retry(mut app: helm.App, id: str) {
+    app.dictation.retrying.push(id.clone())
+    if app.dictation.retrying.len() == 1 { app.work_long("dictation", "retry", id) }
+}
 priv fn retried(mut app: helm.App, data: str) needs { std.sys.Fs, std.sys.Clock } {
     let d = std.json.decode<helm.transcribe.Done>(data) catch { std.json.Bad { .. } => return }
     app.dictation.retrying.retain { r => r != d.id }
+    if app.dictation.retrying.len() > 0 { let next = app.dictation.retrying[0].clone(); app.work_long("dictation", "retry", next) }
     keep(app.config, d)
     log(mut app, d.ok, "recording tried again", "{\"spoolId\":${helm.quote(d.id)},\"ok\":${d.ok}}")
 }

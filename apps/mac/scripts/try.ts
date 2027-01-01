@@ -7,7 +7,7 @@
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statfsSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,6 +116,7 @@ Bun.serve({
       // A key nobody has, for the few seconds of a test.
       if (method === "dictation.get") return Response.json({ result: { config: { enabled: true, shortcut: "Control+Alt+Shift+F19", provider: "auto", polish: true, autoPaste: true, restoreClipboard: true }, status: { activeProvider: "groq" }, history: [] } });
       if (method === "dictation.prewarm") return Response.json({ result: {} });
+      if (how === "slow") await Bun.sleep(30_000);
       const text = how === "hears nothing" ? "" : method === "dictation.finalize" ? params.rawText + "." : params.skipHistory ? "piece" : "Hello there";
       return Response.json({ result: { text, rawText: text, provider: "groq", polished: !params.rawOnly, latencyMs: 5 } });
     }
@@ -197,6 +198,18 @@ function pretendSound(...sound: number[]): void {
 const pill = () => { try { return JSON.parse(read(join(own(), "pill.json"))) as { phase: string; label: string; mic: string; rows: { id: string; label: string }[] }; } catch { return undefined; } };
 const recordings = () => join(data(), "dictation/recordings");
 const saved = () => { try { return readdirSync(recordings()).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(readFileSync(join(recordings(), name), "utf8"))); } catch { return []; } };
+/** Recordings nobody has written down yet, 60 seconds each, and the key a page needs to have them tried again. */
+function leave(...ids: string[]): void {
+  mkdirSync(recordings(), { recursive: true });
+  const sound = Buffer.alloc(44 + 60 * 32_000);
+  for (let i = 44; i < sound.length; i += 2) sound.writeInt16LE(Math.round(9000 * Math.sin(i * i)), i);
+  for (const id of ids) {
+    const audioPath = join(recordings(), `${id}.wav`), at = new Date().toISOString();
+    writeFileSync(audioPath, sound);
+    writeFileSync(join(recordings(), `${id}.json`), JSON.stringify({ id, status: "failed", audioPath, mimeType: "audio/wav", bytes: sound.length, durationMs: 60_000, createdAt: at, updatedAt: at }));
+  }
+  writeFileSync(join(own(), "ardia.json"), JSON.stringify({ added: true, key: "k".repeat(43) }));
+}
 const asked = () => read(join(data(), "asked.jsonl")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const press = () => say("dictation", "key", "toggle");
 const listens = () => until("it listens", () => pill()?.phase === "listening", 5000);
@@ -332,6 +345,75 @@ const parts: Record<string, () => Promise<void>> = {
     say("quit", "menu", "quit");
     await until("the app and its helmd end", () => !appPid() && !helmdPid(), 10_000);
   },
+  /** `kill`, as helmd's updater does it, and the next one opened in the same moment: the first ends properly, the second waits. */
+  async terminated() {
+    pretendSound(20); start(); await ready();
+    const first = appPid()!, engineBefore = helmdPid()!;
+    press(); await listens(); await wait(500);
+    process.kill(first, "SIGTERM");
+    open();
+    await until("another one runs, with a helmd of its own", async () => appPid() && appPid() !== first && helmdPid() && helmdPid() !== engineBefore && await healthy());
+    check("the first ended as a quit does", log().filter((line) => line.msg === "quitting").length === 1 && log().filter((line) => line.msg === "ended").length === 1);
+    check(`the dictation is whole (${JSON.stringify(saved())})`, saved().length === 1 && saved()[0].status === "pending" && saved()[0].durationMs >= 500 && saved()[0].bytes > 44);
+    await until("it owns that helmd", () => log().filter((line) => line.msg === "engine" && line.data?.state === "ready").length === 2);
+    for (const signal of ["SIGINT", "SIGHUP"] as const) {
+      process.kill(appPid()!, signal);
+      await until(`both end after ${signal}`, () => !appPid() && !helmdPid(), 10_000);
+      if (signal === "SIGINT") { open(); await until("again", () => appPid() && healthy()); }
+    }
+  },
+  /** Quit asks at once, whatever is being written down. */
+  async slow() {
+    pretend("slow", () => leave("one", "two", "three")); await helmRuns();
+    for (const id of ["one", "two", "three"]) check(`${id} is tried again`, (await asks("recordings.retry", { id })).ok);
+    await until("the first is on its way", () => asked().some((line) => line.method === "dictation.transcribe"));
+    const from = Date.now();
+    say("quit", "menu", "quit");
+    await until("the question", () => log().some((line) => line.msg === "asks before it quits"), 3000);
+    console.log(`      asked after ${Date.now() - from} ms`);
+    check("one after the other", asked().filter((line) => line.method === "dictation.transcribe").length === 1);
+    say("quit", "answer", "yes");
+    await until("the app and its helmd end", () => !appPid() && !helmdPid(), 5000);
+  },
+  /** A helmd that is stuck when Quit is pressed: it goes on without an answer. */
+  async stuck() {
+    pretend("works"); await helmRuns();
+    process.kill(helmdPid()!, "SIGSTOP");
+    say("quit", "menu", "quit");
+    await until("the app and its helmd end", () => !appPid() && !helmdPid(), 9000);
+  },
+  /** No room for the small copy of a recording: it is sent as it is, and Helm goes on. */
+  async full() {
+    const image = join(tmpdir(), `helm-mac-try-full-${process.pid}.dmg`), disk = join(tmpdir(), `helm-mac-try-full-${process.pid}`);
+    rmSync(image, { force: true });
+    mkdirSync(disk, { recursive: true });
+    const made = run("hdiutil", ["create", "-quiet", "-size", "3m", "-fs", "HFS+", "-volname", "helm-mac-try", image]), there = run("hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", disk, image]);
+    if (made.status !== 0 || there.status !== 0) throw new Error(made.stderr + there.stderr);
+    try {
+      pretend("dictates", () => {
+        mkdirSync(join(disk, "recordings")); symlinkSync(disk, join(data(), "dictation"));
+        leave("one");
+        // All but 60 KB. The small copy of a minute needs four times that.
+        const { bavail, bsize } = statfsSync(disk);
+        writeFileSync(join(disk, "filler"), Buffer.alloc(bavail * bsize - 60_000));
+      });
+      await helmRuns();
+      const first = appPid();
+      check("it is tried again", (await asks("recordings.retry", { id: "one" })).ok);
+      await until("it is written down", () => log().some((line) => line.msg === "recording tried again" && line.data.ok));
+      const sent = asked().find((line) => line.method === "dictation.transcribe");
+      check(`as it is (${JSON.stringify(sent)})`, sent.mimeType === "audio/wav" && sent.bytes === 44 + 60 * 32_000);
+      check("Helm still runs", appPid() === first);
+      check(`nothing is left of the copy (${readdirSync(recordings())})`, !readdirSync(recordings()).some((name) => name.includes(".m4a")));
+      const { bavail, bsize } = statfsSync(disk);
+      check(`its room is free again (${bavail * bsize})`, bavail * bsize > 30_000);
+    } finally {
+      say("app", "ending");
+      await until("the app ends", () => !appPid(), 8000).catch(() => {});
+      run("hdiutil", ["detach", "-force", "-quiet", disk]);
+      rmSync(image, { force: true }); rmSync(disk, { recursive: true, force: true });
+    }
+  },
   /** Chats at work: it asks, and work handed on counts for the chat it came from. The dialog is up for a moment. */
   async asks() {
     pretend("works");
@@ -390,11 +472,16 @@ const parts: Record<string, () => Promise<void>> = {
     check("nothing is read when a page opens it", !pointed("front").length);
     say("point", "point");
     await until("the overlay", () => pointed("mark").length);
+    // Dictated before, and written down only now.
+    say("point", "said", "Look at this:");
+    await wait(300);
+    check("the words wait", !pointed("insert").length);
     const { screen } = pointed("mark")[0];
     say("point", "at", JSON.stringify({ x: screen.x + 300, y: screen.y + 300 }));
     await until("a look at what is there", () => pointed("mark").length > 1);
     say("point", "region", JSON.stringify({ x: screen.x + 200, y: screen.y + 200, width: 300, height: 200 }));
     await until("the composer beside the rectangle", () => pointed("show").at(-1).kind === "region");
+    await until("the words are in it", () => pointed("insert").join() === String("Look at this:".length), 2000);
     check("below it", pointed("show").at(-1).frame.y === screen.y + 408 && pointed("mark").at(-1).fixed);
     check(`the app in front stays there (${front}, ${inFront()})`, inFront() === front);
     say("point", "ask", "What is this?");

@@ -184,23 +184,30 @@ int32_t helm_dictation_pack(const uint8_t *from, size_t from_length, const uint8
     NSData *sound = [NSData dataWithContentsOfFile:HelmText(from, from_length) options:NSDataReadingMappedIfSafe error:nil];
     NSURL *made = [NSURL fileURLWithPath:[HelmText(to, to_length) stringByAppendingString:@".new.m4a"]], *place = [NSURL fileURLWithPath:HelmText(to, to_length)];
     if (sound.length < head + 2) return 0;
-    BOOL good = YES;
+    BOOL good = NO;
     @autoreleasepool {
-        AVAudioFile *file = [[AVAudioFile alloc] initForWriting:made
-            settings:@{AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @16000, AVNumberOfChannelsKey: @1, AVEncoderBitRateKey: @32000}
-            commonFormat:AVAudioPCMFormatInt16 interleaved:YES error:nil];
-        const AVAudioFrameCount most = 65536;
-        AVAudioPCMBuffer *buffer = file ? [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:most] : nil;
-        good = buffer != nil;
-        for (NSUInteger at = head; good && at + 2 <= sound.length; at += most * 2) {
-            buffer.frameLength = (AVAudioFrameCount)MIN(most, (sound.length - at) / 2);
-            [sound getBytes:buffer.int16ChannelData[0] range:NSMakeRange(at, buffer.frameLength * 2)];
-            good = [file writeFromBuffer:buffer error:nil];
-        }
+        // On a full disk AVFoundation throws instead of giving an error. The recording is sent as it is then.
+        @try {
+            AVAudioFile *file = [[AVAudioFile alloc] initForWriting:made
+                settings:@{AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @16000, AVNumberOfChannelsKey: @1, AVEncoderBitRateKey: @32000}
+                commonFormat:AVAudioPCMFormatInt16 interleaved:YES error:nil];
+            const AVAudioFrameCount most = 65536;
+            AVAudioPCMBuffer *buffer = file ? [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:most] : nil;
+            good = buffer != nil;
+            for (NSUInteger at = head; good && at + 2 <= sound.length; at += most * 2) {
+                buffer.frameLength = (AVAudioFrameCount)MIN(most, (sound.length - at) / 2);
+                [sound getBytes:buffer.int16ChannelData[0] range:NSMakeRange(at, buffer.frameLength * 2)];
+                good = [file writeFromBuffer:buffer error:nil];
+            }
+        } @catch (NSException *problem) { (void)problem; good = NO; }
     }
+    // Its end is written when it is closed, and nobody says when that went wrong. The large one is deleted for it.
+    good = good && [[AVAudioFile alloc] initForReading:made error:nil].length >= (AVAudioFramePosition)(sound.length - head) / 2;
     // Only this person can read it, as the recording it came from.
     chmod(made.fileSystemRepresentation, 0600);
     if (good && !rename(made.fileSystemRepresentation, place.fileSystemRepresentation)) return 1;
+    // Emptied first: after a full disk AVFoundation never closes the file, and its space would be gone until Helm ends.
+    truncate(made.fileSystemRepresentation, 0);
     unlink(made.fileSystemRepresentation);
     return 0;
 }}

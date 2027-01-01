@@ -312,6 +312,43 @@ test "dictation puts its words into the composer" {
     assert last(mut app, "insert") == "and more"
 }
 
+test "words that come while pointing go in when the composer is back" {
+    for back in ["escape", "pick"] {
+        let app = opened("start")
+        say(mut app, "dictation", "yes")
+        say(mut app, "mic", "")
+        say(mut app, "point", "")
+        say(mut app, "said", " what is this ")
+        say(mut app, "said", "and that")
+        assert !did(mut app).contains("insert")
+        if back == "pick" { say(mut app, "at", "{\"x\":310,\"y\":710}"); say(mut app, "hit", "{\"no\":1,$BUTTON}") }
+        let _ = did(mut app)
+        say(mut app, back, "")
+        let todo = take_todo(mut app)
+        // After the composer is shown again, and once.
+        assert todo[todo.len() - 1] == Do { what: "insert", data: "what is this and that" }
+        say(mut app, "fit", "{}")
+        assert did(mut app).is_empty()
+    }
+}
+
+test "words that come while a question is on its way wait for what becomes of it" {
+    let app = opened("start")
+    say(mut app, "ask", "What is this?")
+    let _ = did(mut app)
+    say(mut app, "said", "and that")
+    assert did(mut app).is_empty()
+    say(mut app, "send", posted("", "No."))
+    assert last(mut app, "insert") == "and that"
+    // Closed: they don't turn up in the next one.
+    say(mut app, "point", "")
+    say(mut app, "said", "too late")
+    say(mut app, "ending", "")
+    say(mut app, "start", "")
+    say(mut app, "looked", looked_json(false))
+    assert !did(mut app).contains("insert")
+}
+
 test "nonsense from outside changes nothing" {
     let app = opened("key")
     for kind in ["front", "text", "shot", "send", "fit", "looked"] { say(mut app, kind, "{oops") }

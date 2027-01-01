@@ -1,6 +1,7 @@
 // The app itself: the queue between AppKit and the Blood core, starting, opening links, asking a question, and ending.
 #import "Helm.h"
 #import <fcntl.h>
+#import <signal.h>
 #import <sys/file.h>
 #import <unistd.h>
 
@@ -144,12 +145,23 @@ static NSMenu *mainMenu(void) {
     return bar;
 }
 
-/// Only one Helm at a time per data folder. False: another one has it and was brought up instead, so this one must end.
+/// The file that says which Helm has the folder. A letter in it: that one is ending.
+static int lock = -1;
+
+/// Only one Helm at a time per data folder. False: another one has it and was brought up instead, so this one must end. One
+/// that is ending is waited for: helmd's updater ends the old Helm and opens the new one in the same moment.
 int32_t helm_only_one(const uint8_t *folder, size_t length) { @autoreleasepool {
     NSString *path = [HelmText(folder, length) stringByAppendingPathComponent:@"app.lock"];
     // Never closed: macOS lets go of it when the app ends, however that happens. A child must not keep it.
-    int lock = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock < 0 || !flock(lock, LOCK_EX | LOCK_NB)) return 1;
+    lock = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0) return 1;
+    char ending;
+    // Longer than an ending may take: 25 seconds for a recording, and a few for helmd.
+    for (int tries = 0; tries < 350; tries++) {
+        if (!flock(lock, LOCK_EX | LOCK_NB)) { ftruncate(lock, 0); return 1; }
+        if (pread(lock, &ending, 1, 0) != 1) break;
+        usleep(100000);
+    }
     NSURL *own = NSBundle.mainBundle.bundleURL;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     [NSWorkspace.sharedWorkspace openApplicationAtURL:own configuration:[NSWorkspaceOpenConfiguration configuration]
@@ -157,6 +169,27 @@ int32_t helm_only_one(const uint8_t *folder, size_t length) { @autoreleasepool {
     dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
     return 0;
 }}
+
+void helm_ends(void) { if (lock >= 0) pwrite(lock, "e", 1, 0); }
+
+static void caught(int signal) { (void)signal; }
+
+/// `kill`, helmd's updater and a closed terminal end the app by a signal. Unanswered, that would cut a dictation short and leave
+/// helmd running, which the next Helm would take for somebody else's.
+void helm_signals(void) {
+    static NSMutableArray *sources;
+    sources = [NSMutableArray new];
+    for (NSNumber *one in @[@SIGTERM, @SIGINT, @SIGHUP]) {
+        // Not SIG_IGN: helmd and all it starts would inherit that.
+        struct sigaction nothing = {.sa_handler = caught, .sa_flags = SA_RESTART};
+        sigaction(one.intValue, &nothing, NULL);
+        // Not the main queue: it stands still while a dialog is up.
+        dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, one.unsignedLongValue, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        dispatch_source_set_event_handler(source, ^{ helm_ends(); HelmPost(@"app", @"ending", @""); });
+        dispatch_resume(source);
+        [sources addObject:source];
+    }
+}
 
 /// Test builds only: a picture of each of the app's own windows, drawn by the app itself. So nothing of the screen is read, and
 /// macOS has nothing to ask. What macOS puts behind a window (its blur) and its shadow are missing.

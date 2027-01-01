@@ -12,6 +12,10 @@ pub shareable extern service Mac {
     fn exit() = "helm_exit"
     fn fail(why: [u8]) = "helm_fail"
     fn only_one(folder: [u8]) -> i32 = "helm_only_one"
+    /// From now on a signal to end (`kill`, helmd's updater) ends the app as a logout does.
+    fn signals() = "helm_signals"
+    /// The app ends now. Another one that is opened meanwhile waits for that.
+    fn ends() = "helm_ends"
     fn bundle(what: [u8], mut out: [u8]) -> i64 = "helm_bundle"
     fn ask(json: [u8]) = "helm_ask"
     fn open_in(app: [u8], url: [u8], to: [u8], kind: [u8]) = "helm_open_in"

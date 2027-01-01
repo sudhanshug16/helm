@@ -11,7 +11,7 @@ priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clo
     let is_test = c.bundle != RELEASED
     let room = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/${if c.bundle.is_empty() { "dev.helm.mac.test" } else { c.bundle }}"
     c.data = std.sys.Env.var("HELM_DATA_DIR") ?? if is_test { "$room/helmd" } else { "${c.home}/.helm" }
-    c.own = std.sys.Env.var("HELM_APP_DIR") ?? if is_test { "$room/app" } else { "${c.home}/Library/Application Support/Helm" }
+    c.own = std.sys.Env.var("HELM_APP_DIR") ?? if is_test { "$room/app" } else { released_folder(c.home) }
     let port = std.num.parse_u64(std.sys.Env.var("HELM_LOCAL_PORT") ?? "") ?? if is_test { 4342 } else { 4242 }
     if port < 1000 || port > 65_535 { return .Err("HELM_LOCAL_PORT isn't a port.") }
     c.port = port.to_u16()
@@ -22,10 +22,14 @@ priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clo
     .Ok(c)
 }
 
+/// Where the released app keeps its own files. Electron named the folder after its package, and this app goes on with what is in
+/// it: `ardia.json`, `telemetry.json`, clips not sent yet.
+pub fn released_folder(home: str) -> str { "$home/Library/Application Support/@helm/desktop" }
+
 /// Whether a folder is one of the released app's, or in one, however it is written.
 pub fn is_real(folder: str, home: str) -> bool {
     let path = std.text.ascii_lower_str("${std.path.normalize(folder)}/")
-    path.starts_with(std.text.ascii_lower_str("$home/.helm/")) || path.starts_with(std.text.ascii_lower_str("$home/Library/Application Support/Helm/"))
+    path.starts_with(std.text.ascii_lower_str("$home/.helm/")) || path.starts_with(std.text.ascii_lower_str("${released_folder(home)}/"))
 }
 
 /// The core's ways to the other threads.
@@ -35,6 +39,7 @@ pub linear struct Ways {
     link: std.sync.Sink<helm.link.Out>
     waker: std.sys.Waker
     jobs: std.sync.Sink<Job>
+    long: std.sync.Sink<Job>
 }
 
 /// Hears one thing after the other, for as long as the app runs.
@@ -47,7 +52,7 @@ priv fn core(move w: Ways) needs { Quick } {
         app.now = std.sys.Clock.now() / 1_000_000
         while app.next() is .Some(msg) { helm.modules.hear(mut app, msg) }
         for order in app.take_orders() { let _ = w.engine.send(order.clone()) }
-        for job in app.take_jobs() { let _ = w.jobs.send(job.clone()) }
+        for job in app.take_jobs() { let _ = if job.long { w.long.send(job.clone()) } else { w.jobs.send(job.clone()) } }
         let frames = app.take_frames()
         for f in frames { if app.link.up { let _ = w.link.send(.Text(f.clone())) } }
         if app.is_link_over() { let _ = w.link.send(.Stop) }
@@ -62,11 +67,13 @@ priv fn core(move w: Ways) needs { Quick } {
         let msg = parse(room[0..n.to_u64()])
         if msg.to == "app" { ready = true; from_mac(mut app, msg) } else { helm.modules.hear(mut app, msg) }
     }
-    let Ways { config: _, engine, link, waker, jobs } = move w
+    let Ways { config: _, engine, link, waker, jobs, long } = move w
     engine.release()
     link.release()
     jobs.close()
     jobs.release()
+    long.close()
+    long.release()
     waker.release()
 }
 
@@ -114,6 +121,7 @@ pub fn main() -> u8 {
         }
         Mac.private_file("${config.own}/logs/main.jsonl")
         if Mac.only_one(config.own) == 0 { return 0 }
+        Mac.signals()
         helm.report.watch(config)
         try { run(config)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Helm couldn't start its threads."); return 1 } }
         0
@@ -156,6 +164,7 @@ priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
     let orders = std.sync.Channel.unbounded<helm.engine.Order>()
     let out = std.sync.Channel.unbounded<helm.link.Out>()
     let jobs = std.sync.Channel.unbounded<Job>()
+    let long = std.sync.Channel.unbounded<Job>()
 
     let engine = start("helm engine", EngineArgs { config: config.clone(), orders: orders.with_receiver { r => r.share() } }, { move a =>
         let EngineArgs { config, orders } = move a
@@ -164,9 +173,11 @@ priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
     let link = start("helm link", helm.link.Wire.new(config, out.with_receiver { r => r.share() }, move poller), { move w =>
         helm.link.run(move w)
     })
-    // Three, so that a big file on its way doesn't hold up a small question.
-    let (one, two, three) = (start_slow(config, jobs), start_slow(config, jobs), start_slow(config, jobs))
-    let core = start("helm core", Ways { config: config.clone(), engine: orders.sink(), link: out.sink(), waker: move waker, jobs: jobs.sink() }, { move w =>
+    // Two kinds, so that what takes minutes never holds up a small question.
+    let threads: Vec<std.sys.Thread<()>> = []
+    for _ in 0..3 { threads.push(start_slow(config, jobs)) }
+    for _ in 0..4 { threads.push(start_slow(config, long)) }
+    let core = start("helm core", Ways { config: config.clone(), engine: orders.sink(), link: out.sink(), waker: move waker, jobs: jobs.sink(), long: long.sink() }, { move w =>
         core(move w)
     })
     Mac.run()
@@ -174,10 +185,9 @@ priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
     std.sys.Thread.join(move core)
     std.sys.Thread.join(move engine)
     std.sys.Thread.join(move link)
-    std.sys.Thread.join(move one)
-    std.sys.Thread.join(move two)
-    std.sys.Thread.join(move three)
+    for t in move threads { std.sys.Thread.join(move t) }
     orders.release()
     out.release()
     jobs.release()
+    long.release()
 }

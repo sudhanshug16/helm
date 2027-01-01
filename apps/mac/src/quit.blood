@@ -15,6 +15,8 @@ pub fn State.new() -> State { State {} }
 /// Nothing is heard any more.
 pub fn is_over(app: helm.App) -> bool { app.quit.over }
 
+/// How long helmd is asked about chats. Whatever goes wrong with that, Quit goes on.
+priv const ASK_MS: u64 = 4_000
 /// How long a recording may take to be saved.
 priv const LONGEST_MS: u64 = 25_000
 
@@ -28,11 +30,14 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "updated" => { app.quit.again = true; end(mut app) }
         "chats" => {
             if app.quit.step != .Asks { return }
+            app.cancel("quit", "unknown")
             let n = std.num.parse_u64(msg.data) ?? 0
             if n == 0 { end(mut app); return }
             helm.log.info(app.config, "app", "asks before it quits", "{\"chats\":$n}")
             helm.Mac.ask(question(n))
         }
+        // No answer. What isn't known by now doesn't count.
+        "unknown" => if app.quit.step == .Asks { helm.log.warn(app.config, "app", "could not ask about chats", ""); end(mut app) }
         "answer" => if app.quit.step == .Asks { if msg.data == "yes" { end(mut app) } else { app.quit.step = .Runs } }
         "released" | "late" => {
             if app.quit.step != .Ends || (app.holds.len() > 0 && msg.kind == "released") { return }
@@ -57,12 +62,17 @@ priv fn ask(mut app: helm.App, again: bool) {
     app.quit.step = .Asks
     app.quit.again = again
     // A helmd that something else started goes on without the app.
-    if app.engine.facts.owned { app.work("quit", "chats", "") } else { app.tell("quit", "chats", "0") }
+    if app.engine.facts.owned {
+        app.work("quit", "chats", "")
+        app.after(ASK_MS, "quit", "unknown", "")
+    } else { app.tell("quit", "chats", "0") }
 }
 
 priv fn end(mut app: helm.App) needs { helm.Quick } {
     if app.quit.step == .Ends || app.quit.step == .Gone { return }
     app.quit.step = .Ends
+    app.cancel("quit", "unknown")
+    helm.Mac.ends()
     helm.log.info(app.config, "app", "quitting", "")
     app.after(LONGEST_MS, "quit", "late", "")
     // Whoever has something to save calls `app.hold` when it hears this.

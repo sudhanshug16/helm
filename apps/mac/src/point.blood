@@ -190,6 +190,8 @@ priv struct Session {
     /// A question went out, so its picture is kept.
     sent: bool = false
     error: str = ""
+    /// What was dictated and isn't in the text yet. It goes after what is there.
+    said: str = ""
     thread: str = ""
     /// The id of a question that may have arrived: the same text again is posted once.
     tried: str = ""
@@ -311,12 +313,18 @@ pub fn take(mut app: helm.App, msg: helm.Msg) {
         "ending" => close(mut app, "ended", false)
         "send" => sent(mut app, msg.data)
         "shot" => shot(mut app, msg.data)
+        "said" => if app.point.s.stage == .Asks || app.point.s.stage == .Points { app.point.s.said = "${app.point.s.said} ${msg.data.trim()}".trim() }
         _ => match app.point.s.stage {
             .Asks => asks(mut app, msg)
             .Points => points(mut app, msg)
             _ => {}
         }
     }
+    let s = app.point.s
+    // Words can arrive while the overlay is up or the question is on its way. They go in once the text can be changed again.
+    if s.said.is_empty() || s.stage != .Asks || s.busy || !s.question.is_empty() { return }
+    act(mut app, "insert", helm.cut(s.said, LONGEST_QUESTION))
+    app.point.s.said = ""
 }
 
 // --- Opening and closing ------------------------------------------------------------------------------------------------
@@ -477,8 +485,6 @@ priv fn asks(mut app: helm.App, msg: helm.Msg) {
         "ask" => ask(mut app, msg.data)
         "late send" => if !app.point.s.question.is_empty() && !app.point.s.busy { post(mut app) }
         "mic" => app.tell("dictation", "ask", "point")
-        // What was dictated. It goes after what is there.
-        "said" => if !msg.data.trim().is_empty() { act(mut app, "insert", helm.cut(msg.data.trim(), LONGEST_QUESTION)) }
         "open" => {
             if app.point.s.thread.is_empty() { return }
             let thread = app.point.s.thread.clone()
@@ -727,7 +733,7 @@ priv fn post(mut app: helm.App) {
     app.point.s.busy = true
     app.point.s.picked = context(app.point.s)
     log(mut app, "\"asked\":true,\"chars\":$chars,\"picture\":${!job.picture.path.is_empty()}")
-    app.work("point", "send", std.json.encode(job))
+    app.work_long("point", "send", std.json.encode(job))
     // On its way: what was marked doesn't have to be any more.
     act(mut app, "unmark", "")
     show(mut app)

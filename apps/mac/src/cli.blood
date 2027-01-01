@@ -152,6 +152,6 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
 }
 
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
-    app.work("cli", "${if call.method == "cli.install" { "install" } else { "status" }} ${call.id}", "")
+    if call.method == "cli.install" { app.work_long("cli", "install ${call.id}", "") } else { app.work("cli", "status ${call.id}", "") }
     .Later
 }
