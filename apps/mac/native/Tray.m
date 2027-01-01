@@ -10,10 +10,35 @@ static BOOL isOpen;
 /// What the menu should show, and what it does. An open menu stays as it is, so what comes meanwhile waits here.
 static NSArray<NSDictionary *> *wanted, *shown;
 
+static BOOL canPatchInPlace(NSMenu *menu) {
+    if (!shown || shown.count != wanted.count || (NSUInteger)menu.numberOfItems != wanted.count) return NO;
+    for (NSUInteger i = 0; i < wanted.count; i++) {
+        NSDictionary *a = shown[i], *b = wanted[i];
+        if (([a[@"label"] length] == 0) != ([b[@"label"] length] == 0)) return NO;
+        if (![(a[@"key"] ?: @"") isEqualToString:(b[@"key"] ?: @"")]) return NO;
+        if ([a[@"shift"] boolValue] != [b[@"shift"] boolValue]) return NO;
+    }
+    return YES;
+}
+
 static void fill(void) {
-    if (!item || isOpen || [wanted isEqual:shown]) return;
-    shown = wanted;
+    if (!item || [wanted isEqual:shown]) return;
     NSMenu *menu = item.menu;
+    if (isOpen) {
+        if (!canPatchInPlace(menu)) return;
+        for (NSUInteger i = 0; i < wanted.count; i++) {
+            NSDictionary *line = wanted[i];
+            if ([line isEqual:shown[i]] || ![line[@"label"] length]) continue;
+            NSMenuItem *entry = [menu itemAtIndex:(NSInteger)i];
+            entry.title = line[@"label"];
+            entry.representedObject = line;
+            entry.enabled = [line[@"id"] length] > 0;
+            entry.state = [line[@"on"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        shown = wanted;
+        return;
+    }
+    shown = wanted;
     [menu removeAllItems];
     for (NSDictionary *line in wanted) {
         NSString *label = line[@"label"];
@@ -30,7 +55,7 @@ static void fill(void) {
 
 @implementation HelmTray
 - (void)pressed:(NSMenuItem *)entry { HelmPost(entry.representedObject[@"to"], @"menu", entry.representedObject[@"id"]); }
-- (void)menuWillOpen:(NSMenu *)menu { (void)menu; isOpen = YES; }
+- (void)menuWillOpen:(NSMenu *)menu { (void)menu; isOpen = YES; HelmPost(@"tray", @"open", @""); }
 - (void)menuDidClose:(NSMenu *)menu {
     (void)menu;
     isOpen = NO;

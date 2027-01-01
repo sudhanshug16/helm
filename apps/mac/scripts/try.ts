@@ -287,7 +287,7 @@ async function update(meanwhile?: () => void, begin: () => unknown = () => say("
   const server = await github();
   try {
     open();
-    await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
+    await until("the menu offers it", () => menu().includes("Update to Latest (9.9.9)"));
     const first = appPid();
     await begin();
     await until("the menu says so", () => menu().includes("Updating to 9.9.9…"), 5000);
@@ -298,7 +298,7 @@ async function update(meanwhile?: () => void, begin: () => unknown = () => say("
     check(`nothing is left (${readdirSync(room)})`, !existsSync(join(own(), "update")) && !readdirSync(room).some((name) => name.endsWith(".helm-update")));
     await until("its own helmd is up, without Ardia", async () => await healthy() && log().filter((line) => line.msg === "engine" && line.data?.state === "ready").length === 2);
     // It is the newest now, so nothing is offered. This helmd is the real one.
-    check("nothing more to update", !menu().includes("Update to 9.9.9"));
+    check("nothing more to update", !menu().includes("Update to Latest (9.9.9)"));
   } finally { server.close(); }
 }
 
@@ -308,11 +308,11 @@ async function refused(why: RegExp, ...release: Parameters<typeof github>): Prom
   const server = await github(...release);
   try {
     open();
-    await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
+    await until("the menu offers it", () => menu().includes("Update to Latest (9.9.9)"));
     const first = appPid();
     say("updates", "menu", "install");
     await until("it is refused", () => log().some((line) => line.msg === "update failed" && why.test(line.data.error)), 60_000);
-    check("the old one still runs", appPid() === first && installed() !== "9.9.9" && menu().includes("Update to 9.9.9"));
+    check("the old one still runs", appPid() === first && installed() !== "9.9.9" && menu().includes("Update to Latest (9.9.9)"));
     check("nothing is left", !existsSync(join(own(), "update")));
   } finally { server.close(); }
 }

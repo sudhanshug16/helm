@@ -12,10 +12,24 @@ priv enum Step {
     Installing
 }
 
+@derive(Copy, Eq)
+priv enum Check {
+    None
+    /// Quiet check started when the menu opened: no "Checking…" line and no notification.
+    Quiet
+    /// The person clicked "Check for Updates…".
+    Manual
+    /// The person clicked "Update to Latest (…)": check first, then install the newest found.
+    Install
+}
+
 pub struct State {
     /// The newest version this app can put in, and where from.
     priv found: helm.install.Want = helm.install.Want {}
-    priv checking: bool = false
+    priv check: Check = .None
+    /// `app.now` when the last check finished (or helmd reported a fresher `checkedAt`).
+    priv checked_at: Option<u64> = .None
+    priv seen_checked: str = ""
     priv step: Step = .None
     /// The one on its way.
     priv want: helm.install.Want = helm.install.Want {}
@@ -24,7 +38,9 @@ pub struct State {
 pub fn State.new() -> State { State {} }
 
 /// helmd looks at GitHub by itself, and tells whoever listens to it. This is for the time nobody does.
-priv const LOOK_MS: u64 = 3_600_000
+priv const LOOK_MS: u64 = 900_000
+/// Opening the menu starts a quiet check when the last check is at least this old.
+priv const STALE_MS: u64 = 300_000
 /// Its own, so that helmd never hands it the Electron app's file (`desktopCommandAssets`).
 priv const PLATFORM: str = "darwin-arm64-small"
 
@@ -54,22 +70,57 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "link" => if msg.data == "up" { app.tell("updates", "look", "") }
         "look" => { app.work_long("updates", "status", ""); app.after(LOOK_MS, "updates", "look", "") }
         "status" => take(mut app, msg.data)
+        "open" => if app.updates.step == .None && !app.updates.ending && app.updates.check == .None && is_stale(app) {
+            app.updates.check = .Quiet
+            app.work_long("updates", "check", "")
+        }
         "menu" => match msg.data {
-            "check" => if !app.updates.checking {
-                app.updates.checking = true
-                app.menu_changed()
-                app.work_long("updates", "check", "")
+            "check" => if app.updates.step == .None && !app.updates.ending {
+                let idle = app.updates.check == .None
+                if idle || app.updates.check == .Quiet {
+                    app.updates.check = .Manual
+                    app.menu_changed()
+                    if idle { app.work_long("updates", "check", "") }
+                }
             }
-            "install" => begin(mut app, app.updates.found.clone())
+            "install" => if app.updates.step == .None && !app.updates.ending {
+                let idle = app.updates.check == .None
+                if idle || app.updates.check == .Quiet {
+                    app.updates.check = .Install
+                    app.menu_changed()
+                    if idle { app.work_long("updates", "check", "") }
+                }
+            }
             _ => {}
         }
-        // The menu closes on the click, so the answer comes as a notification.
+        // The menu closes on the click, so the answer comes as a notification (unless quiet or installing).
         "check" => {
-            app.updates.checking = false
-            app.menu_changed()
+            let mode = app.updates.check
+            app.updates.check = .None
+            if !msg.data.is_empty() { app.updates.checked_at = .Some(app.now) }
+            let remembered = app.updates.found.clone()
+            let failed = check_failed(msg.data)
             if msg.data.is_empty() { helm.log.warn(app.config, "app", "update check failed", "") }
-            take(mut app, msg.data)
-            say(mut app, answer(msg.data, app.config.version))
+            if !failed { take(mut app, msg.data) }
+            app.menu_changed()
+            match mode {
+                .Quiet => {}
+                .Manual => {
+                    if failed { take(mut app, msg.data) }
+                    say(mut app, answer(msg.data, app.config.version))
+                }
+                .Install => {
+                    if failed {
+                        if !remembered.version.is_empty() { begin(mut app, remembered) }
+                        else { say(mut app, answer(msg.data, app.config.version)) }
+                    } else if !app.updates.found.version.is_empty() {
+                        begin(mut app, app.updates.found.clone())
+                    } else {
+                        say(mut app, answer(msg.data, app.config.version))
+                    }
+                }
+                .None => {}
+            }
         }
         "command" => match command(msg.data) {
             .Ok(want) => begin(mut app, want)
@@ -158,8 +209,16 @@ pub fn menu(app: helm.App) -> Vec<helm.Item> {
     let u = app.updates
     if target(app.config).is_empty() { return [] }
     if u.step != .None { return [helm.Item.read("Updating to ${u.want.version}…")] }
-    if !u.found.version.is_empty() { return [helm.Item.press("updates", "install", "Update to ${u.found.version}")] }
-    [if u.checking { helm.Item.read("Checking for Updates…") } else { helm.Item.press("updates", "check", "Check for Updates…") }]
+    if u.check == .Manual || u.check == .Install { return [helm.Item.read("Checking for Updates…")] }
+    if !u.found.version.is_empty() { return [helm.Item.press("updates", "install", "Update to Latest (${u.found.version})")] }
+    [helm.Item.press("updates", "check", "Check for Updates…")]
+}
+
+priv fn is_stale(app: helm.App) -> bool {
+    match app.updates.checked_at {
+        .None => true
+        .Some(at) => app.now >= at && app.now - at >= STALE_MS
+    }
 }
 
 // --- What helmd says ----------------------------------------------------------------------------------------------------
@@ -169,6 +228,7 @@ pub fn menu(app: helm.App) -> Vec<helm.Item> {
 priv struct Status {
     repo: str = ""
     @std.Json(rename: "latestVersion") latest: str = ""
+    @std.Json(rename: "checkedAt") checked_at: str = ""
     @std.Json(rename: "desktopPlatforms") platforms: Option<Vec<str>> = .None
     pods: Vec<Pod> = []
 }
@@ -180,9 +240,20 @@ priv fn status(json: str) -> Option<Status> {
     if is_repo(s.repo) { .Some(s) } else { .None }
 }
 priv fn fits(s: Status) -> bool { if s.platforms is .Some(all) { all.contains(PLATFORM) } else { true } }
+priv fn check_failed(json: str) -> bool {
+    let .Some(s) = status(json) else { return true }
+    s.latest.is_empty() || (s.pods.len() > 0 && s.pods[0].phase == "error")
+}
 
 priv fn take(mut app: helm.App, json: str) {
     let .Some(s) = status(json) else { return }
+    if !s.checked_at.is_empty() {
+        if !app.updates.seen_checked.is_empty() && s.checked_at != app.updates.seen_checked {
+            app.updates.checked_at = .Some(app.now)
+        }
+        app.updates.seen_checked = s.checked_at.clone()
+    }
+    if s.latest.is_empty() && s.pods.len() > 0 && s.pods[0].phase == "error" { return }
     let new = is_newer(s.latest, app.config.version) && fits(s)
     app.updates.found = if new { helm.install.Want { repo: s.repo.clone(), version: bare(s.latest) } } else { helm.install.Want {} }
     app.menu_changed()
