@@ -910,10 +910,10 @@ try {
         "/S",
         "/NO-LAUNCH",
         "/NO-PATH",
-        "/D=$installDir",
-        "/START-MENU=$startMenuDir",
-        "/PROTOCOL-KEY=$instProtoSubKey",
-        "/UNINSTALL-KEY=$uninstSubKey"
+        "`"/D=$installDir`"",
+        "`"/START-MENU=$startMenuDir`"",
+        "`"/PROTOCOL-KEY=$instProtoSubKey`"",
+        "`"/UNINSTALL-KEY=$uninstSubKey`""
     ) -PassThru -Wait
     if ($inst1.ExitCode -ne 0) { throw "Helm_1.0.0_x64.exe installer failed (exit $($inst1.ExitCode))" }
 
@@ -972,10 +972,10 @@ try {
         "/S",
         "/NO-LAUNCH",
         "/NO-PATH",
-        "/D=$installDir",
-        "/START-MENU=$startMenuDir",
-        "/PROTOCOL-KEY=$instProtoSubKey",
-        "/UNINSTALL-KEY=$uninstSubKey"
+        "`"/D=$installDir`"",
+        "`"/START-MENU=$startMenuDir`"",
+        "`"/PROTOCOL-KEY=$instProtoSubKey`"",
+        "`"/UNINSTALL-KEY=$uninstSubKey`""
     ) -PassThru -Wait
     if ($inst2.ExitCode -ne 0) { throw "Helm_2.0.0_x64.exe upgrade over running v1.0.0 failed (exit $($inst2.ExitCode))" }
     $verAfterExeUpgrade = (Get-Content -Path (Join-Path $installDir "resources\VERSION") -Raw).Trim()
@@ -1038,10 +1038,10 @@ try {
         "/UNINSTALL",
         "/S",
         "/NO-PATH",
-        "/D=$installDir",
-        "/START-MENU=$startMenuDir",
-        "/PROTOCOL-KEY=$instProtoSubKey",
-        "/UNINSTALL-KEY=$uninstSubKey"
+        "`"/D=$installDir`"",
+        "`"/START-MENU=$startMenuDir`"",
+        "`"/PROTOCOL-KEY=$instProtoSubKey`"",
+        "`"/UNINSTALL-KEY=$uninstSubKey`""
     ) -PassThru -Wait
     if ($uninstProc.ExitCode -ne 0) { throw "Uninstall Helm.exe failed (exit $($uninstProc.ExitCode))" }
     if (Test-Path "HKCU:\$uninstSubKey") { throw "Uninstall did not remove HKCU Uninstall key" }
