@@ -20,8 +20,8 @@ export type BeatBody = Pick<RunBeatRequest, "podName" | "leaving" | "working" | 
 
 /** A beat holds at most this many characters of checkpoints; JSON in UTF-8 can take more bytes than characters. */
 const BEAT_CHARS = RUN_BEAT_MAX_BYTES / 3;
-/** How often a Hub that this pod leaves is told so. */
-const PART_TRIES = 3;
+/** For this long a Hub that this pod leaves is told so: less than OWNER_STOPS_MS, so that what runs here need not stop. */
+const PART_MS = OWNER_STOPS_MS / 2;
 
 /** Talks to the Hub, keeps what it said last, and says whether that lets this pod work (rules 2 and 3 in `run-continuity.ts`). */
 export class HubLink {
@@ -55,6 +55,8 @@ export class HubLink {
     wall: () => number;
     /** The id of the Hub this pod is bound to, over a restart. */
     memory: { boundHub(): string | undefined; bindHub(id: string | undefined): void };
+    /** Somebody claims a run of this pod, or has one that is still this pod's by the ops. */
+    moving: () => boolean;
     /** Write into the op log that this pod leaves its Hub. */
     leaves: () => void;
     /** Asked for every request: what it says must be true when it is sent. */
@@ -114,15 +116,14 @@ export class HubLink {
    */
   private async part(hub: RunHub): Promise<void> {
     this.deps.leaves();
-    for (let i = 0; i < PART_TRIES; i++) {
+    for (const until = this.now + this.scaled(PART_MS); this.now < until; await pause(this.deps.clock, this.deps.beatMs)) {
       try {
         const answer = await this.send(hub);
         await hub.sync();
-        if (answer?.lost.every((holder) => holder.decided)) break;
+        if (answer && !this.deps.moving()) break;
       } catch (e) {
         this.deps.logger.info("the Hub that this computer leaves does not answer", { area: "continuity", error: errorMessage(e) });
       }
-      if (i < PART_TRIES - 1) await pause(this.deps.clock, this.deps.beatMs);
     }
     this.deps.memory.bindHub(undefined);
   }
@@ -198,8 +199,9 @@ export class HubLink {
       const { success, data } = RunBeatLate.safeParse(raw);
       if (success) {
         this.lastStamp = Math.max(this.lastStamp, data.late);
-        // A newer beat of this helmd was faster, or the computer's clock was set back before helmd was started again.
-        if (again && sentAt > this.answeredAt) continue;
+        if (sentAt < this.answeredAt) return undefined; // a newer beat of this helmd was faster
+        // Maybe it still is, or the computer's clock was set back before helmd was started again.
+        if (again) continue;
         throw new Error("a later beat came first");
       }
       const answer = RunBeatResponse.parse(raw);

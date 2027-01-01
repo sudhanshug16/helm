@@ -208,6 +208,7 @@ export class RunContinuity {
       podId: deps.core.podId, hub: deps.runHub, silentMs: deps.timing.silentMs, beatMs: deps.timing.beatMs, logger: deps.logger,
       clock: this.clock, wall: () => clock.now(), memory: deps.store,
       leaves: () => void deps.core.settings.set(RUN_HUB_LEFT_PREFIX + deps.core.podId, new Date(clock.now()).toISOString()),
+      moving: () => this.claimed.length > 0 || this.lost.size > 0,
       body: () => this.beatBody(), heard: (answer, sentAt) => this.onAnswer(answer, sentAt),
     });
   }
@@ -841,6 +842,8 @@ export class RunContinuity {
 
   private beatBody(): BeatBody {
     const leaving = this.stopped ? "shutdown" : this.asleep && "sleep";
+    // Nobody says goodbye before everything stands still, also if this Hub was set up a moment ago.
+    if (this.asleep) this.holdAll();
     return {
       podName: this.deps.podName.slice(0, 200),
       ...(leaving && { leaving }),
@@ -947,7 +950,7 @@ export class RunContinuity {
     if (lost && !outranks(lost, run)) this.lost.delete(run.id);
     if (isTerminalRunStatus(run.status)) {
       if (run.status === "cancelled") this.keepWhatItDid(run, remote);
-      if (run.podId === core.podId) this.ended.set(run.id, { runId: run.id, epoch: run.epoch, status: run.status, at: this.now });
+      if (run.podId === core.podId && this.link.connected) this.ended.set(run.id, { runId: run.id, epoch: run.epoch, status: run.status, at: this.now });
       for (const map of [this.records, this.theirs, this.shown, this.lost, this.given, this.goneSince, this.refused, this.kept, this.wentOn, this.behind, this.waits, this.freed, this.sent]) map.delete(run.id);
       this.deps.store.drop(run.id);
       const held = this.held.get(run.id);
