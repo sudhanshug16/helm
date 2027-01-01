@@ -6,6 +6,7 @@ import type { HubSyncFileEntry } from "@helm/protocol";
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { CLOUD_FOLDER_MARKER, CloudFolderUnavailableError, scanLocalDirectory, syncDirectoryWithHub } from "../files/cloud-folder-sync";
 import { HubSyncRelay, type HubSyncRelayDeps } from "../hub/sync-relay";
+import { makeMember } from "./hub-helper";
 
 /** The real sync function and transport of two pods, against a real Hub on a port of its own. */
 let root: string, hub: HubServer, conn: { url: string; apiKey: string }, userId: string;
@@ -38,13 +39,8 @@ const putHubBack = () => whileHubIsStopped((data, backup) => {
 });
 
 async function useNewAccount(url: string, email: string) {
-  const made = (await (await fetch(`${url}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email }),
-  })).json()) as { user: { id: string }; apiKey: { key: string } };
-  userId = made.user.id;
-  conn = { url, apiKey: made.apiKey.key };
+  conn = { url, apiKey: await makeMember(hub, { email }) };
+  userId = hub.store.getUserByEmail(email)!.id;
 }
 
 beforeEach(async () => {

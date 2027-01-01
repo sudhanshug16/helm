@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { HUB_SETTING_KEY } from "@helm/protocol";
+import { HUB_SETTING_KEY, HubInviteAcceptedSchema, parseHubInviteLink } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
 import {
@@ -102,6 +102,7 @@ Usage:
   helm update [options]                 Update helm / helmd from GitHub Releases (--check, --version)
 
 Hub subcommands:
+  helm hub login '<invite link>'         Sign this computer in with a one-time invite
   helm hub login --url <url> --key <key> [--admin-key <key>]
   helm hub status                       Show Hub identity, 5h/weekly spend, providers & local CLIs
   helm hub providers [--stats]          List /p/<slug> providers (or live quota stats with --stats)
@@ -137,6 +138,7 @@ Environment:
 export const HUB_HELP = `helm hub — Connect to Helm Hub, manage providers/OAuth & local coding CLIs
 
 Usage:
+  helm hub login '<invite link>'
   helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]
   helm hub status
   helm hub providers [--stats]
@@ -472,14 +474,15 @@ async function hubRequest<T>(
   path: string,
   opts: {
     method?: string;
-    key: string;
+    /** None for what needs no sign-in: accepting an invite. */
+    key?: string;
     body?: unknown;
     fetchImpl: typeof fetch;
   },
 ): Promise<{ status: number; data: T }> {
   const url = `${normalizeHubUrl(baseUrl)}${path}`;
   const headers: Record<string, string> = {
-    authorization: `Bearer ${opts.key}`,
+    ...(opts.key !== undefined && { authorization: `Bearer ${opts.key}` }),
     accept: "application/json",
   };
   let bodyStr: string | undefined;
@@ -858,11 +861,12 @@ function waitForLoopbackCallback(opts: {
 async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
   const { positional, flags } = parseArgs(args);
   if (boolFlag(flags, "--help")) {
-    out("Usage: helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]");
+    out("Usage: helm hub login '<invite link>'\n       helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]");
     return 0;
   }
 
-  const rawUrl = stringFlag(flags, "--url") ?? positional[0];
+  const invite = parseHubInviteLink(positional[0] ?? stringFlag(flags, "--url") ?? "");
+  const rawUrl = invite?.hubUrl ?? stringFlag(flags, "--url") ?? positional[0];
   let key = stringFlag(flags, "--key", "--api-key") ?? positional[1];
   let adminKey = stringFlag(flags, "--admin-key");
 
@@ -878,8 +882,13 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   }
   const hubUrl = normalizeHubUrl(rawUrl);
 
+  const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+  if (invite) {
+    const accepted = await hubRequest<unknown>(hubUrl, "/api/invites/accept", { method: "POST", body: { token: invite.token, deviceName: hostname().slice(0, 80) || "Computer" }, fetchImpl });
+    key = HubInviteAcceptedSchema.parse(accepted.data).apiKey.key;
+  }
   if (!key && !adminKey) {
-    throw new Error("Missing --key <key> (or --admin-key <key>).");
+    throw new Error(rawUrl.includes("/invite") ? "That invite link is not complete. Put it in quotes, with all that comes after the #." : "Missing --key <key> (or --admin-key <key>).");
   }
 
   // Auto-detect hka_... bootstrap admin key passed via --key.
@@ -888,7 +897,6 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
     key = undefined;
   }
 
-  const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
   let verifiedUserSummary: string | undefined;
   let verifiedAdminSummary: string | undefined;
 

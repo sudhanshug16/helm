@@ -1,9 +1,10 @@
 import type { HubActiveTransfer, HubProviderType } from "@helm/protocol";
 import type { Context } from "hono";
 import type { z } from "zod";
-import type { HubAuth } from "./auth";
+import { stoppedMeanwhile, type HubAuth } from "./auth";
 import type { HubBlobStore } from "./blob-store";
 import type { HubStore } from "./db";
+import type { EnsuredPod } from "./routes/cloud";
 
 export const HUB_VERSION = "0.1.0";
 
@@ -48,8 +49,6 @@ export interface HubContext {
   upstreamKeys: Partial<Record<ProxyProvider, string>>;
   upstreamBases: Partial<Record<ProxyProvider, string>>;
   fetch: FetchLike;
-  /** Whether non-admin users may push to `org/shared.git`. */
-  orgRepoWritable: boolean;
   /** Max accepted webhook body, bytes. */
   maxWebhookBytes: number;
   /** Max accepted clip video upload (`POST /api/clips`), bytes. */
@@ -57,9 +56,15 @@ export interface HubContext {
   /** Max accepted sync file upload (`PUT /api/sync/files/content`), bytes. */
   maxSyncFileBytes?: number;
   /** Content-addressed blob store (S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
-  blobStore?: HubBlobStore;
+  blobStore: HubBlobStore;
   /** Live fleet-wide in-flight transfers per user (`userId -> Map<transferId, { transfer, expiresAt }>`). */
   activeTransfers?: Map<string, Map<string, { transfer: HubActiveTransfer; expiresAt: number }>>;
+  /** Cloud containers being started right now, per user. */
+  ensuringPods: Map<string, Promise<EnsuredPod>>;
+  /** Accounts being deleted right now. It is too late to enable one of these. */
+  deletingAccounts: Map<string, Promise<void>>;
+  /** Per account, what the last sweep failed on: said once in the log, not every minute. */
+  sweepErrors: Map<string, string>;
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;
@@ -77,7 +82,7 @@ export function getOAuthSessions(ctx: HubContext, nowMs: number = Date.now()): M
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
 
-/** Parse a JSON request body against `schema`, or produce a 400 response. */
+/** Parse a JSON request body against `schema`, or produce the response: a 400, or a 401 when the key stopped before the body was there. */
 export async function parseJsonBody<S extends z.ZodType>(
   c: Context,
   schema: S,
@@ -88,6 +93,8 @@ export async function parseJsonBody<S extends z.ZodType>(
   } catch {
     return { ok: false, response: c.json({ error: "request body must be JSON" }, 400) };
   }
+  const stopped = stoppedMeanwhile(c);
+  if (stopped) return { ok: false, response: stopped };
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {
     return { ok: false, response: c.json({ error: "invalid request body", issues: parsed.error.issues }, 400) };

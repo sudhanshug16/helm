@@ -224,6 +224,17 @@ describe("encrypted pod secrets", () => {
     }
   });
 
+  test("each computer keeps its own key to Helm Hub", async () => {
+    const { a, b } = await pair();
+    await a.rpc("secrets.set", { name: "hub_api_key", value: "hk_of_a" });
+    await a.rpc("secrets.set", { name: "OTHER", value: "goes along" });
+    await sync(b); await sync(a);
+    expect(b.daemon.secrets.resolveRef("secret:OTHER")).toBe("goes along");
+    expect(b.daemon.secrets.resolveRef("secret:hub_api_key")).toBeUndefined();
+    a.daemon.secrets.mergeSyncState({ hub_api_key: { value: "hk_of_b", updatedAt: Date.now() + 60_000 } });
+    expect(a.daemon.secrets.resolveRef("secret:hub_api_key")).toBe("hk_of_a");
+  });
+
   test("the owner's Slack session stays on the computer where they connected it", async () => {
     const { a, b } = await pair();
     const workspaces = [{ teamId: "T0ACME", name: "Acme", token: `xoxc-${"a".repeat(24)}` }], cookieD = `xoxd-${"f".repeat(24)}`;

@@ -86,11 +86,13 @@ export function templateRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const template = { ...body.data, updatedAt: nowIso() };
     ctx.store.setSetting(MASTER_TEMPLATE_SETTING_KEY, template);
+    ctx.auth.audit(c, "Saved the Master Template", { detail: template.version });
     return c.json({ template });
   });
 
   app.delete("/api/admin/template", ctx.auth.requireAdmin(), (c) => {
     const deleted = ctx.store.deleteSetting(MASTER_TEMPLATE_SETTING_KEY);
+    ctx.auth.audit(c, "Deleted the Master Template");
     return c.json({ ok: true, deleted });
   });
 

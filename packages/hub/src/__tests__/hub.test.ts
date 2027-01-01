@@ -11,12 +11,12 @@ import {
   type HubAutomationRunReport,
 } from "@helm/protocol";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
-import { DUPLICATE_API_KEY_ERROR, keyDisplayPrefix, sha256Hex } from "../auth";
+import { sha256Hex } from "../auth";
 import { HUB_MIGRATIONS, HubStore } from "../db";
 import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
 import { loadTemplateSchemaForm, TEMPLATE_FORM_SCRIPT } from "../template-schema-form";
 import { USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
-import { call, createUser, sse, type Json } from "./helpers";
+import { acceptInvite, call, createUser, sse, type Json } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -106,10 +106,9 @@ describe("bootstrap + users + keys", () => {
     expect(list.json.users[0].usage.requests).toBe(0);
     expect(JSON.stringify(list.json)).not.toContain(alice.key);
 
-    // Second key, then revoke the first.
-    const k2 = await call(hub, "POST", `/api/admin/users/${alice.userId}/keys`, { key: hub.adminKey, body: { label: "laptop" } });
-    expect(k2.status).toBe(201);
-    const key2 = k2.json.apiKey.key as string;
+    // A second device, then an admin signs out the first.
+    const link = await call(hub, "POST", "/api/me/invites", { key: alice.key });
+    const key2 = await acceptInvite(hub, link.json.invite.url, "Laptop");
     expect((await call(hub, "GET", "/api/me", { key: key2 })).status).toBe(200);
     const firstKeyId = list.json.users[0].keys[0].id as string;
     expect((await call(hub, "DELETE", `/api/admin/keys/${firstKeyId}`, { key: hub.adminKey })).status).toBe(200);
@@ -125,166 +124,11 @@ describe("bootstrap + users + keys", () => {
     expect((await call(hub, "GET", "/api/admin/overview", { key: key2 })).status).toBe(200);
 
     // Disable → key stops working.
-    await call(hub, "PATCH", `/api/admin/users/${alice.userId}`, { key: hub.adminKey, body: { disabled: true } });
+    expect((await call(hub, "POST", `/api/admin/users/${alice.userId}/disable`, { key: hub.adminKey })).status).toBe(200);
     expect((await call(hub, "GET", "/api/me", { key: key2 })).status).toBe(401);
 
     const session = await call(hub, "GET", "/api/session", { key: hub.adminKey });
     expect(session.json).toMatchObject({ kind: "admin", isAdmin: true, user: null });
-  });
-
-  test("exact custom API keys: create, auth across /api/me, /p/:slug, /proxy/*, rename, 409 duplicate, hka_/adminKey rejection, and self-service /api/me/keys", async () => {
-    const upstreamSeen: { url: string; auth: string | null }[] = [];
-    const { hub, dir } = makeHub({
-      adminKey: "bootstrap-custom-admin-secret",
-      upstreamBases: { openai: "http://openai.fake" },
-      upstreamKeys: { openai: "sk-vendor-openai" },
-      fetch: async (req) => {
-        upstreamSeen.push({ url: req.url, auth: req.headers.get("authorization") });
-        const url = new URL(req.url);
-        if (url.pathname.endsWith("/models")) {
-          return Response.json({ object: "list", data: [{ id: "gpt-5.2" }] });
-        }
-        return Response.json({ id: "cmpl_1", model: "gpt-5.2", usage: { prompt_tokens: 10, completion_tokens: 5 } });
-      },
-    });
-
-    // Add a built-in /p/<slug> provider so we verify custom keys work on native provider routes too.
-    const prov = await call(hub, "POST", "/api/admin/providers", {
-      key: hub.adminKey,
-      body: { slug: "compat-main", name: "Compat", type: "openai_compatible", config: { baseUrl: "http://compat.fake/v1", apiKey: "sk-upstream-compat" } },
-    });
-    expect(prov.status).toBe(201);
-
-    // 1. Create user with an optional custom exact initial key + label (padded whitespace is trimmed).
-    const initialCustomKey = "sk-custom-alice-exact-key-2026";
-    const aliceRes = await call(hub, "POST", "/api/admin/users", {
-      key: hub.adminKey,
-      body: { email: "alice@custom.test", name: "Alice", keyLabel: "MacBook Pro", key: `  ${initialCustomKey}  ` },
-    });
-    expect(aliceRes.status).toBe(201);
-    expect(aliceRes.json.apiKey.key).toBe(initialCustomKey);
-    expect(aliceRes.json.apiKey.label).toBe("MacBook Pro");
-    expect(aliceRes.json.apiKey.prefix).toBe(keyDisplayPrefix(initialCustomKey));
-    const aliceId = aliceRes.json.user.id as string;
-    const aliceKeyId = aliceRes.json.apiKey.id as string;
-
-    // Raw custom key is never stored in hub.db or leaked in list views.
-    expect(readFileSync(join(dir, "hub.db")).includes(Buffer.from(initialCustomKey))).toBe(false);
-    const adminList = await call(hub, "GET", "/api/admin/users", { key: hub.adminKey });
-    expect(JSON.stringify(adminList.json)).not.toContain(initialCustomKey);
-
-    // Authenticate with the non-hk_ exact custom key across /api/me, /p/:slug/*, /proxy/*, and multiple header styles.
-    expect((await call(hub, "GET", "/api/me", { key: initialCustomKey })).status).toBe(200);
-    expect((await call(hub, "GET", "/api/me", { headers: { "x-api-key": initialCustomKey } })).status).toBe(200);
-    expect((await call(hub, "GET", "/api/me", { headers: { "x-goog-api-key": initialCustomKey } })).status).toBe(200);
-    expect((await call(hub, "GET", `/p/compat-main/v1/models`, { key: initialCustomKey })).status).toBe(200);
-    expect((await call(hub, "GET", `/p/compat-main/v1/models?key=${encodeURIComponent(initialCustomKey)}`)).status).toBe(200);
-    expect((await call(hub, "POST", "/proxy/llm/openai/v1/chat/completions", { key: initialCustomKey, body: { model: "gpt-5.2" } })).status).toBe(200);
-    expect(upstreamSeen.some((r) => r.url === "http://compat.fake/v1/models" && r.auth === "Bearer sk-upstream-compat")).toBe(true);
-
-    // 2. Reject invalid custom keys on POST /api/admin/users without creating an orphan user!
-    for (const badKey of ["abc", "has space", "tab\there", "emoji-\u2603", "x".repeat(257), "hka_reserved_prefix", hub.adminKey]) {
-      const bad = await call(hub, "POST", "/api/admin/users", {
-        key: hub.adminKey,
-        body: { email: "orphan@custom.test", key: badKey },
-      });
-      expect(bad.status).toBe(400);
-    }
-    // Duplicate active key on POST /api/admin/users → 409 and no orphan user created.
-    const dupUser = await call(hub, "POST", "/api/admin/users", {
-      key: hub.adminKey,
-      body: { email: "orphan@custom.test", key: initialCustomKey },
-    });
-    expect(dupUser.status).toBe(409);
-    expect(dupUser.json.error).toBe(DUPLICATE_API_KEY_ERROR);
-    expect(hub.store.getUserByEmail("orphan@custom.test")).toBeNull();
-
-    // 3. Admin issues additional exact key (including short 4-char boundary key) and blank-key auto-gen.
-    const shortKey = "abcd";
-    const shortRes = await call(hub, "POST", `/api/admin/users/${aliceId}/keys`, {
-      key: hub.adminKey,
-      body: { label: "Short CLI", key: shortKey },
-    });
-    expect(shortRes.status).toBe(201);
-    expect(shortRes.json.apiKey.key).toBe(shortKey);
-    expect(shortRes.json.apiKey.prefix).toBe("ab"); // never leaks full 4-char key
-    expect((await call(hub, "GET", "/api/me", { key: shortKey })).status).toBe(200);
-
-    const autoRes = await call(hub, "POST", `/api/admin/users/${aliceId}/keys`, {
-      key: hub.adminKey,
-      body: { label: "Auto Key", key: "   " },
-    });
-    expect(autoRes.status).toBe(201);
-    expect((autoRes.json.apiKey.key as string).startsWith("hk_")).toBe(true);
-
-    // Duplicate exact key on POST /api/admin/users/:id/keys → 409.
-    const dupAdminKey = await call(hub, "POST", `/api/admin/users/${aliceId}/keys`, {
-      key: hub.adminKey,
-      body: { label: "Dup", key: initialCustomKey },
-    });
-    expect(dupAdminKey.status).toBe(409);
-    expect(dupAdminKey.json.error).toBe(DUPLICATE_API_KEY_ERROR);
-
-    // 4. Admin rename key label (`PATCH /api/admin/keys/:keyId`).
-    const renamed = await call(hub, "PATCH", `/api/admin/keys/${aliceKeyId}`, {
-      key: hub.adminKey,
-      body: { label: "Work MacBook M4" },
-    });
-    expect(renamed.status).toBe(200);
-    expect(renamed.json.key.label).toBe("Work MacBook M4");
-    expect((await call(hub, "PATCH", "/api/admin/keys/key_missing", { key: hub.adminKey, body: { label: "X" } })).status).toBe(404);
-    expect((await call(hub, "PATCH", `/api/admin/keys/${aliceKeyId}`, { key: initialCustomKey, body: { label: "Nope" } })).status).toBe(403);
-
-    // 5. Self-service `/api/me/keys` (GET, POST, PATCH, DELETE) + cross-user isolation.
-    const bob = await createUser(hub, "bob@custom.test", { name: "Bob" });
-    // Bootstrap admin key has no user identity → 403 on /api/me/keys.
-    expect((await call(hub, "GET", "/api/me/keys", { key: hub.adminKey })).status).toBe(403);
-    expect((await call(hub, "GET", "/api/me/keys")).status).toBe(401);
-
-    const aliceKeys = await call(hub, "GET", "/api/me/keys", { key: initialCustomKey });
-    expect(aliceKeys.status).toBe(200);
-    expect(aliceKeys.json.keys).toHaveLength(3);
-    expect(JSON.stringify(aliceKeys.json)).not.toContain(initialCustomKey);
-    expect(JSON.stringify(aliceKeys.json)).not.toContain(`"${shortKey}"`);
-
-    // Bob creates his own custom exact key via /api/me/keys.
-    const bobCustom = "bob-claude-code-exact-key";
-    const bobCreate = await call(hub, "POST", "/api/me/keys", {
-      key: bob.key,
-      body: { label: "Claude Code", key: bobCustom },
-    });
-    expect(bobCreate.status).toBe(201);
-    expect(bobCreate.json.apiKey.key).toBe(bobCustom);
-    const bobCustomId = bobCreate.json.apiKey.id as string;
-    expect((await call(hub, "GET", "/api/me", { key: bobCustom })).json.email).toBe("bob@custom.test");
-
-    // Bob cannot steal Alice's exact active key (409), use hka_ (400), or match adminKey (400).
-    const bobDup = await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { label: "Steal", key: initialCustomKey } });
-    expect(bobDup.status).toBe(409);
-    expect(bobDup.json.error).toBe(DUPLICATE_API_KEY_ERROR);
-    expect((await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { key: "hka_nope1234" } })).status).toBe(400);
-    expect((await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { key: hub.adminKey } })).status).toBe(400);
-
-    // Bob renames his own key, cannot rename or revoke Alice's key!
-    const bobRename = await call(hub, "PATCH", `/api/me/keys/${bobCustomId}`, { key: bobCustom, body: { label: "Codex Desktop" } });
-    expect(bobRename.status).toBe(200);
-    expect(bobRename.json.key.label).toBe("Codex Desktop");
-    expect((await call(hub, "PATCH", `/api/me/keys/${aliceKeyId}`, { key: bobCustom, body: { label: "Hacked" } })).status).toBe(404);
-    expect((await call(hub, "DELETE", `/api/me/keys/${aliceKeyId}`, { key: bobCustom })).status).toBe(404);
-    expect((await call(hub, "GET", "/api/me", { key: initialCustomKey })).status).toBe(200); // Alice's key still works!
-
-    // Bob revokes his own key → 401 afterwards, cannot rename revoked key (409), and can re-issue same exact string!
-    expect((await call(hub, "DELETE", `/api/me/keys/${bobCustomId}`, { key: bob.key })).status).toBe(200);
-    expect((await call(hub, "GET", "/api/me", { key: bobCustom })).status).toBe(401);
-    expect((await call(hub, "PATCH", `/api/me/keys/${bobCustomId}`, { key: bob.key, body: { label: "After Revoke" } })).status).toBe(409);
-    const reissued = await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { label: "Reissued", key: bobCustom } });
-    expect(reissued.status).toBe(201);
-    expect((await call(hub, "GET", "/api/me", { key: bobCustom })).status).toBe(200);
-
-    // Defense-in-depth: even if a row with an `hka_` hash somehow existed in SQLite, HubAuth.resolve rejects it.
-    const fakeHka = "hka_forged_db_key";
-    hub.store.insertApiKey({ userId: aliceId, label: "forged", prefix: "hka_f", hash: sha256Hex(fakeHka) });
-    expect((await call(hub, "GET", "/api/me", { key: fakeHka })).status).toBe(401);
   });
 
   test("DB migration v8 → v9 preserves existing keys and allows re-issuing a revoked custom key", () => {
@@ -581,8 +425,15 @@ describe("telemetry + issues + dashboard", () => {
     expect(mine.json.runs.every((r: { userId: string }) => r.userId === alice.userId)).toBe(true);
     const all = await call(hub, "GET", "/api/telemetry/runs?automationId=pr-triage", { key: hub.adminKey });
     expect(all.json.runs).toHaveLength(2);
+    // Alice sees what went wrong. An admin sees that it did, not the texts, which may quote her data.
+    const warning = { serverId: "linear", tool: "get_issue", count: 25, source: "client_loop" };
+    expect(mine.json.runs.find((r: Json) => r.status === "error")).toMatchObject({ error: "boom", nPlusOneWarnings: [{ ...warning, message: "get_issue called 25×" }] });
+    expect(all.json.runs.find((r: Json) => r.status === "error")).toMatchObject({ error: null, nPlusOneWarnings: [{ ...warning, message: "" }] });
+    // Nor can one report a run as somebody else's.
+    expect((await call(hub, "POST", "/api/telemetry/runs", { key: hub.adminKey, body: run({ userId: alice.userId }) })).status).toBe(403);
 
     const overview = await call(hub, "GET", "/api/admin/overview", { key: hub.adminKey });
+    expect(overview.text).not.toContain("boom");
     expect(overview.json).toMatchObject({ nPlusOneWarnings: 1, users: { total: 2 }, runs: { last7d: 3, errorsLast7d: 1, nPlusOneRunsLast7d: 1 } });
     expect(overview.json.automations.summaries.find((m: { automationId: string }) => m.automationId === "pr-triage")).toMatchObject({ runs: 2, errors: 1, nPlusOneWarnings: 1 });
   });
@@ -896,36 +747,30 @@ describe("git smart HTTP", () => {
     expect(JSON.parse(readFileSync(join(work, "a2", "automation.json"), "utf8")).id).toBe("pr-triage");
     expect((await git(["log", "--format=%s"], join(work, "a2"))).stdout.trim()).toBe("add automation");
 
-    // Bob cannot read Alice's private repo; the admin key can.
+    // Nobody else reads or writes Alice's repo, which runs on her computers: not Bob, not an admin.
     const denied = await git(["clone", authed(me.json.gitUserRepoUrl, bob.key), "b"], work);
     expect(denied.code).not.toBe(0);
-    const viaAdmin = await git(["clone", authed(me.json.gitUserRepoUrl, hub.adminKey), "adm"], work);
-    expect(viaAdmin.code, viaAdmin.stderr).toBe(0);
+    const boss = await createUser(hub, "boss@example.com", { role: "admin" });
+    for (const key of [boss.key, hub.adminKey]) for (const service of ["git-upload-pack", "git-receive-pack"]) {
+      expect((await call(hub, "GET", `/git/users/${alice.userId}.git/info/refs?service=${service}`, { key })).status).toBe(403);
+    }
 
-    // Shared org repo: Bob pushes, Alice reads.
+    // Shared org repo: it runs on everybody's computers, so an admin pushes. Everybody reads.
     const orgUrl = me.json.gitOrgRepoUrl as string;
-    expect((await git(["clone", authed(orgUrl, bob.key), "org-b"], work)).code).toBe(0);
+    expect((await call(hub, "GET", "/git/org/shared.git/info/refs?service=git-receive-pack", { key: bob.key })).status).toBe(403);
+    expect((await git(["clone", authed(orgUrl, boss.key), "org-b"], work)).code).toBe(0);
     const orgRepo = join(work, "org-b");
     writeFileSync(join(orgRepo, "README.md"), "shared automations\n");
     await git(["add", "."], orgRepo);
     await git(["commit", "-m", "init shared"], orgRepo);
     const orgPush = await git(["push", "origin", "HEAD:main"], orgRepo);
     expect(orgPush.code, orgPush.stderr).toBe(0);
+    expect(hub.store.listAudit(500).filter((e) => e.action.includes("shared automations")).map((e) => e.actor)).toEqual(["boss@example.com"]);
     expect((await git(["clone", authed(orgUrl, alice.key), "org-a"], work)).code).toBe(0);
     expect(readFileSync(join(work, "org-a", "README.md"), "utf8")).toBe("shared automations\n");
 
     // Unknown user repo / bad paths.
-    expect((await fetch(`${base}/git/users/usr_NOPE.git/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${hub.adminKey}` } })).status).toBe(404);
+    expect((await fetch(`${base}/git/users/usr_NOPE.git/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${alice.key}` } })).status).toBe(403);
     expect((await fetch(`${base}/git/users/${alice.userId}.git/config`, { headers: { authorization: `Bearer ${alice.key}` } })).status).toBe(404);
   }, 30_000);
-
-  test("org repo can be made read-only for members", async () => {
-    const { hub } = makeHub({ orgRepoWritable: false });
-    const alice = await createUser(hub, "alice@example.com");
-    const res = await call(hub, "GET", "/git/org/shared.git/info/refs?service=git-receive-pack", { key: alice.key });
-    expect(res.status).toBe(403);
-    const read = await call(hub, "GET", "/git/org/shared.git/info/refs?service=git-upload-pack", { key: alice.key });
-    expect(read.status).toBe(200);
-    expect(read.headers.get("content-type")).toBe("application/x-git-upload-pack-advertisement");
-  });
 });

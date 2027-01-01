@@ -12,12 +12,15 @@ import {
 import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import { ChatDebugInspectResultSchema, ChatDebugPublishResultSchema } from "./debug-chat";
 import {
+  HubAuditEntrySchema,
   HubCloudFolderStatusSchema,
   HubCloudPodSchema,
   HubCloudRegionInfoSchema,
   HubConfigPatchSchema,
+  HubDeviceSchema,
   HubFleetSyncStatusSchema,
   HubIdentitySchema,
+  HubInviteLinkSchema,
   HubMasterTemplateSchema,
   HubStatusSchema,
   HubTemplateApplyResultSchema,
@@ -650,6 +653,22 @@ export const DaemonSystemMethods = {
     HubStatusSchema,
     "Update Helm Hub settings (URL, API key reference, proxying, polling limits).",
   ),
+  "hub.join": method(
+    z.object({ invite: z.string().trim().min(1).max(2000) }),
+    HubStatusSchema,
+    "Sign this computer in to Helm Hub with a one-time invite link. It gets a key of its own, which stays in its secret store.",
+  ),
+  "hub.account": method(
+    Empty,
+    z.object({ devices: z.array(HubDeviceSchema), log: z.array(HubAuditEntrySchema) }),
+    "The signed-in person's devices on Helm Hub, and what was done to their account.",
+  ),
+  "hub.devices.signOut": method(
+    z.object({ id: z.string().min(1) }),
+    z.object({ ok: z.literal(true) }),
+    "Sign one of the person's own devices out of Helm Hub, for good.",
+  ),
+  "hub.devices.invite": method(Empty, HubInviteLinkSchema, "A one-time link that signs in another device of the same person."),
   "hub.test": method(
     z.object({ config: HubConfigPatchSchema.optional() }).default({}),
     z.object({
@@ -1376,6 +1395,8 @@ export type LiveMessage = z.infer<typeof LiveMessage>;
 
 export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task.created"), task: Task }),
+  /** Helm Hub does not take this computer's key any more; `message` says why. */
+  z.object({ type: z.literal("hub.signed_out"), message: z.string() }),
   z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
   z.object({ type: z.literal("breadcrumb.added"), breadcrumb: Breadcrumb }),
   z.object({ type: z.literal("thread.created"), thread: Thread }),

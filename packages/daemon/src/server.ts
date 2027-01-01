@@ -379,6 +379,8 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       isAnchor: () => this.mesh.isAnchor(),
+      deviceName: () => this.config.podName,
+      onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
       listAutomations: () => this.automationStore.list().map((s) => s.manifest),
       runWebhookAutomation: (manifest, event) => this.automationRunner.run(manifest.id, {
         trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
@@ -924,6 +926,7 @@ export class HelmDaemon {
       tokenChanged = true;
       this.logger.info("adopted canonical mesh token from Helm Hub account");
     }
+    this.dropSignedOutPeers(directory.peers, tokenChanged);
 
     const toSync: string[] = [];
     let changed = tokenChanged;
@@ -968,6 +971,27 @@ export class HelmDaemon {
       const run = this.mesh.startPeerSync(url);
       run.done.catch((e) => this.logger.debug("hub auto-mesh peer sync deferred", { peer: url, error: errorMessage(e) }));
     }
+  }
+
+  /**
+   * Forgets computers the account does not list any more, before anything is sent to them: every request to a peer
+   * carries the mesh token, and a computer that was signed out must not get the new one. `HELM_PEERS` stay.
+   */
+  private dropSignedOutPeers(listed: readonly { podId: string; advertiseUrl: string }[], tokenChanged: boolean): void {
+    const ids = new Set(listed.map((p) => p.podId)), urls = new Set(listed.map((p) => p.advertiseUrl.replace(/\/$/, "")));
+    const isListed = (podId: string | undefined, url: string) => (podId !== undefined && ids.has(podId)) || urls.has(url.replace(/\/$/, ""));
+    const states = this.mesh.peerStates();
+    const configured = new Set(states.filter((p) => p.source === "config").map((p) => p.baseUrl));
+    const gone = states.filter((p) => (p.source === "hub" || (tokenChanged && p.source !== "config")) && !isListed(p.podId, p.baseUrl));
+    const goneIds = new Set(gone.map((p) => p.podId));
+    // Also those this computer only heard of from another one.
+    const pods = this.core.listPods().pods.filter((p) => p.id !== this.core.podId && (goneIds.has(p.id) || (tokenChanged && !isListed(p.id, p.baseUrl) && !configured.has(p.baseUrl.replace(/\/$/, "")))));
+    if (!gone.length && !pods.length) return;
+    for (const p of gone) this.mesh.removePeer(p.baseUrl);
+    for (const p of pods) this.core.unregisterPod(p.id);
+    this.meshPeers.drop(new Set(gone.map((p) => p.baseUrl)));
+    this.logger.info("dropped mesh peers that are not in the Helm Hub account any more", { peers: gone.map((p) => p.baseUrl) });
+    this.syncSharedPods([...gone.map((p) => ({ url: p.baseUrl })), ...pods.map((p) => ({ podId: p.id }))]);
   }
 
   /* ================================ mesh pairing ============================ */

@@ -3,7 +3,7 @@
 Helm Hub is a self-hosted team server providing:
 - **Built-in native providers (`/p/<slug>`):** OAuth pools for **Claude**, **Codex**, and **Antigravity** plus **OpenAI-compatible** API providers (OpenRouter, Groq, vLLM, etc.), with multi-account 429 failover, live quota stats, and zero-cache live model discovery.
 - **Per-user budgets & bird's-eye usage:** rolling 5-hour and weekly (7-day) USD spend limits (HTTP `429` + `Retry-After`), optional monthly limits, and team usage analytics (no prompt/response payload logging).
-- **Helm integration:** user & API key management (auto-generated `hk_…` or custom exact API keys), direct dictation & LLM proxy (Sarvam / Groq / OpenAI / Anthropic / Gemini / OpenRouter), Clips sharing, each user's own signed webhooks, shared automations Git smart-HTTP server, Master Template onboarding, and `/dashboard`.
+- **Helm integration:** accounts with one-time invites and a key per device, direct dictation & LLM proxy (Sarvam / Groq / OpenAI / Anthropic / Gemini / OpenRouter), Clips sharing, each user's own signed webhooks, shared automations Git smart-HTTP server, Master Template onboarding, and `/dashboard`.
 
 ## Service
 
@@ -42,13 +42,16 @@ docker compose exec helm-hub cat /data/admin-key.txt   # bootstrap admin key
 1. Open `${HELM_HUB_PUBLIC_URL}/dashboard` and sign in with the admin key.
 2. **Providers tab:** Add providers (`claude`, `codex`, `antigravity`, or `openai_compatible`) with explicit slugs (e.g. `/p/claude-team`, `/p/codex-main`, `/p/agy-main`, `/p/openrouter`).
 3. **Connect OAuth accounts:** Click **Connect OAuth Account** on each subscription provider card, or run `helm hub auth <slug>` (add `--no-browser` on headless machines) from the CLI. Add multiple accounts per provider for automatic 429 failover.
-4. **Users & keys tab:** Create team members, set optional **5h USD**, **Weekly (7d) USD**, and **Monthly USD** limits, and issue auto-generated `hk_…` keys or named custom exact API keys.
+4. **Users tab:** Create team members and set optional **5h USD**, **Weekly (7d) USD**, and **Monthly USD** limits. For each you get an invite link that works once within 7 days: send it to that person only. You never see or make their keys. Here you also sign out a device, reset the account of somebody who lost all devices, and disable or delete the account of somebody who leaves. Make an admin account for yourself too, and keep the server's admin key for setting up.
 5. **Usage tab:** Monitor team token usage, 5h/weekly budget utilization bars, and live subscription quota health.
+6. **Audit log tab:** What admins changed, and what happened to accounts.
+
+What you can read as the person who runs this server, and what you should tell your team about it: [docs/helm-hub.md](../../docs/helm-hub.md#what-the-people-who-run-the-hub-can-still-read).
 
 ## 4. Connect clients
 
 - **Coding CLIs (`claude`, `codex`, `agy`, OpenCode / OpenAI SDKs):** See [docs/helm-hub.md](../../docs/helm-hub.md) (`helm hub login` + `helm hub setup`).
-- **Helm:** Open **Settings → Helm Hub**, paste `${HELM_HUB_PUBLIC_URL}` and the user's API key, and enable LLM / dictation proxying as desired.
+- **Helm:** Open **Settings → Helm Hub**, paste the invite link, and enable LLM / dictation proxying as desired.
 
 ## Operations
 
@@ -61,4 +64,15 @@ docker compose exec helm-hub cat /data/admin-key.txt   # bootstrap admin key
 - **To database version 13 (webhooks of one user each):** back up first; there is no way back but the backup. On its first start the Hub drops the old webhooks with their secrets, the events still queued, and who had taken them. Users, keys, clips, providers, usage, repos and synced data stay. The addresses `/webhooks/<name>`, `/hooks/<token>` and `/hooks/org/<token>` answer 404 from then on, and `HELM_HUB_ORG_HOOK_TOKEN` is no longer read. Helm apps from before this version call the Hub not connected and get no events until they are updated.
 - **To database version 14 (synced files):** update the Hub and every Helm together. Until both are new, files and chat attachments don't sync between them, in either direction, and Settings → Helm Hub on that computer says which side to update; chats and secrets do. Nothing is dropped. The first sync of each device after the update deletes nothing: a file deleted just before comes back, and one that differs is kept as a `.conflict-` copy.
 - **To database version 15 (Cloud Pods):** update the Cloud Pod Agent on each host together with the Hub. Every Cloud Pod counts as stopped until its owner next uses it, and is then set up again on its files; see [deploy/cloud-pods/README.md](../cloud-pods/README.md) for what an old container had outside them.
+- **To database version 14 (accounts that belong to their users):** back up first; there is no way back but the backup. No user, key or data is removed, and every key goes on working. What changes:
+  - **Keys an admin made** still work, and whoever made one may still have it. Ask each person to add their device anew (Helm → **Settings → Helm Hub → Your devices → Add a device**, or **Your account** in the dashboard) and then to sign out the old key. **Reset** in the Users tab does the same for them, and signs out everything.
+  - **Computers that shared one key:** Helm used to copy the key between a person's computers. They show up as one device, and signing it out signs all of them out. Add each computer with its own link first. Helm no longer copies the key, so a new computer always needs a link.
+  - **Accounts that were disabled before** stay disabled with their data. Nothing deletes them by itself: press **Delete now** in the Users tab, or enable the account. Only accounts disabled from now on are deleted after 30 days.
+  - **Admins** no longer open other people's clips or personal automation repos, and see their automation runs without error texts. Adding a cloud host, or changing its address or token, needs the server's admin key.
+  - **Members** can no longer push to the shared automations; admins can.
+  - **Cloud hosts:** update the cloud agent on each host together with the Hub (`deploy/cloud-pods`). An older agent can't delete a container's files, so deleting such an account fails with a message until it is updated, and it does not hand a running container its new key, which leaves that container signed out. With the new agent, a container is made anew when it gets a new key, which is also whenever its user signs out a device. `/data` and `/workspace` stay, and from now on `/root/.claude` and `/root/.codex` too, in `<pods root>/<user id>/home`. **Containers made before this version have those two only inside:** the first time such a container is made anew, they are lost. To keep them, copy them on the cloud host before anybody signs out a device: `mkdir -p <pods root>/<user id>/home && docker cp helm-pod-<user id>:/root/.claude <pods root>/<user id>/home/`, and the same with `.codex`. The container's name has the user id in small letters.
+  - **Files of deleted containers:** deleting a container keeps its files on the host. The Hub now remembers which hosts have files of whom, and deletes them with the account. For containers deleted before this version it goes by their region. It can't know of files on a host you had already removed from the Hub: delete those there by hand (`<pods root>/<user id>` and `<workspaces root>/<user id>`).
+  - **Removing a cloud host** is refused while it has files of somebody. If the host is gone for good, confirm the removal in the dashboard (`?forget=1` in scripts): its files are then out of the Hub's reach, and accounts that wait for it can be deleted. A container that the Hub was told to forget is stopped once its host answers again, as long as the Hub still knows the host.
+  - **Clips** must be webm, mp4 or quicktime videos. Older ones keep playing.
+  - **Scripts:** `POST /api/admin/users/:id/keys`, `PATCH /api/admin/keys/:id` and `disabled` in `PATCH /api/admin/users/:id` are gone. Creating a user answers with `invite.url` instead of a key. New: `POST /api/admin/users/:id/{reset,disable,enable}`, `DELETE /api/admin/users/:id`, `GET /api/admin/audit`. Update Helm on every computer too.
 - **Logs:** `docker compose logs -f --tail=100 helm-hub`

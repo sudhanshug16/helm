@@ -58,7 +58,8 @@ async function main(): Promise<void> {
 
   await api(adminKey, "POST", "/api/admin/cloud/hosts", { region: "us-east-1", label: "Smoke", endpointUrl: "http://127.0.0.1:4444", agentToken });
   for (const type of ["claude", "codex"]) await api(adminKey, "POST", "/api/admin/providers", { slug: `smoke-${type}`, type });
-  const { apiKey: { key: userKey } } = await api(adminKey, "POST", "/api/admin/users", { email: "smoke@example.com", name: "Smoke" });
+  const { invite } = await api(adminKey, "POST", "/api/admin/users", { email: "smoke@example.com", name: "Smoke" });
+  const { apiKey: { key: userKey } } = await api("", "POST", "/api/invites/accept", { token: invite.url.split("#")[1], deviceName: "Smoke" });
   const { userId } = await api(userKey, "GET", "/api/me");
   const { pod: { containerName: pod } } = await api(userKey, "POST", "/api/cloud/pod/ensure", {});
   const browser = `${pod}-browser`;

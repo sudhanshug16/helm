@@ -499,6 +499,8 @@ export class AutomationStore {
   }
 
   private async publishToSharedNow(id: string, hubSync?: AutomationHubSync, message?: string): Promise<{ manifest: AutomationManifest; commitSha?: string; pushed: boolean; error?: string }> {
+    // Before anything moves: the Hub would not take it, as a shared automation runs on everybody's computers.
+    if (hubSync && hubSync.identity.role !== "admin") throw new HelmError("forbidden", "Only a Hub admin can share an automation with the team. Ask one to publish it.");
     const source = this.readFrom("personal", id);
     if (!source) {
       const shared = this.readFrom("shared", id);
@@ -659,8 +661,9 @@ export class AutomationStore {
       this.ensureRepo(this.sharedDir);
       const pull = await this.pullRepo(this.sharedDir, identity.gitOrgRepoUrl, sync);
       result.shared.pulled = pull.ok;
-      const push = pull.ok ? await this.pushRepo(this.sharedDir, identity.gitOrgRepoUrl, sync) : { ok: false, error: pull.error };
-      result.shared.pushed = push.ok;
+      // Only an admin's changes go to the team; the Hub takes no others.
+      const push = pull.ok && identity.role === "admin" ? await this.pushRepo(this.sharedDir, identity.gitOrgRepoUrl, sync) : pull;
+      result.shared.pushed = push.ok && identity.role === "admin";
       if (!push.ok) result.shared.error = push.error;
     }
     result.ok = !result.personal.error && !result.shared.error;

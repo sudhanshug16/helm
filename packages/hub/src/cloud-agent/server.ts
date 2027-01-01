@@ -7,7 +7,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { constantTimeEquals, sha256Hex } from "../auth";
 import { AS_SENT, type FetchLike } from "../context";
-import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
+import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER, containerNameForUser } from "../routes/cloud";
 import { Containers, runDocker, type ContainerSpec, type DockerCommand } from "./containers";
 
 /**
@@ -184,14 +184,15 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   /* ------------------------------ containers ------------------------------ */
 
-  const networkOf = (rec: PodRecord) => `${rec.containerName}-net`;
-  const browserOf = (rec: PodRecord) => `${rec.containerName}-browser`;
+  const networkOf = (containerName: string) => `${containerName}-net`;
+  const browserOf = (containerName: string) => `${containerName}-browser`;
+  const dirNameOf = (userId: string) => userId.replace(/[^a-zA-Z0-9_-]/g, "_");
 
   const browserSpec = (rec: PodRecord, envDir: string): ContainerSpec => ({
-    name: browserOf(rec),
+    name: browserOf(rec.containerName),
     image: BROWSER_IMAGE,
     options: [
-      "--restart", "unless-stopped", "--network", networkOf(rec), "--network-alias", "public-browser",
+      "--restart", "unless-stopped", "--network", networkOf(rec.containerName), "--network-alias", "public-browser",
       "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
     ],
@@ -203,7 +204,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     name: rec.containerName,
     image: podImage,
     options: [
-      "--restart", "unless-stopped", "--init", "--network", networkOf(rec),
+      "--restart", "unless-stopped", "--init", "--network", networkOf(rec.containerName),
       "--security-opt", "no-new-privileges", "--security-opt", `seccomp=${POD_SECCOMP}`,
       "--label", `helm.seccomp=${sha256Hex(readFileSync(POD_SECCOMP, "utf8"))}`, // The path stays the same when the file changes.
       "--memory", memoryLimit, "--cpus", cpuLimit, "--pids-limit", "512",
@@ -266,12 +267,12 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   /** Makes, starts or replaces the pod's containers, inside a turn. True when the pod's own was started. */
   const update = async (rec: PodRecord, mayReplace: () => Promise<boolean>): Promise<boolean> => {
-    const userDir = rec.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const userDir = dirNameOf(rec.userId);
     const envDir = join(opts.podsRootDir, userDir);
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
     // Eight addresses each: Docker's own pools run out after about 30 networks.
     const nth = rec.port - basePort;
-    await containers.ensureNetwork(networkOf(rec), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
+    await containers.ensureNetwork(networkOf(rec.containerName), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
     try {
       await containers.ensure(browserSpec(rec, envDir), mayReplace);
     } catch (err) {
@@ -369,6 +370,12 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     try {
       await inTurn(input.userId, async () => {
         const known = pods.get(input.userId);
+        // The Hub gives a pod a new key when a device was signed out. Whoever had that device may have something running in
+        // the pod, so that ends now, also in the middle of work.
+        if (known?.hubApiKey !== input.hubApiKey) {
+          awake.delete(input.userId);
+          await containers.stop(input.containerName);
+        }
         const now = new Date().toISOString();
         const rec: PodRecord = {
           ...input,
@@ -389,8 +396,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   });
 
   /** A change that somebody asked for, to a pod that is there. */
-  const changePod = (path: string, method: "POST" | "DELETE", change: (rec: PodRecord) => Promise<void>) =>
-    app.on(method, path, async (c) => {
+  const changePod = (path: string, change: (rec: PodRecord) => Promise<void>) =>
+    app.post(path, async (c) => {
       const userId = c.req.param("userId")!;
       if (!pods.has(userId)) return c.json({ error: "pod not found" }, 404);
       try {
@@ -406,23 +413,38 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     });
 
   // Also for a pod that hangs, so nothing is asked of it first.
-  changePod("/agent/pods/:userId/restart", "POST", async (rec) => {
+  changePod("/agent/pods/:userId/restart", async (rec) => {
     if (!(await update(rec, async () => true))) await containers.restart(rec.containerName);
     await waitHealthy(rec);
     awake.add(rec.userId);
   });
 
-  changePod("/agent/pods/:userId/stop", "POST", async (rec) => {
+  changePod("/agent/pods/:userId/stop", async (rec) => {
     await containers.stop(rec.containerName);
-    await containers.stop(browserOf(rec));
+    await containers.stop(browserOf(rec.containerName));
   });
 
-  changePod("/agent/pods/:userId", "DELETE", async (rec) => {
-    await containers.remove(rec.containerName);
-    await containers.remove(browserOf(rec));
-    await containers.removeNetwork(networkOf(rec));
-    pods.delete(rec.userId);
-    persist();
+  /** `?data=1`: also the person's files, for an account that is deleted. A pod that was deleted before may have left some. */
+  app.delete("/agent/pods/:userId", async (c) => {
+    const userId = c.req.param("userId");
+    const withData = c.req.query("data") === "1";
+    if (!pods.has(userId) && !withData) return c.json({ error: "pod not found" }, 404);
+    try {
+      await inTurn(userId, async () => {
+        awake.delete(userId);
+        const name = pods.get(userId)?.containerName ?? containerNameForUser(userId);
+        if (withData) await containers.discard(name);
+        else await containers.remove(name);
+        await containers.remove(browserOf(name));
+        await containers.removeNetwork(networkOf(name));
+        if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, dirNameOf(userId)), { recursive: true, force: true });
+        pods.delete(userId);
+        persist();
+      });
+      return c.json({ ok: true, dataDeleted: withData });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 500);
+    }
   });
 
   // Internal HTTP / SSE proxy to the user's container loopback port.

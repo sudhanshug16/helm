@@ -8,6 +8,7 @@ import type {
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { HubAccountPanel, type HubAccount } from "../components/HubAccountPanel";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
@@ -549,7 +550,7 @@ export function CloudFolderProblems({ status, busy, onAnswer }: {
 
 /** Settings → Helm Hub: connection, proxying, sync throttling, and issue reports. */
 export function HubSettings({ initial, api: apiOverride }: {
-  initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial };
+  initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial; account?: HubAccount };
   api?: HubAutomationsApi;
 }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
@@ -564,6 +565,8 @@ export function HubSettings({ initial, api: apiOverride }: {
   const [test, setTest] = useState<TestResult>();
   const [reporting, setReporting] = useState(false);
   const [error, setError] = useState("");
+  const [invite, setInvite] = useState("");
+  const joining = useAction();
   const [cloudPod, setCloudPod] = useState<HubCloudPod | null>(null);
   const [cloudRegions, setCloudRegions] = useState<HubCloudRegionInfo[]>([]);
   const [filesStatus, setFilesStatus] = useState<HubCloudFolderStatus | null>(null);
@@ -630,6 +633,22 @@ export function HubSettings({ initial, api: apiOverride }: {
       setDraft(hubDraft(next));
       setDirty(false);
       notify(draft.apiKey.trim() ? "Helm Hub settings saved · API key stored in the secret store" : "Helm Hub settings saved");
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+  }
+
+  async function join() {
+    setError("");
+    try {
+      const next = await api.hubJoin(invite);
+      setStatus(next);
+      setDraft(hubDraft(next));
+      setDirty(false);
+      setTest(undefined);
+      setInvite("");
+      notify(next.identity ? `Signed in to Helm Hub as ${next.identity.name}` : "Signed in to Helm Hub");
+      void loadCloudAndFiles();
     } catch (reason) {
       setError(errorText(reason));
     }
@@ -708,15 +727,21 @@ export function HubSettings({ initial, api: apiOverride }: {
     <Panel title="Connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
       <div className="flex flex-col gap-4 p-4">
         <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared scripted apps and Automations, LLM / dictation proxying, and issue reports.</p>
+        {!status?.connected && <form className="flex flex-wrap items-end gap-2" onSubmit={(e) => { e.preventDefault(); void joining.run(join); }}>
+          <label className="label min-w-0 flex-1">Invite link
+            <input className="field font-mono text-sm" name="hubInvite" value={invite} placeholder="https://hub.example.com/invite#…" spellCheck={false} autoComplete="off" onChange={(e) => setInvite(e.target.value)} />
+          </label>
+          <button type="submit" className="btn btn-primary" disabled={joining.busy || !invite.trim()}>{joining.busy ? <Spinner size={12} className="text-primary-ink" /> : <LogIn size={12} />} Sign in</button>
+        </form>}
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <label className="label">Hub URL
             <input className="field font-mono text-sm" name="hubUrl" value={draft.url} placeholder="https://hub.example.com" spellCheck={false} autoComplete="off"
               onChange={(e) => update({ url: e.target.value })} />
           </label>
-          <label className="label">User API key
+          <label className="label">API key of this device
             <div className="relative">
               <input className="field pr-9 font-mono text-sm" name="hubApiKey" type={revealKey ? "text" : "password"} value={draft.apiKey} autoComplete="off" spellCheck={false}
-                placeholder={keySaved ? "Saved · type to replace" : "hub_…"} onChange={(e) => update({ apiKey: e.target.value })} />
+                placeholder={keySaved ? "Saved · type to replace" : "hk_…"} onChange={(e) => update({ apiKey: e.target.value })} />
               <button type="button" className="icon-btn absolute top-1/2 right-0.5 size-7 -translate-y-1/2" tabIndex={-1}
                 aria-label={revealKey ? "Hide API key" : "Show API key"} onClick={() => setRevealKey((value) => !value)}>
                 {revealKey ? <EyeOff size={13} /> : <Eye size={13} />}</button>
@@ -745,6 +770,8 @@ export function HubSettings({ initial, api: apiOverride }: {
         {status?.identity && !test && <p className="flex items-center gap-2 text-xs text-fg-3">Signed in as <IdentityLine identity={status.identity} /></p>}
       </div>
     </Panel>
+
+    {status?.connected && <HubAccountPanel key={status.identity?.userId} api={api} {...(initial?.account && { initial: initial.account })} />}
 
     {(status?.connected || initial?.template) && <HubTemplatePanel key={templateRev} api={api} connected={!!status?.connected}
       {...(initial?.template && templateRev === 0 ? { initial: initial.template } : {})} {...(initial?.templateApply && templateRev === 0 ? { initialApply: initial.templateApply } : {})} />}
@@ -800,8 +827,8 @@ export function HubSettings({ initial, api: apiOverride }: {
           )}
         </div>
 
-        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync data & encrypted secrets via Hub"
-          description="Replicates chats, tasks, AES-256-GCM encrypted secrets, and chat attachments through Hub so devices stay in sync without Tailscale." />
+        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync data & secrets via Hub"
+          description="Replicates chats, tasks, secrets, and chat attachments through Hub so devices stay in sync without Tailscale. Whoever runs the Hub's server can read them." />
         <Toggle name="cloudFolderEnabled" checked={draft.cloudFolderEnabled ?? true} onChange={(cloudFolderEnabled) => update({ cloudFolderEnabled })} label="Auto-sync local Cloud folder"
           description="Mirrors your Cloud Pod /workspace into your local synced folder (Finder / Windows Explorer / Linux file manager)." />
 

@@ -313,6 +313,22 @@ describe("HubSettings", () => {
     expect(inputTag(html, "hubApiKey")).toContain('type="password"');
   });
 
+  test("signed out: asks for an invite link. Signed in: the person's devices and what was done to their account", () => {
+    const out = renderToStaticMarkup(<HubSettings initial={{ status: { ...hubStatus, connected: false, error: "An admin signed this device out of Helm Hub." }, issues: [] }} />);
+    expect(inputTag(out, "hubInvite")).not.toBe("");
+    expect(out).toContain("An admin signed this device out of Helm Hub.");
+    expect(out).not.toContain("Your devices");
+    const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [], account: {
+      devices: [
+        { id: "key_1", label: "MacBook", kind: "device", prefix: "hk_aaaaaaa", createdAt: "2027-01-01T00:00:00.000Z", lastUsedAt: "2027-01-01T09:00:00.000Z", current: true },
+        { id: "key_2", label: "cloud-pod-ap-south-1", kind: "cloud", prefix: "hk_bbbbbbb", createdAt: "2027-01-01T00:00:00.000Z", lastUsedAt: null },
+      ],
+      log: [{ seq: 1, at: "2027-01-01T00:00:00.000Z", actorId: "usr_boss", actor: "boss@example.com", action: "Signed out a device", userId: "usr_1", user: "sam@example.com", detail: "Old Mac" }],
+    } }} />);
+    expect(inputTag(html, "hubInvite")).toBe("");
+    for (const text of ["Your devices", "MacBook", "This one", "Cloud container", "Never used", "Add a device", "boss@example.com", "Signed out a device", "Old Mac"]) expect(html).toContain(text);
+  });
+
   test("saves the API key to the secret store and passes only its reference to hub.configure", async () => {
     const { calls, callSystem } = fakeCallSystem((method) => method === "secrets.set" ? { ref: "secret:hub_api_key" } : hubStatus);
     await saveHubSettings(callSystem, hubPatch({ url: "hub.team.dev/", apiKey: "", enabled: true, proxyLlm: true, proxyDictation: false,

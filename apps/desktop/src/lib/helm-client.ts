@@ -37,6 +37,11 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
   return {
     hubStatus: (signal?: AbortSignal) => callSystem("hub.status", {}, signal),
     hubConfigure: (patch: Params<"hub.configure">["config"], signal?: AbortSignal) => callSystem("hub.configure", { config: patch }, signal),
+    /** Sign this computer in with a one-time invite link. */
+    hubJoin: (invite: string, signal?: AbortSignal) => callSystem("hub.join", { invite }, signal),
+    hubAccount: (signal?: AbortSignal) => callSystem("hub.account", {}, signal),
+    hubSignOutDevice: (id: string, signal?: AbortSignal) => callSystem("hub.devices.signOut", { id }, signal),
+    hubInviteDevice: (signal?: AbortSignal) => callSystem("hub.devices.invite", {}, signal),
     hubTest: (input: Params<"hub.test"> = {}, signal?: AbortSignal) => callSystem("hub.test", input, signal),
     hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
     /** The org's Master Template from Helm Hub plus this pod's live onboarding checklist. */
@@ -127,7 +132,7 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   "mesh.add_peer": 60_000, "mesh.sync": 60_000,
   "acp.models": 30_000, "acp.discover": 30_000,
   "automations.run": 90_000, "automations.renderUi": 90_000, "automations.runUiAction": 90_000, "automations.publish": 90_000,
-  "hub.test": 30_000, "hub.configure": 30_000, "hub.syncNow": 30_000,
+  "hub.test": 30_000, "hub.configure": 30_000, "hub.join": 45_000, "hub.syncNow": 30_000,
   "hub.template.get": 30_000, "hub.template.apply": 30_000, "hub.template.publish": 30_000,
   "mcp.oauth.start": 30_000, "mcp.oauth.refresh": 30_000, "mcp.oauth.disconnect": 30_000,
   // Uploads every report not on the Hub yet, one after another.

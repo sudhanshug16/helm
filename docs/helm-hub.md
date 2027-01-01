@@ -38,7 +38,10 @@ Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade
 Install the CLI first ([docs/installation.md](installation.md#cli--daemon-only--headless-linux)). You do **not** need `helm d` running.
 
 ```sh
-# Regular team member (personal hk_... or custom API key from Hub Dashboard → Users & keys)
+# With the one-time invite link from your admin, or from another of your devices. Keep the quotes.
+helm hub login 'https://hub.example.com/invite#...'
+
+# With a key you made for this device in the Hub Dashboard → Your account
 helm hub login --url https://hub.example.com --key <your-hub-api-key>
 
 # Admin who will also add providers & connect OAuth accounts
@@ -120,7 +123,7 @@ helm hub unsetup all
 
 ## Per-user rolling budgets & team usage
 
-In **Hub Dashboard → Users & keys**, admins can set per-user spend guardrails:
+In **Hub Dashboard → Users**, admins can set per-user spend guardrails:
 
 - **5-hour rolling USD limit (`limit5hUsd`)** — matches subscription 5-hour windows
 - **Weekly (7-day) rolling USD limit (`limitWeeklyUsd`)** — matches weekly subscription caps
@@ -143,6 +146,55 @@ The Hub keeps what was replaced or deleted in the synced Cloud folder for 30 day
 curl -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/versions?namespace=workspace"                                  # all, or add &path=notes/plan.md
 curl -X POST -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/restore?namespace=workspace&path=notes/plan.md&version=3"  # every device gets it at its next sync
 ```
+## Accounts, devices and invites
+
+**Getting in.** An admin creates your account and gets an invite link, which they send to you. It works once, within 7 days. Open it on your own computer: paste it in Helm under **Settings → Helm Hub**, give it to `helm hub login`, or make a key on the page it opens. The key goes to your device only. No admin ever sees one or can make one for you. If the link says it was already used and that was not you, tell your admin at once: somebody else has a key to your account.
+
+**One key per device.** Every computer, phone or tool has a key of its own, with a name and when it was last used. In Helm (**Settings → Helm Hub → Your devices**) or in the dashboard (**Your account**) you can:
+
+- add a device, with a link that works once within an hour
+- sign out a device you lost or gave away; its key stops at once and for good, what it has open is cut, a link it made for another device stops too, and it no longer syncs with your other computers
+
+An admin sees the names of your devices and can sign one out too. A signed-out device shows why. What was already copied to it stays on it: the Hub cannot wipe a computer. If it was stolen, also change the passwords and keys you had in Helm's secrets, and sign out devices in the list that you do not know: whoever had it could add one before you signed it out.
+
+Your cloud container has a key of its own. It never has admin rights, also when you are an admin, and it cannot add or sign out devices. Anybody who can open a terminal in the container can read that key, so it stops with every device you sign out. The container then starts anew with another key: agents that run in it stop, and its files stay, with the sessions and logins of Claude and Codex. Programs you installed in it are gone. If its cloud host does not answer, the Hub tries again every minute. With no device left, the container stays off until you sign in again. Whoever had a lost device could also have changed files or automations in the container, and the Hub does not undo that: look through them if the device was stolen.
+
+**You lost every device.** An admin can **Reset** your account. All keys stop, the cloud container stops, and there is a new invite for you. Your data stays. Devices that still run are told about the reset.
+
+**The log.** Under **Your account** you see what was done to your account, when and by whom: invites, devices signed in and out, resets, changed limits, your container stopped or started. Admins have an **Audit log** of everything admins changed on the Hub.
+
+**Leaving the company.** When an admin disables an account, its keys, open connections, running agents in the cloud container, webhooks, and public clip and debug links stop at once. If the cloud host does not answer, the Hub tries again every minute, and the container's key has stopped anyway. The data stays for 30 days, in case it was a mistake, and is then deleted: chats, files, secrets, clips, automations, webhooks, issue reports and the cloud container with its files, on every cloud host that has some, also from a container that was deleted earlier. An admin can also delete it at once. If a cloud host does not answer, the account stays disabled and the Hub tries again every minute; an admin can still enable it between two tries, but part of the data may be gone. While a deletion runs, nobody can enable the account. What stays is what the account spent, under an id without a name, and the audit log, which has the email address. Backups of the server are not touched. Helm on the person's own computers keeps what it has there.
+
+## What the people who run the Hub can still read
+
+Data on the Hub is **not** end-to-end encrypted. Do not put anything in Helm that the people who run your Hub's server must not see.
+
+**Whoever has access to the server**, its disk, its backups, its file storage or a cloud host can read, for every user:
+
+- all synced chats, tasks and notes
+- all synced files and attachments, and everything in the cloud containers
+- all synced secrets: they are stored encrypted, but the key to them is in the same database
+- clips, debug links, personal automations, what webhooks received, and issue reports
+- the prompts and answers of models used through the Hub, while they pass through; the Hub does not store them, only the model, token counts, time and cost
+
+They could also make themselves a key in the database, or change the Hub's program.
+
+**An admin without access to the server** cannot open your chats, files, secrets, clips, personal automations, webhooks or container. They see:
+
+- your name, email address, limits, device names and when each was last used
+- what you spent, on which models and when
+- how your automations ran, how often and how long, without error texts
+- the issue reports you sent, with what you attached
+
+An admin still has ways to reach more, so give the role only to people you would trust with it:
+
+- They can reset an account and open the new invite themselves. That signs out all of the person's devices, and the person sees it in their log.
+- What they push to the shared automations runs on everybody's computers. Only admins can push there.
+- They choose the providers' addresses, so where prompts go.
+
+Each of these is in the audit log, under the admin's name. The server's own admin key can also add cloud hosts, which get the keys of the containers they run. It belongs to no person, so the log cannot say who used it: keep it for setting up, and give people their own admin accounts.
+
+Synced data can be kept off the Hub: turn off **Sync data & secrets via Hub** in Helm's settings on every computer. What was synced before stays on the Hub until it is deleted there.
 
 ---
 

@@ -103,6 +103,11 @@ export class Containers {
     if (state) await this.retire(name, state.fingerprint);
   }
 
+  /** Removes a container and the old one kept beside it, with the files in them. */
+  async discard(name: string): Promise<void> {
+    for (const each of [name, `${name}-old`]) if (await this.state(each)) await this.must(["rm", "-f", each]);
+  }
+
   async ensureNetwork(name: string, subnet: string): Promise<void> {
     if (!(await this.docker(["network", "inspect", name])).ok) await this.must(["network", "create", "--driver", "bridge", "--subnet", subnet, name]);
   }

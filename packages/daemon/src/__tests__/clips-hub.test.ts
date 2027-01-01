@@ -56,8 +56,8 @@ describe("Clips → Helm Hub publishing (live pod ↔ hub)", () => {
       await t.rpc("clips.update", { id: clip.id, title: "Checkout bug (renamed)" });
       const again = ClipRecord.parse((await t.rpc("clips.publishToHub", { id: clip.id })).clip);
       expect(again.hubShare?.watchUrl).toBe(watchUrl);
-      expect(hub.store.listClips({ limit: 10 })).toHaveLength(1);
-      expect(hub.store.listClips({ limit: 10 })[0]?.title).toBe("Checkout bug (renamed)");
+      expect(hub.store.listClips(hub.store.getUserByEmail("rec@acme.test")!.id)).toHaveLength(1);
+      expect(hub.store.listClips(hub.store.getUserByEmail("rec@acme.test")!.id)[0]?.title).toBe("Checkout bug (renamed)");
     } finally {
       await t?.stop();
       await stop();

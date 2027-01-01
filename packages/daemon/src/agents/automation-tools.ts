@@ -190,7 +190,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
   reg.register({
     name: "helm_automation_publish",
     title: "Publish automation",
-    description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`).",
+    description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`). Only a Hub admin can.",
     input: Id.extend({ message: z.string().trim().min(1).optional() }),
     run: async (i) => {
       const res = await store.publishToShared(i.id, hub.gitSync(), i.message);

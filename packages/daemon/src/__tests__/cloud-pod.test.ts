@@ -10,6 +10,7 @@ import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
 import { setupToolsFromEnv } from "../hub/tool-config";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+import { makeMember } from "./hub-helper";
 
 /** What only a Cloud Pod has: its image and the environment the Cloud Pod Agent gives it. */
 
@@ -223,19 +224,19 @@ async function cloud() {
     return res.json();
   };
   await call(hub.adminKey, "POST", "/api/admin/cloud/hosts", { region: "us-east-1", label: "East", endpointUrl: agentUrl, agentToken });
-  const { user, apiKey } = await call(hub.adminKey, "POST", "/api/admin/users", { email: "ada@example.com", name: "Ada" });
-  const userDir = user.id as string;
+  const userKey = await makeMember(hub, { email: "ada@example.com", name: "Ada" });
+  const userDir = hub.store.getUserByEmail("ada@example.com")!.id;
   const laptopFolder = join(root, "laptop");
   const home = tempDir();
-  const laptop = await startDaemon({ env: { HOME: home, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: laptopFolder } });
+  const laptop = await startDaemon({ env: { HOME: home, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: userKey, HELM_CLOUD_WORKSPACE_DIR: laptopFolder } });
   cleanups.push(() => laptop.stop());
   return {
-    root, docker, agent, laptop, laptopFolder, hubUrl, userKey: apiKey.key as string,
+    root, docker, agent, laptop, laptopFolder, hubUrl, userKey,
     workspace: join(root, "efs", userDir, "workspace"),
-    asOwner: (method: string, path: string, body?: unknown) => call(apiKey.key, method, path, body),
+    asOwner: (method: string, path: string, body?: unknown) => call(userKey, method, path, body),
     /** Through the Hub and the agent, as an app does it. */
     syncPod: async () => {
-      const { ok, result, error } = await call(apiKey.key, "POST", "/pods/me/api/rpc", { id: "sync", method: "hub.files.syncNow", params: {} });
+      const { ok, result, error } = await call(userKey, "POST", "/pods/me/api/rpc", { id: "sync", method: "hub.files.syncNow", params: {} });
       if (!ok) throw new Error(error.message);
       return result.files as { uploaded: number; downloaded: number; deleted: number; conflicts: number };
     },

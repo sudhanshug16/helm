@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { issueApiKey, requireUser, sha256Hex, type HubEnv } from "../auth";
+import { issueApiKey, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
 import { AS_SENT, parseJsonBody, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
@@ -205,6 +205,7 @@ async function callCloudAgent(
   method: string,
   path: string,
   body?: unknown,
+  timeoutMs?: number,
 ): Promise<{ ok: boolean; status: number; json: Record<string, unknown>; text: string }> {
   const url = `${host.endpointUrl.replace(/\/+$/, "")}${path}`;
   const req = new Request(url, {
@@ -214,6 +215,7 @@ async function callCloudAgent(
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    ...(timeoutMs !== undefined && { signal: AbortSignal.timeout(timeoutMs) }),
   });
   const res = await ctx.fetch(req);
   const text = await res.text();
@@ -227,19 +229,143 @@ async function callCloudAgent(
   return { ok: res.ok, status: res.status, json, text };
 }
 
+/** Longer than Docker waits before it kills a container. */
+const STOP_TIMEOUT_MS = 45_000;
+/** That, and the time a container may take to answer after its start. */
+const RESTART_TIMEOUT_MS = 120_000;
+
+/** A container from before the Hub kept its key is marked as stopped to have it set up again, but it may well run. */
+const isStopped = (pod: StoredCloudPod): boolean => pod.status === "stopped" && pod.hubApiKey !== "";
+
+/** Has a user's container stopped, if they have one that runs. Throws, and keeps the reason, when its host does not do it. */
+export async function stopCloudPod(ctx: HubContext, userId: string): Promise<void> {
+  const target = resolveProxyTarget(ctx, userId);
+  if (!target || isStopped(target.pod)) return;
+  await askHost(ctx, target.host, userId, "POST", "/stop");
+  ctx.store.syncCloud.updateCloudPodStatus(userId, "stopped", { lastError: null });
+}
+
+/** Restarts a user's container, with the files it has. Throws when that does not work, or when the account was signed out meanwhile. */
+async function restartCloudPod(ctx: HubContext, user: HubUser): Promise<StoredCloudPod> {
+  // With a key that has stopped it would come up signed out.
+  if (cloudKeys(ctx, user.id).length === 0) return (await ensureUserCloudPod(ctx, user)).pod;
+  const { host } = resolveProxyTarget(ctx, user.id)!;
+  if ((await askHost(ctx, host, user.id, "POST", "/restart", RESTART_TIMEOUT_MS)).ok !== true) throw new Error(`The cloud host ${host.region} has no such container.`);
+  const pod = ctx.store.syncCloud.updateCloudPodStatus(user.id, "running", { lastError: null, lastSeenAt: new Date().toISOString() });
+  if (!pod || cloudKeys(ctx, user.id).length === 0) {
+    // A stop that came while it restarted may have been too early.
+    await askHost(ctx, host, user.id, "POST", "/stop");
+    ctx.store.syncCloud.updateCloudPodStatus(user.id, "stopped");
+    throw new Error("The container was signed out meanwhile.");
+  }
+  return pod;
+}
+
+/**
+ * Whoever had a device could read the container's key, in the container itself. So when a device is signed out, that key
+ * stops too, at once, and the container is made anew with another one: what still runs in it ends.
+ */
+export async function renewCloudPod(ctx: HubContext, userId: string): Promise<void> {
+  const user = ctx.store.getUser(userId), pod = ctx.store.syncCloud.getCloudPodByUser(userId);
+  if (!user || !pod) return;
+  ctx.auth.stopKeys(cloudKeys(ctx, userId), "replaced");
+  if (isStopped(pod)) return;
+  // With no device left it stays off until the person signs in again.
+  if (ctx.store.activeKeys(userId).length === 0) await stopCloudPod(ctx, userId);
+  else await ensureUserCloudPod(ctx, user);
+}
+
+/** Stops the containers that hosts still had when the Hub was told to forget them, once those hosts answer. */
+export async function stopForgottenPods(ctx: HubContext, failed: (id: string, err: unknown) => void): Promise<void> {
+  const { syncCloud } = ctx.store;
+  await Promise.all(syncCloud.forgottenPods().map(async ({ userId, host }) => {
+    try {
+      await askHost(ctx, host, userId, "POST", "/stop");
+      syncCloud.setPodForgotten(userId, host.id, false);
+    } catch (err) {
+      failed(`${userId}, a forgotten container`, err);
+    }
+  }));
+}
+
+/** Removes a user's container and stops its key. Its files stay on the host. Throws when the host does not do it. */
+async function deleteCloudPod(ctx: HubContext, userId: string): Promise<void> {
+  const target = resolveProxyTarget(ctx, userId);
+  if (!target) return;
+  await askHost(ctx, target.host, userId, "DELETE", "");
+  forgetCloudPod(ctx, userId);
+}
+
+/**
+ * Removes a user's container, and their files from every host that has some, also of a container they no longer have.
+ * Throws when a host does not do it; the Hub still knows then which one has files.
+ */
+export async function deleteCloudFiles(ctx: HubContext, userId: string): Promise<void> {
+  const { syncCloud } = ctx.store;
+  const results = await Promise.allSettled(syncCloud.hostsWithFiles(userId).map(async (host) => {
+    const json = await askHost(ctx, host, userId, "DELETE", "?data=1");
+    if (json.dataDeleted !== true) throw new Error(`The cloud host ${host.region} runs a cloud agent that can't delete the container's files. Update it.`);
+    syncCloud.cloudFilesDeleted(userId, host.id);
+    if (syncCloud.getCloudPodByUser(userId)?.hostId === host.id) forgetCloudPod(ctx, userId);
+  }));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+}
+
+function forgetCloudPod(ctx: HubContext, userId: string): void {
+  ctx.auth.stopKeys(cloudKeys(ctx, userId), "replaced");
+  ctx.store.syncCloud.deleteCloudPodByUser(userId);
+}
+
+/** The keys of a user's container that work. */
+export const cloudKeys = (ctx: HubContext, userId: string, except?: string): string[] =>
+  ctx.store.activeKeys(userId).filter((k) => k.kind === "cloud" && k.id !== except).map((k) => k.id);
+
+/** A 404 is fine: the host has no such container. */
+async function askHost(ctx: HubContext, host: StoredCloudHost, userId: string, method: string, tail: string, timeoutMs = STOP_TIMEOUT_MS): Promise<Record<string, unknown>> {
+  let problem: string;
+  try {
+    const resp = await callCloudAgent(ctx, host, method, `/agent/pods/${encodeURIComponent(userId)}${tail}`, method === "POST" ? {} : undefined, timeoutMs);
+    if (resp.ok || resp.status === 404) return resp.json;
+    problem = String(resp.json.error ?? `HTTP ${resp.status}`).slice(0, 400);
+  } catch (err) {
+    problem = err instanceof Error ? err.message : String(err);
+  }
+  const message = `The cloud host ${host.region} did not do it: ${problem}`;
+  if (ctx.store.syncCloud.getCloudPodByUser(userId)?.hostId === host.id) ctx.store.syncCloud.updateCloudPodStatus(userId, "error", { lastError: message });
+  throw new Error(message);
+}
+
+export interface EnsuredPod { pod: StoredCloudPod; provisioned: boolean; host: StoredCloudHost }
+
+interface EnsureOptions {
+  requestedRegion?: string | null;
+  timezone?: string | null;
+  countryCode?: string | null;
+}
+
 /**
  * Ensure a user has a running Cloud Pod with today's settings, on the nearest available regional host. The host's agent
- * leaves a pod that is already right as it is, and one whose agents are at work until they are done.
+ * leaves a pod that is already right as it is, and one whose agents are at work until they are done. One with a new key
+ * is replaced at once. Once at a time per user.
  */
-export async function ensureUserCloudPod(
-  ctx: HubContext,
-  user: HubUser,
-  opts: {
-    requestedRegion?: string | null;
-    timezone?: string | null;
-    countryCode?: string | null;
-  } = {},
-): Promise<{ pod: StoredCloudPod; provisioned: boolean; host: StoredCloudHost }> {
+export function ensureUserCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOptions = {}): Promise<EnsuredPod> {
+  const running = ctx.ensuringPods.get(user.id);
+  if (running) {
+    if (cloudKeys(ctx, user.id).length > 0) return running;
+    // The key of the one that is starting was stopped, so that one ends up stopped. This is the next one.
+    const next = () => {
+      if (ctx.store.activeKeys(user.id).length === 0) throw new Error("the account was signed out");
+      return ensureUserCloudPod(ctx, user, opts);
+    };
+    return running.then(next, next);
+  }
+  const mine = startCloudPod(ctx, user, opts).finally(() => ctx.ensuringPods.delete(user.id));
+  ctx.ensuringPods.set(user.id, mine);
+  return mine;
+}
+
+async function startCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOptions): Promise<EnsuredPod> {
+  if (ctx.store.getUser(user.id)?.disabled !== false) throw new Error("This account is disabled.");
   const existing = ctx.store.syncCloud.getCloudPodByUser(user.id);
   // A pod stays where its files are, also on a host that takes no new ones.
   let host: StoredCloudHost | null = existing ? ctx.store.syncCloud.getCloudHost(existing.hostId) : null;
@@ -261,10 +387,11 @@ export async function ensureUserCloudPod(
   const containerName = existing?.containerName ?? containerNameForUser(user.id);
   const syncKey = ctx.store.syncCloud.ensureUserSyncKey(user.id);
 
-  // Its own Hub key, for sync and `/p/<slug>`. Always the same one, because another would be a change of settings.
-  const hubApiKey = existing?.hubApiKey && ctx.store.findActiveKeyByHash(sha256Hex(existing.hubApiKey))
-    ? existing.hubApiKey
-    : issueApiKey(ctx.store, user.id, `cloud-pod-${host.region}`, undefined, { isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate) }).key;
+  // The container has a key of its own, which the Hub hands to its host and nobody else. The same one as long as it works,
+  // because another would be a change of settings.
+  const kept = existing?.hubApiKey ? ctx.store.findActiveKeyByHash(sha256Hex(existing.hubApiKey)) : null;
+  const issued = kept ? { key: existing!.hubApiKey, record: kept } : issueApiKey(ctx.store, user.id, `cloud-pod-${host.region}`, "cloud");
+  const hubApiKey = issued.key;
 
   // Record provisioning state before calling the agent so concurrent calls see it cleanly.
   ctx.store.syncCloud.upsertCloudPod({
@@ -301,6 +428,13 @@ export async function ensureUserCloudPod(
       ctx.store.syncCloud.updateCloudPodStatus(user.id, "error", { lastError: msg });
       throw new Error(`Cloud host ${host.region} failed to provision pod: ${msg}`);
     }
+    if (!ctx.auth.isActive(issued.record.id)) {
+      // The account was reset, disabled or deleted while its container started.
+      await askHost(ctx, host, user.id, "POST", "/stop");
+      ctx.store.syncCloud.updateCloudPodStatus(user.id, "stopped", { lastError: null });
+      throw new Error("the account was signed out");
+    }
+    ctx.auth.stopKeys(cloudKeys(ctx, user.id, issued.record.id), "replaced");
     const saved = ctx.store.syncCloud.upsertCloudPod({
       userId: user.id,
       hostId: host.id,
@@ -315,7 +449,10 @@ export async function ensureUserCloudPod(
     return { pod: saved, provisioned: !existing, host };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    ctx.store.syncCloud.updateCloudPodStatus(user.id, "error", { lastError: msg });
+    if (ctx.auth.isActive(issued.record.id)) {
+      ctx.store.syncCloud.updateCloudPodStatus(user.id, "error", { lastError: msg });
+      if (!kept) ctx.auth.stopKeys([issued.record.id], "replaced");
+    }
     throw err;
   }
 }
@@ -371,11 +508,18 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ hosts, regions: ctx.store.syncCloud.listAvailableRegions() });
   });
 
+  // The Hub gives a host the keys of the users whose containers it runs. So where that is, only the server's admin says.
+  const notOperator = (c: Context<HubEnv>) => c.get("principal").kind === "admin" ? null
+    : c.json({ error: "Only the server's own admin key can add a cloud host or change its address and token: the Hub sends people's keys there." }, 403);
+
   app.post("/api/admin/cloud/hosts", admin, async (c) => {
+    const refused = notOperator(c);
+    if (refused) return refused;
     const body = await parseJsonBody(c, CreateHostSchema);
     if (!body.ok) return body.response;
     try {
       const host = ctx.store.syncCloud.createCloudHost(body.data);
+      ctx.auth.audit(c, "Added a cloud host", { detail: `${host.label} (${host.region}), ${host.endpointUrl}` });
       return c.json({ host: ctx.store.syncCloud.sanitizeCloudHost(host, 0) }, 201);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -387,8 +531,11 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   app.patch("/api/admin/cloud/hosts/:hostId", admin, async (c) => {
     const body = await parseJsonBody(c, PatchHostSchema);
     if (!body.ok) return body.response;
+    const refused = body.data.endpointUrl !== undefined || body.data.agentToken !== undefined ? notOperator(c) : null;
+    if (refused) return refused;
     const updated = ctx.store.syncCloud.updateCloudHost(c.req.param("hostId"), body.data);
     if (!updated) return c.json({ error: "cloud host not found" }, 404);
+    ctx.auth.audit(c, "Changed a cloud host", { detail: `${updated.label}: ${Object.keys(body.data).join(", ")}` });
     return c.json({ host: ctx.store.syncCloud.sanitizeCloudHost(updated) });
   });
 
@@ -398,12 +545,18 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     if ((counts.get(id) ?? 0) > 0) {
       return c.json({ error: "Cannot delete a cloud host that still has provisioned pods. Delete or migrate those pods first." }, 409);
     }
-    const deleted = ctx.store.syncCloud.deleteCloudHost(id);
-    if (!deleted) return c.json({ error: "cloud host not found" }, 404);
+    // Without the host nobody could delete these any more, not even with the person's account.
+    const left = ctx.store.syncCloud.filesOnHost(id);
+    if (left.length > 0 && c.req.query("forget") !== "1") {
+      return c.json({ error: `This host still has files from containers that were deleted, of: ${left.join(", ")}. They are deleted with those accounts, as long as the Hub knows the host.`, canForget: true }, 409);
+    }
+    const host = ctx.store.syncCloud.getCloudHost(id);
+    if (!host || !ctx.store.syncCloud.deleteCloudHost(id)) return c.json({ error: "cloud host not found" }, 404);
+    ctx.auth.audit(c, "Removed a cloud host", { detail: `${host.label} (${host.region})${left.length > 0 ? `. Files stay on it, of: ${left.join(", ")}` : ""}` });
     return c.json({ ok: true });
   });
 
-  app.post("/api/admin/cloud/hosts/:hostId/health", admin, async (c) => {
+  app.post("/api/admin/cloud/hosts/:hostId/health", ctx.auth.requireAdmin({ changes: false }), async (c) => {
     const host = ctx.store.syncCloud.getCloudHost(c.req.param("hostId"));
     if (!host) return c.json({ error: "cloud host not found" }, 404);
     const now = new Date().toISOString();
@@ -440,8 +593,11 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     } catch {
       /* empty body allowed */
     }
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     try {
       const { pod, provisioned } = await ensureUserCloudPod(ctx, user, { requestedRegion: region });
+      ctx.auth.audit(c, "Started the cloud container", { user, detail: pod.region });
       return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(pod, ctx.publicUrl), provisioned }, provisioned ? 201 : 200);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
@@ -449,41 +605,47 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   });
 
   app.post("/api/admin/cloud/pods/:userId/restart", admin, async (c) => {
-    const target = resolveProxyTarget(ctx, c.req.param("userId"));
-    if (!target) return c.json({ error: "cloud pod not found" }, 404);
-    const resp = await callCloudAgent(ctx, target.host, "POST", `/agent/pods/${encodeURIComponent(target.pod.userId)}/restart`, {});
-    if (!resp.ok) {
-      const msg = String(resp.json.error ?? `HTTP ${resp.status}`);
-      ctx.store.syncCloud.updateCloudPodStatus(target.pod.userId, "error", { lastError: msg });
-      return c.json({ error: msg }, 502);
+    const user = ctx.store.getUser(c.req.param("userId"));
+    if (!user || !resolveProxyTarget(ctx, user.id)) return c.json({ error: "cloud pod not found" }, 404);
+    if (user.disabled) return c.json({ error: "This account is disabled." }, 409);
+    try {
+      const pod = await restartCloudPod(ctx, user);
+      ctx.auth.audit(c, "Restarted the cloud container", { user });
+      return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(pod, ctx.publicUrl) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
     }
-    const updated = ctx.store.syncCloud.updateCloudPodStatus(target.pod.userId, "running", { lastError: null, lastSeenAt: new Date().toISOString() })!;
-    return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(updated, ctx.publicUrl) });
   });
 
   app.post("/api/admin/cloud/pods/:userId/stop", admin, async (c) => {
-    const target = resolveProxyTarget(ctx, c.req.param("userId"));
-    if (!target) return c.json({ error: "cloud pod not found" }, 404);
-    const resp = await callCloudAgent(ctx, target.host, "POST", `/agent/pods/${encodeURIComponent(target.pod.userId)}/stop`, {});
-    if (!resp.ok) {
-      return c.json({ error: String(resp.json.error ?? `HTTP ${resp.status}`) }, 502);
+    const user = ctx.store.getUser(c.req.param("userId"));
+    if (!user || !resolveProxyTarget(ctx, user.id)) return c.json({ error: "cloud pod not found" }, 404);
+    try {
+      await stopCloudPod(ctx, user.id);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
     }
-    const updated = ctx.store.syncCloud.updateCloudPodStatus(target.pod.userId, "stopped", { lastError: null })!;
-    return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(updated, ctx.publicUrl) });
+    ctx.auth.audit(c, "Stopped the cloud container", { user });
+    return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(ctx.store.syncCloud.getCloudPodByUser(user.id)!, ctx.publicUrl) });
   });
 
+  /** The container goes, its files on the host stay until the account is deleted. `?forget=1`: for a host that is gone, only the Hub's own record goes. Should the host come back, the container is stopped. */
   app.delete("/api/admin/cloud/pods/:userId", admin, async (c) => {
-    const userId = c.req.param("userId");
-    const target = resolveProxyTarget(ctx, userId);
+    const user = ctx.store.getUser(c.req.param("userId"));
+    const target = user && resolveProxyTarget(ctx, user.id);
     if (!target) return c.json({ error: "cloud pod not found" }, 404);
-    try {
-      await callCloudAgent(ctx, target.host, "DELETE", `/agent/pods/${encodeURIComponent(userId)}`);
-    } catch (err) {
-      ctx.log(`cloud agent delete warning for ${userId}: ${err instanceof Error ? err.message : String(err)}`);
+    const forget = c.req.query("forget") === "1";
+    if (forget) {
+      ctx.store.syncCloud.setPodForgotten(user.id, target.host.id, true);
+      forgetCloudPod(ctx, user.id);
+    } else {
+      try {
+        await deleteCloudPod(ctx, user.id);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
+      }
     }
-    ctx.store.syncCloud.deleteCloudPodByUser(userId);
-    const key = ctx.store.findActiveKeyByHash(sha256Hex(target.pod.hubApiKey));
-    if (key) ctx.store.revokeKey(key.id);
+    ctx.auth.audit(c, forget ? "Forgot the cloud container, without its host" : "Deleted the cloud container", { user });
     return c.json({ ok: true });
   });
 
@@ -505,6 +667,8 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     let parsed: z.infer<typeof EnsurePodSchema> = {};
     const text = await c.req.text();
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     if (text.trim()) {
       try {
         const res = EnsurePodSchema.safeParse(JSON.parse(text));
@@ -530,12 +694,12 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   app.post("/api/cloud/pod/restart", auth, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
-    const target = resolveProxyTarget(ctx, user.id);
-    if (!target) return c.json({ error: "cloud pod not provisioned yet" }, 404);
-    const resp = await callCloudAgent(ctx, target.host, "POST", `/agent/pods/${encodeURIComponent(user.id)}/restart`, {});
-    if (!resp.ok) return c.json({ error: String(resp.json.error ?? `HTTP ${resp.status}`) }, 502);
-    const updated = ctx.store.syncCloud.updateCloudPodStatus(user.id, "running", { lastError: null, lastSeenAt: new Date().toISOString() })!;
-    return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(updated, ctx.publicUrl) });
+    if (!resolveProxyTarget(ctx, user.id)) return c.json({ error: "cloud pod not provisioned yet" }, 404);
+    try {
+      return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(await restartCloudPod(ctx, user), ctx.publicUrl) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
+    }
   });
 
   // -- Authenticated reverse proxy: `/pods/me/*` → user's Cloud Pod --------
@@ -544,9 +708,9 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     const rawKey = extractProxyHubKey(c.req.raw);
     if (!rawKey) return c.json({ error: "unauthorized" }, 401);
     const principal = ctx.auth.resolve(rawKey);
-    if (!principal || principal.kind !== "user") {
-      return c.json({ error: "a user Hub API key is required for /pods/me" }, 401);
-    }
+    if (!principal) return c.json(ctx.auth.refusal(rawKey), 401);
+    if (principal.kind !== "user") return c.json({ error: "a user Hub API key is required for /pods/me" }, 401);
+    c.set("principal", principal);
     const user = principal.user;
     let target: { pod: StoredCloudPod; host: StoredCloudHost };
     try {
@@ -574,12 +738,16 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     headers.set("x-forwarded-host", reqUrl.host);
     headers.set("x-forwarded-proto", reqUrl.protocol.replace(/:$/, ""));
 
+    // A request that is still being sent does not reach the container whole when its key stops.
+    const cut = new AbortController();
+    const forget = ctx.auth.whenStopped(principal.keyId, () => cut.abort());
     const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
     const upstreamReq = new Request(upstreamUrl, {
       method: c.req.method,
       headers,
       body: hasBody ? c.req.raw.body : undefined,
       duplex: hasBody ? "half" : undefined,
+      signal: cut.signal,
     } as RequestInit);
 
     try {
@@ -591,15 +759,21 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       }
       const outHeaders = new Headers();
       upstreamRes.headers.forEach((value, key) => {
-        if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);
+        if (!HOP_HEADERS.has(key.toLowerCase()) && key.toLowerCase() !== "set-cookie") outHeaders.set(key, value);
       });
+      // A page out of somebody's container must not run as the Hub, where it could take the key of whoever is signed in.
+      outHeaders.append("content-security-policy", "sandbox allow-scripts allow-downloads");
+      outHeaders.set("x-content-type-options", "nosniff");
       return new Response(upstreamRes.body, {
         status: upstreamRes.status,
         statusText: upstreamRes.statusText,
         headers: outHeaders,
       });
     } catch (err) {
+      if (cut.signal.aborted) return c.json(ctx.auth.refusal(rawKey), 401);
       return c.json({ error: `Cloud pod unreachable (${target.pod.region}): ${err instanceof Error ? err.message : String(err)}` }, 502);
+    } finally {
+      forget();
     }
   };
 

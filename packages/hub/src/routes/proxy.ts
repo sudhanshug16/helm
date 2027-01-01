@@ -1,6 +1,6 @@
 import type { HubUsageKind, HubUserBudgetStatus } from "@helm/protocol";
 import { Hono, type Context } from "hono";
-import { isAdmin, requireUser, type HubEnv } from "../auth";
+import { isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
@@ -83,8 +83,8 @@ const STRIPPED_REQUEST_HEADERS = [
   "accept-encoding",
 ];
 
-/** Upstream response headers we drop (body is re-framed / decoded by fetch). */
-export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie"];
+/** Upstream response headers we drop (body is re-framed / decoded by fetch). What a page may do here, only the Hub says (`server.ts`). */
+export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie", "content-security-policy"];
 
 /** Build a standardized HTTP 429 response when a user exceeds a rolling 5h / 7d / monthly USD budget. */
 export function budgetExceededResponse(
@@ -436,6 +436,8 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const body = hasBody ? await req.arrayBuffer() : null;
     const requested = await inspectRequest(provider, rest, req, body);
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     const acc = newUsageAccumulator(requested.model, requested.serviceTier);
     const telemetry: RequestTelemetry = { upstream: "direct", statusCode: 0, startedAt: Date.now(), ttftMs: null };
 

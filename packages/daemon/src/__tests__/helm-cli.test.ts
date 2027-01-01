@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HELMD_VERSION } from "../config";
+import { startHub } from "./hub-helper";
 import {
   hubCliCredentialsPath,
   isInvokedAsHelmd,
@@ -781,6 +782,25 @@ function makeCliRunner(home: string, extra: Partial<HubCliDeps> = {}) {
 }
 
 describe("helm hub CLI end-to-end against fake Hub server", () => {
+  test("login with an invite link makes a key for this computer, once", async () => {
+    const { hub, memberKey, stop } = await startHub("alice@example.com");
+    cleanups.push(stop);
+    const home = makeTempHome(), { run } = makeCliRunner(home);
+    const invite = async () => ((await (await fetch(`${hub.ctx.publicUrl}/api/me/invites`, { method: "POST", headers: { authorization: `Bearer ${memberKey}` } })).json()) as { invite: { url: string } }).invite.url;
+    const link = await invite();
+    const login = await run(["login", link]);
+    expect([login.code, login.stdout]).toEqual([0, expect.stringContaining("alice@example.com")]);
+    const { url, apiKey } = JSON.parse(readFileSync(hubCliCredentialsPath({ homeDir: home, dataDir: join(home, ".helm") }), "utf8"));
+    expect(url).toBe(hub.ctx.publicUrl);
+    expect(apiKey).toStartWith("hk_");
+    expect(apiKey).not.toBe(memberKey);
+    expect(login.stdout + login.stderr).not.toContain(apiKey);
+    const again = await run(["login", link]);
+    expect([again.code, again.stderr]).toEqual([1, expect.stringContaining("already used")]);
+    // A shell without the quotes drops what comes after the #.
+    expect((await run(["login", (await invite()).split("#")[0]!])).stderr).toContain("not complete");
+  });
+
   test("login (user + admin key + local helmd sync), status, providers, --stats, provider add, setup, unsetup", async () => {
     const hub = startFakeHubServer();
     const home = makeTempHome();
