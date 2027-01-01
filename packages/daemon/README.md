@@ -1,6 +1,6 @@
 # @helm/daemon — `helm` / `helmd`
 
-One Bun process per pod (and the unified `helm` CLI). It serves the canonical "UI = Agent" API on top of the embedded `@helm/core`: RPC, a live event stream, an MCP server, the Android companion, Helm's plugin in Ardia, webhooks, the agent runtime, the pod mesh, and the standalone `helm hub` CLI.
+One Bun process per pod (and the unified `helm` CLI). It serves the canonical "UI = Agent" API on top of the embedded `@helm/core`: RPC, a live event stream, an MCP server, the Android companion, Helm's plugin in Ardia, schedules and events, the agent runtime, the pod mesh, and the standalone `helm hub` CLI.
 
 ```sh
 bun run --filter @helm/daemon dev      # or: bun packages/daemon/src/cli.ts d
@@ -63,8 +63,8 @@ How an ACP run works (`src/acp`):
 | `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens (owner, Ardia plugin, mesh) generated and stored in `<data>/credentials.json` (mode 0600). Pods share a mesh token; pairing (below) adopts it live, so you rarely set `HELM_MESH_TOKEN` by hand. |
 | `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no explicit peers. `HELM_TAILSCALE=1` listens and advertises on the Tailscale address, and discovery considers peers tagged `tag:helm` when the CLI exists. |
 | `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
-| `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
-| `GITHUB_WEBHOOK_SECRET`, `HELM_GITHUB_REVIEWER_LOGIN` | GitHub off. Set the reviewer's GitHub login to let its authenticated comments update the automated review gate. |
+| `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
+| `HELM_GITHUB_REVIEWER_LOGIN` | Optional reviewer GitHub login for automated PR review checks. GitHub webhooks arrive through Helm Hub. |
 | `HELM_PUBLIC_BROWSER_URL`, `HELM_PUBLIC_BROWSER_TOKEN` | no Blood Browser: public pages open in Chromium. The CDP address (`ws://…`) of one and the token it wants; both or neither. |
 | `HELM_PLAYWRIGHT`, `HELM_PLAYWRIGHT_IDLE_MS` | helmd's own Chromium is on and stays open once used. `0` turns it off; a time closes it after that long without use. |
 | `HELM_WEB_DIR` | no pages. The Helm app sets it to the folder with Helm's built interface, which helmd serves at `/app/`. |
@@ -78,16 +78,13 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 
 | Route | Auth | Contract |
 |---|---|---|
-| `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs and other work, browser, peers, anchor |
+| `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs and other work, browser, peers |
 | `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below. Large lists and pages are gzipped for callers on other machines that accept it (`src/util/rpc-gzip.ts`). |
 | `GET /app/` | none; the page signs in like any other client | Helm's interface, when `HELM_WEB_DIR` is set |
 | `GET /ws/events` (Helm's pages and the Ardia plugin), `GET /ws` (phone) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
 | `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Thread` acts as Helm in that thread (attributed to the thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
 | `POST /api/events/android` | bearer + `X-Helm-Scope: owner` | `AndroidControlEvent`. `Idempotency-Key` dedupes. Returns 202 when new, 200 for a duplicate, 409 for an unknown command result. |
 | `GET /api/events/android/commands` | bearer + `X-Helm-Scope: owner` | one `AndroidCommand`, or 204 when none is queued |
-| `POST /api/webhooks/slack` | `X-Slack-Signature` v0 | Events API, `url_verification`, self-bot suppression |
-| `POST /api/webhooks/github` | `X-Hub-Signature-256` | `X-GitHub-Delivery` dedupe; updates PR, CI and Codex review state on linked tasks |
-| `POST /api/webhooks/:connectorId` | per-connector HMAC (`X-Helm-Signature: sha256=`) or bearer | requires `Idempotency-Key` |
 | `GET/POST /api/mesh/ops`, `POST /api/mesh/heartbeat`, `POST /api/mesh/browser/action` | mesh token + HMAC-signed bodies | op-log pull and push, pod registry, browser failover |
 | `WS /ws/chrome-ext` | token from `browser.pairing` in `hello` | Helm's plugin in Ardia (`ArdiaMessage`), see [agents-bridge.md](../../docs/ardia/agents-bridge.md) |
 | `WS /ws/desktop`, `POST /api/desktop/call` | see [app-link.md](../../docs/ardia/app-link.md) | the link between Helm's pages and the Helm app |
@@ -104,7 +101,7 @@ Daemon RPC methods:
 
 ## Architecture
 
-- **Event bus** (`src/events`). Every connector normalizes its input into `core.ingestEvent`, which dedupes events and routes them with deterministic rules. No model call happens unless a rule asks for one: `wake_role` starts a run, `create_task` files a task, and anything else stays in the inbox.
+- **Schedules and events** (`src/triggers`, `src/events`). One synced list (`triggers.*`) covers repeating schedules, one-time reminders, and event triggers, driven by a single clock (`TriggerClock`). Incoming events from Slack Socket Mode, Android, Hub-polled webhooks (`GET /api/events/poll` → `POST /api/events/done`), and Helm's own lifecycle (`helm.*`) go through `TriggerEvents` (`offer` / `tell`) with deterministic `startOnce` keys, chain guards (`startedByHelm`), and a 6/hour rate cap per trigger for self-caused events. Direct `/api/webhooks/*` routes, the event inbox, and routing rules are gone; automations are tools the agent runs inside a turn rather than self-triggering.
 - **Agent runtime** (`src/agents`). Each run loads the role's instructions, the summaries of recent memories (Matters), and the thread history. Agents use the same tool surface that `/mcp` exposes. Tool calls run without asking for approval: the agent checks in with the owner in chat when its instructions or the owner's habits call for it. Token use and cost are recorded on every turn. Side chats of ephemeral agents archive themselves and post their result to the task. Agent-to-agent chains stop after 6 hops; a T3 Code result, a schedule or another event starts the count again.
 - **LLM router** (`src/llm`) uses native `fetch` and streaming for every provider:
   - Anthropic Messages: adaptive thinking, `output_config.effort`, prompt caching on the system prompt and tools, eager tool-input streaming, thinking-block replay, and `fallbacks: "default"` on the first-party API for models that support it
@@ -113,7 +110,7 @@ Daemon RPC methods:
   - Chat Completions, for OpenRouter and any OpenAI-compatible `baseUrl`
 
   It also includes a `MockLlmProvider` for tests.
-- **Mesh** (`src/mesh`). In standalone mode a pod needs nothing else. In mesh mode, pods heartbeat each other, pull and push HLC op-logs, and elect the lowest online pod id as anchor. That pod holds a fenced lease, and when it goes offline the next pod takes over.
+- **Mesh** (`src/mesh`). In standalone mode a pod needs nothing else. In mesh mode, pods heartbeat each other and pull and push HLC op-logs. There is no anchor lease: single-computer background duties (Slack Socket Mode, GitHub polling, Hub event polling) run on the online pod with the lowest id (`desk.leads()`).
   - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. In Helm: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
   - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.

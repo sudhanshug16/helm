@@ -100,7 +100,7 @@ helm --version
 You do **not** need to run `helm d` just to use Helm Hub with local coding CLIs:
 
 - **Hub CLI only (no daemon needed):** `helm hub login`, `helm hub status`, `helm hub providers`, `helm hub auth`, `helm hub setup`, `helm hub unsetup` store credentials in `~/.helm/hub-cli.json` and talk directly to your Hub server.
-- **Headless pod daemon (`helm d`):** Run `helm d` when you want this machine to act as a Helm pod (agents, task graph, webhooks, cron, Tailscale mesh). Pair it to your main pod with `helm join <code|url>`. The standalone binary has no pages of its own: you see its work in Helm on a paired computer, or on the phone.
+- **Headless pod daemon (`helm d`):** Run `helm d` when you want this machine to act as a Helm pod (agents, task graph, schedules, events, Tailscale mesh). Pair it to your main pod with `helm join <code|url>`. The standalone binary has no pages of its own: you see its work in Helm on a paired computer, or on the phone.
 
 ### Headless OAuth login
 

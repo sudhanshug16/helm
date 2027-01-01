@@ -29,13 +29,21 @@ Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to disabl
 
 ## A turn that outlives its computer
 
-When your computers are connected to the same Helm Hub, a turn goes on when its computer goes to sleep: another one continues from the last finished step, and the first one shows the result when it wakes up. **Settings → Pods & Mesh → Which computer works** sets the order, and **Run on** in a chat keeps that chat on one computer.
+When your computers are connected to the same Helm Hub, a turn goes on when its computer goes to sleep: another one continues from the last finished step, and the first one shows the result when it wakes up. **Settings → Pods & Mesh → Which computer works** sets the order, and **Run on** in a chat, task or schedule chooses either **Only this computer** (wait for it) or **This one first** (prefer it, then follow the owner's order).
 
 Only the Hub decides who works on a turn, so that two computers never do the same work:
 
 - A computer that says it goes to sleep frees its turns at once. One that falls silent does so after 45 seconds. A Hub that was just started waits that long first.
 - A computer that gets no answer from the Hub for 30 seconds stops its turns where they are, and the chat says "Waiting for Helm Hub". They go on when the Hub answers. **Go on here** does not wait, and then another computer may be doing the same.
 - A single computer waits for nobody. Without a Hub, or connected only directly, a turn never moves: the chat says which computer it waits for.
+
+## Schedules, reminders and events
+
+Schedules, one-time reminders and event triggers live in one synced list (`triggers.*`) driven by a single clock:
+
+- **With a Hub:** when a trigger is due or an event arrives, any online computer writes the deterministic turn held by `NOBODY`, and the Hub awards it to the first computer in order that claims it. If the Hub is unreachable, nobody starts due turns; if it answers within 2 hours, the turn runs late (and the agent is told how late), otherwise it is recorded as missed.
+- **Without a Hub:** only the trigger's **home computer** writes and starts its turns; other paired computers wait and show which computer it waits for. Moving a schedule's home while its registered home computer is unreachable is refused until that computer is switched on or removed from Helm.
+- **No anchor election:** pods no longer elect an anchor lease. Single-computer background duties (Slack Socket Mode, GitHub PR polling, Hub event polling, overdue checks) run on the online computer with the lowest pod id (among computers the Hub hears when a Hub is connected).
 
 ## Opening Helm on another computer's pod
 
