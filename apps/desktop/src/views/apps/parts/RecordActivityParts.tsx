@@ -35,29 +35,66 @@ interface CommentEntry {
   text: string;
 }
 
+function findPageGetQuery(
+  ctx: AppPageContext,
+  connection: string,
+  resource: string,
+  preferredQueryId?: AppRecordHistoryComponent["query"],
+) {
+  if (preferredQueryId) return { queryId: preferredQueryId, source: ctx.getSource(preferredQueryId) };
+  for (const [qid, q] of Object.entries(ctx.doc.queries)) {
+    if (q.pageId === ctx.pageId && q.kind === "get" && q.connection === connection && q.resource === resource) {
+      return { queryId: qid as AppRecordHistoryComponent["query"], source: ctx.getSource(qid as NonNullable<AppRecordHistoryComponent["query"]>) };
+    }
+  }
+  for (const [qid, q] of Object.entries(ctx.doc.queries)) {
+    if (q.pageId === ctx.pageId && q.kind === "get") {
+      return { queryId: qid as AppRecordHistoryComponent["query"], source: ctx.getSource(qid as NonNullable<AppRecordHistoryComponent["query"]>) };
+    }
+  }
+  return undefined;
+}
+
+function readParamFallback(params: Record<string, string | number | boolean>): string | undefined {
+  const direct = params.id ?? params.recordId ?? params.record_id;
+  if (direct !== undefined && direct !== "") return String(direct);
+  const entries = Object.entries(params).filter(([, v]) => v !== undefined && v !== "");
+  const idLike = entries.find(([k]) => /(?:^id$|_id$|Id$)/.test(k));
+  if (idLike) return String(idLike[1]);
+  if (entries.length === 1) return String(entries[0]![1]);
+  return undefined;
+}
+
 function resolveRecordId(
   ctx: AppPageContext,
   spec: StudioLinkValue | undefined,
+  connection: string,
+  resource: string,
   queryId?: AppRecordHistoryComponent["query"],
-): string | undefined {
-  const row = queryId ? ctx.getSource(queryId).rows[0] : undefined;
+): { recordId?: string; waitingForRecord: boolean; recordErrored: boolean } {
+  const pageGet = findPageGetQuery(ctx, connection, resource, queryId);
+  const row = pageGet?.source.rows[0];
+  const waitingForRecord = Boolean(pageGet?.source.firstLoading);
+  const recordErrored = Boolean(pageGet?.source.error && !row);
+
   if (spec) {
-    if ("const" in spec) return spec.const === null ? undefined : String(spec.const);
-    if ("param" in spec) {
+    if ("const" in spec) {
+      const val = spec.const === null || spec.const === "" ? undefined : String(spec.const);
+      if (val) return { recordId: val, waitingForRecord, recordErrored };
+    } else if ("param" in spec) {
       const p = ctx.params[spec.param];
-      return p === undefined ? undefined : String(p);
-    }
-    if ("row" in spec && row) {
+      if (p !== undefined && p !== "") return { recordId: String(p), waitingForRecord, recordErrored };
+    } else if ("row" in spec && row) {
       const v = readField(row, spec.row);
-      return v === undefined || v === null ? undefined : String(v);
+      if (v !== undefined && v !== null && v !== "") return { recordId: String(v), waitingForRecord, recordErrored };
     }
   }
   if (row) {
     const id = readField(row, "id");
-    if (id !== undefined && id !== null) return String(id);
+    if (id !== undefined && id !== null && id !== "") return { recordId: String(id), waitingForRecord, recordErrored };
   }
-  const paramId = ctx.params.recordId ?? ctx.params.id;
-  return paramId !== undefined ? String(paramId) : undefined;
+  const paramId = readParamFallback(ctx.params);
+  return { ...(paramId ? { recordId: paramId } : {}), waitingForRecord, recordErrored };
 }
 
 // ---------------------------------------------------------------------------
@@ -73,7 +110,16 @@ export function RecordHistoryPart({
   componentId: ComponentId;
   component: AppRecordHistoryComponent;
 }) {
-  const recordId = resolveRecordId(ctx, component.recordId, component.query);
+  const { recordId, waitingForRecord, recordErrored } = resolveRecordId(
+    ctx,
+    component.recordId,
+    component.connection,
+    component.resource,
+    component.query,
+  );
+  const connMatch = ctx.pageResult?.connections.find((c) => c.slot === component.connection);
+  const connPending = Boolean(connMatch && connMatch.state !== "matched");
+  const effectiveConnection = connMatch?.boundConnectionId ?? component.connection;
   const [items, setItems] = useState<HistoryEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,12 +127,12 @@ export function RecordHistoryPart({
   const [visibleCount, setVisibleCount] = useState(15);
 
   const load = useCallback(async () => {
-    if (!recordId || !ctx.api) return;
+    if (!recordId || !ctx.api || ctx.offline || connPending) return;
     setLoading(true);
     setError(null);
     try {
       const res = await ctx.api.recordHistory({
-        connection: component.connection,
+        connection: effectiveConnection,
         resource: component.resource,
         recordId,
         limit: 50,
@@ -97,13 +143,16 @@ export function RecordHistoryPart({
     } finally {
       setLoading(false);
     }
-  }, [component.connection, component.resource, ctx.api, recordId]);
+  }, [component.resource, connPending, ctx.api, ctx.offline, effectiveConnection, recordId]);
 
   useEffect(() => {
+    setItems(null);
+    setError(null);
     void load();
   }, [load]);
 
   const title = component.label ?? "History";
+  const initialPending = Boolean(recordId && ctx.api && !ctx.offline && !connPending && items === null && !error);
 
   return (
     <section
@@ -120,16 +169,16 @@ export function RecordHistoryPart({
           type="button"
           className="icon-btn ml-auto size-7"
           aria-label="Refresh history"
-          disabled={loading}
+          disabled={loading || !recordId || ctx.offline}
           onClick={() => void load()}
         >
           {loading ? <Spinner size={12} /> : <RefreshCw size={12} />}
         </button>
       </header>
 
-      {!recordId ? (
-        <p className="py-4 text-center text-xs text-fg-3">Open a record to see its history.</p>
-      ) : loading && items === null ? (
+      {connPending ? (
+        <p className="py-4 text-center text-xs text-fg-3">Waiting for {connMatch?.name ?? component.connection}.</p>
+      ) : waitingForRecord || (loading && items === null) || initialPending ? (
         <div className="flex flex-col gap-3 py-1" aria-busy="true" aria-label="Loading history">
           {[140, 180, 120].map((w, i) => (
             <div key={i} className="flex items-center gap-2.5">
@@ -138,6 +187,14 @@ export function RecordHistoryPart({
             </div>
           ))}
         </div>
+      ) : !recordId ? (
+        recordErrored ? (
+          <p className="py-4 text-center text-xs text-fg-3">History isn’t available until this record loads.</p>
+        ) : (
+          <p className="py-4 text-center text-xs text-fg-3">Open a record to see its history.</p>
+        )
+      ) : ctx.offline && items === null ? (
+        <p className="py-4 text-center text-xs text-fg-3">You’re offline — reconnect to load history.</p>
       ) : error && items === null ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg bg-bad-soft/60 px-3 py-2 text-xs text-fg">
           <span className="min-w-0 flex-1">{error}</span>
@@ -176,10 +233,10 @@ export function RecordHistoryPart({
                     </time>
                   </div>
                   {detailKeys.length > 0 && (
-                    <div className="mt-1">
+                    <div className="mt-0.5">
                       <button
                         type="button"
-                        className="inline-flex items-center gap-1 text-[11px] text-fg-3 hover:text-fg"
+                        className="-ml-1.5 inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] text-fg-3 transition-colors hover:bg-hover hover:text-fg"
                         onClick={() => setExpanded((prev) => ({ ...prev, [entry.id]: !prev[entry.id] }))}
                       >
                         {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
@@ -241,7 +298,16 @@ export function RecordCommentsPart({
   componentId: ComponentId;
   component: AppRecordCommentsComponent;
 }) {
-  const recordId = resolveRecordId(ctx, component.recordId, component.query);
+  const { recordId, waitingForRecord, recordErrored } = resolveRecordId(
+    ctx,
+    component.recordId,
+    component.connection,
+    component.resource,
+    component.query,
+  );
+  const connMatch = ctx.pageResult?.connections.find((c) => c.slot === component.connection);
+  const connPending = Boolean(connMatch && connMatch.state !== "matched");
+  const effectiveConnection = connMatch?.boundConnectionId ?? component.connection;
   const commentDraftKey = recordId ? `app.comment.${ctx.doc.id}.${componentId}.${recordId}` : undefined;
   const [items, setItems] = useState<CommentEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -254,12 +320,12 @@ export function RecordCommentsPart({
   const [postError, setPostError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    if (!recordId || !ctx.api) return;
+    if (!recordId || !ctx.api || ctx.offline || connPending) return;
     setLoading(true);
     setError(null);
     try {
       const res = await ctx.api.recordComments({
-        connection: component.connection,
+        connection: effectiveConnection,
         resource: component.resource,
         recordId,
       });
@@ -269,9 +335,11 @@ export function RecordCommentsPart({
     } finally {
       setLoading(false);
     }
-  }, [component.connection, component.resource, ctx.api, recordId]);
+  }, [component.resource, connPending, ctx.api, ctx.offline, effectiveConnection, recordId]);
 
   useEffect(() => {
+    setItems(null);
+    setError(null);
     void load();
   }, [load]);
 
@@ -336,6 +404,7 @@ export function RecordCommentsPart({
 
   const title = component.label ?? "Comments";
   const allowAdd = component.allowAdd !== false;
+  const initialPending = Boolean(recordId && ctx.api && !ctx.offline && !connPending && items === null && !error);
 
   return (
     <section
@@ -350,18 +419,18 @@ export function RecordCommentsPart({
         {items && <span className="text-xs text-fg-3 tnum">{items.length}</span>}
         <button
           type="button"
-          className="icon-btn ml-auto size-6"
+          className="icon-btn ml-auto size-7"
           aria-label="Refresh comments"
-          disabled={loading}
+          disabled={loading || !recordId || ctx.offline}
           onClick={() => void load()}
         >
           {loading ? <Spinner size={12} /> : <RefreshCw size={12} />}
         </button>
       </header>
 
-      {!recordId ? (
-        <p className="py-4 text-center text-xs text-fg-3">Open a record to see comments.</p>
-      ) : loading && items === null ? (
+      {connPending ? (
+        <p className="py-4 text-center text-xs text-fg-3">Waiting for {connMatch?.name ?? component.connection}.</p>
+      ) : waitingForRecord || (loading && items === null) || initialPending ? (
         <div className="flex flex-col gap-3 py-1" aria-busy="true" aria-label="Loading comments">
           {[160, 210].map((w, i) => (
             <div key={i} className="flex items-start gap-2.5">
@@ -373,6 +442,14 @@ export function RecordCommentsPart({
             </div>
           ))}
         </div>
+      ) : !recordId ? (
+        recordErrored ? (
+          <p className="py-4 text-center text-xs text-fg-3">Comments aren’t available until this record loads.</p>
+        ) : (
+          <p className="py-4 text-center text-xs text-fg-3">Open a record to see comments.</p>
+        )
+      ) : ctx.offline && items === null ? (
+        <p className="py-4 text-center text-xs text-fg-3">You’re offline — reconnect to load comments.</p>
       ) : error && items === null ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg bg-bad-soft/60 px-3 py-2 text-xs text-fg">
           <span className="min-w-0 flex-1">{error}</span>

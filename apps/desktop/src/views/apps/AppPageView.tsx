@@ -497,12 +497,17 @@ export function AppPageView(props: AppPageViewProps) {
               : opts?.row
                 ? (opts.row[link.id.row] as string | number | undefined)
                 : undefined;
-        const nextEntry = resolveRecordNavigation(
+        const rawNextEntry = resolveRecordNavigation(
           rootDoc,
           link.connection,
           link.resource,
           typeof resolvedId === "string" || typeof resolvedId === "number" ? resolvedId : undefined,
         );
+        const boundConnection = pageResult?.connections.find((c) => c.slot === link.connection)?.boundConnectionId;
+        const nextEntry: AppNavEntry =
+          rawNextEntry.kind === "auto" && boundConnection
+            ? { ...rawNextEntry, connection: boundConnection }
+            : rawNextEntry;
         setStack((prev) => {
           const updated = [...prev];
           if (opts?.fromRow && updated.length > 0) {

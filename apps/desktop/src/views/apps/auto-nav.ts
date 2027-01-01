@@ -96,7 +96,11 @@ export function findCustomRecordPage(
           if ("param" in q.id) {
             return { pageId, idParamName: q.id.param };
           }
-          return { pageId };
+          const paramKeys = Object.keys(page.params ?? {});
+          const fallbackParam =
+            paramKeys.find((k) => /^(id|record_?id|.*_id|.*Id)$/i.test(k)) ??
+            (paramKeys.length === 1 ? paramKeys[0] : undefined);
+          return { pageId, ...(fallbackParam ? { idParamName: fallbackParam } : {}) };
         }
       }
     } else if (kind === "list") {
@@ -135,14 +139,15 @@ export function resolveRecordNavigation(
     }
     return { kind: "page", appId: doc.id, pageId: custom.pageId, params };
   }
+  const resolvedRecId = recordId !== undefined && recordId !== "" ? String(recordId) : undefined;
   return {
     kind: "auto",
     appId: doc.id,
     connection,
     resource,
     autoKind: kind,
-    ...(recordId !== undefined && recordId !== "" ? { recordId: String(recordId) } : {}),
-    params: {},
+    ...(resolvedRecId ? { recordId: resolvedRecId } : {}),
+    params: resolvedRecId ? { id: resolvedRecId } : {},
   };
 }
 

@@ -30,11 +30,22 @@ import { ChevronDownIcon, ChevronLeftIcon, MoreIcon, PencilIcon, RefreshIcon } f
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
-/** Find an app page that already shows a single record for `(connection, resource)`. */
-function findCustomRecordPage(doc: AppDoc, connection: string, resource: string): PageId | undefined {
+/** Find an app page that already shows a single record for `(connection, resource)` along with its id param name. */
+function findCustomRecordPage(
+  doc: AppDoc,
+  connection: string,
+  resource: string,
+): { pageId: PageId; idParamName: string } | undefined {
   for (const q of Object.values(doc.queries)) {
     if (q.kind === "get" && q.connection === connection && q.resource === resource && doc.pages[q.pageId]) {
-      return q.pageId;
+      const page = doc.pages[q.pageId]!;
+      const paramKeys = Object.keys(page.params ?? {});
+      const idParamName =
+        ("param" in q.id ? q.id.param : undefined) ??
+        paramKeys.find((k) => /^(id|record_?id|.*_id|.*Id)$/i.test(k)) ??
+        (paramKeys.length === 1 ? paramKeys[0] : undefined) ??
+        "id";
+      return { pageId: q.pageId, idParamName };
     }
   }
   return undefined;
@@ -534,9 +545,10 @@ export default function AppInUseScreen() {
         } else if (resolved.kind === "record") {
           const customPage = findCustomRecordPage(activeDoc, resolved.connection, resolved.resource);
           if (customPage) {
-            setStack((cur) => [...cur, { pageId: customPage, params: { id: resolved.id }, state: {} }]);
+            setStack((cur) => [...cur, { pageId: customPage.pageId, params: { [customPage.idParamName]: resolved.id }, state: {} }]);
           } else {
-            void openAutoRecordPage(resolved.connection, resolved.resource, String(resolved.id));
+            const boundConn = currentPageData?.connections.find((x) => x.slot === resolved.connection)?.boundConnectionId;
+            void openAutoRecordPage(boundConn ?? resolved.connection, resolved.resource, String(resolved.id));
           }
         } else if (resolved.kind === "url") {
           Linking.openURL(resolved.url).catch(() => setFeedback({ text: "No app on this phone can open that link.", error: true }));

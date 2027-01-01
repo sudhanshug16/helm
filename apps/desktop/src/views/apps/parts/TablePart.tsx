@@ -562,7 +562,13 @@ export function TablePart({
                 {rows.length === 0 ? (
                   <tr>
                     <td colSpan={totalColSpan} className="h-28 px-4 text-center text-sm text-fg-2">
-                      <span>{table.emptyText ?? "Nothing matches right now."}</span>
+                      <span>
+                        {ctx.offline && !source.cached
+                          ? "You’re offline — reconnect to load this list."
+                          : ctx.hasActiveFilters()
+                            ? (table.emptyText ?? "Nothing matches right now.")
+                            : (table.emptyText ?? "Nothing here yet.")}
+                      </span>
                       {ctx.hasActiveFilters() && (
                         <>
                           {" "}
@@ -1191,7 +1197,11 @@ function NarrowCardsList({
 
       {rows.length === 0 ? (
         <div className="rounded-xl border border-line bg-surface px-4 py-8 text-center text-sm text-fg-2">
-          {table.emptyText ?? "Nothing matches right now."}
+          {ctx.offline && !ctx.getSource(queryId).cached
+            ? "You’re offline — reconnect to load this list."
+            : ctx.hasActiveFilters()
+              ? (table.emptyText ?? "Nothing matches right now.")
+              : (table.emptyText ?? "Nothing here yet.")}
           {ctx.hasActiveFilters() && (
             <>
               {" "}

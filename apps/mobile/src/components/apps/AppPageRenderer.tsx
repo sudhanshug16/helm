@@ -145,6 +145,8 @@ function SourceNotice({
         <ActivityIndicator size="small" color={c.muted} />
         <Text style={s.muted}>Loading {noun}…</Text>
       </View>
+    ) : host.offline ? (
+      <Text style={s.muted}>You're offline — reconnect to load {noun}.</Text>
     ) : (
       <Text style={s.muted}>No {noun} loaded yet.</Text>
     );

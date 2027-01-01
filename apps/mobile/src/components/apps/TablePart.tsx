@@ -288,7 +288,11 @@ export function TablePart({
             <ActivityIndicator color={c.accent} />
             <Text style={s.muted}>Loading {noun.toLowerCase()}…</Text>
           </View>
-        ) : state?.status === "error" || (connMatch && connMatch.state !== "matched") ? null : (
+        ) : state?.status === "error" || (connMatch && connMatch.state !== "matched") ? null : host.offline ? (
+          <View style={s.panel}>
+            <EmptyState title="You're offline" body={`Reconnect to load ${noun.toLowerCase()}.`} />
+          </View>
+        ) : (
           <View style={s.panel}>
             <EmptyState title={`No ${noun.toLowerCase()} yet`} body={component.emptyText ?? "Nothing to show right now."} />
           </View>

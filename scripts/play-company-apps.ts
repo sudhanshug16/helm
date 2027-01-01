@@ -1043,15 +1043,26 @@ async function main() {
     });
 
     await step("Chrome [Desktop]: Click order row -> auto Record Detail page loads real order", async () => {
-      await page.clickSelector("tbody tr", 5_000);
-      await page.waitForText("Back to", 5_000);
+      // Wait for desktop table rows to re-render after returning from 420px narrow view.
+      await page.clickSelector('tbody tr[data-row-key]', 5_000);
+      await page.waitForText("Change this page", 6_000);
+      await page.waitForText("created", 6_000);
       const body = await page.bodyText();
       assert(/LD-\d+/i.test(body), "Record detail did not render order number");
+      assert(!body.includes("Open a record to see its history."), "Auto record page wrongly said 'Open a record to see its history.'");
       const dShot = await page.screenshot("all-app-detail.png");
       assert(dShot.overflow === 0, `Detail overflow=${dShot.overflow}px`);
+      // Verify Comments tab also receives the opened record (never "Open a record to see comments.")
+      await page.eval(`(() => {
+        const tab = [...document.querySelectorAll('[role="tab"]')].find(b => (b.textContent || "").trim() === "Comments");
+        if (tab) tab.click();
+      })()`);
+      await page.waitForText("Customer asked for afternoon handoff.", 6_000);
+      const cBody = await page.bodyText();
+      assert(!cBody.includes("Open a record to see comments."), "Auto record page wrongly said 'Open a record to see comments.'");
       await page.clickSelector("[data-app-subpage-back]");
       await page.waitForText("Today's orders");
-      return "auto record page verified";
+      return "auto record page + History & Comments verified";
     });
 
     await step("Chrome [Desktop]: Click Mark ready (confirm -> real MCP mutation) & Refund (real Confirm sheet)", async () => {

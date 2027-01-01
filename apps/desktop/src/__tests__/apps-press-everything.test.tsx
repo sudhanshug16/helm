@@ -275,6 +275,13 @@ describe("Desktop real-stack press-everything harness (real AppShell + real comp
     );
     expect(el.textContent).not.toContain("Missing param");
     expect(el.querySelectorAll('[role="alert"]').length).toBe(0);
+    // History and Comments for the opened record MUST load (never "Open a record to see its history/comments.")
+    await waitFor(
+      () => (el.querySelector('[data-app-part="recordHistory"]')?.textContent ?? "").includes("created"),
+      "record history of opened order on custom detail page",
+    );
+    expect(el.textContent).not.toContain("Open a record to see its history.");
+    expect(el.textContent).not.toContain("Open a record to see comments.");
 
     // 11. DETAIL ACTION ("Message customer") -> confirm -> real side effect!
     const msgDetailBtn = [...el.querySelectorAll<HTMLButtonElement>('[data-detail-actions] button')].find(
@@ -430,4 +437,126 @@ describe("Desktop real-stack press-everything harness (real AppShell + real comp
     await clickEl(allowBtn);
     await waitFor(() => el.textContent?.includes("LD-100001") === true, "rows load right after Allow");
   }, 10_000);
+
+  test("automatic record page and custom-param agent detail page both hand the opened record to History and Comments", async () => {
+    const computer = createLiveAppComputer({ orderCount: 10, driverCount: 4 });
+    computers.push(computer);
+
+    // 1. Remove custom detail page so clicking an order opens the free `auto:` record detail page.
+    const autoBase = buildAllPartsLaundryApp(computer.laundry.baseUrl);
+    const removedDetailPage = autoBase.pages["pg_detail01" as PageId];
+    for (const cid of removedDetailPage?.components ?? []) {
+      delete autoBase.components[cid];
+    }
+    delete autoBase.pages["pg_detail01" as PageId];
+    for (const [qid, q] of Object.entries(autoBase.queries)) {
+      if (q.pageId === ("pg_detail01" as PageId)) delete autoBase.queries[qid as keyof typeof autoBase.queries];
+    }
+    const ordersTbl = autoBase.components["cmp_tbl00001" as ComponentId];
+    if (ordersTbl && ordersTbl.type === "table") {
+      ordersTbl.rowLink = { kind: "record", connection: "laundry", resource: "orders", id: { row: "id" } };
+    }
+    const savedAuto = computer.saveApp(autoBase, "Orders with auto detail page");
+
+    const autoView = await dom.mount(
+      <AppShell
+        api={computer.appsApi as unknown as AppsApi}
+        initialSummary={savedAuto.summary}
+        initialDoc={savedAuto.doc}
+        initialVersionId={savedAuto.version.id}
+        now={computer.nowMs()}
+        onBack={() => {}}
+        onDeleted={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+    const el1 = autoView.container;
+    await waitFor(() => el1.textContent?.includes("LD-100001") === true, "auto-test orders loaded");
+    const firstRow = el1.querySelector<HTMLTableRowElement>("tbody tr[data-row-key]")!;
+    await press(firstRow, "Enter");
+
+    await waitFor(
+      () =>
+        el1.querySelector('[data-app-part="detail"]') !== null &&
+        el1.querySelector('[data-app-part="recordHistory"]') !== null &&
+        (el1.querySelector('[data-app-part="recordHistory"]')?.textContent ?? "").includes("Order created"),
+      "auto record detail page loads real History of LD-100001",
+    );
+    expect(el1.querySelector('[data-app-part="recordHistory"]')?.textContent).toContain("Status changed to picked_up");
+    expect(el1.textContent).not.toContain("Open a record to see its history.");
+    // Technical ID/geo fields sit inside a collapsed "More details" disclosure by default.
+    const moreDetails = el1.querySelector<HTMLDetailsElement>("[data-detail-more]");
+    expect(moreDetails).toBeTruthy();
+    expect(moreDetails?.open).toBe(false);
+
+    // Switch to Comments tab on the auto record page -> real Comments section (never "Open a record to see comments.")
+    const commentsTab = [...el1.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
+      (b) => b.textContent?.trim() === "Comments",
+    )!;
+    expect(commentsTab).toBeTruthy();
+    await clickEl(commentsTab);
+    await waitFor(
+      () =>
+        el1.querySelector('[data-app-part="recordComments"]') !== null &&
+        (el1.querySelector('[data-app-part="recordComments"]')?.textContent ?? "").includes("Customer asked for afternoon handoff.") &&
+        el1.querySelector('textarea[aria-label="Add a comment"]') !== null,
+      "auto record Comments tab loads real comments for opened record",
+    );
+    expect(el1.textContent).not.toContain("Open a record to see comments.");
+
+    await dom.cleanup();
+
+    // 2. Agent-made detail page using a non-"id" param name (`order_id`) where:
+    //    - History omits both `query` and `recordId` (agent dropped History on the page)
+    //    - Comments binds `recordId: { param: "order_id" }`
+    //    - Table uses a `record` link -> `findCustomRecordPage` must pass `{ order_id: 1 }`!
+    const customParamDoc = buildAllPartsLaundryApp(computer.laundry.baseUrl);
+    const detailPage = customParamDoc.pages["pg_detail01" as PageId]!;
+    detailPage.params = { order_id: { type: "id", required: true } };
+    for (const q of Object.values(customParamDoc.queries)) {
+      if (q.pageId === ("pg_detail01" as PageId) && q.kind === "get") {
+        q.id = { param: "order_id" };
+      }
+    }
+    const histCmp = customParamDoc.components["cmp_hist0001" as ComponentId];
+    if (histCmp && histCmp.type === "recordHistory") {
+      delete histCmp.query;
+      delete histCmp.recordId;
+    }
+    const cmtsCmp = customParamDoc.components["cmp_cmts0001" as ComponentId];
+    if (cmtsCmp && cmtsCmp.type === "recordComments") {
+      delete cmtsCmp.query;
+      cmtsCmp.recordId = { param: "order_id" };
+    }
+    const tbl2 = customParamDoc.components["cmp_tbl00001" as ComponentId];
+    if (tbl2 && tbl2.type === "table") {
+      tbl2.rowLink = { kind: "record", connection: "laundry", resource: "orders", id: { row: "id" } };
+    }
+    const savedCustom = computer.saveApp(customParamDoc, "Orders with order_id param");
+
+    const customView = await dom.mount(
+      <AppShell
+        api={computer.appsApi as unknown as AppsApi}
+        initialSummary={savedCustom.summary}
+        initialDoc={savedCustom.doc}
+        initialVersionId={savedCustom.version.id}
+        now={computer.nowMs()}
+        onBack={() => {}}
+        onDeleted={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+    const el2 = customView.container;
+    await waitFor(() => el2.textContent?.includes("LD-100001") === true, "custom-param orders loaded");
+    await press(el2.querySelector<HTMLTableRowElement>("tbody tr[data-row-key]")!, "Enter");
+    await waitFor(
+      () =>
+        (el2.querySelector('[data-app-part="recordHistory"]')?.textContent ?? "").includes("Order created") &&
+        (el2.querySelector('[data-app-part="recordComments"]')?.textContent ?? "").includes("Customer asked for afternoon handoff.") &&
+        el2.querySelector('textarea[aria-label="Add a comment"]') !== null,
+      "agent-made detail page with order_id param resolves History and Comments",
+    );
+    expect(el2.textContent).not.toContain("Open a record to see its history.");
+    expect(el2.textContent).not.toContain("Open a record to see comments.");
+  }, 15_000);
 });

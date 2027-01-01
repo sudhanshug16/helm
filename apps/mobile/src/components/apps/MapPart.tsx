@@ -74,13 +74,23 @@ export function MapPart({
   }, [visiblePins]);
 
   if (widget.query && !rows) {
+    const queryDef = host.doc.queries[widget.query];
+    const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+    const connMatch = connSlot ? host.pageData?.connections?.find((m) => m.slot === connSlot) : undefined;
+    if (connMatch && connMatch.state !== "matched") return null;
     if (state && state.status !== "ok") {
       return <PartErrorCard host={host} state={state} queryId={widget.query} componentId={cid} noun={widget.label} />;
     }
     return (
       <View style={s.panel}>
         <Text style={s.label}>{widget.label}</Text>
-        <Text style={s.muted}>{host.loading ? "Loading map…" : "No locations yet."}</Text>
+        <Text style={s.muted}>
+          {host.loading
+            ? "Loading map…"
+            : host.offline
+              ? "You're offline — reconnect to load map locations."
+              : "No locations yet."}
+        </Text>
       </View>
     );
   }

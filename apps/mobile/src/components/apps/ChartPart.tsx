@@ -3,7 +3,7 @@ import { readField, type ComponentId, type StudioWidgetComponent } from "@helm/p
 import { useThemeColors } from "../../lib/theme";
 import { EmptyState, useUi } from "../ui";
 import { PartErrorCard } from "./PartErrorCard";
-import { displayValue, formatNumber, sourceRows, toNumber, toneColor, type MobileAppHost } from "./types";
+import { connectionForSlot, displayValue, formatNumber, sourceRows, toNumber, toneColor, type MobileAppHost } from "./types";
 
 type ChartWidget = Extract<
   StudioWidgetComponent,
@@ -30,17 +30,28 @@ export function ChartPart({
   const c = useThemeColors();
   const state = widget.query ? host.pageData?.sources[widget.query] : undefined;
   const rows = sourceRows(state);
+  const queryDef = widget.query ? host.doc.queries[widget.query] : undefined;
+  const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+  const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
+  const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
   const palette = c.bg === "#f6f7f9" ? SERIES_PALETTE_LIGHT : SERIES_PALETTE_DARK;
   const ink = toneColor(c, widget.tone ?? "accent");
 
   if (!rows) {
+    if (waitingForConn) return null;
     if (state && state.status !== "ok") {
       return <PartErrorCard host={host} state={state} queryId={widget.query} componentId={cid} noun={widget.label} />;
     }
     return (
       <View style={s.panel}>
         <Text style={s.label}>{widget.label}</Text>
-        <Text style={s.muted}>{host.loading ? `Loading ${widget.label.toLowerCase()}…` : "No data yet."}</Text>
+        <Text style={s.muted}>
+          {host.loading
+            ? `Loading ${widget.label.toLowerCase()}…`
+            : host.offline
+              ? `You're offline — reconnect to load ${widget.label.toLowerCase()}.`
+              : "No data yet."}
+        </Text>
       </View>
     );
   }

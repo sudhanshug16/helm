@@ -184,6 +184,12 @@ describe("Phone real-stack press-everything harness (real AppInUseScreen + real 
       () => screen!.text().includes("Order Details") && screen!.text().includes("Message customer"),
       "phone Order Details loaded with bottom bar actions",
     );
+    await waitFor(
+      () => screen!.text().includes("created"),
+      "phone Order Details loads real History of opened order",
+    );
+    expect(screen!.text()).not.toContain("Open a record to see its history.");
+    expect(screen!.text()).not.toContain("Open a record to see comments.");
 
     // 9. Press DETAIL ACTION ("Message customer") in bottom bar -> confirm -> real orders_send_sms!
     const beforeDetailSms = computer.laundry.sideEffects.filter((e) => e.tool === "orders_send_sms").length;

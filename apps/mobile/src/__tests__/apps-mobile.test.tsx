@@ -15,7 +15,8 @@ import { resetNative, routeParams } from "./helpers/native-mocks";
 import { createElement } from "react";
 import {
   type AppDoc, type AppId, type AppSummary, type AppVersionSummaryDto, type AppsPageResult,
-  type CompanySetupStatus, type Conflict, type HubCatalogueApp, newId,
+  type CompanySetupStatus, type ComponentId, type Conflict, type HubCatalogueApp, newId,
+  type PageId, type QueryId,
 } from "@helm/protocol";
 import { FakeSocket, healthFixture, installRpc } from "./helpers/fixtures";
 
@@ -1248,4 +1249,175 @@ test("ShareAppSheet warns about frozen parts with exact wording and 3 choices (L
   await until(() => screen!.text().includes("Share with the company"));
   expect(screen.text()).not.toContain("everybody will see them");
   expect(screen.labelled("Leave them out").length).toBe(0);
+});
+
+test("Phone custom detail page with non-id param (order_id) hands opened record to History and Comments", async () => {
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  // Rename detail page param to `order_id` while History/Comments still reference `{ param: "id" }`
+  const detailPage = doc.pages.pg_detail01!;
+  detailPage.params = { order_id: { type: "id", required: true } };
+  const detailQ = doc.queries.qry_detail01;
+  if (detailQ && detailQ.kind === "get") {
+    detailQ.id = { param: "order_id" };
+  }
+  doc.components.cmp_history01 = {
+    type: "recordHistory",
+    label: "History",
+    connection: "laundry",
+    resource: "orders",
+    recordId: { param: "id" },
+  };
+  doc.components.cmp_comments01 = {
+    type: "recordComments",
+    label: "Comments",
+    connection: "laundry",
+    resource: "orders",
+    recordId: { param: "id" },
+    allowAdd: true,
+  };
+  detailPage.components = ["cmp_detail01" as ComponentId, "cmp_history01" as ComponentId, "cmp_comments01" as ComponentId];
+  const tbl = doc.components.cmp_table01;
+  if (tbl && tbl.type === "table") {
+    tbl.rowLink = { kind: "record", connection: "laundry", resource: "orders", id: { row: "id" } };
+  }
+
+  const summary = makeLaundrySummary({ news: null, hasNews: false });
+  const historyCalls: unknown[] = [];
+  const commentCalls: unknown[] = [];
+  const pageCalls: unknown[] = [];
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.get": () => ({ summary, doc, version: null }),
+    "apps.page": (p) => {
+      pageCalls.push(p);
+      if ((p as { pageId: string }).pageId === "pg_detail01") {
+        return {
+          appId: APP_ID,
+          pageId: "pg_detail01" as PageId,
+          docHash: "det",
+          fetchedAt: NOW,
+          offline: false,
+          sources: {
+            qry_detail01: {
+              queryId: "qry_detail01" as QueryId,
+              status: "ok",
+              rows: [{ id: "ord_1004", order_number: "ORD-1004", customer_name: "Grace Okafor-Alvarez", status: "washing" }],
+              fetchedAt: NOW,
+            },
+          },
+          connections: [{ slot: "laundry", name: "FreshFold Laundry", why: "Orders", state: "matched", candidates: [] }],
+          warnings: [],
+        };
+      }
+      return makeOrdersPageResult();
+    },
+    "apps.recordHistory": (p) => {
+      historyCalls.push(p);
+      return { items: [{ id: "h1", at: NOW, by: "System", summary: "orders #ord_1004 created" }] };
+    },
+    "apps.recordComments": (p) => {
+      commentCalls.push(p);
+      return { items: [{ id: "c1", at: NOW, by: "Dana", text: "Leave at side porch." }] };
+    },
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("ORD-1004"));
+  screen.labelled("Open ORD-1004 · Grace Okafor-Alvarez")[0]!.press!();
+
+  await until(() => screen!.text().includes("orders #ord_1004 created") && screen!.text().includes("Leave at side porch."));
+  expect(pageCalls.some((c) => (c as { pageId?: string; params?: Record<string, unknown> }).pageId === "pg_detail01" && (c as { params?: Record<string, unknown> }).params?.order_id === "ord_1004")).toBe(true);
+  expect(historyCalls.length).toBeGreaterThan(0);
+  expect(commentCalls.length).toBeGreaterThan(0);
+  expect(screen.text()).not.toContain("Open a record to see its history.");
+  expect(screen.text()).not.toContain("Open a record to see comments.");
+});
+
+test("Phone automatic record page hands opened record to History and Comments", async () => {
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  // Remove custom detail page so tapping a row opens the automatic (`auto:`) record detail page.
+  delete doc.pages.pg_detail01;
+  delete doc.queries.qry_detail01;
+  const tbl = doc.components.cmp_table01;
+  if (tbl && tbl.type === "table") {
+    tbl.rowLink = { kind: "record", connection: "laundry", resource: "orders", id: { row: "id" } };
+  }
+
+  const autoDoc = makeLaundryDoc();
+  const autoDetailPageId = "pg_autodet1" as PageId;
+  autoDoc.pages = {
+    [autoDetailPageId]: {
+      name: "Order",
+      params: { id: { type: "id", required: true } },
+      components: ["cmp_detail01" as ComponentId, "cmp_history01" as ComponentId, "cmp_comments01" as ComponentId],
+    },
+  };
+  autoDoc.queries = {
+    qry_detail01: { kind: "get", pageId: autoDetailPageId, connection: "laundry", resource: "orders", id: { param: "id" } },
+  };
+  autoDoc.components.cmp_history01 = {
+    type: "recordHistory",
+    label: "History",
+    connection: "laundry",
+    resource: "orders",
+    recordId: { param: "id" },
+  };
+  autoDoc.components.cmp_comments01 = {
+    type: "recordComments",
+    label: "Comments",
+    connection: "laundry",
+    resource: "orders",
+    recordId: { param: "id" },
+    allowAdd: true,
+  };
+
+  const summary = makeLaundrySummary({ news: null, hasNews: false });
+  const historyCalls: unknown[] = [];
+  const commentCalls: unknown[] = [];
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.get": () => ({ summary, doc, version: null }),
+    "apps.page": () => makeOrdersPageResult(),
+    "apps.autoPage": () => ({
+      pageId: autoDetailPageId,
+      doc: autoDoc,
+      sources: {
+        qry_detail01: {
+          queryId: "qry_detail01" as QueryId,
+          status: "ok",
+          rows: [{ id: "ord_1004", order_number: "ORD-1004", customer_name: "Grace Okafor-Alvarez", status: "washing" }],
+          fetchedAt: NOW,
+        },
+      },
+      connections: [{ slot: "laundry", name: "FreshFold Laundry", why: "Orders", state: "matched", candidates: [] }],
+    }),
+    "apps.recordHistory": (p) => {
+      historyCalls.push(p);
+      return { items: [{ id: "h1", at: NOW, by: "System", summary: "auto orders #ord_1004 created" }] };
+    },
+    "apps.recordComments": (p) => {
+      commentCalls.push(p);
+      return { items: [{ id: "c1", at: NOW, by: "Dana", text: "Auto page note." }] };
+    },
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("ORD-1004"));
+  screen.labelled("Open ORD-1004 · Grace Okafor-Alvarez")[0]!.press!();
+
+  await until(() => screen!.text().includes("auto orders #ord_1004 created") && screen!.text().includes("Auto page note."));
+  expect(historyCalls.length).toBeGreaterThan(0);
+  expect(commentCalls.length).toBeGreaterThan(0);
+  expect(screen.text()).not.toContain("Open a record to see its history.");
+  expect(screen.text()).not.toContain("Open a record to see comments.");
 });

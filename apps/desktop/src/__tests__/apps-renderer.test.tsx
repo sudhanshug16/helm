@@ -1257,5 +1257,83 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
     expect(view.container.querySelector(`[data-code-fallback="${cmp("code01")}"]`)?.textContent).toContain(
       "Bag tag preview isn’t available offline.",
     );
+    // Detail, History, and Comments also distinguish offline-without-cache from genuinely missing/empty
+    expect(view.container.querySelector('[data-app-part="detail"]')?.textContent).toContain(
+      "You’re offline — reconnect to load this record.",
+    );
+    expect(view.container.querySelector('[data-app-part="detail"]')?.textContent).not.toContain("couldn’t find that record");
+  });
+
+  test("empty states distinguish nothing-chosen, offline without cache, and pending access from truly empty", async () => {
+    const doc = makeLaundryDoc();
+
+    // 1. Detail page opened without a record param -> "Open a record..." (never "We couldn't find that record" or "No history yet")
+    const noRecordData: AppsPageResult = {
+      appId: APP_ID,
+      pageId: PG_DETAIL,
+      docHash: "hash_norec",
+      fetchedAt: new Date(NOW).toISOString(),
+      offline: false,
+      connections: [],
+      warnings: [],
+      sources: { [Q_ORDER_ONE]: { queryId: Q_ORDER_ONE, status: "ok", rows: [] } },
+    };
+    const v1 = await dom.mount(
+      <AppPageView doc={doc} pageId={PG_DETAIL} params={{}} initialData={noRecordData} cache={createAppPageCache()} now={NOW} />,
+    );
+    expect(v1.container.querySelector('[data-app-part="detail"]')?.textContent).toContain("Open a record to see its details.");
+    expect(v1.container.querySelector('[data-app-part="detail"]')?.textContent).not.toContain("couldn’t find that record");
+    expect(v1.container.querySelector('[data-app-part="recordHistory"]')?.textContent).toContain("Open a record to see its history.");
+    expect(v1.container.querySelector('[data-app-part="recordHistory"]')?.textContent).not.toContain("No history yet");
+    await dom.cleanup();
+
+    // 2. Orders table offline without cached rows -> offline copy (never "Nothing matches" or "No orders")
+    const offlineOrders: AppsPageResult = {
+      appId: APP_ID,
+      pageId: PG_ORDERS,
+      docHash: "hash_off_tbl",
+      fetchedAt: new Date(NOW).toISOString(),
+      offline: true,
+      connections: [],
+      warnings: [],
+      sources: { [Q_ORDERS]: { queryId: Q_ORDERS, status: "ok", rows: [] } },
+    };
+    const v2 = await dom.mount(
+      <AppPageView doc={doc} pageId={PG_ORDERS} initialData={offlineOrders} cache={createAppPageCache()} now={NOW} />,
+    );
+    expect(v2.container.querySelector('[data-app-part="table"]')?.textContent).toContain("You’re offline — reconnect to load this list.");
+    await dom.cleanup();
+
+    // 3. Detail page with connection waiting for consent -> calm "Waiting for …" on History (never "No history yet")
+    const consentDetail: AppsPageResult = {
+      appId: APP_ID,
+      pageId: PG_DETAIL,
+      docHash: "hash_consent",
+      fetchedAt: new Date(NOW).toISOString(),
+      offline: false,
+      connections: [
+        {
+          slot: "laundry",
+          name: "FreshFold Laundry",
+          why: "Read orders",
+          state: "needs_consent",
+          candidates: [{ id: "laundry", name: "FreshFold Laundry" }],
+        },
+      ],
+      warnings: [],
+      sources: { [Q_ORDER_ONE]: { queryId: Q_ORDER_ONE, status: "ok", rows: [] } },
+    };
+    const v3 = await dom.mount(
+      <AppPageView
+        doc={doc}
+        pageId={PG_DETAIL}
+        params={{ recordId: "ord_1001" }}
+        initialData={consentDetail}
+        cache={createAppPageCache()}
+        now={NOW}
+      />,
+    );
+    expect(v3.container.querySelector('[data-app-part="recordHistory"]')?.textContent).toContain("Waiting for FreshFold Laundry.");
+    expect(v3.container.querySelector('[data-app-part="recordHistory"]')?.textContent).not.toContain("No history yet");
   });
 });

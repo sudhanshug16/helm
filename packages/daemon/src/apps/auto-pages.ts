@@ -555,6 +555,7 @@ export function buildAutoPageDoc(opts: {
         label: "History",
         connection,
         resource,
+        query: getQueryId,
         recordId: { param: "id" },
         emptyText: "No history recorded yet.",
       };
@@ -572,6 +573,7 @@ export function buildAutoPageDoc(opts: {
         label: "Comments",
         connection,
         resource,
+        query: getQueryId,
         recordId: { param: "id" },
         allowAdd: hasAddComment,
         emptyText: "No comments yet.",
