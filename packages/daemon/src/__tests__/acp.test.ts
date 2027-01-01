@@ -111,7 +111,7 @@ describe("ACP protocol + launch", () => {
     expect(path.slice(0, 3)).toEqual(["/opt/homebrew/bin", "/usr/bin", "/bin"]);
     for (const dir of ["/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/sbin"]) expect(path).toContain(dir);
     expect(new Set(path).size).toBe(path.length);
-    // A PATH that has the directory keeps its order: what comes first in a terminal comes first for an agent too.
+    // A PATH that has the directory before the system's keeps its order.
     expect(buildChildPath("/home/me/bin:/usr/local/bin:/usr/bin", "/usr/local/bin/claude", "linux", "/Users/test-nonexistent")).toStartWith("/home/me/bin:/usr/local/bin:/usr/bin:");
     expect(buildChildPath("C:\\Me;c:\\NodeJS", "C:\\nodejs\\npx.cmd", "win32", "C:\\Users\\t")).toBe("C:\\Me;c:\\NodeJS");
     // Missing per-user dirs are not injected; existing ones are.
