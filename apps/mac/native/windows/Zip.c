@@ -389,17 +389,31 @@ bool HelmWinZipFindFooter(const wchar_t *file_path, uint64_t *offset_out, uint64
     LARGE_INTEGER fsz;
     bool ok = false;
     if (GetFileSizeEx(fh, &fsz) && fsz.QuadPart >= HELM_ZIP_FOOTER_SIZE) {
-        uint8_t foot[HELM_ZIP_FOOTER_SIZE];
-        if (read_at(fh, (uint64_t)fsz.QuadPart - HELM_ZIP_FOOTER_SIZE, foot, sizeof(foot)) &&
-            memcmp(foot, HELM_ZIP_FOOTER_MAGIC, 8) == 0) {
-            uint64_t off = rd64(foot + 8);
-            uint64_t sz = rd64(foot + 16);
-            if (sz >= 22 && off + sz <= (uint64_t)fsz.QuadPart - HELM_ZIP_FOOTER_SIZE) {
-                *offset_out = off;
-                *size_out = sz;
-                ok = true;
+        // Scan backwards across the last 128 KB so an appended Authenticode signature table
+        // (PKCS#7 certificate chain + RFC 3161 timestamp) never hides the HLMZ0001 footer.
+        uint64_t file_size = (uint64_t)fsz.QuadPart;
+        size_t scan_len = (file_size > 131072ULL) ? 131072u : (size_t)file_size;
+        uint64_t scan_base = file_size - (uint64_t)scan_len;
+        uint8_t *buf = (uint8_t *)malloc(scan_len);
+        if (buf && read_at(fh, scan_base, buf, scan_len)) {
+            for (size_t pos = scan_len - HELM_ZIP_FOOTER_SIZE + 1; pos-- > 0;) {
+                if (memcmp(buf + pos, HELM_ZIP_FOOTER_MAGIC, 8) != 0) continue;
+                uint64_t off = rd64(buf + pos + 8);
+                uint64_t sz = rd64(buf + pos + 16);
+                uint64_t foot_abs = scan_base + (uint64_t)pos;
+                uint8_t pk[4] = { 0, 0, 0, 0 };
+                if (sz >= 22 && off <= foot_abs && sz <= foot_abs - off &&
+                    off + sz == foot_abs &&
+                    read_at(fh, off, pk, 4) &&
+                    pk[0] == 'P' && pk[1] == 'K' && pk[2] == 3 && pk[3] == 4) {
+                    *offset_out = off;
+                    *size_out = sz;
+                    ok = true;
+                    break;
+                }
             }
         }
+        free(buf);
     }
     CloseHandle(fh);
     return ok;

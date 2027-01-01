@@ -129,10 +129,12 @@ jobs:
 
       - name: Blood check and test
         working-directory: apps/mac
+        env:
+          BLOOD_TEST_PROFILE: "1"
         run: |
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test
+          blood test --timeout 20 --slowest 10
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build helm.exe (release)

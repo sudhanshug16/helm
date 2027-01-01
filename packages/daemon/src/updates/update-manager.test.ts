@@ -269,6 +269,26 @@ test("a computer that still has the old Windows app is offered helmd.exe only, w
   expect(events.some((event) => event.type === "system.update.client_command")).toBe(false);
 });
 
+test("a Windows desktop client receives Helm_<version>_x64.zip when published in the release", async () => {
+  const names = [...ASSETS, `helmd-${VERSION}-windows-x64.zip`, `Helm_${VERSION}_x64.zip`, `Helm_${VERSION}_x64.exe`];
+  const windowsApp: ClientUpdateRegistration = { ...desktop, clientId: "windows-app", platform: "win32-x64" };
+  const { manager, events } = fixture({
+    releases: { release: async () => ({ ...release, assets: new Map(names.map((name) => [name, { name, url: urls(name) }])) }), checksums: async () => new Map() },
+  });
+  manager.registerClient(windowsApp, {});
+  const status = await manager.check();
+  expect(status.desktopPlatforms).toContain("win32-x64");
+  expect(await manager.apply({ scope: "client" }, windowsApp.clientId)).toMatchObject({ started: true, clientCommandsSent: 1 });
+  const cmd = events.find((event) => event.type === "system.update.client_command");
+  expect(cmd).toMatchObject({
+    command: {
+      targetVersion: VERSION,
+      targetClientIds: [windowsApp.clientId],
+      assets: expect.arrayContaining([{ platform: "win32-x64", name: `Helm_${VERSION}_x64.zip`, url: urls(`Helm_${VERSION}_x64.zip`) }]),
+    },
+  });
+});
+
 test("mesh endpoints require authentication and signed writes, and target only eligible Desktop sockets", async () => {
   const mockedFetch = (async (url, init) => {
     if (String(url).startsWith("https://api.github.com/")) return Response.json(metadata);

@@ -199,6 +199,73 @@ static void extract_element_fields(IUIAutomationElement *el, HelmUiaResult *out)
     }
 }
 
+// Finds the topmost visible non-Helm top-level window containing `pt` (so Ask Helm pointing
+// sees right through Helm's own full-screen overlay without flickering).
+typedef struct UnderHit {
+    POINT pt;
+    DWORD self_pid;
+    HWND  found;
+} UnderHit;
+
+static BOOL CALLBACK enum_under_point(HWND hwnd, LPARAM lParam) {
+    UnderHit *u = (UnderHit *)lParam;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == u->self_pid) return TRUE;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TRANSPARENT) return TRUE;
+    RECT rc;
+    if (!GetWindowRect(hwnd, &rc)) return TRUE;
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return TRUE;
+    if (PtInRect(&rc, u->pt)) {
+        u->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND find_non_helm_window_at(POINT pt) {
+    UnderHit u = { pt, GetCurrentProcessId(), NULL };
+    EnumWindows(enum_under_point, (LPARAM)&u);
+    return u.found;
+}
+
+// Walks UIA descendants of `root` to find the smallest visible element containing `pt`.
+static IUIAutomationElement *find_deepest_at_point(IUIAutomation *uia, IUIAutomationElement *root, POINT pt) {
+    if (!uia || !root) return NULL;
+    IUIAutomationCondition *true_cond = NULL;
+    if (FAILED(IUIAutomation_CreateTrueCondition(uia, &true_cond)) || !true_cond) return NULL;
+
+    IUIAutomationElement *best = NULL;
+    long long best_area = -1;
+    IUIAutomationElementArray *arr = NULL;
+    if (SUCCEEDED(IUIAutomationElement_FindAll(root, TreeScope_Descendants, true_cond, &arr)) && arr) {
+        int count = 0;
+        IUIAutomationElementArray_get_Length(arr, &count);
+        if (count > 96) count = 96; // cap traversal cost on dense trees
+        for (int i = 0; i < count; i++) {
+            IUIAutomationElement *el = NULL;
+            if (FAILED(IUIAutomationElementArray_GetElement(arr, i, &el)) || !el) continue;
+            RECT rc;
+            if (SUCCEEDED(IUIAutomationElement_get_CurrentBoundingRectangle(el, &rc)) &&
+                rc.right > rc.left && rc.bottom > rc.top && PtInRect(&rc, pt)) {
+                long long area = (long long)(rc.right - rc.left) * (long long)(rc.bottom - rc.top);
+                if (best_area < 0 || area <= best_area) {
+                    if (best) IUIAutomationElement_Release(best);
+                    best = el;
+                    best_area = area;
+                    continue;
+                }
+            }
+            IUIAutomationElement_Release(el);
+        }
+        IUIAutomationElementArray_Release(arr);
+    }
+    IUIAutomationCondition_Release(true_cond);
+    return best;
+}
+
 typedef struct UiaJob {
     bool           is_hit;
     HWND           hwnd;
@@ -228,19 +295,31 @@ static DWORD WINAPI uia_worker_fn(LPVOID raw) {
         }
 
         if (j->is_hit) {
+            bool got_el = false;
             IUIAutomationElement *el = NULL;
             if (SUCCEEDED(IUIAutomation_ElementFromPoint(uia, j->pt, &el)) && el) {
                 int pid = 0;
                 IUIAutomationElement_get_CurrentProcessId(el, &pid);
-                if (pid > 0) j->res.pid = (DWORD)pid;
-                extract_element_fields(el, &j->res);
-                j->res.ok = true;
+                if (pid > 0 && (DWORD)pid != GetCurrentProcessId()) {
+                    j->res.pid = (DWORD)pid;
+                    extract_element_fields(el, &j->res);
+                    j->res.ok = true;
+                    got_el = true;
+                }
                 IUIAutomationElement_Release(el);
             }
-            if (j->hwnd && !j->res.url[0]) {
+            if (j->hwnd) {
                 IUIAutomationElement *root = NULL;
                 if (SUCCEEDED(IUIAutomation_ElementFromHandle(uia, j->hwnd, &root)) && root) {
-                    find_window_url(uia, root, j->res.url, sizeof(j->res.url));
+                    if (!got_el) {
+                        IUIAutomationElement *deep = find_deepest_at_point(uia, root, j->pt);
+                        extract_element_fields(deep ? deep : root, &j->res);
+                        j->res.ok = true;
+                        if (deep) IUIAutomationElement_Release(deep);
+                    }
+                    if (!j->res.url[0]) {
+                        find_window_url(uia, root, j->res.url, sizeof(j->res.url));
+                    }
                     IUIAutomationElement_Release(root);
                 }
             }
@@ -297,6 +376,12 @@ static void run_uia_bounded(bool is_hit, HWND hwnd, POINT pt, HelmUiaResult *out
     if (!hwnd && is_hit) {
         HWND w = WindowFromPoint(pt);
         if (w) hwnd = GetAncestor(w, GA_ROOT);
+        DWORD pid = 0;
+        if (hwnd) GetWindowThreadProcessId(hwnd, &pid);
+        if (!hwnd || pid == GetCurrentProcessId()) {
+            HWND under = find_non_helm_window_at(pt);
+            if (under) hwnd = under;
+        }
     }
     if (hwnd) {
         describe_hwnd_basic(hwnd, out);

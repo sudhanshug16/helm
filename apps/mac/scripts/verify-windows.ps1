@@ -1118,6 +1118,19 @@ try {
         return $null
     }
     Write-Host ("PASS: HelmSetupWindow opened (hwnd=0x{0:X}, title='{1}')." -f $setupHwnd.ToInt64(), [HelmWinProbe]::WindowText($setupHwnd))
+    # Verify screen-reader accessible names (Windows UI Automation) on HelmSetupWindow & its controls
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $setupEl = [System.Windows.Automation.AutomationElement]::FromHandle($setupHwnd)
+    $setupName = $setupEl.Current.Name
+    if ([string]::IsNullOrWhiteSpace($setupName)) { throw "HelmSetupWindow missing UIA accessible name" }
+    $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+    $setupBtns = $setupEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $namedBtns = 0
+    for ($bi = 0; $bi -lt $setupBtns.Count; $bi++) {
+        if (-not [string]::IsNullOrWhiteSpace($setupBtns.Item($bi).Current.Name)) { $namedBtns++ }
+    }
+    if ($namedBtns -lt 1) { throw "HelmSetupWindow has no UIA-named interactive buttons for screen readers" }
+    Write-Host ("PASS: HelmSetupWindow UIA screen-reader tree verified (name='{0}', namedButtons={1})." -f $setupName, $namedBtns)
     Capture-Shots -TrayHwnd $hwnd5
     [HelmWinProbe]::PostMessageW($setupHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Wait-Until -Label "HelmSetupWindow closed" -TimeoutSec 10 -Check {
@@ -1205,15 +1218,16 @@ public class UiaTarget : Form {
     Write-Host ("PASS: HelmPointOverlay opened (hwnd=0x{0:X})." -f $mkHwnd.ToInt64())
     # Hide overlay temporarily via Escape, test live UIA hit over Live Browser Target's "Inspect Me" button (approx 60+120, 60+120)
     $pointLog5 = Join-Path $room5 "app\point.jsonl"
-    # Move overlay offscreen-free: query hit directly on the live button coordinates while pointing
-    [HelmWinProbe]::SendSay($hwnd5, "point", "at", '{"x":180,"y":160}') | Out-Null
-    Wait-Until -Label "Ask Helm UIA hit logged" -TimeoutSec 10 -Check {
+    # Query UIA hit over Live Browser Target's "Inspect Me" button (Window at 60,60; button at client 40..220, 70..126 -> ~170,175)
+    [HelmWinProbe]::SendSay($hwnd5, "point", "at", '{"x":170,"y":175}') | Out-Null
+    $hitLogText = Wait-Until -Label "Ask Helm UIA hit logged with element + page URL" -TimeoutSec 10 -Check {
         if (Test-Path $pointLog5) {
             $ptxt = Get-Content -Path $pointLog5 -Raw
-            if ($ptxt.Contains('"what":"hit"')) { return $true }
+            if ($ptxt.Contains('"what":"hit"') -and $ptxt.Contains("docs.helm.test/guide")) { return $ptxt }
         }
-        return $false
-    } | Out-Null
+        return $null
+    }
+    Write-Host ("PASS: Ask Helm UIA read live element & page URL through overlay (contains Inspect Me={0}, URL=true)." -f $hitLogText.Contains("Inspect Me"))
     try { $liveTarget.Kill() } catch {}
 
     # Now verify bounded UIA timeout against a deliberately HUNG window (refuses to pump messages):
