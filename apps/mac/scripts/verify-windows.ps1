@@ -656,6 +656,16 @@ try {
     } | Out-Null
     Write-Host "PASS: helm.exe connected to helmd.exe /ws/events."
 
+    # Verify global hotkeys registered in Phase 1: RegisterHotKey (point) + WH_KEYBOARD_LL (dictation RightOption)
+    Wait-Until -Label "RegisterHotKey + WH_KEYBOARD_LL hotkeys registered in Phase 1" -TimeoutSec 10 -Check {
+        if (Test-Path $mainLog) {
+            $t = Get-Content -Path $mainLog -Raw
+            if ($t.Contains('"who":"point"') -and $t.Contains('"who":"dictation"') -and $t.Contains('"shortcut":"RightOption","state":"on"')) { return $true }
+        }
+        return $false
+    } | Out-Null
+    Write-Host "PASS: RegisterHotKey (Ask Helm) and WH_KEYBOARD_LL (RightOption dictation) both registered."
+
     # Real Win32 HMENU
     $entries = Wait-Until -Label "Win32 HMENU populated with ready status" -TimeoutSec 15 -Check {
         $m = [HelmWinProbe]::ReadTrayMenu($hwnd)
@@ -969,7 +979,7 @@ try {
     [HelmWinProbe]::WriteTestToneWav($wav5, 900)
     New-Item -ItemType Directory -Force -Path (Join-Path $room5 "helmd"), (Join-Path $room5 "app") | Out-Null
     Set-Content -Path (Join-Path $room5 "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-ui-token"}'
-    Set-Content -Path (Join-Path $room5 "app\ardia.json") -Encoding Ascii -Value '{"added":true,"key":"win-ci-key","turnedOn":true,"permissionsSeen":true,"loginSet":true}'
+    Set-Content -Path (Join-Path $room5 "app\ardia.json") -Encoding Ascii -Value '{"added":true,"key":"win-ci-key","files":{},"turnedOn":true,"permissionsSeen":true,"loginSet":true}'
 
     $mockPsi5 = [System.Diagnostics.ProcessStartInfo]::new($mockHelmdExe, "4350 `"$rpcLog5`"")
     $mockPsi5.UseShellExecute = $false
