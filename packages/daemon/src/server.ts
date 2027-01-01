@@ -494,6 +494,7 @@ export class HelmDaemon {
       apps: this.apps,
       mcpClients: this.mcpClients,
       dataDir: this.config.dataDir,
+      webDir: this.config.webDir,
     });
     this.studio = new StudioService({
       dataDir: this.config.dataDir,

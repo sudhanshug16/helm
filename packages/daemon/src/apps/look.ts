@@ -3,7 +3,6 @@ import {
   type AppDoc,
   type AppId,
   type AppSourceErrorKind,
-  type AppSourceState,
   type AppsPageResult,
   type ComponentId,
   type PageId,
@@ -11,20 +10,17 @@ import {
   type StudioComponent,
   type StudioConnectionMetadata,
   type StudioPage,
-  type StudioQueryValue,
   type StudioResourceMeta,
   type StudioToolMeta,
   STUDIO_LIMITS,
   STUDIO_METADATA_TOOL,
-  STUDIO_READ_TOOLS,
   STUDIO_RESERVED_TOOLS,
-  hashAppDoc,
   pageAllComponentIds,
-  planPageQueries,
 } from "@helm/protocol";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { detectChromiumBinary, launchChromium, type CdpTransport } from "../browser/cdp-transport";
 import type { McpClientManager, McpToolInfo } from "../tools/mcp-client";
 import { errorMessage } from "../util/log";
@@ -39,7 +35,6 @@ export const LOOK_NARROW_VIEWPORT = { width: 420, height: 844 } as const;
 
 const DEFAULT_LOOK_TIMEOUT_MS = 8_000;
 const BROWSER_IDLE_MS = 25_000;
-const MAX_LOOK_ROWS = 25;
 
 export type LookSize = "both" | "wide" | "narrow";
 export type LookTheme = "light" | "dark";
@@ -93,6 +88,8 @@ export interface AppLookResult {
   untrustedData: true;
   trustNotice: string;
   browserAvailable: boolean;
+  /** `"real_page"` when rendered with the real desktop `AppPageView` bundle; `"fallback"` otherwise. */
+  renderer?: "real_page" | "fallback";
   noBrowserReason?: string;
   fallbackNote?: string;
   views: {
@@ -110,6 +107,8 @@ export interface AppLookServiceOptions {
   apps: AppsService;
   mcpClients?: McpClientManager;
   dataDir: string;
+  /** Path to built desktop UI (`apps/desktop/dist`) so `_look` renders the real `AppPageView`. */
+  webDir?: string | null;
   /** Override Chrome/Chromium binary detection (pass `null` in tests to simulate no browser). */
   chromiumPath?: string | null;
   /** Per-source read timeout in ms (default 8000). */
@@ -182,26 +181,6 @@ function readPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
-function resolveQueryVal(
-  val: StudioQueryValue,
-  params: Record<string, unknown>,
-  filters: Record<string, unknown>,
-): unknown {
-  if ("const" in val) return val.const;
-  if ("param" in val) return params[val.param];
-  if ("input" in val) {
-    const byComp = filters[val.input];
-    if (byComp && typeof byComp === "object" && !Array.isArray(byComp)) {
-      return (byComp as Record<string, unknown>)[val.key];
-    }
-    return filters[val.key];
-  }
-  return undefined;
-}
-
-function isEmptyFilterValue(v: unknown): boolean {
-  return v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0);
-}
 
 /** Parse `schema_describe` output into `StudioResourceMeta[]` (handles common MCP schema shapes). */
 export function parseSchemaDescribeResources(payload: unknown): StudioResourceMeta[] {
@@ -223,16 +202,17 @@ export function parseSchemaDescribeResources(payload: unknown): StudioResourceMe
     const resource = typeof r.resource === "string" ? r.resource : typeof r.name === "string" ? r.name : undefined;
     if (!resource) continue;
     const cols: { name: string; type: string }[] = [];
-    if (Array.isArray(r.columns)) {
-      for (const c of r.columns) {
+    const rawCols = r.columns ?? r.fields;
+    if (Array.isArray(rawCols)) {
+      for (const c of rawCols) {
         if (typeof c === "string") cols.push({ name: c, type: "" });
         else if (c && typeof c === "object" && typeof (c as Record<string, unknown>).name === "string") {
           const rec = c as Record<string, unknown>;
           cols.push({ name: String(rec.name), type: typeof rec.type === "string" ? rec.type : "" });
         }
       }
-    } else if (r.columns && typeof r.columns === "object") {
-      for (const [k, v] of Object.entries(r.columns as Record<string, unknown>)) {
+    } else if (rawCols && typeof rawCols === "object") {
+      for (const [k, v] of Object.entries(rawCols as Record<string, unknown>)) {
         cols.push({ name: k, type: typeof v === "string" ? v : "" });
       }
     }
@@ -242,20 +222,23 @@ export function parseSchemaDescribeResources(payload: unknown): StudioResourceMe
         if (Array.isArray(v)) enums[k] = v.map(String);
       }
     }
-    if (Array.isArray(r.columns)) {
-      for (const c of r.columns) {
-        if (c && typeof c === "object" && Array.isArray((c as Record<string, unknown>).enum) && typeof (c as Record<string, unknown>).name === "string") {
-          enums[String((c as Record<string, unknown>).name)] = ((c as Record<string, unknown>).enum as unknown[]).map(String);
+    if (Array.isArray(rawCols)) {
+      for (const c of rawCols) {
+        if (c && typeof c === "object" && typeof (c as Record<string, unknown>).name === "string") {
+          const rec = c as Record<string, unknown>;
+          const enumVals = Array.isArray(rec.enum) ? rec.enum : Array.isArray(rec.values) ? rec.values : null;
+          if (enumVals) enums[String(rec.name)] = enumVals.map(String);
         }
       }
     }
     const includes: { name: string; resource: string }[] = [];
-    if (Array.isArray(r.includes)) {
-      for (const inc of r.includes) {
+    const rawIncludes = r.includes ?? r.relations;
+    if (Array.isArray(rawIncludes)) {
+      for (const inc of rawIncludes) {
         if (typeof inc === "string") includes.push({ name: inc, resource: inc });
         else if (inc && typeof inc === "object" && typeof (inc as Record<string, unknown>).name === "string") {
           const rec = inc as Record<string, unknown>;
-          includes.push({ name: String(rec.name), resource: typeof rec.resource === "string" ? rec.resource : String(rec.name) });
+          includes.push({ name: String(rec.name), resource: typeof rec.resource === "string" ? rec.resource : typeof rec.target === "string" ? rec.target : String(rec.name) });
         }
       }
     }
@@ -315,6 +298,29 @@ export async function discoverConnectionMetadata(
       );
       if (!descRes.isError) {
         resources = parseSchemaDescribeResources(parseToolPayload(descRes));
+        // Some MCP servers return only resource names from `schema_describe()` and full fields from `schema_describe({ resource })`.
+        if (!opts.resource && resources.length > 0 && resources.every((r) => r.columns.length === 0)) {
+          const detailed = await Promise.all(
+            resources.slice(0, 12).map(async (r) => {
+              try {
+                const one = await mcpClients.callTool(
+                  connectionId,
+                  STUDIO_METADATA_TOOL,
+                  { resource: r.resource },
+                  { timeoutMs, signal: opts.signal },
+                );
+                if (!one.isError) {
+                  const parsed = parseSchemaDescribeResources(parseToolPayload(one));
+                  if (parsed[0]) return parsed[0];
+                }
+              } catch {
+                // Keep summary entry if detail call fails
+              }
+              return r;
+            }),
+          );
+          resources = [...detailed, ...resources.slice(12)];
+        }
       }
     }
 
@@ -339,337 +345,6 @@ export async function discoverConnectionMetadata(
   }
 }
 
-/**
- * Strictly read-only fallback page loader used when `apps.runtime.page` is not yet wired (before A4 merges).
- * Never calls non-read-only MCP tools; enforces the 6-call page budget and per-source timeout.
- */
-export async function loadReadOnlyPageData(
-  doc: AppDoc,
-  pageId: PageId,
-  slotBindings: Record<string, string>,
-  mcpClients: McpClientManager | undefined,
-  opts: {
-    params?: Record<string, unknown>;
-    filters?: Record<string, unknown>;
-    pageSizeCap?: number;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    allowServer?: (serverId: string) => boolean;
-  } = {},
-): Promise<AppsPageResult> {
-  const params = opts.params ?? {};
-  const filters = opts.filters ?? {};
-  const pageSizeCap = opts.pageSizeCap ?? MAX_LOOK_ROWS;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_LOOK_TIMEOUT_MS;
-  const fetchedAt = new Date().toISOString();
-  const sources: Record<string, AppSourceState> = {};
-  const warnings: string[] = [];
-  const plan = planPageQueries(doc, pageId);
-
-  if (plan.cycle.length > 0) {
-    for (const qid of plan.cycle) {
-      sources[qid] = {
-        queryId: qid,
-        status: "error",
-        errorKind: "broken",
-        errorMessage: "This source has a circular join dependency.",
-      };
-    }
-  }
-
-  const toolCache = new Map<string, McpToolInfo[]>();
-  const getTools = async (serverId: string): Promise<McpToolInfo[]> => {
-    const cached = toolCache.get(serverId);
-    if (cached) return cached;
-    if (!mcpClients) return [];
-    const list = await mcpClients.discoverTools(serverId);
-    toolCache.set(serverId, list);
-    return list;
-  };
-
-  let callCount = 0;
-
-  for (const stage of plan.stages) {
-    await Promise.all(stage.map(async (qid) => {
-      const q = doc.queries[qid];
-      if (!q) return;
-      if (callCount >= STUDIO_LIMITS.pageCallBudget) {
-        sources[qid] = {
-          queryId: qid,
-          status: "error",
-          errorKind: "broken",
-          errorMessage: `Page exceeded the ${STUDIO_LIMITS.pageCallBudget}-query budget.`,
-        };
-        return;
-      }
-      if (q.kind === "script") {
-        sources[qid] = {
-          queryId: qid,
-          status: "error",
-          errorKind: "broken",
-          errorMessage: `Script source "${q.automationId}" requires the full app runtime.`,
-        };
-        return;
-      }
-      const serverId = slotBindings[q.connection] ?? q.connection;
-      if (opts.allowServer && !opts.allowServer(serverId)) {
-        sources[qid] = {
-          queryId: qid,
-          status: "error",
-          errorKind: "not_allowed",
-          errorMessage: `Connection "${serverId}" is not allowed for this agent.`,
-        };
-        return;
-      }
-      const srv = mcpClients?.get(serverId);
-      if (!mcpClients || !srv || !srv.enabled) {
-        sources[qid] = {
-          queryId: qid,
-          status: "error",
-          errorKind: "not_signed_in",
-          errorMessage: `Connect "${doc.connections?.[q.connection]?.name ?? q.connection}" to load data.`,
-        };
-        return;
-      }
-
-      try {
-        const tools = await getTools(serverId);
-        let toolName: string;
-        let toolArgs: Record<string, unknown> = {};
-
-        if (q.kind === "list") {
-          toolName = STUDIO_READ_TOOLS.list;
-          const activeFilters = (q.filters ?? [])
-            .map((f) => ({ field: f.field, op: f.op, value: resolveQueryVal(f.value, params, filters) }))
-            .filter((f) => f.op === "is_null" || !isEmptyFilterValue(f.value));
-          toolArgs = {
-            resource: q.resource,
-            ...(q.scopes?.length ? { scopes: q.scopes } : {}),
-            ...(activeFilters.length ? { filters: activeFilters } : {}),
-            ...(q.fields?.length ? { fields: q.fields } : {}),
-            ...(q.includes?.length ? { includes: q.includes } : {}),
-            ...(q.sort ? { sort: q.sort } : {}),
-            page: 1,
-            page_size: Math.min(q.pageSize ?? 25, pageSizeCap),
-          };
-        } else if (q.kind === "lookup") {
-          toolName = STUDIO_READ_TOOLS.lookup;
-          const parentRows = sources[q.via.parent]?.rows ?? [];
-          const keys = [...new Set(parentRows.map((r) => readPath(r, q.via.parentField)).filter((v) => v !== null && v !== undefined))];
-          if (keys.length === 0) {
-            sources[qid] = { queryId: qid, status: "ok", rows: [], total: 0, fetchedAt };
-            return;
-          }
-          const activeFilters = [
-            ...(q.filters ?? [])
-              .map((f) => ({ field: f.field, op: f.op, value: resolveQueryVal(f.value, params, filters) }))
-              .filter((f) => f.op === "is_null" || !isEmptyFilterValue(f.value)),
-            { field: q.via.field, op: "in", value: keys },
-          ];
-          toolArgs = {
-            resource: q.resource,
-            ...(q.scopes?.length ? { scopes: q.scopes } : {}),
-            filters: activeFilters,
-            ...(q.fields?.length ? { fields: q.fields } : {}),
-            ...(q.includes?.length ? { includes: q.includes } : {}),
-            page: 1,
-            page_size: Math.min(Math.max(keys.length, 25), STUDIO_LIMITS.maxPageSize),
-          };
-        } else if (q.kind === "aggregate") {
-          toolName = STUDIO_READ_TOOLS.aggregate;
-          const parentRows = sources[q.via.parent]?.rows ?? [];
-          const keys = [...new Set(parentRows.map((r) => readPath(r, q.via.parentField)).filter((v) => v !== null && v !== undefined))];
-          const activeFilters = [
-            ...(q.filters ?? [])
-              .map((f) => ({ field: f.field, op: f.op, value: resolveQueryVal(f.value, params, filters) }))
-              .filter((f) => f.op === "is_null" || !isEmptyFilterValue(f.value)),
-            ...(keys.length ? [{ field: q.via.field, op: "in", value: keys }] : []),
-          ];
-          toolArgs = {
-            resource: q.resource,
-            ...(q.scopes?.length ? { scopes: q.scopes } : {}),
-            ...(activeFilters.length ? { filters: activeFilters } : {}),
-            group_by: q.via.field,
-            metrics: q.metrics,
-          };
-        } else if (q.kind === "get") {
-          toolName = STUDIO_READ_TOOLS.get;
-          const idVal = resolveQueryVal(q.id, params, filters);
-          if (isEmptyFilterValue(idVal)) {
-            sources[qid] = {
-              queryId: qid,
-              status: "ok",
-              data: null,
-              rows: [],
-              fetchedAt,
-            };
-            return;
-          }
-          toolArgs = {
-            resource: q.resource,
-            id: idVal,
-            ...(q.includes?.length ? { includes: q.includes } : {}),
-          };
-        } else {
-          // `kind === "tool"` — strictly verify the tool exists and is read-only!
-          toolName = q.tool;
-          const info = tools.find((t) => t.name === toolName);
-          if (!info) {
-            sources[qid] = {
-              queryId: qid,
-              status: "error",
-              errorKind: "changed",
-              errorMessage: `Tool "${toolName}" is not available on "${serverId}".`,
-              canFixWithHelm: true,
-            };
-            return;
-          }
-          if (!isReadOnlyMcpTool(info)) {
-            sources[qid] = {
-              queryId: qid,
-              status: "error",
-              errorKind: "not_allowed",
-              errorMessage: `Tool "${toolName}" is not marked read-only and cannot run automatically on page load.`,
-            };
-            return;
-          }
-          for (const [k, v] of Object.entries(q.args ?? {})) {
-            const resolved = resolveQueryVal(v, params, filters);
-            if (!isEmptyFilterValue(resolved)) toolArgs[k] = resolved;
-          }
-          if (q.paging?.mode === "page") {
-            if (q.paging.pageArg && toolArgs[q.paging.pageArg] === undefined) toolArgs[q.paging.pageArg] = 1;
-            if (q.paging.pageSizeArg && toolArgs[q.paging.pageSizeArg] === undefined) {
-              toolArgs[q.paging.pageSizeArg] = Math.min(q.paging.pageSize ?? 25, pageSizeCap);
-            }
-          }
-        }
-
-        callCount++;
-        const rawRes = await mcpClients.callTool(serverId, toolName, toolArgs, { timeoutMs, signal: opts.signal });
-        const meta = (rawRes._meta ?? rawRes.meta) as Record<string, unknown> | undefined;
-        const helmMeta = meta?.helm as Record<string, unknown> | undefined;
-        if (helmMeta) {
-          if (helmMeta.nPlusOne || (Array.isArray(helmMeta.warnings) && helmMeta.warnings.length > 0)) {
-            warnings.push(`Source ${qid} (${toolName}): ${Array.isArray(helmMeta.warnings) ? helmMeta.warnings.join("; ") : "N+1 query warning"}`);
-          }
-          if (typeof helmMeta.durationMs === "number" && helmMeta.durationMs >= 2000) {
-            warnings.push(`Source ${qid} (${toolName}) was slow (${helmMeta.durationMs}ms).`);
-          }
-        }
-        const payload = parseToolPayload(rawRes);
-        if (rawRes.isError) {
-          const errText = typeof payload === "string"
-            ? payload
-            : payload && typeof payload === "object" && typeof (payload as Record<string, unknown>).error === "string"
-              ? String((payload as Record<string, unknown>).error)
-              : payload && typeof payload === "object" && typeof (payload as Record<string, unknown>).message === "string"
-                ? String((payload as Record<string, unknown>).message)
-                : JSON.stringify(payload ?? "Tool returned an error");
-          const classified = classifyMcpError(errText);
-          sources[qid] = {
-            queryId: qid,
-            status: "error",
-            errorKind: classified.kind,
-            errorMessage: classified.message,
-            canRetry: classified.kind === "server_away" || classified.kind === "too_slow" || classified.kind === "broken",
-            canFixWithHelm: classified.kind === "changed",
-          };
-          return;
-        }
-
-        if (q.kind === "get") {
-          const rec = (payload && typeof payload === "object" && !Array.isArray(payload) && "record" in (payload as Record<string, unknown>))
-            ? (payload as Record<string, unknown>).record
-            : (payload && typeof payload === "object" && !Array.isArray(payload) && "item" in (payload as Record<string, unknown>))
-              ? (payload as Record<string, unknown>).item
-              : payload;
-          const rowObj = rec && typeof rec === "object" && !Array.isArray(rec) ? (rec as Record<string, unknown>) : undefined;
-          sources[qid] = {
-            queryId: qid,
-            status: "ok",
-            data: rec,
-            rows: rowObj ? [rowObj] : [],
-            fetchedAt,
-          };
-          return;
-        }
-
-        const picked = q.kind === "tool" && q.resultPath ? readPath(payload, q.resultPath) : payload;
-        const rows = extractRows(picked);
-        const total = extractTotal(payload, q.kind === "tool" ? q.paging?.totalPath : undefined);
-        const hasMore = payload && typeof payload === "object" && !Array.isArray(payload)
-          ? Boolean((payload as Record<string, unknown>).hasMore ?? (payload as Record<string, unknown>).has_more)
-          : undefined;
-        sources[qid] = {
-          queryId: qid,
-          status: "ok",
-          data: picked,
-          rows,
-          ...(total !== undefined ? { total } : {}),
-          ...(hasMore !== undefined ? { hasMore } : {}),
-          page: 1,
-          pageSize: rows.length,
-          fetchedAt,
-        };
-      } catch (err) {
-        const classified = classifyMcpError(err);
-        sources[qid] = {
-          queryId: qid,
-          status: "error",
-          errorKind: classified.kind,
-          errorMessage: classified.message,
-          canRetry: classified.kind === "server_away" || classified.kind === "too_slow" || classified.kind === "broken",
-          canFixWithHelm: classified.kind === "changed",
-        };
-      }
-    }));
-  }
-
-  return {
-    appId: doc.id,
-    pageId,
-    docHash: hashAppDoc(doc),
-    fetchedAt,
-    offline: false,
-    sources,
-    connections: Object.entries(doc.connections ?? {}).map(([slot, cfg]) => {
-      const boundId = slotBindings[slot] ?? slot;
-      const srv = mcpClients?.get(boundId);
-      return {
-        slot,
-        name: cfg.name,
-        why: cfg.why,
-        ...(cfg.url ? { url: cfg.url } : {}),
-        ...(cfg.template ? { template: cfg.template } : {}),
-        state: srv && srv.enabled ? "matched" : "missing",
-        ...(srv && srv.enabled ? { boundConnectionId: srv.id } : {}),
-        candidates: srv ? [{ id: srv.id, name: srv.name, ...(srv.url ? { url: srv.url } : {}) }] : [],
-      };
-    }),
-    warnings,
-  };
-}
-
-function extractRows(val: unknown): Record<string, unknown>[] {
-  if (Array.isArray(val)) return val.filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x));
-  if (val && typeof val === "object") {
-    const rec = val as Record<string, unknown>;
-    for (const key of ["items", "rows", "data", "groups", "records", "results"]) {
-      if (Array.isArray(rec[key])) {
-        return (rec[key] as unknown[]).filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x));
-      }
-    }
-    return [rec];
-  }
-  return [];
-}
-
-function extractTotal(payload: unknown, totalPath?: string): number | undefined {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-  const val = totalPath ? readPath(payload, totalPath) : (payload as Record<string, unknown>).total ?? (payload as Record<string, unknown>).count;
-  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.floor(val) : undefined;
-}
 
 // ---------------------------------------------------------------------------
 // Safe HTML escaping & formatting (ZERO raw HTML injection from record text)
@@ -1467,31 +1142,17 @@ export class AppLookService {
     const size: LookSize = input.size ?? "both";
     const theme: LookTheme = input.theme ?? "light";
 
-    // 1. Fetch live data: prefer A4's AppsRuntimeService; fall back to strictly read-only loader if A4 isn't wired yet.
-    let pageResult: AppsPageResult;
-    try {
-      pageResult = await this.opts.apps.runtime.page(
-        {
-          appId: doc.id,
-          pageId,
-          ...(input.params ? { params: input.params } : {}),
-          ...(input.filters ? { filters: input.filters } : {}),
-        },
-        signal,
-      );
-    } catch (err) {
-      if (err instanceof HelmError && err.code === "unavailable") {
-        pageResult = await loadReadOnlyPageData(doc, pageId, summary.slotBindings, this.opts.mcpClients, {
-          params: input.params,
-          filters: input.filters,
-          timeoutMs: this.opts.sourceTimeoutMs ?? DEFAULT_LOOK_TIMEOUT_MS,
-          signal,
-          allowServer: this.opts.allowServer,
-        });
-      } else {
-        throw err;
-      }
-    }
+    // 1. Fetch live data strictly through A4's AppsRuntimeService (single engine, zero duplicate runner).
+    const pageResult: AppsPageResult = await this.opts.apps.runtime.page(
+      {
+        appId: doc.id,
+        pageId,
+        fresh: true,
+        ...(input.params ? { params: input.params } : {}),
+        ...(input.filters ? { filters: input.filters } : {}),
+      },
+      signal,
+    );
 
     const sourceSummaries: LookSourceSummary[] = Object.values(pageResult.sources).map((s) => ({
       queryId: s.queryId,
@@ -1504,7 +1165,9 @@ export class AppLookService {
     }));
 
     const layoutIssues = auditStructuralLayout(doc, pageId, pageResult);
-    const html = renderAppPageHtml(doc, pageId, pageResult, theme);
+    const resolvedWebDir = this.resolveWebDir();
+    const useRealPage = Boolean(resolvedWebDir);
+    const html = useRealPage ? "" : renderAppPageHtml(doc, pageId, pageResult, theme);
     const binary = this.detectBinary();
 
     if (!binary) {
@@ -1558,15 +1221,36 @@ export class AppLookService {
       };
     }
 
-    // Serve HTML over an ephemeral loopback server so Chromium `--headless=new` handles
-    // `<iframe sandbox="allow-scripts" srcdoc>` with real opaque-origin isolation (avoiding
-    // the `Page.setDocumentContent` crash on `about:blank`).
+    // Serve the real built desktop UI (`AppPageView` via `?appLook=<nonce>`) when `apps/desktop/dist`
+    // is present, falling back to `renderAppPageHtml` only when no desktop build exists on disk.
     const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const lookDataJson = JSON.stringify({ doc, pageId, pageResult, theme });
+    const webRoot = resolvedWebDir ? resolve(resolvedWebDir) : null;
     const htmlServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req) {
         const url = new URL(req.url);
+        if (url.pathname === `/__look-data/${nonce}`) {
+          return new Response(lookDataJson, {
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          });
+        }
+        if (webRoot) {
+          const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+          const safe = resolve(webRoot, relPath);
+          if (safe.startsWith(webRoot) && existsSync(safe)) {
+            return new Response(Bun.file(safe), {
+              headers: { "cache-control": "no-store" },
+            });
+          }
+          return new Response(Bun.file(join(webRoot, "index.html")), {
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
         if (url.pathname === `/${nonce}`) {
           return new Response(html, {
             headers: {
@@ -1586,18 +1270,33 @@ export class AppLookService {
       const { sessionId } = await transport.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
       await transport.send("Page.enable", {}, sessionId);
 
-      // Navigate cleanly and wait for Page.loadEventFired so Runtime.evaluate never races with initial about:blank.
+      // Navigate cleanly and wait for Page.loadEventFired (and React AppPageView ready flag for real pages).
       let resolveLoad!: () => void;
       const loaded = new Promise<void>((res) => { resolveLoad = res; });
       const loadTimer = setTimeout(() => resolveLoad(), 5000);
       transport.onEvent((ev) => {
         if (ev.sessionId === sessionId && ev.method === "Page.loadEventFired") resolveLoad();
       });
-      await transport.send("Page.navigate", { url: `http://127.0.0.1:${htmlServer.port}/${nonce}` }, sessionId);
+      const targetUrl = useRealPage
+        ? `http://127.0.0.1:${htmlServer.port}/?appLook=${encodeURIComponent(nonce)}`
+        : `http://127.0.0.1:${htmlServer.port}/${nonce}`;
+      await transport.send("Page.navigate", { url: targetUrl }, sessionId);
       await loaded;
       clearTimeout(loadTimer);
       await transport.send("Runtime.evaluate", {
-        expression: "new Promise(r => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 40))",
+        expression: useRealPage
+          ? `new Promise((resolve) => {
+              const deadline = Date.now() + 4500;
+              const check = () => {
+                if (document.documentElement.dataset.appLookReady || Date.now() > deadline) {
+                  requestAnimationFrame(() => requestAnimationFrame(resolve));
+                } else {
+                  setTimeout(check, 25);
+                }
+              };
+              check();
+            })`
+          : "new Promise(r => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 40))",
         awaitPromise: true,
       }, sessionId);
 
@@ -1692,6 +1391,7 @@ export class AppLookService {
         untrustedData: true,
         trustNotice: LOOK_TRUST_NOTICE,
         browserAvailable: true,
+        renderer: useRealPage ? "real_page" : "fallback",
         views,
         ...(screenshotBase64 ? { screenshot: { mimeType: "image/png" as const, base64: screenshotBase64 } } : {}),
         sources: sourceSummaries,
@@ -1702,6 +1402,19 @@ export class AppLookService {
       if (targetId) await transport.send("Target.closeTarget", { targetId }).catch(() => {});
       htmlServer.stop(true);
     }
+  }
+
+  /** Resolve the built desktop UI directory (`apps/desktop/dist`) if available on disk. */
+  private resolveWebDir(): string | undefined {
+    if (this.opts.webDir === null) return undefined;
+    const candidates = [
+      this.opts.webDir,
+      resolve(dirname(fileURLToPath(import.meta.url)), "../../../../apps/desktop/dist"),
+    ].filter((c): c is string => typeof c === "string" && c.trim().length > 0);
+    for (const dir of candidates) {
+      if (existsSync(join(dir, "index.html"))) return dir;
+    }
+    return undefined;
   }
 
   /** Composite wide + narrow PNGs side-by-side in Chrome's canvas so MCP clients see both sizes in one image. */

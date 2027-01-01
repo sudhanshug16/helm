@@ -34,7 +34,6 @@ import {
   AppLookService,
   discoverConnectionMetadata,
   isReadOnlyMcpTool,
-  loadReadOnlyPageData,
   type AppLookResult,
 } from "../apps/look";
 import type { McpClientManager, McpToolInfo } from "../tools/mcp-client";
@@ -96,9 +95,11 @@ function compactResourceLine(r: StudioResourceMeta): string {
 
 function toolFlags(t: McpToolInfo): string {
   const ann = t.annotations ?? {};
+  const metaUi = (t as { _meta?: { ui?: { undoable?: boolean } }; meta?: { ui?: { undoable?: boolean } } })._meta?.ui
+    ?? (t as { meta?: { ui?: { undoable?: boolean } } }).meta?.ui;
   const flags: string[] = [];
   if (ann.destructiveHint === true) flags.push("destructive");
-  if (ann.undoableHint === true) flags.push("undoable");
+  if (ann.undoableHint === true || metaUi?.undoable === true) flags.push("undoable");
   if (ann.idempotentHint === true) flags.push("idempotent");
   if (ann.readOnlyHint === false || (!isReadOnlyMcpTool(t) && !flags.length)) flags.push("confirm");
   return flags.length ? ` [${flags.join(", ")}]` : "";
@@ -166,6 +167,12 @@ function fixHintForIssue(issue: StudioIssue, resources?: readonly StudioResource
       return "Add containers (columns, tabs, section, dialog) FIRST with `children: []`, then add each child with `parentId` (and `slotId` for tabs/columns).";
     case "field_not_loaded":
       return `Add the missing field to \`${issue.queryId ?? "the query"}\`'s \`fields\` list, or omit \`fields\` so all default columns (including \`id\`) load.`;
+    case "missing_argument":
+    case "missing_action_arg":
+      return "Bind every required argument in `input` (from row, form, param, or const) or add the missing form field.";
+    case "tool_missing":
+    case "unknown_tool":
+      return "Call `helm_app_connections` to pick a valid tool name on this connection.";
     case "unknown_column":
     case "unknown_field": {
       const m = msg.match(/[`"']([A-Za-z0-9_.]+)[`"']/);
@@ -251,6 +258,19 @@ function collectReferencedSlots(doc: AppDoc): string[] {
   }
   for (const a of Object.values(doc.actions ?? {})) slots.add(a.connection);
   return [...slots];
+}
+
+function bindPersonalSlotsForLocalApp(deps: AppToolsDeps, appId: AppId, doc: AppDoc): void {
+  const { summary } = deps.apps.store.get(appId);
+  // Contract ▸R: NEVER auto-bind personal connections for shared/company apps (those ask once).
+  if (summary.origin || !deps.mcpClients) return;
+  for (const [slot] of Object.entries(doc.connections ?? {})) {
+    if (summary.slotBindings[slot]) continue;
+    const srv = deps.mcpClients.get(slot);
+    if (srv?.enabled) {
+      deps.apps.store.bindSlot(appId, slot, srv.id);
+    }
+  }
 }
 
 function autoFillConnectionSlots(doc: AppDoc, mcpClients?: McpClientManager): AppDoc {
@@ -656,24 +676,11 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       const allServers = (deps.mcpClients?.list() ?? []).filter((m) => m.enabled);
       const targetServers = i.connection ? allServers.filter((m) => m.id === i.connection) : allServers;
 
-      // Also check A4's slot matching if wired & appId passed
+      // Match connection slots through A4's canonical AppsRuntimeService
       let appSlots: unknown;
       if (i.appId) {
-        try {
-          const matched = await deps.apps.runtime.connections({ appId: i.appId });
-          appSlots = matched.connections;
-        } catch (err) {
-          if (err instanceof HelmError && err.code === "unavailable") {
-            const { summary, doc } = deps.apps.store.get(i.appId);
-            appSlots = Object.entries(doc.connections ?? {}).map(([slot, cfg]) => {
-              const bound = summary.slotBindings[slot] ?? slot;
-              const srv = deps.mcpClients?.get(bound);
-              return { slot, name: cfg.name, why: cfg.why, state: srv?.enabled ? "matched" : "missing", ...(srv?.enabled ? { boundConnectionId: srv.id } : {}) };
-            });
-          } else {
-            throw err;
-          }
-        }
+        const matched = await deps.apps.runtime.connections({ appId: i.appId });
+        appSlots = matched.connections;
       }
 
       if (i.connection && targetServers.length === 0) {
@@ -999,6 +1006,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           doc: withSlots,
           words: i.words ?? `Created "${withSlots.name}"`,
         });
+        bindPersonalSlotsForLocalApp(deps, created.summary.id, created.doc);
         const blockers = check.issues.filter((iss) => iss.severity === "blocker");
         return {
           ok: true,
@@ -1068,6 +1076,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         doc,
         words: i.words ?? `Created "${doc.name}"`,
       });
+      bindPersonalSlotsForLocalApp(deps, created.summary.id, created.doc);
       const blockers = check.issues.filter((iss) => iss.severity === "blocker");
       return {
         ok: true,
@@ -1205,6 +1214,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         };
       }
 
+      bindPersonalSlotsForLocalApp(deps, edited.summary.id, edited.doc);
       const check = staticCheckApp(edited.doc, { requireConnections: true, requireCopy: true });
       const blockers = check.issues.filter((iss) => iss.severity === "blocker");
       const warnings = check.issues.filter((iss) => iss.severity === "warning");
@@ -1255,7 +1265,27 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       const warnings: string[] = [];
 
       if (i.live) {
-        try {
+        const allow = allowServerFor(ctx);
+        const deniedSlots: string[] = [];
+        if (allow) {
+          const slots = new Set([...Object.keys(doc.connections ?? {}), ...collectReferencedSlots(doc)]);
+          for (const slot of slots) {
+            const serverId = summary.slotBindings[slot] ?? slot;
+            if (!allow(serverId)) deniedSlots.push(serverId);
+          }
+        }
+        if (deniedSlots.length > 0) {
+          liveChecked = true;
+          for (const serverId of deniedSlots) {
+            issues.push({
+              severity: "blocker",
+              code: "not_allowed",
+              path: `connections.${serverId}`,
+              message: `Connection "${serverId}" is not allowed for this agent.`,
+              howToFix: "Ask the owner to enable this connection or pick an allowed one from `helm_app_connections`.",
+            });
+          }
+        } else {
           const runtimeRes = await deps.apps.runtime.check(
             { appId: i.appId, live: true, requireConnections: i.requireConnections, requireCopy: i.requireCopy },
             ctx.signal,
@@ -1263,174 +1293,17 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           liveChecked = runtimeRes.liveChecked;
           issues.length = 0;
           for (const iss of runtimeRes.issues) {
-            issues.push({
-              severity: iss.severity,
-              code: iss.code,
-              path: iss.path,
-              message: iss.message,
-              howToFix: fixHintForIssue(iss),
-            });
-          }
-        } catch (err) {
-          if (err instanceof HelmError && err.code === "unavailable") {
-            // Live read-only check fallback against mcpClients (never invokes write tools!)
-            liveChecked = true;
-            const allow = allowServerFor(ctx);
-            const slots = new Set([
-              ...Object.keys(doc.connections ?? {}),
-              ...collectReferencedSlots(doc),
-            ]);
-            const discoveredMetas = [];
-            const allResources: StudioResourceMeta[] = [];
-            const toolsBySlot = new Map<string, McpToolInfo[]>();
-
-            for (const slot of slots) {
-              const serverId = summary.slotBindings[slot] ?? slot;
-              if (allow && !allow(serverId)) {
-                issues.push({
-                  severity: "blocker",
-                  code: "not_allowed",
-                  path: `connections.${slot}`,
-                  message: `Connection "${serverId}" is not allowed for this agent.`,
-                  howToFix: "Ask the owner to enable this connection or pick an allowed one from `helm_app_connections`.",
-                });
-                continue;
-              }
-              const srv = deps.mcpClients?.get(serverId);
-              if (!deps.mcpClients || !srv || !srv.enabled) {
-                issues.push({
-                  severity: "blocker",
-                  code: "missing_connection",
-                  path: `connections.${slot}`,
-                  message: `Connection "${slot}" is not connected on this pod.`,
-                  howToFix: `Check available connections with \`helm_app_connections\`, or keep slot "${slot}" declared so the user can sign in.`,
-                });
-                continue;
-              }
-              const disc = await discoverConnectionMetadata(deps.mcpClients, serverId, { signal: ctx.signal });
-              if (disc.error) {
-                issues.push({
-                  severity: "blocker",
-                  code: disc.error.kind,
-                  path: `connections.${slot}`,
-                  message: `Connection "${slot}": ${disc.error.message}`,
-                  howToFix: "Check connection status or sign-in before retrying.",
-                });
-                continue;
-              }
-              discoveredMetas.push({ ...disc.metadata, connection: slot });
-              allResources.push(...disc.resources);
-              toolsBySlot.set(slot, disc.tools);
-            }
-
-            if (discoveredMetas.length > 0) {
-              const metaVal = validateApp(doc, { metadata: discoveredMetas });
-              const seen = new Set(issues.map((x) => `${x.code}:${x.path}:${x.message}`));
-              for (const iss of metaVal.issues) {
-                const key = `${iss.code}:${iss.path}:${iss.message}`;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                issues.push({
-                  severity: iss.severity,
-                  code: iss.code,
-                  path: iss.path,
-                  message: iss.message,
-                  howToFix: fixHintForIssue(iss, allResources),
-                });
-              }
-            }
-
-            // Check write action tool existence & required args statically (NEVER executing writes!)
-            const checkAction = (act: AppAction, path: string) => {
-              const tools = toolsBySlot.get(act.connection);
-              if (!tools) return;
-              const info = tools.find((t) => t.name === act.tool);
-              if (!info) {
-                const guess = closestMatch(act.tool, tools.filter((t) => !isReadOnlyMcpTool(t)).map((t) => t.name));
-                issues.push({
-                  severity: "blocker",
-                  code: "unknown_tool",
-                  path,
-                  message: `Action "${act.label}" calls unknown tool "${act.tool}" on "${act.connection}".`,
-                  howToFix: guess ? `Replace tool "${act.tool}" with "${guess}".` : "Call `helm_app_connections` to pick a valid write tool.",
-                });
-                return;
-              }
-              const req = Array.isArray(info.inputSchema?.required) ? (info.inputSchema.required as string[]) : [];
-              for (const arg of req) {
-                if (!(arg in act.input)) {
-                  issues.push({
-                    severity: "blocker",
-                    code: "missing_action_arg",
-                    path: `${path}.input.${arg}`,
-                    message: `Action "${act.label}" (${act.tool}) is missing required argument "${arg}".`,
-                    howToFix: `Bind "${arg}" in \`input\` (from row, form, param, or const).`,
-                  });
-                }
-              }
-            };
-            for (const [aid, a] of Object.entries(doc.actions ?? {})) checkAction(a, `actions.${aid}`);
-            for (const [cid, c] of Object.entries(doc.components)) {
-              if (c.type === "detail") c.actions?.forEach((a, idx) => checkAction(a, `components.${cid}.actions.${idx}`));
-              if (c.type === "table") c.rowButtons?.forEach((b, idx) => { if (b.action) checkAction(b.action, `components.${cid}.rowButtons.${idx}.action`); });
-              if (c.type === "widget" && c.kind === "button" && c.toolAction) checkAction(c.toolAction, `components.${cid}.toolAction`);
-              if (c.type === "form") {
-                const tools = toolsBySlot.get(c.connection);
-                const info = tools?.find((t) => t.name === c.tool);
-                if (tools && !info) {
-                  issues.push({
-                    severity: "blocker",
-                    code: "unknown_tool",
-                    path: `components.${cid}.tool`,
-                    message: `Form "${c.title ?? cid}" calls unknown tool "${c.tool}" on "${c.connection}".`,
-                    howToFix: "Call `helm_app_connections` to pick a valid write tool for this form.",
-                  });
-                } else if (info) {
-                  const req = Array.isArray(info.inputSchema?.required) ? (info.inputSchema.required as string[]) : [];
-                  const supplied = new Set([...c.fields.map((f) => f.name), ...Object.keys(c.fixedInput ?? {})]);
-                  for (const arg of req) {
-                    if (!supplied.has(arg)) {
-                      issues.push({
-                        severity: "blocker",
-                        code: "missing_action_arg",
-                        path: `components.${cid}.fields`,
-                        message: `Form "${c.title ?? cid}" (${c.tool}) is missing required field "${arg}".`,
-                        howToFix: `Add a form field named "${arg}" or pass it in \`fixedInput\`.`,
-                      });
-                    }
-                  }
-                }
-              }
-            }
-
-            // Probe read-only sources on pages that don't require unresolved page params.
-            for (const [pid, page] of Object.entries(doc.pages).slice(0, 8) as [PageId, (typeof doc.pages)[PageId]][]) {
-              const hasRequiredParams = Object.values(page.params ?? {}).some((p) => p.required);
-              if (hasRequiredParams) continue;
-              const pageRes = await loadReadOnlyPageData(doc, pid, summary.slotBindings, deps.mcpClients, {
-                pageSizeCap: 5,
-                signal: ctx.signal,
-                allowServer: allow,
+            if (iss.severity === "warning") {
+              warnings.push(iss.message);
+            } else {
+              issues.push({
+                severity: iss.severity,
+                code: iss.code,
+                path: iss.path,
+                message: iss.message,
+                howToFix: fixHintForIssue(iss),
               });
-              warnings.push(...pageRes.warnings);
-              for (const [qid, st] of Object.entries(pageRes.sources)) {
-                if (st.status === "error") {
-                  issues.push({
-                    severity: "blocker",
-                    code: st.errorKind ?? "broken",
-                    path: `queries.${qid}`,
-                    message: `Live check failed for ${qid}: ${st.errorMessage ?? "source error"}`,
-                    howToFix: st.errorKind === "changed"
-                      ? "Call `helm_app_connections` to see the updated fields/tools and fix this query with `helm_app_change`."
-                      : st.errorKind === "not_allowed"
-                        ? "Remove or replace this restricted tool with a read-only source the user can access."
-                        : "Check the connection, query arguments, or filters and re-run `helm_app_check`.",
-                  });
-                }
-              }
             }
-          } else {
-            throw err;
           }
         }
       }
