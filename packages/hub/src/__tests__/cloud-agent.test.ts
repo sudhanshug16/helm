@@ -178,7 +178,7 @@ test("the public browser is pinned, unprivileged, limited and has no folders, po
   const options = optionsOf(podman, BROWSER);
   expect(BROWSER_IMAGE).toMatch(/@sha256:[0-9a-f]{64}$/);
   expect(options).toEndWith(BROWSER_IMAGE); // As its image starts it: with an option that it refuses, like --page-memory-mb, it never comes up.
-  for (const option of ["--user 65534:65534", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--memory 1g", "--pids-limit 256", "--oom-score-adj 900"]) expect(options).toContain(option);
+  for (const option of ["--user 65534:65534", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--memory 1g", "--pids-limit 256"]) expect(options).toContain(option);
   expect(options).not.toMatch(/ -v | -p |--publish|--volume|--cap-add|--allow-private-networks/);
   const { env } = podman.containers.get(BROWSER)!;
   const token = env.match(/^BLOOD_BROWSER_TOKEN=([0-9a-f]{64})\n$/)![1]!;

@@ -76,6 +76,10 @@ apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates catatonit curl nf
 # Ubuntu's own would start every container with the machine, also one that was stopped. The agent does it, and needs no socket.
 systemctl disable -q --now podman.socket podman.service podman-restart.service podman-auto-update.timer podman-auto-update.service
 
+# This one throws away everybody's rules when it starts or stops, so also those that keep pods away from this machine.
+if systemctl is-enabled -q nftables.service 2>/dev/null; then fail "Turn off nftables.service and have your own rules in ufw: it would remove the pods' firewall."; fi
+systemctl mask -q nftables.service
+
 step "The pods' disk, $ROOT"
 mkdir -p "$ROOT"
 if ! findmnt --fstab "$ROOT" >/dev/null; then
@@ -142,9 +146,7 @@ NFT
 cat > /etc/systemd/system/helm-pods-firewall.service <<'UNIT'
 [Unit]
 Description=Keeps Helm's Cloud Pods away from this machine and its private networks
-After=nftables.service ufw.service
-# Ubuntu's own rules throw away all others when they are loaded.
-PartOf=nftables.service
+After=ufw.service
 
 [Service]
 Type=oneshot

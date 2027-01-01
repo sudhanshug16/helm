@@ -297,7 +297,6 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     options: [
       ...everyContainer(rec, firstUserOf(rec.number).browser, BROWSER_MEMORY), "--ip", browserAddress(rec),
       "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--security-opt", "no-new-privileges", "--cpus", "1", "--pids-limit", "256",
-      "--oom-score-adj", "900", // When the machine is full, these go first: helmd opens the page in Chromium instead.
     ],
     env: { BLOOD_BROWSER_TOKEN: rec.browserToken },
     envFile: join(envDir, "browser.env"),
