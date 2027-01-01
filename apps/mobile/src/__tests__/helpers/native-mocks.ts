@@ -101,10 +101,13 @@ mock.module("expo-audio", () => ({
 mock.module("expo-file-system", () => ({ File: class {}, Directory: class {}, Paths: {} }));
 mock.module("expo-file-system/legacy", () => ({ FileSystemUploadType: { BINARY_CONTENT: 0, MULTIPART: 1 }, uploadAsync: async () => ({ status: 500, body: "" }) }));
 mock.module("expo-document-picker", () => ({ getDocumentAsync: async () => ({ canceled: true, assets: null }) }));
+/** Where the phone's databases are. Without a folder each one is new and in memory. */
+export const databases: { dir?: string } = {};
 mock.module("expo-sqlite", () => ({
-  openDatabaseSync: () => {
-    const db = openSql();
-    return { execSync: db.exec, runSync: db.run, getAllSync: db.all, withTransactionSync: db.tx };
+  defaultDatabaseDirectory: { toString: () => databases.dir },
+  openDatabaseSync: (name: string) => {
+    const db = openSql(databases.dir && `${databases.dir}/${name}`);
+    return { execSync: db.exec, runSync: db.run, getAllSync: db.all, withTransactionSync: db.tx, closeSync: db.close };
   },
 }));
 

@@ -11,6 +11,8 @@ export interface Sql {
   run(sql: string, params: readonly Value[]): void;
   all<T>(sql: string, params?: readonly Value[]): T[];
   tx(task: () => void): void;
+  /** Sets the file aside, damaged as it is, and opens a new one in its place. */
+  startOver?(): Sql;
 }
 
 /** Drops every write. */
@@ -31,6 +33,7 @@ CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, json TEXT NOT NULL);
 const KEEP_DAYS = 60;
 /** Messages an open chat shows before the pod answers. */
 const SHOWN = 100;
+const LAST_RUN = "SELECT json FROM runs WHERE thread_id = ?";
 
 /** One page of `threads.changes`, or the same rows from live events. */
 export interface ChatRows {
@@ -42,24 +45,30 @@ export interface ChatRows {
 export interface Ahead { cursor: SyncCursor; since: number }
 
 const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
-const isDamage = (error: unknown) => /malformed|not a database/i.test(reason(error));
+/** Also a row that is no JSON any more: damage that SQLite did not notice. */
+export const isDamage = (error: unknown) => error instanceof SyntaxError || /malformed|not a database/i.test(reason(error));
 
 /**
  * Chats on the phone's disk: threads, messages, the last run of each thread, how far they are synced, and unsent messages.
  *
  * Any page of the file can be damaged, and much of it is read while the app starts, which must not fail for it. So a read
- * that fails is not an error here: from then on this is a store that keeps nothing. Unsent messages are kept as long as
- * their own table can be used.
+ * that fails is not an error here. A new file takes the place of a damaged one, with the unsent messages that can still be
+ * read; the chats come again from the pods. Where that is not possible, or the phone is full, this is from then on a store
+ * that keeps nothing, except unsent messages as long as their own table can be used.
  */
 export class ChatStore {
-  private readonly sql: { chats: Sql; unsent: Sql };
+  private sql: { chats: Sql; unsent: Sql };
+  /** A new file took the place of a damaged one, so every chat is gone from here. That happens once at most: then it is the disk. */
+  replaced = false;
+  /** Unsent messages from the damaged file that the new one could not take. */
+  private rescued: OutboxEntry[] = [];
 
-  constructor(sql: Sql = NO_SQL, now = Date.now()) {
-    this.sql = { chats: sql, unsent: sql };
+  constructor(private readonly file: Sql = NO_SQL, now = Date.now()) {
+    this.sql = { chats: file, unsent: file };
     try {
-      sql.exec(SCHEMA);
-      sql.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
-      sql.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
+      file.exec(SCHEMA);
+      file.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
+      file.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
     } catch (error) {
       // Damaged, or the phone is full.
       this.giveUp("chats", error);
@@ -72,26 +81,49 @@ export class ChatStore {
   }
 
   private giveUp(part: "chats" | "unsent", error: unknown) {
+    if (isDamage(error) && this.file.startOver && !this.replaced) return this.startOver(error);
     console.warn(`Helm ${part === "chats" ? "chats" : "unsent messages"} are not kept on this phone:`, reason(error));
     this.sql[part] = NO_SQL;
+  }
+
+  private startOver(damage: unknown) {
+    console.warn("Helm's chats on this phone were damaged and are downloaded again:", reason(damage));
+    this.replaced = true;
+    const unsent = readableUnsent(this.file);
+    try {
+      const sql = this.file.startOver!();
+      sql.exec(SCHEMA);
+      sql.tx(() => unsent.forEach((entry) => putUnsent(sql, entry)));
+      this.sql = { chats: sql, unsent: sql };
+    } catch (error) {
+      this.rescued = unsent;
+      this.giveUp("chats", error);
+      this.giveUp("unsent", error);
+    }
   }
 
   private read<T>(sql: string, params: readonly Value[] = [], part: "chats" | "unsent" = "chats"): T[] {
     try {
       return this.sql[part].all<{ json: string }>(sql, params).map((row) => JSON.parse(row.json) as T);
     } catch (error) {
+      const { replaced } = this;
       this.giveUp(part, error);
-      return [];
+      return this.replaced === replaced ? [] : this.read(sql, params, part);
     }
   }
 
-  /** Throws when the phone is full, say, but not for a damaged file: trying again would not help. */
+  /**
+   * Throws when the phone is full, say, but not for a damaged file: trying again would not help. What was to be written
+   * about chats is then lost with them, because a new file must not claim to have what came before it.
+   */
   private write(task: (sql: Sql) => void, part: "chats" | "unsent" = "chats"): void {
     try {
       task(this.sql[part]);
     } catch (error) {
       if (!isDamage(error)) throw error;
+      const { replaced } = this;
       this.giveUp(part, error);
+      if (part === "unsent" && this.replaced !== replaced) this.write(task, part);
     }
   }
 
@@ -138,7 +170,8 @@ export class ChatStore {
           [message.id, message.threadId, message.createdAt, JSON.stringify(kept)]);
       }
       for (const run of rows.runs ?? []) {
-        if (isLastRun(this.run(run.threadId), run)) {
+        const known = sql.all<{ json: string }>(LAST_RUN, [run.threadId])[0];
+        if (isLastRun(known && JSON.parse(known.json) as AgentRun, run)) {
           sql.run("INSERT OR REPLACE INTO runs (thread_id, json) VALUES (?, ?)", [run.threadId, JSON.stringify(run)]);
         }
       }
@@ -147,10 +180,19 @@ export class ChatStore {
     }));
   }
 
-  /** Stores the newest page of a chat. From then on changes keep its history without gaps. */
-  savePage(threadId: ThreadId, messages: readonly ThreadMessage[]): void {
-    this.save({ messages });
-    this.write((sql) => sql.run("UPDATE threads SET paged = 1 WHERE id = ?", [threadId]));
+  /**
+   * Stores the newest page of a chat. From then on changes keep its history without gaps. False when there is no room for
+   * it: the chat can be shown all the same.
+   */
+  savePage(threadId: ThreadId, messages: readonly ThreadMessage[]): boolean {
+    try {
+      this.save({ messages });
+      this.write((sql) => sql.run("UPDATE threads SET paged = 1 WHERE id = ?", [threadId]));
+      return true;
+    } catch (error) {
+      console.warn("Helm could not keep a chat on this phone:", reason(error));
+      return false;
+    }
   }
 
   /** Newest first, like `threads.list`. */
@@ -168,7 +210,7 @@ export class ChatStore {
   }
 
   run(threadId: string): AgentRun | undefined {
-    return this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ?", [threadId])[0];
+    return this.read<AgentRun>(LAST_RUN, [threadId])[0];
   }
 
   runs(): AgentRun[] {
@@ -191,16 +233,40 @@ export class ChatStore {
   /* Unsent messages (see `ChatOutbox`), oldest first. */
 
   outbox(): OutboxEntry[] {
-    return this.read<OutboxEntry>("SELECT json FROM outbox ORDER BY id", [], "unsent");
+    const kept = this.read<OutboxEntry>("SELECT json FROM outbox ORDER BY id", [], "unsent");
+    return this.rescued.length ? this.rescued : kept;
   }
 
   putOutbox(entry: OutboxEntry): void {
-    this.write((sql) => sql.run("INSERT OR REPLACE INTO outbox (id, json) VALUES (?, ?)", [entry.id, JSON.stringify(entry)]), "unsent");
+    this.write((sql) => putUnsent(sql, entry), "unsent");
   }
 
   removeOutbox(id: string): void {
     this.write((sql) => sql.run("DELETE FROM outbox WHERE id = ?", [id]), "unsent");
   }
+}
+
+function putUnsent(sql: Sql, entry: OutboxEntry) {
+  sql.run("INSERT OR REPLACE INTO outbox (id, json) VALUES (?, ?)", [entry.id, JSON.stringify(entry)]);
+}
+
+/** The unsent messages in a damaged file, except those on the damaged pages: it is read from both ends, up to these. */
+function readableUnsent(sql: Sql): OutboxEntry[] {
+  const found = new Map<string, OutboxEntry>();
+  for (const [after, order, start] of [[">", "ASC", -1], ["<", "DESC", Number.MAX_SAFE_INTEGER]] as const) {
+    try {
+      for (let at: number = start; ;) {
+        const row = sql.all<{ at: number; json: string }>(`SELECT rowid AS at, json FROM outbox NOT INDEXED WHERE rowid ${after} ? ORDER BY rowid ${order} LIMIT 1`, [at])[0];
+        if (!row) break;
+        at = row.at;
+        try {
+          const entry = JSON.parse(row.json) as OutboxEntry;
+          found.set(entry.id, entry);
+        } catch { /* this row only */ }
+      }
+    } catch { /* the damage begins here */ }
+  }
+  return [...found.values()].sort((a, b) => a.id < b.id ? -1 : 1);
 }
 
 function setMeta(sql: Sql, key: "cursor" | "ahead", value: SyncCursor | Ahead) {
