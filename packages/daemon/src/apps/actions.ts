@@ -516,8 +516,8 @@ export async function runAppAction(
   deps: ActionsRuntimeDeps,
   signal?: AbortSignal,
 ): Promise<AppsActionResult> {
-  // 0. Check ledger & in-flight deduplication FIRST (unless dryRun) so double clicks,
-  // lost answers, and post-restart retries NEVER send an action twice!
+  // 0. Check ledger & in-flight deduplication SYNCHRONOUSLY before any `await` (unless dryRun)
+  // so two concurrent double-clicks on the same tick NEVER send an action twice!
   if (!input.dryRun) {
     const inFlight = deps.ledger.getInFlightPromise(input.requestId);
     if (inFlight) {
@@ -563,6 +563,21 @@ export async function runAppAction(
       };
     }
   }
+
+  const runPromise = runAppActionInner(doc, slotBindings, input, deps, signal);
+  if (!input.dryRun) {
+    deps.ledger.setInFlightPromise(input.requestId, runPromise);
+  }
+  return await runPromise;
+}
+
+async function runAppActionInner(
+  doc: AppDoc,
+  slotBindings: Readonly<Record<string, string>>,
+  input: AppsActionInput,
+  deps: ActionsRuntimeDeps,
+  signal?: AbortSignal,
+): Promise<AppsActionResult> {
 
   // 1. Resolve the action from the AppDoc (never trust client-supplied tool names)
   const resolved = resolveActionTarget(doc, input);
@@ -685,126 +700,121 @@ export async function runAppAction(
     };
   }
 
-  // 6. Execute ONCE, guarded by persistent ledger + in-flight promise map.
-  const executePromise = (async (): Promise<AppsActionResult> => {
-    const sendArgs: Record<string, unknown> = { ...spec.args };
-    const schemaProps =
-      toolDef.inputSchema && typeof toolDef.inputSchema.properties === "object" && toolDef.inputSchema.properties
-        ? (toolDef.inputSchema.properties as Record<string, unknown>)
-        : {};
-    if ("idempotency_key" in schemaProps && sendArgs.idempotency_key === undefined) {
-      sendArgs.idempotency_key = input.requestId;
-    } else if ("idempotencyKey" in schemaProps && sendArgs.idempotencyKey === undefined) {
-      sendArgs.idempotencyKey = input.requestId;
-    }
+  // 6. Execute ONCE, guarded by persistent ledger.
+  const sendArgs: Record<string, unknown> = { ...spec.args };
+  const schemaProps =
+    toolDef.inputSchema && typeof toolDef.inputSchema.properties === "object" && toolDef.inputSchema.properties
+      ? (toolDef.inputSchema.properties as Record<string, unknown>)
+      : {};
+  if ("idempotency_key" in schemaProps && sendArgs.idempotency_key === undefined) {
+    sendArgs.idempotency_key = input.requestId;
+  } else if ("idempotencyKey" in schemaProps && sendArgs.idempotencyKey === undefined) {
+    sendArgs.idempotencyKey = input.requestId;
+  }
 
-    // Persist `in_flight` BEFORE sending to the server!
-    deps.ledger.markInFlight({
-      requestId: input.requestId,
-      appId: doc.id,
-      actionKey: input.actionKey,
-      connection: connLabel,
-      tool: toolDef.name,
-      args: spec.args,
-      undoable: isUndoable,
+  // Persist `in_flight` BEFORE sending to the server!
+  deps.ledger.markInFlight({
+    requestId: input.requestId,
+    appId: doc.id,
+    actionKey: input.actionKey,
+    connection: connLabel,
+    tool: toolDef.name,
+    args: spec.args,
+    undoable: isUndoable,
+  });
+
+  const userId = deps.identity?.userId();
+  const deviceId = deps.identity?.deviceId();
+  const runId = ulid();
+  const trace = {
+    appId: doc.id,
+    actionKey: input.actionKey,
+    requestId: input.requestId,
+    runId,
+    revision: doc.revision,
+    ...(userId ? { userId } : {}),
+    ...(deviceId ? { deviceId } : {}),
+  };
+
+  let rawResult: McpCallResult;
+  try {
+    rawResult = await deps.mcp.callTool(connId, toolDef.name, sendArgs, {
+      meta: {
+        idempotencyKey: input.requestId,
+        budget: { maxRows: Math.max(1, spec.selectionCount), timeoutMs: ACTION_TIMEOUT_MS, remainingCalls: 1 },
+        trace,
+        [HELM_MCP_META_KEY]: { ...trace, remainingCalls: 1 },
+      },
+      timeoutMs: ACTION_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
     });
-
-    const userId = deps.identity?.userId();
-    const deviceId = deps.identity?.deviceId();
-    const runId = ulid();
-    const trace = {
-      appId: doc.id,
-      actionKey: input.actionKey,
-      requestId: input.requestId,
-      runId,
-      revision: doc.revision,
-      ...(userId ? { userId } : {}),
-      ...(deviceId ? { deviceId } : {}),
-    };
-
-    let rawResult: McpCallResult;
-    try {
-      rawResult = await deps.mcp.callTool(connId, toolDef.name, sendArgs, {
-        meta: {
-          idempotencyKey: input.requestId,
-          budget: { maxRows: Math.max(1, spec.selectionCount), timeoutMs: ACTION_TIMEOUT_MS, remainingCalls: 1 },
-          trace,
-          [HELM_MCP_META_KEY]: { ...trace, remainingCalls: 1 },
-        },
-        timeoutMs: ACTION_TIMEOUT_MS,
-        ...(signal ? { signal } : {}),
-      });
-    } catch {
-      // Reply lost / connection dropped / timed out AFTER sending -> UNCERTAIN! Never silently repeat!
-      const uncertainMsg =
-        `We don't know whether "${spec.label}" worked because the connection dropped before ${connLabel} replied. Check the record before trying again.`;
-      deps.ledger.update(input.requestId, {
-        status: "uncertain",
-        message: uncertainMsg,
-      });
-      return {
-        ok: false,
-        status: "uncertain",
-        requestId: input.requestId,
-        summary,
-        message: uncertainMsg,
-        ...(spec.after?.goTo ? { goTo: spec.after.goTo } : {}),
-      };
-    }
-
-    const decoded = decodeMcpResult(rawResult);
-    if (rawResult.isError) {
-      const structured = extractStructuredError(decoded);
-      const classified = classifyMcpFailure(connLabel, structured.message ?? "Action failed", { structured });
-      const msg =
-        classified.kind === "not_allowed"
-          ? `You don't have permission to do this in ${connLabel}. Ask your admin if you need access.`
-          : structured.message ?? classified.message;
-      deps.ledger.update(input.requestId, {
-        status: "error",
-        message: msg,
-        ...(structured.fields ? { fieldErrors: structured.fields } : {}),
-      });
-      return {
-        ok: false,
-        status: "error",
-        requestId: input.requestId,
-        summary,
-        message: msg,
-        ...(structured.fields ? { fieldErrors: structured.fields } : {}),
-      };
-    }
-
-    const body = decoded && typeof decoded === "object" && !Array.isArray(decoded) ? (decoded as Record<string, unknown>) : undefined;
-    const serverMessage = typeof body?.message === "string" ? body.message.slice(0, 400) : undefined;
-    const doneMessage = spec.after?.say ?? serverMessage ?? `${spec.label} done.`;
-    const safeResult = boundedJson(decoded);
-
+  } catch {
+    // Reply lost / connection dropped / timed out AFTER sending -> UNCERTAIN! Never silently repeat!
+    const uncertainMsg =
+      `We don't know whether "${spec.label}" worked because the connection dropped before ${connLabel} replied. Check the record before trying again.`;
     deps.ledger.update(input.requestId, {
-      status: "done",
-      message: doneMessage,
-      ...(safeResult !== undefined ? { result: safeResult } : {}),
+      status: "uncertain",
+      message: uncertainMsg,
     });
-
-    // Invalidate kept answers so refreshed views reflect the write.
-    if (Array.isArray(spec.after?.refresh)) {
-      deps.answerCache.invalidateApp(doc.id, spec.after.refresh);
-    } else if (spec.after?.refresh !== false) {
-      deps.answerCache.invalidateApp(doc.id);
-    }
-
     return {
-      ok: true,
-      status: "done",
+      ok: false,
+      status: "uncertain",
       requestId: input.requestId,
       summary,
-      message: doneMessage,
-      ...(spec.after?.refresh !== undefined ? { refresh: spec.after.refresh } : { refresh: true }),
+      message: uncertainMsg,
       ...(spec.after?.goTo ? { goTo: spec.after.goTo } : {}),
-      ...(safeResult !== undefined ? { result: safeResult } : {}),
     };
-  })();
+  }
 
-  deps.ledger.setInFlightPromise(input.requestId, executePromise);
-  return await executePromise;
+  const decoded = decodeMcpResult(rawResult);
+  if (rawResult.isError) {
+    const structured = extractStructuredError(decoded);
+    const classified = classifyMcpFailure(connLabel, structured.message ?? "Action failed", { structured });
+    const msg =
+      classified.kind === "not_allowed"
+        ? `You don't have permission to do this in ${connLabel}. Ask your admin if you need access.`
+        : structured.message ?? classified.message;
+    deps.ledger.update(input.requestId, {
+      status: "error",
+      message: msg,
+      ...(structured.fields ? { fieldErrors: structured.fields } : {}),
+    });
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      summary,
+      message: msg,
+      ...(structured.fields ? { fieldErrors: structured.fields } : {}),
+    };
+  }
+
+  const body = decoded && typeof decoded === "object" && !Array.isArray(decoded) ? (decoded as Record<string, unknown>) : undefined;
+  const serverMessage = typeof body?.message === "string" ? body.message.slice(0, 400) : undefined;
+  const doneMessage = spec.after?.say ?? serverMessage ?? `${spec.label} done.`;
+  const safeResult = boundedJson(decoded);
+
+  deps.ledger.update(input.requestId, {
+    status: "done",
+    message: doneMessage,
+    ...(safeResult !== undefined ? { result: safeResult } : {}),
+  });
+
+  // Invalidate kept answers so refreshed views reflect the write.
+  if (Array.isArray(spec.after?.refresh)) {
+    deps.answerCache.invalidateApp(doc.id, spec.after.refresh);
+  } else if (spec.after?.refresh !== false) {
+    deps.answerCache.invalidateApp(doc.id);
+  }
+
+  return {
+    ok: true,
+    status: "done",
+    requestId: input.requestId,
+    summary,
+    message: doneMessage,
+    ...(spec.after?.refresh !== undefined ? { refresh: spec.after.refresh } : { refresh: true }),
+    ...(spec.after?.goTo ? { goTo: spec.after.goTo } : {}),
+    ...(safeResult !== undefined ? { result: safeResult } : {}),
+  };
 }

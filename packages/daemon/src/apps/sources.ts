@@ -1505,11 +1505,20 @@ export async function runAppPage(
     let scanned: number | undefined;
     let hasMore: boolean | undefined;
 
+    const querySearch =
+      typeof input.filters?.[`search:${qid}`] === "string" && String(input.filters[`search:${qid}`]).trim()
+        ? String(input.filters[`search:${qid}`]).trim()
+        : undefined;
+    const anyServerSearchOnPage = Object.values(doc.queries).some(
+      (other) => other.pageId === input.pageId && other.kind === "tool" && Boolean(other.search),
+    );
+    const inMemorySearch = querySearch ?? (!q.search && !anyServerSearchOnPage ? flatSearch : undefined);
+
     if (Array.isArray(picked)) {
       const rawRows = picked.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
       if (!serverPaged) {
         const sliced = applyInMemorySearchSortPage(rawRows, {
-          search: !q.search ? flatSearch : undefined,
+          search: inMemorySearch,
           sort: !q.sort ? reqPaging?.sort : undefined,
           page: pageNum,
           pageSize,
@@ -1527,7 +1536,7 @@ export async function runAppPage(
         const rawRows = list.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
         if (!serverPaged && typeof obj.hasMore !== "boolean" && typeof obj.total !== "number") {
           const sliced = applyInMemorySearchSortPage(rawRows, {
-            search: !q.search ? flatSearch : undefined,
+            search: inMemorySearch,
             sort: !q.sort ? reqPaging?.sort : undefined,
             page: pageNum,
             pageSize,
