@@ -35,7 +35,8 @@ export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hu
   try {
     const address = await text($`sudo podman inspect -f ${"{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"} ${other.name}`);
     const port = (await text($`sudo podman port ${other.name} 4242/tcp`)).split(":").at(-1);
-    const bridge = await text($`sudo podman network inspect -f ${"{{.NetworkInterface}}"} ${pod.name}-net`);
+    const network = await text($`sudo podman inspect -f ${"{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}"} ${pod.name}`);
+    const bridge = await text($`sudo podman network inspect -f ${"{{.NetworkInterface}}"} ${network}`);
     const gateway = await text($`sudo podman inspect -f ${"{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}"} ${pod.name}`);
     const local = (await text($`ip -6 -o addr show dev ${bridge} scope link`)).match(/inet6 (\S+)\//)?.[1];
     check("the other pod, the machine's service and its neighbour answer the machine itself",

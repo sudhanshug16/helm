@@ -123,7 +123,7 @@ async function main(): Promise<void> {
   const { HostConfig, Config, Mounts, NetworkSettings } = await inspect(browser);
   check("the public browser is unprivileged and alone",
     HostConfig.ReadonlyRootfs && Config.User === "65534:65534" && !Mounts.filter(({ Type }: { Type: string }) => Type !== "tmpfs").length && !Object.keys(HostConfig.PortBindings ?? {}).length && HostConfig.Memory === 1024 ** 3
-      && Object.keys(NetworkSettings.Networks).join() === `${pod}-net`, { HostConfig, Mounts });
+      && Object.keys(NetworkSettings.Networks).join() === Object.keys((await inspect(pod)).NetworkSettings.Networks).join(), { HostConfig, Mounts });
 
   // The page is helmd's own, which the public browser must not reach. So this also is Chromium opened by helmd.
   const opened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });

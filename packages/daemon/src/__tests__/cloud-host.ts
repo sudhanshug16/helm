@@ -33,7 +33,7 @@ export function startCloudHost(root: string, cleanups: (() => Promise<void>)[]) 
     region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {}, basePort, maxPods: 9,
     diskSpace: () => ({ free: 900e9, total: 1000e9 }),
     podman: async (args) => {
-      const isPod = /^helm-pod-(?!.*-(browser|net)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
+      const isPod = /^helm-pod-(?!.*-(browser|net\d+)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
       if (isPod && args[0] === "stop") {
         await pod?.stop();
         pod = undefined;

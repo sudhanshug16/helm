@@ -186,8 +186,8 @@ test("the public browser is pinned, unprivileged, limited and has no folders, po
   expect(podman.containers.get(POD)!.env).toContain(`HELM_PUBLIC_BROWSER_URL=ws://public-browser:9222\nHELM_PUBLIC_BROWSER_TOKEN=${token}\n`);
   expect(optionsOf(podman, POD)).toContain(`--add-host public-browser:${options.match(/--ip (\S+)/)![1]} `);
   // Nobody else's pod is on their network.
-  expect([...podman.networks]).toEqual([`${POD}-net`]);
-  for (const name of [POD, BROWSER]) expect(optionsOf(podman, name)).toContain(`--network ${POD}-net`);
+  expect([...podman.networks]).toEqual([`${POD}-net0`]);
+  for (const name of [POD, BROWSER]) expect(optionsOf(podman, name)).toContain(`--network ${POD}-net0`);
 });
 
 test("a pod still works when its public browser can't be started", async () => {

@@ -270,7 +270,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   /* ------------------------------ containers ------------------------------ */
 
-  const networkOf = (containerName: string) => `${containerName}-net`;
+  const networkOf = (rec: PodRecord) => `${rec.containerName}-net${rec.number}`; // Its addresses come from the number too.
   const browserOf = (containerName: string) => `${containerName}-browser`;
   const dirNameOf = (userId: string) => userId.replace(/[^a-zA-Z0-9_-]/g, "_");
   const portOf = (rec: PodRecord) => basePort + rec.number;
@@ -288,7 +288,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     "--memory", memory, "--memory-swap", memory,
     // The machine drops a pod's IPv6 too (setup-host.sh). Without it here nothing in the pod tries it first.
     "--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv6.conf.default.disable_ipv6=1",
-    "--network", networkOf(rec.containerName), ...dns,
+    "--network", networkOf(rec), ...dns,
   ];
 
   const browserSpec = (rec: PodRecord, envDir: string): ContainerSpec => ({
@@ -314,6 +314,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       ...everyContainer(rec, firstUserOf(rec.number).pod, memoryLimit), "--ip", podAddress(rec), "--add-host", `public-browser:${browserAddress(rec)}`, ...hubHost(rec),
       ...ROOT_MAY.flatMap((capability) => ["--cap-add", capability]), "--security-opt", `seccomp=${seccompFile}`,
       "--label", `helm.seccomp=${sha256Hex(POD_SECCOMP)}`, // The path stays the same when the file changes.
+      "--label", `helm.disk=${diskLimit}`, // `prepare` sets it, so another one needs a new container too.
       "--init", "--cpus", cpuLimit, "--pids-limit", POD_MAX_PROCESSES,
       "--storage-opt", `size=${systemDiskLimit}`, "--storage-opt", "inodes=2000000",
       "-p", `127.0.0.1:${portOf(rec)}:4242`, "-v", `${dataDir}:/data`, "-v", `${workspaceDir}:/workspace`,
@@ -409,7 +410,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
     rec.stopped = false;
     persist();
-    await containers.ensureNetwork(networkOf(rec.containerName), `${addressOf(rec, 0)}/29`);
+    await containers.ensureNetwork(networkOf(rec), `${addressOf(rec, 0)}/29`);
     try {
       await containers.ensure(browserSpec(rec, envDir), mayReplace);
     } catch (err) {
@@ -577,10 +578,11 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     try {
       await inTurn(userId, async () => {
         awake.delete(userId);
-        const name = pods.get(userId)?.containerName ?? containerNameForUser(userId);
+        const rec = pods.get(userId);
+        const name = rec?.containerName ?? containerNameForUser(userId);
         await containers.remove(name);
         await containers.remove(browserOf(name));
-        await containers.removeNetwork(networkOf(name));
+        if (rec) await containers.removeNetwork(networkOf(rec));
         if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, dirNameOf(userId)), { recursive: true, force: true });
         pods.delete(userId);
         persist();
