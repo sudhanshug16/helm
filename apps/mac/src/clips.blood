@@ -963,9 +963,7 @@ pub fn menu_recording(app: helm.App) -> Vec<helm.Item> {
 
 pub fn menu(app: helm.App) -> Vec<helm.Item> {
     let out: Vec<helm.Item> = []
-    if std.os.target() is .Linux {
-        out.push(helm.Item.read("Screen recording isn’t on Linux yet"))
-    } else if !is_on(app) {
+    if !is_on(app) {
         out.push(helm.Item { key: "2", shift: true, ..helm.Item.press("clips", "record", "Record a Clip…") })
     }
     let n = app.clips.unsent

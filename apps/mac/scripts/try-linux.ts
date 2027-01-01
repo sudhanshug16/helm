@@ -265,7 +265,7 @@ async function runSuite() {
       throw new Error(`Unexpected StatusNotifierItem GetAll:\n${sniProps}`);
     }
     const layout1 = dbusSend(sessionBus.address, ["--dest=dev.helm.desktop.Tray", "/MenuBar", "com.canonical.dbusmenu.GetLayout", "int32:0", "int32:-1", "array:string:"]);
-    if (!layout1.includes("Helm 0.2.0 is running") || !layout1.includes("Screen recording isn’t on Linux yet") || !layout1.includes("Check for Updates…")) {
+    if (!layout1.includes("Helm 0.2.0 is running") || !layout1.includes("Record a Clip…") || !layout1.includes("Check for Updates…")) {
       throw new Error(`Unexpected initial dbusmenu layout:\n${layout1}`);
     }
     console.log("PASS 1/5: start, bundled helmd, StatusNotifierItem + dbusmenu layout");

@@ -173,8 +173,9 @@ static bool is_handover_url(const char *arg) {
            strncmp(arg, "https://", 8) == 0;
 }
 
-static bool read_startup_args(char *url_out, size_t url_cap, bool *quiet_out) {
+static bool read_startup_args(char *url_out, size_t url_cap, char *trig_out, size_t trig_cap, bool *quiet_out) {
     if (url_out && url_cap) url_out[0] = '\0';
+    if (trig_out && trig_cap) trig_out[0] = '\0';
     if (quiet_out) *quiet_out = false;
     int fd = open("/proc/self/cmdline", O_RDONLY);
     if (fd < 0) return false;
@@ -183,14 +184,22 @@ static bool read_startup_args(char *url_out, size_t url_cap, bool *quiet_out) {
     close(fd);
     if (n <= 0) return false;
     buf[n] = '\0';
-    bool first = true;
+    bool first = true, next_trig = false;
     size_t i = 0;
     while (i < (size_t)n) {
         const char *arg = buf + i;
         size_t len = strlen(arg);
         if (!first) {
-            if (strcmp(arg, "--helm-quiet") == 0 && quiet_out) *quiet_out = true;
-            else if (url_out && url_out[0] == '\0' && is_handover_url(arg)) {
+            if (next_trig) {
+                if (trig_out && trig_cap) snprintf(trig_out, trig_cap, "%s", arg);
+                next_trig = false;
+            } else if (strcmp(arg, "--trigger") == 0) {
+                next_trig = true;
+            } else if (strncmp(arg, "--trigger=", 10) == 0) {
+                if (trig_out && trig_cap) snprintf(trig_out, trig_cap, "%s", arg + 10);
+            } else if (strcmp(arg, "--helm-quiet") == 0 && quiet_out) {
+                *quiet_out = true;
+            } else if (url_out && url_out[0] == '\0' && is_handover_url(arg)) {
                 snprintf(url_out, url_cap, "%s", arg);
             }
         }
@@ -225,10 +234,10 @@ void HelmLinuxWake(void) {
 }
 
 static void handover_to_existing(const char *sock_path) {
-    char url[8192] = "";
+    char url[8192] = "", trig[128] = "";
     bool quiet = false;
-    read_startup_args(url, sizeof(url), &quiet);
-    if (quiet && url[0] == '\0') return;
+    read_startup_args(url, sizeof(url), trig, sizeof(trig), &quiet);
+    if (quiet && url[0] == '\0' && trig[0] == '\0') return;
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
@@ -247,8 +256,9 @@ static void handover_to_existing(const char *sock_path) {
     if (!connected) { close(fd); return; }
 
     char msg[8256];
-    int mlen = url[0] ? snprintf(msg, sizeof(msg), "link\n%s\n", url)
-                      : snprintf(msg, sizeof(msg), "reopened\n");
+    int mlen = trig[0] ? snprintf(msg, sizeof(msg), "trigger\n%s\n", trig)
+             : url[0]  ? snprintf(msg, sizeof(msg), "link\n%s\n", url)
+                       : snprintf(msg, sizeof(msg), "reopened\n");
     if (mlen > 0) {
         ssize_t _w = write(fd, msg, (size_t)mlen);
         (void)_w;
@@ -302,7 +312,12 @@ static void handle_instance_connections(void) {
             }
         }
         buf[got] = '\0';
-        if (strncmp(buf, "link\n", 5) == 0) {
+        if (strncmp(buf, "trigger\n", 8) == 0) {
+            char *t = buf + 8;
+            char *nl = strchr(t, '\n');
+            if (nl) *nl = '\0';
+            if (t[0]) HelmLinuxHandleTrigger(t);
+        } else if (strncmp(buf, "link\n", 5) == 0) {
             char *u = buf + 5;
             char *nl = strchr(u, '\n');
             if (nl) *nl = '\0';
@@ -405,13 +420,15 @@ void helm_run(void) {
     HelmLinuxUiInit();
     HelmLinuxTrayStart();
     HelmLinuxNoticesStart(HelmLinuxSessionBus());
+    HelmLinuxHotkeysStart(HelmLinuxSessionBus());
     HelmLinuxPowerStart();
 
-    char start_url[8192] = "";
+    char start_url[8192] = "", start_trig[128] = "";
     bool start_quiet = false;
-    bool has_url = read_startup_args(start_url, sizeof(start_url), &start_quiet);
+    bool has_url = read_startup_args(start_url, sizeof(start_url), start_trig, sizeof(start_trig), &start_quiet);
     HelmLinuxPost("app", "started", has_url ? "link" : "");
     if (has_url) HelmLinuxPost("app", "link", start_url);
+    if (start_trig[0]) HelmLinuxHandleTrigger(start_trig);
 
     if (HelmLinuxUiReady()) {
         HelmLinuxUiRunLoop(wake_pipe[0], sig_fd, inst_sock, HelmLinuxTrayFd(), HelmLinuxPowerFd());

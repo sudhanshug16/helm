@@ -46,6 +46,15 @@ void HelmLinuxPowerPump(void);
 bool HelmLinuxOpenFolderDbus(const char *path, bool reveal_item);
 bool HelmLinuxFindExecutable(const char *name, char *out, size_t cap);
 
+// Global hotkeys & Hyprland IPC (Hotkeys.c)
+void HelmLinuxHotkeysStart(DBusConnection *conn);
+void HelmLinuxHandleTrigger(const char *what);
+bool HelmLinuxHyprIpc(const char *cmd, char *out, size_t cap);
+
+// Audio & screenshots (Dictation.c & Clips.c)
+int64_t HelmLinuxEnumerateMics(char *out, size_t cap, bool clips_format);
+bool    HelmLinuxTakeScreenshot(const char *dst_path, int x, int y, int w, int h);
+
 // GTK4 + gtk4-layer-shell UI runtime (Ui.c)
 typedef void (*HelmUiFn)(void *ctx);
 bool HelmLinuxUiInit(void);
