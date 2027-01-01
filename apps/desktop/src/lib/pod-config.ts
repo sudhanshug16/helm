@@ -1,3 +1,4 @@
+import { NOBODY } from "@helm/protocol";
 import { getDesktopBridge } from "./desktop-bridge";
 import { normalizeDaemonUrl } from "./helm-client";
 
@@ -216,7 +217,7 @@ export function computerName(podId: string, state: PodLabelState): string {
 
 /** Resolve any `podId` to its quiet machine label (`"this machine"` for the local computer, else pod name). */
 export function podMachineLabel(podId: string | undefined, state: PodLabelState): PodMachineLabel | undefined {
-  if (!podId) return undefined;
+  if (!podId || podId === NOBODY) return undefined;
   const rawName = (
     state.pods.find((item) => item.id === podId)?.name
     ?? state.podNames?.[podId]

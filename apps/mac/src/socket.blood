@@ -182,9 +182,9 @@ priv fn is_ready(text: str) -> bool { (std.json.Cursor.new(text).str_or("type", 
 
 /// What helmd sends to everyone who listens, by what `helm.feed` makes of it. Only these: an answer as it is written comes in
 /// hundreds of pieces.
-pub const EVENTS: [str; 12] = [
+pub const EVENTS: [str; 13] = [
     "thread.created", "thread.updated", "message.created", "run.started", "run.updated", "run.finished", "secret_request.created"
-    "secret_request.resolved", "quiet_time.changed", "hub.signed_out", "system.update.status", "system.update.client_command"
+    "secret_request.resolved", "quiet_time.changed", "hub.signed_out", "system.update.status", "system.update.client_command", "trigger.updated"
 ]
 pub fn subscribe(seq: Option<u64>) -> str {
     let topics = std.json.encode(EVENTS.to_vec())

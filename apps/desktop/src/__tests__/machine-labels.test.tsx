@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { nowIso, type AgentRun, type MessageId, type PodId, type PodNode, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { NOBODY, nowIso, type AgentRun, type MessageId, type PodId, type PodNode, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { FailedRunBanner, ThreadMessages } from "../components/ThreadMessages";
 import { podMachineLabel } from "../lib/pod-config";
@@ -89,6 +89,9 @@ describe("podMachineLabel", () => {
     // Thin client with no local pod never mislabels a remote pod as 'this machine'.
     const thinClient = { ...remoteConnected, podConfig: { pods: [] } };
     expect(podMachineLabel(podCloud, thinClient)?.label).toBe("cloud-pod");
+
+    // NOBODY is never a computer.
+    expect(podMachineLabel(NOBODY, state)).toBeUndefined();
   });
 });
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import { runOnOf, type AgentRole, type Attachment, type MessageDelivery, type MessageId, type PodBrowserTab, type PodId, type RunOn, type TaskId, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
+import { runOnOf, type AgentRole, type Attachment, type MessageDelivery, type MessageId, type PodBrowserTab, type RunOn, type TaskId, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop } from "../lib/attachments";
 import { pulseCitationHighlight } from "../lib/citation-highlight";
@@ -88,8 +88,6 @@ export type ChatPaneSendOptions = {
   raw: string;
   /** The message's id: the same when this draft is sent again after a failure. Pass it on to the pod. */
   messageId: MessageId;
-  /** The computer chosen for the chat this message starts. */
-  pinnedPodId?: PodId;
   /** Where the chat this message starts runs (`only`: waits for it; else tries it first). */
   runOn?: RunOn;
 };
@@ -179,7 +177,7 @@ export function ChatPane({
     try {
       const sent = await send(content, {
         ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text, messageId,
-        ...(!threadId && draftRunOn && { pinnedPodId: draftRunOn.podId, runOn: draftRunOn }),
+        ...(!threadId && draftRunOn && { runOn: draftRunOn }),
       });
       clearSendId(draftKey, messageId);
       return sent;

@@ -14,7 +14,8 @@ import { errorText, useHelm, useActiveRuns, usePodNames, useToday } from "../../
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
 import { CiBadge, PRIORITY_TONE, ProjectPill, TASK_STATUS_LABEL, TaskStatusPill } from "../../src/components/TaskPrimitives";
-import { RunOnPickerSheet, ThreadConversation } from "../../src/components/ThreadConversation";
+import { RunOnSheet } from "../../src/components/ComposerSheets";
+import { ThreadConversation } from "../../src/components/ThreadConversation";
 
 const PRIORITIES: TaskPriority[] = ["urgent", "high", "normal", "low"];
 
@@ -405,7 +406,7 @@ export default function TaskDetail() {
         </View>
         <Feedback text={editError} error />
       </ModalSheet>
-      <RunOnPickerSheet visible={runOnSheet} value={currentRunOn} noun="task" onPick={pickTaskRunOn} onClose={() => setRunOnSheet(false)} />
+      <RunOnSheet visible={runOnSheet} value={currentRunOn} noun="task" onPick={pickTaskRunOn} onClose={() => setRunOnSheet(false)} />
     </SafeAreaView>
   );
 }

@@ -83,9 +83,7 @@ export function shownPlace(section: string, state: Shown): HelmPlace | undefined
   switch (section) {
     case "board": return { place: "board", ...(state.taskId && { id: state.taskId }) };
     // The first automation is always selected, so only an App names itself.
-    case "apps": return state.appsMode === "apps" ? { place: "apps", ...item }
-      : state.appsMode === "schedules" ? { place: "apps" }
-      : { place: state.appsMode };
+    case "apps": return state.appsMode === "apps" ? { place: "apps", ...item } : { place: state.appsMode };
     case "clips": return { place: "clips", ...item };
     case "settings": return { place: "settings", ...(state.settingsTab !== "general" && { tab: state.settingsTab }) };
     case "memory": return { place: "memory" };
@@ -105,7 +103,8 @@ function goTo(want: HelmPlace) {
   else if (want.place === "scripted" || want.place === "automations") {
     if (want.id) state.openAutomation(want.id, want.place === "scripted" ? "ui" : "headless");
     else state.setAppsMode(want.place);
-  } else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
+  } else if (want.place === "schedules") state.setAppsMode("schedules");
+  else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
   else if (want.place === "settings") {
     if (want.join) useHelmStore.setState({ hubJoinLink: want.join });
     state.openSettings((want.tab ?? "general") as SettingsTab);
@@ -115,7 +114,7 @@ function goTo(want: HelmPlace) {
 /** Icons by the words of a chat's title, as its tab would have. */
 const PLACE_ICONS: Partial<Record<HelmPlace["place"], [id: string, word: string]>> = {
   "new-chat": ["new", "chat"], board: ["board", "kanban"], settings: ["settings", "settings"], apps: ["apps", "grid"], scripted: ["apps", "grid"],
-  automations: ["automations", "automation"], clips: ["clips", "video"], memory: ["memory", "idea"], chats: ["chats", "timer"],
+  automations: ["automations", "automation"], schedules: ["schedules", "timer"], clips: ["clips", "video"], memory: ["memory", "idea"], chats: ["chats", "timer"],
 };
 
 export function useBrowserTab(target: PopoutTarget) {
@@ -139,18 +138,17 @@ export function useBrowserTab(target: PopoutTarget) {
           const before = shownPlace(section, state);
           last = before ? placeHash(before) : "";
           const want = parsePlaceHash(section, window.location.hash);
-          if (section === "apps" && /^#?schedules(?:=|$)/.test(window.location.hash)) useHelmStore.getState().setAppsMode("schedules");
-          else if (want) goTo(want);
+          if (want) goTo(want);
           // A join link must leave the address, even when the page was on that tab already.
           if (want?.place === "settings" && want.join) last = "";
         }
         const now = useHelmStore.getState(), shown = shownPlace(section, now);
         const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;
-        const label = detail || (section === "apps" && now.appsMode === "schedules" ? "Schedules" : shown?.place === "automations" ? "Automations" : popoutLabel(target));
+        const label = detail || (shown?.place === "schedules" ? "Schedules" : shown?.place === "automations" ? "Automations" : popoutLabel(target));
         name(label, shown?.place ?? "board");
         if (!shown || now.mode !== "live") return;
         // Written only when the page moves by itself: an App or clip from the address takes a moment to open.
-        const hash = section === "apps" && now.appsMode === "schedules" ? "schedules" : placeHash(shown);
+        const hash = placeHash(shown);
         if (hash === last) return;
         last = hash;
         if (window.location.hash !== (hash && `#${hash}`)) window.history.replaceState(null, "", hash ? `#${hash}` : window.location.pathname + window.location.search);

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { isTerminalRunStatus, isToolCallGoing, NOBODY, runningCallsText, runningCommands, toolCallName, toolCallText, waitingMessages, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
+import { isTerminalRunStatus, isToolCallGoing, runningCallsText, runningCommands, toolCallName, toolCallText, waitingMessages, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
@@ -103,7 +103,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
   const developerMode = useIsDeveloperMode();
   const run = useHelmStore(selectLiveRun(threadId));
   const doing = useRunNow(run);
-  const machine = useHelmStore(useShallow((state) => podMachineLabel(run?.podId && run.podId !== NOBODY ? run.podId : undefined, state)));
+  const machine = useHelmStore(useShallow((state) => podMachineLabel(run?.podId, state)));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   const waitsFor = useHelmStore(useShallow(selectMessageWaitsFor(threadId))).map(toolCallName).join(", ");
   // A Helm run can finish while T3 Code keeps working: show those too (in Developer Mode), stacked under Helm's bar.

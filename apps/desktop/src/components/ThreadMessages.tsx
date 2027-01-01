@@ -1033,6 +1033,23 @@ export function FailedRunBanner({ run }: { run: AgentRun }) {
   </div>;
 }
 
+/** Shown when the thread's most recent run was missed (`skipped` with error) so the owner sees why it did not run. */
+export function MissedRunBanner({ run }: { run: AgentRun }) {
+  const retry = useHelmStore((state) => state.retryThread);
+  const action = useAction();
+  const at = run.finishedAt ?? run.dueAt;
+  return <div role="alert" data-missed-run className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_30%,transparent)] bg-warn-soft px-4 py-3 shadow-card">
+    <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
+    <div className="min-w-0 flex-1">
+      <p className="text-sm font-semibold text-fg">Missed</p>
+      <p className="mt-0.5 line-clamp-4 text-sm whitespace-pre-wrap text-fg-2 selectable" title={run.error}>{run.error?.trim()}</p>
+      {at && <p className="mt-1 text-2xs text-fg-3 tnum">{dateTime(at)}</p>}
+    </div>
+    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(() => retry(run.threadId))}>
+      {action.busy ? <Spinner size={11} /> : <RotateCcw size={12} />} Run now</button>
+  </div>;
+}
+
 /** Everything the transcript needs, selected so unrelated frames (other threads' deltas, sync progress) don't re-render it. */
 export function selectThreadView(threadId?: ThreadId) {
   return (state: HelmState) => {
@@ -1046,6 +1063,7 @@ export function selectThreadView(threadId?: ThreadId) {
       pendingIds: Object.keys(state.streaming).filter((id) => state.streaming[id]!.threadId === threadId).join("\n"),
       hasOlder: !!threadId && !!state.messageCursors[threadId],
       failedRun: run?.status === "failed" ? run : undefined,
+      missedRun: run?.status === "skipped" && run.error?.trim() ? run : undefined,
       loadOlder: state.loadOlderMessages,
     };
   };
@@ -1368,7 +1386,7 @@ export function ThreadMessages({
     t3Watches: s.t3Watches,
   })));
   const streamed = useHelmStore(selectStreamSignal(threadId));
-  const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun } = view;
+  const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun, missedRun } = view;
   const pending = useMemo(() => view.pendingIds ? view.pendingIds.split("\n") : [], [view.pendingIds]);
   const timeline = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -1382,7 +1400,7 @@ export function ThreadMessages({
     // Never under a pointer that selects, or away from what is selected. It follows again with the next words after that.
     if (Date.now() < pressed.current + SELECTION_MULTI_CLICK_INTERVAL_MS || selectedIn(node)) setAtBottom(node.scrollHeight - node.scrollTop - node.clientHeight < 80);
     else { node.scrollTop = node.scrollHeight; setAtBottom(true); }
-  }, [threadId, messagesForThread, streamed, failedRun]);
+  }, [threadId, messagesForThread, streamed, failedRun, missedRun]);
   useEffect(() => {
     const node = timeline.current;
     if (!node) return;
@@ -1505,8 +1523,9 @@ export function ThreadMessages({
   }, [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
   const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
-  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
+  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure or missed turn.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
+  const showMissed = missedRun && !items.some((message) => message.createdAt > (missedRun.finishedAt ?? missedRun.startedAt ?? missedRun.dueAt ?? ""));
 
   const loadOlder = () => {
     if (!threadId) return;
@@ -1581,7 +1600,7 @@ export function ThreadMessages({
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
-    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
+    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && !showMissed && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
       Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
     {moved && <RunMovedRow {...moved} />}
@@ -1589,6 +1608,7 @@ export function ThreadMessages({
     {waitingRows.length > 0 && <div data-waiting-messages className="mt-3 flex min-w-0 flex-col gap-3">{waitingRows}</div>}
     {waitingRows.length > 0 && going && <WaitingNote run={going} />}
     {showFailure && <FailedRunBanner run={failedRun} />}
+    {showMissed && <MissedRunBanner run={missedRun} />}
   </div>;
 
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">

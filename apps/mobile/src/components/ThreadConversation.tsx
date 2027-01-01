@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, FlatList, Platform, Switch, Text, View } from "react-native";
-import { cutShortText, runningCommands, waitingMessages, type MessageId, type RunComputer, type RunOn, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { AttachSheet } from "./ComposerSheets";
+import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
+import { cutShortText, runningCommands, waitingMessages, type MessageId, type RunOn, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { AttachSheet, RunOnSheet } from "./ComposerSheets";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, RunMissedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
 } from "./ThreadPrimitives";
-import { Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, StatusDot, useUi } from "./ui";
+import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
 import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunWaitsFor, useThreadLive, useThreadRunOn } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
@@ -22,59 +22,8 @@ function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
   return outbox.mayBeElsewhere(entry) ? "Send anyway" : "Send now";
 }
 
-/** Picks the computer this chat, task or schedule runs on, with "Only this computer" on or off. */
-export function RunOnPickerSheet({ visible, value, onPick, onClose, noun = "chat" }: {
-  visible: boolean; value?: RunOn; onPick: (runOn: RunOn | null) => void; onClose: () => void; noun?: "chat" | "task" | "schedule";
-}) {
-  const c = useThemeColors();
-  const s = useUi();
-  const { pod, connection, pods } = useHelm();
-  const names = usePodNames();
-  const live = connection.state === "online";
-  const [computers, setComputers] = useState<RunComputer[]>(() => pod.cached("mesh.pods.list", {})?.computers ?? []);
-  const [error, setError] = useState<string>();
-  useEffect(() => {
-    if (!visible || !live) return;
-    let active = true;
-    void pod.rpc("mesh.pods.list", {}).then((result) => { if (active) { setComputers(result.computers); setError(undefined); } })
-      .catch((failure) => { if (active) setError(errorText(failure)); });
-    return () => { active = false; };
-  }, [connection.revision, live, pod, visible]);
-  const pick = (next: RunOn | null, close = true) => { onPick(next); if (close) onClose(); };
-  const mark = (chosen: boolean) => <Text style={{ color: c.accent, fontSize: 16, fontWeight: "800" }}>{chosen ? "✓" : ""}</Text>;
-  const strict = value?.only ?? true;
-  return (
-    <ModalSheet visible={visible} onClose={onClose} title="Run on">
-      <ListRow title="Auto" subtitle="Helm picks the computer, and another one goes on when it sleeps" right={mark(!value)} onPress={() => pick(null)} />
-      {computers.filter(({ podId, off }) => !off || podId === value?.podId).map(({ podId, online, off }) => (
-        <ListRow
-          key={podId} title={resolveMobilePodLabel(podId, names, pods)!} left={<StatusDot tone={online ? "green" : "neutral"} />}
-          subtitle={
-            off ? "Runs no agents now. Choose another computer."
-            : online ? undefined
-            : strict ? `Offline. The ${noun} waits for this computer.`
-            : "Offline. Another computer starts if this one is offline."
-          }
-          right={mark(value?.podId === podId)} onPress={() => pick({ podId, only: strict })}
-        />
-      ))}
-      {value ? (
-        <View style={[s.spread, s.divider, { paddingTop: 10 }]}>
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={s.label}>Only this computer</Text>
-            <Text style={s.muted}>{value.only ? "Waits for it when it is offline." : "Starts here when online; another computer takes over if offline."}</Text>
-          </View>
-          <Switch
-            accessibilityLabel="Only this computer" value={value.only}
-            onValueChange={(only) => pick({ podId: value.podId, only }, false)}
-            thumbColor={value.only ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
-          />
-        </View>
-      ) : null}
-      <Feedback text={error} error />
-    </ModalSheet>
-  );
-}
+/** Re-exported until `app/schedule/[id].tsx` (on xd/sched-look) imports `RunOnSheet` directly from `ComposerSheets`. */
+export { RunOnSheet as RunOnPickerSheet } from "./ComposerSheets";
 
 /**
  * Live conversation for one thread on the canonical agent runtime: history from the phone's disk, then from the pod
@@ -329,7 +278,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
         onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setSheet("runOn") : undefined}
       />
-      <RunOnPickerSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
+      <RunOnSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
       <AttachSheet visible={sheet === "attach"} onFiles={(picked) => setFiles((current) => [...current, ...picked])} onError={setError} onClose={() => setSheet(undefined)} />
     </View>
   );

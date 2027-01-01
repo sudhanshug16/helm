@@ -108,16 +108,21 @@ inBothThemes("Run on", () => {
   test("a new chat starts on the computer chosen before its first message", async () => {
     show({ threads: [] });
     const sent: unknown[] = [];
-    const { container } = await dom.mount(pane({ threadId: undefined, composerKey: "draft", centeredWelcome: true, body: undefined, placeholder: "Message", send: async (content, opts) => { sent.push([content, opts.pinnedPodId]); } }));
+    const { container } = await dom.mount(pane({ threadId: undefined, composerKey: "draft", centeredWelcome: true, body: undefined, placeholder: "Message", send: async (content, opts) => { sent.push([content, opts.runOn]); } }));
     await click(button(container, "Run on: Auto"));
     await click([...container.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((item) => item.textContent === "cloud-pod")!);
     await type(field(container, "Message"), "Hi");
     await press(field(container, "Message"), "Enter");
-    expect(sent).toEqual([["Hi", cloud]]);
+    expect(sent).toEqual([["Hi", { podId: cloud, only: true }]]);
 
     const calls = fakeTransport({ "threads.create": () => ({ thread: chat() }), "threads.send": () => ({ message: message(1) }) });
-    await startDraftChat(useHelmStore.getState().call, "Hi", "Hi", [], undefined, cloud);
-    expect(calls[0]).toMatchObject({ method: "threads.create", params: { pinnedPodId: cloud } });
+    await startDraftChat(useHelmStore.getState().call, "Hi", "Hi", [], undefined, { podId: cloud, only: true });
+    await startDraftChat(useHelmStore.getState().call, "Hi", "Hi", [], undefined, { podId: cloud, only: false });
+    const creates = calls.filter((c) => c.method === "threads.create");
+    expect(creates[0]).toMatchObject({ method: "threads.create", params: { pinnedPodId: cloud } });
+    expect(creates[0]!.params).not.toHaveProperty("firstPodId");
+    expect(creates[1]).toMatchObject({ method: "threads.create", params: { firstPodId: cloud } });
+    expect(creates[1]!.params).not.toHaveProperty("pinnedPodId");
   });
 
   test("a task without a chat yet offers no choice: its first reply can't carry one", async () => {
@@ -227,6 +232,19 @@ inBothThemes("What the chat says about computers", () => {
     expect(text(container, "[data-run-pause=waiting]")).toBe("Waits for a computer that can do this");
     expect(container.querySelector("[data-run-machine]")).toBeNull();
     expect(text(container, `[data-session-run="${runId}"] [data-session-now]`)).toBe("Waits for a computer that can do this");
+  });
+
+  test("a missed turn (skipped with error) shows its reason in the chat, while a called-off one does not", async () => {
+    show({
+      runs: [run({ podId: NOBODY, status: "skipped", error: "Missed: laptop was offline.", finishedAt: "2027-01-01T10:00:00.000Z" })],
+    });
+    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />);
+    expect(container.querySelector("[data-missed-run]")?.textContent).toContain("Missed: laptop was offline.");
+
+    await act(async () => useHelmStore.setState({
+      runs: [run({ podId: NOBODY, status: "skipped", summary: "Called off", error: undefined, finishedAt: "2027-01-01T10:05:00.000Z" })],
+    }));
+    expect(container.querySelector("[data-missed-run]")).toBeNull();
   });
 
   test("waiting for the Hub after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {

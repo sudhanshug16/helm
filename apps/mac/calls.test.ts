@@ -25,6 +25,7 @@ test("the events the Mac app listens to are helmd's", () => {
   const all = new Set<string>(HelmStreamEvent.options.map((one) => one.shape.type.value));
   const wanted = [...source("socket.blood").split("pub const EVENTS")[1]!.split("\n]")[0]!.matchAll(/"([^"]+)"/g)].map(([, name]) => name!);
   expect(wanted.length).toBeGreaterThan(5);
+  expect(wanted).toContain("trigger.updated");
   expect(wanted.filter((name) => !all.has(name))).toEqual([]);
 });
 
