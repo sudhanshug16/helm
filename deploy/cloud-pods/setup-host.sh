@@ -12,6 +12,7 @@
 #   --domain NAME      Have Caddy answer https://NAME for the Hub. Not needed over Tailscale.
 #   --version X        The version the pods say they are. By default what git says.
 set -euo pipefail
+umask 022
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 SETTINGS=deploy/cloud-pods/.env
@@ -34,7 +35,7 @@ DOMAIN=""
 VERSION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,15p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
+    -h|--help) sed -n '2,14p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
     --region) REGION="${2:?}" ;;
     --hub) HUB="${2:?}" ;;
     --dns) DNS="${2:?}" ;;
