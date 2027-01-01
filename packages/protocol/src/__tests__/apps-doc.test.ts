@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   type AppDoc,
+  appActionId,
   AppDocSchema,
   applyStudioEdit,
   applyStudioOps,
@@ -378,5 +379,105 @@ describe("unified AppDoc: containers, sources, actions, forms, code parts, canon
     // Deterministic across runs & idempotent when run twice.
     expect(canonicalAppJson(fromLegacyStudioDoc(legacy))).toBe(canonicalAppJson(converted));
     expect(canonicalAppJson(canonicalAppDoc(converted))).toBe(canonicalAppJson(converted));
+  });
+
+  test("appActionId returns the bare saved id with no prefixes, indexes, or labels", () => {
+    expect(
+      appActionId({
+        kind: "rowButton",
+        button: {
+          id: "btn_rdy001",
+          label: "Mark ready",
+          action: { id: "itm_act01", label: "Mark ready", connection: "ops", tool: "mark_ready", input: {} },
+        },
+      }),
+    ).toBe("btn_rdy001");
+
+    expect(
+      appActionId({
+        kind: "rowButton",
+        button: {
+          label: "Mark ready",
+          action: { id: "itm_act01", label: "Mark ready", connection: "ops", tool: "mark_ready", input: {} },
+        },
+      }),
+    ).toBe("itm_act01");
+
+    expect(
+      appActionId({
+        kind: "batch",
+        componentId: "cmp_tbl001",
+        batchAction: {
+          id: "btn_bat001",
+          label: "Mark all",
+          connection: "ops",
+          tool: "batch_mark",
+          input: { ids: { selection: true } },
+          confirm: { title: "Mark all?" },
+        },
+      }),
+    ).toBe("btn_bat001");
+
+    expect(
+      appActionId({
+        kind: "batch",
+        componentId: "cmp_tbl001",
+        batchAction: {
+          label: "Mark all",
+          connection: "ops",
+          tool: "batch_mark",
+          input: { ids: { selection: true } },
+          confirm: { title: "Mark all?" },
+        },
+      }),
+    ).toBe("cmp_tbl001");
+
+    expect(
+      appActionId({
+        kind: "detailAction",
+        action: { id: "itm_det001", label: "Mark ready", connection: "ops", tool: "mark_ready", input: {} },
+      }),
+    ).toBe("itm_det001");
+
+    expect(appActionId({ kind: "form", componentId: "cmp_frm001" })).toBe("cmp_frm001");
+
+    expect(
+      appActionId({
+        kind: "button",
+        componentId: "cmp_btn001",
+        component: { type: "widget", kind: "button", label: "Go", action: "tool", actionId: "act_go001" },
+      }),
+    ).toBe("act_go001");
+
+    expect(
+      appActionId({
+        kind: "button",
+        componentId: "cmp_btn001",
+        component: {
+          type: "widget",
+          kind: "button",
+          label: "Go",
+          action: "tool",
+          toolAction: { id: "itm_go001", label: "Go", connection: "ops", tool: "go", input: {} },
+        },
+      }),
+    ).toBe("itm_go001");
+
+    expect(
+      appActionId({
+        kind: "button",
+        componentId: "cmp_btn001",
+        component: {
+          type: "widget",
+          kind: "button",
+          label: "Go",
+          action: "tool",
+          toolAction: { label: "Go", connection: "ops", tool: "go", input: {} },
+        },
+      }),
+    ).toBe("cmp_btn001");
+
+    expect(appActionId({ kind: "codeAction", actionId: "act_code01" })).toBe("act_code01");
+    expect(appActionId({ kind: "action", actionId: "act_top001" })).toBe("act_top001");
   });
 });
