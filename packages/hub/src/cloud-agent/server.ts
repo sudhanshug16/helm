@@ -26,6 +26,12 @@ export const BROWSER_IMAGE = "ghcr.io/context-dot-dev/blood-browser@sha256:12343
 /** The user Dockerfile.pod runs as. */
 const POD_UID = 1000;
 
+/**
+ * Linux counts threads here, and Chromium alone has hundreds. At the limit its pages break for good and no command starts any more, so this
+ * only stops what runs away: a pod's memory is what bounds its work.
+ */
+const POD_MAX_PROCESSES = "4096";
+
 /** Docker's default profile, plus the user namespaces Chromium's sandbox is made of. */
 const POD_SECCOMP = join(import.meta.dir, "../../../../deploy/cloud-pods/seccomp.json");
 
@@ -128,7 +134,7 @@ export interface CloudAgentServer {
   app: Hono;
   fetch: (req: Request) => Response | Promise<Response>;
   listen(port?: number, hostname?: string): Server<AgentWsData>;
-  /** Moves running pods that are not at work to the current image and settings. */
+  /** Moves running pods that are not at work to the current image and settings, and removes images that nothing uses any more. */
   reconcile(): Promise<void>;
   close(): Promise<void>;
 }
@@ -206,7 +212,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       "--restart", "unless-stopped", "--init", "--network", networkOf(rec),
       "--security-opt", "no-new-privileges", "--security-opt", `seccomp=${POD_SECCOMP}`,
       "--label", `helm.seccomp=${sha256Hex(readFileSync(POD_SECCOMP, "utf8"))}`, // The path stays the same when the file changes.
-      "--memory", memoryLimit, "--cpus", cpuLimit, "--pids-limit", "512",
+      "--memory", memoryLimit, "--cpus", cpuLimit, "--pids-limit", POD_MAX_PROCESSES,
       "-p", `127.0.0.1:${rec.port}:4242`,
       "-v", `${dataDir}:/data`, "-v", `${workspaceDir}:/workspace`,
     ],
@@ -318,6 +324,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         log(`could not update the pod of ${userId}: ${errorText(err)}`);
       }
     }
+    await containers.removeOldImages().catch((err) => log(`could not remove old images: ${errorText(err)}`));
   };
 
   /* -------------------------------- routes -------------------------------- */

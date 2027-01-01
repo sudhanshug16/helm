@@ -90,6 +90,17 @@ export class Containers {
     if (!(await this.docker(["image", "inspect", image])).ok) await this.must(["pull", "-q", image]);
   }
 
+  /**
+   * Removes the images of pods and agents (Dockerfile.pod, Dockerfile.agent) whose name a newer build has taken: each is about 2 GB. Docker
+   * refuses it for one that a container still uses, also a stopped one, so that is for another time.
+   */
+  async removeOldImages(): Promise<void> {
+    const old = await this.must(["image", "ls", "--quiet", "--no-trunc", "--filter", "dangling=true", "--filter", "label=helm.image"]);
+    for (const id of new Set(old.split("\n").filter(Boolean))) {
+      if ((await this.docker(["image", "rm", id])).ok) this.log(`removed the old image ${id}`);
+    }
+  }
+
   async restart(name: string): Promise<void> {
     await this.must(["restart", name]);
   }
