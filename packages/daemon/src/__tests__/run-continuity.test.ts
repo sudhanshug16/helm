@@ -998,7 +998,10 @@ describe("a helmd that is started again", () => {
     const { core } = first.daemon;
     running.splice(running.indexOf(first), 1);
     first.daemon.runtime.stop();
-    for (let i = 1; i <= MAX_RUN_STALLS; i++) core.moveRun(runId, { podId: core.podId, epoch: 1 + i });
+    for (let i = 1; i <= MAX_RUN_STALLS; i++) {
+      if (core.runs.get(runId)?.status === "queued") core.updateRunStatus(runId, "running", { epoch: i });
+      core.moveRun(runId, { podId: core.podId, epoch: 1 + i });
+    }
     await first.daemon.stop({ restarting: true });
     // The helmd that was working on the last one died before its tool finished.
     const db = await pod("laptop", { dataDir, script: toolThenText });

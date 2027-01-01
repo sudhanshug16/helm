@@ -209,7 +209,7 @@ export class RunRepository {
       const run = this.require(id);
       if (isTerminalRunStatus(run.status)) throw conflict(`run ${id} already ${run.status}`);
       if (to.epoch <= run.epoch) throw conflict(`run ${id} is already at epoch ${run.epoch}, on ${run.podId}`);
-      const stalls = progressed ? 0 : (run.stalls ?? 0) + 1;
+      const stalls = progressed ? 0 : run.status === "queued" ? (run.stalls ?? 0) : (run.stalls ?? 0) + 1;
       const broken = stalls > MAX_RUN_STALLS;
       return this.write({ id: run.id, ...to }, {
         status: broken ? "failed" : "queued",

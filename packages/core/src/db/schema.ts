@@ -1150,14 +1150,8 @@ export const MIGRATIONS: readonly Migration[] = [
     sql: `
       ALTER TABLE agent_runs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE agent_runs ADD COLUMN stays INTEGER NOT NULL DEFAULT 0;
-      ALTER TABLE threads ADD COLUMN pinned_pod_id TEXT;
-    `,
-  },
-  {
-    version: 21,
-    name: "count stalled starts separately from handovers",
-    sql: `
       ALTER TABLE agent_runs ADD COLUMN stalls INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE threads ADD COLUMN pinned_pod_id TEXT;
     `,
   },
 ];
