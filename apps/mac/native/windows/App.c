@@ -367,7 +367,25 @@ void helm_signals(void) {
 
 // --- Main Win32 message loop --------------------------------------------------------------------------------------------
 
+static void cleanup_old_binaries(void) {
+    wchar_t exe[4096];
+    if (!HelmWinGetExePathWide(exe, 4000)) return;
+    wchar_t old_exe[4096];
+    _snwprintf(old_exe, 4096, L"%s.old", exe);
+    old_exe[4095] = L'\0';
+    DeleteFileW(old_exe);
+    wchar_t *sep = wcsrchr(exe, L'\\');
+    if (sep) {
+        *sep = L'\0';
+        wchar_t old_helmd[4096];
+        _snwprintf(old_helmd, 4096, L"%s\\resources\\bin\\helmd.exe.old", exe);
+        old_helmd[4095] = L'\0';
+        DeleteFileW(old_helmd);
+    }
+}
+
 void helm_run(void) {
+    cleanup_old_binaries();
     main_thread_id = GetCurrentThreadId();
     HelmWinTrayStart();
 
@@ -429,10 +447,62 @@ bool HelmWinGetExePathWide(wchar_t *out, size_t wcap) {
     return n > 0 && n < wcap;
 }
 
+static bool read_resource_file(const wchar_t *res_dir, const wchar_t *name, char *out, size_t cap) {
+    if (!res_dir || !res_dir[0] || !name || !out || cap == 0) return false;
+    wchar_t p[4096];
+    _snwprintf(p, 4096, L"%s\\%s", res_dir, name);
+    p[4095] = L'\0';
+    HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, out, (DWORD)(cap - 1), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got == 0) return false;
+    out[got] = '\0';
+    while (got > 0 && (out[got - 1] == '\r' || out[got - 1] == '\n' || out[got - 1] == ' ' || out[got - 1] == '\t')) {
+        out[--got] = '\0';
+    }
+    return out[0] != '\0';
+}
+
+static bool get_resources_dir_wide(wchar_t *out, size_t wcap) {
+    wchar_t wenv[4096] = L"";
+    DWORD n = GetEnvironmentVariableW(L"HELM_RESOURCES_DIR", wenv, 4096);
+    if (n > 0 && n < 4096) {
+        wcsncpy(out, wenv, wcap - 1);
+        out[wcap - 1] = L'\0';
+        return true;
+    }
+    wchar_t wexe[4096];
+    if (!HelmWinGetExePathWide(wexe, 4000)) return false;
+    wchar_t *sep = wcsrchr(wexe, L'\\');
+    if (!sep) return false;
+    *sep = L'\0';
+    wchar_t sub[4096];
+    _snwprintf(sub, 4096, L"%s\\resources", wexe);
+    sub[4095] = L'\0';
+    DWORD attr = GetFileAttributesW(sub);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        wcsncpy(out, sub, wcap - 1);
+        out[wcap - 1] = L'\0';
+        return true;
+    }
+    wcsncpy(out, wexe, wcap - 1);
+    out[wcap - 1] = L'\0';
+    return true;
+}
+
 bool HelmWinIsReleased(void) {
     char id[128] = "";
-    if (!HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", id, sizeof(id))) return false;
-    return strcmp(id, "dev.helm.desktop") == 0;
+    if (HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", id, sizeof(id))) {
+        return strcmp(id, "dev.helm.desktop") == 0;
+    }
+    wchar_t res[4096] = L"";
+    if (get_resources_dir_wide(res, 4096) && read_resource_file(res, L"BUNDLE_ID", id, sizeof(id))) {
+        return strcmp(id, "dev.helm.desktop") == 0;
+    }
+    return false;
 }
 
 static bool get_exe_path_utf8(char *out, size_t cap) {
@@ -448,40 +518,41 @@ int64_t helm_bundle(const uint8_t *what, size_t length, uint8_t *out, size_t roo
     memcpy(key, what, length);
     key[length] = '\0';
 
+    wchar_t res_w[4096] = L"";
+    bool has_res = get_resources_dir_wide(res_w, 4096);
     char buf[4096];
+
     if (strcmp(key, "version") == 0) {
-        if (!HelmWinGetEnvUtf8(L"HELM_VERSION", buf, sizeof(buf))) {
-            snprintf(buf, sizeof(buf), "0.0.0-windows-trial");
-        }
+        if (HelmWinGetEnvUtf8(L"HELM_VERSION", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        if (has_res && read_resource_file(res_w, L"VERSION", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        snprintf(buf, sizeof(buf), "0.0.0-windows-trial");
         return HelmGiveBytes(buf, strlen(buf), out, room);
     }
     if (strcmp(key, "id") == 0) {
-        if (!HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", buf, sizeof(buf))) {
-            snprintf(buf, sizeof(buf), "dev.helm.windows.test");
-        }
+        if (HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        if (has_res && read_resource_file(res_w, L"BUNDLE_ID", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        snprintf(buf, sizeof(buf), "dev.helm.windows.test");
         return HelmGiveBytes(buf, strlen(buf), out, room);
     }
     if (strcmp(key, "arch") == 0) {
         return HelmGiveBytes("x64", 3, out, room);
     }
     if (strcmp(key, "install") == 0) {
-        if (HelmWinGetEnvUtf8(L"HELM_INSTALL_KIND", buf, sizeof(buf))) {
-            return HelmGiveBytes(buf, strlen(buf), out, room);
-        }
+        if (HelmWinGetEnvUtf8(L"HELM_INSTALL_KIND", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        if (has_res && read_resource_file(res_w, L"INSTALL_KIND", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         return HelmGiveBytes("windows", 7, out, room);
     }
+    if (strcmp(key, "sentry") == 0) {
+        if (has_res && read_resource_file(res_w, L"SENTRY_DSN", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        return 0;
+    }
+    if (strcmp(key, "sentry_helmd") == 0) {
+        if (has_res && read_resource_file(res_w, L"BACKEND_SENTRY_DSN", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        return 0;
+    }
     if (strcmp(key, "resources") == 0) {
-        if (HelmWinGetEnvUtf8(L"HELM_RESOURCES_DIR", buf, sizeof(buf))) {
+        if (has_res && HelmWinWideToUtf8(res_w, buf, sizeof(buf)) > 0) {
             return HelmGiveBytes(buf, strlen(buf), out, room);
-        }
-        if (get_exe_path_utf8(buf, sizeof(buf))) {
-            char *sep = strrchr(buf, '\\');
-            char *fwd = strrchr(buf, '/');
-            if (fwd && (!sep || fwd > sep)) sep = fwd;
-            if (sep) {
-                *sep = '\0';
-                return HelmGiveBytes(buf, strlen(buf), out, room);
-            }
         }
         return 0;
     }

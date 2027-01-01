@@ -44,9 +44,14 @@ priv const STALE_MS: u64 = 300_000
 /// Its own, so that helmd never hands it the Electron app's file (`desktopCommandAssets`).
 priv const PLATFORM: str = "darwin-arm64-small"
 
-/// Platform key reported to helmd (`darwin-arm64-small` on macOS, `linux-x64` / `linux-arm64` on Linux).
+/// Platform key reported to helmd (`darwin-arm64-small` on macOS, `linux-x64` / `linux-arm64` on Linux, `win32-x64` on Windows).
 pub fn platform(c: helm.Config) -> str {
-    if std.os.target() is .Linux { "linux-${c.arch}" } else { PLATFORM.clone() }
+    let arch = if c.arch.is_empty() { "x64" } else { c.arch.clone() }
+    match std.os.target() {
+        .Linux => "linux-$arch"
+        .Windows => "win32-$arch"
+        _ => PLATFORM.clone()
+    }
 }
 
 /// The app an update takes the place of. Empty: this one can't be updated from here.
@@ -56,6 +61,14 @@ pub fn target(c: helm.Config) -> str {
         let real = c.bundle == helm.RELEASED && std.path.is_abs(appimage) && appimage.ends_with(".AppImage")
         let trial = c.bundle != helm.RELEASED && !helm.engine.env_value(c.env, "HELM_UPDATE_FROM").is_empty()
         return if real { appimage } else if trial { if !appimage.is_empty() { appimage } else { c.path.clone() } } else { "" }
+    }
+    if std.os.target() is .Windows {
+        let local = helm.engine.env_value(c.env, "LOCALAPPDATA")
+        let norm_path = c.path.replace("/", "\\")
+        let installed = !local.is_empty() && std.text.eq_ignore_ascii_case(norm_path, "${local.replace("/", "\\")}\\Programs\\Helm\\helm.exe")
+        let real = c.bundle == helm.RELEASED && installed
+        let trial = c.bundle != helm.RELEASED && !helm.engine.env_value(c.env, "HELM_UPDATE_FROM").is_empty() && !c.path.is_empty()
+        return if real || trial { c.path.clone() } else { "" }
     }
     let real = c.bundle == helm.RELEASED && c.path == "/Applications/Helm.app"
     let trial = c.bundle != helm.RELEASED && !helm.engine.env_value(c.env, "HELM_UPDATE_FROM").is_empty()

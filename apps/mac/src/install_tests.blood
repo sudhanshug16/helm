@@ -259,28 +259,66 @@ test "the old app goes back when the new one can't go in" {
 }
 
 test "the only copy left by a crash between the two renames comes back" {
-    if std.os.target() is .Windows {
-        provide { std.sys.Host } {
-            provide { std.sys.MemFs } {
-                let dir = "/mem-helm-update-crash"
-                let app = "$dir/Helm.app"
-                std.sys.Fs.make_dir_all("${helm.lock.folder(app)}/${helm.lock.PREVIOUS}")?
-                std.sys.Fs.symlink(std.json.encode(helm.lock.Owner { token: "t", pid: 999_999, boot: "boot-now" }), "${helm.lock.folder(app)}/owner")?
-                provide { Pretend(dir, "") } { let lock = helm.lock.take(app)?; assert std.sys.Fs.exists(app)?; helm.lock.release(lock, app) }
-                assert std.sys.Fs.exists(app)?
-            }
-        }
-        return
-    }
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("helm-mac-update-")?
         let dir = t.path().clone()
         defer std.test.TempDir.close_quiet(move t)
         let app = "$dir/Helm.app"
         std.sys.Fs.make_dir_all("${helm.lock.folder(app)}/${helm.lock.PREVIOUS}")?
-        std.sys.Fs.symlink(std.json.encode(helm.lock.Owner { token: "t", pid: 999_999, boot: "boot-now" }), "${helm.lock.folder(app)}/owner")?
+        let owner = std.json.encode(helm.lock.Owner { token: "t", pid: 999_999, boot: "boot-now" })
+        if std.os.target() is .Windows {
+            std.sys.Fs.create_dir_mode("${helm.lock.folder(app)}/owner.claim", 448)?
+            std.sys.Fs.write_atomic("${helm.lock.folder(app)}/owner", owner)?
+        } else {
+            std.sys.Fs.symlink(owner, "${helm.lock.folder(app)}/owner")?
+        }
         provide { Pretend(dir, "") } { let lock = helm.lock.take(app)?; assert std.sys.Fs.exists(app)?; helm.lock.release(lock, app) }
         assert std.sys.Fs.exists(app)?
+    }
+}
+
+layer WinPretend(unpack_dir: str): Tools needs { std.sys.Fs } {
+    fn run(program: str, _args: [str], _env: [str], _seconds: u64) -> Ran {
+        if program == "tar.exe" {
+            let _: Option<()> = try std.sys.Fs.make_dir_all("$unpack_dir/resources")
+            write("$unpack_dir/helm.exe", "MZnew-helm-2.0.0")
+            write("$unpack_dir/resources/VERSION", "2.0.0\n")
+        }
+        Ran {}
+    }
+    fn fetch(_ask: Ask) -> Got { Got {} }
+    fn sha256(_path: str) -> str { "" }
+}
+
+@target(os: "windows")
+test "Windows update checks ZIP & PE headers, swaps helm.exe and resources, and writes version marker" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("helm-win-update-")?
+        let dir = t.path().clone()
+        defer std.test.TempDir.close_quiet(move t)
+        let prog = "$dir/Local/Programs/Helm"
+        std.sys.Fs.make_dir_all("$prog/resources")?
+        std.sys.Fs.make_dir_all("$dir/own")?
+        let target = "$prog/helm.exe"
+        write(target, "MZold-helm")
+        write("$prog/resources/VERSION", "1.0.0\n")
+
+        let c = helm.Config {
+            bundle: "dev.helm.windows.test", home: dir.clone(), own: "$dir/own", arch: "x64"
+            env: ["LOCALAPPDATA=$dir/Local"]
+        }
+        let want = Want { repo: "example/helm", version: "2.0.0", target: target.clone() }
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        // Write a ZIP magic header; WinPretend's tar.exe handler populates unpacked/.
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", [80u8, 75, 3, 4, 0, 0])?
+
+        provide { WinPretend("${stage(c)}/unpacked") } {
+            put_in(c, want)?
+        }
+        assert read(target) == "MZnew-helm-2.0.0"
+        assert read("$prog/resources/VERSION").trim() == "2.0.0"
+        assert read("$dir/.helm/desktop-version").trim() == "2.0.0"
+        assert !(std.sys.Fs.exists("${stage(c)}") ?? true)
     }
 }
 

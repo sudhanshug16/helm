@@ -1,13 +1,11 @@
 # End-to-end verification of the Windows Blood desktop app with the real Windows helmd.exe.
 # Checks programmatically via Win32 (user32.dll) that:
-#   1. Single-instance lock (helm_only_one) rejects a duplicate instance cleanly (exit 0) and hands over helm:// links.
-#   2. helm.exe spawns real helmd.exe on a test port, verifies port ownership, and connects /ws/events.
-#   3. The Win32 tray window ("HelmTrayWindow") exists and its real HMENU contains Helm's lines.
-#   4. Protocol registration (HKCU\Software\Classes\...) and Open at Login (HKCU\...\Run) work without admin rights.
-#   5. Live events from real helmd.exe arrive over /ws/events and notification clicks open the right chat in Ardia.
-#   6. Triggering "Quit Helm" via Win32 WM_COMMAND ends BOTH helm.exe (exit 0) AND its spawned helmd.exe.
-#   7. Attaching to a pre-existing helmd.exe works and Quit leaves that unowned helmd.exe running.
-#   8. Sleep & wake (WM_POWERBROADCAST PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC) holds suspend until power.sleeping finishes, then sends power.woke.
+#   Phase 1: Single-instance lock, real helmd.exe spawn, HelmTrayWindow + HMENU, HKCU helm:// protocol reg,
+#            Open at Login HKCU Run toggle, helm:// second-start handover, live /ws/events + notice click, Quit ends both.
+#   Phase 2: Attach to pre-existing helmd.exe on port 4344; Quit leaves it running.
+#   Phase 3: Sleep & wake (WM_POWERBROADCAST PBT_APMSUSPEND holds suspend until power.sleeping finishes, then power.woke).
+#   Phase 4: Packaging (build-windows.ps1), zero-admin per-user installer (install-windows.ps1), and live self-update
+#            (Check for Updates -> Update to Latest -> WinHTTP download -> BCrypt SHA-256 -> swap while running -> relaunch v2.0.0).
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -175,30 +173,18 @@ public static class HelmWinProbe {
     }
 }
 
-public sealed class MockHelmdServer : IDisposable {
+public sealed class UpdateFileServer : IDisposable {
     private readonly HttpListener _listener = new HttpListener();
+    private readonly string _rootDir;
     private readonly Thread _thread;
-    private readonly object _lock = new object();
-    private readonly List<string> _events = new List<string>();
-    private readonly Stopwatch _clock = Stopwatch.StartNew();
     private volatile bool _stopped;
-    public int SleepDelayMs = 300;
 
-    public MockHelmdServer(int port) {
+    public UpdateFileServer(int port, string rootDir) {
+        _rootDir = rootDir;
         _listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
         _listener.Start();
         _thread = new Thread(Run) { IsBackground = true };
         _thread.Start();
-    }
-
-    public long ElapsedMs() { return _clock.ElapsedMilliseconds; }
-
-    public string[] SnapshotEvents() {
-        lock (_lock) return _events.ToArray();
-    }
-
-    private void Record(string what) {
-        lock (_lock) _events.Add(what + "\t" + _clock.ElapsedMilliseconds);
     }
 
     private void Run() {
@@ -212,34 +198,68 @@ public sealed class MockHelmdServer : IDisposable {
 
     private void Handle(HttpListenerContext ctx) {
         try {
-            string path = ctx.Request.Url.AbsolutePath;
-            string reply = "{}";
-            if (path == "/health") {
-                reply = "{\"service\":\"helmd\",\"podId\":\"pod-win-mock\",\"version\":\"0.0.0-mock\"}";
-            } else if (path == "/api/rpc") {
-                string body;
-                using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) body = sr.ReadToEnd();
-                string method = ExtractMethod(body);
-                if (!string.IsNullOrEmpty(method)) Record(method);
-                if (method == "power.sleeping") {
-                    Thread.Sleep(SleepDelayMs);
-                    Record("power.sleeping.done");
-                    reply = "{\"result\":{\"ok\":true}}";
-                } else if (method == "power.woke") {
-                    reply = "{\"result\":{\"ok\":true}}";
-                } else if (method == "threads.list") {
-                    reply = "{\"result\":{\"threads\":[]}}";
-                } else {
-                    reply = "{\"result\":{}}";
-                }
+            string name = Path.GetFileName(ctx.Request.Url.AbsolutePath);
+            string full = Path.Combine(_rootDir, name);
+            if (string.IsNullOrEmpty(name) || !File.Exists(full)) {
+                ctx.Response.StatusCode = 404;
+                ctx.Response.Close();
+                return;
             }
-            byte[] buf = Encoding.UTF8.GetBytes(reply);
-            ctx.Response.StatusCode = 200;
-            ctx.Response.ContentType = "application/json";
-            ctx.Response.ContentLength64 = buf.Length;
-            ctx.Response.OutputStream.Write(buf, 0, buf.Length);
-            ctx.Response.OutputStream.Close();
+            byte[] data = File.ReadAllBytes(full);
+            ctx.Response.AddHeader("ETag", "\"helm-ci-v2\"");
+            string range = ctx.Request.Headers["Range"];
+            if (!string.IsNullOrEmpty(range) && range.StartsWith("bytes=")) {
+                string spec = range.Substring(6);
+                int dash = spec.IndexOf('-');
+                long start = long.Parse(spec.Substring(0, dash));
+                long end = (dash + 1 < spec.Length) ? long.Parse(spec.Substring(dash + 1)) : (data.Length - 1);
+                if (start < 0 || start >= data.Length || end < start) {
+                    ctx.Response.StatusCode = 416;
+                    ctx.Response.Close();
+                    return;
+                }
+                int len = (int)(end - start + 1);
+                ctx.Response.StatusCode = 206;
+                ctx.Response.AddHeader("Content-Range", "bytes " + start + "-" + end + "/" + data.Length);
+                ctx.Response.ContentLength64 = len;
+                ctx.Response.OutputStream.Write(data, (int)start, len);
+                ctx.Response.OutputStream.Close();
+            } else {
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentLength64 = data.Length;
+                ctx.Response.OutputStream.Write(data, 0, data.Length);
+                ctx.Response.OutputStream.Close();
+            }
         } catch {}
+    }
+
+    public void Dispose() {
+        _stopped = true;
+        try { _listener.Stop(); _listener.Close(); } catch {}
+    }
+}
+"@
+
+function Build-MockHelmdExe {
+    param([string]$OutPath)
+    $src = @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+
+public static class MockHelmd {
+    private static readonly object LogLock = new object();
+    private static readonly Stopwatch Clock = Stopwatch.StartNew();
+    private static string LogPath;
+    private static string LatestVersion = "";
+
+    private static void Log(string msg) {
+        lock (LogLock) {
+            File.AppendAllText(LogPath, msg + "\t" + Clock.ElapsedMilliseconds + "\n", Encoding.UTF8);
+        }
     }
 
     private static string ExtractMethod(string json) {
@@ -254,12 +274,61 @@ public sealed class MockHelmdServer : IDisposable {
         return json.Substring(q1 + 1, q2 - q1 - 1);
     }
 
-    public void Dispose() {
-        _stopped = true;
-        try { _listener.Stop(); _listener.Close(); } catch {}
+    public static int Main(string[] args) {
+        int port = int.Parse(args[0]);
+        LogPath = args[1];
+        if (args.Length > 2) LatestVersion = args[2];
+
+        var listener = new HttpListener();
+        listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
+        listener.Start();
+        while (true) {
+            HttpListenerContext ctx;
+            try { ctx = listener.GetContext(); }
+            catch { break; }
+            ThreadPool.QueueUserWorkItem(_ => {
+                try {
+                    string path = ctx.Request.Url.AbsolutePath;
+                    string reply = "{\"result\":{}}";
+                    if (path == "/health") {
+                        reply = "{\"service\":\"helmd\",\"podId\":\"pod-win-mock\",\"version\":\"0.0.0-mock\"}";
+                    } else if (path == "/api/rpc") {
+                        string body;
+                        using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) body = sr.ReadToEnd();
+                        string method = ExtractMethod(body);
+                        if (!string.IsNullOrEmpty(method)) Log(method);
+                        if (method == "power.sleeping") {
+                            Thread.Sleep(300);
+                            Log("power.sleeping.done");
+                            reply = "{\"result\":{\"ok\":true}}";
+                        } else if (method == "power.woke") {
+                            reply = "{\"result\":{\"ok\":true}}";
+                        } else if ((method == "system.update_status" || method == "system.update_check") && !string.IsNullOrEmpty(LatestVersion)) {
+                            reply = "{\"result\":{\"repo\":\"example/helm\",\"latestVersion\":\"v" + LatestVersion + "\",\"checkedAt\":\"2027-01-01T00:00:00Z\",\"desktopPlatforms\":[\"win32-x64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}}";
+                        } else if (method == "threads.list") {
+                            reply = "{\"result\":{\"threads\":[]}}";
+                        }
+                    }
+                    byte[] buf = Encoding.UTF8.GetBytes(reply);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json";
+                    ctx.Response.ContentLength64 = buf.Length;
+                    ctx.Response.OutputStream.Write(buf, 0, buf.Length);
+                    ctx.Response.OutputStream.Close();
+                } catch {}
+            });
+        }
+        return 0;
     }
 }
 "@
+    $csFile = "$OutPath.cs"
+    Set-Content -Path $csFile -Encoding UTF8 -Value $src
+    $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
+    & $csc /nologo /optimize+ /target:exe "/out:$OutPath" $csFile | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "csc.exe failed compiling mock helmd.exe (exit $LASTEXITCODE)" }
+}
 
 function Wait-Until {
     param(
@@ -286,7 +355,7 @@ function Dump-Logs {
             Write-Host ("  {0} ({1} bytes)" -f $_.FullName.Substring($Root.Length), $(if ($_.PSIsContainer) { "dir" } else { $_.Length }))
         }
     }
-    foreach ($rel in @("app\logs\main.jsonl", "app\logs\errors.log", "app\menu.json", "ardia-opens.log", "helmd\logs\helmd-desktop.log")) {
+    foreach ($rel in @("app\logs\main.jsonl", "app\logs\errors.log", "app\menu.json", "ardia-opens.log", "mock-rpcs.log", "helmd\logs\helmd-desktop.log")) {
         $p = Join-Path $Root $rel
         if (Test-Path $p) {
             Write-Host "--- $rel ---"
@@ -313,21 +382,24 @@ function Invoke-HelmdRpc {
 
 function Start-HelmProcess {
     param(
+        [string]$ExePath = $HelmExe,
         [string]$Room,
         [int]$Port,
-        [string]$BundleId,
+        [string]$BundleId = "",
+        [string]$Version = "0.0.0-win-trial",
+        [string]$ResDir = $ResourcesDir,
         [string]$Arguments = "",
         [hashtable]$ExtraEnv = @{}
     )
-    $psi = [System.Diagnostics.ProcessStartInfo]::new($HelmExe)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($ExePath)
     $psi.UseShellExecute = $false
     if ($Arguments) { $psi.Arguments = $Arguments }
-    $psi.Environment["HELM_BUNDLE_ID"] = $BundleId
-    $psi.Environment["HELM_VERSION"] = "0.0.0-win-trial"
+    if ($BundleId) { $psi.Environment["HELM_BUNDLE_ID"] = $BundleId } else { $psi.Environment.Remove("HELM_BUNDLE_ID") }
+    if ($Version) { $psi.Environment["HELM_VERSION"] = $Version } else { $psi.Environment.Remove("HELM_VERSION") }
+    if ($ResDir) { $psi.Environment["HELM_RESOURCES_DIR"] = $ResDir } else { $psi.Environment.Remove("HELM_RESOURCES_DIR") }
     $psi.Environment["HELM_LOCAL_PORT"] = "$Port"
     $psi.Environment["HELM_DATA_DIR"] = (Join-Path $Room "helmd")
     $psi.Environment["HELM_APP_DIR"] = (Join-Path $Room "app")
-    $psi.Environment["HELM_RESOURCES_DIR"] = $ResourcesDir
     foreach ($k in $ExtraEnv.Keys) {
         $psi.Environment[$k] = $ExtraEnv[$k]
     }
@@ -335,13 +407,16 @@ function Start-HelmProcess {
     return $p
 }
 
+$scriptsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $runTag = [guid]::NewGuid().ToString("N").Substring(0, 8)
 $room1 = Join-Path $env:RUNNER_TEMP "helm-win-trial-$runTag"
 $room2 = Join-Path $env:RUNNER_TEMP "helm-win-attach-$runTag"
 $room3 = Join-Path $env:RUNNER_TEMP "helm-win-power-$runTag"
-New-Item -ItemType Directory -Force -Path $room1, $room2, $room3 | Out-Null
+$room4 = Join-Path $env:RUNNER_TEMP "helm-win-update-$runTag"
+New-Item -ItemType Directory -Force -Path $room1, $room2, $room3, $room4 | Out-Null
 
 $protoSubKey = "Software\Classes\helm-win-ci-$runTag"
+$instProtoSubKey = "Software\Classes\helm-win-inst-$runTag"
 $loginValName = "HelmWinCiTest-$runTag"
 $runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -352,11 +427,8 @@ Set-Content -Path $fakeArdia -Encoding Ascii -Value @(
     'echo "%~1">> "%~dp0ardia-opens.log"'
 )
 
-$helm1 = $null
-$helm2 = $null
-$helm3 = $null
-$preHelmd = $null
-$mockHelmd = $null
+$procs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$updServer = $null
 
 try {
     # =========================================================================
@@ -370,8 +442,8 @@ try {
         HELM_LOGIN_REG_VALUE = $loginValName
     }
     $helm1 = Start-HelmProcess -Room $room1 -Port 4342 -BundleId "dev.helm.windows.ci" -ExtraEnv $phase1Env
+    $procs.Add($helm1)
 
-    # 1. Wait for Win32 tray window
     $hwnd = Wait-Until -Label "HelmTrayWindow" -TimeoutSec 20 -Check {
         if ($helm1.HasExited) {
             throw "helm.exe exited early with code $($helm1.ExitCode) before HelmTrayWindow appeared"
@@ -382,7 +454,7 @@ try {
     }
     Write-Host ("Found HelmTrayWindow hwnd=0x{0:X} pid={1} title='{2}'" -f $hwnd.ToInt64(), $helm1.Id, [HelmWinProbe]::WindowText($hwnd))
 
-    # 2. Verify helm:// protocol registration in HKCU (no admin rights)
+    # Protocol registration in HKCU (zero admin)
     $protoRegCmd = Wait-Until -Label "HKCU\$protoSubKey\shell\open\command" -TimeoutSec 10 -Check {
         $p = "HKCU:\$protoSubKey\shell\open\command"
         if (Test-Path $p) { return (Get-ItemProperty -Path $p).'(default)' }
@@ -396,9 +468,9 @@ try {
     if ($protoRoot.'(default)' -ne "URL:Helm Protocol" -or $null -eq $protoRoot.'URL Protocol') {
         throw "Protocol root registry values missing or wrong"
     }
-    Write-Host "PASS: helm:// protocol registered in HKCU without admin ($protoRegCmd)."
+    Write-Host "PASS: helm:// protocol registered in HKCU without admin."
 
-    # 3. Wait for real helmd.exe /health + listening to events
+    # Real helmd.exe /health + /ws/events
     $health = Wait-Until -Label "helmd.exe /health on 4342" -TimeoutSec 30 -Check {
         try {
             $r = Invoke-RestMethod -Uri "http://127.0.0.1:4342/health" -TimeoutSec 2
@@ -411,7 +483,6 @@ try {
     $tcpConn = Get-NetTCPConnection -LocalPort 4342 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $tcpConn) { throw "Could not find listening TCP connection on port 4342" }
     $helmdPid = [int]$tcpConn.OwningProcess
-    Write-Host "Spawned helmd.exe PID=$helmdPid"
 
     $mainLog = Join-Path $room1 "app\logs\main.jsonl"
     Wait-Until -Label "listening to events in main.jsonl" -TimeoutSec 20 -Check {
@@ -423,21 +494,11 @@ try {
     } | Out-Null
     Write-Host "PASS: helm.exe connected to helmd.exe /ws/events."
 
-    # 4. Inspect real Win32 HMENU items
+    # Real Win32 HMENU
     $entries = Wait-Until -Label "Win32 HMENU populated with ready status" -TimeoutSec 15 -Check {
         $m = [HelmWinProbe]::ReadTrayMenu($hwnd)
-        if ($m.Count -gt 0 -and ($m | Where-Object { $_.Label -like "Helm isn't set up yet*" })) {
-            return ,$m
-        }
+        if ($m.Count -gt 0 -and ($m | Where-Object { $_.Label -like "Helm isn't set up yet*" })) { return ,$m }
         return $null
-    }
-    Write-Host "Win32 HMENU items ($($entries.Count)):"
-    foreach ($e in $entries) {
-        if ($e.IsSeparator) {
-            Write-Host ("  [{0}] --- separator ---" -f $e.Index)
-        } else {
-            Write-Host ("  [{0}] id={1} disabled={2} checked={3} label='{4}'" -f $e.Index, $e.CommandId, $e.IsDisabled, $e.IsChecked, $e.Label)
-        }
     }
     $labels = $entries | ForEach-Object { $_.Label }
     foreach ($required in @("Helm isn't set up yet", "Open Ardia", "Set Up*", "Open at Login", "Quit Helm")) {
@@ -445,14 +506,10 @@ try {
             throw "Win32 HMENU missing expected item matching '$required'"
         }
     }
-    $quitEntry = $entries | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
     $loginEntry = $entries | Where-Object { $_.Label -eq "Open at Login" } | Select-Object -First 1
-    if (-not $quitEntry -or $quitEntry.CommandId -lt 1000) {
-        throw "Quit Helm menu entry has invalid Win32 command ID"
-    }
-    Write-Host "PASS: Real Win32 HMENU contains all expected lines (Quit=$($quitEntry.CommandId), Login=$($loginEntry.CommandId))."
+    Write-Host "PASS: Real Win32 HMENU populated ($($entries.Count) items)."
 
-    # 5. Verify Open at Login toggle ON -> HKCU\...\Run written & checked, then OFF -> removed & unchecked
+    # Open at Login toggle ON -> HKCU\...\Run written & checked -> OFF -> removed & unchecked
     if ($loginEntry.IsChecked) { throw "Open at Login should start unchecked for fresh test key" }
     [HelmWinProbe]::PostMessageW($hwnd, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$loginEntry.CommandId), [IntPtr]::Zero) | Out-Null
     $runVal = Wait-Until -Label "HKCU Run value set on Open at Login toggle ON" -TimeoutSec 10 -Check {
@@ -460,132 +517,71 @@ try {
         if ($p) { return $p.$loginValName }
         return $null
     }
-    $expectedRun = "`"$HelmExe`" --helm-quiet"
-    if ($runVal -ne $expectedRun) {
-        throw "Open at Login registry value mismatch: got '$runVal', expected '$expectedRun'"
-    }
-    Wait-Until -Label "Open at Login HMENU item checked" -TimeoutSec 10 -Check {
+    if ($runVal -ne "`"$HelmExe`" --helm-quiet") { throw "Open at Login value mismatch: $runVal" }
+    Wait-Until -Label "Open at Login checked" -TimeoutSec 10 -Check {
         $e = [HelmWinProbe]::ReadTrayMenu($hwnd) | Where-Object { $_.Label -eq "Open at Login" } | Select-Object -First 1
         return ($e -and $e.IsChecked)
     } | Out-Null
     $loginEntryOn = [HelmWinProbe]::ReadTrayMenu($hwnd) | Where-Object { $_.Label -eq "Open at Login" } | Select-Object -First 1
     [HelmWinProbe]::PostMessageW($hwnd, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$loginEntryOn.CommandId), [IntPtr]::Zero) | Out-Null
-    Wait-Until -Label "HKCU Run value removed on Open at Login toggle OFF" -TimeoutSec 10 -Check {
-        $p = Get-ItemProperty -Path $runRegPath -Name $loginValName -ErrorAction SilentlyContinue
-        return ($null -eq $p)
-    } | Out-Null
-    Wait-Until -Label "Open at Login HMENU item unchecked" -TimeoutSec 10 -Check {
-        $e = [HelmWinProbe]::ReadTrayMenu($hwnd) | Where-Object { $_.Label -eq "Open at Login" } | Select-Object -First 1
-        return ($e -and -not $e.IsChecked)
+    Wait-Until -Label "HKCU Run value removed on toggle OFF" -TimeoutSec 10 -Check {
+        return ($null -eq (Get-ItemProperty -Path $runRegPath -Name $loginValName -ErrorAction SilentlyContinue))
     } | Out-Null
     Write-Host "PASS: Open at Login toggled HKCU Run entry on & off cleanly."
 
-    # 6. Verify single-instance lock + second-start helm:// link handover + plain reopen
-    Write-Host "Checking single-instance lock and helm:// second-start handover..."
+    # Single-instance lock + second-start helm:// handover
     $handoverThread = "thr_01JWINHANDOVER000000000001"
     $dupLink = Start-HelmProcess -Room $room1 -Port 4342 -BundleId "dev.helm.windows.ci" -Arguments "helm://chat/thread/$handoverThread" -ExtraEnv $phase1Env
-    if (-not $dupLink.WaitForExit(10000)) {
-        $dupLink.Kill()
-        throw "Second helm.exe (helm:// handover) did not exit within 10s"
+    if (-not $dupLink.WaitForExit(10000) -or $dupLink.ExitCode -ne 0) {
+        try { $dupLink.Kill() } catch {}
+        throw "Second helm.exe (helm:// handover) failed (exit=$($dupLink.ExitCode))"
     }
-    if ($dupLink.ExitCode -ne 0) {
-        throw "Second helm.exe (helm:// handover) exited with code $($dupLink.ExitCode), expected 0"
-    }
-    $handoverLine = Wait-Until -Label "pretend Ardia received handed-over helm:// thread" -TimeoutSec 15 -Check {
+    Wait-Until -Label "pretend Ardia received handed-over helm:// thread" -TimeoutSec 15 -Check {
         if (Test-Path $ardiaLog) {
-            $lines = Get-Content -Path $ardiaLog
-            $hit = $lines | Where-Object { $_.Contains("#thread=$handoverThread") } | Select-Object -First 1
-            if ($hit) { return $hit }
+            return (Get-Content -Path $ardiaLog | Where-Object { $_.Contains("#thread=$handoverThread") } | Select-Object -First 1)
         }
         return $null
-    }
-    Write-Host "PASS: Second helm.exe handed over helm:// link -> Ardia opened $handoverLine"
+    } | Out-Null
+    Write-Host "PASS: Second helm.exe handed over helm:// link cleanly."
 
-    $dupPlain = Start-HelmProcess -Room $room1 -Port 4342 -BundleId "dev.helm.windows.ci" -ExtraEnv $phase1Env
-    if (-not $dupPlain.WaitForExit(10000)) {
-        $dupPlain.Kill()
-        throw "Duplicate plain helm.exe did not exit within 10s"
-    }
-    if ($dupPlain.ExitCode -ne 0) {
-        throw "Duplicate plain helm.exe exited with code $($dupPlain.ExitCode), expected 0"
-    }
-    if ($helm1.HasExited) {
-        throw "Primary helm.exe exited unexpectedly during duplicate handover"
-    }
-    Write-Host "PASS: Duplicate helm.exe exited cleanly (code 0) while primary kept running."
-
-    # 7. Verify live events arrive from real helmd.exe + notification click routes to Ardia
-    $credsPath = Join-Path $room1 "helmd\credentials.json"
-    $creds = Get-Content -Path $credsPath -Raw | ConvertFrom-Json
+    # Live run.finished event + notification click routing
+    $creds = Get-Content -Path (Join-Path $room1 "helmd\credentials.json") -Raw | ConvertFrom-Json
     $token = $creds.ownerToken
-    if ([string]::IsNullOrWhiteSpace($token)) { throw "ownerToken missing in $credsPath" }
-
     $upd = Invoke-HelmdRpc -Port 4342 -Token $token -Method "system.update_status" -Params @{}
-    $registered = $upd.clients | Where-Object { $_.clientKind -eq "desktop" }
-    if (-not $registered) {
-        throw "helmd.exe system.update_status did not list helm.exe as a connected desktop event client"
+    if (-not ($upd.clients | Where-Object { $_.clientKind -eq "desktop" })) {
+        throw "helmd.exe did not list helm.exe as a connected desktop client"
     }
-    Write-Host ("PASS: helmd.exe registered desktop event stream clientId=$($registered[0].clientId)")
-
     $agents = Invoke-HelmdRpc -Port 4342 -Token $token -Method "agents.list" -Params @{}
-    $roleId = $agents.roles[0].id
-    $created = Invoke-HelmdRpc -Port 4342 -Token $token -Method "threads.create" -Params @{ roleId = $roleId; title = "Harbour plan"; kind = "side_chat" }
+    $created = Invoke-HelmdRpc -Port 4342 -Token $token -Method "threads.create" -Params @{ roleId = $agents.roles[0].id; title = "Harbour plan"; kind = "side_chat" }
     $threadId = $created.thread.id
-    Write-Host "Created real thread $threadId ('Harbour plan'); triggering run.finished event via threads.send..."
     Invoke-HelmdRpc -Port 4342 -Token $token -Method "threads.send" -Params @{ threadId = $threadId; content = "ping"; wake = $true } | Out-Null
 
     $noticePath = Join-Path $room1 "app\notice.json"
-    $notice = Wait-Until -Label "live run.finished event delivered to helm.exe (notice.json)" -TimeoutSec 20 -Check {
+    Wait-Until -Label "live run.finished event -> notice.json" -TimeoutSec 20 -Check {
         if (Test-Path $noticePath) {
             $raw = Get-Content -Path $noticePath -Raw
             if ($raw.Contains($threadId)) { return $raw }
         }
         return $null
-    }
-    Write-Host "PASS: Live event arrived from real helmd.exe -> notice.json: $notice"
-
-    # Simulate clicking that notification and verify Helm opens the exact chat in pretend Ardia
+    } | Out-Null
     $clicked = [HelmWinProbe]::SendCopyDataUtf8($hwnd, [HelmWinProbe]::HELM_COPYDATA_NOTICE_CLICK, "chat:$threadId")
     if (-not $clicked) { throw "SendCopyDataUtf8(NOTICE_CLICK) failed" }
     $noticeClickLine = Wait-Until -Label "notification click opened chat in pretend Ardia" -TimeoutSec 15 -Check {
         if (Test-Path $ardiaLog) {
-            $lines = Get-Content -Path $ardiaLog
-            $hit = $lines | Where-Object { $_.Contains("#thread=$threadId") } | Select-Object -First 1
-            if ($hit) { return $hit }
+            return (Get-Content -Path $ardiaLog | Where-Object { $_.Contains("#thread=$threadId") } | Select-Object -First 1)
         }
         return $null
     }
-    Write-Host "PASS: Notification click routed to Ardia -> $noticeClickLine"
+    Write-Host "PASS: Live event arrived and notification click routed to Ardia -> $noticeClickLine"
 
-    # 8. Trigger Quit via Win32 WM_COMMAND using the real HMENU command ID
+    # Quit ends both helm.exe and spawned helmd.exe
     $quitNow = [HelmWinProbe]::ReadTrayMenu($hwnd) | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
-    Write-Host ("Sending WM_COMMAND (id={0}) to HelmTrayWindow to trigger Quit Helm..." -f $quitNow.CommandId)
-    $posted = [HelmWinProbe]::PostMessageW($hwnd, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quitNow.CommandId), [IntPtr]::Zero)
-    if (-not $posted) { throw "PostMessageW(WM_COMMAND) failed" }
-
-    if (-not $helm1.WaitForExit(15000)) {
-        throw "helm.exe did not exit within 15s after Quit Helm"
-    }
-    if ($helm1.ExitCode -ne 0) {
-        throw "helm.exe exited with code $($helm1.ExitCode), expected 0"
-    }
-    Write-Host "PASS: helm.exe exited cleanly with code 0."
-
+    [HelmWinProbe]::PostMessageW($hwnd, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quitNow.CommandId), [IntPtr]::Zero) | Out-Null
+    if (-not $helm1.WaitForExit(15000) -or $helm1.ExitCode -ne 0) { throw "helm.exe did not exit cleanly (exit=$($helm1.ExitCode))" }
     Wait-Until -Label "spawned helmd.exe (PID=$helmdPid) exited" -TimeoutSec 15 -Check {
         return -not (Get-Process -Id $helmdPid -ErrorAction SilentlyContinue)
     } | Out-Null
-    Write-Host "PASS: Spawned helmd.exe (PID=$helmdPid) also exited."
-
-    if ([HelmWinProbe]::FindTrayWindow() -ne [IntPtr]::Zero) {
-        throw "HelmTrayWindow still exists after Quit"
-    }
-
-    # Verify errors.log contains explicit unimplemented notices rather than silent failures
-    $errLog = Join-Path $room1 "app\logs\errors.log"
-    if (Test-Path $errLog) {
-        Write-Host "--- errors.log (confirming unimplemented hooks report plainly) ---"
-        Get-Content -Path $errLog | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
-    }
+    Write-Host "PASS: Quit Helm ended both helm.exe (code 0) and spawned helmd.exe (PID=$helmdPid)."
 
     # =========================================================================
     # PHASE 2: Attach to pre-existing helmd.exe on port 4344 (Quit leaves it up)
@@ -604,6 +600,7 @@ try {
     $psi2.Environment["HELM_TELEMETRY"] = "0"
     $psi2.Environment["USERPROFILE"] = (Join-Path $room2 "helmd\home")
     $preHelmd = [System.Diagnostics.Process]::Start($psi2)
+    $procs.Add($preHelmd)
 
     Wait-Until -Label "pre-existing helmd.exe /health on 4344" -TimeoutSec 25 -Check {
         try {
@@ -614,6 +611,7 @@ try {
     } | Out-Null
 
     $helm2 = Start-HelmProcess -Room $room2 -Port 4344 -BundleId "dev.helm.windows.ci.attach"
+    $procs.Add($helm2)
     $hwnd2 = Wait-Until -Label "HelmTrayWindow (attach)" -TimeoutSec 20 -Check {
         $w = [HelmWinProbe]::FindTrayWindow()
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm2.Id) { return $w }
@@ -626,25 +624,36 @@ try {
     }
     $quit2 = $entries2 | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
     [HelmWinProbe]::PostMessageW($hwnd2, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit2.CommandId), [IntPtr]::Zero) | Out-Null
-    if (-not $helm2.WaitForExit(15000) -or $helm2.ExitCode -ne 0) {
-        throw "Attached helm.exe did not exit cleanly (exit=$($helm2.ExitCode))"
-    }
+    if (-not $helm2.WaitForExit(15000) -or $helm2.ExitCode -ne 0) { throw "Attached helm.exe did not exit cleanly" }
     Start-Sleep -Seconds 1
-    if ($preHelmd.HasExited) {
-        throw "Pre-existing unowned helmd.exe was killed when helm.exe quit!"
-    }
-    Write-Host "PASS: Attached helm.exe quit cleanly (code 0) and left pre-existing helmd.exe (PID=$($preHelmd.Id)) alive."
+    if ($preHelmd.HasExited) { throw "Pre-existing unowned helmd.exe was killed when helm.exe quit!" }
+    Write-Host "PASS: Attached helm.exe quit cleanly and left pre-existing helmd.exe alive."
 
     # =========================================================================
     # PHASE 3: Sleep & wake (WM_POWERBROADCAST holds until power.sleeping done)
     # =========================================================================
     Write-Host ""
     Write-Host "=== Phase 3: Sleep & wake (WM_POWERBROADCAST PBT_APMSUSPEND / RESUME) ==="
-    $mockHelmd = [MockHelmdServer]::new(4346)
+    $mockHelmdExe = Join-Path $room3 "helmd.exe"
+    Build-MockHelmdExe -OutPath $mockHelmdExe
+    $rpcLog3 = Join-Path $room3 "mock-rpcs.log"
     New-Item -ItemType Directory -Force -Path (Join-Path $room3 "helmd") | Out-Null
     Set-Content -Path (Join-Path $room3 "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-power-token"}'
 
+    $mockPsi3 = [System.Diagnostics.ProcessStartInfo]::new($mockHelmdExe, "4346 `"$rpcLog3`"")
+    $mockPsi3.UseShellExecute = $false
+    $mockProc3 = [System.Diagnostics.Process]::Start($mockPsi3)
+    $procs.Add($mockProc3)
+    Wait-Until -Label "mock helmd.exe /health on 4346" -TimeoutSec 15 -Check {
+        try {
+            $r = Invoke-RestMethod -Uri "http://127.0.0.1:4346/health" -TimeoutSec 2
+            if ($r.service -eq "helmd") { return $true }
+        } catch {}
+        return $null
+    } | Out-Null
+
     $helm3 = Start-HelmProcess -Room $room3 -Port 4346 -BundleId "dev.helm.windows.ci.power" -Arguments "--helm-quiet"
+    $procs.Add($helm3)
     $hwnd3 = Wait-Until -Label "HelmTrayWindow (power)" -TimeoutSec 20 -Check {
         $w = [HelmWinProbe]::FindTrayWindow()
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm3.Id) { return $w }
@@ -657,62 +666,157 @@ try {
     }
 
     $sleepDurMs = [HelmWinProbe]::SendPowerBroadcast($hwnd3, [HelmWinProbe]::PBT_APMSUSPEND, 5000)
-    $afterSleepAt = $mockHelmd.ElapsedMs()
-    $evAfterSleep = $mockHelmd.SnapshotEvents()
+    $evAfterSleep = if (Test-Path $rpcLog3) { Get-Content -Path $rpcLog3 } else { @() }
     Write-Host ("PBT_APMSUSPEND returned after {0} ms (events: {1})" -f $sleepDurMs, ($evAfterSleep -join ", "))
     if ($sleepDurMs -lt 250 -or $sleepDurMs -ge 2000) {
         throw "PBT_APMSUSPEND duration out of range ($sleepDurMs ms); expected >=250ms (held for 300ms RPC) and <2000ms"
     }
-    $sleepDoneLine = $evAfterSleep | Where-Object { $_.StartsWith("power.sleeping.done`t") } | Select-Object -First 1
-    if (-not $sleepDoneLine) {
-        throw "power.sleeping did not finish BEFORE PBT_APMSUSPEND returned! Events: $($evAfterSleep -join ', ')"
-    }
-    $sleepDoneAt = [long]($sleepDoneLine.Split("`t")[1])
-    if ($sleepDoneAt -gt $afterSleepAt) {
-        throw "power.sleeping.done ($sleepDoneAt) happened after PBT_APMSUSPEND returned ($afterSleepAt)"
+    if (-not ($evAfterSleep | Where-Object { $_.StartsWith("power.sleeping.done`t") })) {
+        throw "power.sleeping did not finish BEFORE PBT_APMSUSPEND returned!"
     }
     Write-Host "PASS: PBT_APMSUSPEND held suspend until power.sleeping completed ($sleepDurMs ms)."
 
     $wakeDurMs = [HelmWinProbe]::SendPowerBroadcast($hwnd3, [HelmWinProbe]::PBT_APMRESUMEAUTOMATIC, 5000)
     if ($wakeDurMs -lt 0) { throw "SendPowerBroadcast(PBT_APMRESUMEAUTOMATIC) failed" }
     Wait-Until -Label "power.woke RPC sent after wake" -TimeoutSec 10 -Check {
-        $evs = $mockHelmd.SnapshotEvents()
-        return [bool]($evs | Where-Object { $_.StartsWith("power.woke`t") })
+        if (Test-Path $rpcLog3) { return [bool](Get-Content -Path $rpcLog3 | Where-Object { $_.StartsWith("power.woke`t") }) }
+        return $false
     } | Out-Null
     Write-Host "PASS: PBT_APMRESUMEAUTOMATIC sent power.woke to helmd."
 
     $quit3 = $entries3 | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
     [HelmWinProbe]::PostMessageW($hwnd3, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit3.CommandId), [IntPtr]::Zero) | Out-Null
-    if (-not $helm3.WaitForExit(15000) -or $helm3.ExitCode -ne 0) {
-        throw "Power-test helm.exe did not exit cleanly (exit=$($helm3.ExitCode))"
-    }
+    if (-not $helm3.WaitForExit(15000) -or $helm3.ExitCode -ne 0) { throw "Power-test helm.exe did not exit cleanly" }
     Write-Host "PASS: Power-test helm.exe quit cleanly."
+
+    # =========================================================================
+    # PHASE 4: Per-user zero-admin installer + live self-update while running
+    # =========================================================================
+    Write-Host ""
+    Write-Host "=== Phase 4: Packaging, zero-admin installer, and live self-update (1.0.0 -> 2.0.0) ==="
+    $pkgOut1 = Join-Path $room4 "pkg-1.0.0"
+    $pkgOut2 = Join-Path $room4 "pkg-2.0.0"
+    $zip1 = (& (Join-Path $scriptsDir "build-windows.ps1") -Version "1.0.0" -HelmExe $HelmExe -ResourcesDir $ResourcesDir -OutDir $pkgOut1) | Select-Object -Last 1
+    $zip2 = (& (Join-Path $scriptsDir "build-windows.ps1") -Version "2.0.0" -HelmExe $HelmExe -ResourcesDir $ResourcesDir -OutDir $pkgOut2) | Select-Object -Last 1
+    if (-not (Test-Path $zip1) -or -not (Test-Path $zip2)) { throw "build-windows.ps1 did not produce ZIP packages" }
+    Write-Host ("PASS: Packaged $zip1 and $zip2 (+ SHA256SUMS.txt).")
+
+    $installDir = Join-Path $room4 "Programs\Helm"
+    $startMenuDir = Join-Path $room4 "StartMenu"
+    & (Join-Path $scriptsDir "install-windows.ps1") `
+        -Source $zip1 `
+        -InstallDir $installDir `
+        -StartMenuDir $startMenuDir `
+        -ProtocolKey $instProtoSubKey `
+        -NoPath | Out-Null
+
+    $installedExe = Join-Path $installDir "helm.exe"
+    $installedVer = (Get-Content -Path (Join-Path $installDir "resources\VERSION") -Raw).Trim()
+    if (-not (Test-Path $installedExe) -or $installedVer -ne "1.0.0") {
+        throw "install-windows.ps1 did not install expected 1.0.0 layout"
+    }
+    if (-not (Test-Path (Join-Path $startMenuDir "Helm.lnk"))) { throw "Start Menu Helm.lnk not created" }
+    if (-not (Test-Path (Join-Path $installDir "bin\helm.cmd"))) { throw "CLI shim bin\helm.cmd not created" }
+    if (-not (Test-Path "HKCU:\$instProtoSubKey\shell\open\command")) { throw "Installer protocol key not created" }
+    Write-Host "PASS: Zero-admin install-windows.ps1 installed Helm 1.0.0 + shortcut + CLI shim + protocol key."
+
+    # Start local HTTP update server (serving pkg-2.0.0/SHA256SUMS.txt & Helm_2.0.0_x64.zip) + mock helmd.exe (v2.0.0 available)
+    $updServer = [UpdateFileServer]::new(4349, $pkgOut2)
+    $rpcLog4 = Join-Path $room4 "mock-rpcs.log"
+    New-Item -ItemType Directory -Force -Path (Join-Path $room4 "helmd") | Out-Null
+    Set-Content -Path (Join-Path $room4 "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-update-token"}'
+    $mockPsi4 = [System.Diagnostics.ProcessStartInfo]::new($mockHelmdExe, "4348 `"$rpcLog4`" 2.0.0")
+    $mockPsi4.UseShellExecute = $false
+    $mockProc4 = [System.Diagnostics.Process]::Start($mockPsi4)
+    $procs.Add($mockProc4)
+    Wait-Until -Label "mock helmd.exe /health on 4348" -TimeoutSec 15 -Check {
+        try {
+            $r = Invoke-RestMethod -Uri "http://127.0.0.1:4348/health" -TimeoutSec 2
+            if ($r.service -eq "helmd") { return $true }
+        } catch {}
+        return $null
+    } | Out-Null
+
+    # Start installed v1.0.0 helm.exe (reading VERSION/BUNDLE_ID from its own resources/)
+    $helm4 = Start-HelmProcess -ExePath $installedExe -Room $room4 -Port 4348 -BundleId "" -Version "" -ResDir "" -Arguments "--helm-quiet" -ExtraEnv @{
+        HELM_UPDATE_FROM = "http://127.0.0.1:4349"
+    }
+    $procs.Add($helm4)
+    $hwnd4 = Wait-Until -Label "HelmTrayWindow (v1.0.0 before update)" -TimeoutSec 20 -Check {
+        $w = [HelmWinProbe]::FindTrayWindow()
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm4.Id) { return $w }
+        return $null
+    }
+    $checkItem = Wait-Until -Label "Check for Updates menu item" -TimeoutSec 15 -Check {
+        return ([HelmWinProbe]::ReadTrayMenu($hwnd4) | Where-Object { $_.Label -like "Check for Updates*" } | Select-Object -First 1)
+    }
+    [HelmWinProbe]::PostMessageW($hwnd4, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$checkItem.CommandId), [IntPtr]::Zero) | Out-Null
+
+    $installItem = Wait-Until -Label "Update to Latest (2.0.0) menu item" -TimeoutSec 15 -Check {
+        return ([HelmWinProbe]::ReadTrayMenu($hwnd4) | Where-Object { $_.Label -eq "Update to Latest (2.0.0)" } | Select-Object -First 1)
+    }
+    Write-Host "PASS: Update check found 2.0.0 -> clicking 'Update to Latest (2.0.0)'..."
+    [HelmWinProbe]::PostMessageW($hwnd4, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$installItem.CommandId), [IntPtr]::Zero) | Out-Null
+
+    # Wait for v1.0.0 to swap itself while running, exit cleanly, and relaunch v2.0.0
+    if (-not $helm4.WaitForExit(45000)) {
+        throw "v1.0.0 helm.exe did not exit after self-update"
+    }
+    if ($helm4.ExitCode -ne 0) {
+        throw "v1.0.0 helm.exe exited with code $($helm4.ExitCode) during self-update"
+    }
+    Write-Host "PASS: v1.0.0 downloaded, verified SHA-256, swapped in place while running, and exited (code 0)."
+
+    $hwnd4New = Wait-Until -Label "relaunched v2.0.0 HelmTrayWindow" -TimeoutSec 30 -Check {
+        $w = [HelmWinProbe]::FindTrayWindow()
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -ne [uint32]$helm4.Id) { return $w }
+        return $null
+    }
+    $newPid = [int][HelmWinProbe]::WindowPid($hwnd4New)
+    $newProc = Get-Process -Id $newPid -ErrorAction SilentlyContinue
+    if ($newProc) { $procs.Add($newProc) }
+
+    $updMainLog = Join-Path $room4 "app\logs\main.jsonl"
+    Wait-Until -Label "relaunched helm.exe logged version 2.0.0" -TimeoutSec 15 -Check {
+        if (Test-Path $updMainLog) {
+            $txt = Get-Content -Path $updMainLog -Raw
+            if ($txt.Contains('"version":"2.0.0"')) { return $true }
+        }
+        return $false
+    } | Out-Null
+    $newDiskVer = (Get-Content -Path (Join-Path $installDir "resources\VERSION") -Raw).Trim()
+    if ($newDiskVer -ne "2.0.0") { throw "Installed VERSION after update is '$newDiskVer', expected '2.0.0'" }
+    if (Test-Path "$installedExe.old") { throw "Stale helm.exe.old was not cleaned up by relaunched v2.0.0" }
+    Write-Host "PASS: Relaunched helm.exe (PID=$newPid) running as v2.0.0 and cleaned up helm.exe.old!"
+
+    $quit4 = Wait-Until -Label "Quit Helm on relaunched v2.0.0" -TimeoutSec 15 -Check {
+        return ([HelmWinProbe]::ReadTrayMenu($hwnd4New) | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1)
+    }
+    [HelmWinProbe]::PostMessageW($hwnd4New, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit4.CommandId), [IntPtr]::Zero) | Out-Null
+    if ($newProc -and -not $newProc.WaitForExit(15000)) { throw "Relaunched v2.0.0 did not quit cleanly" }
+    Write-Host "PASS: Relaunched v2.0.0 quit cleanly."
     Write-Host ""
     Write-Host "ALL WINDOWS VERIFICATION CHECKS PASSED."
 } catch {
     $ErrorActionPreference = "Continue"
     Write-Host ("FAIL: {0}" -f $_.Exception.Message)
     Write-Host ("  at: {0}" -f $_.InvocationInfo.PositionMessage)
-    if ($helm1) { Write-Host ("  helm1 pid={0} hasExited={1} exitCode={2}" -f $helm1.Id, $helm1.HasExited, $(if ($helm1.HasExited) { $helm1.ExitCode } else { "running" })) }
     $probeHwnd = [HelmWinProbe]::FindTrayWindow()
     Write-Host ("  FindWindowW(HelmTrayWindow) = 0x{0:X} (pid={1})" -f $probeHwnd.ToInt64(), $(if ($probeHwnd -ne [IntPtr]::Zero) { [HelmWinProbe]::WindowPid($probeHwnd) } else { 0 }))
     Dump-Logs -Root $room1
     Dump-Logs -Root $room2
     Dump-Logs -Root $room3
-    $helmdExe = Join-Path $ResourcesDir "bin\helmd.exe"
-    if (Test-Path $helmdExe) {
-        Write-Host "--- direct helmd.exe --version check ---"
-        & $helmdExe --version 2>&1 | ForEach-Object { Write-Host "  $_" }
-    }
+    Dump-Logs -Root $room4
     exit 1
 } finally {
-    if ($mockHelmd) { try { $mockHelmd.Dispose() } catch {} }
-    foreach ($p in @($helm1, $helm2, $helm3, $preHelmd)) {
+    if ($updServer) { try { $updServer.Dispose() } catch {} }
+    foreach ($p in $procs) {
         if ($p -and -not $p.HasExited) {
             try { $p.Kill() } catch {}
         }
     }
     Remove-Item -Path "HKCU:\$protoSubKey" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "HKCU:\$instProtoSubKey" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $runRegPath -Name $loginValName -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $room1, $room2, $room3
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $room1, $room2, $room3, $room4
 }

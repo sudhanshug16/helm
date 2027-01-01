@@ -5,9 +5,6 @@
 #include "HelmCommon.h"
 
 #include <bcrypt.h>
-#include <fcntl.h>
-#include <io.h>
-#include <psapi.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -160,86 +157,5 @@ void helm_search_show(const uint8_t *json, size_t len) {
 }
 int64_t helm_search_area(const uint8_t *frame, size_t len, uint8_t *out, size_t room) {
     (void)frame; (void)len; (void)out; (void)room;
-    return 0;
-}
-
-// --- updates / install --------------------------------------------------------------------------------------------------
-
-int64_t helm_updates_fetch(const uint8_t *ask, size_t len, uint8_t *out, size_t room) {
-    (void)ask; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_updates_fetch", "WinHTTP updater not wired on Windows yet", &logged);
-    const char *err = "{\"error\":\"Updates are not implemented on Windows yet.\"}";
-    return HelmGiveBytes(err, strlen(err), out, room);
-}
-
-int64_t helm_updates_sha256(const uint8_t *path, size_t len, uint8_t *out, size_t room) {
-    (void)path; (void)len; (void)out; (void)room;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_updates_sha256", "BCrypt SHA-256 helper not wired on Windows yet", &logged);
-    return 0;
-}
-
-// --- report -------------------------------------------------------------------------------------------------------------
-
-void helm_report_watch(const uint8_t *path, size_t len) {
-    if (!path || len == 0 || len >= 3800) return;
-    wchar_t wpath[4096];
-    size_t wn = HelmWinUtf8ToWide((const char *)path, len, wpath, 4096);
-    if (wn == 0) return;
-    for (size_t i = 0; i < wn; i++) {
-        if (wpath[i] == L'/') wpath[i] = L'\\';
-    }
-    wchar_t *sep = wcsrchr(wpath, L'\\');
-    if (sep && sep > wpath) {
-        *sep = L'\0';
-        HelmWinMkdirP(wpath);
-        *sep = L'\\';
-    }
-    HANDLE h = CreateFileW(
-        wpath,
-        FILE_APPEND_DATA | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "[helm-win] could not open errors.log (error=%lu)\n", (unsigned long)GetLastError());
-        return;
-    }
-    LARGE_INTEGER zero;
-    memset(&zero, 0, sizeof(zero));
-    SetFilePointerEx(h, zero, NULL, FILE_END);
-    int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_APPEND);
-    if (fd >= 0) {
-        _dup2(fd, 2);
-        _close(fd);
-        intptr_t osf = _get_osfhandle(2);
-        if (osf != -1) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
-        setvbuf(stderr, NULL, _IONBF, 0);
-    } else {
-        CloseHandle(h);
-    }
-}
-
-int64_t helm_report_facts(uint8_t *out, size_t room) {
-    DWORD pid = GetCurrentProcessId();
-    PROCESS_MEMORY_COUNTERS pmc;
-    memset(&pmc, 0, sizeof(pmc));
-    SIZE_T bytes = 0;
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
-        bytes = pmc.WorkingSetSize;
-    }
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf), "{\"pid\":%lu,\"bytes\":%llu,\"system\":\"Windows\",\"kernel\":\"win32\"}",
-                     (unsigned long)pid, (unsigned long long)bytes);
-    return HelmGiveBytes(buf, n > 0 ? (size_t)n : 0, out, room);
-}
-
-int32_t helm_report_send(const uint8_t *url, size_t url_len, const uint8_t *auth, size_t auth_len, const uint8_t *body, size_t body_len) {
-    (void)url; (void)url_len; (void)auth; (void)auth_len; (void)body; (void)body_len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_report_send", "WinHTTP Sentry POST not wired yet", &logged);
     return 0;
 }

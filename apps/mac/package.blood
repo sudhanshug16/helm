@@ -79,11 +79,12 @@ Package {
                 "native/windows/Notices.c"
                 "native/windows/Power.c"
                 "native/windows/Links.c"
+                "native/windows/Updates.c"
                 "native/windows/Stubs.c"
             ]
             include_dirs: ["native/shared", "native/windows"]
             c_flags: ["-Os", "-Wall", "-Wextra", "-Werror", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]
-            libs: ["user32", "shell32", "gdi32", "iphlpapi", "ws2_32", "advapi32", "bcrypt", "psapi"]
+            libs: ["user32", "shell32", "gdi32", "iphlpapi", "ws2_32", "advapi32", "bcrypt", "psapi", "winhttp"]
         }
     }
 }
