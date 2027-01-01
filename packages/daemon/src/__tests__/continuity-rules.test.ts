@@ -312,7 +312,8 @@ describe("who goes on, and who does not", () => {
       for (const pod of [B, C]) pod.sleep();
       await w.play(ms * SECOND);
       for (const pod of [B, C]) pod.wake();
-      await w.play(20 * SECOND);
+      // Without a Hub nobody answered A meanwhile, so it waits for them. An answer can take 20 s.
+      await w.play(40 * SECOND);
       expect([at(A, runId), at(B, runId), held(A)]).toEqual(["A1 running", "A1 running", 0]);
       w.close();
     }
