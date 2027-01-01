@@ -1,18 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { installMockElectron, mockGlobalShortcuts } from "./mock-electron";
-import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { PassThrough } from "node:stream";
-import type { ChildProcess } from "node:child_process";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AgentRun, ThreadMessage } from "@helm/protocol";
-import {
-  MAC_SWIFT_HELPERS, swiftHelperPlan,
-} from "../../scripts/prepare-sidecar";
-import {
-  buildScreenPointRequest, normalizeHit, parseScreenPointLine, ScreenPointHelper, ScreenPointHelperError,
-} from "../../electron/screen-point-helper";
 import {
   formatPointMessage, friendlyRole, parsePointAskConfig, parsePointContext, pointIconKind, pointSummary, pointToolStatus,
   POINT_ASK_DEFAULT_SHORTCUT, POINT_CONTEXT_MAX, type PointTarget,
@@ -27,179 +16,12 @@ import { POINT_MARKDOWN_JS, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../..
 
 installMockElectron();
 const {
-  ScreenPointManager, pointShortcutCollision, parseMediaSourceWindowId, safeExternalUrl, sanitizeChatSnapshot, targetFromOsHit,
+  ScreenPointManager, pointShortcutCollision, safeExternalUrl, sanitizeChatSnapshot,
   COMPOSE_SIZE, CHAT_SIZE,
 } = await import("../../electron/screen-point");
 
-const DESKTOP = join(import.meta.dir, "..", "..");
-const swift = readFileSync(join(DESKTOP, "scripts/helm-screen-point.swift"), "utf8");
-
 /* ------------------------------------------------------------------------- */
-/* 1. Swift helper build plan + source sanity                                 */
-/* ------------------------------------------------------------------------- */
-
-describe("helm-screen-point Swift helper", () => {
-  test("is compiled next to helm-modifier-key for macOS targets only", () => {
-    expect(MAC_SWIFT_HELPERS).toEqual(["helm-modifier-key", "helm-screen-point"]);
-    expect(swiftHelperPlan("helm-screen-point", "linux-x64", "linux")).toBeUndefined();
-    expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "linux")).toBeUndefined();
-    expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "darwin", "/app")?.command).toEqual([
-      "swiftc", "-O", "-target", "arm64-apple-macos13.0", "-o", "/app/resources/bin/helm-screen-point", "/app/scripts/helm-screen-point.swift",
-    ]);
-    expect(swiftHelperPlan("helm-screen-point", "darwin-x64", "darwin", "/app")?.command[3]).toBe("x86_64-apple-macos13.0");
-    const prepare = readFileSync(join(DESKTOP, "scripts/prepare-sidecar.ts"), "utf8");
-    expect(prepare).toContain("for (const name of MAC_SWIFT_HELPERS)");
-  });
-
-  test("source uses only standard frameworks, no C callbacks, and the documented JSON protocol", () => {
-    const imports = [...swift.matchAll(/^import (\w+)/gm)].map((m) => m[1]).sort();
-    expect(imports).toEqual(["AppKit", "ApplicationServices", "Foundation"]);
-    // No C function pointers at all (nothing that could capture context): no event taps / observers / @convention(c).
-    expect(swift).not.toContain("@convention(c)");
-    expect(swift).not.toContain("tapCreate");
-    expect(swift).not.toContain("AXObserverCreate");
-    expect(swift).not.toContain("CGEventTapCallBack");
-    // AX hit-test against the target app, with the systemWide fallback and Helm's own pid ignored.
-    expect(swift).toContain("AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &element)");
-    expect(swift).toContain("AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &element)");
-    expect(swift).toContain("pidOf(element) != helmPid");
-    expect(swift).toContain("ignoreWindowIds");
-    expect(swift).toContain("CGWindowListCopyWindowInfo");
-    expect(swift).toContain("AXIsProcessTrusted()");
-    expect(swift).toContain("kAXTrustedCheckOptionPrompt");
-    for (const cmd of ['case "perm":', 'case "prompt":', 'case "hit":']) expect(swift).toContain(cmd);
-    for (const field of ['"appName"', '"bundleId"', '"windowTitle"', '"snippet"', '"contextText"', '"bounds"', '"role"']) expect(swift).toContain(field);
-    expect(swift).toContain("let maxContextChars = 6000");
-    // Responses flushed per line; never outlives Helm.
-    expect(swift).toContain("fflush(stdout)");
-    expect(swift).toContain("makeProcessSource");
-    expect(swift).toContain("while let line = readLine()");
-    // Heterogeneous nested dictionary literals need explicit types to compile.
-    expect(swift).toContain("let helmHit: [String: Any]");
-    expect(swift).toContain("let bounds: [String: Double]");
-  });
-});
-
-/* ------------------------------------------------------------------------- */
-/* 2. Helper protocol + process wrapper                                       */
-/* ------------------------------------------------------------------------- */
-
-describe("ScreenPointHelper protocol", () => {
-  test("builds request lines (ids, rounded coordinates, ignore lists)", () => {
-    expect(buildScreenPointRequest(1, { cmd: "perm" })).toBe('{"id":1,"cmd":"perm"}\n');
-    expect(JSON.parse(buildScreenPointRequest(7, { cmd: "hit", x: 10.26, y: 20.74, helmPid: 42, ignoreWindowIds: [9, 1.5 as number] }))).toEqual({
-      id: 7, cmd: "hit", x: 10.5, y: 20.5, helmPid: 42, ignoreWindowIds: [9],
-    });
-  });
-
-  test("skips the ready line; parses permission, element, Helm and empty hits", () => {
-    expect(parseScreenPointLine('{"event":"ready","trusted":true}')).toBeUndefined();
-    expect(parseScreenPointLine('{"id":3,"ok":true,"trusted":false}')).toEqual({ kind: "response", id: 3, ok: true, trusted: false });
-    const hit = parseScreenPointLine(JSON.stringify({
-      id: 4, ok: true,
-      hit: {
-        appName: "Slack", bundleId: "com.tinyspeck.slackmacgap", pid: 501, windowTitle: "general — Acme", role: "AXGroup",
-        title: "", value: "I'll write back to all three", bounds: { x: 412, y: 388, width: 640, height: 56 },
-        snippet: "I'll write back to all three", contextText: "Element text:\nI'll write back to all three",
-      },
-    }));
-    expect(hit).toMatchObject({
-      kind: "response", id: 4, ok: true,
-      hit: { appName: "Slack", pid: 501, role: "AXGroup", value: "I'll write back to all three", bounds: { x: 412, y: 388, width: 640, height: 56 } },
-    });
-    expect((hit as unknown as { hit: Record<string, unknown> }).hit.title).toBeUndefined(); // blank strings dropped
-    expect(parseScreenPointLine('{"id":5,"ok":true,"hit":{"helm":true}}')).toEqual({
-      kind: "response", id: 5, ok: true, hit: { helm: true },
-    });
-    expect(parseScreenPointLine('{"id":6,"ok":true,"hit":null}')).toEqual({ kind: "response", id: 6, ok: true, hit: null });
-  });
-
-  test("parses errors and survives malformed lines", () => {
-    expect(parseScreenPointLine('{"id":8,"ok":false,"code":"not_trusted","error":"nope"}')).toEqual({
-      kind: "response", id: 8, ok: false, code: "not_trusted", error: "nope",
-    });
-    expect(parseScreenPointLine('{"ok":false,"code":"bad_json","error":"x"}')).toEqual({ kind: "orphan", code: "bad_json", error: "x" });
-    for (const junk of ["", "   ", "hello", "{not json", "[1,2]", '{"ok":"yes"}', '{"ok":true}', "null"]) {
-      expect(parseScreenPointLine(junk)).toBeUndefined();
-    }
-  });
-
-  test("normalizes hits: invalid bounds dropped, long text capped", () => {
-    expect(normalizeHit({ role: "AXButton", bounds: { x: 1, y: 2, width: 0, height: 5 } })).toEqual({ role: "AXButton" });
-    expect(normalizeHit({ bounds: { x: "1", y: 2, width: 3, height: 4 } })).toEqual({ role: "AXUnknown" });
-    const capped = normalizeHit({ role: "AXTextArea", contextText: "x".repeat(10_000), title: "t".repeat(2000) }) as { contextText: string; title: string };
-    expect(capped.contextText.length).toBe(6000);
-    expect(capped.title.length).toBe(600);
-    expect(normalizeHit("nope")).toBeNull();
-  });
-
-  function fakeProcesses() {
-    const children: Array<{ child: ChildProcess; stdout: PassThrough; stdin: PassThrough; writes: string[]; killed: boolean }> = [];
-    const spawnProcess = () => {
-      const stdout = new PassThrough();
-      const stdin = new PassThrough();
-      const writes: string[] = [];
-      stdin.on("data", (chunk: Buffer) => writes.push(...chunk.toString().split("\n").filter(Boolean)));
-      const child = Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough() }) as unknown as ChildProcess;
-      const entry = { child, stdout, stdin, writes, killed: false };
-      (child as unknown as { kill: () => boolean }).kill = () => { entry.killed = true; return true; };
-      children.push(entry);
-      return child;
-    };
-    return { children, spawnProcess };
-  }
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
-
-  test("matches out-of-order responses by id, times out a hung request, and restarts after a crash", async () => {
-    const { children, spawnProcess } = fakeProcesses();
-    const helper = new ScreenPointHelper({ findBinary: () => "/bin/helm-screen-point", spawnProcess, timeoutMs: 60 });
-    expect(helper.running).toBe(false); // spawned on demand only
-    const a = helper.hit(10, 20, { helmPid: 1 });
-    const b = helper.permission();
-    await tick();
-    expect(children).toHaveLength(1);
-    const ids = children[0]!.writes.map((line) => JSON.parse(line).id);
-    children[0]!.stdout.write("garbage line\n");
-    children[0]!.stdout.write(`{"id":${ids[1]},"ok":true,"trusted":true}\n`);
-    children[0]!.stdout.write(`{"id":${ids[0]},"ok":true,"hit":{"role":"AXRow","bounds":{"x":1,"y":2,"width":30,"height":40}}}\n`);
-    expect(await b).toBe(true);
-    expect(await a).toMatchObject({ role: "AXRow", bounds: { x: 1, y: 2, width: 30, height: 40 } });
-
-    // A request with no answer times out without killing the helper.
-    const hung = helper.hit(1, 1);
-    await expect(hung).rejects.toMatchObject({ code: "timeout" });
-    expect(helper.running).toBe(true);
-
-    // A crash rejects everything in flight; the next request respawns.
-    const inflight = helper.hit(2, 2);
-    await tick();
-    children[0]!.child.emit("exit", 1, null);
-    await expect(inflight).rejects.toMatchObject({ code: "exited" });
-    expect(helper.running).toBe(false);
-    const again = helper.permission();
-    await tick();
-    expect(children).toHaveLength(2);
-    const nextId = JSON.parse(children[1]!.writes[0]!).id;
-    children[1]!.stdout.write(`{"id":${nextId},"ok":false,"code":"not_trusted","error":"Accessibility permission is not granted."}\n`);
-    await expect(again).rejects.toBeInstanceOf(ScreenPointHelperError);
-
-    // stop(): pending requests reject, stdin closes, process is killed.
-    const pending = helper.hit(3, 3);
-    helper.stop();
-    await expect(pending).rejects.toMatchObject({ code: "stopped" });
-    expect(children[1]!.killed).toBe(true);
-    expect(helper.running).toBe(false);
-  });
-
-  test("reports a missing helper binary without throwing synchronously", async () => {
-    const helper = new ScreenPointHelper({ findBinary: () => undefined });
-    expect(helper.available).toBe(false);
-    await expect(helper.hit(1, 1)).rejects.toMatchObject({ code: "missing_helper" });
-  });
-});
-
-/* ------------------------------------------------------------------------- */
-/* 3. Popover placement + drag geometry                                       */
+/* 1. Popover placement + drag geometry                                       */
 /* ------------------------------------------------------------------------- */
 
 describe("Point & Ask geometry", () => {
@@ -349,10 +171,7 @@ describe("<helm_point_context>", () => {
 });
 
 describe("Point targets + mini-chat state", () => {
-  test("OS hits need bounds; the overlay and composer keep their look and wording", () => {
-    expect(targetFromOsHit({ role: "AXButton" })).toBeUndefined();
-    expect(targetFromOsHit({ role: "AXButton", appName: "Calendar", title: "Launch review", bounds: { x: 1, y: 2, width: 3, height: 4 } }))
-      .toMatchObject({ kind: "element", source: "os", appName: "Calendar", title: "Launch review" });
+  test("the overlay and composer keep their look and wording", () => {
     expect(POINT_OVERLAY_HTML).toContain("border: 1.5px solid var(--hl)");
     expect(POINT_OVERLAY_HTML).toContain("cubic-bezier(0.22, 1, 0.36, 1)");
     expect(POINT_POPOVER_HTML).toContain("Ask anything about this&#x2026;");
@@ -472,8 +291,6 @@ describe("Point targets + mini-chat state", () => {
     }, "pt_9");
     expect(chat).toEqual({ sessionId: "pt_9", phase: "working", threadId: "thr_1", messages: [{ id: "1", role: "owner", text: "hi" }] });
     expect(sanitizeChatSnapshot("nope", "pt_9")).toBeUndefined();
-    expect(parseMediaSourceWindowId("window:1234:0")).toBe(1234);
-    expect(parseMediaSourceWindowId("screen:1:0")).toBeUndefined();
     expect(fileUrl("/Users/me/.helm/point/a b.png")).toBe("file:///Users/me/.helm/point/a%20b.png");
   });
 });
@@ -488,9 +305,8 @@ describe("Point & Ask hotkey", () => {
     for (const manager of managers.splice(0)) manager.dispose();
     mockGlobalShortcuts.clear();
   });
-  const make = (platform: NodeJS.Platform = "darwin") => {
-    const helper = new ScreenPointHelper({ findBinary: () => undefined });
-    const manager = new ScreenPointManager({ mainWindow: () => undefined, showThread: () => {}, preloadPath: "/x/preload.cjs", platform, helper, screenshotDir: "/tmp/helm-point-test" });
+  const make = (platform: NodeJS.Platform = "linux") => {
+    const manager = new ScreenPointManager({ mainWindow: () => undefined, showThread: () => {}, preloadPath: "/x/preload.cjs", platform, screenshotDir: "/tmp/helm-point-test" });
     managers.push(manager);
     return manager;
   };

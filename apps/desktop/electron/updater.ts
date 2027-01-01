@@ -1,9 +1,9 @@
 /**
- * Native Helm Desktop self-update: download the release installer, verify it
+ * Native Helm Desktop (Linux) self-update: download the release AppImage, verify it
  * against the release's `SHA256SUMS.txt`, install it in place, and relaunch.
  *
  * Installer names match `desktopFiles` in packages/daemon/src/updates/release-client.ts
- * (`Helm_<version>_aarch64.dmg`, `Helm_<version>_amd64.AppImage`, …).
+ * (`Helm_<version>_amd64.AppImage`, …).
  */
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -13,7 +13,6 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { compareSemver, downloadBytes, isNewerVersion, parseSemver, RELEASE_DOWNLOAD, type DownloadLimits } from "@helm/protocol";
-import { checkMacApp } from "@helm/protocol/mac-app-node";
 import { withUpdateLock } from "@helm/protocol/update-lock-node";
 
 /** Helm starts again after an update without bringing Ardia to the front. */
@@ -101,8 +100,6 @@ export interface UpdaterDeps {
 }
 
 const SUFFIXES: Record<string, string[]> = {
-  "darwin-arm64": ["aarch64.dmg"],
-  "darwin-x64": ["x64.dmg"],
   "linux-x64": ["amd64.AppImage"],
   "linux-arm64": ["aarch64.AppImage"],
 };
@@ -114,10 +111,6 @@ export function assetNames(version: string, platform = process.platform, arch = 
 /** Where this installation lives, when it can replace itself. */
 export function installation(host: Pick<UpdaterHost, "isPackaged" | "execPath">, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
   if (!host.isPackaged || !assetNames("", platform).length) return undefined;
-  if (platform === "darwin") {
-    const app = "/Applications/Helm.app";
-    return host.execPath.startsWith(`${app}/`) ? app : undefined;
-  }
   if (platform === "linux") {
     const path = env.APPIMAGE;
     if (!path || !isAbsolute(path) || !path.endsWith(".AppImage")) return undefined;
@@ -256,56 +249,6 @@ async function installLinux(target: string, asset: string, version: string, inst
   deps.relaunch(target, []);
 }
 
-declare const verified: unique symbol;
-/** Path of a bundle that passed `verifyMacApp`. Only that function makes one, so a missing `await` cannot compile. */
-export type VerifiedApp = string & { readonly [verified]: true };
-
-/** Refuses what isn't this Helm in the version that was asked for, signed by the developer who signed the one at `target`. */
-export async function verifyMacApp(next: string, target: string, version: string, child: RunChild = runChild): Promise<VerifiedApp> {
-  await checkMacApp((program, args) => run(child, program, args), { installed: target, next, version });
-  return next as VerifiedApp;
-}
-
-/** Synchronous on purpose: nothing may run between the two renames. */
-export function swapMacApp(staged: VerifiedApp, target: string, previous: string): void {
-  renameSync(target, previous);
-  try {
-    renameSync(staged, target);
-  } catch (error) {
-    renameSync(previous, target);
-    throw error;
-  }
-}
-
-async function installMac(target: string, asset: string, version: string, stage: string, installedAtLeast: (v: string) => boolean, deps: UpdaterDeps): Promise<void> {
-  const { child } = deps;
-  const mount = join(stage, "mount");
-  mkdirSync(mount);
-  await run(child, "/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, asset]);
-  let failure: unknown;
-  try {
-    await withLock(target, deps, async (lock) => {
-      const current = (await run(child, "/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", join(target, "Contents/Info.plist")])).trim();
-      if (installedAtLeast(current)) return;
-      const staged = join(lock, "Helm.app");
-      await run(child, "/usr/bin/ditto", [join(mount, "Helm.app"), staged]);
-      const app = await verifyMacApp(staged, target, version, child);
-      // Only drop quarantine; non-zero just means there was none. Other xattrs stay intact.
-      await child("/usr/bin/xattr", ["-dr", "com.apple.quarantine", staged]);
-      swapMacApp(app, target, join(lock, "Helm.previous.app"));
-    });
-  } catch (error) {
-    failure = error;
-  }
-  try {
-    await run(child, "/usr/bin/hdiutil", ["detach", mount]);
-  } catch {
-    try { await run(child, "/usr/bin/hdiutil", ["detach", "-force", mount]); } catch { /* best effort */ }
-  }
-  if (failure) throw failure;
-  deps.relaunch("/usr/bin/open", ["-n", "-a", "/Applications/Helm.app", "--args", QUIET_START]);
-}
-
 let updating = false;
 
 const defaultDeps: UpdaterDeps = { platform: process.platform, arch: process.arch, installation: (host) => installation(host), child: runChild, relaunch, limits: RELEASE_DOWNLOAD };
@@ -344,7 +287,6 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, over
     host.emit({ phase: "installing", detail: `Installing Helm v${version}…` });
     const installedAtLeast = (installed: string) => !!parseSemver(installed) && compareSemver(installed, version) >= 0;
     if (deps.platform === "linux") await installLinux(target, asset, version, installedAtLeast, deps);
-    else if (deps.platform === "darwin") await installMac(target, asset, version, stage, installedAtLeast, deps);
     else throw new Error("Desktop updates are unavailable on this platform.");
     host.emit({ phase: "restarting", progressPercent: 100, detail: "Relaunching Helm…" });
     host.exit();

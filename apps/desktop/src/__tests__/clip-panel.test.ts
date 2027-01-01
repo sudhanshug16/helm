@@ -90,25 +90,6 @@ test("a recording that can't start brings the panel back with the reason", async
   expect(panel.open).toBe(true);
 });
 
-test("macOS is asked only for what this clip uses, and a no records nothing", async () => {
-  const asked = async (options: Partial<ClipRecordOptions>, grants = true) => {
-    const { panel, w, seen } = world({ platform: "darwin" });
-    w.status = { screen: "granted", microphone: "not-determined", camera: "not-determined" }; w.grants = grants;
-    panel.show(); w.wait(PRESS_GUARD_MS);
-    const error = await panel.start({ ...OPTIONS, ...options }).then(() => "", (cause: Error) => cause.message);
-    return { log: seen().filter((line) => line !== "show"), error };
-  };
-  expect((await asked({ mode: "screen", includeMic: false })).log).toEqual(["hide", "clips.start", "closed"]);
-  expect((await asked({ mode: "screen" })).log).toEqual(["ask macOS: microphone", "hide", "clips.start", "closed"]);
-  expect((await asked({})).log).toEqual(["ask macOS: microphone", "ask macOS: camera", "hide", "clips.start", "closed"]);
-  expect(await asked({}, false)).toEqual({ log: ["ask macOS: microphone"], error: "macOS doesn't let Helm use the microphone." });
-});
-
-test("without macOS's screen permission no picture of the screen is asked for", async () => {
-  const { panel, w } = world({ platform: "darwin" }); w.status.screen = "denied";
-  expect(await panel.sources()).toEqual([]);
-});
-
 test("only the panel itself is heard", async () => {
   const { panel, seen } = world();
   const answers = new Map<string, (event: { sender: unknown }, input?: unknown) => unknown>();

@@ -65,7 +65,7 @@ export function trayStatus(engine: EngineFacts, connected: boolean, view: SetupV
 
 /** One line for a dictation key that doesn't work, which a press on it helps with. */
 export function hotkeyProblem({ shortcut, state }: DictationHotkey): string | undefined {
-  const key = formatAcceleratorLabel(shortcut, process.platform === "darwin").replace(/ \(.*\)$/, "");
+  const key = formatAcceleratorLabel(shortcut, false).replace(/ \(.*\)$/, "");
   if (state === "permission") return `${key} Needs Accessibility…`;
   if (state === "restart") return `Restart Helm to Use ${key}`;
   if (state === "failed") return isSingleModifierShortcut(shortcut) ? `${key} Stopped Working. Try Again` : `${key} Is Used by Another App…`;

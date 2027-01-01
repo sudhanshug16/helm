@@ -91,7 +91,7 @@ function makeBubble(opts: { platform?: string } = {}) {
       getDisplayNearestPoint: () => PRIMARY,
       getCursorScreenPoint: () => ({ x: 10, y: 10 }),
     },
-    platform: opts.platform ?? "darwin",
+    platform: opts.platform ?? "linux",
   };
   return { bubble: new ClipCameraBubble(deps), windows };
 }
@@ -120,7 +120,7 @@ describe("Clips: live floating webcam bubble", () => {
     expect(win.loadedUrl.startsWith("data:text/html")).toBe(true);
     expect(decodeURIComponent(win.loadedUrl)).toContain("scaleX(-1)");
     expect(win.visible).toBe(true);
-    expect(res).toMatchObject({ ok: true, contentProtected: true, visible: true });
+    expect(res).toMatchObject({ ok: true, contentProtected: false, visible: true });
     // Second display, bottom-right, matching the composited bubble on that display.
     expect(res.bounds).toEqual(floatingBubbleBounds(SECOND.bounds, "bottom-right"));
     expect(win.bounds).toEqual(res.bounds);

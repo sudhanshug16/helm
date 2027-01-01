@@ -144,7 +144,7 @@ test("the whole way: Ardia arrives, Helm adds itself, it is switched on, the win
   world.found = true; await Bun.sleep(60);
   expect(ardia.inPlace).toBe(true);
   expect(setup.view!.steps.map((step) => step.state)).toEqual(["done", "done", "now"]);
-  await setup.act({ type: "openPlugins" }); expect(world.opened).toEqual(["ardia://settings/plugins"]);
+  await setup.act({ type: "openPlugins" }); expect(world.opened).toEqual([undefined]);
   ardia.connected = true; setup.connected(true); await Bun.sleep(1100);
   expect([world.closed, world.done, world.opened.at(-1)]).toEqual([1, 1, "home"]);
   await setup.openHelm(true); expect([world.windows, world.opened.length]).toEqual([1, 2]);
@@ -221,7 +221,7 @@ test("a dictation key that doesn't work is said in the menu bar item, in one lin
   let pressed = 0;
   const host = { ...menuHost, canUpdate: false, fixHotkey: () => { pressed++; } };
   const lines = (hotkey: DictationHotkey) => trayTemplate({ ...host, hotkey: () => hotkey }).flatMap((item) => item.label ?? []);
-  const key = process.platform === "darwin" ? "Right Option" : "Right Alt";
+  const key = "Right Alt";
   expect(lines({ shortcut: "RightOption", state: "permission" })).toEqual(["Helm 0.2.1 is running", `${key} Needs Accessibility…`, "Record a Clip…", "Open Ardia", "Set Up…", "Quit Helm"]);
   expect(lines({ shortcut: "RightOption", state: "restart" })[1]).toBe(`Restart Helm to Use ${key}`);
   expect(lines({ shortcut: "RightOption", state: "failed" })[1]).toBe(`${key} Stopped Working. Try Again`);

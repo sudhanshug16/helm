@@ -465,7 +465,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     const hud = fakeHud();
     const main = fakeMain();
     const manager = new DictationManager(main.win as never, {
-      platform: "darwin",
+      platform: "linux",
       spoolDir,
       screen: screenApi as never,
       createHudWindow: hud.create,
@@ -474,7 +474,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
 
     cursor = { x: 600, y: 400 };
     manager.updateHud(listening);
-    expect(hud.options()).toMatchObject({ type: "panel", focusable: false, acceptFirstMouse: true, show: false, frame: false });
+    expect(hud.options()).toMatchObject({ focusable: false, acceptFirstMouse: true, show: false, frame: false });
     expect(hud.options()!.webPreferences).toMatchObject({ sandbox: true, contextIsolation: true, nodeIntegration: false });
     expect(hud.options()!.webPreferences!.preload).toContain("dictation-hud-preload");
     expect(hud.calls.showInactive).toBe(1);
@@ -584,7 +584,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     let hudWin: { setPosition: (x: number, y: number) => void } | undefined;
     const main = fakeMain();
     const manager = new DictationManager(main.win as never, {
-      platform: "darwin",
+      platform: "linux",
       spoolDir,
       screen: multiScreen as never,
       createHudWindow: (opts) => {
@@ -610,17 +610,13 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     manager.updateHud(listening);
     expect(hud.bounds()).toEqual({ x: 100, y: 124, width: 360, height: 56 });
 
-    // Pill still visible from the `done` timer when the next recording starts on display 2's Space:
-    // re-positioned there and re-joined to all workspaces before showInactive.
+    // Hide then start on display 2: re-positioned on the active display.
     manager.updateHud({ phase: "done" });
-    workspaces.length = 0;
-    onTop.length = 0;
+    manager.updateHud({ phase: "idle" });
     const shows = hud.calls.showInactive;
     cursor = { x: 2000, y: 500 };
     manager.updateHud(listening);
     expect(hud.bounds()).toEqual({ x: 1280 + 780, y: 1002, width: 360, height: 56 });
-    expect(workspaces).toEqual([[true, { visibleOnFullScreen: true, skipTransformProcessType: true }]]);
-    expect(onTop).toEqual([[true, "screen-saver"]]);
     expect(hud.calls.showInactive).toBe(shows + 1);
 
     // Level updates while listening never re-position (a drag in progress is never snapped back).
@@ -628,7 +624,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     cursor = { x: 300, y: 300 };
     manager.updateHud({ ...listening, level: 0.9 });
     expect(hud.bounds()).toEqual({ x: 1280 + 780, y: 1002, width: 360, height: 56 });
-    expect(workspaces.length).toBe(1);
+    expect(hud.calls.moves).toBe(0);
 
     // A 1-2px rounding delta on hide never saves a spurious drag position.
     hudWin!.setPosition(2062, 1001);
