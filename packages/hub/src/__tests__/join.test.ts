@@ -57,6 +57,8 @@ describe("the page of an invite link", () => {
     const hub = startHub(), link = await invite(hub, "sam@acme.test", "Sam"), { token } = parseHubJoinLink(link)!;
     const opened = await openPage(hub, link);
     expect(opened.page.text).toContain("Join hub.acme.test");
+    expect(opened.page.text).toContain("Settings › Company");
+    expect(opened.page.text).not.toContain("Settings, Helm Hub");
     expect(opened.page.text).toContain('href="download/mac"');
     expect(opened.shown()).toEqual(["open"]);
     expect(opened.text("who")).toBe("Sam (sam@acme.test)");

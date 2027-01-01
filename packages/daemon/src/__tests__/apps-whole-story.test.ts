@@ -313,6 +313,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     const setupR1Res = await hubCall(hub, "PUT", "/api/setup", {
       key: adminUser.key,
       body: {
+        baseRelease: 1,
         words: "Initial BrightFold Laundry company setup.",
         doc: {
           schemaVersion: 1,
@@ -391,7 +392,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     // Maya, Sam, and Eli sync Company Setup -> each gets connection, skill, fact, dictation word, AND Orders Desk v1!
     for (const emp of [mayaPod, samPod, eliPod]) {
       const synced = await emp.rpc("company.setup.sync", {});
-      expect(synced.status.release).toBe(1);
+      expect(synced.status.release).toBe(2);
       await emp.rpc("apps.updateCheck", {});
       const appsList = await emp.rpc("apps.list");
       const orders = appsList.items.find((a: { origin?: { hubAppId: string } | null }) => a.origin?.hubAppId === ordersHubId);
@@ -746,7 +747,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     const askConfirm = await samPod.rpc("apps.action", {
       appId: samFinal.id,
       pageId: ordersV1.homePageId,
-      actionKey: "Refund order",
+      actionKey: "itm_btnref01",
       componentId: "cmp_table001",
       row: sampleRow,
       confirmed: false,
@@ -765,7 +766,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     const uncertain = await samPod.rpc("apps.action", {
       appId: samFinal.id,
       pageId: ordersV1.homePageId,
-      actionKey: "Refund order",
+      actionKey: "itm_btnref01",
       componentId: "cmp_table001",
       row: sampleRow,
       confirmed: true,
@@ -778,7 +779,7 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     const retrySameId = await samPod.rpc("apps.action", {
       appId: samFinal.id,
       pageId: ordersV1.homePageId,
-      actionKey: "Refund order",
+      actionKey: "itm_btnref01",
       componentId: "cmp_table001",
       row: sampleRow,
       confirmed: true,

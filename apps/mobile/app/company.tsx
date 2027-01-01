@@ -15,7 +15,7 @@ import { useThemeColors } from "../src/lib/theme";
 
 const KIND_LABELS: Record<SetupItemKind, string> = {
   app: "Apps",
-  connection: "Connections",
+  connection: "Tools",
   skill: "Skills",
   fact: "Company facts",
   site: "Sites",
@@ -262,8 +262,18 @@ export default function CompanySettingsScreen() {
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
       <BackHeader
-        title="Company"
+        title={status?.companyName || "Company"}
         subtitle={status?.connected ? roleLabel(status.role) : "Shared apps and setup"}
+        right={
+          <Button
+            size="sm"
+            tone="primary"
+            label="Check updates"
+            loading={syncing}
+            disabled={!online || syncing}
+            onPress={() => void syncNow()}
+          />
+        }
       />
 
       {!online ? (
@@ -326,8 +336,18 @@ export default function CompanySettingsScreen() {
             <Panel style={{ padding: 14, gap: 10 }}>
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                 <View style={s.row}>
+                  {status.companyIcon?.startsWith("data:image/") ? (
+                    <Image
+                      source={{ uri: status.companyIcon }}
+                      style={{ width: 28, height: 28, borderRadius: 8 }}
+                    />
+                  ) : status.companyIcon ? (
+                    <Text style={{ fontSize: 18 }}>{status.companyIcon}</Text>
+                  ) : null}
                   <StatusDot tone="green" />
-                  <Text style={s.label}>Connected · {roleLabel(status.role)}</Text>
+                  <Text style={s.label}>
+                    {status.companyName ? `${status.companyName} · ${roleLabel(status.role)}` : `Connected · ${roleLabel(status.role)}`}
+                  </Text>
                 </View>
                 {status.syncedAt ? <Text style={s.muted}>Checked {timeAgo(status.syncedAt)}</Text> : null}
               </View>
@@ -397,55 +417,80 @@ export default function CompanySettingsScreen() {
             {approvals.length > 0 ? (
               <View style={{ gap: 8 }}>
                 <SectionHeader title="Waiting for approval" detail={String(approvals.length)} />
-                {approvals.map((item) => (
-                  <View key={item.id} style={[s.panel, { padding: 14, gap: 10 }]}>
-                    <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <Text style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{item.name}</Text>
-                        <Text style={s.muted}>By {item.authorName} · {formatUpdateDate(item.submittedAt)}</Text>
+                {approvals.map((item) => {
+                  const shots = (item.screenshots ?? []).filter((src) => /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(src));
+                  const conns = item.connections ?? [];
+                  return (
+                    <View key={item.id} style={[s.panel, { padding: 14, gap: 10 }]}>
+                      <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                          <Text style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{item.name}</Text>
+                          <Text style={s.muted}>By {item.authorName} · {formatUpdateDate(item.submittedAt)}</Text>
+                        </View>
+                        <Chip label={item.release <= 1 ? "New" : "Update"} tone="accent" selected />
                       </View>
-                      <Chip label={item.release <= 1 ? "New" : "Update"} tone="accent" selected />
-                    </View>
-                    {item.about ? <Text style={s.body}>{item.about}</Text> : null}
-                    {item.words ? <Text style={s.muted}>What changed: {item.words}</Text> : null}
-                    <Text style={s.muted}>
-                      Reads: {item.reads.length ? item.reads.join(", ") : "None"} · Changes: {item.writes.length ? item.writes.join(", ") : "Read-only"}
-                    </Text>
-                    {item.screenshots.length > 0 ? (
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-                        {item.screenshots.map((uri, idx) => (
+                      {item.about ? <Text style={s.body}>{item.about}</Text> : null}
+                      {item.words ? <Text style={s.muted}>Author's note: {item.words}</Text> : null}
+                      {item.requiresApprovalReason ? (
+                        <Text style={[s.muted, { color: c.gold }]}>{item.requiresApprovalReason}</Text>
+                      ) : null}
+                      {shots.length > 0 ? (
+                        <View style={{ gap: 4 }}>
+                          <Text style={s.muted}>Picture from the author</Text>
                           <Image
-                            key={idx}
-                            source={{ uri }}
-                            accessibilityLabel={`${item.name} preview ${idx + 1}`}
-                            resizeMode="cover"
-                            style={{ width: 180, height: 112, borderRadius: 10, backgroundColor: c.panelAlt, borderWidth: 1, borderColor: c.line }}
+                            source={{ uri: shots[0]! }}
+                            accessibilityLabel={`Picture from the author: ${item.name}`}
+                            style={{ width: "100%", height: 170, borderRadius: 10, backgroundColor: c.panelAlt }}
+                            resizeMode="contain"
                           />
-                        ))}
-                      </ScrollView>
-                    ) : null}
-                    {item.requiresApprovalReason ? (
-                      <Text style={[s.muted, { color: c.gold }]}>{item.requiresApprovalReason}</Text>
-                    ) : null}
-                    <View style={s.actions}>
-                      <Button
-                        size="sm"
-                        tone="primary"
-                        label="Approve"
-                        loading={busyKey === `apr-${item.id}`}
-                        disabled={!online || Boolean(busyKey)}
-                        onPress={() => void decideApproval(item, true)}
-                      />
-                      <Button
-                        size="sm"
-                        tone="danger"
-                        label="Decline"
-                        disabled={!online || Boolean(busyKey)}
-                        onPress={() => void decideApproval(item, false)}
-                      />
+                        </View>
+                      ) : null}
+                      <View style={[s.panelClear, { padding: 10, gap: 6 }]}>
+                        <Text style={s.muted}>
+                          <Text style={{ fontWeight: "700", color: c.text }}>Reads: </Text>
+                          {item.reads.length ? item.reads.join(", ") : "Does not read company records."}
+                        </Text>
+                        <Text style={s.muted}>
+                          <Text style={{ fontWeight: "700", color: item.writes.length ? c.gold : c.text }}>Changes: </Text>
+                          {item.writes.length ? item.writes.join(", ") : "Read-only — does not change any data."}
+                        </Text>
+                        <Text style={s.muted}>
+                          <Text style={{ fontWeight: "700", color: c.text }}>Connects to: </Text>
+                          {conns.length
+                            ? conns.map((conn) => `${conn.name}${conn.inCompanySetup === false ? " (New tool)" : ""}`).join(", ")
+                            : "Uses existing company tools."}
+                        </Text>
+                        <Text style={s.muted}>
+                          <Text style={{ fontWeight: "700", color: c.text }}>What is new: </Text>
+                          {item.changes.length ? item.changes.join("; ") : (item.words || "First release of this app.")}
+                        </Text>
+                      </View>
+                      <View style={s.actions}>
+                        <Button
+                          size="sm"
+                          tone="primary"
+                          label="Approve & make live"
+                          loading={busyKey === `apr-${item.id}`}
+                          disabled={!online || Boolean(busyKey)}
+                          onPress={() => void decideApproval(item, true)}
+                        />
+                        <Button
+                          size="sm"
+                          label="Approve & trust"
+                          disabled={!online || Boolean(busyKey)}
+                          onPress={() => void decideApproval(item, true, true)}
+                        />
+                        <Button
+                          size="sm"
+                          tone="danger"
+                          label="Decline"
+                          disabled={!online || Boolean(busyKey)}
+                          onPress={() => void decideApproval(item, false)}
+                        />
+                      </View>
                     </View>
-                  </View>
-                ))}
+                  );
+                })}
               </View>
             ) : null}
 
@@ -469,7 +514,10 @@ export default function CompanySettingsScreen() {
 
             {/* What you have from the company */}
             <View style={{ gap: 12 }}>
-              <SectionHeader title="What you have from the company" detail={String(status.items.length)} />
+              <SectionHeader
+                title={status.companyName ? `What you have from ${status.companyName}` : "What you have from the company"}
+                detail={String(status.items.length)}
+              />
               {groupedItems.length === 0 ? (
                 <EmptyState title="Nothing from the company yet" body="Shared apps, connections, and skills will appear here." />
               ) : (

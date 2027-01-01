@@ -56,11 +56,18 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
   return <Panel title="Join your company" icon={LogIn}>
     <div className="flex flex-col gap-3 p-4">
       {invite ? <>
-        <p className="text-sm text-fg">Join <span className="font-semibold">{invite.hubName}</span> at <span className="font-mono">{hostOf(invite.hubUrl)}</span> as {invite.name || invite.email}{invite.name && <span className="text-fg-3"> ({invite.email})</span>}?</p>
-        <p className="text-xs text-fg-2">Helm keeps your chats, tasks, files and secrets in sync through this Hub. Join only if you know this address.</p>
+        <div className="flex items-center gap-2.5">
+          {invite.hubIcon && (
+            invite.hubIcon.startsWith("data:image/")
+              ? <img src={invite.hubIcon} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />
+              : <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-base">{invite.hubIcon}</span>
+          )}
+          <p className="text-sm text-fg">Join <span className="font-semibold">{invite.hubName}</span> at <span className="font-mono">{hostOf(invite.hubUrl)}</span> as {invite.name || invite.email}{invite.name && <span className="text-fg-3"> ({invite.email})</span>}?</p>
+        </div>
+        <p className="text-xs text-fg-2">Helm keeps your chats, tasks, files and secrets in sync through this company server. Join only if you know this address.</p>
         {invite.commands.length
-          ? <div className="flex flex-col gap-1.5 text-xs text-warn"><p>Joining adds what your company set up, its template. Tools in it run these commands on this computer, with your rights:</p><CommandList commands={invite.commands} /></div>
-          : <p className="text-xs text-fg-2">Joining adds what your company set up, its template. It can hold tools that run commands on this computer. Right now there are none.</p>}
+          ? <div className="flex flex-col gap-1.5 text-xs text-warn"><p>Joining adds the apps and tools your company set up. Tools in it run these commands on this computer, with your rights:</p><CommandList commands={invite.commands} /></div>
+          : <p className="text-xs text-fg-2">Joining adds the apps and tools your company set up. It can hold tools that run commands on this computer. Right now there are none.</p>}
         {leaves && <p className="text-xs text-warn">This computer leaves {hostOf(leaves.url)}{leaves.email && `, where you are ${leaves.email}`}. Everything in this Helm goes to {invite.email}.</p>}
         <div className="flex gap-2">
           <button type="button" className="btn btn-primary" disabled={joining.busy} onClick={() => void joining.run(join)}>{joining.busy && <Spinner size={12} className="text-primary-ink" />} Join</button>
@@ -112,11 +119,11 @@ export function companyItems({ agents, template, appliedVersion, status }: {
   if (ready.length) items.push({ id: "company:agents", kind: "agents", title: ready.map(({ name }) => name).join(", "), done: mode !== "never", detail: AGENTS_USED[mode] });
   for (const { name, message } of agents.filter((account) => !account.ready)) items.push({ id: `company:agents:${name}`, kind: "agents", title: name, done: false, detail: message });
   const learned = [count(template?.habits.length ?? 0, "habit"), count(template?.memory.workingBlocks.filter((note) => /^guide:/i.test(note.title)).length ?? 0, "skill")].filter(Boolean);
-  if (learned.length) items.push({ id: "company:habits", kind: "habits", title: learned.join(" and "), done: !!appliedVersion, detail: appliedVersion ? "Added to your Helm" : "Apply the template to add them" });
+  if (learned.length) items.push({ id: "company:habits", kind: "habits", title: learned.join(" and "), done: !!appliedVersion, detail: appliedVersion ? "Added to your Helm" : "Sync your company setup to add them" });
   const pod = status?.identity?.cloudPod;
   const room = status?.identity?.availableRegions?.some((region) => region.availableSlots > 0);
   if (pod || room) items.push({
-    id: "company:container", kind: "container", title: "Your always-on container", done: pod?.status === "running",
+    id: "company:container", kind: "container", title: "Your always-on cloud computer", done: pod?.status === "running",
     detail: pod?.status === "running" ? "Works for you while this computer is off" : pod?.status === "error" ? "Has a problem. Ask your admin if it stays like this" : pod?.status === "stopped" ? "Stopped" : "Starts by itself",
   });
   return items;

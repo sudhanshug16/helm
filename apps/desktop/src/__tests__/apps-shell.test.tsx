@@ -292,6 +292,10 @@ function makeFakeAppsApi(seed: {
       calls.push("apps.list");
       return { items: [...store.values()].map((e) => e.summary) };
     },
+    async dismissNotice(noticeId) {
+      calls.push(`apps.dismissNotice:${noticeId}`);
+      return { ok: true as const };
+    },
     async get(appId) {
       calls.push(`apps.get:${appId}`);
       const entry = store.get(appId);
@@ -773,6 +777,8 @@ describe("News, Questions, Share, History, and Settings › Company", () => {
     };
     const status: CompanySetupStatus = {
       connected: true,
+      companyName: "FreshFold Laundry",
+      companyIcon: "🧺",
       role: "admin",
       release: 4,
       latestRelease: 4,
@@ -793,14 +799,16 @@ describe("News, Questions, Share, History, and Settings › Company", () => {
         hubAppId: "orientations" as HubAppId,
         name: "Orientations",
         about: "Weekly driver onboarding",
+        audience: "everybody",
         authorId: "usr_1",
         authorName: "Sam",
         release: 1,
         words: "First version",
         reads: ["orientations"],
         writes: ["mark attended"],
-        changes: [],
-        screenshots: [],
+        changes: ["First release of Orientations"],
+        connections: [{ name: "FreshFold Laundry", url: "https://freshfold.example/service", inCompanySetup: true }],
+        screenshots: ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="],
         submittedAt: new Date(NOW).toISOString(),
       },
     ];
@@ -808,14 +816,67 @@ describe("News, Questions, Share, History, and Settings › Company", () => {
     const html = renderToStaticMarkup(
       <CompanySettings api={stubCompanyApi} initial={{ status, approvals, now: NOW, hideServerSettings: true }} />,
     );
+    expect(html).toContain("FreshFold Laundry");
     expect(html).toContain("First steps");
     expect(html).toContain("Sign in to FreshFold Laundry");
-    expect(html).toContain("What you have from the company");
+    expect(html).toContain("What you have from FreshFold Laundry");
     expect(html).toContain("Today&#x27;s late orders");
     expect(html).toContain("Quick questions about updates");
     expect(html).toContain("What&#x27;s new");
     expect(html).toContain("Waiting for approval");
-    expect(html).toContain("Approve &amp; trust author");
+    expect(html).toContain("What it reads");
+    expect(html).toContain("What it changes");
+    expect(html).toContain("Where it connects to");
+    expect(html).toContain("Company tool");
+    expect(html).toContain("Approve &amp; make live");
+    expect(html).toContain("Trust Sam for future updates");
+    expect(html).not.toMatch(/\b(Master Template|secret store|MCP|Cloud Pod)\b/i);
+  });
+
+  test("ShareSheet tells non-editors honestly that an admin will review before going live, and AppsHome shows turned-off notices", () => {
+    const doc = makeLateOrdersDoc();
+    const summary = makeSummary(doc);
+    const html = renderToStaticMarkup(
+      <ShareSheet
+        summary={summary}
+        doc={doc}
+        userRole="person"
+        companyName="FreshFold Laundry"
+        onShare={async () => ({ state: "waiting", release: 1, message: "Sent." })}
+        onClose={() => {}}
+      />,
+    );
+    expect(html).toContain("Send for approval");
+    expect(html).toContain("An admin will review");
+    expect(html).toContain("company setup");
+
+    const homeHtml = renderToStaticMarkup(
+      <AppsHome
+        apps={[summary]}
+        catalogue={[]}
+        companyName="FreshFold Laundry"
+        removedNotices={[
+          {
+            id: "notice_1",
+            hubAppId: "dispatch-board" as HubAppId,
+            appName: "Driver Dispatch Board",
+            kind: "withdrawn",
+            reason: "Replaced by the Drivers tab inside FreshFold Orders Desk.",
+            at: new Date(NOW).toISOString(),
+          },
+        ]}
+        onRetryList={() => {}}
+        onOpen={() => {}}
+        onBuildFromPrompt={async () => {}}
+        onCreateBlank={async () => {}}
+        onInstall={async () => {}}
+        onRename={async () => {}}
+        onDelete={async () => {}}
+        onDismissRemovedNotice={async () => {}}
+      />,
+    );
+    expect(homeHtml).toContain("Driver Dispatch Board was turned off by FreshFold Laundry");
+    expect(homeHtml).toContain("Replaced by the Drivers tab inside FreshFold Orders Desk.");
   });
 });
 
