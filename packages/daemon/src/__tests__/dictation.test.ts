@@ -400,7 +400,7 @@ describe("Helm Dictation service", () => {
         }) as typeof fetch;
         const secrets = new SecretStore(undefined, {});
         secrets.set("openai_api_key", "sk-vault");
-        if (opts.polishKey) secrets.set("dictation_polish_api_key", opts.polishKey);
+        if (opts.polishKey) secrets.set("dictation_polish_api_key/https/polish.other.example", opts.polishKey);
         const svc = new DictationService({
           core, secrets, env: { OPENAI_API_KEY: "hk_FROM_SHELL" }, fetch: fetchImpl, retryDelayMs: 1,
           getHubProxyOverride: (p) => opts.hub ? { baseUrl: `${HUB}/${p}/v1`, apiKey: "hk_PERSON" } : undefined,
@@ -436,6 +436,13 @@ describe("Helm Dictation service", () => {
         { url: `${POLISH_URL}/chat/completions`, auth: "Bearer own-polish-key" },
       ]);
       expect(status.polishDetail).toContain("polish.other.example (own key)");
+    });
+
+    test("a key saved for one address never goes to another", async () => {
+      for (const polishBaseUrl of ["https://new.example/v1", "https://polish.other.example:8443/v1", "http://polish.other.example/v1"]) {
+        const { calls } = await dictate({ config: { polishBaseUrl }, hub: false, polishKey: "own-polish-key" });
+        expect(calls[1]).toMatchObject({ url: `${polishBaseUrl}/chat/completions`, auth: null });
+      }
     });
 
     test("when it fails, the next engine is asked at its own address with its own key", async () => {

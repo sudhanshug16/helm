@@ -1,9 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { primeAcpModels } from "../components/ModelPicker";
 import { buildSwitchedRoleTemplate, ModelSwitcher, modelTriggerLabel } from "../components/ModelSwitcher";
-import { storeHarness } from "./helpers/store";
+import { credentialHint } from "../lib/provider-credentials";
+import { field, installDom, press, type, type TestDom } from "./helpers/dom";
+import { fakeTransport, storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -102,5 +104,38 @@ describe("ModelSwitcher UI", () => {
     expect(open).toContain("OpenAI");
     expect(open).toContain("claude-sonnet-4-6");
     expect(open).toContain("Reasoning effort");
+  });
+});
+
+describe("ModelSwitcher and a typed base URL", () => {
+  let dom: TestDom;
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(() => dom.cleanup());
+  afterAll(() => dom.restore());
+
+  /** Open the switcher, optionally type another address, pick a model by hand, and return the saved model config. */
+  async function pick(modelConfig: ModelConfig, baseUrl?: string): Promise<ModelConfig> {
+    const role = makeRole(modelConfig);
+    const calls = fakeTransport({ "agents.upsert": (params: { role: object }) => ({ role: { ...role, ...params.role } }) });
+    const { container } = await dom.mount(<ModelSwitcher role={role} defaultOpen />);
+    if (baseUrl) await type(field(container, "Base URL"), baseUrl);
+    await type(field(container, "Custom model id"), "other-model");
+    await press(field(container, "Custom model id"), "Enter");
+    await dom.cleanup();
+    return (calls.find((c) => c.method === "agents.upsert")!.params as { role: { modelConfig: ModelConfig } }).role.modelConfig;
+  }
+
+  test("the key of the old address does not go to the new one", async () => {
+    const saved = { provider: "openai-compatible", model: "m", baseUrl: "https://old.example/v1", apiKeyEnvOrRef: "secret:old_key" } as ModelConfig;
+    expect(await pick(saved)).toMatchObject({ baseUrl: "https://old.example/v1", apiKeyEnvOrRef: "secret:old_key", model: "other-model" });
+    const moved = await pick(saved, "https://typed.example/v1");
+    expect(moved.baseUrl).toBe("https://typed.example/v1");
+    expect(moved.apiKeyEnvOrRef).toBeUndefined();
+  });
+
+  test("the credential hint promises the vendor's key only for the vendor's address", () => {
+    expect(credentialHint("openai")).toContain("openai_api_key");
+    expect(credentialHint("openai", "https://typed.example/v1")).toBe("env:VAR or secret:name");
+    expect(credentialHint("openai-compatible", "https://typed.example/v1")).toBe("env:VAR or secret:name");
   });
 });

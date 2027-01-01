@@ -595,7 +595,8 @@ export function HubSettings({ initial, api: apiOverride }: {
   const badge = hubStatusBadge(status);
   const identity = test?.identity ?? status?.identity ?? null;
   const hubUrl = (() => { try { return normalizeHubUrl(draft.url); } catch { return ""; } })();
-  const keySaved = !!status?.configured;
+  // The saved key belongs to the saved address. Another one needs its own.
+  const keySaved = !!status?.configured && hubUrl === status.url;
 
   async function saveChanges() {
     setError("");

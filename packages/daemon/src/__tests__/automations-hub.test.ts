@@ -794,6 +794,25 @@ describe("HubClient", () => {
     expect(good.latencyMs).toBeGreaterThanOrEqual(0);
   });
 
+  test("a saved key is never sent to another Hub's address", async () => {
+    const { client, hub } = hubSetup();
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
+    hub.requests.length = 0;
+    const typed = { url: "https://typed.example", enabled: true };
+    expect(await client.testConnection(typed)).toMatchObject({ ok: false, error: expect.stringContaining("Enter the API key for typed.example") });
+    await expect(client.configure(typed)).rejects.toThrow("belongs to hub.test");
+    // Nor by way of an empty address.
+    await client.configure({ url: "", enabled: false });
+    await expect(client.configure(typed)).rejects.toThrow("Enter the API key for typed.example");
+    expect(hub.requests).toEqual([]);
+    expect(client.getConfig().url).toBe("");
+
+    // With a key of its own it is used, and the same Hub needs none.
+    expect(await client.testConnection({ ...typed, apiKeyRef: "env:HUB_KEY" })).toMatchObject({ ok: true });
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
+    expect(await client.configure({ url: "https://hub.test/" })).toMatchObject({ connected: true });
+  });
+
   test("event poll: glob match, each automation once per event, ack, and per-minute throttling", async () => {
     const events = [
       queued(1, "github.pull_request.opened"),

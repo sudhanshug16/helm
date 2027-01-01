@@ -69,7 +69,7 @@ export const DictationConfig = z.object({
   polishModel: z.string().trim().min(1).max(120).optional(),
   /**
    * Optional custom OpenAI-compatible base URL for polishing (e.g. a local proxy). It gets only the vault key
-   * `DICTATION_POLISH_KEY_SECRET`, or no key: never the Hub's or OpenAI's.
+   * `dictationPolishKeySecret(url)`, or no key: never the Hub's or OpenAI's.
    */
   polishBaseUrl: z.url().optional(),
   /** Optional custom polishing instruction prompt (defaults to Vaani's conservative prompt). */
@@ -92,8 +92,9 @@ export const DictationConfig = z.object({
 });
 export type DictationConfig = z.infer<typeof DictationConfig>;
 
-/** Vault name of the key for the address in `polishBaseUrl`. No other key is ever sent there. */
-export const DICTATION_POLISH_KEY_SECRET = "dictation_polish_api_key";
+/** Vault name of the key for the server in `polishBaseUrl`. No other key is ever sent there, and another server has another name. */
+export const dictationPolishKeySecret = (polishBaseUrl: string): string =>
+  `dictation_polish_api_key/${new URL(polishBaseUrl).origin.replace(/[^\w.-]+/g, "/")}`;
 
 export const DictationConfigPatch = z.object({
   enabled: z.boolean().optional(),

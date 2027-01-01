@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { HUB_SETTING_KEY } from "@helm/protocol";
+import { Database } from "bun:sqlite";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,10 +11,12 @@ import { HELMD_VERSION } from "../config";
 import {
   hubCliCredentialsPath,
   isInvokedAsHelmd,
+  loadHubCliCredentials,
   parseManualCallbackInput,
   renderQuotaBar,
   resolveCliCommand,
   runHubCli,
+  saveHubCliCredentials,
   type HubCliDeps,
 } from "../hub/cli-hub";
 import {
@@ -1132,6 +1136,30 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
     expect(status.stdout).toContain(`Helm Hub: ${hub.url}`);
     expect(status.stdout).toContain("Alice <alice@acme.com>");
   });
+});
+
+test("a Hub named in HELM_HUB_URL never gets a key saved for another Hub", async () => {
+  const home = makeTempHome();
+  const env = { HOME: home, HELM_HUB_URL: "https://typed.example" };
+  const load = (extra: Record<string, string> = {}) => loadHubCliCredentials({ homeDir: home, dataDir: join(home, ".helm"), env: { ...env, ...extra }, daemonUrl: null });
+  mkdirSync(join(home, ".helm"), { recursive: true });
+
+  // Saved by `helm hub login`.
+  saveHubCliCredentials({ url: "https://hub.test", apiKey: "hk_saved", adminKey: "hka_saved", updatedAt: "" }, { homeDir: home, dataDir: join(home, ".helm") });
+  expect(await load()).toBeNull();
+  expect(await load({ HELM_HUB_API_KEY: "hk_env" })).toMatchObject({ url: "https://typed.example", apiKey: "hk_env" });
+  expect((await load({ HELM_HUB_API_KEY: "hk_env" }))?.adminKey).toBeUndefined();
+  expect(await load({ HELM_HUB_URL: "https://hub.test/" })).toMatchObject({ apiKey: "hk_saved", adminKey: "hka_saved" });
+
+  // Saved in Helm's settings.
+  rmSync(hubCliCredentialsPath({ homeDir: home, dataDir: join(home, ".helm") }));
+  writeFileSync(join(home, ".helm", "secrets.json"), JSON.stringify({ hub_api_key: "hk_helm" }), { mode: 0o600 });
+  const db = new Database(join(home, ".helm", "helm.db"));
+  db.run("CREATE TABLE settings (key TEXT, value_json TEXT)");
+  db.run("INSERT INTO settings VALUES (?, ?)", [HUB_SETTING_KEY, JSON.stringify({ url: "https://hub.test", apiKeyRef: "secret:hub_api_key" })]);
+  db.close();
+  expect(await load()).toBeNull();
+  expect(await load({ HELM_HUB_URL: "https://hub.test" })).toMatchObject({ url: "https://hub.test", apiKey: "hk_helm" });
 });
 
 test("helm hub adds API keys, picks the kind used first and sets a user's accounts on a real Hub", async () => {

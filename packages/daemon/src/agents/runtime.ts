@@ -40,7 +40,7 @@ import { abortError, InternalBackendUnavailableError, InternalToolUseError, type
 import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { hasPromptContent, inlineAttachments, promptImagePaths, withAttachments, type AttachmentResolver } from "../attachments/prompt";
-import { CLOUD_CREDENTIAL_REFS, LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
+import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
@@ -867,7 +867,7 @@ export class AgentRuntime {
       const model = config.mode === "cloud" && (config.provider ?? "openai") === provider ? config.model : INTERNAL_CLOUD_DEFAULT_MODELS[provider];
       const cloud = config.mode === "cloud";
       const effort = cloud ? config.effort : "none";
-      const baseCfg = {
+      const cfg = {
         provider,
         model,
         ...(effort ? { effort } : {}),
@@ -875,14 +875,11 @@ export class AgentRuntime {
         ...(cloud && config.maxTokens ? { maxTokens: config.maxTokens } : {}),
         ...(cloud && config.temperature !== undefined ? { temperature: config.temperature } : {}),
         ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
+        ...(config.apiKeyEnvOrRef ? { apiKeyEnvOrRef: config.apiKeyEnvOrRef } : {}),
       } as ModelConfig;
       if (provider === "openai-compatible" && !config.baseUrl) continue;
-      const refs = config.apiKeyEnvOrRef ? [config.apiKeyEnvOrRef] : [undefined, ...CLOUD_CREDENTIAL_REFS[provider]];
-      for (const ref of refs) {
-        const cfg = ref ? { ...baseCfg, apiKeyEnvOrRef: ref } : baseCfg;
-        if (llm.canServe(cfg)) return cfg;
-      }
-      if (!requireCredential) return config.apiKeyEnvOrRef ? { ...baseCfg, apiKeyEnvOrRef: config.apiKeyEnvOrRef } : baseCfg;
+      // The router finds the vendor's default key. Naming one here would also send it to an address in the config.
+      if (!requireCredential || llm.canServe(cfg)) return cfg;
     }
     return undefined;
   }

@@ -28,7 +28,7 @@ import {
 import {
   DEFAULT_DICTATION_POLISH_PROMPT,
   DictationConfig,
-  DICTATION_POLISH_KEY_SECRET,
+  dictationPolishKeySecret,
   dictationShortcut,
   type DictationConfigPatch,
   type DictationHistoryEntry,
@@ -435,6 +435,7 @@ export function DictationSettings() {
   const [promptEditorOpen, setPromptEditorOpen] = useState(() => getDraft("settings.dictation.prompt") !== undefined);
   const [promptDraft, setPromptDraft, clearPrompt] = useDraft("settings.dictation.prompt", config.polishPrompt ?? DEFAULT_DICTATION_POLISH_PROMPT);
   const [polishModelDraft, setPolishModelDraft, clearPolishModel] = useDraft("settings.dictation.polishModel", config.polishModel ?? "");
+  const polishKeyName = config.polishBaseUrl && dictationPolishKeySecret(config.polishBaseUrl);
   const [polishUrlDraft, setPolishUrlDraft, clearPolishUrl] = useDraft("settings.dictation.polishUrl", config.polishBaseUrl ?? "");
   const [dictInput, setDictInput, clearDictInput] = useDraft("settings.dictation.dictionary");
   const [snippetTrigger, setSnippetTrigger, clearSnippetTrigger] = useDraft("settings.dictation.snippetTrigger");
@@ -1137,23 +1138,23 @@ export function DictationSettings() {
                   </div>
                 </label>
               </div>
-              {config.polishBaseUrl && (
+              {polishKeyName && (
                 <label className="flex flex-col gap-1 text-xs">
                   <span className="text-fg-2">Key for that URL (optional). Your OpenAI and Hub keys are never sent to it.</span>
                   <div className="flex gap-1.5">
                     <input
                       type="password"
                       className="field h-7 min-w-0 flex-1 font-mono text-2xs"
-                      placeholder={`Paste ${DICTATION_POLISH_KEY_SECRET}`}
-                      value={keyDrafts[DICTATION_POLISH_KEY_SECRET] ?? ""}
-                      onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [DICTATION_POLISH_KEY_SECRET]: e.target.value }))}
-                      onKeyDown={(e) => { if (e.key === "Enter") void saveSecretKey(DICTATION_POLISH_KEY_SECRET); }}
+                      placeholder={`Paste ${polishKeyName}`}
+                      value={keyDrafts[polishKeyName] ?? ""}
+                      onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [polishKeyName]: e.target.value }))}
+                      onKeyDown={(e) => { if (e.key === "Enter") void saveSecretKey(polishKeyName); }}
                     />
                     <button
                       type="button"
                       className="btn btn-sm h-7"
-                      disabled={savingKey === DICTATION_POLISH_KEY_SECRET || !(keyDrafts[DICTATION_POLISH_KEY_SECRET] ?? "").trim()}
-                      onClick={() => void saveSecretKey(DICTATION_POLISH_KEY_SECRET)}
+                      disabled={savingKey === polishKeyName || !(keyDrafts[polishKeyName] ?? "").trim()}
+                      onClick={() => void saveSecretKey(polishKeyName)}
                     >
                       <KeyRound size={11} /> Save
                     </button>

@@ -71,6 +71,9 @@ export function getOAuthSessions(ctx: HubContext, nowMs: number = Date.now()): M
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
 
+/** Two addresses on the same server. A key saved for one of them may go to the other; no other address gets it. */
+export const sameServer = (a: string, b: string): boolean => URL.canParse(a) && URL.canParse(b) && new URL(a).origin === new URL(b).origin;
+
 /** Parse a JSON request body against `schema`, or produce a 400 response. */
 export async function parseJsonBody<S extends z.ZodType>(
   c: Context,

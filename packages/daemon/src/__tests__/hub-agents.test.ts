@@ -214,6 +214,19 @@ describe("agents on the Hub's accounts", () => {
     asked.length = 0;
     await s.t.daemon.runtime.complete({ purpose: "test", system: "Be brief.", user: "hi" });
     expect(asked).toEqual(["api.openai.com sk-own"]);
+    // An address of its own gets no key but the one named for it.
+    const internal = { mode: "cloud", provider: "openai", model: "gpt-6.3-astra", baseUrl: "https://typed.example/v1" } as const;
+    const complete = (apiKeyEnvOrRef: string | null) => {
+      asked.length = 0;
+      s.t.daemon.runtime.setInternalModel({ ...internal, apiKeyEnvOrRef, fallback: false });
+      return s.t.daemon.runtime.complete({ purpose: "test", system: "Be brief.", user: "hi" });
+    };
+    await expect(complete(null)).rejects.toThrow("missing credential");
+    expect(asked).toEqual([]);
+    expect(s.t.daemon.runtime.internalModelStatus().available.cloud).toBe(false);
+    s.t.daemon.secrets.set("typed_key", accepted);
+    await complete("secret:typed_key");
+    expect(asked).toEqual([`typed.example ${accepted}`]);
     for (const config of [claude, { ...claude, apiKeyEnvOrRef: "secret:anthropic_api_key" }]) {
       s.t.daemon.secrets.set("anthropic_api_key", `sk-revoked-${config === claude}`);
       expect(await ask(config)).toEqual([`api.anthropic.com sk-revoked-${config === claude}`, "hub"]);

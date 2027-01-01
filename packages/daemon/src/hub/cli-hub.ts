@@ -157,7 +157,7 @@ Usage:
   helm hub unsetup [claude|codex|antigravity|openai|all] [--dry-run]
 
 Environment:
-  HELM_HUB_URL       Override stored Hub URL
+  HELM_HUB_URL       Override stored Hub URL (a saved key is only sent to the Hub it was saved for)
   HELM_HUB_API_KEY   Override stored Hub API key (hk_... or hka_...)
   HELM_HUB_ADMIN_KEY Override stored Hub admin key (hka_...)
 `;
@@ -447,8 +447,9 @@ export async function loadHubCliCredentials(deps: HubCliDeps = {}): Promise<HubC
   const stored = readStoredHubCliCredentials(deps);
 
   let url = env.HELM_HUB_URL?.trim() ? normalizeHubUrl(env.HELM_HUB_URL) : stored?.url;
-  let apiKey = stored?.apiKey;
-  let adminKey = stored?.adminKey;
+  // Saved keys belong to the Hub they were saved for, not to another one named in the environment.
+  let apiKey = stored?.url === url ? stored?.apiKey : undefined;
+  let adminKey = stored?.url === url ? stored?.adminKey : undefined;
 
   const envApiKey = env.HELM_HUB_API_KEY?.trim();
   if (envApiKey) {
@@ -461,7 +462,7 @@ export async function loadHubCliCredentials(deps: HubCliDeps = {}): Promise<HubC
   if (!url || (!apiKey && !adminKey)) {
     const fallback = await readLocalDaemonHubFallback(deps);
     if (!url && fallback.url) url = fallback.url;
-    if (!apiKey && !adminKey && fallback.apiKey) {
+    if (!apiKey && !adminKey && fallback.apiKey && fallback.url === url) {
       if (fallback.apiKey.startsWith("hka_")) adminKey = fallback.apiKey;
       else apiKey = fallback.apiKey;
     }

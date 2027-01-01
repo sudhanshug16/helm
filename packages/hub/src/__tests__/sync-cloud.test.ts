@@ -417,6 +417,13 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
       }),
     });
     expect(regHost.status).toBe(201);
+    const { host } = (await regHost.json()) as { host: { id: string } };
+    const moveHost = (body: Record<string, unknown>) => fetch(`${hubUrl}/api/admin/cloud/hosts/${host.id}`, {
+      method: "PATCH", headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    // The saved agent token stays with the server it was saved for.
+    expect((await moveHost({ endpointUrl: "https://typed.example" })).status).toBe(400);
+    expect((await moveHost({ endpointUrl: agentUrl, label: "Mumbai" })).status).toBe(200);
 
     // 4. Create a user and call POST /api/cloud/pod/ensure with Asia/Kolkata timezone.
     const userRes = await fetch(`${hubUrl}/api/admin/users`, {

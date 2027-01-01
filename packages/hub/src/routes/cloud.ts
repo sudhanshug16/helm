@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { issueApiKey, requireUser, type HubEnv } from "../auth";
-import { parseJsonBody, type HubContext } from "../context";
+import { parseJsonBody, sameServer, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
 
@@ -383,6 +383,11 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   app.patch("/api/admin/cloud/hosts/:hostId", admin, async (c) => {
     const body = await parseJsonBody(c, PatchHostSchema);
     if (!body.ok) return body.response;
+    const { endpointUrl, agentToken } = body.data;
+    const existing = ctx.store.syncCloud.getCloudHost(c.req.param("hostId"));
+    if (existing && endpointUrl && !agentToken && !sameServer(endpointUrl, existing.endpointUrl)) {
+      return c.json({ error: "Enter the agent token for the new endpointUrl. The saved token belongs to the old one and is not sent there." }, 400);
+    }
     const updated = ctx.store.syncCloud.updateCloudHost(c.req.param("hostId"), body.data);
     if (!updated) return c.json({ error: "cloud host not found" }, 404);
     return c.json({ host: ctx.store.syncCloud.sanitizeCloudHost(updated) });

@@ -11,7 +11,7 @@ import {
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { constantTimeEquals, isAdmin, requireUser, type HubEnv } from "../auth";
-import { getOAuthSessions, parseJsonBody, type HubContext, type HubOAuthSession } from "../context";
+import { getOAuthSessions, parseJsonBody, sameServer, type HubContext, type HubOAuthSession } from "../context";
 import {
   newHubId,
   sanitizeProviderAccount,
@@ -1097,6 +1097,13 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       } else {
         return c.json({ error: "openai_compatible providers require a non-empty config.apiKey" }, 400);
       }
+    }
+    if (nextConfig?.baseUrl && !sameServer(nextConfig.baseUrl, existing.config.baseUrl ?? "")) {
+      if (existing.config.apiKey && !nextConfig.apiKey) {
+        return c.json({ error: "Enter the API key for the new base URL. The saved key belongs to the old one and is not sent there." }, 400);
+      }
+      // Saved headers can hold a key as well.
+      nextConfig = { headers: {}, ...nextConfig };
     }
     if (nextConfig && existing.type === "antigravity" && nextConfig.oauthClientSecret === "") {
       // Treat blank oauthClientSecret on PATCH as "keep existing secret".

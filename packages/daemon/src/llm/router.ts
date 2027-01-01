@@ -38,12 +38,11 @@ type Credential = { apiKey?: string | undefined; baseUrl?: string; viaHub?: bool
 const HUB_PROXIED: ReadonlySet<string> = new Set<HubProxiedLlmProvider>(["anthropic", "openai", "gemini", "openrouter"]);
 
 /** Where a vendor's key is looked for when the model config names none (secret first, then env). */
-export const CLOUD_CREDENTIAL_REFS: Readonly<Record<InternalCloudProvider, string[]>> = {
+const CLOUD_CREDENTIAL_REFS: Readonly<Record<Exclude<InternalCloudProvider, "openai-compatible">, string[]>> = {
   openai: ["secret:openai_api_key", "env:OPENAI_API_KEY"],
   anthropic: ["secret:anthropic_api_key", "env:ANTHROPIC_API_KEY"],
   gemini: ["secret:gemini_api_key", "env:GEMINI_API_KEY"],
   openrouter: ["secret:openrouter_api_key", "env:OPENROUTER_API_KEY"],
-  "openai-compatible": ["secret:openai_compatible_api_key"],
 };
 
 /** An own key the vendor refused is left alone this long. A new key is tried at once. */
@@ -135,7 +134,7 @@ export class LlmRouter {
       }
     }
     // A key found by the vendor's name only ever goes to that vendor, not to an address in the config.
-    const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as InternalCloudProvider] ?? []);
+    const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as keyof typeof CLOUD_CREDENTIAL_REFS] ?? []);
     return { apiKey: refs.map((ref) => this.opts.secrets.resolveRef(ref)).find((key) => key) };
   }
 

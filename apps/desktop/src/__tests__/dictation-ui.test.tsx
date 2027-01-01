@@ -695,7 +695,7 @@ describe("DictationSettings after a failed settings load", () => {
         if (method === "dictation.get") return { config, status: null, history: [] };
         if (method === "secrets.set" || method === "dictation.set") {
           writes.push({ method, params });
-          return { ref: "secret:dictation_polish_api_key" };
+          return { ref: "secret:dictation_polish_api_key/https/polish.other.example" };
         }
         throw new Error("Pod is unreachable");
       }) as never,
@@ -708,6 +708,6 @@ describe("DictationSettings after a failed settings load", () => {
     const { container } = await dom.mount(<DictationSettings />);
     await type(inputWith(container, "dictation_polish_api_key"), "own-polish-key");
     await press(inputWith(container, "dictation_polish_api_key"), "Enter");
-    expect(writes).toEqual([{ method: "secrets.set", params: { name: "dictation_polish_api_key", value: "own-polish-key" } }]);
+    expect(writes).toEqual([{ method: "secrets.set", params: { name: "dictation_polish_api_key/https/polish.other.example", value: "own-polish-key" } }]);
   }, 20_000);
 });

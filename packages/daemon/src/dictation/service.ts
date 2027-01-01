@@ -7,7 +7,6 @@ import type { HelmCore } from "@helm/core";
 import {
   DEFAULT_DICTATION_POLISH_PROMPT,
   DICTATION_HISTORY_SETTING_KEY,
-  DICTATION_POLISH_KEY_SECRET,
   DICTATION_SETTING_KEY,
   DictationConfig,
   DictationHistoryEntry,
@@ -22,6 +21,7 @@ import {
   type DictationSnippet,
   type DictationStatus,
   type DictationTranscribeResult,
+  dictationPolishKeySecret,
 } from "@helm/protocol";
 import type { ToolRegistry } from "../agents/tool-registry";
 import type { SecretStore } from "../secrets";
@@ -341,7 +341,7 @@ export class DictationService {
    */
   private polishRoutes(config: DictationConfig): Record<PolishProvider, DictationRoute | undefined> {
     const custom = customPolishUrl(config);
-    const customKey = custom ? this.resolveKey(DICTATION_POLISH_KEY_SECRET, []) : undefined;
+    const customKey = custom ? this.resolveKey(dictationPolishKeySecret(custom), []) : undefined;
     const anthropicKey = this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
     return {
       groq: this.route("groq"),
@@ -704,13 +704,14 @@ export class DictationService {
   private async transcribeWithSarvam(
     input: DictationTranscribeInput,
     config: DictationConfig,
-    { baseUrl, apiKey }: DictationRoute,
+    route: DictationRoute,
     model: string,
   ): Promise<string> {
+    const { baseUrl, apiKey } = route;
     // Sarvam's synchronous `/speech-to-text` endpoint strictly caps audio at 30 seconds.
     // Route longer recordings directly through Sarvam's Batch API (`/speech-to-text/job/v1`, up to 2 hours).
     if (input.durationMs >= SARVAM_SYNC_MAX_MS) {
-      return this.transcribeWithSarvamBatch(input, config, { baseUrl, apiKey }, model);
+      return this.transcribeWithSarvamBatch(input, config, route, model);
     }
 
     const bytes = Buffer.from(input.audioBase64, "base64");
@@ -731,7 +732,7 @@ export class DictationService {
       const detail = (await res.text().catch(() => "")).slice(0, 400);
       // Also auto-fallback if durationMs was 0/underreported and Sarvam rejects the clip for exceeding 30 seconds.
       if (res.status === 400 && /30\s*seconds|batch\s*api|exceeds.*duration/i.test(detail)) {
-        return this.transcribeWithSarvamBatch(input, config, { baseUrl, apiKey }, model);
+        return this.transcribeWithSarvamBatch(input, config, route, model);
       }
       throw new Error(`Sarvam AI transcription failed (${res.status}): ${detail || res.statusText}`);
     }

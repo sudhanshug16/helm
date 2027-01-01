@@ -195,6 +195,9 @@ function normalizeUrl(url: string): string {
 const hostOf = (url: string): string => {
   try { return new URL(url).host; } catch { return "(invalid url)"; }
 };
+const originOf = (url: string): string => {
+  try { return new URL(url).origin; } catch { return url; }
+};
 /** LLM vendor of a direct API call → the Hub provider with the same wire format, and the version prefix its adapter expects. */
 const LLM_ROUTES: Record<HubProxiedLlmProvider, { type?: HubAgentType; suffix: string }> = {
   anthropic: { type: "claude", suffix: "" },
@@ -366,9 +369,17 @@ export class HubClient implements HubAgents, HubLlm {
     };
   }
 
+  /** A saved key belongs to the Hub it was saved for. Another address comes with its own `apiKeyRef`, or is refused. */
+  private needsNewKey(current: HubConfig, patch?: HubConfigPatch): string | undefined {
+    if (!patch?.url || patch.apiKeyRef || originOf(patch.url) === originOf(current.url) || !this.apiKey(current)) return undefined;
+    return `Enter the API key for ${hostOf(patch.url)}. The saved key belongs to ${current.url ? hostOf(current.url) : "another Hub"} and is not sent there.`;
+  }
+
   /** Apply a settings patch (deviceId goes to local settings), then reconnect. */
   async configure(patch: HubConfigPatch): Promise<HubStatus> {
     const current = this.getConfig();
+    const needsKey = this.needsNewKey(current, patch);
+    if (needsKey) throw new HelmError("bad_request", needsKey);
     const next = mergeHubConfig(current, patch);
     if (patch.deviceId === null) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, null);
     else if (patch.deviceId) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, patch.deviceId);
@@ -432,7 +443,10 @@ export class HubClient implements HubAgents, HubLlm {
 
   /** `GET /api/me` against saved or patched settings, without saving anything. */
   async testConnection(patch?: HubConfigPatch): Promise<HubTestResult> {
-    const config = patch ? mergeHubConfig(this.getConfig(), patch) : this.getConfig();
+    const current = this.getConfig();
+    const needsKey = this.needsNewKey(current, patch);
+    if (needsKey) return { ok: false, identity: null, error: needsKey };
+    const config = patch ? mergeHubConfig(current, patch) : current;
     if (!config.url) return { ok: false, identity: null, error: "Hub URL is not set" };
     const apiKey = this.apiKey(config);
     if (!apiKey) return { ok: false, identity: null, error: `Hub API key ${config.apiKeyRef} is not set` };
