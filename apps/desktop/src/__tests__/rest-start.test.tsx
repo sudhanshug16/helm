@@ -6,7 +6,7 @@ import {
   type AgentId, type AgentRole, type AgentRun, type DaemonSystemOutput, type Task, type Thread,
 } from "@helm/protocol";
 import { PendingAttachments } from "../components/Attachments";
-import { ConnectAiCard, useAiReadinessStore } from "../components/ConnectAiCard";
+import { useAiReadinessStore } from "../components/ConnectAiCard";
 import { ConnectPodScreen } from "../components/ConnectPodScreen";
 import { loadSection, OFFLINE_BANNER_DELAY_MS, PopoutShell } from "../components/PopoutShell";
 import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
@@ -220,7 +220,7 @@ describe("xd/rest-start repairs", () => {
   test("3: normal browser gets slim nav + Cmd/Ctrl+K search; Ardia gets no second nav; Board #task= opens on mounted tab", async () => {
     const task: Task = {
       id: newId("task"), key: "T-42", title: "Ship quarterly billing", description: "", status: "backlog", priority: "normal",
-      labels: [], createdAt: nowIso(), updatedAt: nowIso(),
+      domain: "ops", assigneeRoleIds: [], createdBy: "owner", labels: [], createdAt: nowIso(), updatedAt: nowIso(),
     };
     const thread: Thread = {
       id: newId("thread"), roleId: role.id, title: "Launch checklist", kind: "side_chat", status: "active",
@@ -352,6 +352,7 @@ describe("xd/rest-start repairs", () => {
       <PendingAttachments
         items={[{
           id: "att_1",
+          file: new File(["pdf"], "q1-report.pdf", { type: "application/pdf" }),
           name: "q1-report.pdf",
           sizeBytes: 2048,
           image: false,
