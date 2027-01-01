@@ -226,9 +226,10 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   let closing = false;
   /** What Podman is changing. */
   const underWay = new Set<Promise<unknown>>();
+  const makeRoom = () => disk.makeRoom().catch((err) => log(`could not make room on the pods' disk: ${errorText(err)}`));
   const containers = new Containers(async (args) => {
-    await disk.makeRoom();
-    if (["stop", "rm", "run"].includes(args[0]!)) await disk.letEnd();
+    await makeRoom();
+    if (["stop", "rm", "run"].includes(args[0]!)) await disk.letEnd().catch((err) => log(`could not give containers room to end: ${errorText(err)}`));
     // Not an answer: that could be taken for a container that isn't there.
     if (closing) throw new Error("the agent is stopping");
     const command = (opts.podman ?? runPodman)(args);
@@ -437,7 +438,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       log(`no public browser for ${rec.userId}, its pages open in the pod's Chromium: ${errorText(err)}`);
     }
     await containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
-    await disk.makeRoom();
+    await makeRoom();
   };
 
   /** Has the pod run, on the current image and settings unless it is at work. Inside a turn. */
