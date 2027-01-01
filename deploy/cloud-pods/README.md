@@ -11,9 +11,10 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 | `helm-pod-<user>` | `Dockerfile.pod`: helmd, Claude Code, Codex and Chromium | As user 1000 without new privileges, published on `127.0.0.1` only. `seccomp.json` is Docker's default profile plus the user namespaces Chromium's sandbox needs. Nothing gets in without a token, not even from inside. |
 | `helm-pod-<user>-browser` | [Blood Browser](https://github.com/context-dot-dev/blood-browser), pinned by digest in `server.ts`, for signed-out public pages | As nobody, read-only, no capabilities, folders, secrets or published port, 1 GB of memory. It wants a token and refuses private addresses. |
 
-- **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. Only its own sandbox is between a hostile page in it and what is in `/data`, including the vault.
+- **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. When it no longer answers, helmd starts it again. Above 20 tabs in one browser the one that was not used for longest closes, but no pinned one. Only Chromium's own sandbox is between a hostile page in it and what is in `/data`, including the vault.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
-- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
+- **Limits.** A pod gets `HELM_CLOUD_POD_MEMORY` and `HELM_CLOUD_POD_CPUS`, 4 GB and 2 by default, and 4096 processes. Linux counts threads there: helmd with Chromium and one page is about 170, each further tab about 14.
+- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. The files stay. Once no container uses the old image, the agent removes that too. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
 - **Synced folder.** `/workspace` is the owner's Cloud folder. helmd keeps its mark (`.helm-cloud-folder`) in it and its record of the last sync in `/data`. When the network disk isn't mounted, the pod gets an empty folder without the mark: it stops syncing, and nothing is deleted anywhere. Mount the disk and restart the pod; don't set the folder up again in Helm's settings.
 
@@ -32,17 +33,55 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
   --hub-ip 34.232.38.131
 ```
 
-It prints the command that builds the images and starts the agent; run that again to update. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
+It prints the command that builds the images and starts the agent. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
 
-Update the Hub and the agent together. A pod from before they knew each other's settings is set up again, on its old files, the next time its owner uses it. Those pods also had files inside the container: what agents made in chats without a folder is in `/app`, and the CLIs' logins and sessions are in `/root`. The new pod doesn't have these, so the old container is not removed but stopped and kept as `helm-pod-<user>-old`. Don't start it: it would use the same `/data` as the new one. On the host:
+## Update
+
+On your computer, in a checkout of Helm. The host has no git, so the version goes along:
 
 ```bash
-docker diff helm-pod-<user>-old | grep -E '^[AC] /(app|root)'   # what was added or changed in it
-docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<user>/workspace/
-chown -R 1000:1000 /mnt/helm-efs/<user>/workspace/<folder>
-docker rm helm-pod-<user>-old                                   # when nothing in it is needed any more
+git fetch --tags && git checkout <tag of the release>
+VERSION=$(git describe --tags)
+git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub apps/desktop/ardia-plugin/src/shared deploy/cloud-pods \
+  | ssh ubuntu@<host> "rm -rf /opt/helm/packages /opt/helm/apps /opt/helm/deploy/cloud-pods && tar -xf - -C /opt/helm && cd /opt/helm \
+      && docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=$VERSION -f deploy/cloud-pods/Dockerfile.pod . \
+      && HELM_CLOUD_REGION=us-east-1 docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build"
 ```
+
+Set the same `HELM_CLOUD_*` values as at the first start. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `docker exec helm-pod-<user> helmd --version` on the host says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
+
+### A Cloud Pod of v0.2.18 or older
+
+These ran as root and kept some files inside the container. Update the Hub and the agent together, once:
+
+1. Let the agents in the pods finish. On the host, stop everything and copy what the pods have. There is no way back to the old release without this copy:
+
+   ```bash
+   docker stop $(docker ps -q --filter name=helm-cloud-host --filter name=helm-pod-)
+   sudo cp -a /srv/helm-pods /srv/helm-pods.before    # chats, tasks, notes, secrets
+   sudo cp -a /mnt/helm-efs /mnt/helm-efs.before      # the files in /workspace
+   ```
+
+2. Update the Hub: [deploy/hub/README.md](../hub/README.md), with a backup of its data first.
+3. Run the command above.
+4. Open the Cloud Pod in Helm. Its owner's first use makes the new container on the old files, and gives them to its new user. Look whether your chats, tasks and files are there.
+5. Get what was inside the old container. Files that agents made in chats without a folder are in `/app`, and the CLIs' logins and sessions in `/root`. The new pod doesn't have these, so the agent keeps the old container, stopped, as `helm-pod-<user>-old`. Don't start it: it would use the same `/data` as the new one. On the host:
+
+   ```bash
+   docker diff helm-pod-<user>-old | grep -E '^[AC] /(app|root)'   # what was added or changed in it
+   docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<user>/workspace/
+   sudo chown -R 1000:1000 /mnt/helm-efs/<user>/workspace/<folder>
+   ```
+
+6. When nothing in the old containers and the copies is needed any more, remove them. The images from before this have no label that the agent could know them by:
+
+   ```bash
+   docker rm helm-pod-<user>-old
+   sudo rm -r /srv/helm-pods.before /mnt/helm-efs.before
+   docker image ls --filter dangling=true                          # the old images
+   docker image rm <id>
+   ```
 
 ## Test
 
-`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it builds the images, starts Hub and agent with docker compose, has them make a pod, and checks the CLIs, both browsers, the synced folder, and that everything survives a restart, a stop and a new image.
+`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it builds the images, starts Hub and agent with docker compose, has them make a pod, and checks the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop and a new image, of which the old one is then removed.
