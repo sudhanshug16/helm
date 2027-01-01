@@ -182,7 +182,7 @@ export function UiActionConfirmModal({
         <div className="flex items-start gap-2.5 rounded-lg border border-line bg-field px-3 py-2.5">
           <ShieldAlert size={15} className="mt-0.5 shrink-0 text-warn" aria-hidden />
           <p className="text-sm text-fg-2">
-            Helm asks before running any action that can make changes. Review what will be called below.
+            Helm asks before taking any action that can make changes. Review what will be called below.
           </p>
         </div>
 

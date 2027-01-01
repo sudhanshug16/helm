@@ -87,5 +87,5 @@ for (const [name, Surface, stop] of surfaces) {
 
 test("a chat whose pod is away says that messages wait on the phone", async () => {
   screen = await openScreen(<ThreadConversation threadId={newId("thread")} />);
-  await shows("Messages wait on this phone and are sent when a pod answers.");
+  await shows("Messages wait on this phone and are sent when Helm reconnects.");
 });
