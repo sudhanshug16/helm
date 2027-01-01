@@ -25,7 +25,7 @@ test "an address that is anything else leads nowhere" {
 test "a Hub's join link asks in Helm's settings, and never joins by itself" {
     let token = "abcdefghij_ABCDEFGHIJ-0"
     assert leads("helm://join?link=https%3A%2F%2Fhub.example.com%2Fjoin%23$token") == "join https://hub.example.com/join#$token"
-    assert leads("HELM://join/?link=http%3A%2F%2FHub.example.com%3A8080%2Fteam%2Fjoin%2F%3Fx%3D1%23$token") == "join http://hub.example.com:8080/team/join#$token"
+    assert leads("HELM://Join/?link=http%3A%2F%2FHub.example.com%3A8080%2Fteam%2Fjoin%2F%3Fx%3D1%23$token") == "join http://hub.example.com:8080/team/join#$token"
     for raw in [
         "helm://join", "helm://join?link=", "helm://join/x?link=https%3A%2F%2Fh.test%2Fjoin%23$token", "helm://join?link=https%3A%2F%2Fh.test%2Fjoin%23short", "helm://join?link=https%3A%2F%2Fh.test%2Fother%23$token"
         "helm://join?link=https%3A%2F%2Fa%3Ab%40h.test%2Fjoin%23$token", "helm://join?link=javascript%3A%2F%2Fh%2Fjoin%23$token", "helm://join?link=https%3A%2F%2Fh.test%2Fjoin%23$token%26x", "helm://join?link=helm%3A%2F%2Fjoin%23$token"
