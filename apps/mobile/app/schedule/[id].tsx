@@ -128,10 +128,11 @@ function runStatus(run: AgentRun): { label: string; tone: Tone; detail?: string 
   switch (run.status) {
     case "completed": return { label: "Done", tone: "green", detail: run.summary };
     case "failed": return { label: "Failed", tone: "red", detail: run.error?.trim() || "Run failed" };
-    case "skipped":
-      return run.error?.trim()
-        ? { label: "Missed", tone: "gold", detail: run.error.trim() }
-        : { label: "Called off", tone: "neutral", detail: run.summary?.trim() };
+    case "skipped": {
+      if (run.error?.trim()) return { label: "Missed", tone: "gold", detail: run.error.trim() };
+      const summary = run.summary?.trim();
+      return { label: "Called off", tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
+    }
     case "cancelled": return { label: "Stopped", tone: "neutral" };
     case "waiting_input": return { label: "Needs input", tone: "gold" };
     case "running": return { label: "Running", tone: "accent" };
@@ -422,9 +423,9 @@ export default function ScheduleScreen() {
                   <View style={s.spread}>
                     <Text style={s.label}>Days</Text>
                     <View style={s.actions}>
-                      <Chip label="Every day" onPress={() => setPreset(ALL_DAYS)} />
-                      <Chip label="Weekdays" onPress={() => setPreset(WORKDAYS)} />
-                      <Chip label="Weekends" onPress={() => setPreset(WEEKEND)} />
+                      <Chip label="Every day" selected={!customCron && sameSet(days, ALL_DAYS)} onPress={() => setPreset(ALL_DAYS)} />
+                      <Chip label="Weekdays" selected={!customCron && sameSet(days, WORKDAYS)} onPress={() => setPreset(WORKDAYS)} />
+                      <Chip label="Weekends" selected={!customCron && sameSet(days, WEEKEND)} onPress={() => setPreset(WEEKEND)} />
                     </View>
                   </View>
                   <View style={s.actions}>
@@ -481,7 +482,7 @@ export default function ScheduleScreen() {
                 <Panel><Text style={s.muted}>No turns yet. Tap Run now to try it.</Text></Panel>
               ) : runs.map((run) => {
                 const status = runStatus(run);
-                const computer = run.podId === NOBODY ? "Waiting for a computer" : resolveMobilePodLabel(run.podId, podNamesById, pods);
+                const computer = run.podId === NOBODY ? undefined : resolveMobilePodLabel(run.podId, podNamesById, pods);
                 return (
                   <View key={run.id} style={[s.panel, { padding: 12, gap: 6 }]}>
                     <View style={s.spread}>

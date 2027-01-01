@@ -7,7 +7,7 @@ import {
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { ChatPane } from "../components/ChatPane";
 import { LiveSessionRail } from "../components/LiveSessionRail";
-import { RunOnPicker } from "../components/RunOnPicker";
+import { positionRunOnMenu, RunOnPicker } from "../components/RunOnPicker";
 import { groupTranscriptItems, ThreadMessages, ToolCallRow } from "../components/ThreadMessages";
 import { applyEvent, mergeRuns, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { startDraftChat } from "../views/AgentsView";
@@ -95,14 +95,37 @@ inBothThemes("Run on", () => {
     button(container, "Run on: Auto");
   });
 
-  test("Escape closes it, and with one computer there is nothing to choose", async () => {
+  test("Escape closes it and restores focus, Arrow keys move between choices, and with one computer there is nothing to choose", async () => {
     show();
     const { container } = await dom.mount(pane());
-    await click(button(container, "Run on: Auto"));
-    await press(container.querySelector("[role=menu]")!, "Escape");
+    const trigger = button(container, "Run on: Auto");
+    await press(trigger, "ArrowDown");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement?.getAttribute("role")).toBe("menuitemradio");
+    await press(document.activeElement as HTMLElement, "Escape");
     expect(container.querySelector("[role=menu]")).toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement).toBe(trigger);
     await act(async () => useHelmStore.setState({ computers: [{ podId: laptop, online: true }] }));
     expect(container.querySelector("[data-run-on]")).toBeNull();
+  });
+
+  test("positionRunOnMenu clamps right-edge triggers and flips upward near the bottom of modals or narrow panes", () => {
+    // Task right rail at 1360px: trigger near right edge must stay inside the viewport.
+    const railPos = positionRunOnMenu({ left: 1185, right: 1320, top: 200, bottom: 228 }, { width: 1360, height: 880 }, 290, "down");
+    expect(railPos.left + railPos.width).toBeLessThanOrEqual(1360 - 12);
+    expect(railPos.top).toBe(232);
+
+    // Editor modal near bottom: not enough room below, flips above trigger.
+    const modalPos = positionRunOnMenu({ left: 498, right: 640, top: 630, bottom: 658 }, { width: 1360, height: 880 }, 310, "down");
+    expect(modalPos.bottom).toBeDefined();
+    expect(modalPos.top).toBeUndefined();
+
+    // Narrow 420px side panel: never overflows left or right.
+    const narrowPos = positionRunOnMenu({ left: 250, right: 400, top: 710, bottom: 738 }, { width: 420, height: 840 }, 300, "down");
+    expect(narrowPos.left).toBeGreaterThanOrEqual(12);
+    expect(narrowPos.left + narrowPos.width).toBeLessThanOrEqual(420 - 12);
+    expect(narrowPos.bottom).toBeDefined();
   });
 
   test("a new chat starts on the computer chosen before its first message", async () => {

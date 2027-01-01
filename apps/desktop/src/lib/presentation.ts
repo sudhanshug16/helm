@@ -94,7 +94,7 @@ export function runDuration(run: Pick<AgentRun, "startedAt" | "finishedAt">, now
   return `${Math.floor(seconds / 3600)}h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, "0")}m`;
 }
 
-const runTime = (run: AgentRun) => run.startedAt ?? run.finishedAt ?? "";
+const runTime = (run: AgentRun) => run.startedAt ?? run.finishedAt ?? run.dueAt ?? "";
 
 /** The most recent run on a thread (by start time), live or finished. */
 export function latestRun(runs: readonly AgentRun[], threadId?: string): AgentRun | undefined {

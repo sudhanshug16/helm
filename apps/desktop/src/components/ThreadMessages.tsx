@@ -1,7 +1,7 @@
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, Laptop, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, Laptop, ListTodo, MessageSquare, Play, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import {
   cutShortText, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
   type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
@@ -19,7 +19,7 @@ import {
   type ComposerQuote,
   type MessageCitation,
 } from "../lib/composer-quotes";
-import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
+import { dateTime, formatScheduleTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { podMachineLabel, type PodMachineLabel } from "../lib/pod-config";
 import { freshMove } from "../lib/run-place";
 import { useIsDeveloperMode } from "../lib/dev-mode";
@@ -1033,20 +1033,30 @@ export function FailedRunBanner({ run }: { run: AgentRun }) {
   </div>;
 }
 
-/** Shown when the thread's most recent run was missed (`skipped` with error) so the owner sees why it did not run. */
+/** Quiet notice + Run now when the thread's most recent turn was missed (`skipped` with a reason). */
 export function MissedRunBanner({ run }: { run: AgentRun }) {
-  const retry = useHelmStore((state) => state.retryThread);
+  const { retryThread, callSystem, notify } = useHelmStore(useShallow((state) => ({
+    retryThread: state.retryThread, callSystem: state.callSystem, notify: state.notify,
+  })));
   const action = useAction();
-  const at = run.finishedAt ?? run.dueAt;
-  return <div role="alert" data-missed-run className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_30%,transparent)] bg-warn-soft px-4 py-3 shadow-card">
+  const when = run.dueAt ? formatScheduleTime(run.dueAt) : run.finishedAt ? dateTime(run.finishedAt) : undefined;
+  const runNow = () => void action.run(async () => {
+    if (run.triggerId) {
+      await callSystem("triggers.runNow", { id: run.triggerId });
+      notify("Started the schedule");
+    } else {
+      await retryThread(run.threadId);
+    }
+  });
+  return <div role="status" data-missed-run={run.id} className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)] bg-warn-soft px-4 py-3 shadow-card">
     <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
     <div className="min-w-0 flex-1">
-      <p className="text-sm font-semibold text-fg">Missed</p>
-      <p className="mt-0.5 line-clamp-4 text-sm whitespace-pre-wrap text-fg-2 selectable" title={run.error}>{run.error?.trim()}</p>
-      {at && <p className="mt-1 text-2xs text-fg-3 tnum">{dateTime(at)}</p>}
+      <p className="text-sm font-semibold text-fg">Turn missed</p>
+      <p className="mt-0.5 text-sm whitespace-pre-wrap text-fg-2 selectable">{run.error?.trim()}</p>
+      {when && <p className="mt-1 text-2xs text-fg-3 tnum">{when}</p>}
     </div>
-    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(() => retry(run.threadId))}>
-      {action.busy ? <Spinner size={11} /> : <RotateCcw size={12} />} Run now</button>
+    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={runNow}>
+      {action.busy ? <Spinner size={11} /> : <Play size={11} />} Run now</button>
   </div>;
 }
 
@@ -1523,9 +1533,9 @@ export function ThreadMessages({
   }, [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
   const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
-  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure or missed turn.
+  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure or miss.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
-  const showMissed = missedRun && !items.some((message) => message.createdAt > (missedRun.finishedAt ?? missedRun.startedAt ?? missedRun.dueAt ?? ""));
+  const showMissed = missedRun && !items.some((message) => message.createdAt > (missedRun.finishedAt ?? missedRun.dueAt ?? missedRun.startedAt ?? ""));
 
   const loadOlder = () => {
     if (!threadId) return;
