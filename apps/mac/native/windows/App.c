@@ -734,17 +734,7 @@ int32_t helm_login_set(int32_t on) {
     return rc == ERROR_SUCCESS ? 1 : 0;
 }
 
-// --- Dialogs & tray bridge ----------------------------------------------------------------------------------------------
-
-void helm_ask(const uint8_t *json, size_t length) {
-    static bool logged = false;
-    HelmWinUnimplemented("helm_ask", "confirmation dialog not wired; answering yes so Quit does not hang", &logged);
-    char to[64] = "quit";
-    char kind[64] = "answer";
-    HelmParseJsonString((const char *)json, length, "to", to, sizeof(to));
-    HelmParseJsonString((const char *)json, length, "kind", kind, sizeof(kind));
-    HelmWinPost(to, kind, "yes");
-}
+// --- Tray bridge --------------------------------------------------------------------------------------------------------
 
 void helm_tray_menu(const uint8_t *json, size_t length) {
     HelmWinTrayApplyMenu((const char *)json, length);

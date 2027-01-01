@@ -1,54 +1,22 @@
-// Windows implementations for crypto randomness & diagnostics facts, plus explicit non-silent stubs for modules
-// not yet ported in this trial. Every unimplemented entrypoint logs plainly to stderr and returns an honest
-// unsupported/error result (or posts a completion message so Blood's core never hangs).
+// Explicit non-silent stubs for Windows capabilities not wired yet (hotkeys, dictation audio, clip recording).
+// Replaced as Batch D is built. Every unimplemented entrypoint logs plainly and never hangs Blood's core.
 #include "HelmWin.h"
 #include "HelmCommon.h"
 
-#include <bcrypt.h>
 #include <stdio.h>
 #include <string.h>
-
-// --- setup --------------------------------------------------------------------------------------------------------------
-
-void helm_setup_show(const uint8_t *view, size_t len) {
-    (void)view; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_setup_show", "setup window UI not built on Windows yet", &logged);
-}
-void helm_setup_front(void) {
-    static bool logged = false;
-    HelmWinUnimplemented("helm_setup_front", NULL, &logged);
-}
-void helm_setup_close(void) {}
-
-void helm_setup_random(uint8_t *out, size_t len) {
-    if (!out || len == 0) return;
-    if (BCryptGenRandom(NULL, out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-        fprintf(stderr, "[helm-win] BCryptGenRandom failed\n");
-        fflush(stderr);
-    }
-}
 
 // --- permissions --------------------------------------------------------------------------------------------------------
 
 int32_t helm_permissions_media(const uint8_t *kind, size_t len) { (void)kind; (void)len; return 4; }
-int32_t helm_permissions_screen(void) { return 0; }
-int32_t helm_permissions_accessibility(void) { return 0; }
-int32_t helm_permissions_notifications(void) { return 4; }
+int32_t helm_permissions_screen(void) { return 1; }
+int32_t helm_permissions_accessibility(void) { return 1; }
+int32_t helm_permissions_notifications(void) { return 3; }
 
 void helm_permissions_ask(const uint8_t *kind, size_t len) {
-    static bool logged = false;
-    HelmWinUnimplemented("helm_permissions_ask", "Windows privacy permission prompts not wired yet", &logged);
     char k[64] = "";
     if (kind && len < sizeof(k)) { memcpy(k, kind, len); k[len] = '\0'; }
     HelmWinPost("permissions", "asked", k);
-}
-
-int32_t helm_permissions_open(const uint8_t *url, size_t len) {
-    (void)url; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_permissions_open", "ms-settings: privacy links not wired yet", &logged);
-    return 0;
 }
 
 // --- hotkeys ------------------------------------------------------------------------------------------------------------
@@ -57,14 +25,14 @@ int32_t helm_hotkeys_on(uint32_t id, uint32_t code, uint32_t mods) {
     (void)id; (void)code; (void)mods;
     static bool logged = false;
     HelmWinUnimplemented("helm_hotkeys_on", "RegisterHotKey not wired yet", &logged);
-    return -1;
+    return -2;
 }
 void helm_hotkeys_off(uint32_t id) { (void)id; }
 int32_t helm_hotkeys_listen(uint32_t code) {
     (void)code;
     static bool logged = false;
     HelmWinUnimplemented("helm_hotkeys_listen", "WH_KEYBOARD_LL lone-modifier hook not wired yet", &logged);
-    return 1;
+    return 3;
 }
 void helm_hotkeys_deaf(void) {}
 
@@ -74,7 +42,7 @@ int64_t helm_dictation_mics(uint8_t *out, size_t room) {
     const char *s = "{\"all\":[]}";
     return HelmGiveBytes(s, strlen(s), out, room);
 }
-int32_t helm_dictation_may(void) { return 4; }
+int32_t helm_dictation_may(void) { return 3; }
 void helm_dictation_listen(uint64_t n, const uint8_t *id, size_t len) {
     (void)n; (void)id; (void)len;
     static bool logged = false;
@@ -83,15 +51,6 @@ void helm_dictation_listen(uint64_t n, const uint8_t *id, size_t len) {
 void helm_dictation_quiet(uint64_t n) { (void)n; }
 int64_t helm_dictation_sound(uint8_t *out, size_t room) { (void)out; (void)room; return 0; }
 int64_t helm_dictation_front(uint8_t *out, size_t room) { (void)out; (void)room; return 0; }
-int64_t helm_dictation_screens(uint8_t *out, size_t room) {
-    const char *s = "[]";
-    return HelmGiveBytes(s, 2, out, room);
-}
-void helm_dictation_pill(const uint8_t *view, size_t len) {
-    (void)view; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_dictation_pill", NULL, &logged);
-}
 void helm_dictation_insert(const uint8_t *json, size_t len) {
     (void)json; (void)len;
     static bool logged = false;
@@ -106,56 +65,30 @@ int32_t helm_dictation_pack(const uint8_t *from, size_t from_len, const uint8_t 
     return 0;
 }
 
-// --- point --------------------------------------------------------------------------------------------------------------
+// --- clips capture ------------------------------------------------------------------------------------------------------
 
-void helm_point_do(const uint8_t *what, size_t what_len, const uint8_t *data, size_t data_len) {
-    (void)what; (void)what_len; (void)data; (void)data_len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_point_do", "Ask Helm UIA/capture not wired on Windows yet", &logged);
-}
-
-// --- clips --------------------------------------------------------------------------------------------------------------
-
-void helm_clips_panel(const uint8_t *json, size_t len) {
-    (void)json; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_clips_panel", "Clips UI not wired on Windows yet", &logged);
-}
-void helm_clips_front(void) {}
 void helm_clips_look(void) {
     static bool logged = false;
     HelmWinUnimplemented("helm_clips_look", "screen/camera enumeration not wired on Windows yet", &logged);
 }
-int32_t helm_clips_right(const uint8_t *kind, size_t len) { (void)kind; (void)len; return 4; }
-void helm_clips_allow(const uint8_t *kind, size_t len) { (void)kind; (void)len; }
+int32_t helm_clips_right(const uint8_t *kind, size_t len) { (void)kind; (void)len; return 1; }
+void helm_clips_allow(const uint8_t *kind, size_t len) {
+    char k[64] = "";
+    if (kind && len < sizeof(k)) { memcpy(k, kind, len); k[len] = '\0'; }
+    HelmWinPost("clips", "allowed", k);
+}
 void helm_clips_open(const uint8_t *json, size_t len) {
     (void)json; (void)len;
     static bool logged = false;
-    HelmWinUnimplemented("helm_clips_open", "Windows.Graphics.Capture not wired yet", &logged);
+    HelmWinUnimplemented("helm_clips_open", "Windows screen capture not wired yet", &logged);
 }
 void helm_clips_roll(const uint8_t *json, size_t len) { (void)json; (void)len; }
 void helm_clips_pause(int32_t on) { (void)on; }
 void helm_clips_stop(int32_t save) { (void)save; }
-void helm_clips_pill(const uint8_t *json, size_t len) { (void)json; (void)len; }
-void helm_clips_bubble(const uint8_t *json, size_t len) { (void)json; (void)len; }
 int32_t helm_clips_key(void) { return 0; }
-void helm_clips_place(const uint8_t *json, size_t len) { (void)json; (void)len; }
-void helm_clips_copy(const uint8_t *text, size_t len) { (void)text; (void)len; }
 int32_t helm_clips_remake(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t start_ms, uint64_t end_ms) {
     (void)from; (void)from_len; (void)to; (void)to_len; (void)start_ms; (void)end_ms;
     static bool logged = false;
     HelmWinUnimplemented("helm_clips_remake", "Media Foundation trim not wired yet", &logged);
-    return 0;
-}
-
-// --- search -------------------------------------------------------------------------------------------------------------
-
-void helm_search_show(const uint8_t *json, size_t len) {
-    (void)json; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_search_show", "Search window not wired on Windows yet", &logged);
-}
-int64_t helm_search_area(const uint8_t *frame, size_t len, uint8_t *out, size_t room) {
-    (void)frame; (void)len; (void)out; (void)room;
     return 0;
 }

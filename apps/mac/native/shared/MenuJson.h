@@ -32,4 +32,13 @@ bool HelmParseJsonU64(const char *json, size_t len, const char *key, uint64_t *o
 // Extracts a top-level boolean field `key` from a JSON object. Returns true if found.
 bool HelmParseJsonBool(const char *json, size_t len, const char *key, bool *out);
 
+// Extracts a zero-copy raw JSON slice of a top-level field `key` from a JSON object. Returns true if found.
+bool HelmParseJsonSlice(const char *json, size_t len, const char *key, const char **val_out, size_t *val_len_out);
+
+// Advances `*cursor` over the next element inside a JSON array (initially pointing after '['). Returns true on element.
+bool HelmJsonNextArrayElem(const char **cursor, const char *end, const char **elem_out, size_t *elem_len_out);
+
+// Extracts a top-level numeric field `key` (signed int or float) from a JSON object, or returns `fallback`.
+double HelmParseJsonNumber(const char *json, size_t len, const char *key, double fallback);
+
 #endif

@@ -262,6 +262,10 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             HelmWinNoticesOnBalloonClick();
             return 0;
 
+        case WM_APP_UI_DISPATCH:
+            HelmWinUiHandleDispatch(lParam);
+            return 0;
+
         case WM_COPYDATA:
             return HelmWinLinksHandleCopyData((const COPYDATASTRUCT *)lParam) ? TRUE : FALSE;
 

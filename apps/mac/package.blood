@@ -80,11 +80,16 @@ Package {
                 "native/windows/Power.c"
                 "native/windows/Links.c"
                 "native/windows/Updates.c"
+                "native/windows/Ui.c"
+                "native/windows/Setup.c"
+                "native/windows/Search.c"
+                "native/windows/Point.c"
+                "native/windows/Pills.c"
                 "native/windows/Stubs.c"
             ]
             include_dirs: ["native/shared", "native/windows"]
             c_flags: ["-Os", "-Wall", "-Wextra", "-Werror", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]
-            libs: ["user32", "shell32", "gdi32", "iphlpapi", "ws2_32", "advapi32", "bcrypt", "psapi", "winhttp"]
+            libs: ["user32", "shell32", "gdi32", "comdlg32", "iphlpapi", "ws2_32", "advapi32", "bcrypt", "psapi", "winhttp"]
         }
     }
 }

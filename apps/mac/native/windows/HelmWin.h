@@ -21,6 +21,7 @@
 #define WM_APP_EXIT         (WM_APP + 3)
 #define WM_APP_NOTICE_SHOW  (WM_APP + 4)
 #define WM_APP_NOTICE_CLICK (WM_APP + 5)
+#define WM_APP_UI_DISPATCH  (WM_APP + 6)
 
 // WM_COPYDATA payload tags for second-instance handover & test click routing.
 #define HELM_COPYDATA_LINK         0x484C4E4Bu // "HLNK"
@@ -49,6 +50,17 @@ size_t HelmWinWideToUtf8(const wchar_t *wide, char *out, size_t cap);
 
 // Creates parent directories recursively (handles drive roots like C:\ and both / and \).
 void HelmWinMkdirP(const wchar_t *dir);
+
+// Shared Win32 UI helpers (Ui.c).
+typedef void (*HelmWinUiFn)(void *ctx);
+void  HelmWinUiDispatch(HelmWinUiFn fn, void *ctx);
+void  HelmWinUiHandleDispatch(LPARAM lParam);
+bool  HelmWinIsDarkMode(void);
+void  HelmWinStyleWindow(HWND hwnd, bool dark, bool exclude_capture, bool rounded);
+HFONT HelmWinUiFont(int style);
+void  HelmWinPrimaryMonitorWork(RECT *bounds_out, RECT *work_out);
+bool  HelmWinCopyTextClipboard(const char *utf8, size_t len);
+bool  HelmWinWritePngBgra(const char *path_utf8, const uint8_t *bgra, int width, int height);
 
 // Win32 tray window + Shell_NotifyIconW + HMENU (Tray.c).
 void HelmWinTrayStart(void);

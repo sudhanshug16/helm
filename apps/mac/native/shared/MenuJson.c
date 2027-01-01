@@ -3,6 +3,7 @@
 #include "MenuJson.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *skip_ws(const char *p, const char *end) {
@@ -241,4 +242,60 @@ bool HelmParseJsonBool(const char *json, size_t len, const char *key, bool *out)
     if (strcmp(raw, "true") == 0) { *out = true; return true; }
     if (strcmp(raw, "false") == 0) { *out = false; return true; }
     return false;
+}
+
+bool HelmParseJsonSlice(const char *json, size_t len, const char *key, const char **val_out, size_t *val_len_out) {
+    if (!json || !key || !val_out || !val_len_out) return false;
+    const char *p = json;
+    const char *end = json + len;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return false;
+    p++;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        char k[64] = "";
+        p = parse_json_str(p, end, k, sizeof(k));
+        if (!p) break;
+        p = skip_ws(p, end);
+        if (p >= end || *p != ':') break;
+        p = skip_ws(p + 1, end);
+        const char *val_start = p;
+        const char *val_end = skip_json_val(p, end);
+        if (strcmp(k, key) == 0 && val_end > val_start) {
+            *val_out = val_start;
+            *val_len_out = (size_t)(val_end - val_start);
+            return true;
+        }
+        p = val_end;
+    }
+    return false;
+}
+
+bool HelmJsonNextArrayElem(const char **cursor, const char *end, const char **elem_out, size_t *elem_len_out) {
+    if (!cursor || !*cursor || !elem_out || !elem_len_out) return false;
+    const char *p = skip_ws(*cursor, end);
+    while (p < end && *p == ',') p = skip_ws(p + 1, end);
+    if (p >= end || *p == ']') {
+        *cursor = p;
+        return false;
+    }
+    const char *val_end = skip_json_val(p, end);
+    if (val_end <= p) {
+        *cursor = end;
+        return false;
+    }
+    *elem_out = p;
+    *elem_len_out = (size_t)(val_end - p);
+    *cursor = val_end;
+    return true;
+}
+
+double HelmParseJsonNumber(const char *json, size_t len, const char *key, double fallback) {
+    char raw[64] = "";
+    if (!HelmParseJsonRaw(json, len, key, raw, sizeof(raw))) return fallback;
+    char *ep = NULL;
+    double v = strtod(raw, &ep);
+    return (ep && ep != raw) ? v : fallback;
 }

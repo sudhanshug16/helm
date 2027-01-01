@@ -71,10 +71,9 @@ pub struct Want {
 /// This app's file, as `desktopFiles` in packages/daemon/src/updates/release-client.ts has it. `Helm_…` is the Electron app.
 pub fn asset(version: str) -> str { "Helm-Small_${version}_aarch64.dmg" }
 pub fn asset_for(version: str, arch: str) -> str {
-    let a = if arch.is_empty() { "x64" } else { arch }
     match std.os.target() {
-        .Linux => if a == "arm64" { "Helm_${version}_aarch64.AppImage" } else { "Helm_${version}_amd64.AppImage" }
-        .Windows => "Helm_${version}_${a}.zip"
+        .Linux => if arch == "arm64" { "Helm_${version}_aarch64.AppImage" } else { "Helm_${version}_amd64.AppImage" }
+        .Windows => "Helm_${version}_x64.zip"
         _ => asset(version)
     }
 }

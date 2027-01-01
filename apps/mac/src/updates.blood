@@ -46,10 +46,9 @@ priv const PLATFORM: str = "darwin-arm64-small"
 
 /// Platform key reported to helmd (`darwin-arm64-small` on macOS, `linux-x64` / `linux-arm64` on Linux, `win32-x64` on Windows).
 pub fn platform(c: helm.Config) -> str {
-    let arch = if c.arch.is_empty() { "x64" } else { c.arch.clone() }
     match std.os.target() {
-        .Linux => "linux-$arch"
-        .Windows => "win32-$arch"
+        .Linux => "linux-${c.arch}"
+        .Windows => "win32-x64"
         _ => PLATFORM.clone()
     }
 }
