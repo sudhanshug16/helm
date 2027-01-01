@@ -7,7 +7,7 @@ import { useHelmStore } from "../store/useHelmStore";
 import { news } from "./attention";
 import { finishClipRecording, startClipRecording, type ClipRecordOptions } from "./clip-recorder";
 import { getDesktopBridge, type UpdateCheck } from "./desktop-bridge";
-import { canUpdateClient } from "./desktop-updates";
+import { canUpdateClient, isUpdateStale } from "./desktop-updates";
 import { getCachedDictationConfig, isSpoolInUse, retryLocalSpool, setTemporaryMic, syncDictationShortcut } from "./dictation-recorder";
 import {
   deleteManualMicProfile, enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, readMicProfiles, rememberMicForCurrentSetup, saveManualMicProfile, selectMicProfileMode,
@@ -118,8 +118,7 @@ export async function answerAppCall(method: string, params: unknown): Promise<un
     case "engine.ready": useHelmStore.getState().retryNow(); return null;
     /** The menu bar item's own line. */
     case "update.install": {
-      const { callSystem, updateStatus } = useHelmStore.getState();
-      return callSystem("system.update_apply", { scope: "client", targetVersion: updateStatus?.latestVersion });
+      return useHelmStore.getState().callSystem("system.update_apply", { scope: "client" });
     }
     /** What the menu lists as new. A chat that waits for an answer stays as it is. */
     case "news.read": {
@@ -128,10 +127,17 @@ export async function answerAppCall(method: string, params: unknown): Promise<un
       return null;
     }
     case "update.check": {
+      const maxAgeMs = typeof (params as { maxAgeMs?: unknown } | undefined)?.maxAgeMs === "number"
+        ? (params as { maxAgeMs: number }).maxAgeMs : undefined;
+      const current = useHelmStore.getState().updateStatus;
+      const toCheck = (status: NonNullable<typeof current>): UpdateCheck => {
+        const { updateClient } = useHelmStore.getState();
+        return { latest: status.latestVersion ?? null, newer: isNewerVersion(status.latestVersion, updateClient?.version), fits: !!updateClient && canUpdateClient(status, updateClient) };
+      };
+      if (maxAgeMs !== undefined && current && !isUpdateStale(current.checkedAt, Date.now(), maxAgeMs)) return toCheck(current);
       const updateStatus = await useHelmStore.getState().callSystem("system.update_check", {});
       useHelmStore.setState({ updateStatus });
-      const { updateClient } = useHelmStore.getState();
-      return { latest: updateStatus.latestVersion ?? null, newer: isNewerVersion(updateStatus.latestVersion, updateClient?.version), fits: !!updateClient && canUpdateClient(updateStatus, updateClient) } satisfies UpdateCheck;
+      return toCheck(updateStatus);
     }
     /** These three too come only from the app: its recorder panel, and a quit while it records. */
     case "clips.devices": return clipDevices();
