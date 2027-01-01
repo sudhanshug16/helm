@@ -569,8 +569,10 @@ export class RunContinuity {
     }
     this.filesAt = this.now;
     return this.sending = (async () => {
-      await this.look(this.sendAll);
-      if (!this.unsent.length && !this.sendAll) return;
+      if (!this.sendAll) {
+        await this.look();
+        if (!this.unsent.length && !this.sendAll) return;
+      }
       this.sendAll = false;
       await this.deps.files.sync();
       await this.look(true);
