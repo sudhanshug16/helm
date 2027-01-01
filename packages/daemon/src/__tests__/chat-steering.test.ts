@@ -124,6 +124,7 @@ const send = (threadId: string, content: string, extra: Record<string, unknown> 
   t.rpc("threads.send", { threadId, content, ...extra }) as Promise<{ message: { id: string }; runId?: string; steered?: boolean; waitsFor?: RunWork[] }>;
 const run = (id: string) => t.daemon.core.runs.get(id)!;
 const transcript = (threadId: string) => t.daemon.core.threads.transcript(threadId);
+const texts = (threadId: string) => transcript(threadId).map((m) => m.content);
 const runsOn = (threadId: string) => t.daemon.core.listRuns({ threadId, limit: 50 } as never).items.filter((r: { threadId: string }) => r.threadId === threadId);
 const waitRun = (id: string, ms = 15_000) => t.daemon.runtime.waitForRun(id, undefined, ms);
 const toolEvents = (runId: string) =>
@@ -197,8 +198,8 @@ describe("codex app-server: native turn/steer", () => {
     expect(codexIn("turn/interrupt", codexThread)).toHaveLength(0);
     expect(codexIn("turn/start", codexThread)).toHaveLength(startsBefore);
     expect(runsOn(chat.id)).toHaveLength(1);
-    const reply = transcript(chat.id).find((m) => m.runId === r1)!;
-    expect(reply.content).toContain(`steered: [${sent.message.id}] Owner (owner): use the staging db`);
+    // What it wrote before the message stands before it, and its answer below.
+    expect(texts(chat.id)).toEqual(["SLOW job", "working", "use the staging db", `steered: [${sent.message.id}] Owner (owner): use the staging db`]);
 
     // The steered message is not re-sent on the next turn.
     const next = (await send(chat.id, "PLAIN:done")).runId!;
@@ -280,7 +281,7 @@ describe("claude CLI: the message goes into the running turn", () => {
     expect((await waitRun(r1)).status).toBe("completed");
     expect(claudeCalls()).toHaveLength(callsBefore);
     expect(runsOn(chat.id)).toHaveLength(1);
-    expect(transcript(chat.id).find((m) => m.runId === r1)?.content).toBe(`answer to: [${sent.message.id}] Owner (owner): actually summarize instead`);
+    expect(texts(chat.id)).toEqual(["HANG please", "Working on it", "actually summarize instead", `answer to: [${sent.message.id}] Owner (owner): actually summarize instead`]);
     await waitRun((await send(chat.id, "next")).runId!);
     expect(claudeCalls().at(-1)!.stdin).toContain("next");
     expect(claudeCalls().at(-1)!.stdin).not.toContain("summarize instead");
@@ -298,9 +299,11 @@ describe("claude CLI: the message goes into the running turn", () => {
     expect(workGoing(t.daemon.runtime.liveRunSnapshot(chat.id)!.toolCalls)).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
     writeFileSync(file, "");
     expect((await waitRun(r1)).status).toBe("completed");
-    const reply = transcript(chat.id).find((m) => m.runId === r1)!;
-    expect(reply.content).toBe(`Download started.\n\nanswer to: [${sent.message.id}] Owner (owner): how many GB?\n\nThe download is done.`);
-    expect(reply.toolCalls.map((c) => c.status)).toEqual(["succeeded"]);
+    const [, before, , after] = transcript(chat.id);
+    expect(texts(chat.id)).toEqual([`BACKGROUND ${file}`, "Download started.", "how many GB?", `answer to: [${sent.message.id}] Owner (owner): how many GB?\n\nThe download is done.`]);
+    // The command that went on is in the part of the reply in which it ended.
+    expect(before!.toolCalls).toEqual([]);
+    expect(after!.toolCalls.map((c) => c.status)).toEqual(["succeeded"]);
     expect(run(r1)).toMatchObject({ inputTokens: 3, outputTokens: 3 });
   });
 
@@ -457,11 +460,13 @@ describe.each([
     const frames = lines(ACP_LOG).filter((f) => f.dir === "in" && f.m.params?.sessionId === sid);
     expect(frames.filter((f) => f.m.method === method && JSON.stringify(f.m.params).includes("how many GB?"))).toHaveLength(1);
     expect(acpCancels(sid)).toBe(cancels);
-    const replies = transcript(chat.id).filter((m) => m.runId === r1);
-    expect(replies).toHaveLength(1);
-    expect(replies[0]!.content).toContain(`Download started.\n\nanswer to: [${sent.message.id}] Owner (owner): how many GB?`);
-    expect(replies[0]!.content).toContain(`answer to: [${second.message.id}] Owner (owner): and how long?`);
-    expect(replies[0]!.toolCalls.map((c) => c.status)).toEqual(["succeeded"]);
+    // Each answer stands under its question.
+    expect(texts(chat.id)).toEqual([
+      `WORK:${file}`, "Download started.",
+      "how many GB?", `answer to: [${sent.message.id}] Owner (owner): how many GB?`,
+      "and how long?", expect.stringContaining(`answer to: [${second.message.id}] Owner (owner): and how long?`),
+    ]);
+    expect(transcript(chat.id).map((m) => m.toolCalls.map((c) => c.status)).filter((c) => c.length)).toEqual([["succeeded"]]);
     expect(runsOn(chat.id)).toHaveLength(1);
     await waitRun((await send(chat.id, "thanks")).runId!);
     expect(acpPrompts(sid).at(-1)).toContain("thanks");
@@ -475,7 +480,7 @@ describe.each([
     await send(chat.id, "how many GB?");
     await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("how many GB?")));
     await t.rpc("runs.cancel", { runId: r1 });
-    const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1));
+    const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1 && m.toolCalls.length));
     expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
   });
 });
@@ -494,6 +499,7 @@ describe("direct API: in-run injection", () => {
     expect(runsOn(chat.id)).toHaveLength(1);
     const mine = transcript(chat.id).filter((m) => m.runId === r1);
     expect(mine.map((m) => m.content)).toEqual(["Draft ans", expect.stringMatching(/^direct steered/)]);
+    expect(texts(chat.id)).toEqual(["STREAM_HANG write a long essay", "Draft ans", "STEER: make it one line", expect.stringMatching(/^direct steered/)]);
     expect(mine[0]!.id).toBe(delta.messageId);
     const req = t.llm.requests.slice(before).find((r) => JSON.stringify(r.messages).includes("STEER:"))!;
     const msgs = req.messages;

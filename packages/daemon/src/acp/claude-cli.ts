@@ -42,7 +42,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
@@ -340,18 +340,21 @@ interface Turn {
   text: string;
   assistantText: string;
   streamed: boolean;
+  /** It is in the middle of a text. */
+  writing: boolean;
   /** What to keep of the text, one entry per result: a steered message or a finished background command gives another one. */
   answers: string[];
-  /** Where in `text` the part after the last result starts, and where the one after the first message taken since. */
+  /** Where in `text` the part after the last result starts. */
   partFrom: number;
-  takenAt?: number;
+  /** It took a message up since the last result. */
+  partTaken: boolean;
   /** A tool ran since the last result. */
   partHadTools: boolean;
   usage?: Required<ClaudeUsage>;
   /** Ends the turn's input; Claude Code exits once it is done. */
   endInput?: () => void;
   /** Messages for this turn that Claude Code has not taken up yet, by the uuid they were sent with. */
-  sent: Map<string, { id: string; settle: (taken: boolean) => void }>;
+  sent: Map<string, { message: SteerMessage; settle: (taken: boolean) => void }>;
   /** Thread messages it took up. */
   steered: Set<string>;
   /** Tool calls whose command still runs; true once the call itself has returned. */
@@ -366,6 +369,9 @@ interface Turn {
   lastSummaryAt: number;
   thinking: boolean;
 }
+
+/** All the text a turn wrote since its reply was last cut. */
+const writtenText = (turn: Turn): string => (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
 
 export type ClaudeCliRunnerOptions = AcpRunnerOptions & {
   /** `claude` binary (absolute path or name on PATH). Default: `claude` resolved via PATH + known locations. */
@@ -425,7 +431,9 @@ export class ClaudeCliRunner {
     const uuid = randomUUID();
     const files = message.attachments?.some((a) => this.opts.resolveAttachment?.(a));
     return new Promise((settle) => {
-      turn.sent.set(uuid, { id: message.id, settle });
+      turn.sent.set(uuid, { message, settle });
+      // Else once it has finished its text and takes the message up.
+      if (!turn.writing) this.cutReply(turn, message);
       turn.idle = false;
       stdin.write(userLine(files ? `${message.text}\n\n${CLAUDE_ATTACHMENT_NOTE}` : message.text, uuid));
       this.opts.logger.info("message sent into the claude turn", { area: "steer", runId, messageId: message.id });
@@ -493,8 +501,10 @@ export class ClaudeCliRunner {
       text: "",
       assistantText: "",
       streamed: false,
+      writing: false,
       answers: [],
       partFrom: 0,
+      partTaken: false,
       partHadTools: false,
       sent: new Map(),
       steered: new Set(),
@@ -521,10 +531,10 @@ export class ClaudeCliRunner {
         this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
         turn.text = turn.assistantText = "";
-        turn.streamed = turn.partHadTools = turn.idle = false;
+        turn.streamed = turn.writing = turn.partTaken = turn.partHadTools = turn.idle = false;
         turn.answers = [];
         turn.partFrom = turn.background = 0;
-        turn.takenAt = turn.usage = undefined;
+        turn.usage = undefined;
         return run();
       };
       const resumed = this.hasSession(input.thread.id);
@@ -542,13 +552,13 @@ export class ClaudeCliRunner {
       const toolCalls = [...turn.toolCalls.values()];
       if (turn.cancelled) {
         // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
-        const text = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
+        const text = writtenText(turn);
         const s = this.sessions.get(input.thread.id);
         if (s) {
           s.interrupted = true;
-          if (text || toolCalls.length) markSeen(s, input.history, turn.steered);
+          if (text || toolCalls.length || turn.messageId !== messageId) markSeen(s, input.history, turn.steered);
         }
-        return { text, messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
+        return { text, messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
       }
       const failure = attemptError(attempt);
       const res = attempt.result;
@@ -573,7 +583,7 @@ export class ClaudeCliRunner {
         session.interrupted = false;
       }
       // Claude Code is gone, and whatever it still had in the background with it.
-      return { text: turn.answers.join("\n\n"), messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: mapStopReason(res.subtype, res.stopReason) };
+      return { text: turn.answers.join("\n\n"), messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: mapStopReason(res.subtype, res.stopReason) };
     } finally {
       turn.abort.abort();
       // After the run's own end is stored: a message it never took up needs a run of its own then. Not after a stop.
@@ -713,17 +723,27 @@ export class ClaudeCliRunner {
     });
   }
 
+  /** `message` comes into the turn here: what it wrote so far stands before it, and the rest of the reply below. */
+  private cutReply(turn: Turn, message: SteerMessage): void {
+    const text = writtenText(turn);
+    turn.text = turn.assistantText = "";
+    turn.writing = turn.partTaken = turn.partHadTools = false;
+    turn.answers = [];
+    turn.partFrom = 0;
+    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
+  }
+
   private onResult(turn: Turn, res: Extract<ClaudeStreamEvent, { kind: "result" }>): void {
     turn.idle = true;
+    turn.writing = false;
     if (turn.cancelled) return;
     // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"), already streamed
     // live; keeping it would bury the answer. But what it wrote since it took a message up can answer that message.
-    const part = turn.text.slice(turn.takenAt ?? turn.partFrom).trim();
-    const answer = (turn.takenAt === undefined && turn.partHadTools && res.text.trim()) || part || res.text.trim();
+    const part = turn.text.slice(turn.partFrom).trim();
+    const answer = (!turn.partTaken && turn.partHadTools && res.text.trim()) || part || res.text.trim();
     if (answer) turn.answers.push(answer);
     turn.partFrom = turn.text.length;
-    turn.takenAt = undefined;
-    turn.partHadTools = false;
+    turn.partTaken = turn.partHadTools = false;
     if (!res.usage) return;
     const sum = (key: keyof ClaudeUsage) => (turn.usage?.[key] ?? 0) + (res.usage?.[key] ?? 0);
     turn.usage = { input_tokens: sum("input_tokens"), output_tokens: sum("output_tokens"), cache_creation_input_tokens: sum("cache_creation_input_tokens"), cache_read_input_tokens: sum("cache_read_input_tokens") };
@@ -733,12 +753,13 @@ export class ClaudeCliRunner {
     if (turn.cancelled) return;
     switch (ev.kind) {
       case "taken": {
-        const message = turn.sent.get(ev.uuid);
-        if (!message) return;
+        const sent = turn.sent.get(ev.uuid);
+        if (!sent) return;
         turn.sent.delete(ev.uuid);
-        turn.steered.add(message.id);
-        turn.takenAt ??= turn.text.length;
-        message.settle(true);
+        turn.steered.add(sent.message.id);
+        if (writtenText(turn)) this.cutReply(turn, sent.message);
+        turn.partTaken = true;
+        sent.settle(true);
         return;
       }
       case "task_started":
@@ -761,10 +782,11 @@ export class ClaudeCliRunner {
       }
       case "text_delta":
         turn.thinking = false;
-        turn.streamed = true;
+        turn.streamed = turn.writing = true;
         this.emitText(turn, ev.text);
         return;
       case "assistant_text":
+        turn.writing = false;
         turn.assistantText += (turn.assistantText && !turn.assistantText.endsWith("\n") ? "\n\n" : "") + ev.text;
         // Without --include-partial-messages support, surface the whole block at once.
         if (!turn.streamed) {
@@ -781,6 +803,7 @@ export class ClaudeCliRunner {
       case "tool_use": {
         turn.thinking = false;
         turn.partHadTools = true;
+        turn.writing = false;
         const prev = turn.toolCalls.get(ev.id);
         const prevInput = (prev?.input as { input?: unknown } | undefined)?.input;
         const input = ev.input !== undefined ? ev.input : prevInput;

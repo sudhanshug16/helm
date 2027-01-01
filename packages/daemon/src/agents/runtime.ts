@@ -58,7 +58,7 @@ import {
   type InternalBackend,
 } from "./internal-model";
 import { postAgentMessage } from "./messages";
-import { finalizeCancelledToolCalls, publishToolCall } from "./tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall, type ReplyPart } from "./tool-call-stream";
 import { appsAndAutomationsPromptSection } from "./automation-tools";
 import type { McpServerAccessInfo } from "./mcp-access";
 import { toolJsonSchema, workerToolScope, type Requester, type ToolContext, type ToolInvocation, type ToolRegistry } from "./tool-registry";
@@ -639,6 +639,7 @@ export class AgentRuntime {
       id: message.id,
       text: steeringLine(message, this.deps.resolveAttachment),
       attachments: message.attachments,
+      storeBefore: (part) => this.storeBefore(message, running, part),
     });
     if (native) {
       void native.then(
@@ -719,6 +720,18 @@ export class AgentRuntime {
       ...lines,
       "None of it is running any more: do not say or assume that it is. Before you start any of it again, look for what it left behind, such as a partial download, and resume from there if that is possible.",
     ].join("\n");
+  }
+
+  /** Post what a turn wrote before `message` came into it. Its reply goes on below that message. */
+  private storeBefore(message: ThreadMessage, run: AgentRun, part: ReplyPart): void {
+    const role = this.deps.core.getRole(run.agentId);
+    const thread = this.deps.core.getThread(run.threadId);
+    if (!role || !thread) return;
+    try {
+      this.postReply({ run, role, thread, toolCalls: part.toolCalls }, part.messageId, part.text, part.toolCalls, message.id);
+    } catch (e) {
+      this.deps.logger.warn("persisting the reply before a steering message failed", { runId: run.id, error: errorMessage(e) });
+    }
   }
 
   private leaveFor(run: AgentRun, message: ThreadMessage): { runId: RunId } {
@@ -1358,7 +1371,7 @@ export class AgentRuntime {
       if (!calls.length) {
         if (state.steer.length) {
           // The answer landed just as a steering message arrived: post it and keep going with the message.
-          if (text) this.postReply(state, messageId, text);
+          if (text) this.postReply(state, messageId, text, undefined, state.steer[0]!.id);
           continue;
         }
         this.finish(state, text, messageId);
@@ -1398,7 +1411,7 @@ export class AgentRuntime {
     if (!text) return;
     state.messages.push({ role: "assistant", content: [{ type: "text", text }] });
     try {
-      this.postReply(state, messageId, text);
+      this.postReply(state, messageId, text, undefined, state.steer[0]?.id);
     } catch (e) {
       this.deps.logger.warn("persisting superseded reply failed", { runId: state.run.id, error: errorMessage(e) });
     }
@@ -1468,9 +1481,9 @@ export class AgentRuntime {
     publishToolCall(this.deps.hub, { threadId: state.thread.id, runId: state.run.id, messageId: state.messageId }, call);
   }
 
-  /** Persist agent text (and tool calls) in the run's thread under `messageId`. */
-  private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[]) {
-    const before = this.firstLeftFor(state.run);
+  /** Persist agent text (and tool calls) in the run's thread under `messageId`. `next`: the message that came into the run after it. */
+  private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[], next?: MessageId) {
+    const before = this.firstLeftFor(state.run, next);
     return postAgentMessage(this.deps.core, state.thread.id, messageId, {
       ...(before && { before }),
       content,
@@ -1483,13 +1496,14 @@ export class AgentRuntime {
 
   /**
    * The first of the newest messages that `run` leaves for a queued run. Its reply does not answer them, so it stands
-   * before them, not below as if it did. A message it took in itself since then is answered: the reply follows that.
+   * before them, not below as if it did. A message it took in itself since then is answered: the reply follows that,
+   * except for the part written before that message, `next`, came in.
    */
-  private firstLeftFor(run: AgentRun): MessageId | undefined {
+  private firstLeftFor(run: AgentRun, next?: MessageId): MessageId | undefined {
     const { core } = this.deps;
     const queued = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && r.status === "queued");
-    if (!queued.length) return undefined;
-    const left = new Set<string | undefined>([...queued.map((r) => core.threads.wakeMessageId(r)), ...this.unread]);
+    if (!queued.length) return next;
+    const left = new Set<string | undefined>([...queued.map((r) => core.threads.wakeMessageId(r)), ...this.unread, next]);
     left.delete(core.threads.wakeMessageId(run));
     const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
     const read = messages.findLastIndex((m) => !left.has(m.id));

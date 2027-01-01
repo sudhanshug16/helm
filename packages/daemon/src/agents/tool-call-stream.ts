@@ -1,4 +1,4 @@
-import { isToolCallGoing, type AgentRun, type HelmStreamEvent, type MessageId, type ThreadId, type ToolCall, type ToolCallStatus } from "@helm/protocol";
+import { isToolCallGoing, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ThreadId, type ToolCall, type ToolCallStatus } from "@helm/protocol";
 
 /** Largest serialized input / output carried by one live `message.tool_call` frame. */
 export const LIVE_TOOL_FIELD_CHARS = 16_000;
@@ -62,6 +62,27 @@ export function publishToolCall(hub: ToolCallHub, target: ToolCallStreamTarget, 
  */
 export function finalizeCancelledToolCalls(calls: ToolCall[], at = new Date().toISOString()): ToolCall[] {
   return calls.map((c) => isToolCallGoing(c) ? { ...c, status: "stopped", finishedAt: c.finishedAt ?? at } : c);
+}
+
+/** What a turn wrote before a message came into it. */
+export interface ReplyPart {
+  text: string;
+  messageId: MessageId;
+  toolCalls: ToolCall[];
+}
+
+/**
+ * End a live reply where a message came in: `store` gets its text and its finished calls. What still runs goes on, and is
+ * announced again with `publish`, under a new message id, as does what the turn writes from now on.
+ */
+export function cutReply(turn: { messageId: MessageId; toolCalls: Map<string, ToolCall> }, text: string, store: (part: ReplyPart) => void, publish: (id: string) => void): void {
+  const toolCalls = [...turn.toolCalls.values()].filter((call) => !isToolCallGoing(call));
+  if (!text && !toolCalls.length) return;
+  const { messageId } = turn;
+  turn.messageId = newId("message") as MessageId;
+  for (const call of toolCalls) turn.toolCalls.delete(call.id);
+  store({ text, messageId, toolCalls });
+  for (const id of turn.toolCalls.keys()) publish(id);
 }
 
 /** A harness reports the calls it cut off for a cancelled turn as failed. They did not fail. */

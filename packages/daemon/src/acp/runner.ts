@@ -14,7 +14,7 @@ import {
 } from "@helm/protocol";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel, type ReplyPart } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
@@ -94,6 +94,8 @@ export interface SteerMessage {
   id: string;
   text: string;
   attachments?: Attachment[];
+  /** Gets what the turn wrote before this message, once that is complete: the reply goes on below the message. */
+  storeBefore: (part: ReplyPart) => void;
 }
 
 interface Conn {
@@ -130,6 +132,7 @@ interface Turn {
   runId: string;
   thread: Thread;
   requester: ToolContext["requester"];
+  /** A new one each time the reply is cut for a message that came in. */
   messageId: MessageId;
   text: string;
   toolCalls: Map<string, ToolCall>;
@@ -352,8 +355,9 @@ export class AcpRunner {
       taken = next.then(() => true);
     } else return undefined;
     turn.steered.add(message.id);
-    // What it writes from now on is about this message.
-    if (turn.text) turn.hadToolSinceText = true;
+    const text = turn.text.trim();
+    turn.text = "";
+    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
     return taken.catch((e) => {
       this.opts.logger.info("acp agent rejected a message for its running turn", { area: "steer", runId, error: errorMessage(e) });
       return false;
@@ -463,8 +467,8 @@ export class AcpRunner {
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       session.interrupted = true;
-      if (turn.text.trim() || turn.toolCalls.size) markSeen(session, input.history, turn.steered);
-      return { text: turn.text.trim(), messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+      if (turn.text.trim() || turn.toolCalls.size || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
+      return { text: turn.text.trim(), messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       let res = await acp.prompt(conn.proc, session.sessionId, prompt);
@@ -486,12 +490,12 @@ export class AcpRunner {
         });
       }
       const stopReason: AcpStopReason = res?.stopReason ?? "end_turn";
-      return { text: turn.text.trim(), messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
+      return { text: turn.text.trim(), messageId: turn.messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
     } catch (e) {
       if (turn.cancelled) return partial();
       session.interrupted = true;
       if (!conn.proc.alive) this.dropAcpSession(input.thread.id);
-      throw turn.text || turn.toolCalls.size ? new StartedWorkError(errorMessage(e)) : e;
+      throw turn.text || turn.toolCalls.size || turn.messageId !== messageId ? new StartedWorkError(errorMessage(e)) : e;
     } finally {
       turn.abort.abort();
       conn.turns.delete(session.sessionId);
@@ -790,6 +794,8 @@ export class AcpRunner {
         const id = String(u.toolCallId ?? "");
         if (!id) return;
         const prevMeta = turn.toolMeta.get(id);
+        // It finished in a part of the reply that is stored.
+        if (prevMeta && !turn.toolCalls.has(id)) return;
         const meta: ToolMeta = {
           kind: u.kind ?? prevMeta?.kind ?? "other",
           title: u.title ?? prevMeta?.title ?? u.kind ?? "tool",
