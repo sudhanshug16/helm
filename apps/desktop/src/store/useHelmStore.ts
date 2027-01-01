@@ -1,8 +1,8 @@
 import { backgroundOrigin } from "../lib/background-page";
-import { isBrowserTab, openPlaceTab, tabIsNewChat, tabThread } from "../lib/browser-tab-flag";
+import { isBrowserTab, navigateStandalone, openPlaceTab, tabIsNewChat, tabThread } from "../lib/browser-tab-flag";
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, normalizeMessageOrder, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, looksTechnicalError, normalizeMessageOrder, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, toPlainError, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ChatUi, type ClientUpdateRegistration, type ConnectorConfig, type HelmStreamEvent, type LiveMessage, type MessageOrder, type MessageOrderEntry,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type RunComputer, type Task, type TaskId,
@@ -159,7 +159,7 @@ export type StreamSegment =
 
 /** A reply still streaming from the pod, keyed by its message id; finalized by `message.created`. */
 /** A line for the person. In a page it is a toast, from the app a system notification. `at`: the place it is about. `reply`: it says no more than what is in that chat. */
-export interface Notice { text: string; at?: HelmPlace; reply?: boolean }
+export interface Notice { text: string; details?: string; at?: HelmPlace; reply?: boolean }
 
 export interface StreamingMessage {
   threadId: ThreadId;
@@ -323,6 +323,8 @@ interface HelmStore extends Snapshot {
   issueCode?: string;
   hasToken: boolean;
   streamOnline: boolean;
+  /** True after a live page loses its event stream connection, until it reconnects. */
+  streamDisconnected: boolean;
   /** Parts of this pod's data that have not loaded since connecting; they are being asked for again. */
   notLoaded: EssentialPart[];
   session: number;
@@ -751,7 +753,17 @@ function hadConsecutiveMiss(state: Pick<HelmState, "runs">, run: AgentRun): bool
   return isMissedRun(sameScope[0]!);
 }
 
-/** Only alert once, at the originating conversation. Never toast internal progress. */
+/** True when the given chat's transcript (and its FailedRunBanner / MissedRunBanner) is already open on screen. */
+function isThreadVisibleOnPage(state: HelmState, threadId: ThreadId): boolean {
+  if (state.section === "agents" && !state.chatHistoryOpen && !state.chatDraft && state.threadId === threadId) return true;
+  if (state.section === "board" && state.taskId) {
+    const task = state.tasks.find((item) => item.id === state.taskId);
+    if (task && taskPrimaryThread(task, state.threads, task.id)?.id === threadId) return true;
+  }
+  return false;
+}
+
+/** Only alert once, at the originating conversation. Never toast internal progress or errors already shown on the page. */
 export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined {
   const previous = state.runs.find(item => item.id === run.id);
   if (previous && isTerminalRunStatus(previous.status)) return;
@@ -759,6 +771,7 @@ export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined 
   if (thread?.handoff || run.status === "cancelled") return;
   if (run.status === "skipped") {
     if (!isMissedRun(run) || hadConsecutiveMiss(state, run) || heldByQuietTime(state, run)) return;
+    if (isThreadVisibleOnPage(state, run.threadId)) return;
     if (isBrowserTab() && state.threadId !== run.threadId) return;
     const trigger = run.triggerId ? state.triggers.find((item) => item.id === run.triggerId) : undefined;
     const detail = run.error!.trim();
@@ -767,7 +780,10 @@ export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined 
   }
   if (run.status === "failed") {
     if (run.triggerId && heldByQuietTime(state, run)) return;
-    return isBrowserTab() && state.threadId !== run.threadId ? undefined : { text: failedRunNotice(run), ...(thread && { at: chatPlace(thread) }) };
+    // Already shown right on the page via FailedRunBanner / ConnectAiCard — never duplicate in a toast.
+    if (isThreadVisibleOnPage(state, run.threadId)) return;
+    if (isBrowserTab() && state.threadId !== run.threadId) return;
+    return { ...formatToastNotice(failedRunNotice(run)), ...(thread && { at: chatPlace(thread) }) };
   }
   if (!previous || run.status !== "completed" || !thread || state.threads.some(t => t.handoff?.originRunId === run.id)) return;
   if (state.replyNotified?.[run.id]) return;
@@ -1035,10 +1051,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     void openPlaceTab(target).then((shown) => { if (!shown) get().notify("Your browser blocked the new tab. Allow pop-ups for Helm."); });
     return true;
   };
-  /** A browser tab shows one place. Going to another one opens that place's tab: true when it did, and this page stays as it is. */
+  /** A browser tab shows one place. Going to another one navigates in-tab in a normal browser, or opens its tab in Ardia. */
   const leave = (target: HelmPlace): boolean => {
     const { popoutTarget: shown, chatHistoryOpen } = get();
     if (!isBrowserTab() || !shown || (shown.section === placeSection(target) && !chatHistoryOpen)) return false;
+    if (navigateStandalone(target)) return true;
     return showTab(target);
   };
   let syncRefresh: ReturnType<typeof setTimeout> | undefined;
@@ -1146,7 +1163,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
   return {
     ...emptySnapshot(),
-    podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
+    podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, streamDisconnected: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, chatUis: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, replyNotified: {}, movedRuns: {}, checkingRuns: [], history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatDraft: popoutTarget?.section === "agents" && tabIsNewChat(),
@@ -1460,7 +1477,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     setAppsMode: (appsMode) => set({ appsMode }),
     openSettings: (tab) => void (leave({ place: "settings", tab }) || set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab }))),
-    notify: (text, at, reply) => set((state) => ({ notices: [...state.notices.slice(-2), { text, ...(at && { at }), ...(reply && { reply }) }] })),
+    notify: (text, at, reply) => set((state) => {
+      const formatted = formatToastNotice(text);
+      if (state.notices.some((existing) => existing.text === formatted.text)) return state;
+      return { notices: [...state.notices.slice(-2), { ...formatted, ...(at && { at }), ...(reply && { reply }) }] };
+    }),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {
       epoch++;
@@ -1489,7 +1510,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (session !== get().session) return;
       set({ matters: items });
     },
-    retryNow: () => { retryProbe?.(); },
+    retryNow: () => {
+      if (retryProbe) retryProbe();
+      else client?.reconnectNow();
+    },
     connect: (url, explicitToken, updateRuntime = desktopUpdates) => {
       const origin = normalizeDaemonUrl(url);
       const token = explicitToken ?? tokenForPod(get().podConfig, origin);
@@ -1522,7 +1546,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           get().notify(`Helm Desktop update failed. ${errorText(error)}`, { place: "settings", tab: "updates" });
         }).finally(() => set({ clientUpdating: undefined, clientUpdateProgress: undefined }));
       };
-      set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,
+      set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false, streamDisconnected: false,
         issue: undefined, issueCode: undefined, updateClient: undefined, hasToken: !!token, connectedPodId: undefined, session: get().session + 1, ...clearedView(),
         ...popoutView(get().popoutTarget) });
       /** Remember the connected pod, its mesh view, and a working hand-entered token in the shared config. */
@@ -1624,8 +1648,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           pendingEvents = [];
           live.connect({
             event: receive,
-            online: () => set({ streamOnline: true }),
-            offline: () => set({ streamOnline: false }),
+            online: () => set({ streamOnline: true, streamDisconnected: false }),
+            offline: () => set({ streamOnline: false, streamDisconnected: true }),
             reconnect: () => {
               deltas.flush();
               set(({ streaming }) => ({ checkingRuns: [], streaming: Object.fromEntries(Object.entries(streaming).map(([id, item]) => [id, { ...item, cut: true }])) }));
@@ -1886,6 +1910,32 @@ export function defaultRoleOf(state: Pick<Snapshot, "roles" | "defaultRoleId">):
 export function failedRunNotice(run: Pick<AgentRun, "error">) {
   const detail = run.error?.trim();
   return `Turn failed: ${detail ? (detail.length > 200 ? `${detail.slice(0, 200)}…` : detail) : "unknown error"}`;
+}
+
+/**
+ * Keep toast text concise and plain-English (at most 3 lines); raw technical/JSON dumps
+ * move behind the toast's collapsed "Details" toggle.
+ */
+export function formatToastNotice(raw: string): { text: string; details?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { text: "Something went wrong." };
+  const hasManyLines = trimmed.split(/\r?\n/).length > 3;
+  const technical = looksTechnicalError(trimmed);
+  if (technical) {
+    const plain = toPlainError(trimmed, { fallback: "Something went wrong. Try again." });
+    return {
+      text: plain.message,
+      details: plain.details ?? (trimmed !== plain.message ? trimmed : undefined),
+    };
+  }
+  if (hasManyLines || trimmed.length > 240) {
+    const compact = trimmed.replace(/\s+/g, " ");
+    return {
+      text: compact.length > 220 ? `${compact.slice(0, 217).trimEnd()}…` : compact,
+      details: trimmed,
+    };
+  }
+  return { text: trimmed };
 }
 
 export function errorText(error: unknown) {

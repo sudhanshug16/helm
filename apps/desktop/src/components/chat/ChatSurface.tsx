@@ -11,6 +11,7 @@ import { pulseCitationHighlight } from "../../lib/citation-highlight";
 import { addQuoteDraft, moveQuoteDrafts, type MessageCitation } from "../../lib/composer-quotes";
 import { useIsDeveloperMode } from "../../lib/dev-mode";
 import { appendDraftFromView, clearSendId, getDraft, moveDraft, sendIdFor, setDraft } from "../../lib/drafts";
+import { MessageTakenBackError } from "../../lib/post-message";
 import { isMac } from "../../lib/presentation";
 import { uploadWhenLive } from "../../lib/when-live";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
@@ -226,6 +227,7 @@ export function ChatSurface({
       clearSendId(draftKey, messageId);
       return sent;
     } catch (error) {
+      if (error instanceof MessageTakenBackError) return false;
       const now = latest.current;
       if (!threadId && draftKey && now.draftKey && now.composerKey === composerKey) {
         moveDraft(draftKey, now.draftKey);
@@ -435,6 +437,7 @@ export function ChatSurface({
         activeCitationEdit={activeCitationEdit}
         onActiveCitationEditChange={setActiveCitationEdit}
         welcomeHalo={isCenteredWelcome}
+        compact={compact}
         inputRef={composerInput}
         canDictate={live}
         uploadFile={uploadWhenLive}

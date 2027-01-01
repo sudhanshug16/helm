@@ -15,6 +15,7 @@ import {
   duplicatePageTree,
   ensureStableIds,
   isContainerComponent,
+  isJoinedQuery,
   ItemIdSchema,
   type PageId,
   PageIdSchema,
@@ -416,7 +417,7 @@ function definitionInstances(doc: AppDoc, definitionId: DefinitionId): Component
 function queryReaders(doc: AppDoc, queryId: QueryId): string[] {
   const readers: string[] = [];
   for (const [id, component] of Object.entries(doc.components)) if (componentQueryRefs(component).includes(queryId)) readers.push(id);
-  for (const [id, q] of Object.entries(doc.queries)) if ((q.kind === "lookup" || q.kind === "aggregate") && q.via.parent === queryId) readers.push(id);
+  for (const [id, q] of Object.entries(doc.queries)) if (isJoinedQuery(q) && q.via.parent === queryId) readers.push(id);
   return readers;
 }
 
@@ -431,7 +432,7 @@ function pruneQueries(doc: AppDoc, candidates: readonly QueryId[]): void {
       if (queryReaders(doc, queryId).length > 0) continue;
       delete doc.queries[queryId];
       pending.delete(queryId);
-      if (q.kind === "lookup" || q.kind === "aggregate") pending.add(q.via.parent);
+      if (isJoinedQuery(q)) pending.add(q.via.parent);
       changed = true;
     }
   }
@@ -577,7 +578,7 @@ export function checkProposalScope(doc: AppDoc, anchor: StudioSuggestAnchor, ops
     if (op.op === "updateComponent" && inScope(op.componentId)) for (const ref of componentQueryRefs(op.component)) allowed.add(ref);
   }
   for (const op of ops) {
-    if (op.op === "upsertQuery" && (op.query.kind === "lookup" || op.query.kind === "aggregate") && allowed.has(op.query.via.parent)) allowed.add(op.queryId);
+    if (op.op === "upsertQuery" && isJoinedQuery(op.query) && allowed.has(op.query.via.parent)) allowed.add(op.queryId);
   }
   ops.forEach((op, i) => {
     if (op.op === "upsertDefinition" && canDefine(op.definitionId)) return;

@@ -21,6 +21,22 @@ import {
 
 export const EMPTY_MARK = "—";
 
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+/** Format a snapshot timestamp plainly as `"From 2 January, 03:10"`. */
+export function formatSnapshotStamp(iso: string | undefined): string {
+  const d = parseTimestamp(iso);
+  if (!d) return "Saved snapshot";
+  const day = d.getDate();
+  const month = MONTH_NAMES[d.getMonth()] ?? "";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `From ${day} ${month}, ${hh}:${mm}`;
+}
+
 /** `OUT_FOR_DELIVERY` -> `Out for delivery`, `washing` -> `Washing`; preserves IDs like `LD-100001`. */
 export function humanizeState(value: string): string {
   const raw = value.trim();

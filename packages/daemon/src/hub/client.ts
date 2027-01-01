@@ -23,9 +23,11 @@ import {
   HubWebhookUpdateInputSchema,
   HubWebhookWithSecretSchema,
   IssueReportInputSchema,
+  IssueReportSchema,
   isHubKey,
   mergeHubConfig,
   parseHubJoinLink,
+  redactSecrets,
   requestHubJoin,
   ulid,
   type HubAuditEntry,
@@ -119,24 +121,8 @@ export interface HubClientDeps {
   onDisconnected?: (reason?: string) => void | Promise<void>;
 }
 
-/** Secret-looking substrings scrubbed from issue reports before they are stored or uploaded. */
-const SECRET_PATTERNS: [RegExp, string][] = [
-  [/\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]"],
-  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}/g, "sk-[redacted]"],
-  [/\bhk_[A-Za-z0-9_-]{6,}/g, "hk_[redacted]"],
-  [/\bxoxd-[A-Za-z0-9%+/=_-]{6,}/g, "[redacted]"],
-  [/\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{6,}/g, "[redacted]"],
-  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[redacted]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, "[redacted]"],
-  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[redacted]"],
-  [/((?:api[_-]?key|secret|password|token)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, "$1[redacted]"],
-];
-
-export function redactSecrets(text: string): string {
-  let out = text;
-  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
-  return out;
-}
+/** Shared secret/home-path redaction for issue reports, logs, and error details. */
+export { redactSecrets };
 
 /** A non-2xx hub response; the message is already redacted. */
 class HubHttpError extends Error {
@@ -304,6 +290,11 @@ export class HubClient implements HubAgents, HubLlm {
 
   get isConnected(): boolean {
     return this.connected && !!this.identityCache;
+  }
+
+  /** Whether a Hub URL and API key are currently configured and enabled. */
+  isConfigured(): boolean {
+    return Boolean(this.active());
   }
 
   private apiKey(config: HubConfig = this.getConfig()): string | undefined {
@@ -823,11 +814,49 @@ export class HubClient implements HubAgents, HubLlm {
       ...(this.identityCache ? { userId: this.identityCache.userId } : {}),
       deviceId: this.getConfig().deviceId,
     });
-    if (this.active() && this.isConnected) {
+    if (this.active()) {
       await this.syncUnsyncedIssues();
       return this.deps.core.issues.require(issue.id);
     }
     return issue;
+  }
+
+  /** Fetch issues visible to this user from Helm Hub (their own, apps they own, or all for admins). */
+  async listHubIssues(opts: { status?: "open" | "acknowledged" | "resolved"; limit?: number } = {}): Promise<IssueReport[]> {
+    const base = this.active();
+    if (!base) return [];
+    const params = new URLSearchParams();
+    if (opts.status) params.set("status", opts.status);
+    if (opts.limit) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    try {
+      const body = await this.request<{ issues?: unknown }>(base, `/api/issues${qs ? `?${qs}` : ""}`, {
+        timeout: { ms: 8_000, message: "hub issues fetch timed out" },
+      });
+      const rawList = Array.isArray(body?.issues) ? body.issues : [];
+      const out: IssueReport[] = [];
+      for (const item of rawList) {
+        const parsed = IssueReportSchema.safeParse(item);
+        if (parsed.success) out.push(parsed.data);
+      }
+      return out;
+    } catch (e) {
+      this.deps.logger?.debug("hub issues fetch failed", { error: redactSecrets(errorMessage(e)) });
+      return [];
+    }
+  }
+
+  /** Update an issue's status on Helm Hub (e.g. an app owner marking a teammate's report resolved). */
+  async updateHubIssueStatus(id: string, status: "open" | "acknowledged" | "resolved"): Promise<IssueReport | null> {
+    const base = this.active();
+    if (!base) return null;
+    const body = await this.request<{ issue?: unknown }>(base, `/api/issues/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: { status },
+      timeout: { ms: 8_000, message: "hub issue update timed out" },
+    });
+    const parsed = IssueReportSchema.safeParse(body?.issue);
+    return parsed.success ? parsed.data : null;
   }
 
   /** Upload unsynced issue reports oldest-first; returns how many were uploaded. */

@@ -15,11 +15,13 @@ import {
   ConflictAnswerSchema,
   ConflictSchema,
   createBlankApp,
+  describeLockedStayNotice,
   enforceLocks,
   hashAppDoc,
   type HubAppPartRecall,
   type HubRecalledApp,
   isContainerComponent,
+  type LockedChange,
   merge,
   pageAllComponentIds,
   type PageId,
@@ -578,9 +580,37 @@ export class AppsRepository {
     return map && Array.isArray(map[hubAppId]) ? map[hubAppId]! : [];
   }
 
-  private sanitizeCompanyAppDoc(app: AppRecord, doc: AppDoc, origin: AppOrigin | null): AppDoc {
+  /** Load the highest-release immutable company base snapshot for `(appId, hubAppId)`. */
+  getLatestBaseVersion(appId: AppId, hubAppId: string): { version: AppVersionRecord; doc: AppDoc } | undefined {
+    const rows = this.ctx.db.all<AppVersionRow>(
+      "SELECT * FROM app_versions WHERE app_id = ? AND is_base = 1",
+      appId,
+    );
+    let best: AppVersionRow | undefined;
+    let bestRelease = -1;
+    for (const row of rows) {
+      if (!row.origin_json) continue;
+      try {
+        const origin = AppOriginSchema.parse(JSON.parse(row.origin_json));
+        if (origin.hubAppId === hubAppId && origin.release > bestRelease) {
+          bestRelease = origin.release;
+          best = row;
+        }
+      } catch {
+        // ignore malformed origin row
+      }
+    }
+    if (!best) return undefined;
+    return this.getVersion(best.id);
+  }
+
+  private sanitizeCompanyAppDoc(
+    app: AppRecord,
+    doc: AppDoc,
+    origin: AppOrigin | null,
+  ): { doc: AppDoc; revertedLocks: LockedChange[] } {
     const hubAppId = origin?.hubAppId ?? app.origin?.hubAppId;
-    if (!hubAppId) return doc;
+    if (!hubAppId) return { doc, revertedLocks: [] };
     const whole = this.getWholeRecallForHubApp(hubAppId);
     if (whole) {
       throw new Error(`An admin turned this off: ${whole.reason || "Removed by your company."}`);
@@ -636,16 +666,25 @@ export class AppsRepository {
     }
     const locks = this.getActiveLocksForHubApp(hubAppId);
     const activeOrigin = app.origin ?? origin;
+    let revertedLocks: LockedChange[] = [];
     if (locks.length > 0 && activeOrigin) {
-      const baseDoc = this.getBaseVersion(app.id, activeOrigin.hubAppId, activeOrigin.release)?.doc;
-      if (baseDoc) {
-        next = enforceLocks(baseDoc, next, locks, { itemKind: "app" }).result;
+      // Locks ALWAYS hold the company's NEWEST released value, even when held back on an older release.
+      const latestBase =
+        this.getLatestBaseVersion(app.id, activeOrigin.hubAppId)?.doc ??
+        this.getBaseVersion(app.id, activeOrigin.hubAppId, activeOrigin.release)?.doc;
+      if (latestBase) {
+        const enforced = enforceLocks(latestBase, next, locks, { itemKind: "app" });
+        next = enforced.result;
+        revertedLocks = enforced.reverted;
       }
     }
-    return canonicalAppDoc({ ...next, id: app.id, revision: doc.revision });
+    return {
+      doc: canonicalAppDoc({ ...next, id: app.id, revision: doc.revision }),
+      revertedLocks,
+    };
   }
 
-  /** Update an app's origin metadata (e.g., recording an offered newer release while held back). */
+  /** Update an app's origin metadata without creating a history entry or news banner. */
   setOrigin(appId: AppId, origin: AppOrigin | null): AppRecord {
     this.require(appId);
     this.ctx.oplog.commit("apps", appId, "patch", {
@@ -693,21 +732,30 @@ export class AppsRepository {
         };
       }
     }
-    // Always enforce recalls and locks on the target snapshot so Go back never brings back a recalled app or part.
-    const restoredDoc = this.sanitizeCompanyAppDoc(
+    // Always enforce recalls and newest company locks on the target snapshot.
+    const sanitized = this.sanitizeCompanyAppDoc(
       app,
       { ...target.doc, revision: nextRevision },
       nextOrigin ?? app.origin ?? target.version.origin,
     );
+    const stayNotice = sanitized.revertedLocks.length > 0 ? describeLockedStayNotice(sanitized.revertedLocks) : "";
+    const baseWords = words ?? `Went back to "${target.version.words || targetVersionId}"`;
+    const commitWords = stayNotice ? `${baseWords}. ${stayNotice}` : baseWords;
     return this.commitVersion({
       appId,
-      doc: restoredDoc,
+      doc: sanitized.doc,
       by: "me",
-      words: words ?? `Went back to "${target.version.words || targetVersionId}"`,
+      words: commitWords,
       parentId: app.headVersionId,
       origin: nextOrigin,
       conflicts: [],
-      news: null,
+      news: stayNotice
+        ? {
+            release: nextOrigin?.release ?? app.origin?.release ?? 0,
+            words: stayNotice,
+            at: nowOf(this.ctx),
+          }
+        : null,
     });
   }
 
@@ -864,7 +912,7 @@ export class AppsRepository {
         app,
         { ...merged.result, revision: Math.max(docA.revision, docB.revision) + 1 },
         mergedOrigin,
-      );
+      ).doc;
       const finalDoc = canonicalAppDoc(sanitized);
       const docHash = hashAppDoc(finalDoc);
       const mergeId = mergeVersionId(tipA.id, tipB.id, docHash);

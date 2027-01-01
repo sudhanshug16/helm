@@ -570,9 +570,18 @@ describe.skipIf(SKIP)("Real headless Chrome plays against throwaway helmd (deskt
       expect(await waitForSelector('[data-form-field="notes"]', 12_000)).toBe(true);
 
       // Clear any leftover draft from prior viewport run and force a fresh read after mcp.reset()
-      await chrome.cdp.eval(`sessionStorage.clear()`);
+      await chrome.cdp.eval(`sessionStorage.clear(); window.__beforeReload = true;`);
       await chrome.cdp.send("Page.reload");
-      expect(await waitForSelector('[data-form-field="notes"]', 12_000)).toBe(true);
+      const reloadedForm = await chrome.cdp.eval<boolean>(`new Promise((res) => {
+        const deadline = Date.now() + 12000;
+        const tick = () => {
+          if (!window.__beforeReload && document.querySelector('[data-form-field="notes"]')) return res(true);
+          if (Date.now() > deadline) return res(false);
+          setTimeout(tick, 40);
+        };
+        tick();
+      })`);
+      expect(reloadedForm).toBe(true);
       await chrome.cdp.eval(`document.querySelector('button[aria-label="Refresh"]')?.click()`);
 
       // Wait until initial record loads into notes

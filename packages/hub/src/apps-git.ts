@@ -15,6 +15,7 @@ import {
   canonicalAppJson,
   canonicalJson,
   changes,
+  findLocalOnlyAppFields,
   findLockedChanges,
   hashAppDoc,
   inferHubAppPartRecallKind,
@@ -596,6 +597,14 @@ export function inspectAndAssembleAppCommit(repoPath: string, commitOid: string)
 
   if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
     return { ok: false, errors: ["app.json must contain a JSON object."] };
+  }
+
+  const localOnlyErrors = findLocalOnlyAppFields(parsedRaw);
+  if (localOnlyErrors.length > 0) {
+    return { ok: false, errors: localOnlyErrors };
+  }
+  if (/"(?:keptFrom|recordedAnswer)"\s*:/.test(rawAppJson)) {
+    return { ok: false, errors: ["app.json contains local-only provenance fields that cannot be shared."] };
   }
 
   const docObj = structuredClone(parsedRaw) as Record<string, unknown>;
@@ -1186,6 +1195,10 @@ export type ShareAppResult =
  * All others land on `refs/pending/<approvalId>` and wait for admin approval.
  */
 export async function shareAppLocked(ctx: HubContext, input: ShareAppInput): Promise<ShareAppResult> {
+  const localOnly = findLocalOnlyAppFields(input.doc);
+  if (localOnly.length > 0) {
+    throw new AppValidationError(localOnly);
+  }
   const check = staticCheckApp(input.doc);
   if (!check.ok) {
     throw new AppValidationError(check.oneLineIssues);

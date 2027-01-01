@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
-import { AlertCircle, Check, Eye, Globe, ShieldAlert, Users } from "lucide-react";
-import { staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
+import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, Users } from "lucide-react";
+import { formatFrozenShareWarning, staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
-import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
+import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
 import { summarizeAppAccess } from "./app-helpers";
 
 export interface ShareSheetProps {
@@ -18,12 +18,14 @@ export interface ShareSheetProps {
     about: string;
     audience: "everybody" | "opt_in";
     words?: string;
+    frozenParts?: "omit" | "include";
   }): Promise<{ state: "waiting" | "live"; release: number; message: string }>;
+  onMakeLiveFirst?(): void;
   onFixIssues?(): void;
   onClose(): void;
 }
 
-export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
+export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onMakeLiveFirst, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
   const needsReview = userRole === "person";
   const coLabel = companyName?.trim() || "the company";
@@ -36,7 +38,13 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
     }),
     [doc.name, summary.about, doc.description, defaultChangeWords],
   );
-  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(`app.share.${doc.id}`, savedValues);
+  const shareCompany = resolveAppDraftCompany({ appId: doc.id, origin: summary.origin, isCompanyApp: true }) ?? "company";
+  const shareOwner = useMemo(() => ({ appId: doc.id, company: shareCompany }), [doc.id, shareCompany]);
+  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(
+    `app.share.${doc.id}`,
+    savedValues,
+    { owner: shareOwner },
+  );
   const name = String(values.name ?? "");
   const about = String(values.about ?? "");
   const audience = values.audience === "opt_in" ? "opt_in" : "everybody";
@@ -46,10 +54,11 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
   const [result, setResult] = useState<{ state: "waiting" | "live"; release: number; message: string }>();
 
   const access = useMemo(() => summarizeAppAccess(doc), [doc]);
+  const frozenWarning = useMemo(() => formatFrozenShareWarning(doc), [doc]);
   const check = useMemo(() => staticCheckApp(doc), [doc]);
   const blockers = check.issues.filter((i) => i.severity === "error" || i.severity === "blocker");
 
-  const submit = async () => {
+  const submit = async (frozenParts?: "omit" | "include") => {
     setBusy(true);
     setError(undefined);
     try {
@@ -58,8 +67,10 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
         about: about.trim(),
         audience,
         ...(isUpdate && changeWords.trim() ? { words: changeWords.trim() } : {}),
+        ...(frozenParts ? { frozenParts } : {}),
       });
       clearForm();
+      tagAppDraftsCompany(doc.id, shareCompany);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't share right now. Try again.");
@@ -109,17 +120,21 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
           data-share-form
           onSubmit={(e) => {
             e.preventDefault();
-            if (!busy && blockers.length === 0) void submit();
+            if (!busy && blockers.length === 0) void submit(frozenWarning ? "omit" : undefined);
           }}
         >
           {/* Name & one-line summary */}
           <div className="flex flex-col gap-3">
-            <label className="flex flex-col gap-1 text-xs font-medium text-fg-2">
+            <label htmlFor="share-app-name" className="flex flex-col gap-1 text-xs font-medium text-fg-2">
               <span>Name</span>
               <input
+                id="share-app-name"
+                name="appName"
+                data-share-name
                 type="text"
                 required
                 maxLength={120}
+                placeholder="e.g. Late Rush Orders"
                 value={name}
                 onChange={(e) => setField("name", e.target.value)}
                 className="field h-9 text-sm"
@@ -131,9 +146,13 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
                 </span>
               )}
             </label>
-            <label className="flex flex-col gap-1 text-xs font-medium text-fg-2">
+            <label htmlFor="share-app-about" className="flex flex-col gap-1 text-xs font-medium text-fg-2">
               <span>One line about what it does</span>
               <input
+                id="share-app-about"
+                name="appAbout"
+                data-share-about
+                autoFocus={Boolean(doc.name.trim())}
                 type="text"
                 maxLength={500}
                 placeholder="e.g. Today's late orders with one-click driver messages"
@@ -255,10 +274,22 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
             </div>
           )}
 
+          {frozenWarning && (
+            <div
+              role="status"
+              data-share-frozen-warning
+              className="flex items-start gap-2.5 rounded-xl border border-warn/40 bg-warn/10 p-3 text-xs text-fg"
+            >
+              <AlertCircle size={14} className="mt-0.5 shrink-0 text-warn" />
+              <span>{frozenWarning.sentence}</span>
+            </div>
+          )}
+
           {needsReview && (
-            <p className="rounded-xl border border-line bg-field px-3 py-2 text-xs text-fg-2" data-share-approval-note>
-              An admin will review what this app reads and changes before it goes live for {coLabel}.
-            </p>
+            <div className="flex items-start gap-2 rounded-xl border border-line bg-field px-3 py-2 text-xs text-fg-2" data-share-approval-note data-share-approval-hint>
+              <Info size={14} className="mt-0.5 shrink-0 text-fg-3" />
+              <span>An admin will review what this app reads and changes before it goes live for {coLabel}.</span>
+            </div>
           )}
 
           {error && (
@@ -267,19 +298,57 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
             </p>
           )}
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button type="button" className="btn" onClick={onClose} disabled={busy}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={busy || !name.trim() || blockers.length > 0}
-            >
-              {busy && <Spinner size={12} className="text-primary-ink" />}
-              {needsReview ? "Send for approval" : isUpdate ? "Share the new version" : "Share"}
-            </button>
-          </div>
+          {frozenWarning ? (
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1" data-share-frozen-actions>
+              <button type="button" className="btn" onClick={onClose} disabled={busy}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-share-make-live
+                disabled={busy}
+                onClick={() => {
+                  onClose();
+                  onMakeLiveFirst?.();
+                }}
+              >
+                Make them live first
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-share-as-is
+                disabled={busy || !name.trim() || blockers.length > 0}
+                onClick={() => void submit("include")}
+              >
+                Share them as they are
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                data-share-leave-out
+                disabled={busy || !name.trim() || blockers.length > 0}
+              >
+                {busy && <Spinner size={12} className="text-primary-ink" />}
+                Leave them out
+              </button>
+            </div>
+          ) : (
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" className="btn" onClick={onClose} disabled={busy}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={busy || !name.trim() || blockers.length > 0}
+              >
+                {busy && <Spinner size={12} className="text-primary-ink" />}
+                {needsReview ? (isUpdate ? "Send update for approval" : "Send for approval") : isUpdate ? "Share the new version" : "Share"}
+              </button>
+            </div>
+          )}
         </form>
       )}
     </Modal>

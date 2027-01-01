@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Bell, Camera, ExternalLink, KeyRound, Mic, Monitor, RefreshCw, ShieldCheck, type LucideIcon } from "lucide-react";
 import { EmptyState, Panel, Pill, useAction, type Tone } from "../components/ui";
-import { appPermissions, useHelmApp } from "../lib/helm-app";
+import { appPermissions, refreshHelmApp, useHelmApp } from "../lib/helm-app";
 import type { OsPermissionKey, OsPermissionsSnapshot, OsPermissionStatus } from "../lib/permissions";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -33,8 +33,19 @@ export function PermissionsSettings() {
   if (!appReady) {
     return (
       <Panel title="Permissions" icon={ShieldCheck}>
-        <EmptyState icon={ShieldCheck} title="Helm app not connected">
-          Open the Helm app on this computer to see and change its permissions.
+        <EmptyState
+          icon={ShieldCheck}
+          title="Helm app not connected"
+          action={
+            <button type="button" className="btn btn-primary btn-sm" disabled={action.busy} onClick={() => void action.run(() => refreshHelmApp())}>
+              <RefreshCw size={12} /> Check again
+            </button>
+          }
+        >
+          <p>Open the Helm app from Applications or your menu bar on this computer to see and change its permissions (microphone, camera, screen recording, and Accessibility).</p>
+          <p className="mt-2 text-xs text-fg-3">
+            Without the desktop app, system-wide dictation, screen recording clips, and Point &amp; Ask are unavailable — Chat, Work, Apps, and Memory still work normally here.
+          </p>
         </EmptyState>
       </Panel>
     );

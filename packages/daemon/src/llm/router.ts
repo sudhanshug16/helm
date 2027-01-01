@@ -5,6 +5,7 @@ import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
 import { AnthropicProvider } from "./providers/anthropic";
 import { GeminiProvider } from "./providers/gemini";
 import { ChatCompletionsProvider, OpenAIResponsesProvider } from "./providers/openai";
+import { MockLlmProvider } from "./providers/mock";
 import { LlmError, type LlmProvider, type LlmRequest, type LlmResult } from "./types";
 
 export * from "./types";
@@ -127,7 +128,9 @@ export class LlmRouter {
    * credential (its own or the Hub's, or an `openai-compatible` base URL that may need no key).
    */
   canServe(config: LlmRequest["config"]): boolean {
-    if (!this.providers.has(config.provider) || config.provider === "acp") return false;
+    const provider = this.providers.get(config.provider);
+    if (!provider || config.provider === "acp") return false;
+    if (provider instanceof MockLlmProvider) return true;
     if (config.provider === "openai-compatible" && config.baseUrl) return true;
     const cred = this.credential(config);
     return !cred.missing && !!cred.apiKey;
@@ -151,16 +154,17 @@ export class LlmRouter {
   }
 
   private ownKey(config: LlmRequest["config"]): Credential {
+    const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as keyof typeof CLOUD_CREDENTIAL_REFS] ?? []);
     if (config.apiKeyEnvOrRef) {
       try {
         const apiKey = this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
-        return { apiKey: config.baseUrl ? apiKey : this.vendorKey(apiKey) };
+        const resolved = config.baseUrl ? apiKey : this.vendorKey(apiKey);
+        if (resolved || !refs.includes(config.apiKeyEnvOrRef)) return { apiKey: resolved };
       } catch (e) {
         return { missing: (e as Error).message };
       }
     }
     // A key found by the vendor's name only ever goes to that vendor, not to an address in the config.
-    const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as keyof typeof CLOUD_CREDENTIAL_REFS] ?? []);
     return { apiKey: refs.map((ref) => this.vendorKey(this.opts.secrets.resolveRef(ref))).find((key) => key) };
   }
 

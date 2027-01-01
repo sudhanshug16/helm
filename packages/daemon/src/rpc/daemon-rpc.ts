@@ -155,6 +155,7 @@ export const DaemonMethods = {
   ),
 
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
+  "ai.readiness": system(DaemonSystemMethods["ai.readiness"], async (p, d) => d.aiReadiness(p.refresh)),
   "acp.models": system(DaemonSystemMethods["acp.models"], (p, d) => d.acpModels.get(p)),
 
   "mesh.status": system(DaemonSystemMethods["mesh.status"], (_p, d) => ({
@@ -315,9 +316,40 @@ export const DaemonMethods = {
   "hub.files.status": system(DaemonSystemMethods["hub.files.status"], (_p, d) => d.hubSync.getStatus()),
   "hub.sync.fleetStatus": system(DaemonSystemMethods["hub.sync.fleetStatus"], (_p, d) => d.hubSync.getFleetStatus()),
   "hub.files.syncNow": system(DaemonSystemMethods["hub.files.syncNow"], (p, d) => d.hubSync.syncNow(p)),
-  "issues.list": system(DaemonSystemMethods["issues.list"], (p, d) => ({ items: d.core.issues.list(p) })),
+  "issues.list": system(DaemonSystemMethods["issues.list"], async (p, d) => {
+    const local = d.core.issues.list(p);
+    if (!p.includeHub || !d.hubClient.isConfigured()) return { items: local };
+    const statusFilter = p.status?.length === 1 ? p.status[0] : undefined;
+    const remote = await d.hubClient.listHubIssues({ status: statusFilter, limit: p.limit });
+    const byId = new Map(local.map((i) => [i.id, i]));
+    for (const item of remote) {
+      if (p.status?.length && !p.status.includes(item.status)) continue;
+      if (p.kind && item.kind !== p.kind) continue;
+      if (p.automationId && item.automationId !== p.automationId) continue;
+      const existing = byId.get(item.id);
+      if (!existing || item.updatedAt >= existing.updatedAt) {
+        byId.set(item.id, item);
+      }
+    }
+    const items = [...byId.values()]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, p.limit);
+    return { items };
+  }),
   "issues.create": system(DaemonSystemMethods["issues.create"], async (p, d) => ({ issue: await d.hubClient.createIssue(p) })),
-  "issues.updateStatus": system(DaemonSystemMethods["issues.updateStatus"], (p, d) => ({ issue: d.core.issues.updateStatus(p.id, p.status) })),
+  "issues.updateStatus": system(DaemonSystemMethods["issues.updateStatus"], async (p, d) => {
+    const local = d.core.issues.get(p.id);
+    if (local) {
+      const updated = d.core.issues.updateStatus(p.id, p.status);
+      if (d.hubClient.isConfigured()) {
+        await d.hubClient.updateHubIssueStatus(p.id, p.status).catch(() => null);
+      }
+      return { issue: updated };
+    }
+    const remote = await d.hubClient.updateHubIssueStatus(p.id, p.status);
+    if (remote) return { issue: remote };
+    return { issue: d.core.issues.updateStatus(p.id, p.status) };
+  }),
   "automations.list": system(DaemonSystemMethods["automations.list"], (p, d) => ({
     items: d.automationStore.list(p).map((source) => automationSummary(d.core, source)),
   })),

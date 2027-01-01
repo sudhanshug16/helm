@@ -745,7 +745,7 @@ export function DictationSettings() {
         <div className="flex flex-col gap-4 p-4">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Pill tone={status?.ready ? "ok" : "warn"}>
-              {loading ? "Checking engines…" : status?.ready ? `Ready · ${providerStatusById.get(status.activeProvider!)?.label ?? status.activeProvider}` : "No API key configured"}
+              {loading ? "Checking engines…" : status?.ready ? `Ready · ${providerStatusById.get(status.activeProvider!)?.label ?? status.activeProvider}` : "Speech key needed"}
             </Pill>
             {!remote && <Pill tone={resolvedMic.missingPreferred ? "bad" : "quiet"}>
               {resolvedMic.missingPreferred
@@ -754,9 +754,36 @@ export function DictationSettings() {
             </Pill>}
             {status?.polishAvailable && config.polish && <Pill tone="info">Polish · {status.polishDetail}</Pill>}
             <button type="button" className="ml-auto text-xs text-fg-3 hover:text-fg" onClick={() => openSettings("permissions")}>
-              OS & Mic Permissions →
+              OS &amp; Mic Permissions →
             </button>
           </div>
+
+          {!loading && !status?.ready && (
+            <div data-dictation-setup-callout className="flex flex-wrap items-center gap-2 rounded-lg border border-warn/30 bg-warn-soft px-3 py-2.5 text-xs text-fg-2">
+              <span className="min-w-0 flex-1">
+                Add a speech API key (OpenAI, Groq, Gemini, or Sarvam) below or in Secrets, or connect your company account to turn on dictation.
+              </span>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    const el = document.querySelector<HTMLInputElement>("[data-provider-key-input]");
+                    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+                    el?.focus();
+                  }}
+                >
+                  <KeyRound size={11} /> Add key below
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => openSettings("secrets")}>
+                  Secrets →
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => openSettings("hub")}>
+                  Company →
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Shortcut Recorder + Language + Paste behavior */}
           <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 sm:grid-cols-2">
@@ -799,7 +826,7 @@ export function DictationSettings() {
             </label>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div className="rounded-lg border border-line bg-field/40 px-3 py-2.5">
               <Toggle
                 checked={config.autoPaste}
@@ -816,15 +843,19 @@ export function DictationSettings() {
                 description="Keep previous clipboard after paste"
               />
             </div>
-            <div className="rounded-lg border border-line bg-field/40 px-3 py-2.5">
+          </div>
+
+          <details data-dictation-advanced-audio className="rounded-lg border border-line bg-field/30 px-3 py-2 text-xs">
+            <summary className="cursor-pointer select-none font-medium text-fg-2 hover:text-fg">Advanced audio</summary>
+            <div className="mt-2.5 border-t border-line pt-2.5">
               <Toggle
                 checked={config.rawCapture !== false}
                 onChange={(rawCapture) => void action.run(() => savePatch({ rawCapture }))}
-                label="Raw 16kHz capture"
-                description="Skip browser AGC for cleaner Hinglish"
+                label="Disable automatic microphone gain"
+                description="Keep microphone volume steady without browser auto-leveling (helps with multilingual speech)."
               />
             </div>
-          </div>
+          </details>
         </div>
       </Panel>
 
@@ -840,7 +871,7 @@ export function DictationSettings() {
                 notify(enabled ? "Helm will see what you're looking at" : "Stopped sharing screen & navigation context");
               }}
               label="Share navigation context with Helm"
-              description="Helm can check recent navigation when you ask about a tab or task. Stored only on your pod, 14 days max; credentials in URLs are stripped."
+              description="Helm can check recent navigation when you ask about a tab or task. Stored only on this computer, 14 days max; credentials in URLs are stripped."
             />
             <div className="flex flex-wrap items-center gap-2">
               <button

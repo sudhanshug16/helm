@@ -12,6 +12,7 @@ import {
 import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import { ChatDebugInspectResultSchema, ChatDebugPublishResultSchema } from "./debug-chat";
 import {
+  HubAgentModeSchema,
   HubAuditEntrySchema,
   HubCloudFolderStatusSchema,
   HubCloudPodSchema,
@@ -460,6 +461,38 @@ export const DaemonSystemMethods = {
   }), "Discovered and registered CLIs."),
   "acp.discover": method(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
     z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
+  "ai.readiness": method(
+    z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
+    z.object({
+      ready: z.boolean(),
+      currentModelReady: z.boolean(),
+      harnesses: z.array(z.object({
+        preset: z.enum(["claude-acp", "codex-acp", "antigravity-acp", "gemini-acp", "opencode"]),
+        label: z.string(),
+        installed: z.boolean(),
+        signedIn: z.boolean(),
+        viaHub: z.boolean(),
+        refused: z.boolean(),
+        signInCommand: z.string().optional(),
+        installUrl: z.string().optional(),
+      })),
+      apiProviders: z.array(z.object({
+        provider: z.enum(["anthropic", "openai", "gemini", "openrouter"]),
+        label: z.string(),
+        configured: z.boolean(),
+        viaHub: z.boolean(),
+        secretName: z.string(),
+        defaultModel: z.string(),
+      })),
+      company: z.object({
+        connected: z.boolean(),
+        mode: HubAgentModeSchema,
+        providesAi: z.boolean(),
+        message: z.string().optional(),
+      }),
+    }),
+    "What AI apps, company AI accounts, and API keys are ready on this computer right now.",
+  ),
   "acp.models": method(
     z.object({ preset: AcpPreset, command: z.string().min(1).optional(), args: z.array(z.string()).optional(), refresh: z.boolean().optional() }),
     AcpModelsResult,
@@ -817,10 +850,11 @@ export const DaemonSystemMethods = {
       status: z.array(IssueStatusSchema).optional(),
       kind: IssueKindSchema.optional(),
       automationId: z.string().optional(),
+      includeHub: z.boolean().optional(),
       limit: z.number().int().min(1).max(500).default(100),
     }).default({ limit: 100 }),
     z.object({ items: z.array(IssueReportSchema) }),
-    "List issue reports filed from this pod, newest first.",
+    "List issue reports filed from this pod (and optionally open reports from Helm Hub), newest first.",
   ),
   "issues.create": method(
     IssueReportInputSchema,
@@ -1004,18 +1038,18 @@ export const DaemonSystemMethods = {
     "Inspect how an app's connection slots match the person's local connections and available servers.",
   ),
   "apps.recordHistory": method(
-    z.object({ connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), limit: z.number().int().min(1).max(200).default(50) }),
+    z.object({ appId: AppIdSchema.optional(), connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), limit: z.number().int().min(1).max(200).default(50) }),
     z.object({ items: z.array(z.object({ id: z.string(), at: z.string(), by: z.string(), summary: z.string(), details: z.record(z.string(), z.unknown()).optional() })) }),
     "Fetch the change history of a record for a recordHistory part.",
   ),
   "apps.recordComments": method(
-    z.object({ connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), addText: z.string().trim().min(1).max(4000).optional() }),
+    z.object({ appId: AppIdSchema.optional(), connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), addText: z.string().trim().min(1).max(4000).optional() }),
     z.object({ items: z.array(z.object({ id: z.string(), at: z.string(), by: z.string(), text: z.string() })) }),
     "Read (or append to) comments on a record for a recordComments part.",
   ),
   "apps.flagIssue": method(
     z.object({ appId: AppIdSchema, title: z.string().trim().min(1).max(200), detail: z.string().max(4000).optional(), sourceId: z.string().optional(), componentId: ComponentIdSchema.optional() }),
-    z.object({ issueId: z.string(), queuedForHub: z.boolean() }),
+    z.object({ issueId: z.string(), queuedForHub: z.boolean(), hubStatus: z.enum(["sent", "waiting", "no_hub"]).optional() }),
     "Report a broken source or page problem ('Tell the owner' / issue report).",
   ),
   "apps.catalogue": method(
@@ -1029,7 +1063,14 @@ export const DaemonSystemMethods = {
     "Install a company app from Helm Hub into this person's local apps.",
   ),
   "apps.share": method(
-    z.object({ appId: AppIdSchema, name: z.string().trim().min(1).max(120).optional(), about: z.string().max(500).optional(), audience: z.enum(["everybody", "opt_in"]), words: z.string().max(500).optional() }),
+    z.object({
+      appId: AppIdSchema,
+      name: z.string().trim().min(1).max(120).optional(),
+      about: z.string().max(500).optional(),
+      audience: z.enum(["everybody", "opt_in"]),
+      words: z.string().max(500).optional(),
+      frozenParts: z.enum(["omit", "include"]).optional(),
+    }),
     z.object({ hubAppId: HubAppIdSchema, release: z.number().int().nonnegative(), state: z.enum(["waiting", "live"]), message: z.string() }),
     "Share an app (or a new version of it) with the company on Helm Hub.",
   ),

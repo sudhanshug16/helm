@@ -18,6 +18,7 @@ import {
   type ComponentId,
   type PageId,
   type QueryId,
+  redactText,
   staticCheckApp,
   type StudioIssue,
   ulid,
@@ -40,6 +41,8 @@ import {
   type SourcesRuntimeDeps,
 } from "./sources";
 
+export type FlaggedIssueHubStatus = "sent" | "waiting" | "no_hub";
+
 export interface FlaggedAppIssue {
   issueId: string;
   appId: AppId;
@@ -49,6 +52,7 @@ export interface FlaggedAppIssue {
   componentId?: ComponentId;
   at: string;
   queuedForHub: boolean;
+  hubStatus?: FlaggedIssueHubStatus;
 }
 
 export interface AppRuntimeServiceDeps {
@@ -62,7 +66,9 @@ export interface AppRuntimeServiceDeps {
   onSourceReady?: (event: { appId: string; pageId: string; queryId: string; state: AppSourceState }) => void;
   loadScript?: SourcesRuntimeDeps["loadScript"];
   /** Optional Hub hook for forwarding flagged issues when connected to a company Hub. */
-  reportIssueToHub?: (issue: FlaggedAppIssue) => boolean | Promise<boolean>;
+  reportIssueToHub?: (
+    issue: FlaggedAppIssue,
+  ) => boolean | { issueId?: string; hubStatus: FlaggedIssueHubStatus } | Promise<boolean | { issueId?: string; hubStatus: FlaggedIssueHubStatus }>;
   pageTimeoutMs?: number;
   answerCacheTtlMs?: number;
 }
@@ -547,17 +553,25 @@ export class AppRuntimeService {
   // ---------------------------------------------------------------------------
 
   async recordHistory(
-    input: { connection: string; resource: string; recordId: string; limit?: number },
+    input: { appId?: AppId; connection: string; resource: string; recordId: string; limit?: number },
     signal?: AbortSignal,
   ): Promise<{ items: { id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[] }> {
-    return await fetchRecordHistory(input, { mcp: this.requireMcp(), schemaWatch: this.schemaWatch }, signal);
+    return await fetchRecordHistory(
+      input,
+      { core: this.core, mcp: this.requireMcp(), mcpOAuth: this.deps.mcpOAuth, schemaWatch: this.schemaWatch },
+      signal,
+    );
   }
 
   async recordComments(
-    input: { connection: string; resource: string; recordId: string; addText?: string },
+    input: { appId?: AppId; connection: string; resource: string; recordId: string; addText?: string },
     signal?: AbortSignal,
   ): Promise<{ items: { id: string; at: string; by: string; text: string }[] }> {
-    return await fetchRecordComments(input, { mcp: this.requireMcp(), schemaWatch: this.schemaWatch }, signal);
+    return await fetchRecordComments(
+      input,
+      { core: this.core, mcp: this.requireMcp(), mcpOAuth: this.deps.mcpOAuth, schemaWatch: this.schemaWatch },
+      signal,
+    );
   }
 
   async flagIssue(input: {
@@ -566,24 +580,37 @@ export class AppRuntimeService {
     detail?: string;
     sourceId?: string;
     componentId?: ComponentId;
-  }): Promise<{ issueId: string; queuedForHub: boolean }> {
-    const issueId = `iss_${ulid()}`;
+  }): Promise<{ issueId: string; queuedForHub: boolean; hubStatus: FlaggedIssueHubStatus }> {
+    let issueId = `iss_${ulid()}`;
     const entry: FlaggedAppIssue = {
       issueId,
       appId: input.appId,
-      title: input.title,
-      ...(input.detail ? { detail: input.detail } : {}),
+      title: redactText(input.title),
+      ...(input.detail ? { detail: redactText(input.detail) } : {}),
       ...(input.sourceId ? { sourceId: input.sourceId } : {}),
       ...(input.componentId ? { componentId: input.componentId } : {}),
       at: this.clock().toISOString(),
       queuedForHub: false,
+      hubStatus: "no_hub",
     };
 
     if (this.deps.reportIssueToHub) {
       try {
-        entry.queuedForHub = Boolean(await this.deps.reportIssueToHub(entry));
+        const res = await this.deps.reportIssueToHub(entry);
+        if (typeof res === "boolean") {
+          entry.queuedForHub = res;
+          entry.hubStatus = res ? "sent" : "waiting";
+        } else {
+          if (res.issueId) {
+            issueId = res.issueId;
+            entry.issueId = res.issueId;
+          }
+          entry.hubStatus = res.hubStatus;
+          entry.queuedForHub = res.hubStatus === "sent" || res.hubStatus === "waiting";
+        }
       } catch {
         entry.queuedForHub = false;
+        entry.hubStatus = "waiting";
       }
     }
 
@@ -606,7 +633,7 @@ export class AppRuntimeService {
       }
     }
 
-    return { issueId, queuedForHub: entry.queuedForHub };
+    return { issueId, queuedForHub: entry.queuedForHub, hubStatus: entry.hubStatus ?? "no_hub" };
   }
 
   // ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import type { AppSourceErrorKind } from "./apps-rpc";
+import { redactText } from "./redact";
 
 /**
  * Single shared plain-English error translator used by computer (daemon), desktop, and phone.
@@ -37,17 +38,8 @@ export interface PlainErrorOptions {
   isHub?: boolean;
 }
 
-const SECRET_PATTERNS: [RegExp, string][] = [
-  [/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]"],
-  [/\b(?:hhk|sk|pk|ghp|gho|xoxb|xoxp|pat)_[A-Za-z0-9_-]{8,}/g, "[redacted]"],
-  [/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[redacted]@"],
-];
-
 function redactTechnicalDetails(text: string): string {
-  let out = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
-  for (const [re, replacement] of SECRET_PATTERNS) {
-    out = out.replace(re, replacement);
-  }
+  let out = redactText(text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim());
   if (out.length > 600) out = `${out.slice(0, 597).trimEnd()}…`;
   return out;
 }
@@ -66,13 +58,16 @@ export function looksTechnicalError(raw: string): boolean {
     /\bat\s+\S+\s*\([^)]+:\d+:\d+\)/.test(raw) ||
     /\bInternal Server Error\b|\bInternal error:/i.test(raw) ||
     /\bUnable to connect\. Is the computer able to access/i.test(raw) ||
-    /\(\s*E[A-Z]{3,}\b/.test(raw)
+    /\(\s*E[A-Z]{3,}\b/.test(raw) ||
+    /^\s*[\[{][\s\S]*"(?:code|expected|path|error)"\s*:/.test(raw) ||
+    /"code"\s*:\s*"(?:invalid_type|invalid_value|too_small|too_big|unrecognized_keys|invalid_union)"/.test(raw) ||
+    /\bmissing credential\s+env:[A-Z0-9_]+/i.test(raw)
   );
 }
 
-/** Strip garbled prose suffixes and keep a plain-English error concise. */
+/** Strip garbled prose suffixes and keep a plain-English error concise and redacted. */
 function cleanPlainSentence(text: string, maxChars = 260): string {
-  let out = text.replace(/\s*\(fields:\s*[^)]+\)\s*$/i, "").replace(/\s+/g, " ").trim();
+  let out = redactText(text.replace(/\s*\(fields:\s*[^)]+\)\s*$/i, "").replace(/\s+/g, " ").trim());
   if (out.length > maxChars) out = `${out.slice(0, maxChars - 3).trimEnd()}…`;
   return out;
 }
@@ -140,7 +135,8 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
       : subject
         ? `${subject} changed what it expects. This page needs an update.`
         : "This service changed what it expects. This page needs an update.";
-    const schemaDiff = opts.schemaDiff ?? (raw && looksTechnicalError(raw) ? raw.slice(0, 400) : undefined);
+    const rawSchemaDiff = opts.schemaDiff ?? (raw && looksTechnicalError(raw) ? raw.slice(0, 400) : undefined);
+    const schemaDiff = rawSchemaDiff ? redactTechnicalDetails(rawSchemaDiff) : undefined;
     const details = explicitDetails ?? (rawDetails && rawDetails !== message ? rawDetails : schemaDiff);
     return {
       kind: "changed",
@@ -285,4 +281,95 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
 /** Convenience helper returning only the plain-English error sentence. */
 export function plainErrorMessage(err: unknown, opts: PlainErrorOptions = {}): string {
   return toPlainError(err, opts).message;
+}
+
+export type AiFailureKind = "sign_in" | "missing_key" | "limit" | "model_unavailable";
+
+export interface AiFailureInfo {
+  kind: AiFailureKind;
+  /** Short plain-English headline (e.g. "Sign in to Anthropic again"). */
+  title: string;
+  /** Plain-English explanation of what happened and what the person can do. */
+  summary: string;
+  /** Detected AI / provider name if mentioned in the error (e.g. "Anthropic", "Claude Code", "Codex"). */
+  aiName?: string;
+  /** Direct API provider id if applicable (for inline API key entry). */
+  apiProvider?: "anthropic" | "openai" | "gemini" | "openrouter";
+  /** Local AI app preset if applicable (for inline sign-in guidance). */
+  harnessPreset?: "claude-acp" | "codex-acp" | "antigravity-acp" | "gemini-acp" | "opencode";
+  /** Redacted raw technical detail, shown only behind a collapsed "Details" toggle. */
+  details?: string;
+}
+
+function detectAiTarget(raw: string): Pick<AiFailureInfo, "aiName" | "apiProvider" | "harnessPreset"> {
+  const lower = raw.toLowerCase();
+  if (/\bclaude code\b|claude login|claude-acp/.test(lower)) return { aiName: "Claude Code", harnessPreset: "claude-acp" };
+  if (/\bcodex\b|codex login|codex-acp/.test(lower)) return { aiName: "Codex", harnessPreset: "codex-acp" };
+  if (/\bantigravity\b|\bagy\b|antigravity-acp/.test(lower)) return { aiName: "Antigravity", harnessPreset: "antigravity-acp" };
+  if (/\bgemini cli\b|gemini-acp/.test(lower)) return { aiName: "Gemini CLI", harnessPreset: "gemini-acp" };
+  if (/\bopencode\b/.test(lower)) return { aiName: "OpenCode", harnessPreset: "opencode" };
+  if (/\banthropic\b|anthropic_api_key|\bclaude\b/.test(lower)) return { aiName: "Anthropic", apiProvider: "anthropic" };
+  if (/\bopenrouter\b|openrouter_api_key/.test(lower)) return { aiName: "OpenRouter", apiProvider: "openrouter" };
+  if (/\bopenai\b|openai_api_key|\bgpt-/.test(lower)) return { aiName: "OpenAI", apiProvider: "openai" };
+  if (/\bgemini\b|gemini_api_key|google_api_key/.test(lower)) return { aiName: "Gemini", apiProvider: "gemini" };
+  return {};
+}
+
+/**
+ * Classify a failed AI turn's error when the cause is sign-in, API key, usage limit,
+ * or model availability. Returns `undefined` for unrelated runtime errors.
+ */
+export function classifyAiFailure(error: string | undefined): AiFailureInfo | undefined {
+  const raw = error?.trim();
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  const target = detectAiTarget(raw);
+  const name = target.aiName;
+  const details = redactTechnicalDetails(raw);
+
+  // 1. Missing or invalid API key
+  if (
+    /missing credential|no api key|missing api key|api key (?:is )?(?:missing|required|not set)|invalid (?:x-)?api[- ]?key|api key not valid|env:(?:anthropic|openai|gemini|openrouter)_api_key/i.test(raw)
+  ) {
+    const title = name ? `Connect ${name}` : "Connect an AI";
+    const summary = /invalid|not valid/i.test(raw)
+      ? (name ? `Your ${name} API key was rejected. Enter a working key or switch to another AI.` : "Your API key was rejected. Enter a working key or switch to another AI.")
+      : (name ? `No ${name} API key is set up yet on this computer.` : "No AI key is set up yet on this computer.");
+    return { kind: "missing_key", title, summary, ...target, details };
+  }
+
+  // 2. Sign-in / OAuth / expired session (including HarnessLoginError wording)
+  if (
+    /\b401\b|unauthori[sz]ed|oauth|not logged in|is not signed in|please run \/login|run `?claude login|run `?codex login|not authenticated|login required|authentication required|authentication_error|failed to authenticate|providerautherror|invalid_grant|token (?:has )?expired|session expired|could not be refreshed|refresh token|sign in (?:first|again|to )/i.test(raw)
+  ) {
+    const title = name ? `Sign in to ${name} again` : "Sign in to your AI again";
+    const summary = /expired/i.test(lower)
+      ? (name ? `Your ${name} sign-in expired. Sign in again or use another AI for this message.` : "Your AI sign-in expired. Sign in again or use another AI for this message.")
+      : (name ? `${name} isn't signed in on this computer. Sign in or use another AI for this message.` : "Your AI needs you to sign in again, or you can use another AI for this message.");
+    return { kind: "sign_in", title, summary, ...target, details };
+  }
+
+  // 3. Usage / rate limit / budget / overloaded
+  if (
+    /\b429\b|\b529\b|rate[_ ]?limit|too many requests|quota|credit balance|usage limit|spending limit|budget|overloaded|capacity/i.test(raw)
+  ) {
+    const title = name ? `${name} is at its limit` : "This AI is at its limit";
+    const summary = /overloaded|\b529\b|capacity/i.test(lower)
+      ? (name ? `${name} is busy right now. Try again in a moment or use another AI for this message.` : "This AI is busy right now. Try again in a moment or use another AI for this message.")
+      : (name ? `${name} hit its usage or rate limit. Try again shortly or use another AI for this message.` : "This AI hit its usage or rate limit. Try again shortly or use another AI for this message.");
+    return { kind: "limit", title, summary, ...target, details };
+  }
+
+  // 4. Model not available / not found
+  if (
+    /model[_ ]not[_ ]found|model .+ (?:not found|does not exist|not available|is unavailable|not supported)|does not have access to model|unsupported model|cannot access model|unknown model/i.test(raw)
+  ) {
+    const title = "This AI model isn't available";
+    const summary = name
+      ? `${name} couldn't use the selected model. Pick another AI or model for this message.`
+      : "The selected model isn't available right now. Pick another AI or model for this message.";
+    return { kind: "model_unavailable", title, summary, ...target, details };
+  }
+
+  return undefined;
 }

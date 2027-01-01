@@ -561,3 +561,38 @@ export function describeLockedNotice(changes: readonly LockedChange[], itemLabel
   }
   return `Your company keeps ${fields.slice(0, 2).join(" and ")} on ${subject} locked, so the company settings stayed.`;
 }
+
+/**
+ * Plain-English notice shown when going back to an earlier version while one or
+ * more locked fields remain at the company's newest released value.
+ */
+export function describeLockedStayNotice(changes: readonly LockedChange[]): string {
+  if (changes.length === 0) return "";
+  const hasAddress = changes.some((c) => {
+    const p = stripDataPrefix(c.path);
+    return p === "url" || p.endsWith(".url") || p === "connections" || p.startsWith("connections.");
+  });
+  const hasConfirm = changes.some((c) => {
+    const p = stripDataPrefix(c.path);
+    return p === "confirm" || p.endsWith(".confirm") || p.includes(".confirm.");
+  });
+  if (hasAddress && !hasConfirm && changes.length === 1) {
+    return "The address stays as the company set it.";
+  }
+  if (hasAddress && hasConfirm) {
+    return "The address and confirmation prompts stay as the company set them.";
+  }
+  if (hasAddress) {
+    return "The address stays as the company set it.";
+  }
+  if (hasConfirm) {
+    return "Confirmation prompts stay as the company set them.";
+  }
+  const hasWhole = changes.some((c) => LOCK_WILDCARDS.has(c.path));
+  if (hasWhole) {
+    return "Locked company settings stay as the company set them.";
+  }
+  const first = humanizeLockedPath(changes[0]!.path);
+  const label = first.charAt(0).toUpperCase() + first.slice(1);
+  return `${label} stays as the company set it.`;
+}

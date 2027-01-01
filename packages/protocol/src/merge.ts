@@ -19,6 +19,7 @@ import {
   componentDirectChildren,
   componentParentMap,
   isContainerComponent,
+  isJoinedQuery,
   pageAllComponentIds,
   parentKey,
 } from "./apps";
@@ -1545,7 +1546,7 @@ function repairAppDependencies(doc: AppDoc, base: AppDoc, mine: AppDoc, theirs: 
         }
       }
       const q: StudioQuery | undefined = doc.queries[qid];
-      if (q && (q.kind === "lookup" || q.kind === "aggregate") && !doc.queries[q.via.parent]) {
+      if (q && isJoinedQuery(q) && !doc.queries[q.via.parent]) {
         const parentQ = mine.queries[q.via.parent] ?? theirs.queries[q.via.parent] ?? base.queries[q.via.parent];
         if (parentQ) {
           doc.queries[q.via.parent] = { ...structuredClone(parentQ), pageId: pid };
@@ -1592,7 +1593,7 @@ function repairAppDependencies(doc: AppDoc, base: AppDoc, mine: AppDoc, theirs: 
 
   // Ensure joined queries live on their parent's page & parent loads parentField.
   for (const [qid, q] of Object.entries(doc.queries) as [QueryId, StudioQuery][]) {
-    if (q.kind === "lookup" || q.kind === "aggregate") {
+    if (isJoinedQuery(q)) {
       const parent = doc.queries[q.via.parent];
       if (!parent || parent.kind !== "list") {
         // Detach broken join reference from any table column and drop orphan join.
@@ -1649,7 +1650,7 @@ function repairAppDependencies(doc: AppDoc, base: AppDoc, mine: AppDoc, theirs: 
     if (qids.length <= STUDIO_LIMITS.pageCallBudget) continue;
     const used = new Set<QueryId>();
     for (const c of Object.values(doc.components)) for (const r of componentQueryRefs(c)) used.add(r);
-    for (const q of Object.values(doc.queries)) if (q.kind === "lookup" || q.kind === "aggregate") used.add(q.via.parent);
+    for (const q of Object.values(doc.queries)) if (isJoinedQuery(q)) used.add(q.via.parent);
     for (const qid of qids) {
       if (qids.length <= STUDIO_LIMITS.pageCallBudget) break;
       if (!used.has(qid)) {
@@ -1827,7 +1828,7 @@ function pruneUnusedQueries(doc: AppDoc): void {
     changed = false;
     const used = new Set<QueryId>();
     for (const c of Object.values(doc.components)) for (const r of componentQueryRefs(c)) used.add(r);
-    for (const q of Object.values(doc.queries)) if (q.kind === "lookup" || q.kind === "aggregate") used.add(q.via.parent);
+    for (const q of Object.values(doc.queries)) if (isJoinedQuery(q)) used.add(q.via.parent);
     for (const qid of Object.keys(doc.queries) as QueryId[]) {
       if (!used.has(qid)) {
         delete doc.queries[qid];

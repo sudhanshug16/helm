@@ -8,7 +8,7 @@ import {
   rowActionPayload, sortRows, telemetryParts, uiTone, uiToneBg, uiToneSoft, uiToneText, validateFields,
   type FieldValues, type PendingAction, type SortDir,
 } from "../lib/automations";
-import { formatRemoteFieldValue, useFieldFormDraft } from "../lib/drafts";
+import { formatRemoteFieldValue, useFieldFormDraft, type DraftOwner } from "../lib/drafts";
 import { cx, EmptyState, Markdown, Modal, Pill, Spinner } from "./ui";
 
 type Payload = Record<string, unknown>;
@@ -20,6 +20,7 @@ interface RenderCtx {
   params: Payload;
   busy: boolean;
   draftKeyPrefix?: string;
+  draftOwner?: DraftOwner;
 }
 
 /* ------------------------------ confirm ------------------------------ */
@@ -147,9 +148,20 @@ const pick = (params: Payload, fields: readonly AutomationUiField[]) =>
   Object.fromEntries(fields.filter((field) => params[field.name] !== undefined).map((field) => [field.name, params[field.name]]));
 const emptyFilters = (fields: readonly AutomationUiField[]) => Object.fromEntries(fields.map((field) => [field.name, undefined]));
 
+function humanizeBadgeLabel(value: unknown): string {
+  const raw = formatCell(value).trim();
+  if (!raw || raw === "—") return raw;
+  const words = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  if (words === words.toLowerCase() || (words === words.toUpperCase() && /[A-Z]/.test(words))) {
+    const low = words.toLowerCase();
+    return low.charAt(0).toUpperCase() + low.slice(1);
+  }
+  return words;
+}
+
 function TableCell({ value, kind }: { value: unknown; kind?: string }) {
   if (kind === "badge") return value === null || value === undefined || value === "" ? <span className="text-fg-3">—</span>
-    : <Pill tone={badgeTone(value)}>{formatCell(value)}</Pill>;
+    : <Pill tone={badgeTone(value)}>{humanizeBadgeLabel(value)}</Pill>;
   if (kind === "mono") return <span className="font-mono text-xs text-fg-2">{formatCell(value)}</span>;
   if (kind === "number") {
     const n = typeof value === "number" ? value : Number(value);
@@ -218,19 +230,19 @@ export function TableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, {
         />
       </label>}
     </header>}
-    {visibleRows.length ? <div className="overflow-x-auto"><table className="w-full border-collapse text-sm">
+    {visibleRows.length ? <div className="relative overflow-x-auto"><table className="w-full border-collapse text-xs @min-[480px]:text-sm">
       <thead><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
         {block.columns.map((column) => {
           const active = sort.key === column.key;
           return <th key={column.key} scope="col" aria-sort={active ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
-            className={cx("whitespace-nowrap px-2.5 py-2 font-medium @min-[480px]:px-4", column.kind === "number" && "text-right")}>
+            className={cx("whitespace-nowrap px-2 py-1.5 font-medium @min-[480px]:px-4 @min-[480px]:py-2", column.kind === "number" && "text-right")}>
             <button type="button" className={cx("inline-flex items-center gap-1 uppercase hover:text-fg-2", active && "text-fg-2")}
               onClick={() => setSort((prev) => ({ key: column.key, dir: prev.key === column.key && prev.dir === "asc" ? "desc" : "asc" }))}>
               {column.label}{active ? sort.dir === "asc" ? <ArrowUp size={10} /> : <ArrowDown size={10} /> : <ArrowUpDown size={10} className="opacity-40" />}
             </button>
           </th>;
         })}
-        {block.rowActions?.length ? <th className="px-3 py-2 @min-[480px]:px-4"><span className="sr-only">Actions</span></th> : null}
+        {block.rowActions?.length ? <th className="px-2.5 py-1.5 @min-[480px]:px-4 @min-[480px]:py-2"><span className="sr-only">Actions</span></th> : null}
       </tr></thead>
       <tbody>{visibleRows.map((row, index) => <tr key={`${String(row[rowIdKey] ?? "")}-${index}`}
         className={cx("group border-b border-line last:border-0 hover:bg-hover", block.detailAction && "cursor-pointer")}
@@ -241,8 +253,8 @@ export function TableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, {
           const nowrap = column.kind === "number" || column.kind === "date" || column.kind === "badge";
           return <td key={column.key} title={full !== "—" ? full : undefined}
             className={cx(
-              "px-2.5 py-2 @min-[480px]:px-4 @min-[480px]:py-2.5",
-              nowrap ? "whitespace-nowrap" : "max-w-[120px] @min-[420px]:max-w-[200px] @min-[620px]:max-w-[300px] truncate",
+              "px-2 py-1.5 @min-[480px]:px-4 @min-[480px]:py-2.5",
+              nowrap ? "whitespace-nowrap" : "max-w-[110px] @min-[420px]:max-w-[200px] @min-[620px]:max-w-[300px] truncate",
               column.kind === "number" && "text-right",
             )}>
             <TableCell value={row[column.key]} kind={column.kind} /></td>;
@@ -290,7 +302,11 @@ function DetailBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type:
 function FormBlock({ block, ctx, blockIndex }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: RenderCtx; blockIndex: number }) {
   const savedDefaults = useMemo(() => fieldDefaults(block.fields), [block.fields]);
   const draftKey = ctx.draftKeyPrefix ? `${ctx.draftKeyPrefix}.form.${blockIndex}.${block.action}` : undefined;
-  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(draftKey, savedDefaults);
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(
+    draftKey,
+    savedDefaults,
+    { ...(ctx.draftOwner ? { owner: ctx.draftOwner } : {}) },
+  );
   const [errors, setErrors] = useState<Record<string, string>>({});
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -705,7 +721,7 @@ function Block({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: Rend
 }
 
 /** Renders a structured `AutomationUiSpec` with Helm's UI Kit. */
-export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue, hideTitle = false, draftKeyPrefix }: {
+export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue, hideTitle = false, draftKeyPrefix, draftOwner }: {
   spec: AutomationUiSpec; telemetry?: AutomationRunTelemetry; durationMs?: number;
   params?: Payload; busy?: boolean; error?: string | null;
   onAction: AutomationActionHandler; onParamsChange: (params: Payload) => unknown;
@@ -715,11 +731,14 @@ export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy =
   hideTitle?: boolean;
   /** Stable prefix for persisting form block drafts across chat switches and reloads. */
   draftKeyPrefix?: string;
+  /** App/company ownership recorded alongside persisted form drafts. */
+  draftOwner?: DraftOwner;
 }) {
   const [pending, setPending] = useState<PendingAction>();
   const ctx: RenderCtx = {
     busy, params, onParamsChange,
     ...(draftKeyPrefix ? { draftKeyPrefix } : {}),
+    ...(draftOwner ? { draftOwner } : {}),
     request: (next) => dispatchUiAction(next, { confirm: setPending, run: onAction }),
   };
   const hasHeader = hideTitle || spec.blocks[0]?.type === "header";

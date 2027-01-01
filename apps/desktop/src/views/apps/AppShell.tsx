@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronLeft,
+  Clock,
   CloudOff,
   Ellipsis,
+  Flag,
   History,
   KeyRound,
   Link2,
@@ -11,9 +13,12 @@ import {
   RefreshCw,
   RotateCcw,
   Share2,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
+  appSnapshotParts,
+  buildMakeItLivePrompt,
   type AppConnectionMatch,
   type AppDoc,
   type AppId,
@@ -24,6 +29,7 @@ import {
   type AppVersionSummaryDto,
   type ComponentId,
   type HubUserRole,
+  type IssueReport,
   type PageId,
   type StudioLink,
   hashAppDoc,
@@ -38,6 +44,7 @@ import { AppPageCanvas, resolveLinkParams } from "./AppPageCanvas";
 import { HistoryDrawer } from "./HistoryDrawer";
 import { NewsAndConflicts } from "./NewsAndConflicts";
 import { ShareSheet } from "./ShareSheet";
+import { formatSnapshotStamp } from "./parts/format";
 import { formatClockTime, formatRelativeTime, menuPages, plainError } from "./app-helpers";
 import { effectivePageFreshness } from "./parts/format";
 
@@ -213,8 +220,12 @@ export function AppShell({
   const [deleting, setDeleting] = useState(false);
   const [previewVersion, setPreviewVersion] = useState<{ version: AppVersionSummaryDto; doc: AppDoc }>();
   const [bannerMessage, setBannerMessage] = useState<string>();
+  const [userRole, setUserRole] = useState<HubUserRole | null | undefined>();
+  const [openIssues, setOpenIssues] = useState<IssueReport[]>([]);
+  const [resolvingIssueId, setResolvingIssueId] = useState<string>();
 
   const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
   useEffect(() => () => { mountedRef.current = false; }, []);
@@ -237,6 +248,7 @@ export function AppShell({
     async (opts: { fresh?: boolean; draftDoc?: AppDoc; nextPageId?: PageId; nextFilters?: Record<string, unknown>; nextPaging?: Record<string, { page: number; sort?: { field: string; dir: "asc" | "desc" } }> } = {}) => {
       const targetPageId = opts.nextPageId ?? pageId;
       const targetDoc = opts.draftDoc ?? doc;
+      const seq = ++loadSeqRef.current;
       // Don't hit the network if seeded with initialPageData and this is an unmodified first render without `fresh`.
       setPageLoading(true);
       setPageError(undefined);
@@ -250,11 +262,11 @@ export function AppShell({
           ...(opts.fresh ? { fresh: true } : {}),
           ...(opts.draftDoc ? { draftDoc: opts.draftDoc } : {}),
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setPageData(res);
         setOfflineState(res.offline);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         const msg = plainError(err);
         if (msg.startsWith("You're offline")) {
           setOfflineState(true);
@@ -262,7 +274,7 @@ export function AppShell({
           setPageError(msg);
         }
       } finally {
-        if (mountedRef.current) setPageLoading(false);
+        if (mountedRef.current && seq === loadSeqRef.current) setPageLoading(false);
       }
     },
     [api, doc, filters, pageId, pageParams, paging],
@@ -350,11 +362,18 @@ export function AppShell({
       row?: Record<string, unknown>;
       rowIds?: string[];
       args?: Record<string, unknown>;
+      params?: Record<string, unknown>;
       confirmed?: boolean;
+      shownConnectionName?: string;
       requestId: string;
     },
     opts: { dryRun?: boolean; draftDoc?: AppDoc } = {},
   ): Promise<AppsActionResult> => {
+    const mergedParams = req.params && Object.keys(req.params).length > 0
+      ? req.params
+      : Object.keys(pageParams).length > 0
+        ? pageParams
+        : undefined;
     return api.action({
       appId: doc.id,
       actionKey: req.actionKey,
@@ -363,8 +382,9 @@ export function AppShell({
       ...(req.args ? { args: req.args } : {}),
       ...(req.rowIds ? { rowIds: req.rowIds } : {}),
       ...(req.row ? { row: req.row } : {}),
-      ...(Object.keys(pageParams).length > 0 ? { params: pageParams } : {}),
+      ...(mergedParams ? { params: mergedParams } : {}),
       ...(req.confirmed ? { confirmed: true } : {}),
+      ...(req.shownConnectionName ? { shownConnectionName: req.shownConnectionName } : {}),
       ...(opts.dryRun ? { dryRun: true } : {}),
       ...(opts.draftDoc ? { draftDoc: opts.draftDoc } : {}),
     });
@@ -402,17 +422,40 @@ export function AppShell({
     setMode("change");
   };
 
-  const handleTellOwner = async (detail: string, componentId?: ComponentId) => {
+  // Quietly load the person's Hub role when opening ShareSheet so non-editors see approval info upfront.
+  useEffect(() => {
+    if (!shareOpen || userRole !== undefined) return;
+    let alive = true;
+    api.catalogue().then(
+      (res) => { if (alive) setUserRole(res.role ?? null); },
+      () => { if (alive) setUserRole(null); },
+    );
+    return () => { alive = false; };
+  }, [api, shareOpen, userRole]);
+
+  // Load open teammate reports for this app from Hub so the app's owner sees them right in Helm.
+  useEffect(() => {
+    const targetId = summary.origin?.hubAppId ?? doc.id;
+    let alive = true;
+    useHelmStore
+      .getState()
+      .callSystem("issues.list", { status: ["open"], automationId: targetId, includeHub: true, limit: 10 })
+      .then(({ items }) => {
+        if (alive) setOpenIssues(items);
+      })
+      .catch(() => { /* offline or not connected */ });
+    return () => { alive = false; };
+  }, [doc.id, summary.origin?.hubAppId]);
+
+  const handleResolveIssue = async (issueId: string) => {
+    setResolvingIssueId(issueId);
     try {
-      await api.flagIssue({
-        appId: doc.id,
-        title: `Problem in ${doc.name}`,
-        detail,
-        ...(componentId ? { componentId } : {}),
-      });
-      setBannerMessage("Sent a note to the app's owner.");
+      await useHelmStore.getState().callSystem("issues.updateStatus", { id: issueId, status: "resolved" });
+      setOpenIssues((prev) => prev.filter((i) => i.id !== issueId));
     } catch (err) {
       setBannerMessage(plainError(err));
+    } finally {
+      setResolvingIssueId(undefined);
     }
   };
 
@@ -445,8 +488,19 @@ export function AppShell({
     summary.origin && summary.hasNews && (hasSourceErrors || pageError),
   );
   const isOffline = offlineState || Boolean(pageData?.offline);
+  const { snapshotAt, hasMixedSnapshotParts } = useMemo(() => {
+    const snaps = appSnapshotParts(displayDoc);
+    if (snaps.length === 0) return { snapshotAt: undefined, hasMixedSnapshotParts: false };
+    const hasLive = Object.keys(displayDoc.queries).length > 0;
+    return {
+      snapshotAt: hasLive ? undefined : snaps[0]!.snapshotAt,
+      hasMixedSnapshotParts: hasLive,
+    };
+  }, [displayDoc]);
   const freshness = effectivePageFreshness(pageData, now);
-  const updatedLabel = freshness?.label;
+  const updatedLabel = snapshotAt
+    ? formatSnapshotStamp(snapshotAt)
+    : freshness?.label;
 
   if (mode === "change") {
     return (
@@ -495,6 +549,11 @@ export function AppShell({
             userRole={shareMeta.role}
             companyName={shareMeta.companyName}
             onClose={() => setShareOpen(false)}
+            onMakeLiveFirst={() => {
+              setShareOpen(false);
+              setEditorPrompt({ text: buildMakeItLivePrompt(doc), autoSend: false, nonce: Date.now() });
+              setMode("change");
+            }}
             onShare={async (input) => {
               const res = await api.share({ appId: doc.id, ...input });
               const refreshed = await api.get(doc.id).catch(() => undefined);
@@ -579,20 +638,62 @@ export function AppShell({
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {updatedLabel && !isOffline && (
-            <span className={cx("hidden text-2xs sm:inline", freshness?.isStale ? "text-warn" : "text-fg-3")} data-updated-stamp>
+            <span className={cx("hidden items-center gap-1 text-2xs sm:inline-flex", !snapshotAt && freshness?.isStale ? "text-warn" : "text-fg-3")} data-updated-stamp>
+              {snapshotAt && <Clock size={11} aria-hidden />}
               {updatedLabel}
             </span>
           )}
-          <button
-            type="button"
-            aria-label="Refresh"
-            title={updatedLabel ? `${updatedLabel} · Refresh` : "Refresh"}
-            disabled={pageLoading}
-            onClick={() => void loadPage({ fresh: true })}
-            className="icon-btn size-8"
-          >
-            {pageLoading ? <Spinner size={13} /> : <RefreshCw size={14} />}
-          </button>
+          {snapshotAt ? (
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewVersion(undefined);
+                setEditorPrompt({
+                  text: buildMakeItLivePrompt(displayDoc),
+                  autoSend: false,
+                  nonce: Date.now(),
+                });
+                setMode("change");
+              }}
+              className="btn h-8 px-2.5 text-xs"
+              data-header-make-live
+            >
+              <Sparkles size={12} />
+              Make it live
+            </button>
+          ) : (
+            <>
+              {hasMixedSnapshotParts && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewVersion(undefined);
+                    setEditorPrompt({
+                      text: buildMakeItLivePrompt(displayDoc),
+                      autoSend: false,
+                      nonce: Date.now(),
+                    });
+                    setMode("change");
+                  }}
+                  className="btn h-8 px-2.5 text-xs"
+                  data-header-make-live
+                >
+                  <Sparkles size={12} />
+                  Make it live
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Refresh"
+                title={updatedLabel ? `${updatedLabel} · Refresh` : "Refresh"}
+                disabled={pageLoading}
+                onClick={() => void loadPage({ fresh: true })}
+                className="icon-btn size-8"
+              >
+                {pageLoading ? <Spinner size={13} /> : <RefreshCw size={14} />}
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -740,6 +841,42 @@ export function AppShell({
               </div>
             )}
 
+            {!previewVersion && openIssues.length > 0 && (
+              <div
+                role="region"
+                aria-label="Reported issues"
+                data-app-open-issues
+                className="flex flex-col gap-2 rounded-xl border border-warn/30 bg-warn-soft/50 px-3.5 py-2.5 text-xs text-fg"
+              >
+                {openIssues.map((iss) => (
+                  <div key={iss.id} className="flex flex-wrap items-center gap-2">
+                    <Flag size={13} className="shrink-0 text-warn" aria-hidden />
+                    <span className="min-w-0 flex-1 leading-snug">
+                      <strong className="font-medium">{iss.userName ? `${iss.userName} reported:` : "Reported issue:"}</strong>{" "}
+                      {iss.title}
+                      {iss.description ? <span className="text-fg-2"> — {iss.description.split("\n").slice(-1)[0]}</span> : null}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn h-6 px-2 text-2xs"
+                      onClick={() => handleAskHelmFix(`Fix reported issue: ${iss.title}${iss.description ? `\n${iss.description}` : ""}`)}
+                    >
+                      Fix with Helm
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost h-6 px-2 text-2xs"
+                      disabled={resolvingIssueId === iss.id}
+                      onClick={() => void handleResolveIssue(iss.id)}
+                    >
+                      {resolvingIssueId === iss.id ? <Spinner size={10} /> : <Check size={11} />}
+                      Resolve
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {!previewVersion && (
               <NewsAndConflicts
                 news={summary.news}
@@ -780,6 +917,7 @@ export function AppShell({
               offline={isOffline}
               readOnlyPreview={Boolean(previewVersion)}
               fromCompany={Boolean(summary.origin)}
+              shellShowsSnapshotBanner={Boolean(snapshotAt)}
               now={now}
               onNavigate={handleNavigate}
               onRefresh={() => void loadPage({ fresh: true })}
@@ -795,7 +933,6 @@ export function AppShell({
               }}
               onRunAction={(req) => handleRunAction(req)}
               onAskHelmFix={handleAskHelmFix}
-              onTellOwner={(detail, cid) => void handleTellOwner(detail, cid)}
               onOpenConnections={() => useHelmStore.getState().openSettings("integrations")}
               onOpenOtherApp={onOpenOtherApp}
             />
@@ -839,6 +976,11 @@ export function AppShell({
           userRole={shareMeta.role}
           companyName={shareMeta.companyName}
           onClose={() => setShareOpen(false)}
+          onMakeLiveFirst={() => {
+            setShareOpen(false);
+            setEditorPrompt({ text: buildMakeItLivePrompt(doc), autoSend: false, nonce: Date.now() });
+            setMode("change");
+          }}
           onFixIssues={() => setMode("change")}
           onShare={async (input) => {
             const res = await api.share({ appId: doc.id, ...input });

@@ -45,7 +45,9 @@ describe("Helm Dictation UI", () => {
     expect(html).toContain("Gemini Transcribe 1");
     expect(html).toContain("Romanized Hinglish");
     expect(html).toContain("Microphones &amp; Desk Setups");
-    expect(html).toContain("Raw 16kHz capture");
+    expect(html).toContain("Advanced audio");
+    expect(html).toContain("Disable automatic microphone gain");
+    expect(html).not.toContain("Skip browser AGC for cleaner Hinglish");
     expect(html.indexOf("Smart Polish, Dictionary &amp; Snippets")).toBeLessThan(html.indexOf("Microphones &amp; Desk Setups"));
 
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");

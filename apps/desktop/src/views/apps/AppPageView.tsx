@@ -29,6 +29,7 @@ import {
   type StudioLink,
   type StudioRow,
 } from "@helm/protocol";
+import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../lib/drafts";
 import { cx, Spinner } from "../../components/ui";
 import {
   appMenuPages,
@@ -100,6 +101,8 @@ export interface AppPageViewProps {
   hideHeader?: boolean;
   /** Embed directly inside a parent scroll shell (omits outer scroll `<main>`, duplicate offline/changing banners). */
   embedded?: boolean;
+  /** True when the surrounding AppShell header already shows the page-level snapshot stamp + "Make it live". */
+  shellShowsSnapshotBanner?: boolean;
   /** Suppress the top fetch error banner when an outer shell already renders one. */
   suppressPageError?: boolean;
   /** Optional extra controls placed on the right side of the header (used by A6). */
@@ -147,6 +150,7 @@ export function AppPageView(props: AppPageViewProps) {
     siteNames,
     hideHeader = false,
     embedded = false,
+    shellShowsSnapshotBanner = false,
     suppressPageError = false,
     headerExtra,
     wrapPart,
@@ -718,6 +722,7 @@ export function AppPageView(props: AppPageViewProps) {
         ...(opts.row ? { row: opts.row } : {}),
         params: currentEntry.params,
         confirmed: false,
+        ...(opts.shownConnectionName ? { shownConnectionName: opts.shownConnectionName } : {}),
         dryRun: mode === "changing",
         ...(mode === "changing" ? { draftDoc: rootDoc } : {}),
       };
@@ -862,21 +867,28 @@ export function AppPageView(props: AppPageViewProps) {
   }, [activeConfirm, finalizeActionResult, sendRawAction]);
 
   const handleFlagIssue = useCallback(
-    async (input: { title: string; detail?: string; sourceId?: string; componentId?: ComponentId }) => {
+    async (input: { title: string; detail?: string; sourceId?: string; componentId?: ComponentId }): Promise<false | "sent" | "waiting" | "no_hub"> => {
       if (!api) {
         notify("Sent to the owner.", "ok");
-        return true;
+        return "sent";
       }
       try {
-        await api.flagIssue({
+        const res = await api.flagIssue({
           appId: rootDoc.id,
           title: input.title,
           ...(input.detail ? { detail: input.detail } : {}),
           ...(input.sourceId ? { sourceId: input.sourceId } : {}),
           ...(input.componentId ? { componentId: input.componentId } : {}),
         });
-        notify("Sent to the owner.", "ok");
-        return true;
+        const status = res.hubStatus ?? (res.queuedForHub ? "sent" : "no_hub");
+        if (status === "sent") {
+          notify("Sent to the owner.", "ok");
+        } else if (status === "waiting") {
+          notify("Saved — will send to the owner when your company Hub is back.", "warn");
+        } else {
+          notify("Saved on this computer. Connect to a company Hub to reach the owner.", "info");
+        }
+        return status;
       } catch {
         notify("Couldn’t send that report right now.", "bad");
         return false;
@@ -990,6 +1002,21 @@ export function AppPageView(props: AppPageViewProps) {
     [activeDoc.components, wrapPart],
   );
 
+  const appCompany = useMemo(
+    () =>
+      resolveAppDraftCompany({
+        appId: rootDoc.id,
+        origin,
+        isCompanyApp,
+        connections: (pageResult ?? previousResult)?.connections,
+      }),
+    [isCompanyApp, origin, pageResult, previousResult, rootDoc.id],
+  );
+
+  useEffect(() => {
+    if (appCompany) tagAppDraftsCompany(rootDoc.id, appCompany);
+  }, [appCompany, rootDoc.id]);
+
   const ctx: AppPageContext = {
     doc: activeDoc,
     pageId: activePageId,
@@ -998,6 +1025,8 @@ export function AppPageView(props: AppPageViewProps) {
     offline: isOffline,
     loading,
     isCompanyApp,
+    shellShowsSnapshotBanner,
+    ...(appCompany ? { company: appCompany } : {}),
     origin,
     params: currentEntry.params,
     filters,
@@ -1210,6 +1239,36 @@ export function AppPageView(props: AppPageViewProps) {
         </div>
       )}
 
+      {/* Sub-page back bar when embedded inside AppShell (hideHeader) and drilled into a record/sub-page */}
+      {hideHeader && stack.length > 1 && (
+        <div
+          data-app-subpage-bar
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5"
+        >
+          <button
+            type="button"
+            data-app-subpage-back
+            className="btn btn-ghost -ml-1.5 h-7 shrink-0 gap-1 px-1.5 text-xs text-fg-2"
+            aria-label={`Back to ${backLabel}`}
+            onClick={goBack}
+          >
+            <ChevronLeft size={15} aria-hidden />
+            <span className="max-w-[240px] truncate">{backLabel}</span>
+          </button>
+          {currentEntry.kind === "auto" && api && (
+            <button
+              type="button"
+              className="btn h-7 px-2.5 text-xs"
+              disabled={promoting}
+              onClick={() => void handlePromoteAutoPage()}
+            >
+              {promoting ? <Spinner size={12} /> : <Pencil size={12} aria-hidden />}
+              Change this page
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Page Canvas */}
       {embedded ? (
         <div className="flex min-w-0 flex-col gap-5">
@@ -1275,11 +1334,11 @@ export function AppPageView(props: AppPageViewProps) {
           aria-live="polite"
           data-app-toast
           data-action-notice
-          className="fixed bottom-5 left-1/2 z-50 flex max-w-[min(460px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-xl border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-xs font-medium text-fg shadow-pop animate-pop-in"
+          className="fixed top-4 right-4 z-50 flex max-w-[min(420px,calc(100vw-32px))] items-start gap-2.5 rounded-xl border border-line-2 bg-raised py-2.5 pr-2.5 pl-3.5 text-xs font-medium text-fg shadow-pop animate-pop-in"
         >
           <span
             className={cx(
-              "size-1.5 shrink-0 rounded-full",
+              "mt-1 size-1.5 shrink-0 rounded-full",
               toast.tone === "ok"
                 ? "bg-ok"
                 : toast.tone === "bad"
@@ -1290,8 +1349,8 @@ export function AppPageView(props: AppPageViewProps) {
             )}
             aria-hidden
           />
-          <span className="min-w-0 flex-1">{toast.text}</span>
-          <button type="button" className="icon-btn size-6" aria-label="Dismiss" onClick={() => setToast(null)}>
+          <span className="min-w-0 flex-1 line-clamp-3 break-words leading-[18px]">{toast.text}</span>
+          <button type="button" className="icon-btn -mt-0.5 size-6 shrink-0" aria-label="Dismiss" onClick={() => setToast(null)}>
             <X size={12} />
           </button>
         </div>

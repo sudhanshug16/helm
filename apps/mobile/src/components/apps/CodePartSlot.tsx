@@ -1,11 +1,11 @@
 import { memo, useCallback, useMemo } from "react";
 import { Text, View } from "react-native";
-import { appActionId, type ActionId, type AppCodeComponent, type ChatUi, type ChatUiId, type ComponentId, type ThreadId } from "@helm/protocol";
+import { appActionId, buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ChatUi, type ChatUiId, type ComponentId, type ThreadId } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { MarkdownText } from "../chat/MarkdownText";
 import { UiPart, type MobileUiActionOutcome } from "../chat/UiPart";
 import { Button, Chip, useUi } from "../ui";
-import type { MobileAppHost } from "./types";
+import { formatSnapshotStamp, type MobileAppHost } from "./types";
 
 function composeCodeHtml(component: AppCodeComponent): string {
   const parts: string[] = [];
@@ -94,12 +94,40 @@ export const CodePartSlot = memo(function CodePartSlot({
     [cid, declaredActions, host],
   );
 
+  const isStaticSnapshot = Boolean(component.snapshotAt && Object.keys(component.sources ?? {}).length === 0);
+  const showPartSnapshotBar = isStaticSnapshot && !host.shellShowsSnapshotBanner;
+  const snapshotLabel = showPartSnapshotBar ? formatSnapshotStamp(component.snapshotAt) : undefined;
+
   if (!host.offline && html.trim().length > 0) {
     return (
       <View style={{ gap: 8 }}>
+        {snapshotLabel ? (
+          <View style={[s.spread, { paddingHorizontal: 2 }]}>
+            <Text style={s.muted}>{snapshotLabel}</Text>
+            <Button
+              size="sm"
+              label="Make it live"
+              onPress={() =>
+                host.fixWithHelm({
+                  componentId: cid,
+                  label: component.title ?? host.doc.name,
+                  prompt: buildMakeItLivePrompt(host.doc, cid),
+                })
+              }
+            />
+          </View>
+        ) : null}
         <UiPart
           ui={syntheticUi}
+          hideKeepAsApp
           onRunAction={handleUiAction}
+          onFlagIssue={({ title, detail }) => {
+            host.tellOwner({
+              componentId: cid,
+              title: title || `${component.title ?? "Custom view"} issue`,
+              detail,
+            });
+          }}
         />
         {declaredActions.length > 0 ? (
           <View style={s.actions}>

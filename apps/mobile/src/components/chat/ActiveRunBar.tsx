@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import { WAITS_WORDS, type AgentRun } from "@helm/protocol";
+import { classifyAiFailure, toPlainError, WAITS_WORDS, type AgentRun } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, StatusDot } from "../ui";
 import { formatElapsed, formatTime, runStatusLabel } from "./format";
@@ -146,15 +146,21 @@ export function RunFailedBanner({
   retrying?: boolean;
   onDismiss?: () => void;
 }) {
+  const aiFailure = classifyAiFailure(run.error);
+  const plain = !aiFailure && run.error?.trim() ? toPlainError(run.error.trim()) : undefined;
+  const heading = aiFailure ? aiFailure.title : "Turn failed";
+  const body = aiFailure
+    ? aiFailure.summary
+    : (plain?.message || run.error?.trim() || "Stopped without a reason.");
   return (
     <Banner
       tone="red"
-      title={machineLabel ? `Turn failed · ${machineLabel}` : "Turn failed"}
-      body={run.error?.trim() || "Stopped without a reason."}
+      title={machineLabel ? `${heading} · ${machineLabel}` : heading}
+      body={body}
       onDismiss={onDismiss}
       action={
         <View style={{ flexDirection: "row" }}>
-          <Button label="Retry" size="sm" tone="danger" loading={retrying} onPress={onRetry} />
+          <Button label="Try again" size="sm" tone="danger" loading={retrying} onPress={onRetry} />
         </View>
       }
     />

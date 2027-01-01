@@ -26,6 +26,7 @@ import {
   type StudioCatalogType,
   type StudioOp,
   applyStudioEdit,
+  componentParentMap,
   createStudioComponent,
   hashAppDoc,
   newStudioId,
@@ -321,30 +322,63 @@ export function AppEditor({
 
   const handleMovePart = useCallback(
     (componentId: ComponentId, direction: "up" | "down") => {
-      const page = workingRef.current.pages[pageId];
-      if (!page) return;
-      const idx = page.components.indexOf(componentId);
-      if (idx === -1) return;
-      const nextIndex = direction === "up" ? idx - 1 : idx + 1;
-      if (nextIndex < 0 || nextIndex >= page.components.length) return;
-      const comp = workingRef.current.components[componentId];
+      const doc = workingRef.current;
+      const placement = componentParentMap(doc).get(componentId);
+      if (!placement) return;
+      const p = placement.parent;
+      let siblingCount = 0;
+      if (p.kind === "page") siblingCount = doc.pages[p.pageId]?.components.length ?? 0;
+      else if (p.kind === "column") {
+        const container = doc.components[p.containerId];
+        if (container?.type === "columns") siblingCount = container.columns.find((c) => c.id === p.slotId)?.children.length ?? 0;
+      } else if (p.kind === "tab") {
+        const container = doc.components[p.containerId];
+        if (container?.type === "tabs") siblingCount = container.tabs.find((t) => t.id === p.slotId)?.children.length ?? 0;
+      } else {
+        const container = doc.components[p.containerId];
+        if (container?.type === "section" || container?.type === "dialog") siblingCount = container.children.length;
+      }
+      const nextIndex = direction === "up" ? placement.index - 1 : placement.index + 1;
+      if (nextIndex < 0 || nextIndex >= siblingCount) return;
+      const comp = doc.components[componentId];
       applyLocalOps(
         [{ op: "moveComponent", componentId, index: nextIndex }],
         `Moved ${comp ? partLabel(comp) : "part"} ${direction}`,
       );
     },
-    [applyLocalOps, pageId],
+    [applyLocalOps],
   );
 
   const handleDuplicatePart = useCallback(
     (componentId: ComponentId) => {
-      const comp = workingRef.current.components[componentId];
-      applyLocalOps(
+      const prev = workingRef.current;
+      const comp = prev.components[componentId];
+      const existingIds = new Set(Object.keys(prev.components));
+      const applied = applyStudioEdit(prev, {
+        baseRevision: prev.revision,
+        ops: [{ op: "duplicateComponent", sourceComponentId: componentId }],
+      });
+      if (!applied.ok) {
+        setNotice(applied.message);
+        return;
+      }
+      const placement = componentParentMap(prev).get(componentId);
+      const newIds = (Object.keys(applied.doc.components) as ComponentId[]).filter((id) => !existingIds.has(id));
+      const dupRoot = newIds.find((id) => {
+        const np = componentParentMap(applied.doc).get(id);
+        return np && placement && np.parent.kind === placement.parent.kind && np.index === placement.index + 1;
+      }) ?? newIds[0];
+      if (dupRoot) setSelectedId(dupRoot);
+      setUndoStack((stack) => [...stack.slice(-49), prev]);
+      setRedoStack([]);
+      setWorkingDoc(applied.doc);
+      void commitOps(
         [{ op: "duplicateComponent", sourceComponentId: componentId }],
         `Duplicated ${comp ? partLabel(comp) : "part"}`,
+        applied.doc,
       );
     },
-    [applyLocalOps],
+    [commitOps],
   );
 
   const handleRemovePart = useCallback(
@@ -679,7 +713,7 @@ export function AppEditor({
 
       {/* Main split: large live canvas on the left, resizable chat column on the side (bottom on narrow screens) */}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 pt-5 pb-28 sm:px-6">
           <div className="mx-auto flex w-full max-w-[960px] flex-col gap-3">
             <AppPageCanvas
               doc={workingDoc}

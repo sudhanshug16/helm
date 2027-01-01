@@ -230,6 +230,8 @@ export const AppsActionInputSchema = z.object({
   row: z.record(z.string(), z.unknown()).optional(),
   params: z.record(z.string(), z.unknown()).optional(),
   confirmed: z.boolean().optional(),
+  /** Exact bound connection name displayed on a native comment Send button (verified by daemon). */
+  shownConnectionName: z.string().max(200).optional(),
   /** True in Changing mode: resolve and validate without calling the external server. */
   dryRun: z.boolean().optional(),
   draftDoc: AppDocSchema.optional(),

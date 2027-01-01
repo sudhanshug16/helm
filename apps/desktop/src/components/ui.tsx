@@ -5,11 +5,12 @@ import {
 } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { parseChatDebugUri, type Attachment } from "@helm/protocol";
+import { parseChatDebugUri, plainErrorMessage, type Attachment } from "@helm/protocol";
 import {
   addPendingAttachments, filesFromClipboard, removePendingAttachments, retryPendingAttachment, useFileDrop, usePendingAttachments, type UploadFile,
 } from "../lib/attachments";
 import { clickFocusesComposer } from "../lib/chat-focus";
+import { getHostShell } from "../lib/browser-tab-flag";
 import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
@@ -29,14 +30,14 @@ export const cx = (...parts: (string | false | null | undefined)[]) => parts.fil
 export function useAction() {
   const active = useRef(false);
   const [busy, setBusy] = useState(false);
-  async function run<T>(action: () => Promise<T>): Promise<T | undefined> {
+  async function run<T>(action: () => Promise<T>, opts?: { silent?: boolean }): Promise<T | undefined> {
     if (active.current) return;
     active.current = true;
     setBusy(true);
     try {
       return await action();
     } catch (error) {
-      useHelmStore.getState().notify(errorText(error));
+      if (!opts?.silent) useHelmStore.getState().notify(errorText(error));
     } finally {
       active.current = false;
       setBusy(false);
@@ -110,11 +111,40 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, cl
   }, [ref, open, close]);
 }
 
-export function Toast({ text, onDismiss }: { text: string; onDismiss: () => void }) {
+export function Toast({ text, details, belowNav = false, onDismiss, onDetailsChange }: {
+  text: string; details?: string; belowNav?: boolean; onDismiss: () => void; onDetailsChange?: (open: boolean) => void;
+}) {
+  const [showDetails, setShowDetails] = useState(false);
+  const { copied, copy } = useCopy(1400);
+  useEffect(() => { setShowDetails(false); onDetailsChange?.(false); }, [text, details, onDetailsChange]);
+  const toggleDetails = () => {
+    const next = !showDetails;
+    setShowDetails(next);
+    onDetailsChange?.(next);
+  };
   return <div role="status" data-toast
-    className="fixed bottom-5 left-1/2 z-[100] flex max-w-[min(540px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-[10px] border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-[13px] text-fg shadow-pop animate-pop-in">
-    <span className="min-w-0 flex-1">{text}</span>
-    <button className="icon-btn size-6 shrink-0" aria-label="Dismiss notification" onClick={onDismiss}><X size={13} /></button>
+    className={cx("fixed right-4 z-[100] flex w-auto max-w-[min(420px,calc(100vw-32px))] flex-col gap-1.5 rounded-[10px] border border-line-2 bg-raised py-2.5 pr-2.5 pl-3.5 text-[13px] text-fg shadow-pop animate-pop-in",
+      belowNav ? "top-12" : "top-4")}>
+    <div className="flex items-start gap-2.5">
+      <span className="min-w-0 flex-1 line-clamp-3 break-words leading-[18px]">{text}</span>
+      {details && (
+        <button type="button" data-toast-details-toggle aria-expanded={showDetails} onClick={toggleDetails}
+          className="shrink-0 rounded px-1.5 py-0.5 text-2xs font-medium text-fg-3 transition-colors hover:bg-hover hover:text-fg">
+          {showDetails ? "Hide" : "Details"}
+        </button>
+      )}
+      <button type="button" className="icon-btn -mt-0.5 size-6 shrink-0" aria-label="Dismiss notification" onClick={onDismiss}><X size={13} /></button>
+    </div>
+    {showDetails && details && (
+      <div data-toast-details className="flex flex-col gap-1.5 border-t border-line pt-2">
+        <pre className="max-h-40 overflow-auto rounded-md bg-field p-2 font-mono text-2xs whitespace-pre-wrap break-all text-fg-2 selectable">{details}</pre>
+        <div className="flex justify-end">
+          <button type="button" className="btn btn-ghost h-6 px-2 text-2xs" onClick={() => copy(details)}>
+            {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />} {copied ? "Copied" : "Copy details"}
+          </button>
+        </div>
+      </div>
+    )}
   </div>;
 }
 
@@ -406,7 +436,7 @@ type FailedSendAttempt = {
 export function Composer({
   placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, commandsRunning = 0, draftKey, inputRef, uploadFile, attachRef,
   appendDraftRef, draftNote, onDismissDraftNote,
-  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true,
+  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true, compact = false,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
@@ -440,6 +470,8 @@ export function Composer({
   welcomeHalo?: boolean;
   /** The pod is there to write down what is said. */
   canDictate?: boolean;
+  /** Narrow side-panel layout: omits the keyboard send hint so model picker and send button never clip. */
+  compact?: boolean;
 }) {
   const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
@@ -487,6 +519,8 @@ export function Composer({
   const onShortcut = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const format = composerFormatShortcut(e);
     if (format) {
+      // In a standalone browser with an empty composer, let Cmd/Ctrl+K open Quick Search.
+      if (format === "link" && getHostShell() === "browser" && !area.current?.value.trim()) return false;
       e.stopPropagation();
       if (!e.repeat) editText((state) => applyComposerFormat(state, format));
       return true;
@@ -581,10 +615,10 @@ export function Composer({
         else clearSentDraft(attempt.submitKey, attempt.draftValue);
         onDismissDraftNote?.();
       } catch (error) {
-        setFailedSend({ ...attempt, error: errorText(error) });
+        setFailedSend({ ...attempt, error: plainErrorMessage(error) || errorText(error) });
         throw error;
       }
-    });
+    }, { silent: true });
   };
   const submit = (e?: FormEvent, queue = false) => {
     e?.preventDefault();
@@ -729,9 +763,17 @@ export function Composer({
       }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
-      <span className="flex min-w-0 flex-1 basis-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">{running && !disabled
-        ? <><Kbd>↵</Kbd> {followup ? "queue" : commandsRunning ? "send, commands go on" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
-        : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>}</span>
+      {(!compact || hint) && (
+        <span className="flex min-w-0 flex-1 basis-0 items-center gap-1.5 text-2xs text-fg-3">
+          {hint ?? (
+            <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
+              {running && !disabled
+                ? <><Kbd>↵</Kbd> {followup ? "queue" : commandsRunning ? "send, commands go on" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
+                : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}
+            </span>
+          )}
+        </span>
+      )}
       <div className="ml-auto flex min-w-0 items-center gap-1 [&>button]:shrink-0">
         {actions}
         {uploadFile && <>

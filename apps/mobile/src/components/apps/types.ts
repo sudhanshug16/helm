@@ -50,8 +50,14 @@ export interface ActionTrigger {
   };
   /** Optional callback to receive field errors (for forms). */
   onFieldErrors?: (errors: Record<string, string>) => void;
+  /** Exact bound connection name displayed on a native comment Send button (verified by daemon). */
+  shownConnectionName?: string;
   /** Optional callback once action succeeds. */
   onDone?: (result: AppsActionResult) => void;
+  /** Optional callback when action errors or becomes uncertain. */
+  onError?: (result: AppsActionResult) => void;
+  /** Optional callback when user cancels the confirmation sheet. */
+  onCancel?: () => void;
 }
 
 /** Everything a mobile part renderer needs from the app screen. */
@@ -59,11 +65,15 @@ export interface MobileAppHost {
   appId: AppId;
   doc: AppDoc;
   isCompanyApp: boolean;
+  /** Company identifier when this app comes from a company or uses company tools. */
+  company?: string;
   pageData?: AppsPageResult;
   loading: boolean;
   offline: boolean;
   /** When the currently displayed snapshot was saved (ISO string). */
   savedAt?: string;
+  /** True when the app screen header already shows a single whole-app snapshot stamp. */
+  shellShowsSnapshotBanner?: boolean;
   entry: NavEntry;
   params: Record<string, string | number>;
   inputs: (cid: ComponentId) => InputValues | undefined;
@@ -79,12 +89,12 @@ export interface MobileAppHost {
   refresh: () => void;
   reset: () => void;
   retrySource: (queryId: QueryId) => void;
-  fixWithHelm: (context: { componentId?: ComponentId; queryId?: QueryId; label?: string; detail?: string }) => void;
+  fixWithHelm: (context: { componentId?: ComponentId; queryId?: QueryId; label?: string; detail?: string; prompt?: string }) => void;
   tellOwner: (context: { componentId?: ComponentId; sourceId?: string; title: string; detail?: string }) => void;
   bindSlot: (slot: string, connectionId: string) => Promise<void>;
   loadRecordHistory: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[]>;
   loadRecordComments: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; text: string }[]>;
-  postRecordComment?: (input: { componentId: ComponentId; recordId: string; text: string }) => Promise<AppsActionResult>;
+  postRecordComment?: (input: { componentId: ComponentId; recordId: string; text: string; shownConnectionName?: string }) => Promise<AppsActionResult>;
   /** Lookup records for a form's record picker field. */
   lookupRecords: (input: { connection: string; resource: string; search?: string }) => Promise<StudioRow[]>;
   /** Upload or read a photo/file for a form field. */
@@ -108,6 +118,21 @@ export interface FootActionItem {
 /* ------------------------------------------------------------------------ */
 
 /** Turns raw snake_case, kebab-case, or SCREAMING_SNAKE values into clean sentence-case words. */
+const SNAPSHOT_MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+/** Format a snapshot timestamp plainly as `"From 2 January, 03:10"`. */
+export function formatSnapshotStamp(iso: string | undefined): string {
+  if (!iso) return "Saved snapshot";
+  const d = parseDate(iso);
+  if (!Number.isFinite(d.getTime())) return "Saved snapshot";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `From ${d.getDate()} ${SNAPSHOT_MONTH_NAMES[d.getMonth()] ?? ""}, ${hh}:${mm}`;
+}
+
 export function humanizeValue(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";
@@ -284,12 +309,13 @@ export function readTableCell(
   if (!column.from) return readField(row, column.field);
   const joinQuery = doc.queries[column.from];
   const joinRows = sourceRows(sources[column.from]);
-  if (!joinQuery || !joinRows || (joinQuery.kind !== "lookup" && joinQuery.kind !== "aggregate")) {
+  if (!joinQuery || !joinRows || (joinQuery.kind !== "lookup" && joinQuery.kind !== "aggregate") || !joinQuery.via) {
     return undefined;
   }
-  const key = readField(row, joinQuery.via.parentField);
+  const via = joinQuery.via;
+  const key = readField(row, via.parentField);
   if (key === undefined || key === null) return undefined;
-  const match = joinRows.find((candidate) => String(readField(candidate, joinQuery.via.field)) === String(key));
+  const match = joinRows.find((candidate) => String(readField(candidate, via.field)) === String(key));
   return match ? readField(match, column.field) : undefined;
 }
 

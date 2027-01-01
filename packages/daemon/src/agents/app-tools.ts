@@ -5,6 +5,7 @@ import {
   AppIdSchema,
   ChatUiId,
   PageIdSchema,
+  STUDIO_LIMITS,
   StudioConnectionIdSchema,
   StudioOpSchema,
   type ActionId,
@@ -12,16 +13,23 @@ import {
   type AppConnectionSlot,
   type AppDoc,
   type AppId,
+  type AppKeptUnprovenPart,
   type ChatUi,
+  type ChatUiSourceRef,
   type ComponentId,
   type ItemId,
   type PageId,
+  type QueryId,
+  type StudioAggregateQuery,
   type StudioComponent,
   type StudioIssue,
   type StudioOp,
+  type StudioQuery,
   type StudioResourceMeta,
+  buildMakeItLivePrompt,
   canonicalAppDoc,
   createBlankApp,
+  formatFrozenShareWarning,
   newStudioId,
   pageAllComponentIds,
   staticCheckApp,
@@ -38,10 +46,24 @@ import {
 import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { McpClientManager, McpToolInfo } from "../tools/mcp-client";
 import { errorMessage } from "../util/log";
-import { resolveChatUiPayload } from "./chat-ui-tools";
+import { boundRecordedAnswer, resolveChatUiPayload } from "./chat-ui-tools";
+import {
+  buildLiveQueryFromSource,
+  evaluateSourceCandidate,
+  formatStatHeadline,
+  htmlReadsRuntimeData,
+  parseMetricDisplay,
+  proveMetricBinding,
+  proveTableBinding,
+  summarizeRecordedSource,
+  verifyKeptPartsAgainstLiveSources,
+  type EvaluatedSourceCandidate,
+} from "./live-proof";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer, type McpOAuthStatusFn } from "./mcp-access";
 import { compactToolSummary } from "./mcp-compact";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
+
+export { parseMetricDisplay, formatStatHeadline, htmlReadsRuntimeData } from "./live-proof";
 
 export interface AppToolsDeps {
   core: HelmCore;
@@ -342,11 +364,14 @@ function renderBlocksSnapshotHtml(blocks: readonly Record<string, unknown>[]): s
 }
 
 const SNAPSHOT_CSS = [
+  "body{margin:0;padding:8px 12px;font-family:system-ui,-apple-system,sans-serif}",
   ".snap-card{margin-bottom:12px}",
-  ".snap-card h3{margin:0 0 8px;font-size:14px}",
+  ".snap-card:last-child{margin-bottom:0}",
+  ".snap-card h3{margin:0 0 8px;font-size:14px;font-weight:600}",
   ".snap-scroll{overflow-x:auto}",
   "table{width:100%;border-collapse:collapse;font-size:13px}",
-  "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid rgba(128,128,128,0.22)}",
+  "th,td{text-align:left;padding:7px 8px;border-bottom:1px solid rgba(128,128,128,0.22)}",
+  "tr:last-child td{border-bottom:none}",
   ".snap-dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:0}",
   ".snap-dl dt{font-size:11px;opacity:.7}",
   ".snap-dl dd{margin:2px 0 0;font-weight:500}",
@@ -356,15 +381,177 @@ const SNAPSHOT_CSS = [
   ".snap-fill{height:100%;background:#2563eb;border-radius:999px}",
 ].join("");
 
+function deriveKeptDescription(ui: ChatUi, appName: string, explicit?: string): string {
+  if (explicit !== undefined) return explicit.trim().slice(0, 500);
+  if (ui.kind === "blocks" && ui.payload.blocks?.length) {
+    for (const b of ui.payload.blocks) {
+      if (b.type === "header" && b.subtitle?.trim()) {
+        return b.subtitle.trim().slice(0, 500);
+      }
+    }
+  }
+  const firstLine = ui.fallback
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>*\-\s]+/, "").replace(/[*_`]/g, "").trim())
+    .find((line) => line.length > 0 && line.toLowerCase() !== appName.toLowerCase());
+  return (firstLine ?? "").slice(0, 200);
+}
+
+function estimateSnapshotHeight(blocks: readonly Record<string, unknown>[]): number {
+  let total = 24;
+  for (const b of blocks) {
+    if (b.type === "table" && Array.isArray(b.rows)) {
+      const rowCount = Math.min(b.rows.length, 20);
+      total += (b.title ? 28 : 0) + 38 + rowCount * 35;
+    } else if (b.type === "detail" && Array.isArray(b.fields)) {
+      total += (b.title ? 28 : 0) + Math.ceil(b.fields.length / 2) * 44;
+    } else if (b.type === "chart" && Array.isArray(b.data)) {
+      total += (b.title ? 28 : 0) + Math.min(b.data.length, 12) * 26 + 16;
+    } else {
+      total += 120;
+    }
+  }
+  return Math.min(520, Math.max(100, total));
+}
+
+function collectSourcesFromThread(core: HelmCore, ui: ChatUi, mcpClients?: McpClientManager): ChatUiSourceRef[] {
+  const found: ChatUiSourceRef[] = [];
+  const seen = new Map<string, number>();
+  const add = (src: ChatUiSourceRef) => {
+    const sig = `${src.server}:${src.tool}:${JSON.stringify(src.arguments ?? {})}`;
+    const existingIdx = seen.get(sig);
+    if (existingIdx !== undefined) {
+      const prev = found[existingIdx]!;
+      found[existingIdx] = {
+        ...prev,
+        ...(prev.recordedAnswer === undefined && src.recordedAnswer !== undefined ? { recordedAnswer: src.recordedAnswer } : {}),
+        ...(prev.sampleKeys === undefined && src.sampleKeys ? { sampleKeys: src.sampleKeys } : {}),
+        ...(prev.declared || src.declared ? { declared: prev.declared ?? src.declared } : {}),
+      };
+      return;
+    }
+    seen.set(sig, found.length);
+    found.push(src);
+  };
+
+  for (const s of ui.payload.sources ?? []) add(s);
+
+  if (ui.kind === "mcp_app" && ui.payload.mcpServer && ui.payload.data && typeof ui.payload.data === "object") {
+    const d = ui.payload.data as Record<string, unknown>;
+    if (typeof d.tool === "string" && d.tool.trim()) {
+      add({
+        server: ui.payload.mcpServer,
+        tool: d.tool.trim(),
+        declared: true,
+        ...(d.arguments && typeof d.arguments === "object" && !Array.isArray(d.arguments)
+          ? { arguments: d.arguments as Record<string, unknown> }
+          : {}),
+        ...(d.result !== undefined ? { recordedAnswer: boundRecordedAnswer(d.result) } : {}),
+      });
+    }
+  }
+
+  // Scan strictly the SAME run (or exact tool-call message when runId is absent) for read-only MCP tool calls.
+  try {
+    const { items: messages } = core.threads.listMessages(ui.threadId, { limit: 40, order: "desc" });
+    const relevant = ui.runId
+      ? messages.filter((m) => m.runId === ui.runId)
+      : messages.filter((m) =>
+          (m.toolCalls ?? []).some(
+            (tc) =>
+              (ui.toolCallId && tc.id === ui.toolCallId) ||
+              (typeof tc.output === "string" && tc.output.includes(ui.id)),
+          ),
+        );
+    for (const msg of relevant) {
+      for (const tc of msg.toolCalls ?? []) {
+        if (tc.status !== "succeeded") continue;
+        const input = tc.input && typeof tc.input === "object" && !Array.isArray(tc.input)
+          ? (tc.input as Record<string, unknown>)
+          : undefined;
+        let server: string | undefined;
+        let tool: string | undefined;
+        let args: Record<string, unknown> | undefined;
+        if ((tc.tool === "mcp_call" || tc.tool === "mcp__helm__mcp_call") && input && typeof input.server === "string" && typeof input.tool === "string") {
+          server = input.server;
+          tool = input.tool;
+          args = input.arguments && typeof input.arguments === "object" && !Array.isArray(input.arguments)
+            ? (input.arguments as Record<string, unknown>)
+            : undefined;
+        } else {
+          const m = /^mcp__([^_]+)__(.+)$/.exec(tc.tool);
+          if (m && m[1] !== "helm") {
+            server = m[1];
+            tool = m[2];
+            args = input;
+          }
+        }
+        if (server && tool) {
+          const isRecordsRead = tool === "records_query" || tool === "records_get" || tool === "records_aggregate";
+          if (!isRecordsRead && mcpClients) {
+            const cached = mcpClients.cachedTools(server)?.find((t) => t.name === tool);
+            if (!cached || cached.annotations?.readOnlyHint !== true || cached.annotations?.destructiveHint === true) {
+              continue;
+            }
+          }
+          let sampleKeys: string[] | undefined;
+          let recordedAnswer: unknown;
+          if (tc.output && typeof tc.output === "object") {
+            const out = tc.output as Record<string, unknown>;
+            const rawRes = out.result ?? out;
+            recordedAnswer = boundRecordedAnswer(rawRes);
+            const rows = Array.isArray(rawRes)
+              ? rawRes
+              : rawRes && typeof rawRes === "object" && Array.isArray((rawRes as Record<string, unknown>).rows)
+                ? ((rawRes as Record<string, unknown>).rows as unknown[])
+                : rawRes && typeof rawRes === "object" && Array.isArray((rawRes as Record<string, unknown>).items)
+                  ? ((rawRes as Record<string, unknown>).items as unknown[])
+                  : undefined;
+            if (rows?.length && rows[0] && typeof rows[0] === "object") {
+              sampleKeys = Object.keys(rows[0] as Record<string, unknown>).slice(0, 40);
+            } else if (rawRes && typeof rawRes === "object" && !Array.isArray(rawRes)) {
+              sampleKeys = Object.keys(rawRes as Record<string, unknown>).slice(0, 40);
+            }
+          }
+          add({
+            server,
+            tool,
+            declared: false,
+            ...(args ? { arguments: args } : {}),
+            ...(sampleKeys?.length ? { sampleKeys } : {}),
+            ...(recordedAnswer !== undefined ? { recordedAnswer } : {}),
+          });
+        }
+      }
+    }
+  } catch { /* ignore */ }
+
+  return found;
+}
+
 /**
  * Convert an inline chat view (`ChatUi`) into a canonical, editable `AppDoc` ("Keep as app").
+ *
+ * Strict liveness proof:
+ * - A part becomes live ONLY when running the candidate read-only source against its recorded answer
+ *   from the same turn produces the exact value or exact rows/columns (same order; cut prefix allowed)
+ *   that the person saw, with semantic name or declared-source agreement (never equal-by-chance).
+ * - HTML views become live ONLY when the agent declared a read-only source AND the HTML script really
+ *   reads from `window.helmApp.initialData` / runtime bridge data rather than hardcoded numbers.
+ * - Every non-live part carries `snapshotAt` and is recorded in `doc.keptFrom` for "Make it live".
  */
 export function chatUiToAppDoc(
   ui: ChatUi,
-  opts: { name?: string; description?: string; existingApp?: AppDoc; mcpClients?: McpClientManager } = {},
+  opts: {
+    name?: string;
+    description?: string;
+    existingApp?: AppDoc;
+    mcpClients?: McpClientManager;
+    sources?: readonly ChatUiSourceRef[];
+  } = {},
 ): { doc: AppDoc; isSnapshot: boolean } {
   const appName = (opts.name ?? ui.title).trim().slice(0, 120) || "Saved App";
-  const description = (opts.description ?? `Kept from chat view "${ui.title}".`).trim().slice(0, 500);
+  const description = deriveKeptDescription(ui, appName, opts.description);
 
   // 1. If the chat view already points at a live Helm App, clone it cleanly with a fresh app id.
   if (ui.kind === "app" && opts.existingApp) {
@@ -382,9 +569,11 @@ export function chatUiToAppDoc(
   const homePageId = newStudioId("page") as PageId;
   const components: Record<ComponentId, StudioComponent> = {};
   const pageComponents: ComponentId[] = [];
+  const queries: Record<QueryId, StudioQuery> = {};
   const actions: Record<ActionId, AppAction> = {};
   const actionIdByName = new Map<string, ActionId>();
   const connections: Record<string, AppConnectionSlot> = {};
+  const unprovenParts: AppKeptUnprovenPart[] = [];
 
   const ensureSlot = (rawServer: string): string => {
     const slot = normalizeConnectionSlot(rawServer);
@@ -393,10 +582,71 @@ export function chatUiToAppDoc(
       connections[slot] = {
         name: srv?.name ?? humanizeSlot(slot),
         ...(srv?.url ? { url: srv.url } : { template: slot }),
-        why: `Runs actions kept from "${appName}".`,
+        why: `Loads live data and runs actions for "${appName}".`,
       };
     }
     return slot;
+  };
+
+  // Build and evaluate candidate live queries from same-turn read-only provenance sources.
+  const provenanceSources = opts.sources ?? ui.payload.sources ?? [];
+  const evaluatedCandidates: EvaluatedSourceCandidate[] = [];
+  const usedQueries = new Set<QueryId>();
+  const derivedAggregateByKey = new Map<string, { qid: QueryId; query: StudioAggregateQuery }>();
+
+  for (const src of provenanceSources) {
+    const slot = normalizeConnectionSlot(src.server);
+    const built = buildLiveQueryFromSource(src, homePageId, slot, opts.mcpClients);
+    if (built) {
+      const qid = newStudioId("query") as QueryId;
+      evaluatedCandidates.push(evaluateSourceCandidate(qid, built, src));
+    }
+  }
+
+  const canAddQuery = (): boolean => Object.keys(queries).length < STUDIO_LIMITS.pageCallBudget;
+
+  const useCandidateQuery = (cand: EvaluatedSourceCandidate): QueryId | null => {
+    if (usedQueries.has(cand.qid)) return cand.qid;
+    if (!canAddQuery()) return null;
+    ensureSlot(cand.src.server);
+    queries[cand.qid] = cand.query;
+    usedQueries.add(cand.qid);
+    return cand.qid;
+  };
+
+  const useDerivedAggregate = (
+    spec: Omit<StudioAggregateQuery, "kind" | "pageId"> & { metric: string },
+    rawServer: string,
+  ): QueryId | null => {
+    const key = JSON.stringify({
+      connection: spec.connection,
+      resource: spec.resource,
+      filters: spec.filters ?? [],
+      scopes: spec.scopes ?? [],
+    });
+    const existing = derivedAggregateByKey.get(key);
+    if (existing) {
+      if (!existing.query.metrics.includes(spec.metric)) {
+        if (existing.query.metrics.length >= STUDIO_LIMITS.maxMetrics) return null;
+        existing.query.metrics.push(spec.metric);
+      }
+      return existing.qid;
+    }
+    if (!canAddQuery()) return null;
+    ensureSlot(rawServer);
+    const qid = newStudioId("query") as QueryId;
+    const aggQuery: StudioAggregateQuery = {
+      kind: "aggregate",
+      pageId: homePageId,
+      connection: spec.connection,
+      resource: spec.resource,
+      ...(spec.filters?.length ? { filters: structuredClone(spec.filters) } : {}),
+      ...(spec.scopes?.length ? { scopes: [...spec.scopes] } : {}),
+      metrics: [spec.metric],
+    };
+    queries[qid] = aggQuery;
+    derivedAggregateByKey.set(key, { qid, query: aggQuery });
+    return qid;
   };
 
   for (const act of ui.payload.actions ?? []) {
@@ -424,22 +674,50 @@ export function chatUiToAppDoc(
     return cid;
   };
 
-  let isSnapshot = false;
+  let hasSnapshotParts = false;
 
-  if (ui.kind === "html") {
-    isSnapshot = true;
-    const dataPrefix = ui.payload.data !== undefined ? `window.__keptChatData=${escapeJsScript(ui.payload.data)};` : "";
-    addComp({
-      type: "code",
-      title: appName,
-      html: ui.payload.html ?? "",
-      ...(dataPrefix ? { js: dataPrefix } : {}),
-      ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
-      ...(ui.payload.height ? { height: ui.payload.height } : {}),
-      fallback: ui.fallback.slice(0, 2000),
-    });
+  if (ui.kind === "html" || ui.kind === "mcp_app") {
+    const htmlStr = ui.payload.html ?? "";
+    const readsData = htmlReadsRuntimeData(htmlStr);
+    // Rule 2: HTML views are live ONLY when a read-only source is declared by the agent AND the HTML really reads from it!
+    const liveCand =
+      ui.kind === "html"
+        ? evaluatedCandidates.find((c) => c.src.declared === true)
+        : evaluatedCandidates[0];
+    const qid = readsData && liveCand ? useCandidateQuery(liveCand) : null;
+    if (qid) {
+      addComp({
+        type: "code",
+        title: appName,
+        html: htmlStr,
+        sources: { data: qid },
+        ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+        ...(ui.payload.height ? { height: ui.payload.height } : {}),
+        fallback: ui.fallback.slice(0, 2000),
+      });
+    } else {
+      hasSnapshotParts = true;
+      const dataPrefix = ui.payload.data !== undefined ? `window.__keptChatData=${escapeJsScript(ui.payload.data)};` : "";
+      const cid = addComp({
+        type: "code",
+        title: appName,
+        html: htmlStr,
+        ...(dataPrefix ? { js: dataPrefix } : {}),
+        ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+        ...(ui.payload.height ? { height: ui.payload.height } : {}),
+        snapshotAt: ui.createdAt,
+        fallback: ui.fallback.slice(0, 2000),
+      });
+      unprovenParts.push({
+        componentId: cid,
+        label: appName,
+        kind: "html",
+        reason: !liveCand
+          ? "No declared read-only source for this HTML view."
+          : "HTML view does not read live data from window.helmApp.initialData.",
+      });
+    }
   } else if (ui.kind === "blocks" && ui.payload.blocks?.length) {
-    const snapshotBlocks: Record<string, unknown>[] = [];
     for (const block of ui.payload.blocks) {
       if (block.type === "header") {
         addComp({ type: "widget", kind: "heading", label: "Heading", text: block.title });
@@ -450,13 +728,42 @@ export function chatUiToAppDoc(
         const colPanels: { id: ItemId; children: ComponentId[] }[] = [];
         for (const m of block.items.slice(0, 6)) {
           const statId = newStudioId("component") as ComponentId;
-          const num = Number(String(m.value).replace(/[^0-9.-]/g, ""));
+          const parsedVal = parseMetricDisplay(m.value, m.delta);
+          const proven = proveMetricBinding(m.label, parsedVal, evaluatedCandidates, {
+            viewTitle: appName,
+            mcpClients: opts.mcpClients,
+          });
+          let liveBinding: { query: QueryId; valueField: string } | undefined;
+          if (proven) {
+            const qid =
+              proven.kind === "existing_query"
+                ? useCandidateQuery(proven.candidate)
+                : useDerivedAggregate(proven.aggregateSpec, proven.fromCandidate.src.server);
+            if (qid) {
+              liveBinding = { query: qid, valueField: proven.valueField };
+            }
+          }
+          if (!liveBinding) {
+            hasSnapshotParts = true;
+            const expectedVal = formatStatHeadline(parsedVal.value ?? parsedVal.text, parsedVal);
+            unprovenParts.push({
+              componentId: statId,
+              label: m.label.slice(0, 80),
+              kind: "stat",
+              expectedValue: expectedVal.slice(0, 200),
+              reason: "Could not prove a live source field or aggregate with matching meaning and value.",
+            });
+          }
           components[statId] = {
             type: "widget",
             kind: "stat",
             label: m.label.slice(0, 80),
-            ...(Number.isFinite(num) && String(m.value).trim() !== "" ? { value: num } : {}),
-            ...(m.delta ? { unit: m.delta.slice(0, 20) } : {}),
+            ...(liveBinding ?? { snapshotAt: ui.createdAt }),
+            ...(parsedVal.value !== undefined ? { value: parsedVal.value } : {}),
+            ...(parsedVal.prefix ? { prefix: parsedVal.prefix } : {}),
+            ...(parsedVal.decimals !== undefined ? { decimals: parsedVal.decimals } : {}),
+            ...(parsedVal.unit ? { unit: parsedVal.unit } : {}),
+            ...(parsedVal.text ? { text: parsedVal.text } : {}),
           };
           colPanels.push({ id: newStudioId("item") as ItemId, children: [statId] });
         }
@@ -498,26 +805,84 @@ export function chatUiToAppDoc(
             errorText: "Couldn't submit right now. Try again in a moment.",
           });
         } else {
-          snapshotBlocks.push(block as unknown as Record<string, unknown>);
+          hasSnapshotParts = true;
+          const bRec = block as unknown as Record<string, unknown>;
+          const cid = addComp({
+            type: "code",
+            ...(block.title ? { title: block.title.slice(0, 120) } : {}),
+            html: renderBlocksSnapshotHtml([bRec]),
+            css: SNAPSHOT_CSS,
+            ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+            height: estimateSnapshotHeight([bRec]),
+            snapshotAt: ui.createdAt,
+            fallback: ui.fallback.slice(0, 2000),
+          });
+          unprovenParts.push({
+            componentId: cid,
+            label: (block.title ?? "Form").slice(0, 120),
+            kind: "code",
+            reason: "Form action is not wired to an external connection tool.",
+          });
         }
-      } else if (block.type === "table" || block.type === "chart" || block.type === "detail") {
-        snapshotBlocks.push(block as unknown as Record<string, unknown>);
+      } else if (block.type === "table") {
+        const proven = proveTableBinding(block.columns, block.rows, evaluatedCandidates);
+        const qid = proven ? useCandidateQuery(proven.candidate) : null;
+        if (proven && qid) {
+          addComp({
+            type: "table",
+            ...(block.title ? { title: block.title.slice(0, 120) } : {}),
+            query: qid,
+            columns: proven.columns,
+            emptyText: block.emptyMessage?.slice(0, 200) || "Nothing to show here yet.",
+            errorText: "Couldn't load these rows right now. Try again in a moment.",
+          });
+        } else {
+          hasSnapshotParts = true;
+          const bRec = block as unknown as Record<string, unknown>;
+          const title = block.title?.trim().slice(0, 120) || undefined;
+          const cid = addComp({
+            type: "code",
+            ...(title ? { title } : {}),
+            html: renderBlocksSnapshotHtml([bRec]),
+            css: SNAPSHOT_CSS,
+            ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+            height: estimateSnapshotHeight([bRec]),
+            snapshotAt: ui.createdAt,
+            fallback: ui.fallback.slice(0, 2000),
+          });
+          unprovenParts.push({
+            componentId: cid,
+            label: (title ?? "Table").slice(0, 120),
+            kind: "table",
+            expectedColumns: block.columns.slice(0, 30).map((c) => c.key.slice(0, 80)),
+            expectedRows: block.rows.slice(0, 50),
+            reason: "Shown table rows or columns could not be proven to match a recorded tool answer in the same order.",
+          });
+        }
+      } else if (block.type === "chart" || block.type === "detail") {
+        hasSnapshotParts = true;
+        const bRec = block as unknown as Record<string, unknown>;
+        const title = typeof bRec.title === "string" && bRec.title.trim() ? bRec.title.trim().slice(0, 120) : undefined;
+        const cid = addComp({
+          type: "code",
+          ...(title ? { title } : {}),
+          html: renderBlocksSnapshotHtml([bRec]),
+          css: SNAPSHOT_CSS,
+          ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+          height: estimateSnapshotHeight([bRec]),
+          snapshotAt: ui.createdAt,
+          fallback: ui.fallback.slice(0, 2000),
+        });
+        unprovenParts.push({
+          componentId: cid,
+          label: (title ?? (block.type === "chart" ? "Chart" : "Details")).slice(0, 120),
+          kind: block.type,
+          reason: "Kept as a snapshot; connect a live source to update it automatically.",
+        });
       }
     }
-    if (snapshotBlocks.length > 0) {
-      isSnapshot = true;
-      addComp({
-        type: "code",
-        title: "Kept view",
-        html: renderBlocksSnapshotHtml(snapshotBlocks),
-        css: SNAPSHOT_CSS,
-        ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
-        height: Math.min(560, Math.max(220, snapshotBlocks.length * 240)),
-        fallback: ui.fallback.slice(0, 2000),
-      });
-    }
   } else {
-    isSnapshot = true;
+    hasSnapshotParts = true;
     addComp({
       type: "widget",
       kind: "markdown",
@@ -525,6 +890,11 @@ export function chatUiToAppDoc(
       text: ui.fallback.slice(0, 4000),
     });
   }
+
+  const hasLiveSources = Object.keys(queries).length > 0;
+  const isSnapshot = !hasLiveSources && hasSnapshotParts;
+
+  const keptSources = provenanceSources.slice(0, 8).map(summarizeRecordedSource);
 
   const rawDoc: AppDoc = {
     schemaVersion: APP_SCHEMA_VERSION,
@@ -543,8 +913,18 @@ export function chatUiToAppDoc(
       },
     },
     components,
-    queries: {},
+    queries,
     ...(Object.keys(actions).length ? { actions } : {}),
+    ...(unprovenParts.length > 0
+      ? {
+          keptFrom: {
+            at: ui.createdAt,
+            chatUiId: ui.id,
+            sources: keptSources,
+            unprovenParts: unprovenParts.slice(0, 40),
+          },
+        }
+      : {}),
   };
 
   return { doc: canonicalAppDoc(rawDoc), isSnapshot };
@@ -561,24 +941,46 @@ export function keepChatUiAsApp(
   }
   const ui = deps.attachments ? resolveChatUiPayload(rawUi, deps.attachments) : rawUi;
   let existingApp: AppDoc | undefined;
+  let sourceOrigin: import("@helm/protocol").AppOrigin | undefined;
+  let sourceAppId: AppId | undefined;
   if (ui.kind === "app" && ui.payload.app?.appId) {
+    const sourceRec = deps.core.apps.get(ui.payload.app.appId, { includeDeleted: true });
+    if (sourceRec?.origin) {
+      sourceOrigin = sourceRec.origin;
+      sourceAppId = sourceRec.id;
+    }
     try {
       existingApp = deps.apps.store.get(ui.payload.app.appId).doc;
     } catch {
       existingApp = undefined;
     }
   }
+  const sources = collectSourcesFromThread(deps.core, ui, deps.mcpClients);
   const { doc, isSnapshot } = chatUiToAppDoc(ui, {
     name: input.name,
     description: input.description,
     existingApp,
     mcpClients: deps.mcpClients,
+    sources,
   });
   const kept = deps.apps.store.keep({
     name: doc.name,
     description: doc.description,
     doc,
+    ...(sourceOrigin ? { origin: sourceOrigin, sourceAppId } : {}),
   });
+  // Bind local MCP slots for the newly kept personal app so live queries load right away.
+  if (deps.mcpClients) {
+    for (const [slot] of Object.entries(kept.doc.connections ?? {})) {
+      const srv = deps.mcpClients.get(slot)
+        ?? deps.mcpClients.list().find((s) => s.enabled && normalizeConnectionSlot(s.id) === slot);
+      if (srv?.enabled) {
+        deps.apps.store.bindSlot(kept.summary.id, slot, srv.id);
+      }
+    }
+    const refreshed = deps.apps.store.get(kept.summary.id);
+    return { summary: refreshed.summary, doc: refreshed.doc, version: kept.version, isSnapshot };
+  }
   return { ...kept, isSnapshot };
 }
 
@@ -1192,6 +1594,118 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         ...typedOps,
       ];
 
+      // Rule 4 ("Make it live" proof check): when an app kept from chat has unproven snapshot parts
+      // and this edit tries to make one or more of them live, run the live sources against the draft
+      // and verify exact agreement BEFORE saving. Unproven live edits are rejected plainly ("Could not prove it").
+      let liveProofResult: { proven: true; verifiedParts: string[] } | undefined;
+      if (currentDoc.keptFrom?.unprovenParts.length) {
+        const draftWithConns = canonicalAppDoc(autoFillConnectionSlots(preview.doc, deps.mcpClients));
+        const attemptsUnprovenLive = currentDoc.keptFrom.unprovenParts.some((part) => {
+          const prev = currentDoc.components[part.componentId];
+          const next = draftWithConns.components[part.componentId];
+          if (part.kind === "table" && !next) {
+            return Object.entries(draftWithConns.components).some(
+              ([cid, c]) => c.type === "table" && Boolean(c.query) && !currentDoc.components[cid as ComponentId],
+            );
+          }
+          if (!next) return false;
+          if (next.type === "widget" && (next.kind === "stat" || next.kind === "progress")) {
+            const wasFrozen = prev?.type === "widget" && (prev.kind === "stat" || prev.kind === "progress") && (!prev.query || Boolean(prev.snapshotAt));
+            return Boolean(next.query) || (wasFrozen && !next.snapshotAt);
+          }
+          if (next.type === "code") {
+            const wasFrozen = prev?.type === "code" && (Boolean(prev.snapshotAt) || Object.keys(prev.sources ?? {}).length === 0);
+            return Object.keys(next.sources ?? {}).length > 0 || (wasFrozen && !next.snapshotAt);
+          }
+          return false;
+        });
+
+        if (attemptsUnprovenLive) {
+          bindPersonalSlotsForLocalApp(deps, i.appId, draftWithConns);
+          const allLiveSources: Record<string, { status: string; rows?: Record<string, unknown>[]; errorMessage?: string }> = {};
+          for (const pid of Object.keys(draftWithConns.pages) as PageId[]) {
+            const livePage = await deps.apps.runtime.page(
+              { appId: i.appId, pageId: pid, draftDoc: draftWithConns, fresh: true },
+              ctx.signal,
+            );
+            Object.assign(allLiveSources, livePage.sources);
+          }
+          const proof = verifyKeptPartsAgainstLiveSources(currentDoc, draftWithConns, allLiveSources);
+          if (!proof.allProven) {
+            return {
+              ok: false,
+              reason: "unproven_live",
+              proven: false,
+              error: `Could not prove it: ${proof.failedReasons.join("; ")}`,
+              failedParts: proof.checked.filter((c) => !c.proven),
+              howToFix:
+                "Wire a live read-only source whose answer matches what was shown in chat, or tell the user plainly \"could not prove it\". Nothing was saved.",
+            };
+          }
+          if (proof.newlyProvenIds.length > 0) {
+            const provenSet = new Set(proof.newlyProvenIds);
+            const cleanedDoc = structuredClone(draftWithConns);
+            for (const cid of proof.newlyProvenIds) {
+              const comp = cleanedDoc.components[cid];
+              if (comp?.type === "widget" && (comp.kind === "stat" || comp.kind === "progress") && comp.snapshotAt) {
+                delete comp.snapshotAt;
+              } else if (comp?.type === "code" && comp.snapshotAt) {
+                delete comp.snapshotAt;
+              }
+            }
+            if (cleanedDoc.keptFrom) {
+              const remaining = cleanedDoc.keptFrom.unprovenParts.filter((p) => !provenSet.has(p.componentId));
+              if (remaining.length > 0) {
+                cleanedDoc.keptFrom = { ...cleanedDoc.keptFrom, unprovenParts: remaining };
+              } else {
+                delete cleanedDoc.keptFrom;
+              }
+            }
+            const saved = deps.apps.store.saveDoc({
+              appId: i.appId,
+              doc: cleanedDoc,
+              by: "helm",
+              ...(i.words ? { words: i.words } : {}),
+            });
+            if (!saved.ok) {
+              return {
+                ok: false,
+                reason: saved.reason,
+                error: saved.message,
+                ...(saved.issues ? {
+                  issues: saved.issues.map((iss) => ({
+                    severity: iss.severity,
+                    code: iss.code,
+                    path: iss.path,
+                    message: iss.message,
+                    howToFix: fixHintForIssue(iss),
+                  })),
+                } : {}),
+              };
+            }
+            bindPersonalSlotsForLocalApp(deps, saved.summary.id, saved.doc);
+            const check = staticCheckApp(saved.doc, { requireConnections: true, requireCopy: true });
+            const blockers = check.issues.filter((iss) => iss.severity === "blocker");
+            const warnings = check.issues.filter((iss) => iss.severity === "warning");
+            return {
+              ok: true,
+              appId: saved.summary.id,
+              name: saved.doc.name,
+              revision: saved.doc.revision,
+              versionId: saved.version.id,
+              words: saved.version.words,
+              liveProof: {
+                proven: true,
+                verifiedParts: proof.checked.filter((c) => c.proven).map((c) => c.label),
+              },
+              ...(blockers.length ? { blockers: blockers.map((iss) => ({ code: iss.code, path: iss.path, message: iss.message, howToFix: fixHintForIssue(iss) })) } : {}),
+              ...(warnings.length ? { warnings: warnings.slice(0, 6).map((iss) => iss.message) } : {}),
+              nextStep: "Live proof passed. Run `helm_app_check` and `helm_app_look` to verify before replying.",
+            };
+          }
+        }
+      }
+
       const edited = deps.apps.store.edit({
         appId: i.appId,
         baseRevision,
@@ -1228,6 +1742,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         revision: edited.doc.revision,
         versionId: edited.version.id,
         words: edited.version.words,
+        ...(liveProofResult ? { liveProof: liveProofResult } : {}),
         ...(blockers.length ? { blockers: blockers.map((iss) => ({ code: iss.code, path: iss.path, message: iss.message, howToFix: fixHintForIssue(iss) })) } : {}),
         ...(warnings.length ? { warnings: warnings.slice(0, 6).map((iss) => iss.message) } : {}),
         nextStep: "Run `helm_app_check` and `helm_app_look` to verify before replying.",
@@ -1405,7 +1920,20 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
       const writes = [...writesSet];
       const targetName = i.name ?? doc.name;
-      const preview = { appId: doc.id, name: targetName, audience: i.audience, reads, writes };
+      const frozenWarning = formatFrozenShareWarning(doc);
+      const preview = {
+        appId: doc.id,
+        name: targetName,
+        audience: i.audience,
+        reads,
+        writes,
+        ...(frozenWarning
+          ? {
+              frozenPartsWarning: frozenWarning.sentence,
+              frozenPartChoices: ["Leave them out", "Make them live first", "Share them as they are"] as const,
+            }
+          : {}),
+      };
 
       // Guard 1: NEVER allow sharing in the same agent turn that built/edited/inspected untrusted record data!
       if (ctx.runId && appBuildTurns.has(ctx.runId)) {
@@ -1443,8 +1971,9 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           needsUserConfirmation: true,
           blocked: "requires_user_confirmation",
           preview,
-          message:
-            "Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).",
+          message: frozenWarning
+            ? `${frozenWarning.sentence} Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).`
+            : "Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).",
         };
       }
 
@@ -1460,16 +1989,26 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           taskId: ctx.taskId,
           runId: ctx.runId,
           title: `Share "${targetName}" with ${audienceWords}?`,
-          reason: `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Type "share" to confirm, or cancel to keep it private.`,
+          reason: frozenWarning
+            ? `${frozenWarning.sentence} Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Choose "Leave them out", "Make them live first", or "Share them as they are", or cancel to keep it private.`
+            : `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Type "share" to confirm, or cancel to keep it private.`,
           delivery: "secretRef",
           fields: [
-            {
-              name: "confirm",
-              label: 'Type "share" to confirm',
-              placeholder: "share",
-              secret: false,
-              required: true,
-            },
+            frozenWarning
+              ? {
+                  name: "confirm",
+                  label: 'Choose: "Leave them out", "Make them live first", or "Share them as they are"',
+                  placeholder: "Leave them out",
+                  secret: false,
+                  required: true,
+                }
+              : {
+                  name: "confirm",
+                  label: 'Type "share" to confirm',
+                  placeholder: "share",
+                  secret: false,
+                  required: true,
+                },
           ],
         },
         ctx.signal,
@@ -1484,7 +2023,30 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         };
       }
       const typed = answer.results.confirm?.kind === "value" ? answer.results.confirm.value.trim().toLowerCase() : "";
-      if (typed !== "share" && typed !== "yes") {
+      let frozenPartsChoice: "omit" | "include" = "omit";
+      if (frozenWarning) {
+        if (typed === "leave them out" || typed === "leave out" || typed === "omit") {
+          frozenPartsChoice = "omit";
+        } else if (typed === "make them live first" || typed === "make live first" || typed === "make live") {
+          return {
+            ok: false,
+            cancelled: true,
+            action: "make_live_first",
+            makeLivePrompt: buildMakeItLivePrompt(doc),
+            preview,
+            message: "Did not share. Let's make those saved parts live first.",
+          };
+        } else if (typed === "share them as they are" || typed === "as they are" || typed === "include") {
+          frozenPartsChoice = "include";
+        } else {
+          return {
+            ok: false,
+            cancelled: true,
+            preview,
+            message: 'Sharing was not confirmed. Choose "Leave them out", "Make them live first", or "Share them as they are".',
+          };
+        }
+      } else if (typed !== "share" && typed !== "yes") {
         return {
           ok: false,
           cancelled: true,
@@ -1498,6 +2060,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           {
             appId: i.appId,
             audience: i.audience,
+            frozenParts: frozenPartsChoice,
             ...(i.name ? { name: i.name } : {}),
             ...(i.about ? { about: i.about } : {}),
             ...(i.words ? { words: i.words } : {}),

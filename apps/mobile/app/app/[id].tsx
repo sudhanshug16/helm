@@ -5,7 +5,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
-  appActionId, resolveLink, resolvePageParams,
+  appActionId, appSnapshotParts, buildMakeItLivePrompt, resolveLink, resolvePageParams,
   type AppDoc, type AppId, type AppSummary, type AppVersionId, type AppsActionResult, type AppsPageResult,
   type ComponentId, type ConflictResolutionAnswer, type PageId, type QueryId, type StudioLink, type StudioRow,
 } from "@helm/protocol";
@@ -19,12 +19,13 @@ import {
 } from "../../src/components/apps/offline-cache";
 import { ShareAppSheet } from "../../src/components/apps/ShareAppSheet";
 import {
-  isRealUpdateWords, newActionRequestId, shortClockTime, timeAgo,
+  formatSnapshotStamp, isRealUpdateWords, newActionRequestId, shortClockTime, timeAgo,
   type ActionTrigger, type FootActionItem, type MobileAppHost, type NavEntry, type PageNavState, type RowId,
 } from "../../src/components/apps/types";
 import {
   Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, useUi,
 } from "../../src/components/ui";
+import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../src/lib/drafts";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
@@ -243,6 +244,7 @@ export default function AppInUseScreen() {
       }
 
       if (res.status === "uncertain") {
+        trigger.onError?.(res);
         setPendingAction({
           trigger,
           confirm: {
@@ -259,6 +261,7 @@ export default function AppInUseScreen() {
       }
 
       if (res.status === "error" || !res.ok) {
+        trigger.onError?.(res);
         if (res.fieldErrors && trigger.onFieldErrors) {
           trigger.onFieldErrors(res.fieldErrors);
           setPendingAction(undefined);
@@ -310,11 +313,13 @@ export default function AppInUseScreen() {
           row: trigger.row,
           params: entry?.params,
           confirmed,
+          ...(trigger.shownConnectionName ? { shownConnectionName: trigger.shownConnectionName } : {}),
         });
         handleActionOutcome(trigger, res, requestId);
       } catch (cause) {
         const msg = errorText(cause);
         if (confirmed) {
+          trigger.onError?.({ ok: false, status: "uncertain", requestId, message: msg });
           // Network or timeout AFTER confirming: never silently retry!
           setPendingAction({
             trigger,
@@ -328,6 +333,7 @@ export default function AppInUseScreen() {
             },
           });
         } else {
+          trigger.onError?.({ ok: false, status: "error", requestId, message: msg });
           setFeedback({ text: msg, error: true });
         }
       } finally {
@@ -425,6 +431,21 @@ export default function AppInUseScreen() {
   /* Host passed to every part renderer                                     */
   /* ---------------------------------------------------------------------- */
 
+  const appCompany = useMemo(
+    () =>
+      resolveAppDraftCompany({
+        appId,
+        origin: summary?.origin,
+        isCompanyApp: Boolean(summary?.origin),
+        connections: pageData?.connections,
+      }),
+    [appId, pageData?.connections, summary?.origin],
+  );
+
+  useEffect(() => {
+    if (appCompany) tagAppDraftsCompany(appId, appCompany);
+  }, [appCompany, appId]);
+
   const host = useMemo<MobileAppHost | undefined>(() => {
     if (!activeDoc || !entry) return undefined;
     const currentPageData = pageData && pageData.pageId === entry.pageId ? pageData : undefined;
@@ -437,6 +458,7 @@ export default function AppInUseScreen() {
       appId,
       doc: activeDoc,
       isCompanyApp: Boolean(summary?.origin),
+      ...(appCompany ? { company: appCompany } : {}),
       pageData: currentPageData,
       loading,
       offline: !online || Boolean(currentPageData?.offline),
@@ -502,12 +524,14 @@ export default function AppInUseScreen() {
       refresh: () => setReloadTick((n) => n + 1),
       reset: () => updateState((state) => ({ ...state, inputs: {}, pages: {} })),
       retrySource: () => setReloadTick((n) => n + 1),
-      fixWithHelm: ({ componentId, label, detail }) => {
+      fixWithHelm: ({ componentId, label, detail, prompt }) => {
         setChangeFocus({ componentId, label });
         setChangePrompt(
-          detail
-            ? `Please fix the "${label ?? "broken"}" part on this page. It showed: ${detail}`
-            : `Please fix the "${label ?? "broken"}" part on this page.`,
+          prompt
+            ? prompt
+            : detail
+              ? `Please fix the "${label ?? "broken"}" part on this page. It showed: ${detail}`
+              : `Please fix the "${label ?? "broken"}" part on this page.`,
         );
         setChangeOpen(true);
       },
@@ -516,7 +540,17 @@ export default function AppInUseScreen() {
         void pod
           .appsApi()
           .flagIssue({ appId, title, detail, sourceId, componentId })
-          .then(() => setFeedback({ text: "Sent to the app's owner." }))
+          .then((res) => {
+            const st = res.hubStatus ?? (res.queuedForHub ? "sent" : "no_hub");
+            setFeedback({
+              text:
+                st === "sent"
+                  ? "Sent to the app's owner."
+                  : st === "waiting"
+                    ? "Saved — will send to the owner when your company Hub is back."
+                    : "Saved on this computer. Connect to a company Hub to reach the owner.",
+            });
+          })
           .catch((cause: unknown) => setFeedback({ text: errorText(cause), error: true }));
       },
       bindSlot: async (slot, connectionId) => {
@@ -525,19 +559,28 @@ export default function AppInUseScreen() {
       },
       loadRecordHistory: async (input) => (await pod.appsApi().recordHistory(input)).items,
       loadRecordComments: async (input) => (await pod.appsApi().recordComments(input)).items,
-      postRecordComment: async ({ componentId, recordId, text }) => {
+      postRecordComment: async ({ componentId, recordId, text, shownConnectionName }) => {
         const actionKey = appActionId({ kind: "recordComment", componentId });
         if (!actionKey) {
           return { ok: false, status: "error", requestId: newActionRequestId(), message: "This comment box isn't wired up anymore." };
         }
-        return pod.appsApi().action({
-          appId,
-          componentId,
-          actionKey,
-          requestId: newActionRequestId(),
-          args: { recordId, text },
-          params: entry?.params,
-          confirmed: true,
+        return new Promise<AppsActionResult>((resolve) => {
+          let settled = false;
+          const finish = (res: AppsActionResult) => {
+            if (settled) return;
+            settled = true;
+            resolve(res);
+          };
+          runAction({
+            actionKey,
+            label: "Add comment",
+            componentId,
+            args: { recordId, text },
+            ...(shownConnectionName ? { shownConnectionName } : {}),
+            onDone: finish,
+            onError: finish,
+            onCancel: () => finish({ ok: false, status: "error", requestId: newActionRequestId(), message: "" }),
+          });
         });
       },
       lookupRecords: async ({ connection: conn, resource }) => {
@@ -552,7 +595,7 @@ export default function AppInUseScreen() {
       },
     };
   }, [
-    activeDoc, appId, appSavedAt, entry, loading, online, openAutoRecordPage, pageData, pageSavedAt,
+    activeDoc, appCompany, appId, appSavedAt, entry, loading, online, openAutoRecordPage, pageData, pageSavedAt,
     pod, router, runAction, selection, summary?.origin, updateState,
   ]);
 
@@ -635,14 +678,31 @@ export default function AppInUseScreen() {
     || entry?.auto
     || (page && Object.values(page.params ?? {}).some((p) => p.required !== false)),
   );
+  const { wholeAppSnapshotAt, hasMixedSnapshotParts } = useMemo(() => {
+    if (!activeDoc) return { wholeAppSnapshotAt: undefined, hasMixedSnapshotParts: false };
+    const snaps = appSnapshotParts(activeDoc);
+    if (snaps.length === 0) return { wholeAppSnapshotAt: undefined, hasMixedSnapshotParts: false };
+    const hasLive = Object.keys(activeDoc.queries).length > 0;
+    return {
+      wholeAppSnapshotAt: hasLive ? undefined : snaps[0]!.snapshotAt,
+      hasMixedSnapshotParts: hasLive,
+    };
+  }, [activeDoc]);
+
   const isOffline = !online || Boolean(pageData?.offline);
   const lastUpdatedIso = pageData?.fetchedAt ?? pageSavedAt ?? appSavedAt;
   const appTitle = summary?.name ?? doc?.name ?? "App";
-  const headerSubtitle = page && navigablePages.length > 1
-    ? `${page.name}${lastUpdatedIso ? ` · ${timeAgo(lastUpdatedIso)}` : ""}`
-    : lastUpdatedIso
-      ? `Updated ${timeAgo(lastUpdatedIso)}`
-      : undefined;
+  const headerSubtitle = wholeAppSnapshotAt
+    ? formatSnapshotStamp(wholeAppSnapshotAt)
+    : page && navigablePages.length > 1
+      ? `${page.name}${lastUpdatedIso ? ` · ${timeAgo(lastUpdatedIso)}` : ""}`
+      : lastUpdatedIso
+        ? `Updated ${timeAgo(lastUpdatedIso)}`
+        : undefined;
+  const renderHost = useMemo(
+    () => (host ? { ...host, shellShowsSnapshotBanner: Boolean(wholeAppSnapshotAt) } : undefined),
+    [host, wholeAppSnapshotAt],
+  );
 
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
@@ -708,16 +768,30 @@ export default function AppInUseScreen() {
         )}
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
-          <Button
-            size="sm"
-            tone="ghost"
-            label="↻"
-            accessibilityLabel="Refresh"
-            loading={loading || refreshing}
-            disabled={isOffline}
-            onPress={() => void refreshAll()}
-            style={{ paddingHorizontal: 6, minWidth: 32 }}
-          />
+          {activeDoc && (wholeAppSnapshotAt || hasMixedSnapshotParts) ? (
+            <Button
+              size="sm"
+              label="Make it live"
+              disabled={isOffline}
+              onPress={() => {
+                setChangeFocus(undefined);
+                setChangePrompt(buildMakeItLivePrompt(activeDoc));
+                setChangeOpen(true);
+              }}
+            />
+          ) : null}
+          {!wholeAppSnapshotAt ? (
+            <Button
+              size="sm"
+              tone="ghost"
+              label="↻"
+              accessibilityLabel="Refresh"
+              loading={loading || refreshing}
+              disabled={isOffline}
+              onPress={() => void refreshAll()}
+              style={{ paddingHorizontal: 6, minWidth: 32 }}
+            />
+          ) : null}
           {doc ? (
             <Button
               size="sm"
@@ -855,7 +929,7 @@ export default function AppInUseScreen() {
           ) : null}
 
           {/* Main page content */}
-          {host ? <AppPageRenderer host={host} /> : null}
+          {renderHost ? <AppPageRenderer host={renderHost} /> : null}
         </ScrollView>
 
         {/* Record actions pinned at the foot of the phone screen for thumb reach */}
@@ -941,12 +1015,16 @@ export default function AppInUseScreen() {
       <ConfirmActionSheet
         pending={pendingAction?.confirm}
         busy={acting}
-        onCancel={() => setPendingAction(undefined)}
+        onCancel={() => {
+          pendingAction?.trigger.onCancel?.();
+          setPendingAction(undefined);
+        }}
         onConfirm={() => {
           if (!pendingAction) return;
           void invokeAction(pendingAction.trigger, pendingAction.confirm.requestId, true);
         }}
         onCheckResult={() => {
+          pendingAction?.trigger.onCancel?.();
           setPendingAction(undefined);
           setReloadTick((n) => n + 1);
         }}
@@ -997,6 +1075,12 @@ export default function AppInUseScreen() {
           origin={summary.origin}
           offline={isOffline}
           onShare={(input) => pod.appsApi().share({ appId, ...input })}
+          onMakeLiveFirst={() => {
+            setShareOpen(false);
+            setChangeFocus(undefined);
+            setChangePrompt(buildMakeItLivePrompt(doc));
+            setChangeOpen(true);
+          }}
           onClose={() => setShareOpen(false)}
         />
       ) : null}

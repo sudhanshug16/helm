@@ -10,6 +10,7 @@ import { selectLiveRun } from "../components/ActiveRunBar";
 import { AgentForm } from "../components/AgentForm";
 import { BrowseChat } from "../components/BrowseChat";
 import { ChatSurface, ChatWelcome, composerDraftKey, useThreadRead, type StarterPrompt } from "../components/chat";
+import { ConnectAiCard, useAiReadiness } from "../components/ConnectAiCard";
 import { countLiveSessionItems, LiveSessionRail } from "../components/LiveSessionRail";
 import { mattersForProject, ProjectContextPanel, useProjectMatters } from "../components/ProjectContextPanel";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
@@ -26,7 +27,7 @@ import {
   bulkSummary, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
 import { useIsDeveloperMode } from "../lib/dev-mode";
-import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
+import { CHAT_SEARCH_DRAFT, clearDraft, getDraft, sendIdFor, useDraft } from "../lib/drafts";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, latestRun, shortTime, taskStatuses } from "../lib/presentation";
 import { computerName } from "../lib/pod-config";
@@ -191,6 +192,13 @@ export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "Review my open tasks", prompt: "Review my open tasks and suggest what to tackle next.", icon: ListTodo },
 ];
 
+/** Starter chips for a brand-new install with no chats or tasks yet. */
+export const firstRunStarterPrompts: readonly StarterPrompt[] = [
+  { label: "Plan my week", prompt: "Help me plan my week and pick the top priorities.", icon: Sparkles },
+  { label: "Set a daily reminder", prompt: "Remind me every weekday at 9am to review my priorities.", icon: Bell },
+  { label: "Build a quick tracker", prompt: "Build a simple tracker app for my current projects.", icon: Boxes },
+];
+
 /** Starter chips for a Project Context Chat with no messages yet. */
 export const projectStarterPrompts: readonly StarterPrompt[] = [
   { label: "Summarize project context", prompt: "Summarize what you know about this project and its active priorities.", icon: Brain },
@@ -240,6 +248,12 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   })));
   const developerMode = useIsDeveloperMode();
   const [seed, setSeed] = useState<ComposerSeed>();
+  const [pendingSetupSend, setPendingSetupSend] = useState<{
+    raw: string; content: string; attachments?: Attachment[]; messageId: MessageId; runOn?: RunOn;
+  } | null>(null);
+  const { readiness: aiReadiness } = useAiReadiness(Boolean(draft || !thread));
+  const noAiReady = Boolean((draft || !thread) && aiReadiness && !aiReadiness.ready);
+  const hasExistingWork = useHelmStore((s) => s.tasks.length > 0 || s.threads.some((t) => t.kind !== "system_internal"));
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   // Helm's own run only: the Composer steers it. T3 Code work keeps going on its own.
   const liveRun = useHelmStore((state) => (thread ? selectLiveRun(thread.id)(state) : undefined));
@@ -277,17 +291,37 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
   };
+  const draftKey = composerDraftKey(thread?.id, thread?.id ?? (draft ? "draft" : role?.id));
+  const sendAfterSetup = useCallback(async () => {
+    const queued = pendingSetupSend;
+    const typed = draftKey ? getDraft(draftKey)?.trim() : undefined;
+    if (!queued && !typed) return;
+    setPendingSetupSend(null);
+    if (draftKey) clearDraft(draftKey);
+    const raw = queued?.raw ?? typed!;
+    const content = queued?.content ?? typed!;
+    const attachments = queued?.attachments;
+    const msgId = queued?.messageId ?? sendIdFor(draftKey, "message", [content, attachments ?? [], false]);
+    if (draft && onStartDraft) {
+      await onStartDraft(raw, content, attachments, msgId, queued?.runOn);
+    } else if (!thread) {
+      await startChat(content, attachments, msgId);
+    }
+  }, [pendingSetupSend, draftKey, draft, onStartDraft, thread, startChat]);
   // A new chat is there before the agent is known, and looks the same after.
-  const welcome = (role || draft) && (project
-    ? <ChatWelcome slug={role?.slug} title={project.name}
-      prompts={thread?.status === "archived" ? undefined : projectStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}>
-      {project.description || "Ask anything about this project, remember key details, or spin off tracked tasks."}
-    </ChatWelcome>
-    : <ChatWelcome slug={role?.slug} title="How can I help?"
-      prompts={thread?.status === "archived" ? undefined : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
-      footer={!thread && !draft && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New chat</button>}>
-      Ask a question, pick up a project or start something new.
-    </ChatWelcome>);
+  const starterChips = hasExistingWork ? agentStarterPrompts : firstRunStarterPrompts;
+  const welcome = (role || draft) && (noAiReady
+    ? <ConnectAiCard mode="setup" role={role} pendingMessage={pendingSetupSend?.raw} onReady={sendAfterSetup} />
+    : project
+      ? <ChatWelcome slug={role?.slug} title={project.name}
+        prompts={thread?.status === "archived" ? undefined : projectStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}>
+        {project.description || "Ask anything about this project, remember key details, or spin off tracked tasks."}
+      </ChatWelcome>
+      : <ChatWelcome slug={role?.slug} title="How can I help?"
+        prompts={thread?.status === "archived" ? undefined : starterChips} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
+        footer={!thread && !draft && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New chat</button>}>
+        Ask a question, pick up a project or start something new.
+      </ChatWelcome>);
   const taskPanelNode = showTaskPanel && taskId && onToggleTask ? (
     <TaskTopPanel
       key={taskId}
@@ -313,8 +347,14 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     placeholder={archived ? "This chat is archived" : "Message Helm…"}
     composerKey={thread?.id ?? (draft ? "draft" : role?.id)}
     composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
-    send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
-      : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId, opts.runOn) : startChat(content, opts.attachments, opts.messageId)} />
+    send={(content, opts) => {
+      if (!thread && noAiReady) {
+        setPendingSetupSend({ raw: opts.raw, content, attachments: opts.attachments, messageId: opts.messageId, runOn: opts.runOn });
+        return Promise.resolve(false);
+      }
+      return thread ? sendChatMessage(call, thread.id, content, opts)
+        : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId, opts.runOn) : startChat(content, opts.attachments, opts.messageId);
+    }} />
     : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;

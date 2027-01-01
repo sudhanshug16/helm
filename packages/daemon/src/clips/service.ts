@@ -319,7 +319,7 @@ export class ClipsService {
         hasThumbnail: Boolean(files.get("thumb")?.bytes),
       });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOSPC") throw new ClipUploadError(507, "This pod's disk is full.");
+      if ((error as NodeJS.ErrnoException)?.code === "ENOSPC") throw new ClipUploadError(507, "This computer's disk is full. Free up some space and try again.");
       throw error;
     } finally {
       for (const file of files.values()) await file.handle.close().catch(() => {});
