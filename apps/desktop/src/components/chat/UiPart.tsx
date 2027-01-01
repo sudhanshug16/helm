@@ -190,22 +190,15 @@ export function UiActionConfirmModal({
           </p>
         </div>
 
-        <dl className="flex flex-col gap-2 rounded-lg border border-line bg-surface px-3.5 py-3 text-sm">
-          <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-2">
-            <dt className="text-xs text-fg-3">Action</dt>
-            <dd className="font-medium text-fg [overflow-wrap:anywhere]">{summary.action}</dd>
-          </div>
-          <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-2">
-            <dt className="text-xs text-fg-3">Will call</dt>
-            <dd className="font-mono text-xs text-fg [overflow-wrap:anywhere]">{targetLabel}</dd>
-          </div>
+        <div className="flex flex-col gap-2 rounded-lg border border-line bg-surface px-3.5 py-3 text-sm">
+          <p className="font-medium text-fg [overflow-wrap:anywhere]">{summary.action}</p>
           {summary.description && (
-            <div className="grid grid-cols-[96px_minmax(0,1fr)] gap-2">
-              <dt className="text-xs text-fg-3">Details</dt>
-              <dd className="text-xs text-fg-2 [overflow-wrap:anywhere]">{summary.description}</dd>
-            </div>
+            <p className="text-xs text-fg-2 [overflow-wrap:anywhere]">{summary.description}</p>
           )}
-        </dl>
+          <p className="border-t border-line pt-2 font-mono text-[11px] text-fg-3 [overflow-wrap:anywhere]">
+            {targetLabel}
+          </p>
+        </div>
 
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-medium text-fg-3">Values to send</span>

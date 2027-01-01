@@ -226,6 +226,7 @@ export function TablePart({
         void ctx.runAction({
           actionKey,
           label: btn.action.label,
+          targetLabel: label,
           anchor: `row:${componentId}:${rowKey}`,
           componentId,
           actionDef: btn.action,
@@ -279,6 +280,7 @@ export function TablePart({
         .runAction({
           actionKey: batchActionKey,
           label: batchAction.label,
+          targetLabel: named,
           anchor: `batch:${componentId}`,
           componentId,
           actionDef: {
@@ -687,7 +689,7 @@ export function TablePart({
                                         type="button"
                                         data-row-button={appActionId({ kind: "rowButton", button: btn }) ?? btn.label}
                                         className={cx(
-                                          "btn h-6 px-2 text-xs",
+                                          "btn h-7 px-2.5 text-xs",
                                           btn.tone === "danger"
                                             ? "btn-danger"
                                             : "text-fg-2 hover:text-fg",
@@ -703,7 +705,7 @@ export function TablePart({
                                   {rowLink && (
                                     <button
                                       type="button"
-                                      className="icon-btn size-6 text-fg-3 group-hover:text-fg"
+                                      className="icon-btn size-7 text-fg-3 group-hover:text-fg"
                                       aria-label={`Open ${rowLabel}`}
                                       onClick={(e) => {
                                         e.stopPropagation();

@@ -59,11 +59,11 @@ export function NewsAndConflicts({
         >
           <Sparkles size={13} className="shrink-0 text-info" />
           <span className="min-w-0 flex-1 leading-relaxed">{news.words}</span>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={onSeeNews}
-              className="rounded-md px-2 py-0.5 font-medium text-fg hover:bg-hover"
+              className="inline-flex h-7 items-center rounded-md px-2 font-medium text-fg hover:bg-hover"
             >
               See
             </button>
@@ -72,7 +72,7 @@ export function NewsAndConflicts({
               type="button"
               disabled={busyKey === "rollback"}
               onClick={() => void run("rollback", onGoBackBeforeUpdate)}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium text-fg hover:bg-hover disabled:opacity-50"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 font-medium text-fg hover:bg-hover disabled:opacity-50"
             >
               {busyKey === "rollback" && <Spinner size={11} />}
               Go back
@@ -82,7 +82,7 @@ export function NewsAndConflicts({
               aria-label="Dismiss update note"
               disabled={busyKey === "dismiss"}
               onClick={() => void run("dismiss", onDismissNews)}
-              className="icon-btn size-6"
+              className="icon-btn size-7"
             >
               <X size={12} />
             </button>

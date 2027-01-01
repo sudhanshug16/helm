@@ -263,6 +263,8 @@ export interface AppPageContext {
   runAction(opts: {
     actionKey: string;
     label: string;
+    /** Human-readable name of the target record(s) for confirmation sheets. */
+    targetLabel?: string;
     anchor: string;
     componentId?: ComponentId;
     actionId?: ActionId;

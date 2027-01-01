@@ -213,6 +213,7 @@ export function AppShell({
   const [deleting, setDeleting] = useState(false);
   const [previewVersion, setPreviewVersion] = useState<{ version: AppVersionSummaryDto; doc: AppDoc }>();
   const [bannerMessage, setBannerMessage] = useState<string>();
+  const [inRecordDetail, setInRecordDetail] = useState(false);
 
   const mountedRef = useRef(true);
   const onChangedRef = useRef(onChanged);
@@ -494,7 +495,7 @@ export function AppShell({
             doc={doc}
             userRole={shareMeta.role}
             companyName={shareMeta.companyName}
-            loadPreview={() => api.sharePreview({ appId: doc.id }).then((r) => r.preview)}
+            loadPreview={api.sharePreview ? () => api.sharePreview({ appId: doc.id }).then((r) => r.preview) : undefined}
             onClose={() => setShareOpen(false)}
             onShare={async (input) => {
               const res = await api.share({ appId: doc.id, ...input });
@@ -741,7 +742,7 @@ export function AppShell({
               </div>
             )}
 
-            {!previewVersion && (
+            {!previewVersion && !inRecordDetail && (
               <NewsAndConflicts
                 news={summary.news}
                 origin={summary.origin}
@@ -799,6 +800,7 @@ export function AppShell({
               onTellOwner={(detail, cid) => void handleTellOwner(detail, cid)}
               onOpenConnections={() => useHelmStore.getState().openSettings("integrations")}
               onOpenOtherApp={onOpenOtherApp}
+              onRecordDetailChange={setInRecordDetail}
             />
           </div>
         </main>
@@ -839,7 +841,7 @@ export function AppShell({
           doc={doc}
           userRole={shareMeta.role}
           companyName={shareMeta.companyName}
-          loadPreview={() => api.sharePreview({ appId: doc.id }).then((r) => r.preview)}
+          loadPreview={api.sharePreview ? () => api.sharePreview({ appId: doc.id }).then((r) => r.preview) : undefined}
           onClose={() => setShareOpen(false)}
           onFixIssues={() => setMode("change")}
           onShare={async (input) => {

@@ -70,6 +70,7 @@ export interface AppPageCanvasProps {
   onTellOwner?(detail: string, componentId?: ComponentId): void;
   onOpenConnections?(slot?: string): void;
   onOpenOtherApp?(target: { appId?: string; hubAppId?: string; pageId?: PageId }): void;
+  onRecordDetailChange?(inDetail: boolean): void;
 }
 
 /** Inline `+` popover between parts: short list of common parts + search. */
@@ -100,39 +101,45 @@ function InlineInserter({ index, onInsert }: { index: number; onInsert(type: Stu
     <div
       ref={ref}
       onClick={(e) => e.stopPropagation()}
-      className="group/ins relative flex h-5 items-center justify-center"
+      className={cx(
+        "group/ins relative z-10 flex items-center justify-center transition-all",
+        open ? "my-1 h-7" : "h-0",
+      )}
       data-inline-inserter={index}
     >
-      <div
-        className={cx(
-          "h-px flex-1 transition-colors",
-          open ? "bg-info/40" : "bg-transparent group-hover/ins:bg-line-2",
-        )}
-      />
-      <button
-        type="button"
-        aria-label={`Add part at position ${index + 1}`}
-        aria-expanded={open}
-        onClick={() => {
-          setOpen((v) => !v);
-          setQuery("");
-        }}
-        className={cx(
-          "inline-flex h-6 items-center gap-1 rounded-full border px-2 text-2xs font-medium transition-all",
-          open
-            ? "border-info/50 bg-info-soft text-fg"
-            : "border-line bg-surface text-fg-3 opacity-70 hover:border-line-2 hover:text-fg group-hover/ins:opacity-100",
-        )}
-      >
-        <Plus size={11} />
-        <span className="hidden group-hover/ins:inline sm:inline">Add</span>
-      </button>
-      <div
-        className={cx(
-          "h-px flex-1 transition-colors",
-          open ? "bg-info/40" : "bg-transparent group-hover/ins:bg-line-2",
-        )}
-      />
+      {/* Hover hit band sitting cleanly inside the existing page gap (adds zero height) */}
+      <div className="absolute -inset-y-2.5 inset-x-0 flex items-center justify-center">
+        <div
+          className={cx(
+            "h-px flex-1 transition-colors",
+            open ? "bg-info/45" : "bg-transparent group-hover/ins:bg-line-2 group-focus-within/ins:bg-line-2",
+          )}
+        />
+        <button
+          type="button"
+          aria-label={`Add part at position ${index + 1}`}
+          aria-expanded={open}
+          onClick={() => {
+            setOpen((v) => !v);
+            setQuery("");
+          }}
+          className={cx(
+            "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-2xs font-medium transition-all",
+            open
+              ? "border-info/50 bg-info-soft text-fg opacity-100"
+              : "border-line-2 bg-raised text-fg-2 opacity-0 shadow-card hover:text-fg focus-visible:opacity-100 group-hover/ins:opacity-100 group-focus-within/ins:opacity-100",
+          )}
+        >
+          <Plus size={12} />
+          <span>Add</span>
+        </button>
+        <div
+          className={cx(
+            "h-px flex-1 transition-colors",
+            open ? "bg-info/45" : "bg-transparent group-hover/ins:bg-line-2 group-focus-within/ins:bg-line-2",
+          )}
+        />
+      </div>
 
       {open && (
         <div
@@ -209,6 +216,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     onAskHelmFix,
     onOpenConnections,
     onOpenOtherApp,
+    onRecordDetailChange,
   } = props;
 
   const page = doc.pages[pageId];
@@ -351,16 +359,18 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
       >
         <div
           className={cx(
-            "mb-1.5 flex items-center gap-1.5 px-1 transition-opacity",
-            selected ? "opacity-100" : "opacity-0 group-hover/part:opacity-100 focus-within:opacity-100",
+            "pointer-events-none absolute -top-3.5 right-2 z-20 flex items-center gap-1 rounded-lg border border-line-2 bg-raised/95 px-1.5 py-0.5 shadow-card backdrop-blur-sm transition-opacity",
+            selected
+              ? "pointer-events-auto opacity-100"
+              : "opacity-0 group-hover/part:pointer-events-auto group-hover/part:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100",
           )}
           onClick={(e) => e.stopPropagation()}
         >
-          <span className="rounded-md bg-info-soft px-2 py-0.5 text-2xs font-medium text-fg">
+          <span className="px-1 text-2xs font-medium text-fg-2">
             {partKindLabel(component)}
             {partLabel(component) !== partKindLabel(component) ? ` · ${partLabel(component)}` : ""}
           </span>
-          <div className="ml-auto flex items-center gap-0.5">
+          <div className="flex items-center gap-0.5">
             {onMovePart && (
               <>
                 <button
@@ -368,7 +378,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                   aria-label="Move up"
                   disabled={topIndex === 0}
                   onClick={() => onMovePart(componentId, "up")}
-                  className="icon-btn size-6 disabled:opacity-30"
+                  className="icon-btn size-7 disabled:opacity-30"
                 >
                   <ArrowUp size={12} />
                 </button>
@@ -377,7 +387,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                   aria-label="Move down"
                   disabled={topIndex >= 0 && topIndex === topIds.length - 1}
                   onClick={() => onMovePart(componentId, "down")}
-                  className="icon-btn size-6 disabled:opacity-30"
+                  className="icon-btn size-7 disabled:opacity-30"
                 >
                   <ArrowDown size={12} />
                 </button>
@@ -388,7 +398,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                 type="button"
                 aria-label="Duplicate part"
                 onClick={() => onDuplicatePart(componentId)}
-                className="icon-btn size-6"
+                className="icon-btn size-7"
               >
                 <Copy size={12} />
               </button>
@@ -398,7 +408,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                 type="button"
                 aria-label="Remove part"
                 onClick={() => onRemovePart(componentId)}
-                className="icon-btn size-6 hover:text-bad"
+                className="icon-btn size-7 hover:text-bad"
               >
                 <Trash2 size={12} />
               </button>
@@ -411,7 +421,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
 
     if (isTopLevel && onInsertPart) {
       return (
-        <div key={componentId} className="flex flex-col gap-1.5">
+        <div key={componentId} className="relative flex flex-col">
           <InlineInserter index={topIndex} onInsert={(type, idx) => onInsertPart(type, idx)} />
           {partEl}
         </div>
@@ -462,6 +472,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
           ) : undefined
         }
         onNavigate={(entry) => {
+          onRecordDetailChange?.(entry.kind === "auto" || Object.keys(entry.params ?? {}).length > 0);
           if (entry.kind === "page" && onNavigate) {
             const constParams: Record<string, { const: string | number | boolean }> = {};
             for (const [k, v] of Object.entries(entry.params ?? {})) {

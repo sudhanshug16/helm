@@ -908,12 +908,13 @@ async function runAppActionInner(
     ...(safeResult !== undefined ? { result: safeResult } : {}),
   });
 
-  // Invalidate kept answers so refreshed views reflect the write.
+  // Invalidate kept answers (and any auto-generated record pages) so refreshed views show the new state at once.
   if (Array.isArray(spec.after?.refresh)) {
     deps.answerCache.invalidateApp(doc.id, spec.after.refresh);
   } else if (spec.after?.refresh !== false) {
     deps.answerCache.invalidateApp(doc.id);
   }
+  deps.answerCache.invalidateAutoPages();
 
   return {
     ok: true,

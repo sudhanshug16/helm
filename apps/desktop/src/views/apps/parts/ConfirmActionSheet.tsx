@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { AlertTriangle, FlaskConical, RefreshCw, ShieldCheck, X } from "lucide-react";
-import type { AppsActionResult } from "@helm/protocol";
+import { detectMoneyField, formatDisplayNumber, type AppsActionResult } from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
 import { plainIdentifier } from "./format";
 
@@ -21,6 +21,10 @@ export interface PendingConfirmation {
   title: string;
   message?: string;
   confirmLabel: string;
+  /** Human label of the action (e.g. "Mark ready") rather than the raw tool slug. */
+  actionLabel?: string;
+  /** Human label of the target record (e.g. "LD-100001 · 117 Maple Ave") rather than raw `order_id: 1`. */
+  targetLabel?: string;
   tone: "neutral" | "accent" | "danger";
   summary: NonNullable<AppsActionResult["summary"]>;
   dryRun?: boolean;
@@ -31,15 +35,21 @@ export interface PendingConfirmation {
   triggerEl?: HTMLElement | null;
 }
 
-function formatSummaryArgValue(value: unknown): string {
+function formatSummaryArgValue(key: string, value: unknown): string {
   if (value === null || value === undefined) return "—";
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (typeof value === "number") return value.toLocaleString("en-US");
+  if (typeof value === "number") {
+    const money = detectMoneyField(key);
+    if (money.isMoney) {
+      return formatDisplayNumber(value, { fractionDigits: 2, ...(money.currency ? { currency: money.currency } : {}), ...(money.isCents ? { isCents: true } : {}) });
+    }
+    return value.toLocaleString("en-US");
+  }
   if (typeof value === "string") return value.length > 180 ? `${value.slice(0, 177)}…` : value;
   if (Array.isArray(value)) {
     if (value.length === 0) return "None";
-    if (value.length <= 5) return value.map((v) => formatSummaryArgValue(v)).join(", ");
-    return `${value.slice(0, 4).map((v) => formatSummaryArgValue(v)).join(", ")} (+${value.length - 4} more)`;
+    if (value.length <= 5) return value.map((v) => formatSummaryArgValue("", v)).join(", ");
+    return `${value.slice(0, 4).map((v) => formatSummaryArgValue("", v)).join(", ")} (+${value.length - 4} more)`;
   }
   try {
     const json = JSON.stringify(value);
@@ -168,20 +178,32 @@ export function ConfirmActionSheet({
             </div>
 
             <p className="mb-2.5 text-xs leading-relaxed text-fg">
-              <strong className="font-medium">{plainIdentifier(pending.summary.tool)}</strong> via{" "}
+              <strong className="font-medium">{pending.actionLabel || pending.confirmLabel || plainIdentifier(pending.summary.tool)}</strong> via{" "}
               <strong className="font-medium">{pending.summary.connection}</strong>
             </p>
 
-            {argEntries.length > 0 && (
+            {(pending.targetLabel || argEntries.length > 0) && (
               <dl className="grid grid-cols-[minmax(88px,120px)_minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
-                {argEntries.map(([key, value]) => (
-                  <div key={key} className="contents">
-                    <dt className="truncate text-fg-3" title={key}>
-                      {plainIdentifier(key)}
-                    </dt>
-                    <dd className="min-w-0 break-words text-fg selectable">{formatSummaryArgValue(value)}</dd>
+                {pending.targetLabel && (
+                  <div className="contents">
+                    <dt className="truncate text-fg-3">Record</dt>
+                    <dd className="min-w-0 break-words font-medium text-fg selectable">{pending.targetLabel}</dd>
                   </div>
-                ))}
+                )}
+                {argEntries
+                  .filter(([key]) => !(pending.targetLabel && /^(id|record_id|order_id|item_id|customer_id)$/.test(key.toLowerCase())))
+                  .map(([key, value]) => {
+                    const money = detectMoneyField(key);
+                    const displayKey = money.isCents ? plainIdentifier(key.replace(/_?cents$/i, "")) : plainIdentifier(key);
+                    return (
+                      <div key={key} className="contents">
+                        <dt className="truncate text-fg-3" title={key}>
+                          {displayKey}
+                        </dt>
+                        <dd className="min-w-0 break-words text-fg selectable">{formatSummaryArgValue(key, value)}</dd>
+                      </div>
+                    );
+                  })}
               </dl>
             )}
 

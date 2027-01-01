@@ -792,6 +792,8 @@ export function AppPageView(props: AppPageViewProps) {
               title: confirmTitle,
               ...(confirmMessage ? { message: confirmMessage } : {}),
               confirmLabel,
+              actionLabel: opts.label,
+              ...(opts.targetLabel ? { targetLabel: opts.targetLabel } : {}),
               tone: opts.confirmHint?.tone ?? opts.actionDef?.tone ?? "accent",
               summary,
               dryRun: mode === "changing",
@@ -978,6 +980,16 @@ export function AppPageView(props: AppPageViewProps) {
           body = <MediaPart ctx={ctx} componentId={componentId} component={component} />;
           break;
         case "widget":
+          // Kept apps: omit the top heading when it duplicates the app name already shown in the bar.
+          if (
+            mode === "use" &&
+            index === 0 &&
+            component.kind === "heading" &&
+            !component.query &&
+            component.text.trim().toLowerCase() === rootDoc.name.trim().toLowerCase()
+          ) {
+            return null;
+          }
           body = <WidgetPart ctx={ctx} componentId={componentId} component={component} />;
           break;
         case "custom":
@@ -1207,6 +1219,32 @@ export function AppPageView(props: AppPageViewProps) {
           >
             Try again
           </button>
+        </div>
+      )}
+
+      {/* Embedded drill-in breadcrumb bar when viewing a record detail inside a parent shell */}
+      {hideHeader && stack.length > 1 && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 border-b border-line pb-2.5" data-embedded-back-bar>
+          <button
+            type="button"
+            className="btn btn-ghost -ml-1.5 h-7 shrink-0 gap-1 px-2 text-xs text-fg-2"
+            aria-label={`Back to ${backLabel}`}
+            onClick={goBack}
+          >
+            <ChevronLeft size={14} aria-hidden />
+            <span>Back to {backLabel}</span>
+          </button>
+          {currentEntry.kind === "auto" && api && (
+            <button
+              type="button"
+              className="btn ml-auto h-7 px-2.5 text-xs"
+              disabled={promoting}
+              onClick={() => void handlePromoteAutoPage()}
+            >
+              {promoting ? <Spinner size={12} /> : <Pencil size={12} aria-hidden />}
+              Change this page
+            </button>
+          )}
         </div>
       )}
 

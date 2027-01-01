@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Check, Copy, FileText } from "lucide-react";
 import {
   appActionId,
+  detectMoneyField,
   isActionVisibleForRow,
   readField,
   renderConfirmText,
@@ -49,9 +50,16 @@ export function DetailPart({
   const actions = detail.actions ?? [];
   const actionError = ctx.getAnchorError(`detail:${componentId}`);
 
+  // Show first badge field right beside the record name so status is scannable at a glance (and omit it from the grid below so it never appears twice).
+  const statusField = detail.fields.find((f) => f.format === "badge");
+  const statusValue = statusField && record ? readField(record, statusField.field) : undefined;
+  const shownInHeader = Boolean(statusField && statusValue !== undefined && statusValue !== null && statusValue !== "");
+
   // Group fields cleanly into primary summary vs secondary details when there are many fields.
   const fieldGroups = useMemo(() => {
-    const fields = detail.fields;
+    const fields = shownInHeader && statusField
+      ? detail.fields.filter((f) => f !== statusField)
+      : detail.fields;
     if (fields.length <= 6) return [{ title: undefined as string | undefined, fields }];
     const longFields: StudioDetailField[] = [];
     const regularFields: StudioDetailField[] = [];
@@ -72,7 +80,7 @@ export function DetailPart({
       { title: "Overview", fields: fields.slice(0, mid) },
       { title: "More details", fields: fields.slice(mid) },
     ];
-  }, [detail.fields, record]);
+  }, [detail.fields, record, shownInHeader, statusField]);
 
   if (!queryId || !source) {
     return (
@@ -121,10 +129,6 @@ export function DetailPart({
           return fallbackId !== undefined && fallbackId !== null ? `Record #${fallbackId}` : "Record";
         })();
 
-  // Show first badge field right beside the record name so status is scannable at a glance.
-  const statusField = detail.fields.find((f) => f.format === "badge");
-  const statusValue = statusField ? readField(record, statusField.field) : undefined;
-
   const triggerAction = (act: AppAction, triggerEl: HTMLElement | null) => {
     const actionKey = appActionId({ kind: "detailAction", action: act });
     if (!actionKey) return;
@@ -142,6 +146,7 @@ export function DetailPart({
     void ctx.runAction({
       actionKey,
       label: act.label,
+      targetLabel: titleText,
       anchor: `detail:${componentId}`,
       componentId,
       actionDef: act,
@@ -257,7 +262,11 @@ export function DetailPart({
               {group.fields.map((field, fIdx) => {
                 const value = readField(record, field.field);
                 const fieldKey = field.id ?? `${field.field}-${fIdx}`;
-                const formatted = formatCellText(value, field.format, ctx.now);
+                const money = detectMoneyField(field.field, field.label, readField(record, "currency"));
+                const numberStyle = money.isMoney
+                  ? { fractionDigits: 2, ...(money.currency ? { currency: money.currency } : {}), ...(money.isCents ? { isCents: true } : {}) }
+                  : undefined;
+                const formatted = formatCellText(value, field.format ?? (money.isMoney ? "number" : undefined), ctx.now, numberStyle);
                 const copyable = field.format === "mono" && formatted !== EMPTY_MARK;
                 const isNumeric = field.format === "number" || typeof value === "number";
 
@@ -266,7 +275,9 @@ export function DetailPart({
                     key={fieldKey}
                     className="flex min-w-0 flex-col gap-0.5 border-b border-line px-3.5 py-2.5 last:border-b-0 md:odd:border-r md:odd:border-line"
                   >
-                    <dt className="text-[11px] font-medium text-fg-3">{field.label}</dt>
+                    <dt className="text-[11px] font-medium text-fg-3">
+                      {money.isCents ? field.label.replace(/\s+cents$/i, "") : field.label}
+                    </dt>
                     <dd className="flex min-w-0 items-center gap-1.5 text-fg selectable">
                       <div className="min-w-0 flex-1 break-words">
                         {field.link && value !== undefined && value !== null && value !== "" ? (
@@ -280,7 +291,8 @@ export function DetailPart({
                         ) : (
                           <CellValueDisplay
                             value={value}
-                            {...(field.format ? { format: field.format } : {})}
+                            {...(field.format ? { format: field.format } : money.isMoney ? { format: "number" as const } : {})}
+                            {...(numberStyle ? { numberStyle } : {})}
                             now={ctx.now}
                             compact
                             numeric={isNumeric}
@@ -291,7 +303,7 @@ export function DetailPart({
                       {copyable && (
                         <button
                           type="button"
-                          className="icon-btn size-6 shrink-0"
+                          className="icon-btn size-7 shrink-0"
                           aria-label={`Copy ${field.label}`}
                           title="Copy"
                           onClick={() => handleCopy(fieldKey, formatted)}

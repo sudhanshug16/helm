@@ -760,6 +760,7 @@ export async function runAutoPage(
       appId: doc.id,
       pageId,
       params,
+      fresh: true,
       ...(input.filters ? { filters: input.filters } : {}),
       ...(Object.keys(paging).length ? { paging } : {}),
     },

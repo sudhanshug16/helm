@@ -754,6 +754,36 @@ export function summarizeAppCapabilities(doc: AppDoc): AppCapabilitiesSummary {
     });
   }
 
+  const connDisplayName = (slot: string): string => connections.get(slot)?.name || slot;
+
+  const humanReadTool = (connection: string, tool: string): string => {
+    const connName = connDisplayName(connection);
+    const niceTool = tool.replace(/^records_/, "").replace(/[_-]+/g, " ").trim();
+    if (tool === "records_aggregate") return `Reads summary counts from ${connName} (${connection}.${tool})`;
+    if (tool === "records_list" || tool === "records_get") return `Reads records from ${connName} (${connection}.${tool})`;
+    return `Reads ${niceTool} from ${connName} (${connection}.${tool})`;
+  };
+
+  const humanWriteAction = (label: string, connection: string, tool: string): string => {
+    const connName = connDisplayName(connection);
+    const cleanLabel = label.trim();
+    const isRawSlug = !cleanLabel || cleanLabel.includes(".") || /^[a-z0-9_]+$/.test(cleanLabel);
+    let phrase: string;
+    if (!isRawSlug) {
+      phrase = `Can ${cleanLabel.charAt(0).toLowerCase()}${cleanLabel.slice(1)} in ${connName}`;
+    } else if (/^records_update$/i.test(tool) || /^update_/i.test(tool)) {
+      phrase = `Can change records in ${connName}`;
+    } else if (/^records_create$/i.test(tool) || /^create_/i.test(tool)) {
+      phrase = `Can add records in ${connName}`;
+    } else if (/^records_delete$/i.test(tool) || /^delete_/i.test(tool)) {
+      phrase = `Can delete records in ${connName}`;
+    } else {
+      const nice = tool.replace(/[_-]+/g, " ").trim();
+      phrase = `Can ${nice} in ${connName}`;
+    }
+    return `${phrase} (${connection}.${tool})`;
+  };
+
   for (const [qid, q] of Object.entries(doc.queries)) {
     if (q.kind === "script") {
       reads.add(`Runs script "${q.automationId}"`);
@@ -763,10 +793,11 @@ export function summarizeAppCapabilities(doc: AppDoc): AppCapabilitiesSummary {
       });
     } else if (q.kind === "tool") {
       ensureSlot(q.connection);
-      reads.add(`Reads ${q.connection}.${q.tool}`);
+      reads.add(humanReadTool(q.connection, q.tool));
     } else {
       ensureSlot(q.connection);
-      reads.add(`Reads ${q.resource} from ${q.connection}`);
+      const niceRes = q.resource.replace(/[_-]+/g, " ").trim();
+      reads.add(`Reads ${niceRes} from ${connDisplayName(q.connection)}`);
     }
   }
 
@@ -782,7 +813,7 @@ export function summarizeAppCapabilities(doc: AppDoc): AppCapabilitiesSummary {
     const tool = toolRaw.trim();
     ensureSlot(connection);
     writeConnections.add(connection);
-    writes.add(`Can run ${connection}.${tool}`);
+    writes.add(humanWriteAction(label, connection, tool));
     writeActions.set(key, {
       key,
       label: label.trim() || `${connection}.${tool}`,
