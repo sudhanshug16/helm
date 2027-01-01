@@ -514,15 +514,55 @@ describe("a turn goes on on another computer", () => {
     cloud.daemon.core.setThreadPod(threadId, null);
     await Bun.sleep(1_200);
     expect(runOn(cloud, runId)).toMatchObject({ status: "cancelled", epoch: 1 });
+    // Like any stopped turn, it keeps what it had written, also while its computer is away.
+    const kept = { pod: podId(laptop), text: "Running it.", tools: [["sh-1", "stopped", undefined]] };
+    expect(plain(cloud, threadId).slice(1)).toMatchObject([kept]);
 
     cutOff.clear();
     await laptop.rpc("power.woke");
     await until(() => runOn(laptop, runId)?.status === "cancelled" && inSync(laptop, cloud) && transcript(cloud, threadId).length === 2);
     await Bun.sleep(200);
     expect(lineCount(file)).toBe(lines);
-    // Like any stopped turn, it keeps what it had written.
-    expect(plain(cloud, threadId).at(-1)).toMatchObject({ pod: podId(laptop), text: "Running it.", tools: [["sh-1", "stopped", undefined]] });
+    for (const t of [laptop, cloud]) expect(plain(t, threadId).slice(1)).toMatchObject([kept]);
   }, 20_000);
+
+  test("a turn that is stopped while its helmd is started again keeps what it had written", async () => {
+    const letters: string[] = [];
+    const dataDir = join(work, "stopped-after-restart");
+    const hub = await newHub(60_000);
+    const timing = { silentMs: 60_000 };
+    const first = await onHub(hub, "laptop", { dataDir, script: toolThenText, timing });
+    const cloud = await onHub(hub, "cloud", { timing });
+    await until(() => !link(first).free && inSync(first, cloud));
+    slowTool(first, letters);
+    const { threadId, runId } = await say(first, "Write to Ada", { pinnedPodId: podId(first) });
+    await until(() => letters.length === 1 && runOn(cloud, runId)?.status === "running");
+    running.splice(running.indexOf(first), 1);
+    await first.daemon.stop({ restarting: true });
+    // Nobody here ever heard what it did: only the first computer has that, in a file.
+    (cloud.daemon.continuity as unknown as { theirs: Map<string, RunCheckpoint> }).theirs.clear();
+    await cloud.rpc("runs.cancel", { runId });
+    await cloud.daemon.hubSync.syncOps();
+    const next = await pod("laptop", { dataDir, timing });
+    await until(() => runOn(next, runId)?.status === "cancelled" && inSync(next, cloud), 8_000);
+    await until(() => plain(cloud, threadId).length === 3);
+    expect(plain(cloud, threadId).slice(1)).toMatchObject([{ text: "Writing to Ada.", tools: [] }, { pod: podId(next), text: "", tools: [["call-1", "stopped", undefined]] }]);
+  }, 20_000);
+
+  test("a computer without a turn beats slowly, also while somebody looks at its chats", async () => {
+    const [laptop] = await pair({ timing: { beatMs: 50, idleBeatMs: 500, silentMs: 60_000 } });
+    (laptop.daemon.continuity as unknown as { lastNews: number }).lastNews = Number.NEGATIVE_INFINITY;
+    const socket = new WebSocket(`${laptop.url.replace("http", "ws")}/ws/events`);
+    await new Promise((open) => socket.addEventListener("open", open, { once: true }));
+    socket.send(JSON.stringify({ kind: "subscribe", topics: ["*"] }));
+    let beats = 0;
+    const inside = (laptop.daemon.continuity as unknown as { link: { beat: (...args: unknown[]) => unknown } }).link;
+    const beat = inside.beat.bind(inside);
+    inside.beat = (...args) => { beats++; return beat(...args); };
+    await Bun.sleep(1_500);
+    socket.close();
+    expect(beats).toBeLessThan(6);
+  });
 
   test("a queued turn of a computer that is gone moves too, and keeps its place behind the one before it", async () => {
     const letters: string[] = [];

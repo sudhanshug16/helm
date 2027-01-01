@@ -15,9 +15,9 @@ import { SecretRequest } from "./secret-requests";
  * 1. The Hub gives a run to another pod that asks for it (a claim) when the owner said that it leaves, for then it has
  *    stopped everything, or when the Hub heard nothing of it for POD_SILENT_MS. A Hub that just started has heard
  *    nobody yet, so it waits that long first. Of two that ask, one gets it.
- * 2. An owner works only while the Hub answers it. OWNER_STOPS_MS after it sent the last beat that was answered, and
- *    whenever its computer slept or helmd was started again, it stops its processes where they are, until the Hub has
- *    answered and the newest ops are here. That is before rule 1 lets anybody else go on. A run that another pod sent
+ * 2. An owner works only while the Hub answers it. OWNER_STOPS_MS after it sent the last beat that was answered (a
+ *    goodbye is none), and whenever its computer slept or helmd was started again, it stops its processes where they
+ *    are, until the Hub has answered and the newest ops are here. That is before rule 1 lets anybody else go on. A run that another pod sent
  *    waits for an answer that knows of it, too. The owner of Helm may say "go on here" instead.
  * 3. A pod stops for the Hub (`yields`) only once the Hub named another computer of this user. Until then, and when it
  *    leaves this Hub, it works on without answers; the Hub knows, and gives none of its runs away. So a single computer

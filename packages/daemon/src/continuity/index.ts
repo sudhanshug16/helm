@@ -31,6 +31,7 @@ import {
   type UnsentFile,
 } from "@helm/protocol";
 import { LIVE_TOOL_BUDGET_CHARS, type AgentRuntime } from "../agents/runtime";
+import { finalizeCancelledToolCalls } from "../agents/tool-call-stream";
 import { isAhead } from "../mesh/sync-manager";
 import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { EventHub } from "../stream/event-hub";
@@ -39,7 +40,7 @@ import { growing, pause, systemClock, within, type Clock } from "./clock";
 import type { Computers } from "./computers";
 import { podBefore, podItCameFrom, postEarlierPart } from "./earlier-part";
 import { HubLink, type BeatBody, type RunHub } from "./hub-link";
-import { freezeTrees, killMarked, killTrees, thawTrees, type ProcessMark } from "./processes";
+import { ProcessSignals, type Signals } from "./processes";
 import { liveDifference, RunRecorder } from "./recorder";
 import type { CheckpointStore } from "./store";
 
@@ -101,15 +102,6 @@ export interface SyncedFiles {
   has(file: UnsentFile): boolean;
 }
 
-/** How processes are stopped, continued and killed. Another one for tests. */
-export interface Signals {
-  freeze(roots: readonly number[]): unknown;
-  thaw(roots: readonly number[]): void;
-  kill(roots: readonly number[]): void;
-  /** Those of a helmd that died. */
-  killMarked(marks: readonly ProcessMark[]): void;
-}
-
 /**
  * Turns that outlive their computer (the contract is in `@helm/protocol` `run-continuity.ts`). While this pod works it
  * tells the Hub what it did; when another pod sleeps, stops or falls silent, the Hub lets this one go on with its turns;
@@ -157,6 +149,8 @@ export class RunContinuity {
   private filesTimer?: () => void;
   private lastTick: number;
   private network?: string;
+  private watched = "";
+  private watchedAt = 0;
   private lastBeat = 0;
   /** When something was last said in a chat or a run began, moved or ended. */
   private lastNews = 0;
@@ -206,7 +200,7 @@ export class RunContinuity {
   }) {
     const clock = deps.clock ?? systemClock;
     this.clock = growing(clock, deps.timing.silentMs + deps.timing.gapMs);
-    this.signals = deps.signals ?? { freeze: freezeTrees, thaw: thawTrees, kill: killTrees, killMarked };
+    this.signals = deps.signals ?? new ProcessSignals((marks) => deps.store.saveProcesses(marks));
     this.lastTick = this.now;
     this.link = new HubLink({
       podId: deps.core.podId, hub: deps.runHub, silentMs: deps.timing.silentMs, beatMs: deps.timing.beatMs, logger: deps.logger,
@@ -229,7 +223,7 @@ export class RunContinuity {
   start(loop: boolean): void {
     const { core, hub } = this.deps;
     this.unsubs.push(
-      core.subscribe((e) => this.onCoreEvent(e)),
+      core.subscribe((e, remote) => this.onCoreEvent(e, remote)),
       hub.subscribe(({ event }) => {
         if (event.type === "message.delta" || event.type === "message.tool_call") this.onLiveEvent(event);
       }),
@@ -261,6 +255,7 @@ export class RunContinuity {
     this.stopped = true;
     // An idle harness ends by itself. Nothing may stay stopped.
     this.signals.kill([...new Set([...this.processes().filter((p) => p.runIds.length).map((p) => p.pid), ...this.frozen])]);
+    this.signals.end();
     if (looped && !opts.restarting && this.link.answers) {
       // Whoever goes on needs them, and nothing writes here any more.
       await within(this.clock, Promise.all([this.sendFiles(true), within(this.clock, this.syncOps(), LAST_WORDS_MS)]), LAST_FILES_MS);
@@ -603,6 +598,8 @@ export class RunContinuity {
     this.deps.dropRequests?.();
     this.holdAll();
     this.deps.runtime().dropStreams();
+    // At once, for the Hub may think that this pod is gone.
+    if (!this.settling) void this.link.beat(() => this.beatBody(), { now: true, bare: true });
     this.nudge();
   }
 
@@ -706,8 +703,6 @@ export class RunContinuity {
     }
     const pids = working().map((p) => p.pid).filter((pid) => !this.frozen.has(pid));
     if (!pids.length) return;
-    // Written down first: whoever finds them after a crash must be able to kill them.
-    this.save();
     for (const pid of pids) this.frozen.add(pid);
     this.signals.freeze(pids);
   }
@@ -727,6 +722,17 @@ export class RunContinuity {
 
   private sayHeld(): void {
     this.deps.hub.publish(this.heldEvent());
+  }
+
+  /** So that they can be stopped at once after a sleep, and are killed when helmd is. Tools come and go, so this looks again with every beat. */
+  private watchProcesses(): void {
+    const all = this.processes();
+    const roots = all.map((p) => p.pid).sort().join();
+    const working = all.some((p) => p.runIds.length) && this.now - this.watchedAt >= this.deps.timing.beatMs;
+    if (roots === this.watched && !working) return;
+    this.watched = roots;
+    this.watchedAt = this.now;
+    this.signals.watch(all.map((p) => p.pid));
   }
 
   private harnesses(): { pid: number; runIds: string[] }[] {
@@ -759,8 +765,10 @@ export class RunContinuity {
     this.noticeSleep();
     this.noticeNetwork();
     this.noticeCut();
-    // A harness that was just being started for a turn that is held by now.
+    // A harness that was just being started for a turn that is held by now, or one that ended meanwhile.
     this.freeze();
+    if (this.frozen.size) this.thaw();
+    this.watchProcesses();
     this.lastTick = now;
     if (this.asleep && ++this.asleep.ticks * this.tickMs > WOKE_ANYWAY_MS) this.woke();
     if (now - this.lastHousekeeping > HOUSEKEEPING_MS) {
@@ -836,7 +844,6 @@ export class RunContinuity {
   private save(): void {
     try {
       for (const record of this.records.values()) this.deps.store.save(record.snapshot());
-      this.deps.store.saveProcesses(this.processes().map((p) => p.pid));
     } catch (e) {
       this.deps.logger.warn("could not save what running turns did", { area: "continuity", error: errorMessage(e) });
     }
@@ -918,13 +925,14 @@ export class RunContinuity {
     return core.listActiveRuns().filter((run) => run.podId === core.podId && core.getThread(run.threadId)?.kind !== "system_internal");
   }
 
-  private onCoreEvent(e: HelmStreamEvent): void {
+  private onCoreEvent(e: HelmStreamEvent, remote?: boolean): void {
     if (e.type !== "run.started" && e.type !== "run.updated" && e.type !== "run.finished") return;
     const { core } = this.deps;
     const { run } = e;
     const lost = this.lost.get(run.id);
     if (lost && !outranks(lost, run)) this.lost.delete(run.id);
     if (isTerminalRunStatus(run.status)) {
+      if (run.status === "cancelled") this.keepWhatItDid(run, remote);
       if (run.podId === core.podId) this.ended.set(run.id, { runId: run.id, epoch: run.epoch, status: run.status, at: this.now });
       for (const map of [this.records, this.theirs, this.shown, this.lost, this.given, this.goneSince, this.refused, this.kept, this.wentOn, this.behind, this.waits, this.freed, this.sent]) map.delete(run.id);
       this.deps.store.drop(run.id);
@@ -953,6 +961,25 @@ export class RunContinuity {
     this.records.set(run.id, new RunRecorder({ runId: run.id, threadId: run.threadId, podId: run.podId, epoch: run.epoch }));
     this.save();
     this.nudge();
+  }
+
+  /**
+   * A turn was stopped, and whoever worked on it cannot write down what it had done: its computer is away, or its helmd
+   * was started again and only the file has it. Then this pod does, so that it does not vanish from the chat.
+   */
+  private keepWhatItDid(run: AgentRun, remote?: boolean): void {
+    const { core, store } = this.deps;
+    const checkpoint = run.podId === core.podId ? (this.records.has(run.id) ? undefined : store.load(run.id))
+      : remote || this.online().includes(run.podId) ? undefined : this.checkpointOf(run);
+    if (!checkpoint || !sameHold(checkpoint, run)) return;
+    // Not while the one who stops it still writes.
+    queueMicrotask(() => {
+      try {
+        if (!this.stopped) postEarlierPart(core, run, checkpoint, finalizeCancelledToolCalls);
+      } catch (e) {
+        this.deps.logger.warn("could not keep what a stopped turn had done", { area: "continuity", runId: run.id, error: errorMessage(e) });
+      }
+    });
   }
 
   private onLiveEvent(e: Extract<HelmStreamEvent, { type: "message.delta" | "message.tool_call" }>): void {

@@ -6,22 +6,25 @@ import { WAIT_TOOL } from "./wait-tool";
 /** The result of a call that had started when its computer stopped. */
 export const UNKNOWN_RESULT = "Unknown: the computer that ran this stopped before the result was known.";
 
-const settled = (call: ToolCall): ToolCall =>
+/** As nobody can say any more how the calls of a turn ended that were still going. */
+const unknown = (calls: ToolCall[]): ToolCall[] => calls.map((call) =>
   call.status === "pending" || call.status === "running"
     ? { ...call, status: "failed", error: UNKNOWN_RESULT, finishedAt: new Date().toISOString() }
-    : call;
+    : call);
 
 /**
  * Store what a run did before it moved (or started again) as its own part of the reply, under the pod that did it. Texts
- * that pod already stored are not written twice. Call it in the transaction that moves the run.
+ * that pod already stored are not written twice. Call it in the transaction that moves the run. `settle`: what becomes of
+ * calls that were still going.
  */
-export function postEarlierPart(core: HelmCore, run: AgentRun, checkpoint: RunCheckpoint | undefined): void {
+export function postEarlierPart(core: HelmCore, run: AgentRun, checkpoint: RunCheckpoint | undefined, settle = unknown): void {
   const role = core.getRole(run.agentId);
   if (!checkpoint?.steps.length || !role) return;
   const texts = new Map<MessageId, string>();
   const calls: { messageId: MessageId; call: ToolCall }[] = [];
+  const stored = new Set(storedParts(core, run).flatMap((m) => m.toolCalls.map((c) => c.id)));
   for (const step of checkpoint.steps) {
-    if (step.kind === "tool") calls.push({ messageId: step.messageId, call: settled(step.call) });
+    if (step.kind === "tool" && !stored.has(step.call.id)) calls.push({ messageId: step.messageId, call: step.call });
     texts.set(step.messageId, (texts.get(step.messageId) ?? "") + (step.kind === "text" ? step.text : ""));
   }
   const post = (id: MessageId, content: string, toolCalls: ToolCall[]) => void postAgentMessage(core, run.threadId, id, {
@@ -29,10 +32,8 @@ export function postEarlierPart(core: HelmCore, run: AgentRun, checkpoint: RunCh
   });
   let waiting: ToolCall[] = [];
   for (const [messageId, text] of texts) {
-    const own = calls.filter((c) => c.messageId === messageId).map((c) => c.call);
-    const stored = core.threads.getMessage(messageId);
-    waiting.push(...own.filter((call) => !stored?.toolCalls.some((c) => c.id === call.id)));
-    if (stored || !text.trim()) continue;
+    waiting.push(...settle(calls.filter((c) => c.messageId === messageId).map((c) => c.call)));
+    if (core.threads.getMessage(messageId) || !text.trim()) continue;
     post(messageId, text.trim(), waiting);
     waiting = [];
   }

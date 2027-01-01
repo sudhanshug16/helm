@@ -2,7 +2,7 @@ import { checkpointAfter, mergeCheckpoint, RunCheckpoint } from "@helm/protocol"
 import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { writePrivateJson } from "../config";
-import { markProcesses, type ProcessMark } from "./processes";
+import type { ProcessMark } from "./processes";
 
 const LOST_KEPT_MS = 7 * 24 * 3_600_000;
 
@@ -13,7 +13,6 @@ const LOST_KEPT_MS = 7 * 24 * 3_600_000;
  */
 export class CheckpointStore {
   private readonly saved = new Map<string, { of: RunCheckpoint; whole: number; added: number }>();
-  private pids = "";
 
   /** Without `dir` nothing is kept (a pod in memory). */
   constructor(private readonly dir?: string) {
@@ -78,11 +77,8 @@ export class CheckpointStore {
   }
 
   /** Remember what runs for this helmd, which outlives one that is killed. */
-  saveProcesses(pids: readonly number[]): void {
-    const key = [...pids].sort().join();
-    if (!this.dir || this.pids === key) return;
-    this.pids = key;
-    writePrivateJson(join(this.dir, "processes.json"), markProcesses(pids));
+  saveProcesses(marks: readonly ProcessMark[]): void {
+    if (this.dir) writePrivateJson(join(this.dir, "processes.json"), marks);
   }
 
   leftProcesses(): ProcessMark[] {

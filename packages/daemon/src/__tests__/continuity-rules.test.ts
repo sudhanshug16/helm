@@ -5,7 +5,7 @@ import { RunKeepers } from "../../../hub/src/run-keeper";
 import { HubLink, type BeatBody, type RunHub } from "../continuity/hub-link";
 import { RunRecorder } from "../continuity/recorder";
 import { silentLogger } from "../util/log";
-import { World, type Computer, type WorldOptions } from "./continuity-world";
+import { Process, World, type Computer, type WorldOptions } from "./continuity-world";
 
 /**
  * The rules at the top of `run-continuity.ts`, played with several computers, one Hub and a broken network in a time of
@@ -335,6 +335,22 @@ describe("who goes on, and who does not", () => {
     }
   });
 
+  test("after a goodbye a new turn waits until the Hub has heard that the computer is back", async () => {
+    const { w, A, B } = stage({ linked: pair, work: ENDLESS });
+    await w.play(MINUTE);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    w.cut(A.id, "hub");
+    await w.play(SECOND);
+    openLid(w, A, true);
+    await w.play(2 * SECOND);
+    const runId = A.say();
+    await w.play(10 * SECOND);
+    expect([works(w, runId), at(B, runId)]).toEqual([expect.stringMatching(/^[BC]$/), expect.stringMatching(/^[BC]3 running$/)]);
+    expect(w.trail.some((line) => line.includes("A starts"))).toBe(false);
+  });
+
   test("computers that slept and wake together take nothing from the one that worked all the time", async () => {
     for (const place of places) for (let ms = 46; ms < 56; ms++) {
       const { w, A, B, C } = stage(place);
@@ -367,6 +383,20 @@ describe("who goes on, and who does not", () => {
       expect([at(A, runId), at(C, runId)]).toEqual([at(B, runId), at(B, runId)]);
     }
     expect(w.trail.filter((line) => line.includes("A starts"))).toHaveLength(3);
+  });
+
+  test("a turn that waits only because its harness process does stops its own commands, too", async () => {
+    const { w, A, B } = stage({ harness: () => "shared", work: ENDLESS });
+    const [one, two] = [await begin(w, A), A.say()];
+    await w.play(5 * SECOND);
+    const [cli, other] = [new Process(A, "tool", two), new Process(A, "tool")];
+    // Somebody claims the first one alone.
+    const inside = A.helmd!.continuity as unknown as { claimed: object[]; onClaimed(runId: string): void };
+    inside.claimed = [{ runId: one, epoch: 3, podId: B.id }];
+    inside.onClaimed(one);
+    expect([held(A), cli.frozen, other.frozen]).toEqual([2, true, false]);
+    await w.play(20 * SECOND);
+    expect([held(A), cli.frozen]).toEqual([0, false]);
   });
 
   test("a turn that ended right before the lid closed is not done again, although the ops that say so came too late", async () => {

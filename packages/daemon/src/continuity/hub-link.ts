@@ -30,7 +30,7 @@ export class HubLink {
   /** This pod stops without the Hub, as the Hub knows or may know. */
   private bound = false;
   private parting?: Promise<void>;
-  /** When the newest beat that was answered was sent. */
+  /** When the newest beat that was answered was sent. Since a goodbye: never. */
   private okAt = Number.NEGATIVE_INFINITY;
   /** The newest beat that was answered, and the newest one that said `yields`, by their `sentAt`. */
   private answeredAt = 0;
@@ -178,6 +178,7 @@ export class HubLink {
       // Once the Hub named nobody else, it is asked whether this pod may go on without it.
       const yields = this.bound && this.answer?.others !== false;
       if (yields) this.yieldedAt = sentAt;
+      if (rest.leaving) this.okAt = Number.NEGATIVE_INFINITY;
       const raw = await hub.post("beat", {
         ...rest, podId: this.deps.podId, sentAt, yields, working: working.slice(0, 500), ended: ended.slice(-500), checkpoints: checkpoints ?? [],
         ...(checkpoints && { have }),
@@ -193,7 +194,7 @@ export class HubLink {
       const answer = RunBeatResponse.parse(raw);
       if (sentAt < this.answeredAt) return;
       this.answeredAt = sentAt;
-      this.okAt = at;
+      if (!rest.leaving) this.okAt = at;
       this.got = answer.got;
       this.answer = { ...answer, at: this.now };
       if (answer.others && !this.bound) this.bind(true);

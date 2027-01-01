@@ -266,7 +266,7 @@ export class Computer {
     this.life++;
     this.helmd?.crash();
     this.helmd = undefined;
-    const left = this.processes.filter((p) => p.name !== "tool");
+    const left = this.processes.filter((p) => !p.isTool);
     this.world.after(200, () => left.forEach((p) => p.kill()), this);
   }
 
@@ -317,7 +317,7 @@ class Disk extends CheckpointStore {
   override load(runId: string): RunCheckpoint | undefined { return this.checkpoints.get(runId); }
   override drop(runId: string): void { this.checkpoints.delete(runId); }
   override lost(c: RunCheckpoint): void { this.checkpoints.delete(c.runId); }
-  override saveProcesses(pids: readonly number[]): void { this.pidsLeft = [...pids]; }
+  override saveProcesses(marks: readonly { pid: number }[]): void { this.pidsLeft = marks.map((m) => m.pid); }
   override leftProcesses() { return this.pidsLeft.map((pid) => ({ pid, started: "" })); }
   override bindHub(id: string | undefined): void { this.hub = id; }
   override boundHub(): string | undefined { return this.hub; }
@@ -325,8 +325,8 @@ class Disk extends CheckpointStore {
 
 let pids = 1_000_000;
 
-/** A process on a computer. What it does takes time only while it is neither stopped nor killed. */
-class Process {
+/** A process on a computer. What it does takes time only while it is neither stopped nor killed. "tool": helmd's own command line, maybe for a run. */
+export class Process {
   readonly pid = ++pids;
   alive = true;
   frozen = false;
@@ -334,8 +334,12 @@ class Process {
   private readonly tasks = new Map<Task, { fn: () => void }>();
   private readonly waiting: { left: number; fn: () => void }[] = [];
 
-  constructor(private readonly computer: Computer, readonly name: string) {
+  constructor(private readonly computer: Computer, readonly name: string, readonly forRun?: string) {
     computer.processes.push(this);
+  }
+
+  get isTool(): boolean {
+    return this.name === "tool";
   }
 
   after(ms: number, fn: () => void): void {
@@ -399,10 +403,12 @@ export class Helmd {
       runtime: () => this.runtime as unknown as AgentRuntime,
       computers: { publish: () => undefined, canRun: (podId: string) => world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true } as unknown as Computers,
       runHub: () => (computer.usesHub ? this.hub : undefined),
-      toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => ({ pid: p.pid })), files: { unsent: async () => [], sync: async () => undefined, has: () => true },
+      toolProcesses: () => computer.processes.filter((p) => p.isTool).map((p) => ({ pid: p.pid, ...(p.forRun && { runId: p.forRun }) })), files: { unsent: async () => [], sync: async () => undefined, has: () => true },
       forms: { asks: () => [], answers: () => [], setForeign: () => undefined, receive: () => undefined },
       timing: TIMING, clock: this.clock, logger: { ...silentLogger, info: say, warn: say },
       signals: {
+        end: () => undefined,
+        watch: (roots) => disk.saveProcesses(roots.map((pid) => ({ pid, started: "" }))),
         freeze: (roots) => find(roots).forEach((p) => p.freeze()),
         thaw: (roots) => find(roots).forEach((p) => p.thaw()),
         kill: (roots) => find(roots).forEach((p) => p.kill()),
@@ -488,7 +494,7 @@ class Runtime {
   }
 
   harnessProcesses() {
-    return this.helmd.computer.processes.filter((p) => p.name !== "tool").map((p) => ({ pid: p.pid, runIds: [...p.turns].filter((t) => !t.over).map((t) => t.run.id as string) }));
+    return this.helmd.computer.processes.filter((p) => !p.isTool).map((p) => ({ pid: p.pid, runIds: [...p.turns].filter((t) => !t.over).map((t) => t.run.id as string) }));
   }
 
   harnessProcessFor(): number | undefined {

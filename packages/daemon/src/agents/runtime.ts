@@ -1728,10 +1728,13 @@ export class AgentRuntime {
   private persistCancelled(state: FinishState, text: string, messageId: MessageId): ThreadMessage | undefined {
     const { core, logger } = this.deps;
     const content = text.trim();
-    if (!content && !state.toolCalls.length) return undefined;
+    // Another computer may have written down what this turn did when it stopped it.
+    const stored = new Set(core.threads.recentTranscript(state.thread.id, MAX_HISTORY).flatMap((m) => (m.runId === state.run.id ? core.threads.getMessage(m.id)?.toolCalls ?? [] : [])).map((c) => c.id));
+    const toolCalls = state.toolCalls.filter((c) => !stored.has(c.id));
+    if (!content && !toolCalls.length) return undefined;
     try {
       if (core.threads.getMessage(messageId)) return undefined;
-      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(state.toolCalls));
+      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(toolCalls));
     } catch (e) {
       logger.warn("persisting cancelled run output failed", { runId: state.run.id, error: errorMessage(e) });
       return undefined;
