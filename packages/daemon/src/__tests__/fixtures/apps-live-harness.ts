@@ -51,9 +51,9 @@ export interface LiveAppsApi {
   list(includeDeleted?: boolean): Promise<{ items: AppSummary[] }>;
   get(appId: AppId): Promise<{ summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto | null }>;
   create(input: AppsCreateInput): Promise<{ summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto }>;
-  edit(input: AppsEditInput): Promise<{ summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto }>;
-  saveDoc(input: AppsSaveDocInput): Promise<{ summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto }>;
-  delete(appId: AppId): Promise<{ deleted: true }>;
+  edit(input: AppsEditInput): Promise<ReturnType<AppsService["store"]["edit"]>>;
+  saveDoc(input: AppsSaveDocInput): Promise<ReturnType<AppsService["store"]["saveDoc"]>>;
+  delete(appId: AppId): Promise<{ deleted: boolean }>;
   history(appId: AppId, limit?: number): Promise<{ items: AppVersionSummaryDto[] }>;
   version(appId: AppId, versionId: AppVersionId): Promise<{ version: AppVersionSummaryDto; doc: AppDoc }>;
   undo(appId: AppId): Promise<{ summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto }>;
@@ -148,7 +148,7 @@ export function createLiveAppComputer(opts: LiveAppComputerOptions = {}): LiveAp
           ...(issue.detail ? { detail: issue.detail } : {}),
           ...(issue.componentId ? { componentId: issue.componentId } : {}),
         });
-        return { queued: true };
+        return true;
       },
     },
   });
@@ -163,7 +163,7 @@ export function createLiveAppComputer(opts: LiveAppComputerOptions = {}): LiveAp
     history: async (appId, limit) => ({ items: apps.store.history(appId, limit) }),
     version: async (appId, versionId) => apps.store.version(appId, versionId),
     undo: async (appId) => apps.store.undo(appId),
-    goBack: async (input) => apps.store.goBack(input),
+    goBack: async (input) => apps.store.goBack(input.appId, input.versionId, input.words),
     bindSlot: async (input) => apps.store.bindSlot(input.appId, input.slot, input.connectionId),
     dismissNews: async (appId) => apps.store.dismissNews(appId),
     keep: async (input) => {

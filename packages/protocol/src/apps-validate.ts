@@ -277,7 +277,7 @@ export function analyzeAppLinks(doc: AppDoc): { reachablePageIds: PageId[]; disc
 }
 
 /** Placeholders used in action confirm text. */
-export const STUDIO_CONFIRM_TOKEN_REGEX = /\{(count|record\.[A-Za-z0-9_.]+)\}/g;
+export const STUDIO_CONFIRM_TOKEN_REGEX = /\{\{?(count|record\.[A-Za-z0-9_.]+)\}?\}/g;
 
 // ---------------------------------------------------------------------------
 // Validator

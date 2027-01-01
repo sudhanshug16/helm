@@ -88,7 +88,8 @@ function ConnectionBar({
             >
               <Link2 size={14} className="shrink-0 text-info" />
               <span className="min-w-0 flex-1">
-                This app wants to use your <b>{cand.name}</b> connection ({conn.why}).
+                This app wants to use your <b>{cand.name}</b> connection
+                {conn.why ? ` (${conn.why.replace(/\.+$/, "")})` : ""}.
               </span>
               <button
                 type="button"

@@ -3,12 +3,24 @@ import { createElement } from "react";
 import { openScreen } from "./helpers/screen";
 import { resetNative, routeParams } from "./helpers/native-mocks";
 import { FakeSocket, healthFixture, installRpc } from "./helpers/fixtures";
-import {
-  buildAllPartsLaundryApp,
-  createLiveAppComputer,
-  type LiveAppComputer,
-} from "../../../../packages/daemon/src/__tests__/fixtures/apps-live-harness";
-import type { PageId } from "@helm/protocol";
+import type { AppDoc, AppSummary, AppVersionSummaryDto, PageId } from "@helm/protocol";
+
+interface LiveAppComputer {
+  laundry: {
+    baseUrl: string;
+    sideEffects: Array<{ tool: string; args: Record<string, unknown> }>;
+    calls: Array<{ tool: string; args: Record<string, unknown>; applied: boolean }>;
+  };
+  saveApp(doc: AppDoc, words?: string): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto };
+  dispatchRpc(method: string, params: Record<string, unknown>): Promise<unknown>;
+  close(): void;
+}
+
+const HARNESS_MODULE = "../../../../packages/daemon/src/__tests__/fixtures/apps-live-harness";
+const { createLiveAppComputer, buildAllPartsLaundryApp } = (await import(HARNESS_MODULE)) as {
+  createLiveAppComputer(opts?: { orderCount?: number; driverCount?: number; registerAsCompany?: boolean }): LiveAppComputer;
+  buildAllPartsLaundryApp(laundryBaseUrl: string): AppDoc;
+};
 
 setDefaultTimeout(20_000);
 

@@ -277,14 +277,9 @@ export function PartErrorCard({
       <div
         data-part-waiting-consent={connectionSlot}
         data-part-id={componentId}
-        className="flex min-h-[76px] flex-col items-center justify-center rounded-xl border border-line bg-surface/55 px-4 py-5 text-center"
-      >
-        <p className="text-xs text-fg-3">
-          {connMatch.name
-            ? `Allow access to ${connMatch.name} above to load this.`
-            : "Allow access above to load this."}
-        </p>
-      </div>
+        aria-label={title ? `${title} — waiting for access` : "Waiting for access"}
+        className="min-h-[76px] rounded-xl border border-line bg-surface/40"
+      />
     );
   }
 

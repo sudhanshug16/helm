@@ -3,18 +3,36 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { act } from "react";
 import {
   appActionId,
+  type AppDoc,
+  type AppSummary,
+  type AppVersionSummaryDto,
   type ComponentId,
   type PageId,
 } from "@helm/protocol";
-import {
-  buildAllPartsLaundryApp,
-  createLiveAppComputer,
-  type LiveAppComputer,
-} from "../../../../packages/daemon/src/__tests__/fixtures/apps-live-harness";
 import type { AppsApi } from "../lib/helm-client";
 import { AppShell } from "../views/apps/AppShell";
 import { installDom, press, type, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
+
+interface LiveAppComputer {
+  laundry: {
+    baseUrl: string;
+    sideEffects: Array<{ tool: string; args: Record<string, unknown> }>;
+    calls: Array<{ tool: string; args: Record<string, unknown>; applied: boolean }>;
+    setFailTool(toolName: string, message: string | null): void;
+  };
+  appsApi: AppsApi;
+  nowMs(): number;
+  advanceMs(ms: number): void;
+  saveApp(doc: AppDoc, words?: string): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto };
+  close(): void;
+}
+
+const HARNESS_MODULE = "../../../../packages/daemon/src/__tests__/fixtures/apps-live-harness";
+const { createLiveAppComputer, buildAllPartsLaundryApp } = (await import(HARNESS_MODULE)) as {
+  createLiveAppComputer(opts?: { orderCount?: number; driverCount?: number; registerAsCompany?: boolean }): LiveAppComputer;
+  buildAllPartsLaundryApp(laundryBaseUrl: string): AppDoc;
+};
 
 storeHarness();
 
@@ -324,7 +342,10 @@ describe("Desktop real-stack press-everything harness (real AppShell + real comp
       ops: [{ op: "updatePage", pageId: "pg_drivrs01" as PageId, name: "Couriers" }],
       words: "Renamed Drivers to Couriers",
     });
-    expect(edited.doc.pages["pg_drivrs01" as PageId]?.name).toBe("Couriers");
+    expect(edited.ok).toBe(true);
+    if (edited.ok) {
+      expect(edited.doc.pages["pg_drivrs01" as PageId]?.name).toBe("Couriers");
+    }
     const undone = await computer.appsApi.undo(saved.doc.id);
     expect(undone.doc.pages["pg_drivrs01" as PageId]?.name).toBe("Drivers");
   }, 15_000);
