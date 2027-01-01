@@ -11,8 +11,11 @@ export interface Sql {
   run(sql: string, params: readonly Value[]): void;
   all<T>(sql: string, params?: readonly Value[]): T[];
   tx(task: () => void): void;
-  /** Sets the file aside, damaged as it is, and opens a new one in its place. */
-  startOver?(): Sql;
+  /**
+   * Opens a new file in place of this one, which is damaged and set aside. `fill` writes to the new one first: when that
+   * fails, this one stays where it is and in use.
+   */
+  startOver?(fill: (sql: Sql) => void): Sql;
 }
 
 /** Drops every write. */
@@ -54,13 +57,14 @@ export const isDamage = (error: unknown) => error instanceof SyntaxError || /mal
  * Any page of the file can be damaged, and much of it is read while the app starts, which must not fail for it. So a read
  * that fails is not an error here. A new file takes the place of a damaged one, with the unsent messages that can still be
  * read; the chats come again from the pods. Where that is not possible, or the phone is full, this is from then on a store
- * that keeps nothing, except unsent messages as long as their own table can be used.
+ * that keeps nothing, except unsent messages as long as their own table can be used. The damaged file then stays, and the
+ * next start of the app tries again.
  */
 export class ChatStore {
   private sql: { chats: Sql; unsent: Sql };
   /** A new file took the place of a damaged one, so every chat is gone from here. That happens once at most: then it is the disk. */
   replaced = false;
-  /** Unsent messages from the damaged file that the new one could not take. */
+  /** What could be read of the unsent messages in a damaged file that had to stay. For when their table can't be used. */
   private rescued: OutboxEntry[] = [];
 
   constructor(private readonly file: Sql = NO_SQL, now = Date.now()) {
@@ -91,14 +95,14 @@ export class ChatStore {
     this.replaced = true;
     const unsent = readableUnsent(this.file);
     try {
-      const sql = this.file.startOver!();
-      sql.exec(SCHEMA);
-      sql.tx(() => unsent.forEach((entry) => putUnsent(sql, entry)));
+      const sql = this.file.startOver!((sql) => {
+        sql.exec(SCHEMA);
+        sql.tx(() => unsent.forEach((entry) => putUnsent(sql, entry)));
+      });
       this.sql = { chats: sql, unsent: sql };
     } catch (error) {
       this.rescued = unsent;
       this.giveUp("chats", error);
-      this.giveUp("unsent", error);
     }
   }
 
@@ -234,7 +238,7 @@ export class ChatStore {
 
   outbox(): OutboxEntry[] {
     const kept = this.read<OutboxEntry>("SELECT json FROM outbox ORDER BY id", [], "unsent");
-    return this.rescued.length ? this.rescued : kept;
+    return this.sql.unsent === NO_SQL ? this.rescued : kept;
   }
 
   putOutbox(entry: OutboxEntry): void {

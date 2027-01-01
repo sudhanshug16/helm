@@ -102,11 +102,12 @@ mock.module("expo-file-system", () => ({ File: class {}, Directory: class {}, Pa
 mock.module("expo-file-system/legacy", () => ({ FileSystemUploadType: { BINARY_CONTENT: 0, MULTIPART: 1 }, uploadAsync: async () => ({ status: 500, body: "" }) }));
 mock.module("expo-document-picker", () => ({ getDocumentAsync: async () => ({ canceled: true, assets: null }) }));
 /** Where the phone's databases are. Without a folder each one is new and in memory. */
-export const databases: { dir?: string } = {};
+export const databases: { dir?: string; /** No room: no file can grow. */ full?: boolean } = {};
 mock.module("expo-sqlite", () => ({
   defaultDatabaseDirectory: { toString: () => databases.dir },
   openDatabaseSync: (name: string) => {
     const db = openSql(databases.dir && `${databases.dir}/${name}`);
+    if (databases.full) db.exec("PRAGMA max_page_count = 1"); // SQLite makes it the size the file has.
     return { execSync: db.exec, runSync: db.run, getAllSync: db.all, withTransactionSync: db.tx, closeSync: db.close };
   },
 }));
