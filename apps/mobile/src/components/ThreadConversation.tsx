@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import { cutShortText, runningCommands, waitingMessages, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { cutShortText, messageWaitsFor, runningCommands, toolCallName, waitingMessages, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { AttachSheet, RunOnSheet, type Machine } from "./ComposerSheets";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
@@ -13,7 +13,7 @@ import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
 import { mergeMessages, messageDetails, messagePage } from "../lib/tool-preview";
 
-type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage; note?: string; waits?: boolean };
+type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage; note?: string };
 
 /** What the button of an unsent message does now. Offline, a waiting one can only wait. */
 function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
@@ -156,6 +156,10 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
 
   const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
   const commands = runningCommands(liveStream?.toolCalls ?? []).length > 0;
+  const waitsFor = useMemo(() => {
+    if (activeRun?.status !== "running" || !queuedRuns?.length || !liveStream || liveStream.runId !== activeRun.id) return "";
+    return messageWaitsFor(queuedRuns, threadId, messages, liveStream.toolCalls).map(toolCallName).join(", ");
+  }, [activeRun, liveStream, messages, queuedRuns, threadId]);
   const rows = useMemo<Row[]>(() => {
     const later = waitingMessages(activeRun && queuedRuns || [], threadId);
     // A reply can be in several parts, with messages between them: the note is under the last.
@@ -170,7 +174,6 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     const waiting = rows.filter(({ message }) => later.has(message.id));
     if (waiting[0]) {
       waiting[0].note = commands ? "Waits while commands run" : "Waits until Helm is done";
-      waiting[0].waits = waiting.some(({ message }) => message.authorType === "owner");
     }
     const list: Row[] = [...waiting, ...rows.filter(({ message }) => !later.has(message.id))];
     if (liveStream && !messages.some((message) => message.id === liveStream.messageId)) {
@@ -232,14 +235,14 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
           : <View>
               <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined}
                 machineLabel={machineLabelFor(item.message.podId)} onLoadDetails={loadDetails} />
-              {item.note ? <MessageNote text={item.note} mine={item.message.authorType !== "agent"} onSendNow={item.waits ? () => void cancelRun() : undefined} busy={cancelling} /> : null}
+              {item.note ? <MessageNote text={item.note} mine={item.message.authorType !== "agent"} /> : null}
             </View>}
         initialNumToRender={16}
         windowSize={11}
       />
       <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} doing={threadLive.doing} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} doing={threadLive.doing} machineLabel={machineLabelFor(activeRun.podId)} waitsFor={waitsFor || undefined} cancelling={cancelling} onCancel={() => void cancelRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
