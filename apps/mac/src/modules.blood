@@ -57,6 +57,7 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick
         "pointAsk.get" | "pointAsk.set" | "pointAsk.start" => helm.point.call(mut app, call)
         "recorder.open" | "clips.export" => helm.clips.call(mut app, call)
         "search.open" | "search.more" => helm.search.call(mut app, call)
+        "chat.onScreen" => helm.feed.call(mut app, call)
         "cli.status" | "cli.install" => helm.cli.call(mut app, call)
         "logs.open" | "telemetry.get" | "telemetry.set" | "diagnostics.get" => helm.report.call(mut app, call)
         "cloudFolder.open" => helm.links.call(mut app, call)

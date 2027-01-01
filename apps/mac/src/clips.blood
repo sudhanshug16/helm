@@ -275,9 +275,13 @@ priv fn begin(mut app: helm.App) needs { helm.Quick, Recorder } {
 }
 
 /// Something to tell the person, with a click that leads to Clips.
-priv fn say(mut app: helm.App, text: str) needs { helm.Quick, Recorder } {
+priv fn say(mut app: helm.App, text: str) needs { helm.Quick, Recorder } { announce(mut app, "", text, text) }
+/// The same about one clip that is in Clips: a click leads to that one.
+priv fn say_of(mut app: helm.App, clip: str, text: str) needs { helm.Quick, Recorder } { announce(mut app, "clip=$clip", "", text) }
+/// `hash`: the clip. `about`: only so that what is said about two recordings is there twice.
+priv fn announce(mut app: helm.App, hash: str, about: str, text: str) needs { helm.Quick, Recorder } {
     app.clips.said = text.clone()
-    helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), section: "clips" })
+    helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), section: "clips", hash: hash.clone(), about: about.clone() })
 }
 
 // --- The panel ----------------------------------------------------------------------------------------------------------
@@ -606,7 +610,7 @@ priv fn recorded(mut app: helm.App, kind: str, e: Event) needs { helm.Quick, Rec
             app.clips.room_ms = room(size, e.ms)
             if size >= FULL && is_on(app) {
                 stop(mut app)
-                say(mut app, "The recording ended by itself: it is as large as Clips takes, 2 GB.")
+                announce(mut app, "", e.id, "The recording ended by itself: it is as large as Clips takes, 2 GB.")
             }
         }
         "torn" => torn(mut app, e.why)
@@ -700,11 +704,11 @@ priv fn stopped(mut app: helm.App, e: Event) needs { helm.Quick, Recorder } {
     // By itself, as when the recorder failed.
     if app.clips.phase != .Saving { stop(mut app) }
     app.clips.phase = .Idle
-    if !app.clips.torn.is_empty() { let why = app.clips.torn.clone(); say(mut app, "The recording ended early, as it could not be written to this computer: $why") }
+    if !app.clips.torn.is_empty() { let why = app.clips.torn.clone(); announce(mut app, "", e.id, "The recording ended early, as it could not be written to this computer: $why") }
     let found = read_spool(app.config, e.id)
     if e.bytes == 0 || found.is_none() {
         delete_spool(app.config, e.id)
-        if app.clips.torn.is_empty() { say(mut app, "Could not record: nothing came from the screen or the camera.") }
+        if app.clips.torn.is_empty() { announce(mut app, "", e.id, "Could not record: nothing came from the screen or the camera.") }
         settle(mut app)
         return
     }
@@ -821,7 +825,7 @@ fn sent(mut app: helm.App, r: Sent) needs { helm.Quick, Recorder } {
         helm.log.warn(app.config, "clips", "a recording was not sent", "{\"spool\":${helm.quote(r.id)},\"error\":${helm.quote(r.error)}}")
         // When it ended early that was said already.
         if was.fresh && app.clips.torn.is_empty() {
-            say(mut app, if r.helmd { "The clip is saved on this computer, but not in Clips yet: ${r.error}" } else { "The clip is saved on this computer. It goes to Clips as soon as Helm’s engine runs again." })
+            announce(mut app, "", r.id, if r.helmd { "The clip is saved on this computer, but not in Clips yet: ${r.error}" } else { "The clip is saved on this computer. It goes to Clips as soon as Helm’s engine runs again." })
         }
     }
     if app.clips.sends.is_empty() && app.clips.late > 0 {
@@ -859,7 +863,7 @@ fn followed(mut app: helm.App, r: Step) needs { helm.Quick, Recorder } {
         }
     }
     if !r.link.is_empty() && r.fresh { Recorder.copy(r.link) }
-    if !r.say.is_empty() { say(mut app, if !r.link.is_empty() && r.fresh { "${r.say} · link copied" } else { r.say }) }
+    if !r.say.is_empty() { say_of(mut app, r.clip, if !r.link.is_empty() && r.fresh { "${r.say} · link copied" } else { r.say }) }
     pump(mut app)
 }
 
@@ -927,7 +931,7 @@ priv fn exported(mut app: helm.App, json: str) needs { helm.Quick, Recorder } {
     let e = std.json.decode<Export>(json) ?? Export { error: "it was lost" }
     if e.error.is_empty() { helm.Mac.reveal(e.path); return }
     helm.log.error(app.config, "clips", "export failed", "")
-    say(mut app, "Could not save the video: ${e.error}")
+    if is_clip(e.id) { say_of(mut app, e.id, "Could not save the video: ${e.error}") } else { say(mut app, "Could not save the video: ${e.error}") }
 }
 
 // --- The menu bar item --------------------------------------------------------------------------------------------------

@@ -118,12 +118,62 @@ test "a chat has the name that the lists show" {
     let task: Option<Task> = .Some(Task { id: "1", key: "HLM-1", title: "Book it" })
     assert label("", "side_chat", "a", "", .None) == "Untitled chat" && label("Ask · Safari", "side_chat", "a", "", .None) == "Safari"
     assert label("Point & Ask · Safari", "side_chat", "a", "What is this?", .None) == "What is this?" && label("Mine", "side_chat", "a", "No", task) == "Mine"
+    // A letter that is shorter as a small one (the Kelvin sign): a cut in the middle of another would end the app.
+    assert label("As\u{212A} · x", "side_chat", "a", "", .None) == "As\u{212A} · x"
     assert label("New chat", "side_chat", "a", "", task) == "HLM-1: Book it" && label("x", "task_thread", "a", "", task) == "HLM-1: Book it"
+}
+
+test "where room is short a chat's name has no task key, and search shows that key at the end" {
+    let task: Option<Task> = .Some(Task { id: "t1", key: "T-554", title: "QR codes" })
+    // `task-key.test.ts` has the same ones for the lists, the tabs and Ardia's sidebar.
+    for (title, task_id, known, want) in [
+        ("T-554: QR codes", "t1", true, "QR codes"), ("T-554: QR codes", "t1", false, "QR codes"), ("T-554: Old (branch)", "t1", true, "Old (branch)"), ("Branch · T-554: Old", "t1", true, "Branch · Old")
+        ("T-554: look at this", "", false, "T-554: look at this"), ("T-554: look at this", "t1", true, "T-554: look at this"), ("T-9: QR codes", "t1", true, "T-9: QR codes")
+        ("T-shirts: which", "t1", true, "T-shirts: which"), ("T-0: x", "t1", false, "T-0: x"), ("T-5: ", "t1", false, "T-5: "), ("T-5", "t1", false, "T-5"), ("é", "t1", false, "é")
+    ] { assert without_key(title, task_id, if known { task } else { .None }).0 == want }
+    let s = State.new()
+    assert chat_title(s, "", "") == "Chat" && chat_title(s, "T-554: look at this", "t1") == "look at this"
+    s.lists = std.json.decode<Lists>("{\"chats\":[{\"id\":\"c\",\"title\":\"T-554: QR codes\",\"taskId\":\"t1\",\"status\":\"archived\"},{\"id\":\"d\",\"title\":\"T-7: Gone\",\"taskId\":\"t7\"}],\"tasks\":[{\"id\":\"t1\",\"key\":\"T-554\",\"title\":\"QR codes\"}]}") ?? Lists {}
+    assert chat_title(s, "T-554: look at this", "t1") == "T-554: look at this"
+    let rows = s.lists.items().filter({ i => i.key.starts_with("chat:") }).map({ i => "${i.title} | ${i.detail}" })
+    assert rows == ["QR codes | T-554 · Archived", "Gone | T-7"]
+    let f: Found = std.json.decode<Found>("{\"typed\":\"554\",\"chats\":[{\"threadId\":\"c\",\"taskId\":\"t1\",\"title\":\"T-554: QR codes\"},{\"threadId\":\"e\",\"taskId\":\"t7\",\"title\":\"T-7: Gone\",\"snippet\":\"the 554 codes\"}]}") ?? Found {}
+    assert f.items(s, { _ => true }).map({ i => "${i.title} | ${i.detail}" }) == ["QR codes | T-554", "Gone | T-7 · the 554 codes"]
+}
+
+priv fn press(mut app: helm.App, kind: str, data: str) needs { helm.Quick } { hear(mut app, helm.Msg { to: "search", kind: kind.clone(), data: data.clone() }) }
+priv fn opened(mut app: helm.App) needs { helm.Quick } { let _ = call(mut app, helm.Call { id: "1", method: "search.open", params: "{\"sent\":9000000000000,\"tabs\":[{\"id\":\"t1\",\"title\":\"Mine\",\"url\":\"https://a.test/\",\"at\":5}]}" }) }
+test "the panel goes once what was chosen is there, or after a moment, and a second press does nothing" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.test.TempDir.with_prefix("helm-search")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", own: dir.path().clone(), port: 4342 })
+        app.link.up = true
+        opened(mut app)
+        press(mut app, "press", "url:https://a.test")
+        press(mut app, "press", "url:https://a.test")
+        assert app.search.open && app.take_frames().len() == 1
+        press(mut app, "went", "yes")
+        assert !app.search.open
+        // One that takes long doesn't keep it, and never closes the next one.
+        opened(mut app)
+        press(mut app, "press", "url:https://a.test")
+        app.now += GOING_MS
+        while app.next() is .Some(m) { if m.to == "search" { hear(mut app, m) } }
+        assert !app.search.open
+        opened(mut app)
+        press(mut app, "went", "yes")
+        press(mut app, "there", "")
+        assert app.search.open
+        press(mut app, "typed", "ask")
+        press(mut app, "press", "action:ask")
+        assert !app.search.open
+    }
 }
 
 test "words inside chats come from helmd; handed-on work stays out" {
     let f: Found = std.json.decode<Found>("{\"typed\":\"harbour\",\"chats\":[{\"threadId\":\"a\",\"title\":\"Trip\",\"messageId\":\"m1\",\"snippet\":\"the  harbour\\nis nice\"},{\"threadId\":\"b\",\"title\":\"Quiet\"}],\"tasks\":[{\"id\":\"9\",\"title\":\"Sailing\",\"status\":\"shipped\"}]}") ?? Found {}
-    let all = f.items({ id => id != "b" })
+    let all = f.items(State.new(), { id => id != "b" })
     assert all.map({ i => "${i.key} ${i.found}" }) == ["task:9 harbour", "chat:a harbour"]
     assert all[1].detail == "the harbour is nice" && all[1].target == .Page("agents", "thread=a&message=m1")
 }

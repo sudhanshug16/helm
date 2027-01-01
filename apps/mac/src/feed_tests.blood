@@ -7,6 +7,7 @@ priv fn state(threads: [Thread], asks: [Ask]) -> State {
     s.asks = asks.to_vec()
     s
 }
+priv fn named(s: State) -> Vec<News> { news(s, helm.search.State.new(), 0) }
 priv fn seen(all: [News]) -> Vec<str> { all.to_vec().map { n => "${if n.waits { "waits" } else { "new" }} ${n.chat} ${n.title}" } }
 
 test "the number counts chats with something new, not messages or hidden chats, newest first" {
@@ -17,8 +18,8 @@ test "the number counts chats with something new, not messages or hidden chats, 
         Thread { kind: "system_internal", ..thread("title", 1, "2026-01-01") }
         Thread { title: "", ..thread("c", 1, "2026-01-02") }
     ]
-    assert seen(news(state(threads, []))) == ["new b b", "new c Chat", "new a a"]
-    assert news(State.new()).is_empty()
+    assert seen(named(state(threads, []))) == ["new b b", "new c Chat", "new a a"]
+    assert named(State.new()).is_empty()
 }
 
 test "a chat that waits for an answer comes first and counts once, however much is asked in it" {
@@ -30,7 +31,34 @@ test "a chat that waits for an answer comes first and counts once, however much 
     let asks = [
         Ask { thread: "a" }, Ask { thread: "a" }, Ask { thread: "inner" }, Ask { task: "t1" }, Ask { title: "Hub key" }, Ask { thread: "a", status: "provided" }
     ]
-    assert seen(news(state(threads, asks))) == ["waits work work", "waits b b", "waits a a", "waits  Hub key"]
+    assert seen(named(state(threads, asks))) == ["waits work work", "waits b b", "waits a a", "waits  Hub key"]
+}
+
+priv fn of(id: str, more: Thread) -> Thread { Thread { id: id.clone(), title: id.clone(), ..more.clone() } }
+test "a question shows in the chat that handed the work on, however often, else in its task's own chat or the oldest" {
+    let threads = [
+        of("a", Thread {}), of("w", Thread { handoff: .Some(Handoff {}), parent: "a" }), of("x", Thread { handoff: .Some(Handoff {}), parent: "w" })
+        of("new", Thread { task: "t", created: "2" }), of("old", Thread { task: "t", created: "1" }), of("gone", Thread { task: "t", created: "0", status: "archived" })
+        of("own", Thread { task: "u", kind: "task_thread", created: "9" }), of("first", Thread { task: "u", created: "1" })
+    ]
+    let s = state(threads, [])
+    for (thread, task, want) in [("a", "", "a"), ("x", "", "a"), ("gone", "t", "old"), ("", "u", "own"), ("nowhere", "", ""), ("gone", "", "")] {
+        assert (if asked_in(s, thread, task) is .Some(t) { t.id } else { "" }) == want
+    }
+}
+
+test "a run that waits on another computer counts as well, but not for more than a day, nor twice" {
+    let s = state([thread("a", 0, "1")], [])
+    let day = 1_767_225_600_000u64
+    s.runs.insert("r1", Run { id: "r1", thread: "a", status: "waiting_input", started: "2026-01-01T00:00:00Z", summary: "Waiting for secret input: Billing key" })
+    let all = questions(s, day + 1_000)
+    assert all.len() == 1 && all[0].elsewhere && !all[0].id.contains("Billing")
+    assert seen(news(s, helm.search.State.new(), day + 1_000)) == ["waits a a"]
+    assert questions(s, day + DAY_MS + 1).is_empty()
+    // With its form it is one question, and can be answered here.
+    s.asks.push(Ask { id: "q", thread: "a", run: "r1" })
+    let one = questions(s, day)
+    assert one.len() == 1 && !one[0].elsewhere
 }
 
 test "the menu names eight of them, and has no line that does nothing" {
@@ -142,6 +170,132 @@ test "nothing is said in quiet hours" {
         for (kind, status) in [("run.started", "running"), ("run.finished", "completed")] { tell(mut app, "{\"type\":\"$kind\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"$status\"}}") }
         settle(mut app, 2_000)
         assert said(app).text == ""
+    }
+}
+
+priv fn ask(id: str, chat: str, status: str) -> str { "{\"type\":\"secret_request.${if status == "pending" { "created" } else { "resolved" }}\",\"request\":{\"id\":\"$id\",\"title\":\"Staging key\",\"threadId\":\"$chat\",\"status\":\"$status\"}}" }
+/// The notification that was taken away last.
+priv fn gone(app: helm.App) -> str needs { helm.Quick } {
+    let file = "${app.config.own}/notice-gone.txt"
+    let text = std.sys.Fs.read_text(file) catch { _ => return "" }
+    let _: Option<()> = try std.sys.Fs.remove(file)
+    text
+}
+
+test "a question is said once, by the chat's name and never by what is asked, and its notification stays until it is answered" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        app.feed.known = true
+        tell(mut app, ask("q1", "w", "pending"))
+        settle(mut app, 1_000)
+        assert said(app).text == ""
+        settle(mut app, 600)
+        let first = said(app)
+        assert first.text == "Waiting for you · Trip" && first.chat == "a" && !first.read
+        settle(mut app, 60_000)
+        // A reply there adds none, and reading the chat doesn't answer it.
+        for json in [
+            "{\"type\":\"message.created\",\"message\":{\"id\":\"m1\",\"threadId\":\"a\",\"authorType\":\"owner\"}}", "{\"type\":\"run.started\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"running\"}}"
+            "{\"type\":\"run.finished\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"completed\"}}", "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"unreadCount\":1}}"
+            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"unreadCount\":0}}"
+        ] { tell(mut app, json) }
+        settle(mut app, 2_000)
+        assert said(app).text == "" && gone(app) == ""
+        // Another one in the same chat is news. What is kept on the disk says nothing about it.
+        tell(mut app, ask("q2", "a", "pending"))
+        settle(mut app, 2_000)
+        assert said(app).text == "Waiting for you · Trip"
+        assert !std.sys.Fs.read_text("${dir.path()}/asked.json")?.contains("Staging")
+        tell(mut app, ask("q1", "w", "provided"))
+        assert gone(app) == ""
+
+        // Helm is opened again: not said again, and one answered then loses the notification from before.
+        let app = with_app(dir.path())
+        hear(mut app, helm.Msg { to: "*", kind: "started" })
+        app.feed.known = true
+        tell(mut app, ask("q2", "a", "pending"))
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+        tell(mut app, ask("q2", "a", "provided"))
+        assert gone(app) == "chat:a"
+        // Answered at once, it is never said.
+        tell(mut app, ask("q3", "", "pending"))
+        tell(mut app, ask("q3", "", "provided"))
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+        tell(mut app, ask("q4", "", "pending"))
+        settle(mut app, 2_000)
+        assert said(app).text == "Waiting for you"
+        tell(mut app, ask("q4", "", "provided"))
+        assert gone(app) == "page:settings#tab=secrets"
+    }
+}
+
+test "a question waits for the end of Quiet Time and for helmd's lists, and isn't said over a page that shows it" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        app.feed.known = true
+        tell(mut app, "{\"type\":\"quiet_time.changed\",\"config\":{\"enabled\":true,\"startHour\":5,\"endHour\":5,\"timezone\":\"Europe/Paris\"}}")
+        tell(mut app, ask("q1", "a", "pending"))
+        for _ in 0..4 { settle(mut app, 30_000) }
+        assert said(app).text == ""
+        // Hours that can't be read hold nothing back.
+        tell(mut app, "{\"type\":\"quiet_time.changed\",\"config\":{\"enabled\":true,\"startHour\":5,\"endHour\":5,\"timezone\":\"Nowhere\"}}")
+        hear(mut app, helm.Msg { to: "feed", kind: "down" })
+        settle(mut app, 30_000)
+        assert said(app).text == ""
+        app.feed.known = true
+        settle(mut app, 2_000)
+        assert said(app).text == "Waiting for you · Trip"
+
+        let on = helm.Call { id: "1", method: "chat.onScreen", params: "{\"threadId\":\"a\",\"on\":true}" }
+        assert call(mut app, on) is .Now(_)
+        tell(mut app, ask("q2", "a", "pending"))
+        settle(mut app, 1_600)
+        assert said(app).read
+        // It closed without a word, and a later question is said.
+        settle(mut app, 10_000)
+        tell(mut app, ask("q3", "a", "pending"))
+        settle(mut app, 1_600)
+        let last = said(app)
+        assert last.text == "Waiting for you · Trip" && !last.read
+    }
+}
+
+priv fn run(status: str) -> str { "{\"type\":\"run.updated\",\"run\":{\"id\":\"r5\",\"threadId\":\"a\",\"status\":\"$status\"}}" }
+test "a run that waits is said each time, and a reply in that chat is still news" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        app.feed.known = true
+        for _ in 0..2 {
+            tell(mut app, run("waiting_input"))
+            settle(mut app, 1_600)
+            assert said(app).text == "Waiting for you · Trip"
+            tell(mut app, run("running"))
+            assert gone(app) == "chat:a"
+        }
+        // helmd's list knows better than what was heard before the connection broke.
+        tell(mut app, run("waiting_input"))
+        settle(mut app, 1_600)
+        hear(mut app, helm.Msg { to: "feed", kind: "up" })
+        hear(mut app, helm.Msg { to: "feed", kind: "lists", data: std.json.encode(Lists { threads: [thread("a", 0, "1")] }) })
+        assert gone(app) == "chat:a" && app.feed.asking.is_empty()
+    }
+}
+
+test "the Hub signed this computer out" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        tell(mut app, "{\"type\":\"hub.signed_out\",\"message\":\"Signed out of the Hub.\"}")
+        assert said(app).text == "Signed out of the Hub."
     }
 }
 

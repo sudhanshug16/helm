@@ -1,4 +1,4 @@
-/// Addresses other apps hand to Helm: `helm://chat/…`, and web pages while Helm is the default browser. And the two things
+/// Addresses other apps hand to Helm: `helm://chat/…`, `helm://join?link=…` from the page of a Hub's join link, and web pages while Helm is the default browser. And the two things
 /// a page may open: the Cloud folder and Ardia's settings.
 namespace helm.links
 
@@ -16,15 +16,17 @@ pub enum Link {
     /// An App in the App Editor, and its page or nothing.
     Page(str, str)
     Web(str)
+    /// A Hub's join link, as a web address. Whoever has it can use it, once.
+    Join(str)
     None
 }
 
-/// What an address from outside leads to. Anything else than the two kinds above leads nowhere.
+/// What an address from outside leads to. Anything else than what is above leads nowhere.
 pub fn read(raw: str) -> Link {
     let text = raw.trim()
     let u = std.url.parse(text) catch { std.Malformed { .. } => return .None }
     match u.scheme {
-        "helm" => if text.len() <= MOST_CHAT { chat(u) } else { .None }
+        "helm" => if text.len() <= MOST_CHAT { if u.host == "join" { join(u) } else { chat(u) } } else { .None }
         "http" | "https" => if text.len() > MOST_WEB || u.host.is_empty() || !u.userinfo.is_empty() { .None } else { .Web(u.text.clone()) }
         _ => .None
     }
@@ -45,9 +47,23 @@ priv fn chat(u: std.url.Url) -> Link {
         _ => .None
     }
 }
+/// `helm://join?link=<hub>/join#<token>`, as `parseHubJoinLink` has it: the Hub's address is made anew, and the token is only letters.
+priv fn join(u: std.url.Url) -> Link {
+    if !(u.path.is_empty() || u.path == "/") { return .None }
+    let link = std.url.query_param(u.query ?? "", "link") catch { _ => return .None }
+    let hub = std.url.parse(link.trim()) catch { std.Malformed { .. } => return .None }
+    if (hub.scheme != "https" && hub.scheme != "http") || hub.host.is_empty() || !hub.userinfo.is_empty() { return .None }
+    let path = if hub.path.ends_with("/") { hub.path[0..hub.path.len() - 1].clone() } else { hub.path.clone() }
+    let token = hub.fragment ?? ""
+    if !path.ends_with("/join") || token.len() < 20 || token.len() > 200 || !are_plain(token) { return .None }
+    let port = if hub.port is .Some(p) { ":$p" } else { "" }
+    .Join("${hub.scheme}://${hub.host}$port$path#$token")
+}
 /// Nothing that could mean more than a name where it ends up.
 priv fn is_id(text: str) -> bool {
-    if text.is_empty() || text.len() > 128 { return false }
+    !text.is_empty() && text.len() <= 128 && are_plain(text)
+}
+priv fn are_plain(text: str) -> bool {
     for i in 0..text.len() {
         let c = text.byte(i)
         if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
@@ -80,6 +96,13 @@ priv fn open(mut app: helm.App, raw: str) needs { helm.Quick } {
     match read(raw) {
         .Chat(id) => { said(app, "thread"); helm.ardia.open_chat(mut app, id) }
         .Page(id, page) => { said(app, "studio"); helm.ardia.open_page(mut app, "apps", "app=$id${if page.is_empty() { "" } else { "&page=$page" }}") }
+        // Any web page can open this, so nothing happens yet: Helm's settings ask the person. The link itself is not logged.
+        .Join(link) => {
+            helm.log.info(app.config, "app", "join link received", "")
+            let hash = "tab=hub&join="
+            std.url.encode_component(mut hash, link)
+            helm.ardia.open_page(mut app, "settings", hash)
+        }
         .Web(url) => {
             let u = std.url.parse(url) catch { std.Malformed { .. } => return }
             helm.log.info(app.config, "app", "web address passed to Ardia", "{\"url\":${helm.quote("${u.scheme}://${u.host}")}}")

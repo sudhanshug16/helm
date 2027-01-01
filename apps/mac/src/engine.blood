@@ -283,6 +283,8 @@ priv fn Runner.alive(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs,
         return true
     }
     let _ = (move proc).close_exit() catch { std.sys.IoError { .. } => exit }
+    // Whoever has the port from now on has to be looked at again.
+    r.running = false
     let clean = exit is .Code { code: 0 } || exit is .Signal { number: 15 }
     let lines = if clean { [] } else { error_lines(r.tail(log_from)) }
     r.log(if clean { "info" } else { "error" }, "helmd exited", "{\"exit\":${helm.quote("$exit")},\"uptimeMs\":${now_ms() - since},\"stderr\":${std.json.encode(lines)}}")
@@ -345,8 +347,9 @@ priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
     let port = probe(r.config.port)
     let h: Option<helm.helmd.Holder> = .None
     if port == .Healthy {
-        // Anybody can say what helmd says. Nobody else can take the port from one that runs.
-        if own || r.running { return Found { port, holder: .None, missing: false } }
+        // Anybody can say what helmd says. Nobody else can take the port from this app's own while that runs; one that something
+        // else started can have ended since the last look.
+        if own { return Found { port, holder: .None, missing: false } }
         h = helm.helmd.holder(r.config.port)
         if h is .Some(known) { if known.trusted { return Found { port, holder: .None, missing: false } } }
         port = .Other
@@ -364,7 +367,11 @@ priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
         r.listen()
         if r.closing { return Found { port: .Free, holder: .None, missing: false } }
         let port = probe(r.config.port)
-        if port == .Healthy { return Found { port, holder: .None, missing: false } }
+        if port == .Healthy {
+            // Somebody else's program can have been quicker.
+            if helm.helmd.holder(r.config.port) is .Some(other) && !other.trusted { return Found { port: .Other, holder: .Some(other), missing: false } }
+            return Found { port, holder: .None, missing: false }
+        }
         if !r.alive() { return Found { port: .Free, holder: .None, missing: false } }
         if now_ms() >= until {
             r.log("warn", "helmd start timed out", "{\"state\":${helm.quote("$port")}}")

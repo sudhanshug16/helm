@@ -85,12 +85,12 @@ priv fn take(mut app: helm.App, text: str) needs { helm.Quick } {
 
 /// The calls a page may make. The same list as `DESKTOP_CALLS` in packages/protocol/src/desktop-link.ts, and the app's own
 /// check of it: never one that starts a microphone or a capture, or that opens what the caller names.
-pub const KNOWN: [str; 29] = [
+pub const KNOWN: [str; 30] = [
     "app.status", "permissions.get", "permissions.request", "permissions.openSettings", "dictation.sync", "dictation.hotkey"
     "hotkeys.pause", "recordings.list", "recordings.retry", "recordings.delete", "microphone.get", "microphone.set"
     "microphone.name", "microphone.forget", "pointAsk.get", "pointAsk.set", "pointAsk.start", "recorder.open", "clips.export"
     "cli.status", "cli.install", "logs.open", "telemetry.get", "telemetry.set", "diagnostics.get", "cloudFolder.open"
-    "browserSettings.open", "search.open", "search.more"
+    "browserSettings.open", "chat.onScreen", "search.open", "search.more"
 ]
 pub fn known_call(method: str) -> bool { for m in KNOWN { if m == method { return true } }; false }
 
@@ -134,8 +134,7 @@ pub fn is_allowed(what: Place) -> bool {
 /// `thr_` and a ULID.
 priv fn is_thread(id: str) -> bool {
     if id.len() != 30 || !id.starts_with("thr_") { return false }
-    for i in 4..30 { if !"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(id[i..i + 1]) { return false } }
-    true
+    helm.clips.is_ulid(id, 4)
 }
 /// `/app/?popout=section:<name>&bare=1`, and `#…` or nothing.
 priv fn is_page(path: str) -> bool {

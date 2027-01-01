@@ -26,6 +26,8 @@ pub struct State {
     /// What is shown, and the row the arrows went to. Without one it is the first, whatever comes in later.
     priv sections: Vec<Section> = []
     priv picked: str = ""
+    /// Something was chosen, and the panel goes once that is there: a second press must not go twice.
+    priv going: bool = false
     priv dark: bool = false
     priv x: i64 = 0
     priv y: i64 = 0
@@ -36,6 +38,8 @@ pub fn State.new() -> State { State {} }
 priv const LATE_MS: u64 = 1_400
 /// helmd searches inside chats, so it is asked once the person pauses.
 priv const PAUSE_MS: u64 = 90
+/// How long the panel stays at most once something was chosen.
+priv const GOING_MS: u64 = 400
 pub const WIDTH: i64 = 640
 pub const HEIGHT: i64 = 480
 
@@ -48,7 +52,12 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
             app.search.lists.update(std.json.decode<Lists>(msg.data) ?? Lists {})
             if app.search.open { gather(mut app); draw(mut app) }
         }
-        "went" => if msg.data != "yes" { helm.log.warn(app.config, "app", "what was chosen in search is gone", "") }
+        "went" => {
+            if msg.data != "yes" { helm.log.warn(app.config, "app", "what was chosen in search is gone", "") }
+            if app.search.going { close(mut app) }
+        }
+        // From `ardia`, or after a while.
+        "there" => if app.search.going { close(mut app) }
         "project" => if msg.data.is_empty() { helm.log.warn(app.config, "app", "a project's chat could not be opened", "") } else { helm.ardia.open_chat(mut app, msg.data) }
         "ending" => close(mut app)
         _ if !app.search.open => {}
@@ -64,7 +73,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
             let f: Found = std.json.decode<Found>(msg.data) ?? Found {}
             if f.typed != app.search.typed.trim() { return }
             let state = app.feed
-            app.search.found = f.items({ id => helm.feed.is_chat(state, id) })
+            app.search.found = f.items(app.search, { id => helm.feed.is_chat(state, id) })
             draw(mut app)
         }
         "move" => step(mut app, msg.data == "down")
@@ -140,6 +149,7 @@ priv fn open(mut app: helm.App, move o: Opening) needs { helm.Quick } {
 priv fn close(mut app: helm.App) needs { helm.Quick } {
     if !app.search.open { return }
     app.cancel("search", "ask")
+    app.cancel("search", "there")
     app.search = State { lists: std.mem.replace(mut app.search.lists, Lists {}) }
     draw(mut app)
 }
@@ -147,9 +157,11 @@ priv fn close(mut app: helm.App) needs { helm.Quick } {
 priv fn gather(mut app: helm.App) { app.search.items = merge(app.config.page(), app.search.lists.items(), app.search.tabs, app.search.bookmarks, app.search.visits) }
 
 priv fn choose(mut app: helm.App, key: str) needs { helm.Quick } {
+    if app.search.going { return }
     let .Some(target) = find(app.search, key) else { return }
-    // First, so the keyboard is back in the browser when it goes to the tab.
-    close(mut app)
+    // Gone at once: another window of the app comes in its place. Otherwise it goes there first. Away before that, macOS gives the
+    // keyboard back to the window the panel was called from, and that can come after the chosen one was brought forward.
+    if target is .Ask || target is .Record { close(mut app) } else { app.search.going = true; app.after(GOING_MS, "search", "there", "") }
     match target {
         // The plugin opens a bookmark too: given to Ardia from outside, an address gets a small window of its own.
         .Tab(id) => helm.link.show(mut app, .Tab(id.clone()), "search", "went")

@@ -21,7 +21,7 @@ test "a place helmd would end the link over is never asked for" {
     show(mut app, .Page("/app/?popout=section:agents&bare=1"), "ardia", "shown 3")
     show(mut app, .Tab("tab-1"), "search", "shown 4")
     assert app.take_frames().len() == 4
-    for id in ["foo", "", "thr_1", "thr_01jzzzzzzzzzzzzzzzzzzzzzzz", "thr_01JZZZZZZZZZZZZZZZZZZZZZZI", "app_01JZZZZZZZZZZZZZZZZZZZZZZZ"] { show(mut app, .Chat(id.clone()), "ardia", "shown") }
+    for id in ["foo", "", "thr_1", "thr_01jzzzzzzzzzzzzzzzzzzzzzzz", "thr_01JZZZZZZZZZZZZZZZZZZZZZZI", "app_01JZZZZZZZZZZZZZZZZZZZZZZZ", "thr_ééééééééééééé"] { show(mut app, .Chat(id.clone()), "ardia", "shown") }
     for path in ["", "/app/", "/app/zz", "/app/?popout=section:&bare=1", "/app/?popout=section:agents&bare=12", "/app/?popout=section:agents&bare=1#a b", "/app/?popout=section:Agents&bare=1"] { show(mut app, .Page(path.clone()), "ardia", "shown") }
     show(mut app, .Tab(""), "search", "shown")
     assert app.take_frames().is_empty()

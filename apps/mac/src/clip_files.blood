@@ -529,9 +529,11 @@ pub struct Export {
 
 /// `clp_` and a ULID, as `ClipId` of the protocol. It becomes part of an address.
 pub fn is_clip(id: str) -> bool {
-    if id.len() != 30 || !id.starts_with("clp_") { return false }
-    // Byte by byte: a cut through a letter of more than one would end the app.
-    for i in 4..30 {
+    id.len() == 30 && id.starts_with("clp_") && is_ulid(id, 4)
+}
+/// What follows `from` in an id. Byte by byte: a cut through a letter of more than one would end the app.
+pub fn is_ulid(id: str, from: u64) -> bool {
+    for i in from..id.len() {
         let b = id.byte(i)
         if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z')) || b == 'I' || b == 'L' || b == 'O' || b == 'U' { return false }
     }

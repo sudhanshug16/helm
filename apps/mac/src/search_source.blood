@@ -77,7 +77,7 @@ priv fn commands() -> Vec<Item> {
     out
 }
 
-priv fn ms(at: str) -> u64 { let t = std.time.parse_rfc3339(at) catch { std.Malformed { .. } => return 0 }; if t.ns > 0 { (t.ns / 1_000_000).to_u64() } else { 0 } }
+pub fn ms(at: str) -> u64 { let t = std.time.parse_rfc3339(at) catch { std.Malformed { .. } => return 0 }; if t.ns > 0 { (t.ns / 1_000_000).to_u64() } else { 0 } }
 /// One line of it.
 priv fn line(text: str, most: u64) -> str { helm.cut(std.text.join(helm.feed.words(text), " "), most) }
 priv fn page(section: str, name: str, id: str) -> Target {
@@ -88,11 +88,40 @@ priv fn page(section: str, name: str, id: str) -> Target {
 
 /// The name a list shows for a chat (`chatLabel` in `chat-list.ts`).
 fn label(title: str, kind: str, id: str, question: str, task: Option<Task>) -> str {
-    let low = std.text.lower(title)
+    // In small letters it is as long as before, so one place is the same in both. Other alphabets have letters that aren't.
+    let low = std.text.ascii_lower_str(title)
     let about = if low.starts_with("ask · ") { title["Ask · ".len()..title.len()].clone() } else if low.starts_with("point & ask · ") { title["Point & Ask · ".len()..title.len()].clone() } else { "" }
     let generic = !about.is_empty() || title.is_empty() || title == "Main"
     if task is .Some(t) && !t.title.is_empty() && (kind == "task_thread" || t.thread == id || generic || title == "New chat") { return "${t.key}: ${t.title}" }
     if generic && !question.is_empty() { question.clone() } else if !about.is_empty() { about } else if title.is_empty() { "Untitled chat" } else { title.clone() }
+}
+
+/// A chat's title where room is short, without the task key that Helm put before it ("T-554: QR codes"), and that key. A title that
+/// only looks like it, such as a first line someone typed, stays (`withoutTaskKey` in `chat-list.ts`).
+pub fn without_key(title: str, task_id: str, task: Option<Task>) -> (str, str) {
+    let whole = (title.clone(), "")
+    if task_id.is_empty() { return whole }
+    let (mark, lead, at) = ("Branch · ", "", 0u64)
+    while title[at..title.len()].starts_with(mark) { lead.push(mark); at += mark.len() }
+    let from = at
+    if !title[at..title.len()].starts_with("T-") { return whole }
+    at += 2
+    let digits = at
+    while at < title.len() && title.byte(at) >= '0' && title.byte(at) <= '9' { at += 1 }
+    if at == digits || title.byte(digits) == '0' || !title[at..title.len()].starts_with(": ") || at + 2 == title.len() { return whole }
+    let (key, rest) = (title[from..at].clone(), title[at + 2..title.len()].clone())
+    // A branch is named after its chat, and keeps that name when the task gets another.
+    if task is .Some(t) && !(t.key == key && (t.title == rest || !lead.is_empty() || rest.ends_with(" (branch)"))) { return whole }
+    ("$lead$rest", key)
+}
+fn State.task(s: State, id: str) -> Option<Task> {
+    if !id.is_empty() && s.lists.tasks is .Some(all) { for t in all { if t.id == id { return .Some(t.clone()) } } }
+    .None
+}
+/// A chat's name in the menu and in notifications.
+pub fn chat_title(s: State, title: str, task: str) -> str {
+    let (name, _) = without_key(title, task, s.task(task))
+    if name.is_empty() { "Chat" } else { name }
 }
 
 fn task_item(t: Task, chats: [str]) -> Item {
@@ -121,8 +150,11 @@ fn Lists.items(l: Lists) -> Vec<Item> {
         if c.handoff.is_some() || c.kind == "system_internal" || taken.contains(c.id) { continue }
         let task: Option<Task> = if task_at.get_cloned(c.task) is .Some(n) { .Some(tasks[n].clone()) } else { .None }
         let archived = c.status == "archived"
-        let (key, words): (str, Vec<str>) = if task is .Some(t) { (t.key.clone(), [t.title.clone()]) } else { ("", []) }
-        out.push(Item { key: "chat:${c.id}", group: .Chats, title: label(c.title, c.kind, c.id, c.question, task), detail: if archived { "Archived" } else { key }, words, at: ms(c.updated), lift: if archived { -6.0 } else { 0.0 }, target: .Chat(c.id.clone()) }.ready())
+        let (title, key) = without_key(label(c.title, c.kind, c.id, c.question, task), c.task, task)
+        let words: Vec<str> = []
+        if task is .Some(t) { key = t.key.clone(); words.push(t.title.clone()) }
+        if archived { key = if key.is_empty() { "Archived" } else { "$key · Archived" } }
+        out.push(Item { key: "chat:${c.id}", group: .Chats, title, detail: key, words, at: ms(c.updated), lift: if archived { -6.0 } else { 0.0 }, target: .Chat(c.id.clone()) }.ready())
     }
     for n in 0..tasks.len() { out.push(task_item(tasks[n], own[n])) }
     for p in projects { out.push(Item { key: "project:${p.id}", also: ["chat:${project_chat(p.id)}"], group: .Projects, title: p.name.clone(), words: [line(p.description, 120)], lift: 1.0, target: .Project(p.id.clone()) }.ready()) }
@@ -187,7 +219,7 @@ fn ask_lists(c: helm.Config) -> Lists needs { Ask } {
 }
 
 @derive(std.Json)
-priv struct Hit { @std.Json(rename: "threadId") id: str = "", title: str = "", kind: str = "", @std.Json(rename: "messageId") message: str = "", snippet: str = "", @std.Json(rename: "updatedAt") updated: str = "" }
+priv struct Hit { @std.Json(rename: "threadId") id: str = "", @std.Json(rename: "taskId") task: str = "", title: str = "", kind: str = "", @std.Json(rename: "messageId") message: str = "", snippet: str = "", @std.Json(rename: "updatedAt") updated: str = "" }
 @derive(std.Json) priv struct Hits { items: Vec<Hit> = [] }
 /// What only helmd can find: words inside chats, finished tasks, older memory.
 @derive(std.Json)
@@ -203,8 +235,8 @@ fn ask_found(c: helm.Config, typed: str) -> Found needs { Ask } {
     }
 }
 
-/// `is_chat` says no for work that was handed on, which helmd finds too.
-fn Found.items(f: Found, is_chat: |str| -> bool) -> Vec<Item> {
+/// `is_chat` says no for work that was handed on, which helmd finds too. `names` has the tasks that chats belong to.
+fn Found.items(f: Found, names: State, is_chat: |str| -> bool) -> Vec<Item> {
     let out: Vec<Item> = []
     for t in f.tasks {
         let own: Vec<str> = if t.thread.is_empty() { [] } else { [t.thread.clone()] }
@@ -215,7 +247,13 @@ fn Found.items(f: Found, is_chat: |str| -> bool) -> Vec<Item> {
         let hash = "thread="
         std.url.encode_component(mut hash, h.id)
         if !h.message.is_empty() { hash.push("&message="); std.url.encode_component(mut hash, h.message) }
-        out.push(Item { key: "chat:${h.id}", group: .Chats, title: if h.title.is_empty() { "Untitled chat" } else { h.title.clone() }, detail: line(h.snippet, 120), at: ms(h.updated), target: if h.message.is_empty() { Target.Chat(h.id.clone()) } else { Target.Page("agents", hash) } }.ready())
+        let task = names.task(h.task)
+        let (title, key) = without_key(h.title, h.task, task)
+        let words: Vec<str> = if key.is_empty() { [] } else { [key.clone()] }
+        let said = line(h.snippet, 120)
+        let number = if task is .Some(t) { t.key.clone() } else { key }
+        let detail = if number.is_empty() { said } else if said.is_empty() { number } else { "$number · $said" }
+        out.push(Item { key: "chat:${h.id}", group: .Chats, title: if title.is_empty() { "Untitled chat" } else { title }, detail, words, at: ms(h.updated), target: if h.message.is_empty() { Target.Chat(h.id.clone()) } else { Target.Page("agents", hash) } }.ready())
     }
     for m in f.matters { out.push(matter_item(m)) }
     for i in 0..out.len() { out[i].found = f.typed.clone() }

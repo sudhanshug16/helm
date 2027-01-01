@@ -49,6 +49,8 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "opened" => {
             let .Some(i) = find(app, id) else { return }
             let w = app.ardia.ways.remove(i) catch { NotFound {} => return }
+            // The search panel stays over the browser until then.
+            app.tell("search", "there", "")
             if msg.data == "yes" { return }
             helm.log.warn(app.config, "app", "could not open Ardia", "")
             missing(mut app, w.url)
