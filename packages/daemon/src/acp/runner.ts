@@ -181,6 +181,7 @@ export class AcpRunner {
   private readonly threadLocks = new Map<string, Promise<void>>();
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
+  private unsubscribeRole?: () => void;
   private sweepTimer?: ReturnType<typeof setInterval>;
   /** Native `codex app-server` backend for `codex-acp` roles. */
   private readonly codex: CodexAppServerRunner;
@@ -235,6 +236,7 @@ export class AcpRunner {
       }
       if (e.type === "run.started" && e.run.status === "queued") this.claude.passOn(e.run.threadId);
     });
+    this.unsubscribeRole = this.opts.core.onRoleChange(() => this.claude.passOn());
     this.sweepTimer = setInterval(() => this.sweep(), 60_000);
     (this.sweepTimer as { unref?: () => void }).unref?.();
   }
@@ -244,6 +246,7 @@ export class AcpRunner {
     this.claude.stop();
     this.bare.stop();
     this.unsubscribe?.();
+    this.unsubscribeRole?.();
     clearInterval(this.sweepTimer);
     for (const turn of this.turnsByRun.values()) this.releaseTurn(turn);
     for (const c of this.conns.values()) c.proc.kill();

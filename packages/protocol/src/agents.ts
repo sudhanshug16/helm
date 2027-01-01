@@ -203,6 +203,9 @@ export const AgentRun = z.object({
 });
 export type AgentRun = z.infer<typeof AgentRun>;
 
+/** Author of the message that brings the result of a background chat. */
+export const HANDOFF_RESULT_AUTHOR_ID = "helm-handoff";
+
 /** Summary of a cancelled run that a new message cut short, as opposed to Stop. */
 export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";
 

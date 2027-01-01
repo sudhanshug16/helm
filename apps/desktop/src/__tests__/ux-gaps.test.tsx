@@ -377,3 +377,73 @@ test("only the originating chat announces requested work once, and only when awa
   const result = { type: "message.created" as const, message: { ...message(main.id, 2), runId: worker.id } };
   expect(receive(receive(done, result), result).notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
 });
+
+test("a run that answers while a background command keeps going notifies once now, and not again when it ends with nothing new", () => {
+  const active = run();
+  const main: Thread = {
+    id: active.threadId, roleId: active.agentId, title: "Chat", kind: "role_main", status: "active",
+    autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso(),
+  };
+  const ownerMsg = { ...message(main.id, 1), authorType: "owner" as const, content: "start the dev server" };
+  let state: HelmState = {
+    ...initial, section: "board", defaultRoleId: main.roleId, threads: [main], runs: [active],
+    messages: { [main.id]: [ownerMsg] },
+  };
+  const answer = { ...message(main.id, 2), runId: active.id, content: "Dev server is running." };
+  state = receive(state, {
+    type: "message.tool_call", threadId: main.id, runId: active.id, messageId: answer.id,
+    toolCall: { id: "bg_1", tool: "acp.execute", input: { command: "bun dev" }, status: "running", background: true },
+  });
+  // Answer lands while the background command keeps the run open: notify right away.
+  state = receive(state, { type: "message.created", message: answer });
+  expect(state.notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
+  expect(state.notices[0]!.at).toEqual({ place: "chat", id: main.id });
+  // Replayed message.created does not notify again.
+  state = receive(state, { type: "message.created", message: answer });
+  expect(state.notices).toHaveLength(1);
+  // Background command ends and the run finishes with no new answer: no second notice.
+  state = receive(state, {
+    type: "message.tool_call", threadId: main.id, runId: active.id, messageId: message(main.id, 3).id,
+    toolCall: { id: "bg_1", tool: "acp.execute", input: { command: "bun dev" }, status: "succeeded" },
+  });
+  state = receive(state, { type: "message.created", message: { ...message(main.id, 3), runId: active.id, content: "" } });
+  state = receive(state, { type: "run.finished", run: { ...active, status: "completed" } });
+  expect(state.notices).toHaveLength(1);
+  expect(state.replyNotified).toEqual({});
+
+  // If a new answer does arrive after the background command ends, finishing notifies for it.
+  const second = run({ threadId: main.id, agentId: main.roleId });
+  const q2 = { ...message(main.id, 10), authorType: "owner" as const, content: "run build in background" };
+  const a2 = { ...message(main.id, 11), runId: second.id, content: "Build started." };
+  const a3 = { ...message(main.id, 12), runId: second.id, content: "Build finished." };
+  let next: HelmState = {
+    ...initial, section: "board", defaultRoleId: main.roleId, threads: [main], runs: [second],
+    messages: { [main.id]: [q2] },
+  };
+  next = receive(next, {
+    type: "message.tool_call", threadId: main.id, runId: second.id, messageId: a2.id,
+    toolCall: { id: "bg_2", tool: "acp.execute", input: { command: "bun build" }, status: "running", background: true },
+  });
+  next = receive(next, { type: "message.created", message: a2 });
+  expect(next.notices).toHaveLength(1);
+  next = receive(next, { type: "message.created", message: a3 });
+  next = receive(next, { type: "run.finished", run: { ...second, status: "completed" } });
+  expect(next.notices).toHaveLength(2);
+
+  // A foreground tool call or a pre-steer cut before the owner's latest message does not trigger an early notice.
+  const third = run({ threadId: main.id, agentId: main.roleId });
+  const fg: HelmState = {
+    ...initial, section: "board", defaultRoleId: main.roleId, threads: [main], runs: [third],
+    messages: { [main.id]: [q2] },
+  };
+  const fgWithTool = receive(fg, {
+    type: "message.tool_call", threadId: main.id, runId: third.id, messageId: a2.id,
+    toolCall: { id: "fg_1", tool: "acp.execute", input: { command: "bun test" }, status: "running" },
+  });
+  expect(receive(fgWithTool, { type: "message.created", message: { ...a2, runId: third.id } }).notices).toEqual([]);
+  const bgWithCut = receive(fg, {
+    type: "message.tool_call", threadId: main.id, runId: third.id, messageId: message(main.id, 9).id,
+    toolCall: { id: "bg_3", tool: "acp.execute", input: { command: "bun dev" }, status: "running", background: true },
+  });
+  expect(receive(bgWithCut, { type: "message.created", message: { ...message(main.id, 9), runId: third.id, content: "Part before steer" } }).notices).toEqual([]);
+});

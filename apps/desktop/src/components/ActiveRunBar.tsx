@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { isTerminalRunStatus, isToolCallGoing, runningCallsText, runningCommands, toolCallName, toolCallText, waitingMessages, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
+import { callsInTheWay, isTerminalRunStatus, runningCallsText, runningCommands, toolCallName, toolCallText, WAITS_WORDS, whoWaits, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
@@ -49,14 +49,12 @@ export function useRunNow(run: AgentRun | undefined): { text: string; since?: st
   }, [run, live]);
 }
 
-/** What a message of the owner that is queued behind the running run waits for. Interrupting the run would end it. */
+/** What an owner message or background report queued behind the running run waits for. Interrupting the run would end it. */
 export function selectMessageWaitsFor(threadId: ThreadId) {
   return (state: HelmState): ToolCall[] => {
     const run = selectLiveRun(threadId)(state);
-    const waiting = waitingMessages(state.runs, threadId);
-    if (!run || !waiting.size || !(state.messages[threadId] ?? []).some((message) => message.authorType === "owner" && waiting.has(message.id))) return [];
-    return Object.values(state.streaming).filter((item) => item.runId === run.id)
-      .flatMap((item) => Object.values(item.toolCalls ?? {}).filter((call) => isToolCallGoing(call) && !call.background));
+    if (!run || !whoWaits(state.runs, threadId, state.messages[threadId] ?? [])) return [];
+    return callsInTheWay(Object.values(state.streaming).filter((item) => item.runId === run.id).flatMap((item) => Object.values(item.toolCalls ?? {})));
   };
 }
 
@@ -105,6 +103,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
   const machine = useHelmStore(useShallow((state) => podMachineLabel(run?.podId, state)));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   const waitsFor = useHelmStore(useShallow(selectMessageWaitsFor(threadId))).map(toolCallName).join(", ");
+  const waits = WAITS_WORDS[useHelmStore((state) => whoWaits(state.runs, threadId, state.messages[threadId] ?? [])) ?? "owner"];
   // A Helm run can finish while T3 Code keeps working: show those too (in Developer Mode), stacked under Helm's bar.
   const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const t3 = developerMode ? rawT3 : EMPTY_WATCHES;
@@ -153,10 +152,10 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
       {run?.status === "running" && waitsFor && <div role="status" data-message-waits
         className="flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-field/45 pr-2 pl-3.5 animate-fade-in">
         <Dot tone="quiet" />
-        <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={waitsFor}>Your message waits for: {waitsFor}</span>
-        <button type="button" disabled={stop.busy} title="Stops what is running and sends your message"
+        <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={waitsFor}>{waits.title}: {waitsFor}</span>
+        <button type="button" disabled={stop.busy} title={waits.hint}
           className="inline-flex h-6 shrink-0 items-center rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
-          onClick={stopRun}>Stop and send now</button>
+          onClick={stopRun}>{waits.button}</button>
       </div>}
       {t3.map((watch) => <DockedT3RunStrip key={watch.id} watch={watch} now={now} />)}
     </div>;
