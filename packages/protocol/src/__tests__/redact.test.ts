@@ -53,4 +53,20 @@ describe("shared redaction (redact.ts)", () => {
     expect(err.schemaDiff ?? "").not.toContain("/Users/alice");
     expect(err.details ?? "").not.toContain("SECRET_BEARER_9999");
   });
+
+  test("redactText stays linear (< 100 ms each) on 2 MB adversarial inputs", () => {
+    const TWO_MB = 2 * 1024 * 1024;
+    const cases: [string, string][] = [
+      ["2 MB without a space", "x".repeat(TWO_MB)],
+      ["2 MB of 'a=' pairs", "a=".repeat(TWO_MB / 2)],
+      ["2 MB base64", "QWxhZGRpbjpvcGVuIHNlc2FtZQ==".repeat(Math.ceil(TWO_MB / 28)).slice(0, TWO_MB)],
+    ];
+    for (const [label, input] of cases) {
+      const start = performance.now();
+      const out = redactText(input);
+      const elapsed = performance.now() - start;
+      expect(out.length).toBeGreaterThan(0);
+      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(100);
+    }
+  });
 });
