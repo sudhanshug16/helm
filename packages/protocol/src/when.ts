@@ -14,23 +14,88 @@ export type When = z.infer<typeof When>;
 /** A due time is done up to this late. After that it was missed. */
 export const LATE_MS = 2 * 3_600_000;
 
+/** The fewest minutes between two due times of a repeat. */
+const SHORTEST = 5;
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+/** 29 February is at most this many days away. */
+const FAR = 8 * 366;
+
 /** Why this can not be saved, as a sentence for the owner. */
-export function checkWhen(_when: When, _now: Date): string | undefined {
+export function checkWhen(when: When, now: Date): string | undefined {
+  if (when.kind === "event") return undefined;
+  try {
+    offsetAt(now.getTime(), when.timezone);
+  } catch {
+    return `There is no time zone "${when.timezone}". One is called "Europe/Berlin", for example.`;
+  }
+  if (when.kind === "once") return Date.parse(when.at) > now.getTime() ? undefined : "This time is over already.";
+  let times: number[];
+  try {
+    times = timesOfDay(parseCron(when.cron));
+  } catch (e) {
+    return `"${when.cron}" is not a time that repeats: ${(e as Error).message}.`;
+  }
+  if (times.some((time, i) => (times[i + 1] ?? times[0]! + 24 * 60) - time < SHORTEST)) return `Every ${SHORTEST} minutes is the most often.`;
+  if (!nextDue(when, now)) return "This date never comes.";
   return undefined;
 }
 
-/** Due times after `after`, up to and including `until`; of more than `max` the newest. Empty for events. */
-export function dueBetween(_when: When, _after: Date, _until: Date, _max = 1000): Date[] {
-  return [];
+/**
+ * Due times after `after`, up to and including `until`; of more than `max` the newest. Empty for events. Like `nextDue`
+ * it throws when this computer does not know the time zone, which another one may have saved.
+ */
+export function dueBetween(when: When, after: Date, until: Date, max = 1000): Date[] {
+  const [from, to] = [after.getTime(), until.getTime()];
+  const due = new Set<number>();
+  if (when.kind === "once") due.add(Date.parse(when.at));
+  if (when.kind === "repeat") {
+    const cron = parseCron(when.cron);
+    // Backwards, so that a long time ends at `max`. The days around both ends, for the zone may be ahead or behind.
+    for (let day = dayOf(to) + DAY; day >= dayOf(from) - DAY && due.size < max; day -= DAY) {
+      for (const time of dueOn(cron, day, when.timezone)) if (time > from && time <= to) due.add(time);
+    }
+  }
+  return [...due].filter((time) => time > from && time <= to).sort((a, b) => a - b).slice(-max).map((time) => new Date(time));
 }
 
-export function nextDue(_when: When, _after: Date): Date | undefined {
+export function nextDue(when: When, after: Date): Date | undefined {
+  const from = after.getTime();
+  if (when.kind === "once") return Date.parse(when.at) > from ? new Date(when.at) : undefined;
+  if (when.kind === "event") return undefined;
+  const cron = parseCron(when.cron);
+  for (let day = dayOf(from) - DAY; day <= from + FAR * DAY; day += DAY) {
+    const time = dueOn(cron, day, when.timezone).find((t) => t > from);
+    if (time !== undefined) return new Date(time);
+  }
   return undefined;
 }
 
-/** "Weekdays at 9:00 (Kolkata)", "Once, Sat 2 January 2027 at 17:00 (Berlin)", "When github.pull_request.merged comes from acme/*" */
+/**
+ * "Weekdays at 9:00 (Kolkata)", "Once, Sat 2 January 2027 at 17:00 (Berlin)", "When github.pull_request.merged comes from
+ * acme/*". Never throws.
+ */
 export function whenInWords(when: When): string {
-  return JSON.stringify(when);
+  if (when.kind === "event") {
+    const from = when.about.filter((glob) => !glob.startsWith("!"));
+    const not = when.about.filter((glob) => glob.startsWith("!")).map((glob) => glob.slice(1));
+    return `When ${when.topic} comes${from.length ? ` from ${listed(from, "or")}` : ""}${not.length ? `${from.length ? "," : ""} but not from ${listed(not, "or")}` : ""}`;
+  }
+  if (when.kind === "once") {
+    const { day, year, time, zone } = local(new Date(when.at), when.timezone);
+    return `Once, ${day} ${year} at ${time} (${zone})`;
+  }
+  let words: string | undefined;
+  try {
+    words = repeatInWords(parseCron(when.cron));
+  } catch { /* As it is written. */ }
+  return `${words ?? `Cron ${when.cron}`} (${zoneName(when.timezone)})`;
+}
+
+/** "Mon 28 December, 9:00" */
+export function momentInWords(at: Date, timezone: string): string {
+  const { day, time } = local(at, timezone);
+  return `${day}, ${time}`;
 }
 
 /** Whether the event is one that `when` waits for: by its topic, and by one of the globs in `about`, if there is one that includes. */
@@ -71,108 +136,160 @@ export function topicMatches(pattern: string, topic: string): boolean {
 /* ------------------------------------------------------------------------ */
 
 interface CronFields {
-  minute: Set<number>;
-  hour: Set<number>;
-  dom: Set<number>;
-  month: Set<number>;
-  dow: Set<number>;
-  domRestricted: boolean;
-  dowRestricted: boolean;
+  minute: number[];
+  hour: number[];
+  dom: number[];
+  month: number[];
+  dow: number[];
+  /** When both are named, a day that fits one of them is enough. A field that begins with `*` names no day. */
+  domNamed: boolean;
+  dowNamed: boolean;
 }
 
-const NICKNAMES: Record<string, string> = {
-  "@yearly": "0 0 1 1 *",
-  "@annually": "0 0 1 1 *",
-  "@monthly": "0 0 1 * *",
-  "@weekly": "0 0 * * 0",
-  "@daily": "0 0 * * *",
-  "@midnight": "0 0 * * *",
-  "@hourly": "0 * * * *",
-};
-const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-const DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-function parseField(src: string, min: number, max: number, names?: string[]): Set<number> {
+/** The values of one field, in order. `names`: of the values from `min` on. */
+function parseField(field: string, min: number, max: number, names: string[] = []): number[] {
   const out = new Set<number>();
-  const val = (s: string): number => {
-    const idx = names?.indexOf(s.toLowerCase()) ?? -1;
-    const n = idx >= 0 ? idx + (min === 1 ? 1 : 0) : Number(s);
-    if (!Number.isInteger(n) || n < min || n > max) throw new Error(`cron value out of range: ${s}`);
+  const value = (text: string): number => {
+    const name = names.findIndex((n) => n.slice(0, 3).toLowerCase() === text.toLowerCase());
+    const n = name >= 0 ? name + min : /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!(n >= min && n <= max)) throw new Error(`"${text}" does not fit there`);
     return n;
   };
-  for (const part of src.split(",")) {
-    const [range, stepStr] = part.split("/");
-    const step = stepStr === undefined ? 1 : Number(stepStr);
-    if (!Number.isInteger(step) || step < 1) throw new Error(`invalid cron step: ${part}`);
-    let lo: number;
-    let hi: number;
-    if (range === "*" || range === undefined) {
-      lo = min;
-      hi = max;
-    } else if (range.includes("-")) {
-      const [a, b] = range.split("-");
-      lo = val(a as string);
-      hi = val(b as string);
-    } else {
-      lo = val(range);
-      hi = stepStr === undefined ? lo : max;
-    }
-    if (lo > hi) throw new Error(`invalid cron range: ${part}`);
-    for (let i = lo; i <= hi; i += step) out.add(i);
+  for (const part of field.split(",")) {
+    const [, from, to, every] = /^([^-/]+)(?:-([^-/]+))?(?:\/(\d+))?$/.exec(part) ?? [];
+    if (!from || (from === "*" && to) || every === "0") throw new Error(`"${part}" can not be read`);
+    const low = from === "*" ? min : value(from);
+    let high = from === "*" || (every && !to) ? max : value(to ?? from);
+    // Until Sunday, which is 0 and 7.
+    if (names === WEEKDAYS && low > 0 && high === 0) high = 7;
+    if (low > high) throw new Error(`"${part}" ends before it begins`);
+    for (let n = low; n <= high; n += Number(every ?? 1)) out.add(n);
   }
-  return out;
+  return [...out].sort((a, b) => a - b);
 }
 
-export function parseCron(expr: string): CronFields {
-  const parts = (NICKNAMES[expr.trim()] ?? expr).trim().split(/\s+/);
-  if (parts.length !== 5) throw new Error(`cron needs 5 fields: "${expr}"`);
-  const [m, h, dom, mon, dow] = parts as [string, string, string, string, string];
-  const dowSet = parseField(dow, 0, 7, DAYS);
-  if (dowSet.has(7)) {
-    dowSet.delete(7);
-    dowSet.add(0);
-  }
+function parseCron(text: string): CronFields {
+  const fields = text.trim().split(/\s+/);
+  if (fields.length !== 5) throw new Error("it needs 5 fields");
+  const [minute, hour, dom, month, dow] = fields as [string, string, string, string, string];
   return {
-    minute: parseField(m, 0, 59),
-    hour: parseField(h, 0, 23),
+    minute: parseField(minute, 0, 59),
+    hour: parseField(hour, 0, 23),
     dom: parseField(dom, 1, 31),
-    month: parseField(mon, 1, 12, MONTHS),
-    dow: dowSet,
-    domRestricted: dom !== "*",
-    dowRestricted: dow !== "*",
+    month: parseField(month, 1, 12, MONTHS),
+    dow: [...new Set(parseField(dow, 0, 7, WEEKDAYS).map((day) => day % 7))].sort(),
+    domNamed: !dom.startsWith("*"),
+    dowNamed: !dow.startsWith("*"),
   };
 }
 
-function partsIn(date: Date, timeZone: string): { minute: number; hour: number; dom: number; month: number; dow: number } {
-  if (timeZone === "UTC") {
-    return { minute: date.getUTCMinutes(), hour: date.getUTCHours(), dom: date.getUTCDate(), month: date.getUTCMonth() + 1, dow: date.getUTCDay() };
+/** In minutes since midnight. */
+const timesOfDay = (c: CronFields): number[] => c.hour.flatMap((hour) => c.minute.map((minute) => hour * 60 + minute));
+
+/** Midnight of the day, in UTC. */
+const dayOf = (time: number): number => Math.floor(time / DAY) * DAY;
+
+/**
+ * The due times on one day of the calendar, in order. `day` is its midnight as if the zone were UTC. Where the clock is
+ * put forward, a time that does not exist is due right after the gap. Where it is put back, a time that comes twice is due
+ * the first time. What repeats in every hour goes on as if nobody touched the clock.
+ */
+function dueOn(c: CronFields, day: number, timezone: string): number[] {
+  const date = new Date(day);
+  const [dom, dow] = [c.dom.includes(date.getUTCDate()), c.dow.includes(date.getUTCDay())];
+  if (!c.month.includes(date.getUTCMonth() + 1) || !(c.domNamed && c.dowNamed ? dom || dow : dom && dow)) return [];
+  // No zone is a whole day away from UTC: the one is before every time of this day, the other one after.
+  const before = offsetAt(day - DAY, timezone);
+  const after = offsetAt(day + 2 * DAY, timezone);
+  const times = timesOfDay(c).map((time) => day + time * MINUTE);
+  if (before === after) return times.map((time) => time - before);
+  const due = times.flatMap((time) => {
+    const real = [before, after].map((offset) => ({ at: time - offset, offset })).filter(({ at, offset }) => offsetAt(at, timezone) === offset).map(({ at }) => at);
+    if (c.hour.length === 24) return real;
+    return real[0] ?? changeBetween(day - DAY, day + 2 * DAY, timezone);
+  });
+  return [...new Set(due)].sort((a, b) => a - b);
+}
+
+/** When the zone changes its clock between the two. */
+function changeBetween(low: number, high: number, timezone: string): number {
+  const before = offsetAt(low, timezone);
+  while (high - low > MINUTE) {
+    const middle = Math.floor((low + high) / 2 / MINUTE) * MINUTE;
+    if (offsetAt(middle, timezone) === before) low = middle;
+    else high = middle;
   }
-  const f = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    minute: "numeric",
-    hour: "numeric",
-    day: "numeric",
-    month: "numeric",
-    weekday: "short",
-  }).formatToParts(date);
-  const get = (t: string) => f.find((p) => p.type === t)?.value ?? "";
+  return high;
+}
+
+const formats = new Map<string, Intl.DateTimeFormat>();
+
+/** How far the zone is ahead of UTC then. Throws when there is no such zone. */
+function offsetAt(time: number, timezone: string): number {
+  let format = formats.get(timezone);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+    });
+    formats.set(timezone, format);
+  }
+  const part = Object.fromEntries(format.formatToParts(time).map(({ type, value }) => [type, Number(value)]));
+  return Date.UTC(part.year!, part.month! - 1, part.day, part.hour, part.minute, part.second) - Math.floor(time / 1000) * 1000;
+}
+
+/* ------------------------------------------------------------------------ */
+/* In words                                                                 */
+/* ------------------------------------------------------------------------ */
+
+const listed = (items: string[], word = "and"): string => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} ${word} ${items.at(-1)}`);
+const clockTime = (minutes: number): string => `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}`;
+/** "Kolkata" */
+const zoneName = (timezone: string): string => timezone.split("/").at(-1)!.replaceAll("_", " ");
+const capital = (text: string): string => text[0]!.toUpperCase() + text.slice(1);
+const ordinal = (n: number): string => `${n}${(n % 100 > 10 && n % 100 < 14) ? "th" : ["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
+
+function local(at: Date, timezone: string): { day: string; year: number; time: string; zone: string } {
+  let offset = 0;
+  let zone = "UTC";
+  try {
+    offset = offsetAt(at.getTime(), timezone);
+    zone = zoneName(timezone);
+  } catch { /* A zone that this computer does not know: in UTC, and it says so. */ }
+  const date = new Date(at.getTime() + offset);
   return {
-    minute: Number(get("minute")),
-    hour: Number(get("hour")),
-    dom: Number(get("day")),
-    month: Number(get("month")),
-    dow: DAYS.indexOf(get("weekday").toLowerCase().slice(0, 3)),
+    day: `${WEEKDAYS[date.getUTCDay()]!.slice(0, 3)} ${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]}`, year: date.getUTCFullYear(),
+    time: clockTime(date.getUTCHours() * 60 + date.getUTCMinutes()), zone,
   };
 }
 
-/** Vixie-cron semantics: when both day-of-month and day-of-week are restricted, either may match. */
-export function cronMatches(expr: string | CronFields, date: Date, timeZone = "UTC"): boolean {
-  const c = typeof expr === "string" ? parseCron(expr) : expr;
-  const p = partsIn(date, timeZone);
-  if (!c.minute.has(p.minute) || !c.hour.has(p.hour) || !c.month.has(p.month)) return false;
-  const domOk = c.dom.has(p.dom);
-  const dowOk = c.dow.has(p.dow);
-  if (c.domRestricted && c.dowRestricted) return domOk || dowOk;
-  return domOk && dowOk;
+/** Undefined when words would be harder to read than the cron text. */
+function repeatInWords(c: CronFields): string | undefined {
+  const days = daysInWords(c);
+  if (!days) return undefined;
+  const times = timesOfDay(c);
+  const [first, last] = [times[0]!, times.at(-1)!];
+  const step = times.length > 2 ? times[1]! - first : 0;
+  const even = step > 0 && times.every((time, i) => time === first + i * step);
+  const allDay = even && last + step === first + 24 * 60;
+  if (!allDay && times.length <= 4) return `${capital(days)} at ${listed(times.map(clockTime))}`;
+  if (!even) return undefined;
+  const every = step % 60 ? `Every ${step} minutes` : step === 60 ? "Every hour" : `Every ${step / 60} hours`;
+  const which = !allDay ? ` from ${clockTime(first)} to ${clockTime(last)}` : step < 60 || !first ? "" : step === 60 ? ` at ${clockTime(first).slice(1)}` : ` from ${clockTime(first)} on`;
+  return `${every}${which}${days === "every day" ? "" : `, ${days}`}`;
+}
+
+function daysInWords({ dom, month, dow, domNamed, dowNamed }: CronFields): string | undefined {
+  const [someDates, someWeekdays, someMonths] = [dom.length < 31, dow.length < 7, month.length < 12];
+  // "*/2" leaves days out, though it names none.
+  if ((someDates && !domNamed) || (someWeekdays && !dowNamed) || (someDates && dom.length > 5) || (domNamed && dowNamed && !(someDates && someWeekdays))) return undefined;
+  const months = listed(month.map((m) => MONTHS[m - 1]!));
+  const names = [...dow].sort((a, b) => (a + 6) % 7 - (b + 6) % 7).map((day) => `${WEEKDAYS[day]}s`);
+  const named = dow.join("") === "12345" ? "weekdays" : dow.join("") === "06" ? "weekends" : listed(names);
+  const weekdays = `${someWeekdays ? named : "every day"}${someMonths ? ` in ${months}` : ""}`;
+  if (!someDates) return weekdays;
+  const dates = `on the ${listed(dom.map(ordinal))} of ${someMonths ? months : "every month"}`;
+  return someWeekdays ? `${dates} and on ${weekdays}` : dates;
 }
