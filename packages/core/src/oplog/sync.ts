@@ -132,6 +132,7 @@ function actionRuleText(habit: Record<string, FieldValue>): string {
 }
 
 type BeforeProjection = (table: SyncedTable, entityId: string) => void;
+export type AfterProjection = (table: SyncedTable, entityId: string, doc: Record<string, FieldValue>, deleted: boolean) => void;
 
 /**
  * When a run's field was written, and by which holder of the run. A later hold wins over any time, so what a pod still
@@ -249,6 +250,7 @@ export class OpLogEngine {
   private hlcState: HlcParts;
   private readonly columns = new Map<string, Set<string>>();
   private readonly listeners = new Set<(entry: OpLogEntry, origin: "local" | "remote") => void>();
+  private afterProjection?: AfterProjection;
 
   constructor(
     private readonly db: HelmDatabase,
@@ -601,6 +603,7 @@ export class OpLogEngine {
       if (table === "agent_roles" && entityId !== DEFAULT_MAIN_AGENT_ID) return true;
       if (deletedHlc && deletedHlc > maxClock) {
         this.db.run(`DELETE FROM ${table} WHERE ${pk} = ?`, pkValue(table, entityId));
+        this.afterProjection?.(table, entityId, doc, true);
         return true;
       }
       doc = canonicalizeRoleRefs(table, doc);
@@ -631,11 +634,17 @@ export class OpLogEngine {
         `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")}) ` +
         (updates.length ? `ON CONFLICT(${pk}) DO UPDATE SET ${updates.join(", ")}` : `ON CONFLICT(${pk}) DO NOTHING`);
       this.db.run(sql, ...values);
+      this.afterProjection?.(table, entityId, doc, false);
       return true;
     } catch {
       // NOT NULL / FK not yet satisfiable (partial or out-of-order remote state).
       return false;
     }
+  }
+
+  /** Subscribe to every local and remote projection into SQLite (used by pod-local derived indexes). */
+  setAfterProjection(fn: AfterProjection | undefined): void {
+    this.afterProjection = fn;
   }
 
   /** Retry projections that failed because a dependency had not arrived yet. */

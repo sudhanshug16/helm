@@ -2,10 +2,10 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
-/** Production CSP for the packaged shell (`file://`); the dev server needs inline HMR scripts, so it only applies to builds. */
+/** Production CSP for Helm's pages; the dev server needs inline HMR scripts, so it only applies to builds. */
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob: http: https:", "media-src 'self' data: blob: http: https:", "font-src 'self' data:",
-  "connect-src 'self' http: https: ws: wss:", "object-src 'none'", "form-action 'none'", "base-uri 'none'",
+  "connect-src 'self' http: https: ws: wss:", "frame-src 'self'", "object-src 'none'", "form-action 'none'", "base-uri 'none'",
 ].join("; ");
 
 const contentSecurityPolicy = (): Plugin => ({
@@ -22,7 +22,7 @@ const contentSecurityPolicy = (): Plugin => ({
 const sourcemap = process.env.SENTRY_AUTH_TOKEN?.trim() ? "hidden" as const : false;
 
 export default defineConfig({
-  // Relative asset URLs so the packaged Electron app loads `dist/index.html` from `file://`.
+  // Relative asset URLs so helmd can serve `dist/index.html` under `/app/`.
   base: "./",
   plugins: [react(), tailwindcss(), contentSecurityPolicy()],
   clearScreen: false,
@@ -30,14 +30,13 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 1420,
     strictPort: true,
-    watch: { ignored: ["**/dist-electron/**", "**/release/**", "**/resources/bin/**"] },
+    watch: { ignored: ["**/resources/bin/**", "**/resources/web/**"] },
   },
   build: {
     target: ["es2022", "chrome120"],
     sourcemap,
     rollupOptions: {
-      // `index.html` is Helm's interface, served by helmd. The Helm app itself shows `setup.html` and `recorder.html`, and keeps `background.html` hidden.
-      input: ["index.html", "setup.html", "recorder.html", "search.html", "background.html"],
+      input: ["index.html"],
       output: {
         manualChunks(id) {
           if (id.includes("/node_modules/zod/")) return "schema";

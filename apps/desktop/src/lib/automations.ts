@@ -35,8 +35,19 @@ const integerFormat = new Intl.NumberFormat("en-US");
 
 export const formatInt = (value: number) => integerFormat.format(Math.round(value));
 
+const ISO_DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
 export function formatDate(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "string") {
+    const dateOnly = ISO_DATE_ONLY.exec(value.trim());
+    if (dateOnly) {
+      const local = new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]));
+      if (!Number.isNaN(local.getTime())) {
+        return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(local);
+      }
+    }
+  }
   const date = parseDate(typeof value === "number" ? value : String(value));
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).format(date);

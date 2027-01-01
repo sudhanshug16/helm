@@ -9,7 +9,7 @@ import { FakeSocket, healthFixture, inboundEventFixture, installRpc, messageFixt
 // Loading the DOM is slow on a busy machine. Every wait below ends as soon as its condition holds.
 setDefaultTimeout(30_000);
 
-const { ThreadConversation } = await import("../components/ThreadConversation");
+const { ThreadConversation } = await import("../components/chat");
 const { outbox, pod, streamStore } = await import("../lib/helm");
 const { PodRpcError } = await import("../lib/pod-client");
 
@@ -158,7 +158,7 @@ test("Run on: the chat is kept on the chosen computer before the message goes, a
     const answer = globalThis.fetch;
     globalThis.fetch = (async () => { throw new TypeError("Network request failed"); }) as unknown as typeof fetch;
     await pod.refreshHealth();
-    await shows("Pod offline");
+    await shows("Messages wait on this phone and are sent when Helm reconnects.");
     // The machines stay known while the pod is away.
     screen!.labelled("Studio")[0]!.press!();
     await until(() => screen!.labelled("Run on: Studio").length === 1);

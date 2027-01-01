@@ -3,9 +3,10 @@ import {
   AlertTriangle, ArrowUpRight, CalendarClock, ChevronDown, Clock, Laptop, Pencil, Play, Plus, RefreshCw, Search, Trash2, Zap,
 } from "lucide-react";
 import {
-  isTerminalRunStatus, NOBODY, type AgentRun, type RunOn, type TriggerInput, type TriggerView, type When,
+  NOBODY, type AgentRun, type RunOn, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { describeRunStatus } from "../components/chat";
 import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { RunOnPicker } from "../components/RunOnPicker";
 import { cx, Dot, EmptyState, Modal, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
@@ -104,25 +105,8 @@ export function isPastTrigger(trigger: Pick<TriggerView, "enabled" | "when" | "n
   return !trigger.enabled || (Number.isFinite(at) && at <= now);
 }
 
-/** Human status badge for a trigger's run. */
-export function triggerRunStatus(run: Pick<AgentRun, "status" | "podId" | "error" | "summary">): { label: string; tone: Tone; detail?: string } {
-  if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return { label: "Waiting", tone: "warn", detail: "Waits for a computer that can do this" };
-  }
-  switch (run.status) {
-    case "completed": return { label: "Done", tone: "ok", detail: run.summary?.trim() || undefined };
-    case "failed": return { label: "Failed", tone: "bad", detail: run.error?.trim() || "Failed without an error message" };
-    case "skipped": {
-      if (run.error?.trim()) return { label: "Missed", tone: "warn", detail: run.error.trim() };
-      const summary = run.summary?.trim();
-      return { label: "Called off", tone: "quiet", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
-    }
-    case "cancelled": return { label: "Stopped", tone: "quiet", detail: run.summary?.trim() || undefined };
-    case "waiting_input": return { label: "Needs input", tone: "warn", detail: run.summary?.trim() || undefined };
-    case "running": return { label: "Running", tone: "info", detail: run.summary?.trim() || undefined };
-    case "queued": return { label: "Queued", tone: "quiet", detail: run.summary?.trim() || undefined };
-  }
-}
+/** Human status badge for a trigger's turn (delegates to canonical `describeRunStatus`). */
+export const triggerRunStatus = describeRunStatus;
 
 function triggerTimezone(when: When): string | undefined {
   return when.kind === "event" ? undefined : when.timezone;

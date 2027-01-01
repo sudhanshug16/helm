@@ -1,29 +1,187 @@
-import { useEffect, useMemo, useRef } from "react";
-import type { AutomationUiRenderResult } from "@helm/protocol";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  CHAT_UI_MAX_HEIGHT,
+  CHAT_UI_MAX_PAYLOAD_BYTES,
+  CHAT_UI_MIN_HEIGHT,
+  type AutomationUiRenderResult,
+} from "@helm/protocol";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import type { IssueDraft } from "../lib/automations";
 import { errorText } from "../store/useHelmStore";
+import { validWebUrl } from "./ui";
 
 /**
- * Sandboxed custom UI host for `uiMode: "sandbox"` automations.
+ * The one sandbox for all untrusted HTML in Helm (chat `helm_show` HTML, MCP Apps `ui://`,
+ * and `uiMode: "sandbox"` automations).
  *
- * The automation's HTML runs in `<iframe sandbox="allow-scripts">` (opaque origin: no
- * cookies, storage, Helm DOM, preload bridge, top navigation, or popups) under a
- * strict CSP with no network access. Its only channel out is `window.helmApp`,
- * a tiny postMessage bridge stamped with a per-frame nonce; the parent checks the
- * message source and nonce before routing anything to the pod.
- *
- * The packaged shell's CSP (`script-src 'self'`) would be inherited by an
- * `about:srcdoc` frame and block inline scripts, so the frame loads a static
- * shell page (`app-sandbox.html`, with its own CSP) and the parent hands it the
- * document built by `buildSandboxDocument`.
+ * Security boundaries:
+ * - `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" allow="… 'none'">`:
+ *   opaque `null` origin (no cookies, localStorage, sessionStorage, indexedDB, Helm DOM,
+ *   parent access, top navigation, popups, forms, modals, downloads, or device permissions).
+ * - Strict CSP in both `app-sandbox.html` and the injected document:
+ *   no network (`default-src 'none'; connect-src 'none'; img-src data: blob:; font-src data:;
+ *   media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none';
+ *   manifest-src 'none'; form-action 'none'; base-uri 'none';`), plus `x-dns-prefetch-control: off`
+ *   and static stripping of `<meta http-equiv="refresh">`, `<base>`, `<link rel="dns-prefetch|…">`,
+ *   and `ping` attributes. Combined with Helm's parent `frame-src 'self'`, even self-navigation
+ *   attempts cannot reach external hosts.
+ * - Process isolation + hang watchdog: modern Chromium places opaque-origin sandboxed iframes in
+ *   a separate renderer process (`IsolateSandboxedIframes`), so an endless loop inside the widget
+ *   does not freeze Helm's UI; our ping watchdog detects unresponsive frames, unmounts them, and
+ *   reports an error so `UiPart` falls back to the plain-text summary.
+ * - Protocol: supports both `window.helmApp` (nonce-checked) and the MCP Apps JSON-RPC 2.0
+ *   extension (`io.modelcontextprotocol/ui`: `ui/initialize`, `ui/notifications/initialized`,
+ *   `ui/notifications/size-changed`, `ui/notifications/host-context-changed`,
+ *   `ui/notifications/tool-input`, `ui/notifications/tool-result`, `tools/call`, `ui/open-link`,
+ *   `ui/message`, `ui/request-display-mode`, `ui/update-model-context`, `ui/resource-teardown`,
+ *   `notifications/message`, `ping`).
  */
 
-export const SANDBOX_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'; base-uri 'none';";
+export const SANDBOX_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';";
 /** Only scripts may run: no same-origin, top navigation, popups, forms, or modals. */
 export const SANDBOX_FLAGS = "allow-scripts";
+/** Deny all powerful browser features explicitly. */
+export const SANDBOX_ALLOW =
+  "accelerometer 'none'; camera 'none'; geolocation 'none'; gyroscope 'none'; magnetometer 'none'; microphone 'none'; payment 'none'; usb 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'";
 export const SANDBOX_SHELL_URL = "./app-sandbox.html";
+export const MAX_SANDBOX_DOC_BYTES = CHAT_UI_MAX_PAYLOAD_BYTES;
+export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26";
 const MAX_MESSAGE_BYTES = 512 * 1024;
+const MAX_UI_MESSAGE_CHARS = 8_000;
+
+export type SandboxThemeMode = "dark" | "light";
+export type SandboxDisplayMode = "inline" | "fullscreen";
+
+export interface SandboxThemeSnapshot {
+  theme: SandboxThemeMode;
+  helmVars: Record<string, string>;
+  mcpVars: Record<string, string>;
+}
+
+const HELM_DARK_VARS: Record<string, string> = {
+  "--c-canvas": "#090a0d",
+  "--c-rail": "#0e1015",
+  "--c-surface": "#13161d",
+  "--c-raised": "#171a22",
+  "--c-hover": "#1a1e27",
+  "--c-active": "#20242e",
+  "--c-line": "rgb(255 255 255 / 0.09)",
+  "--c-line-2": "rgb(255 255 255 / 0.16)",
+  "--c-fg": "#f3f4f6",
+  "--c-fg-2": "#9ba1ae",
+  "--c-fg-3": "#6c7383",
+  "--c-primary": "#e5e7eb",
+  "--c-primary-hover": "#ffffff",
+  "--c-primary-ink": "#0b0c10",
+  "--c-field": "rgb(255 255 255 / 0.04)",
+  "--c-ok": "#34d399",
+  "--c-warn": "#fbbf24",
+  "--c-bad": "#fb7185",
+  "--c-info": "#38bdf8",
+  "--c-ok-soft": "rgb(52 211 153 / 0.12)",
+  "--c-warn-soft": "rgb(251 191 36 / 0.12)",
+  "--c-bad-soft": "rgb(251 113 133 / 0.12)",
+  "--c-info-soft": "rgb(56 189 248 / 0.12)",
+  "--c-code": "#0c0e12",
+  "--font-sans": '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif',
+  "--font-mono": '"JetBrains Mono", "SF Mono", ui-monospace, "Cascadia Code", Menlo, monospace',
+};
+
+const HELM_LIGHT_VARS: Record<string, string> = {
+  "--c-canvas": "#fafafb",
+  "--c-rail": "#f3f4f6",
+  "--c-surface": "#ffffff",
+  "--c-raised": "#ffffff",
+  "--c-hover": "#eef0f3",
+  "--c-active": "#e6e8ec",
+  "--c-line": "rgb(15 17 22 / 0.09)",
+  "--c-line-2": "rgb(15 17 22 / 0.16)",
+  "--c-fg": "#0e1015",
+  "--c-fg-2": "#4b5160",
+  "--c-fg-3": "#737986",
+  "--c-primary": "#15171d",
+  "--c-primary-hover": "#000000",
+  "--c-primary-ink": "#f5f6f8",
+  "--c-field": "rgb(15 17 22 / 0.03)",
+  "--c-ok": "#059669",
+  "--c-warn": "#b45309",
+  "--c-bad": "#e11d48",
+  "--c-info": "#0284c7",
+  "--c-ok-soft": "rgb(5 150 105 / 0.1)",
+  "--c-warn-soft": "rgb(180 83 9 / 0.1)",
+  "--c-bad-soft": "rgb(225 29 72 / 0.09)",
+  "--c-info-soft": "rgb(2 132 199 / 0.09)",
+  "--c-code": "#f6f7f9",
+  "--font-sans": '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", system-ui, sans-serif',
+  "--font-mono": '"JetBrains Mono", "SF Mono", ui-monospace, "Cascadia Code", Menlo, monospace',
+};
+
+function mcpStyleVars(v: Record<string, string>): Record<string, string> {
+  return {
+    "--color-background-primary": v["--c-surface"]!,
+    "--color-background-secondary": v["--c-canvas"]!,
+    "--color-background-tertiary": v["--c-hover"]!,
+    "--color-background-inverse": v["--c-primary"]!,
+    "--color-background-ghost": v["--c-field"]!,
+    "--color-background-info": v["--c-info-soft"]!,
+    "--color-background-danger": v["--c-bad-soft"]!,
+    "--color-background-success": v["--c-ok-soft"]!,
+    "--color-background-warning": v["--c-warn-soft"]!,
+    "--color-text-primary": v["--c-fg"]!,
+    "--color-text-secondary": v["--c-fg-2"]!,
+    "--color-text-tertiary": v["--c-fg-3"]!,
+    "--color-text-inverse": v["--c-primary-ink"]!,
+    "--color-text-info": v["--c-info"]!,
+    "--color-text-danger": v["--c-bad"]!,
+    "--color-text-success": v["--c-ok"]!,
+    "--color-text-warning": v["--c-warn"]!,
+    "--color-border-primary": v["--c-line"]!,
+    "--color-border-secondary": v["--c-line-2"]!,
+    "--color-border-info": v["--c-info"]!,
+    "--color-border-danger": v["--c-bad"]!,
+    "--color-border-success": v["--c-ok"]!,
+    "--color-border-warning": v["--c-warn"]!,
+    "--font-sans": v["--font-sans"]!,
+    "--font-mono": v["--font-mono"]!,
+    "--border-radius-xs": "4px",
+    "--border-radius-sm": "6px",
+    "--border-radius-md": "8px",
+    "--border-radius-lg": "12px",
+    "--border-radius-xl": "16px",
+    "--border-radius-full": "9999px",
+    "--border-width-regular": "1px",
+  };
+}
+
+/** Read Helm's active dark/light tokens (live computed CSS vars in browser, static defaults in SSR). */
+export function readHelmSandboxTheme(forced?: SandboxThemeMode): SandboxThemeSnapshot {
+  const hasDom = typeof document !== "undefined" && !!document.documentElement;
+  const detected: SandboxThemeMode = forced
+    ?? (hasDom && document.documentElement.dataset.theme === "light" ? "light" : "dark");
+  const base = detected === "light" ? HELM_LIGHT_VARS : HELM_DARK_VARS;
+  const helmVars: Record<string, string> = { ...base };
+  if (hasDom && !forced && typeof getComputedStyle === "function") {
+    try {
+      const style = getComputedStyle(document.documentElement);
+      for (const key of Object.keys(base)) {
+        const val = style.getPropertyValue(key).trim();
+        if (val) helmVars[key] = val;
+      }
+    } catch {
+      // keep static fallback tokens
+    }
+  }
+  return { theme: detected, helmVars, mcpVars: mcpStyleVars(helmVars) };
+}
+
+/** Build the `<style>` text injected into the sandbox and updated live on dark/light switch. */
+export function sandboxThemeCss(snapshot: SandboxThemeSnapshot): string {
+  const decls = [...Object.entries(snapshot.helmVars), ...Object.entries(snapshot.mcpVars)]
+    .map(([k, v]) => `${k}:${v};`)
+    .join("");
+  return `:root{color-scheme:${snapshot.theme};${decls}}*,*::before,*::after{box-sizing:border-box}html{margin:0;padding:0;height:auto;background:transparent}body{margin:0;padding:0;height:auto;min-height:0;display:flow-root;background:transparent;color:var(--c-fg);font-family:var(--font-sans);font-size:13.5px;line-height:1.5;-webkit-font-smoothing:antialiased}a{color:var(--c-info)}`;
+}
 
 export function newSandboxNonce(): string {
   const bytes = new Uint8Array(16);
@@ -38,63 +196,235 @@ export function scriptJson(value: unknown): string {
     .replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 }
 
-/** The `window.helmApp` bridge injected before the automation's own markup. */
-export function bridgeScript(nonce: string, initialData: unknown): string {
+const STRIP_META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh\b)[^>]*>/gi;
+const STRIP_BASE_RE = /<base\b[^>]*>/gi;
+const STRIP_LINK_RE = /<link\b[^>]*rel\s*=\s*(?:"[^"]*(?:dns-prefetch|preconnect|prefetch|preload|prerender|stylesheet|modulepreload|manifest|icon)[^"]*"|'[^']*(?:dns-prefetch|preconnect|prefetch|preload|prerender|stylesheet|modulepreload|manifest|icon)[^']*'|(?:dns-prefetch|preconnect|prefetch|preload|prerender|stylesheet|modulepreload|manifest|icon)\b)[^>]*>/gi;
+const STRIP_PING_ATTR_RE = /\s+ping\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+
+/**
+ * Remove navigation/network hint tags (`<meta http-equiv="refresh">`, `<base>`,
+ * `<link rel="dns-prefetch|preconnect|prefetch|preload|stylesheet|…">`, `ping=`)
+ * and unwrap full HTML5 documents so Helm's CSP, theme, and bridge always precede user markup.
+ */
+export function sanitizeSandboxHtml(rawHtml: string): { headHtml: string; bodyHtml: string } {
+  let cleaned = rawHtml
+    .replace(STRIP_META_REFRESH_RE, "")
+    .replace(STRIP_BASE_RE, "")
+    .replace(STRIP_LINK_RE, "")
+    .replace(STRIP_PING_ATTR_RE, "");
+
+  // If this is a full HTML5 document (standard for MCP Apps `ui://`), unwrap head & body cleanly.
+  const hasDocWrapper = /<html\b|<body\b/i.test(cleaned);
+  if (!hasDocWrapper) return { headHtml: "", bodyHtml: cleaned };
+
+  cleaned = cleaned.replace(/<!doctype[^>]*>/gi, "");
+  const headMatch = /<head\b[^>]*>([\s\S]*?)<\/head>/i.exec(cleaned);
+  const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(cleaned);
+  if (bodyMatch) {
+    return {
+      headHtml: headMatch?.[1] ?? "",
+      bodyHtml: bodyMatch[1] ?? "",
+    };
+  }
+  const stripped = cleaned
+    .replace(/<\/?html\b[^>]*>/gi, "")
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, "")
+    .replace(/<\/?body\b[^>]*>/gi, "");
+  return { headHtml: headMatch?.[1] ?? "", bodyHtml: stripped };
+}
+
+/**
+ * The injected sandbox runtime:
+ * - `window.helmApp` bridge (nonce-checked, frozen)
+ * - Auto-height via `ResizeObserver` emitting `ui/notifications/size-changed`
+ * - Live theme updates (updates `#helm-sandbox-theme` CSS + `data-theme` automatically)
+ * - Host `ping` responder (so Helm detects hangs and unmounts frozen frames)
+ * - Uncaught `error` / `unhandledrejection` reporting -> parent shows fallback
+ * - Capture-phase `<a>` click interceptor -> routes valid web links to `ui/open-link` instead of navigating
+ */
+export function bridgeScript(nonce: string, initialData: unknown, initialTheme: SandboxThemeMode = "dark"): string {
   return `(function () {
   "use strict";
   var NONCE = ${scriptJson(nonce)};
   var pending = Object.create(null);
   var seq = 0;
+  var currentTheme = ${scriptJson(initialTheme)};
+  function post(message) {
+    try { window.parent.postMessage(message, "*"); } catch (e) {}
+  }
   function send(type, body) {
     return new Promise(function (resolve, reject) {
       var id = ++seq;
       pending[id] = { resolve: resolve, reject: reject };
       var message = { __helmApp: true, nonce: NONCE, id: id, type: type };
       for (var key in body) message[key] = body[key];
-      window.parent.postMessage(message, "*");
+      post(message);
     });
+  }
+  function applyTheme(theme, css) {
+    if (theme === "dark" || theme === "light") {
+      currentTheme = theme;
+      api.theme = theme;
+      try { document.documentElement.dataset.theme = theme; } catch (e) {}
+    }
+    if (typeof css === "string") {
+      var el = document.getElementById("helm-sandbox-theme");
+      if (el) el.textContent = css;
+    }
+    try { window.dispatchEvent(new CustomEvent("helmapp:theme", { detail: { theme: currentTheme } })); } catch (e) {}
   }
   window.addEventListener("message", function (event) {
     if (event.source !== window.parent) return;
     var data = event.data;
-    if (!data || data.__helmAppReply !== true || data.nonce !== NONCE) return;
+    if (!data || typeof data !== "object") return;
+    if (data.__helmAppTheme === true && data.nonce === NONCE) {
+      applyTheme(data.theme, data.css);
+      return;
+    }
+    if (data.jsonrpc === "2.0" && data.method === "ping" && data.id !== undefined) {
+      post({ jsonrpc: "2.0", id: data.id, result: {} });
+      return;
+    }
+    if (data.__helmAppReply !== true || data.nonce !== NONCE) return;
     var entry = pending[data.id];
     if (!entry) return;
     delete pending[data.id];
     if (data.ok) {
-      if (data.result && "data" in data.result) {
+      if (data.result && typeof data.result === "object" && "data" in data.result) {
         api.data = data.result.data;
         try { window.dispatchEvent(new CustomEvent("helmapp:data", { detail: api.data })); } catch (e) {}
       }
       entry.resolve(data.result);
     } else {
-      entry.reject(new Error(data.error || "Automation request failed"));
+      entry.reject(new Error(data.error || "Request failed"));
     }
   });
   var initial = ${scriptJson(initialData)};
   var api = {
     initialData: initial,
     data: initial,
+    theme: currentTheme,
     callAction: function (action, payload) { return send("callAction", { action: String(action), payload: payload || {} }); },
     refresh: function (params) { return send("refresh", { params: params || {} }); },
     toast: function (message, tone) { return send("toast", { message: String(message), tone: tone || "neutral" }); },
-    flagIssue: function (draft) { return send("flagIssue", { draft: draft || {} }); }
+    flagIssue: function (draft) { return send("flagIssue", { draft: draft || {} }); },
+    openLink: function (url) { return send("openLink", { url: String(url) }); },
+    sendMessage: function (text) { return send("sendMessage", { text: String(text) }); }
   };
   Object.defineProperty(window, "helmApp", { value: api, writable: false, configurable: false });
+
+  // Report uncaught runtime errors so Helm shows the plain-text fallback instead of a broken box.
+  var reportedErr = false;
+  function reportError(msg) {
+    if (reportedErr) return;
+    reportedErr = true;
+    post({ __helmApp: true, nonce: NONCE, id: 0, type: "runtimeError", message: String(msg || "Script error").slice(0, 500) });
+  }
+  window.addEventListener("error", function (ev) {
+    reportError(ev && (ev.message || (ev.error && ev.error.message)) || "Script error");
+  });
+  window.addEventListener("unhandledrejection", function (ev) {
+    var r = ev && ev.reason;
+    reportError(r && r.message ? r.message : String(r || "Unhandled promise rejection"));
+  });
+
+  // Never let anchor clicks navigate the sandbox frame; route external http(s) links to host.
+  document.addEventListener("click", function (ev) {
+    var target = ev.target;
+    while (target && target.nodeType === 1) {
+      if (target.tagName === "A" && target.hasAttribute("href")) {
+        var href = target.getAttribute("href") || "";
+        if (!href.startsWith("#")) {
+          ev.preventDefault();
+          if (/^https?:\\/\\//i.test(href)) {
+            post({ jsonrpc: "2.0", id: "link-" + (++seq), method: "ui/open-link", params: { url: href } });
+          }
+        }
+        return;
+      }
+      target = target.parentElement;
+    }
+  }, true);
+
+  // Measure content height with ResizeObserver (throttled) and emit MCP Apps size-changed.
+  var lastH = 0;
+  var lastW = 0;
+  var measureTimer = 0;
+  function measure() {
+    measureTimer = 0;
+    var root = document.documentElement;
+    var body = document.body;
+    if (!root || !body) return;
+    // Measure body content height (not root.scrollHeight, which locks to the iframe viewport height and blocks shrinking).
+    var rectH = body.getBoundingClientRect ? body.getBoundingClientRect().height : 0;
+    var h = Math.ceil(Math.max(body.offsetHeight || 0, rectH || 0));
+    var w = Math.ceil(Math.max(body.scrollWidth || 0, root.clientWidth || 0));
+    if (h > 0 && (Math.abs(h - lastH) >= 2 || Math.abs(w - lastW) >= 4)) {
+      lastH = h;
+      lastW = w;
+      post({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: w, height: h } });
+    }
+  }
+  function scheduleMeasure() {
+    if (measureTimer) return;
+    measureTimer = setTimeout(measure, 40);
+  }
+  function boot() {
+    post({ __helmApp: true, nonce: NONCE, id: 0, type: "booted" });
+    measure();
+    if (typeof ResizeObserver === "function") {
+      try {
+        var ro = new ResizeObserver(scheduleMeasure);
+        if (document.body) ro.observe(document.body);
+        ro.observe(document.documentElement);
+      } catch (e) {}
+    }
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    setTimeout(boot, 0);
+  }
+  window.addEventListener("load", scheduleMeasure, { once: true });
 })();`;
 }
 
-/** Full HTML document for the sandbox: strict CSP meta, the bridge, then the automation's markup. */
-export function buildSandboxDocument({ html, initialData, nonce }: { html: string; initialData?: unknown; nonce: string }): string {
-  return `<!doctype html>
-<html><head><meta charset="utf-8">
+/**
+ * Full HTML document for the sandbox: strict CSP, DNS prefetch off, Helm theme tokens,
+ * nonce-checked bridge, then the sanitized markup. Throws if the document exceeds 2 MB.
+ */
+export function buildSandboxDocument({
+  html,
+  initialData,
+  nonce,
+  theme,
+}: {
+  html: string;
+  initialData?: unknown;
+  nonce: string;
+  theme?: SandboxThemeSnapshot;
+}): string {
+  if (html.length > MAX_SANDBOX_DOC_BYTES) {
+    throw new Error(`View HTML exceeds the ${Math.floor(MAX_SANDBOX_DOC_BYTES / 1024)} KB size limit.`);
+  }
+  const snapshot = theme ?? readHelmSandboxTheme();
+  const { headHtml, bodyHtml } = sanitizeSandboxHtml(html);
+  const doc = `<!doctype html>
+<html data-theme="${snapshot.theme}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>:root{color-scheme:dark light}html,body{margin:0;background:transparent}</style>
-<script>${bridgeScript(nonce, initialData)}</script>
+<style id="helm-sandbox-theme">${sandboxThemeCss(snapshot)}</style>
+<script>${bridgeScript(nonce, initialData, snapshot.theme)}</script>
+${headHtml}
 </head><body>
-${html}
+${bodyHtml}
 </body></html>`;
+  if (doc.length > MAX_SANDBOX_DOC_BYTES + 65_536) {
+    throw new Error(`View payload exceeds the ${Math.floor(MAX_SANDBOX_DOC_BYTES / 1024)} KB size limit.`);
+  }
+  return doc;
 }
 
 /* ------------------------------ parent-side bridge ------------------------------ */
@@ -103,13 +433,33 @@ interface WindowLike { postMessage(message: unknown, targetOrigin: string): void
 
 export interface SandboxBridgeOptions {
   nonce: string;
-  automationId: string;
-  api: Pick<HubAutomationsApi, "automationsRunUiAction" | "automationsRenderUi">;
+  automationId?: string;
+  api?: Pick<HubAutomationsApi, "automationsRunUiAction" | "automationsRenderUi">;
   /** The frame's `contentWindow`; messages from any other source are ignored. */
   getFrame: () => WindowLike | null | undefined;
-  /** Current render params (sent along with actions). */
+  /** Current render params (sent along with automation actions). */
   getParams?: () => Record<string, unknown>;
+  /** Current Helm theme + display mode for MCP Apps `hostContext`. */
+  getTheme?: () => SandboxThemeSnapshot;
+  getDisplayMode?: () => SandboxDisplayMode;
+  maxHeight?: number;
+  /** Tool call arguments & result forwarded to MCP Apps after `ui/notifications/initialized`. */
+  getToolInput?: () => Record<string, unknown> | undefined;
+  getToolResult?: () => unknown;
+  /** Whether the frame has declared actions/tools it may ask Helm to invoke. */
+  hasTools?: boolean;
+  /** Chat / MCP Apps action callback (MUST enforce allowlist + parent confirmation on non-read-only!). */
+  onToolCall?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
   onShellReady?: () => void;
+  onBooted?: () => void;
+  onPong?: (id: string | number) => void;
+  onRuntimeError?: (message: string) => void;
+  onSizeChange?: (size: { width?: number; height: number }) => void;
+  onOpenLink?: (url: string) => void | Promise<void>;
+  onSendMessage?: (text: string) => void | Promise<void>;
+  onDisplayModeChange?: (mode: SandboxDisplayMode) => SandboxDisplayMode | void;
+  onModelContext?: (ctx: { content?: unknown; structuredContent?: Record<string, unknown> }) => void;
+  onLog?: (level: string, data: unknown) => void;
   onResult?: (result: AutomationUiRenderResult, params?: Record<string, unknown>) => void;
   onToast?: (message: string) => void;
   onFlagIssue?: (draft: IssueDraft) => void;
@@ -132,69 +482,289 @@ function plainJson(value: unknown): Record<string, unknown> | undefined {
 
 const DRAFT_KEYS = ["kind", "severity", "title", "description", "automationId", "runId", "mcpServerId", "mcpTool"] as const;
 
-/** Result shape the frame receives: new data plus telemetry, never HTML. */
+/** Result shape the frame receives for automations: new data plus telemetry, never HTML. */
 const frameResult = (result: AutomationUiRenderResult) => ({
   data: result.initialData ?? null, telemetry: result.telemetry, durationMs: result.durationMs, error: result.error ?? null,
 });
 
+function buildHostContext(options: SandboxBridgeOptions) {
+  const snapshot = options.getTheme?.() ?? readHelmSandboxTheme();
+  const displayMode = options.getDisplayMode?.() ?? "inline";
+  return {
+    theme: snapshot.theme,
+    styles: { variables: snapshot.mcpVars },
+    displayMode,
+    availableDisplayModes: ["inline", "fullscreen"],
+    containerDimensions: displayMode === "fullscreen"
+      ? { maxHeight: 2000 }
+      : { maxHeight: options.maxHeight ?? CHAT_UI_MAX_HEIGHT },
+    platform: "desktop" as const,
+    locale: typeof navigator !== "undefined" ? navigator.language : "en-US",
+  };
+}
+
 /**
- * Parent-side `message` handler. Returns `"ignored"` (not for us), `"rejected"`
- * (bad nonce / malformed), or `"handled"`.
+ * Parent-side `message` handler for both `window.helmApp` (nonce-checked) and
+ * MCP Apps JSON-RPC 2.0 (`io.modelcontextprotocol/ui`).
+ * Returns `"ignored"` (not from our frame), `"rejected"` (bad nonce / malformed / disallowed),
+ * or `"handled"`.
  */
 export function createSandboxBridge(options: SandboxBridgeOptions) {
-  const reply = (id: unknown, body: { ok: true; result?: unknown } | { ok: false; error: string }) => {
-    options.getFrame()?.postMessage({ __helmAppReply: true, nonce: options.nonce, id, ...body }, "*");
+  const postToFrame = (message: unknown) => {
+    options.getFrame()?.postMessage(message, "*");
   };
+  const replyHelm = (id: unknown, body: { ok: true; result?: unknown } | { ok: false; error: string }) => {
+    postToFrame({ __helmAppReply: true, nonce: options.nonce, id, ...body });
+  };
+  const replyRpc = (id: string | number | null | undefined, result: unknown) => {
+    if (id === undefined) return;
+    postToFrame({ jsonrpc: "2.0", id, result });
+  };
+  const replyRpcError = (id: string | number | null | undefined, code: number, message: string) => {
+    if (id === undefined) return;
+    postToFrame({ jsonrpc: "2.0", id, error: { code, message } });
+  };
+
+  async function invokeTool(actionName: string, rawArgs: Record<string, unknown>): Promise<unknown> {
+    // Strip any spoofed confirmation fields from the untrusted frame.
+    const args: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawArgs)) {
+      if (k === "__helmConfirmed" || k === "confirmed") continue;
+      args[k] = v;
+    }
+    if (options.onToolCall) {
+      return options.onToolCall(actionName, args);
+    }
+    if (options.api && options.automationId) {
+      const params = options.getParams?.() ?? {};
+      const result = await options.api.automationsRunUiAction({ id: options.automationId, action: actionName, payload: args, params });
+      options.onResult?.(result, params);
+      if (result.error) throw new Error(result.error);
+      return frameResult(result);
+    }
+    throw new Error("Actions are not enabled on this view.");
+  }
+
   return async function handleMessage(event: { source: unknown; data: unknown }): Promise<"ignored" | "rejected" | "handled"> {
     const frame = options.getFrame();
     if (!frame || event.source !== frame) return "ignored";
     const data = event.data;
-    if (isRecord(data) && data.__helmAppShell === "ready") { options.onShellReady?.(); return "handled"; }
-    if (!isRecord(data) || data.__helmApp !== true) return "ignored";
-    if (data.nonce !== options.nonce || typeof data.id !== "number") return "rejected";
-    const { id } = data;
+    if (!isRecord(data)) return "ignored";
+
+    // 1. Static shell bootstrap
+    if (data.__helmAppShell === "ready") {
+      options.onShellReady?.();
+      return "handled";
+    }
+
+    // 2. Nonce-authenticated window.helmApp bridge
+    if (data.__helmApp === true) {
+      if (data.nonce !== options.nonce || typeof data.id !== "number") return "rejected";
+      const { id } = data;
+      try {
+        switch (data.type) {
+          case "booted":
+            options.onBooted?.();
+            return "handled";
+          case "runtimeError": {
+            const msg = typeof data.message === "string" ? data.message.slice(0, 500) : "Script error";
+            options.onRuntimeError?.(msg);
+            return "handled";
+          }
+          case "callAction": {
+            const payload = plainJson(data.payload);
+            if (typeof data.action !== "string" || !data.action.trim() || data.action.length > 200 || !payload) {
+              replyHelm(id, { ok: false, error: "Invalid action." });
+              return "rejected";
+            }
+            const result = await invokeTool(data.action, payload);
+            replyHelm(id, { ok: true, result });
+            return "handled";
+          }
+          case "refresh": {
+            if (!options.api || !options.automationId) {
+              replyHelm(id, { ok: false, error: "Refresh is not supported here." });
+              return "rejected";
+            }
+            const params = plainJson(data.params);
+            if (!params) { replyHelm(id, { ok: false, error: "Invalid params." }); return "rejected"; }
+            const result = await options.api.automationsRenderUi({ id: options.automationId, params });
+            options.onResult?.(result, params);
+            replyHelm(id, result.error ? { ok: false, error: result.error } : { ok: true, result: frameResult(result) });
+            return "handled";
+          }
+          case "toast": {
+            const message = typeof data.message === "string" ? data.message.slice(0, 300) : "";
+            if (message) options.onToast?.(message);
+            replyHelm(id, { ok: true });
+            return "handled";
+          }
+          case "flagIssue": {
+            const raw = plainJson(data.draft) ?? {};
+            const draft = Object.fromEntries(DRAFT_KEYS.filter((key) => typeof raw[key] === "string")
+              .map((key) => [key, (raw[key] as string).slice(0, key === "description" ? 20_000 : 200)])) as IssueDraft;
+            options.onFlagIssue?.({ ...draft, ...(options.automationId ? { automationId: options.automationId } : {}) });
+            replyHelm(id, { ok: true });
+            return "handled";
+          }
+          case "openLink": {
+            const url = typeof data.url === "string" ? validWebUrl(data.url) : undefined;
+            if (!url) { replyHelm(id, { ok: false, error: "Only http and https links are allowed." }); return "rejected"; }
+            if (options.onOpenLink) await options.onOpenLink(url);
+            else if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
+            replyHelm(id, { ok: true });
+            return "handled";
+          }
+          case "sendMessage": {
+            const text = typeof data.text === "string" ? data.text.trim().slice(0, MAX_UI_MESSAGE_CHARS) : "";
+            if (!text) { replyHelm(id, { ok: false, error: "Message text is empty." }); return "rejected"; }
+            if (!options.onSendMessage) { replyHelm(id, { ok: false, error: "Sending messages is not enabled here." }); return "rejected"; }
+            await options.onSendMessage(text);
+            replyHelm(id, { ok: true });
+            return "handled";
+          }
+          default:
+            replyHelm(id, { ok: false, error: "Unknown bridge call." });
+            return "rejected";
+        }
+      } catch (error) {
+        replyHelm(id, { ok: false, error: errorText(error) });
+        return "handled";
+      }
+    }
+
+    // 3. MCP Apps JSON-RPC 2.0 (`io.modelcontextprotocol/ui`)
+    if (data.jsonrpc !== "2.0") return "ignored";
+
+    // Pong response to host's hang-detection ping
+    if (data.method === undefined && (typeof data.id === "string" || typeof data.id === "number") && "result" in data) {
+      options.onPong?.(data.id);
+      return "handled";
+    }
+
+    if (typeof data.method !== "string") return "rejected";
+    const id = typeof data.id === "string" || typeof data.id === "number" ? data.id : undefined;
+    const params = isRecord(data.params) ? data.params : {};
+
     try {
-      switch (data.type) {
-        case "callAction": {
-          const payload = plainJson(data.payload);
-          if (typeof data.action !== "string" || !data.action.trim() || data.action.length > 200 || !payload) {
-            reply(id, { ok: false, error: "Invalid action." });
+      switch (data.method) {
+        case "ui/initialize":
+        case "initialize": {
+          options.onBooted?.();
+          replyRpc(id, {
+            protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+            hostInfo: { name: "helm", version: "0.1.0" },
+            hostCapabilities: {
+              openLinks: {},
+              logging: {},
+              ...(options.hasTools || options.onToolCall || options.api ? { serverTools: { listChanged: false } } : {}),
+              sandbox: { csp: {} },
+            },
+            hostContext: buildHostContext(options),
+          });
+          return "handled";
+        }
+        case "ui/notifications/initialized": {
+          options.onBooted?.();
+          const toolInput = options.getToolInput?.();
+          if (toolInput !== undefined) {
+            postToFrame({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: toolInput } });
+          }
+          const toolResult = options.getToolResult?.();
+          if (toolResult !== undefined) {
+            postToFrame({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: toolResult });
+          }
+          return "handled";
+        }
+        case "ping": {
+          replyRpc(id, {});
+          return "handled";
+        }
+        case "ui/notifications/size-changed": {
+          const height = typeof params.height === "number" && Number.isFinite(params.height) ? Math.round(params.height) : undefined;
+          const width = typeof params.width === "number" && Number.isFinite(params.width) ? Math.round(params.width) : undefined;
+          if (height !== undefined && height > 0) {
+            options.onSizeChange?.({ height, ...(width !== undefined && width > 0 ? { width } : {}) });
+            return "handled";
+          }
+          return "rejected";
+        }
+        case "tools/call": {
+          const name = typeof params.name === "string" ? params.name.trim() : "";
+          const rawArgs = plainJson(params.arguments);
+          if (!name || name.length > 200 || !rawArgs) {
+            replyRpcError(id, -32602, "Invalid tools/call parameters.");
             return "rejected";
           }
-          const params = options.getParams?.() ?? {};
-          const result = await options.api.automationsRunUiAction({ id: options.automationId, action: data.action, payload, params });
-          options.onResult?.(result, params);
-          reply(id, result.error ? { ok: false, error: result.error } : { ok: true, result: frameResult(result) });
+          const result = await invokeTool(name, rawArgs);
+          // Wrap into standard MCP CallToolResult if not already shaped like one
+          const callResult = isRecord(result) && Array.isArray(result.content)
+            ? result
+            : { content: [{ type: "text", text: typeof result === "string" ? result : JSON.stringify(result ?? null) }], structuredContent: result };
+          replyRpc(id, callResult);
           return "handled";
         }
-        case "refresh": {
-          const params = plainJson(data.params);
-          if (!params) { reply(id, { ok: false, error: "Invalid params." }); return "rejected"; }
-          const result = await options.api.automationsRenderUi({ id: options.automationId, params });
-          options.onResult?.(result, params);
-          reply(id, result.error ? { ok: false, error: result.error } : { ok: true, result: frameResult(result) });
+        case "ui/open-link": {
+          const url = typeof params.url === "string" ? validWebUrl(params.url) : undefined;
+          if (!url) {
+            replyRpcError(id, -32000, "Invalid URL: only http and https links are permitted.");
+            return "rejected";
+          }
+          if (options.onOpenLink) await options.onOpenLink(url);
+          else if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
+          replyRpc(id, {});
           return "handled";
         }
-        case "toast": {
-          const message = typeof data.message === "string" ? data.message.slice(0, 300) : "";
-          if (message) options.onToast?.(message);
-          reply(id, { ok: true });
+        case "ui/message": {
+          const content = isRecord(params.content) ? params.content : undefined;
+          const text = content?.type === "text" && typeof content.text === "string"
+            ? content.text.trim().slice(0, MAX_UI_MESSAGE_CHARS)
+            : "";
+          if (params.role !== "user" || !text) {
+            replyRpcError(id, -32602, "Invalid message format: expected role \"user\" with text content.");
+            return "rejected";
+          }
+          if (!options.onSendMessage) {
+            replyRpcError(id, -32000, "Message sending is not enabled here.");
+            return "rejected";
+          }
+          await options.onSendMessage(text);
+          replyRpc(id, {});
           return "handled";
         }
-        case "flagIssue": {
-          const raw = plainJson(data.draft) ?? {};
-          const draft = Object.fromEntries(DRAFT_KEYS.filter((key) => typeof raw[key] === "string")
-            .map((key) => [key, (raw[key] as string).slice(0, key === "description" ? 20_000 : 200)])) as IssueDraft;
-          options.onFlagIssue?.({ ...draft, automationId: options.automationId });
-          reply(id, { ok: true });
+        case "ui/request-display-mode": {
+          const reqMode = params.mode;
+          if (reqMode !== "inline" && reqMode !== "fullscreen") {
+            const current = options.getDisplayMode?.() ?? "inline";
+            replyRpc(id, { mode: current });
+            return "handled";
+          }
+          const next = options.onDisplayModeChange?.(reqMode) ?? (options.getDisplayMode?.() ?? "inline");
+          replyRpc(id, { mode: next });
           return "handled";
         }
-        default:
-          reply(id, { ok: false, error: "Unknown bridge call." });
+        case "ui/update-model-context": {
+          const content = params.content;
+          const structuredContent = params.structuredContent !== undefined ? plainJson(params.structuredContent) : undefined;
+          options.onModelContext?.({
+            ...(content !== undefined ? { content } : {}),
+            ...(structuredContent ? { structuredContent } : {}),
+          });
+          replyRpc(id, {});
+          return "handled";
+        }
+        case "notifications/message": {
+          const level = typeof params.level === "string" ? params.level : "info";
+          options.onLog?.(level, params.data);
+          return "handled";
+        }
+        default: {
+          replyRpcError(id, -32601, `Unsupported method "${data.method}".`);
           return "rejected";
+        }
       }
     } catch (error) {
-      reply(id, { ok: false, error: errorText(error) });
+      replyRpcError(id, -32000, errorText(error));
       return "handled";
     }
   };
@@ -202,40 +772,275 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
 
 /* ------------------------------ component ------------------------------ */
 
-export function AppSandboxFrame({ automationId, automationName, html, initialData, api, params, onResult, onToast, onFlagIssue }: {
-  automationId: string; automationName?: string; html: string; initialData?: unknown;
-  api: Pick<HubAutomationsApi, "automationsRunUiAction" | "automationsRenderUi">;
+export interface AppSandboxFrameProps {
+  /** Stable identifier (automation id or `ChatUiId`). */
+  automationId: string;
+  automationName?: string;
+  html: string;
+  initialData?: unknown;
+  /** Automation API (for `uiMode: "sandbox"` automations). */
+  api?: Pick<HubAutomationsApi, "automationsRunUiAction" | "automationsRenderUi">;
   params?: Record<string, unknown>;
-  onResult?: SandboxBridgeOptions["onResult"]; onToast?: SandboxBridgeOptions["onToast"]; onFlagIssue?: SandboxBridgeOptions["onFlagIssue"];
-}) {
+  /** Chat UI / MCP Apps mode options. */
+  autoHeight?: boolean;
+  initialHeight?: number;
+  minHeight?: number;
+  maxHeight?: number;
+  displayMode?: SandboxDisplayMode;
+  toolInput?: Record<string, unknown>;
+  toolResult?: unknown;
+  hasTools?: boolean;
+  /** Override watchdog timings (mainly for tests). */
+  bootTimeoutMs?: number;
+  pingIntervalMs?: number;
+  hangTimeoutMs?: number;
+  className?: string;
+  onToolCall?: SandboxBridgeOptions["onToolCall"];
+  onOpenLink?: SandboxBridgeOptions["onOpenLink"];
+  onSendMessage?: SandboxBridgeOptions["onSendMessage"];
+  onDisplayModeChange?: SandboxBridgeOptions["onDisplayModeChange"];
+  onModelContext?: SandboxBridgeOptions["onModelContext"];
+  onError?: (message: string) => void;
+  onHeightChange?: (height: number) => void;
+  onResult?: SandboxBridgeOptions["onResult"];
+  onToast?: SandboxBridgeOptions["onToast"];
+  onFlagIssue?: SandboxBridgeOptions["onFlagIssue"];
+}
+
+export function AppSandboxFrame({
+  automationId,
+  automationName,
+  html,
+  initialData,
+  api,
+  params,
+  autoHeight = false,
+  initialHeight,
+  minHeight = CHAT_UI_MIN_HEIGHT,
+  maxHeight = CHAT_UI_MAX_HEIGHT,
+  displayMode = "inline",
+  toolInput,
+  toolResult,
+  hasTools = false,
+  bootTimeoutMs = 3_000,
+  pingIntervalMs = 3_500,
+  hangTimeoutMs = 2_500,
+  className,
+  onToolCall,
+  onOpenLink,
+  onSendMessage,
+  onDisplayModeChange,
+  onModelContext,
+  onError,
+  onHeightChange,
+  onResult,
+  onToast,
+  onFlagIssue,
+}: AppSandboxFrameProps) {
   const frame = useRef<HTMLIFrameElement>(null);
   // A fresh nonce per document: a reload never accepts the previous document's messages.
   const nonce = useMemo(() => newSandboxNonce(), [html]);
-  const latest = useRef({ params, onResult, onToast, onFlagIssue, initialData });
-  latest.current = { params, onResult, onToast, onFlagIssue, initialData };
+  const clampHeight = (h: number) =>
+    displayMode === "fullscreen" ? Math.max(minHeight, h) : Math.max(minHeight, Math.min(maxHeight, h));
+  const [height, setHeight] = useState<number>(() =>
+    autoHeight ? clampHeight(initialHeight ?? 240) : (initialHeight ?? 560),
+  );
+  const [failed, setFailed] = useState(false);
+
+  const latest = useRef({
+    params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
+    onToolCall, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
+    displayMode, minHeight, maxHeight, autoHeight,
+  });
+  latest.current = {
+    params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
+    onToolCall, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
+    displayMode, minHeight, maxHeight, autoHeight,
+  };
+
   const delivered = useRef(false);
+  const loadCount = useRef(0);
+  const booted = useRef(false);
+  const pendingPing = useRef<{ id: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+
+  // Sync displayMode changes to the running frame.
+  useEffect(() => {
+    const win = frame.current?.contentWindow;
+    if (!win || !delivered.current) return;
+    win.postMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/host-context-changed",
+      params: {
+        displayMode,
+        containerDimensions: displayMode === "fullscreen" ? { maxHeight: 2000 } : { maxHeight },
+      },
+    }, "*");
+  }, [displayMode, maxHeight]);
+
+  // Pre-check huge documents before mounting the iframe.
+  useEffect(() => {
+    setFailed(false);
+    if (html.length > MAX_SANDBOX_DOC_BYTES) {
+      setFailed(true);
+      latest.current.onError?.(`View HTML exceeds the ${Math.floor(MAX_SANDBOX_DOC_BYTES / 1024)} KB size limit.`);
+    }
+  }, [html]);
 
   useEffect(() => {
+    if (failed) return;
     delivered.current = false;
+    loadCount.current = 0;
+    booted.current = false;
+    let bootTimer: ReturnType<typeof setTimeout> | undefined;
+    let pingInterval: ReturnType<typeof setInterval> | undefined;
+    let pingSeq = 0;
+
+    const clearWatchdogs = () => {
+      if (bootTimer) { clearTimeout(bootTimer); bootTimer = undefined; }
+      if (pingInterval) { clearInterval(pingInterval); pingInterval = undefined; }
+      if (pendingPing.current) { clearTimeout(pendingPing.current.timer); pendingPing.current = null; }
+    };
+
+    const failFrame = (reason: string) => {
+      clearWatchdogs();
+      setFailed(true);
+      latest.current.onError?.(reason);
+    };
+
+    const startPingLoop = () => {
+      if (pingInterval || pingIntervalMs <= 0) return;
+      pingInterval = setInterval(() => {
+        const win = frame.current?.contentWindow;
+        if (!win || !delivered.current || pendingPing.current) return;
+        const id = `helm-ping-${++pingSeq}`;
+        const timer = setTimeout(() => {
+          pendingPing.current = null;
+          failFrame("The view stopped responding.");
+        }, hangTimeoutMs);
+        pendingPing.current = { id, timer };
+        win.postMessage({ jsonrpc: "2.0", id, method: "ping" }, "*");
+      }, pingIntervalMs);
+    };
+
     const handle = createSandboxBridge({
-      nonce, automationId, api,
+      nonce,
+      automationId,
+      api,
+      hasTools,
+      maxHeight,
       getFrame: () => frame.current?.contentWindow,
       getParams: () => latest.current.params ?? {},
+      getTheme: () => readHelmSandboxTheme(),
+      getDisplayMode: () => latest.current.displayMode,
+      getToolInput: () => latest.current.toolInput,
+      getToolResult: () => latest.current.toolResult,
+      ...(onToolCall ? { onToolCall: (name: string, args: Record<string, unknown>) => latest.current.onToolCall!(name, args) } : {}),
       onShellReady: () => {
-        if (delivered.current) return;
+        if (delivered.current) {
+          failFrame("The view attempted to navigate away.");
+          return;
+        }
         delivered.current = true;
-        frame.current?.contentWindow?.postMessage({ __helmAppHost: "render", doc: buildSandboxDocument({ html, initialData: latest.current.initialData, nonce }) }, "*");
+        try {
+          const doc = buildSandboxDocument({
+            html,
+            initialData: latest.current.initialData,
+            nonce,
+            theme: readHelmSandboxTheme(),
+          });
+          frame.current?.contentWindow?.postMessage({ __helmAppHost: "render", doc }, "*");
+          if (bootTimeoutMs > 0) {
+            bootTimer = setTimeout(() => {
+              if (!booted.current) failFrame("The view stopped responding while loading.");
+            }, bootTimeoutMs);
+          }
+        } catch (err) {
+          failFrame(errorText(err));
+        }
       },
+      onBooted: () => {
+        booted.current = true;
+        if (bootTimer) { clearTimeout(bootTimer); bootTimer = undefined; }
+        startPingLoop();
+      },
+      onPong: (id) => {
+        if (pendingPing.current && pendingPing.current.id === String(id)) {
+          clearTimeout(pendingPing.current.timer);
+          pendingPing.current = null;
+        }
+      },
+      onRuntimeError: (message) => failFrame(message),
+      onSizeChange: ({ height: nextH }) => {
+        if (!latest.current.autoHeight) return;
+        const clamped = latest.current.displayMode === "fullscreen"
+          ? Math.max(latest.current.minHeight, nextH)
+          : Math.max(latest.current.minHeight, Math.min(latest.current.maxHeight, nextH));
+        setHeight(clamped);
+        latest.current.onHeightChange?.(clamped);
+      },
+      onOpenLink: (url) => latest.current.onOpenLink?.(url),
+      onSendMessage: (text) => latest.current.onSendMessage?.(text),
+      onDisplayModeChange: (mode) => latest.current.onDisplayModeChange?.(mode),
+      onModelContext: (ctx) => latest.current.onModelContext?.(ctx),
       onResult: (result, used) => latest.current.onResult?.(result, used),
       onToast: (message) => latest.current.onToast?.(message),
       onFlagIssue: (draft) => latest.current.onFlagIssue?.(draft),
     });
+
     const listener = (event: MessageEvent) => { void handle(event); };
     window.addEventListener("message", listener);
-    return () => window.removeEventListener("message", listener);
-  }, [api, html, automationId, nonce]);
 
-  return <iframe ref={frame} key={nonce} title={`${automationName ?? automationId} (sandboxed)`} src={SANDBOX_SHELL_URL}
-    sandbox={SANDBOX_FLAGS} referrerPolicy="no-referrer" loading="eager" data-app-sandbox={automationId}
-    className="block w-full rounded-xl border border-line bg-surface" style={{ height: 560 }} />;
+    // Push live dark/light theme changes into the open sandbox frame immediately.
+    let themeObserver: MutationObserver | undefined;
+    if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+      themeObserver = new MutationObserver(() => {
+        const win = frame.current?.contentWindow;
+        if (!win || !delivered.current) return;
+        const snapshot = readHelmSandboxTheme();
+        win.postMessage({ __helmAppTheme: true, nonce, theme: snapshot.theme, css: sandboxThemeCss(snapshot) }, "*");
+        win.postMessage({
+          jsonrpc: "2.0",
+          method: "ui/notifications/host-context-changed",
+          params: { theme: snapshot.theme, styles: { variables: snapshot.mcpVars } },
+        }, "*");
+      });
+      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-browser-tab"] });
+    }
+
+    return () => {
+      clearWatchdogs();
+      themeObserver?.disconnect();
+      try {
+        frame.current?.contentWindow?.postMessage({ jsonrpc: "2.0", id: "helm-teardown", method: "ui/resource-teardown", params: { reason: "unmount" } }, "*");
+      } catch {
+        // ignore teardown errors
+      }
+      window.removeEventListener("message", listener);
+    };
+  }, [api, html, automationId, nonce, failed, hasTools, maxHeight, bootTimeoutMs, pingIntervalMs, hangTimeoutMs]);
+
+  if (failed) return null;
+
+  return <iframe
+    ref={frame}
+    key={nonce}
+    title={`${automationName ?? automationId} (sandboxed)`}
+    src={SANDBOX_SHELL_URL}
+    sandbox={SANDBOX_FLAGS}
+    allow={SANDBOX_ALLOW}
+    referrerPolicy="no-referrer"
+    loading="eager"
+    data-app-sandbox={automationId}
+    onLoad={() => {
+      loadCount.current += 1;
+      // `document.close()` inside `app-sandbox.html` can trigger a load event right as the
+      // injected document finishes parsing; only an `onLoad` *after* boot indicates navigation.
+      if (booted.current && loadCount.current > 2) {
+        setFailed(true);
+        latest.current.onError?.("The view attempted to navigate away.");
+      }
+    }}
+    className={className ?? "block w-full rounded-xl border border-line bg-surface"}
+    style={displayMode === "fullscreen" ? { width: "100%", height: "100%", minHeight } : { width: "100%", height }}
+  />;
 }

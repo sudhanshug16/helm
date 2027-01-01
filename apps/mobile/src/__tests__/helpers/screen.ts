@@ -16,9 +16,24 @@ const view = (name: string) => ({ children, accessibilityLabel, onPress, onChang
 }, typeof children === "function" ? children({ pressed: false }) : children);
 interface Pressable extends HTMLElement { press?: () => void; type?: (text: string) => void }
 
-interface ListProps { data: unknown[]; renderItem: (row: { item: unknown }) => ReactNode; keyExtractor: (item: unknown) => string; ListHeaderComponent?: ReactNode; ListFooterComponent?: ReactNode }
-const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent }: ListProps) => createElement(Fragment, null,
-  ListHeaderComponent, data.map((item) => createElement(Fragment, { key: keyExtractor(item) }, renderItem({ item }))), ListFooterComponent);
+interface ListProps {
+  data: unknown[];
+  renderItem: (row: { item: unknown }) => ReactNode;
+  keyExtractor: (item: unknown) => string;
+  ListHeaderComponent?: ReactNode;
+  ListFooterComponent?: ReactNode;
+  ListEmptyComponent?: ReactNode;
+}
+const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent, ListEmptyComponent }: ListProps) =>
+  createElement(
+    Fragment,
+    null,
+    ListHeaderComponent,
+    data.length
+      ? data.map((item) => createElement(Fragment, { key: keyExtractor(item) }, renderItem({ item })))
+      : ListEmptyComponent,
+    ListFooterComponent,
+  );
 
 const Modal = ({ visible, children }: Props) => (visible === false ? null : createElement("div", { "data-view": "Modal" }, typeof children === "function" ? children({ pressed: false }) : children));
 const native = await import("react-native") as unknown as Record<string, unknown>;

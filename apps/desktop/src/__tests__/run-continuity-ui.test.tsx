@@ -1,14 +1,13 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import {
-  helmAgentTemplate, NOBODY, nowIso, RunPlacement, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type PodId, type PodNode, type RunId, type RunOn, type Thread, type ThreadId,
+  helmAgentTemplate, NOBODY, nowIso, RunPlacement, timeline, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type PodId, type PodNode, type RunId, type RunOn, type Thread, type ThreadId,
   type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
-import { ChatPane } from "../components/ChatPane";
+import { ChatSurface, ToolCallRow, Transcript } from "../components/chat";
 import { LiveSessionRail } from "../components/LiveSessionRail";
 import { positionRunOnMenu, RunOnPicker } from "../components/RunOnPicker";
-import { groupTranscriptItems, ThreadMessages, ToolCallRow } from "../components/ThreadMessages";
 import { applyEvent, mergeRuns, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { startDraftChat } from "../views/AgentsView";
 import { RunPlacementSettings } from "../views/RunPlacementSettings";
@@ -63,7 +62,7 @@ const text = (root: ParentNode, selector: string) => root.querySelector(selector
 const items = (root: ParentNode) => [...root.querySelectorAll('[role="menuitemradio"]')].map((item) => `${item.textContent}${item.getAttribute("aria-checked") === "true" ? " ✓" : ""}`);
 
 inBothThemes("Run on", () => {
-  const pane = (over: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={threadId} composerKey={threadId} role={role} body={<div />} send={async () => {}} {...over} />;
+  const pane = (over: Partial<Parameters<typeof ChatSurface>[0]> = {}) => <ChatSurface threadId={threadId} composerKey={threadId} role={role} body={<div />} send={async () => {}} {...over} />;
 
   test("lists Auto and every computer, marks the ones that are off, toggles Only this computer, and keeps the chat on the one chosen", async () => {
     show({ placement: { order: [cloud, "here"], off: [] } });
@@ -235,7 +234,7 @@ inBothThemes("What the chat says about computers", () => {
     const parts = [message(1, { podId: desk, content: "Sent the letter?" }), message(2, { podId: cloud, content: "We can go on when desk is online again." })];
     const waits = run({ podId: desk, epoch: 3, stays: true, status: "queued" });
     show({ runs: [waits], messages: { [threadId]: parts } });
-    const { container } = await dom.mount(<><ThreadMessages threadId={threadId} /><ActiveRunBar threadId={threadId} docked /></>);
+    const { container } = await dom.mount(<><Transcript threadId={threadId} /><ActiveRunBar threadId={threadId} docked /></>);
     const lines = () => [...container.querySelectorAll("[data-run-moved]")].map((line) => line.textContent);
     expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
     expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toContain("It goes on there by itself when desk is online again.");
@@ -290,12 +289,12 @@ inBothThemes("What the chat says about computers", () => {
     const cut = message(2, { podId: laptop, toolCalls: [tool("b")] });
     const then = message(3, { podId: cloud, content: "Booked the hotel.", toolCalls: [tool("c")] });
     // The two computers' tool calls would else be one group.
-    expect(groupTranscriptItems([first, cut, then]).map((item) => item.kind === "tools" ? item.calls.map((call) => call.id).join() : item.kind))
+    expect(timeline({ threadId, messages: [first, cut, then] }).map((item) => item.kind === "tools" ? item.group.calls.map((call) => call.id).join() : item.kind))
       .toEqual(["a", "message", "b", "moved", "c", "message"]);
 
     show({ messages: { [threadId]: [first, cut, then] }, runs: [run({ podId: cloud, epoch: 2, status: "completed" })] });
     for (const hideRoutineTools of [false, true]) {
-      const { container, unmount } = await dom.mount(<ThreadMessages threadId={threadId} hideRoutineTools={hideRoutineTools} />);
+      const { container, unmount } = await dom.mount(<Transcript threadId={threadId} hideRoutineTools={hideRoutineTools} />);
       const lines = container.querySelectorAll("[data-run-moved]");
       expect([...lines].map((line) => line.textContent)).toEqual(["Went on on cloud-pod after this machine went offline. Something may be left over on this machine."]);
       const all = container.textContent!;
@@ -314,20 +313,20 @@ inBothThemes("A run on another computer", () => {
   test("shows its text and tool calls as they come, and Stop stops it", async () => {
     show({ runs: [run({ podId: cloud })] });
     const calls = fakeTransport({ "runs.cancel": () => ({ run: run({ podId: cloud, status: "cancelled" }) }) });
-    const { container } = await dom.mount(<><ThreadMessages threadId={threadId} /><ActiveRunBar threadId={threadId} /></>);
+    const { container } = await dom.mount(<><Transcript threadId={threadId} /><ActiveRunBar threadId={threadId} /></>);
     await receive({ type: "message.delta", threadId, runId, messageId: reply, delta: "Checking the logs" });
     await receive({ type: "message.tool_call", threadId, runId, messageId: reply, toolCall: tool("a", { status: "running" }) });
     expect(text(container, "[data-streaming]")).toContain("Checking the logs");
     expect(container.querySelector("[data-live-tool-call=a]")!.getAttribute("data-tool-call")).toBe("running");
     expect(text(container, "[data-run-machine]")).toBe("cloud-pod");
-    await click(button(container, "Stop this run"));
+    await click(button(container, "Stop"));
     expect(calls).toEqual([{ method: "runs.cancel", params: { runId } }]);
     expect(container.querySelector("[data-run-bar]")).toBeNull();
   });
 
   test("says that it went on there before it has written anything, and shows the new work", async () => {
     show({ runs: [run()] });
-    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />);
+    const { container } = await dom.mount(<Transcript threadId={threadId} />);
     // Written after the last saved step: the laptop lost the run, so this is no part of the reply.
     await receive({ type: "message.delta", threadId, runId, messageId: reply, delta: "Never saved" });
     await receive({ type: "run.updated", run: run({ podId: cloud, epoch: 2, status: "queued" }) });

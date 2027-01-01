@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { nowIso, type AgentRun, type MessageId, type RunId, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
-import { RunUsage, ThreadMessages } from "../components/ThreadMessages";
+import { RunUsage, Transcript } from "../components/chat";
 import { formatTokenCount, runTokenUsage } from "../lib/presentation";
 import { storeHarness } from "./helpers/store";
 
@@ -59,7 +59,7 @@ describe("RunUsage", () => {
     const html = renderToStaticMarkup(<RunUsage run={run()} toolCount={3} />);
     expect(html).toContain("data-run-usage");
     expect(html).toContain("1.6M tok");
-    expect(html).toContain('title="Input 12k · cached 1.6M · output 2.1k · 3 tool calls"');
+    expect(html).toContain('title="Input 12k · cached 1.6M · output 2.1k · 3 steps"');
   });
 
   test("stays hidden for live or empty runs", () => {
@@ -80,10 +80,10 @@ describe("RunUsage", () => {
       runs: [run()],
       messageCursors: {},
     });
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const html = renderToStaticMarkup(<Transcript threadId={threadId} />);
     expect(html.match(/data-run-usage/g)).toHaveLength(1);
     expect(html.indexOf("1.6M tok")).toBeGreaterThan(html.indexOf("Sam said ship it."));
-    expect(html).toContain("3 tool calls\"");
+    expect(html).toContain("3 steps\"");
     // RunUsage lives inside the hover-revealed MessageActions bar (no floating resting token count).
     expect(html).toMatch(/data-message-actions="true"[^>]*opacity-0[^>]*group-hover\/msg:opacity-100[^>]*>[\s\S]*data-run-usage="true"/);
   });

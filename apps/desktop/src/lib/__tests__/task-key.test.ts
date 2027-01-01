@@ -1,12 +1,9 @@
 import { expect, test } from "bun:test";
-import type { SecretRequest, Task, Thread } from "@helm/protocol";
+import { chatPreview, withoutTaskKey, type SecretRequest, type Task, type Thread } from "@helm/protocol";
 import { chatIcon } from "../../../ardia-plugin/src/icons";
 import { Model } from "../../../ardia-plugin/src/model";
 import { news } from "../attention";
 import { preferredChatIcon } from "../chat-icons";
-import { chatLabel, withoutTaskKey } from "../chat-list";
-import { searchSections } from "../search-list";
-import { helmItems, searchHelmd } from "../search-source";
 
 const AT = "2026-01-10T12:00:00.000Z";
 const task = (more: object = {}) => ({ id: "t1", key: "T-554", title: "QR self-serve for shops", status: "working", labels: [], updatedAt: AT, ...more }) as unknown as Task;
@@ -30,7 +27,7 @@ const CASES: [what: string, thread: Thread, task: Task | undefined, name: string
 test("a tab has the chat's name without the key Helm put before it, the same asleep and loaded", () => {
   for (const [what, chat, own, name] of CASES) {
     const model = new Model(); model.load([chat] as never, [], [], own ? [own] as never : []);
-    expect([what, withoutTaskKey(chatLabel(chat, undefined, own).title, chat, own).title, model.title(chat as never)]).toEqual([what, name, name]);
+    expect([what, chatPreview({ thread: chat, task: own }).shortTitle, model.title(chat as never)]).toEqual([what, name, name]);
   }
 });
 
@@ -52,12 +49,4 @@ test("the icon doesn't change with the key gone", () => {
 test("the menu names the chat without the key too, whether the task is loaded or not", () => {
   const threads = [thread("T-554: QR self-serve for shops", { taskId: "t1", unreadCount: 1 })], ask = [{ id: "q", status: "pending", title: "A key", threadId: "c1" } as unknown as SecretRequest];
   for (const tasks of [[task({ threadId: "c1" })], []]) for (const secretRequests of [[], ask]) expect(news({ threads, tasks, secretRequests, runs: [] }).map((item) => item.title)).toEqual(["QR self-serve for shops"]);
-});
-
-test("search shows the key at the end of the row, and finds the chat by it and by its number alone", async () => {
-  const none = { apps: [], automations: [], clips: [] }, lists = { projects: [], matters: [], tasks: [] };
-  const items = helmItems({ ...lists, threads: [thread("T-554: QR self-serve for shops", { taskId: "t1", status: "archived" })] }, none);
-  for (const typed of ["T-554", "554", "self-serve"]) expect(searchSections(items, typed)).toMatchObject([{ items: [{ key: "chat:c1", title: "QR self-serve for shops", detail: "T-554 · Archived" }] }]);
-  const call = (async (method: string) => { if (method === "threads.search") return { items: [{ threadId: "c1", taskId: "t1", title: "T-554: QR self-serve for shops", updatedAt: AT }, { threadId: "c2", taskId: "t1", title: "T-554: QR self-serve for shops", messageId: "m1", snippet: "the 554 codes", updatedAt: AT }] }; throw new Error("no"); }) as never;
-  expect(await searchHelmd({ call, threads: [], tasks: [] }, "554")).toMatchObject([{ title: "QR self-serve for shops", detail: "T-554" }, { title: "QR self-serve for shops", detail: "T-554 · the 554 codes" }]);
 });

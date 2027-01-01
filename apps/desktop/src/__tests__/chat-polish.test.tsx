@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
 import { codeLanguage, Composer, Markdown } from "../components/ui";
-import { ChatWelcome, MessageRow, ThreadMessages } from "../components/ThreadMessages";
+import { ChatWelcome, MessageRow, Transcript } from "../components/chat";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { agentStarterPrompts } from "../views/AgentsView";
 import { storeHarness } from "./helpers/store";
@@ -86,13 +86,13 @@ describe("transcript messages", () => {
       messages: { [threadId]: [message(1, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Hi" }), message(2), message(3)] },
       streaming: { pending_a: { threadId, runId: "run_1", text: "" } as never },
     });
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const html = renderToStaticMarkup(<Transcript threadId={threadId} />);
     expect(html.split(`>Helm</span>`)).toHaveLength(2); // one identity line for two consecutive agent turns (+ continuing stream)
     expect(html).toContain("data-thinking");
     expect(html).toContain("Thinking…");
 
     renderState({ streaming: { pending_a: { threadId, runId: "run_1", text: "Partial **answer**" } as never } });
-    const live = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const live = renderToStaticMarkup(<Transcript threadId={threadId} />);
     expect(live).toContain("streaming-caret");
     expect(live).not.toContain("data-thinking");
   });
@@ -114,7 +114,7 @@ describe("composer, run pill, and welcome", () => {
     const html = renderToStaticMarkup(<ActiveRunBar threadId={threadId} />);
     expect(html).toContain('data-run-bar="running"');
     expect(html).toContain("⚙ github.create_pr");
-    expect(html).toContain('aria-label="Stop this run"');
+    expect(html).toContain('aria-label="Stop"');
   });
 
   test("ChatWelcome renders its starter prompts only when they can be sent", () => {

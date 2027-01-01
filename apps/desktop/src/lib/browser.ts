@@ -20,21 +20,6 @@ export function formatMessageWithTabContext(text: string, tab?: Pick<PodBrowserT
   return `[Browser Tab #${tab.tabId}${app ? ` (${app.name})` : ""}: ${tab.title || tab.url} — ${tab.url}]\n\n${text}`;
 }
 
-export interface MessageTabRef { tabId: number; label: string; url: string; appName?: string }
-
-const TAB_CONTEXT = /^\[Browser Tab #(\d+)(?: \(([^()\n]*)\))?: ([^\n]*) — (\S+)\]\n\n/;
-
-/** Inverse of {@link formatMessageWithTabContext}: split the leading tab reference from the message body. */
-export function parseMessageTabContext(content: string): { tabRef?: MessageTabRef; body: string } {
-  const match = TAB_CONTEXT.exec(content);
-  if (!match) return { body: content };
-  const [whole, id, appName, title, url] = match as unknown as [string, string, string | undefined, string, string];
-  return {
-    tabRef: { tabId: Number(id), label: appName || title || urlHost(url), url, ...(appName && { appName }) },
-    body: content.slice(whole.length),
-  };
-}
-
 /** Short chip label: `Tab: Slack · app.slack.com`. */
 export function tabContextLabel(tab: Pick<PodBrowserTab, "title" | "url">, app?: Pick<WebApp, "name">): string {
   return `Tab: ${app?.name ?? (tab.title || urlHost(tab.url))} · ${urlHost(tab.url)}`;

@@ -42,7 +42,7 @@ export const dictationShortcut = (config: { shortcut?: string | undefined }, pla
 export const DictationConfig = z.object({
   enabled: z.boolean().default(true),
   /**
-   * Global hotkey: an Electron accelerator, or on a Mac one modifier such as `RightOption`. Left out until somebody chooses
+   * Global hotkey: a modifier+key accelerator (such as `Alt+Space`), or on a Mac one modifier such as `RightOption`. Left out until somebody chooses
    * one, as the usual key depends on the computer the Helm app runs on: {@link dictationShortcut}.
    */
   shortcut: z.string().trim().min(1).max(60).optional(),

@@ -53,6 +53,10 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick
         }
         "diagnostics.get" => { app.work("report", "diagnostics", call.id); .Later }
         "logs.open" => {
+            if std.os.target() is .Linux {
+                let ok = helm.links.Native.folder("${app.config.own}/logs") == 1
+                return .Now(if ok { "true" } else { "false" })
+            }
             let folder = std.text.join("${app.config.own}/logs".split(" "), "%20")
             helm.Mac.open_in("com.apple.finder", "file://$folder", "report", "opened ${call.id}")
             .Later
@@ -223,11 +227,13 @@ pub fn envelope(c: Crash, config: helm.Config, system: str, at: std.time.Timesta
     for i in 0..c.frames.len() { frames.push(c.frames[c.frames.len() - 1 - i].clone()) }
     let version = if c.version.is_empty() { config.version } else { c.version }
     let trace = if frames.is_empty() { "" } else { ",\"stacktrace\":{\"frames\":[${std.text.join(frames, ",")}]}" }
+    let sdk_name = if std.os.target() is .Linux { "helm.linux" } else { "helm.mac" }
+    let os_name = if std.os.target() is .Linux { "Linux" } else { "macOS" }
     let event = std.text.join([
         "{\"event_id\":\"${c.id}\",\"timestamp\":${at.ns / 1_000_000_000},\"platform\":\"native\",\"level\":\"fatal\""
         "\"release\":${helm.quote("helm@$version")},\"environment\":\"${environment(config)}\""
-        "\"sdk\":{\"name\":\"helm.mac\",\"version\":\"1.0.0\",\"settings\":{\"infer_ip\":\"never\"}}"
-        "\"contexts\":{\"os\":{\"name\":\"macOS\",\"version\":${helm.quote(system)}},\"device\":{\"arch\":\"arm64\"}}"
+        "\"sdk\":{\"name\":\"$sdk_name\",\"version\":\"1.0.0\",\"settings\":{\"infer_ip\":\"never\"}}"
+        "\"contexts\":{\"os\":{\"name\":\"$os_name\",\"version\":${helm.quote(system)}},\"device\":{\"arch\":${helm.quote(config.arch)}}}"
         "\"exception\":{\"values\":[{\"type\":${helm.quote(c.kind)},\"value\":${helm.quote(helm.clean.text(c.detail))},\"mechanism\":{\"type\":\"crash\",\"handled\":false}$trace}]}"
         "\"debug_meta\":{\"images\":[${std.text.join(c.images, ",")}]}}"
     ], ",")
@@ -247,7 +253,7 @@ priv fn look(config: helm.Config) needs { helm.Quick } {
     }
     let before = std.num.parse_i64((std.sys.Fs.read_text(seen) ?? "").trim()) ?? -1
     // The first time ever, older reports are none of this app's: the app before it had the same name.
-    if before >= 0 {
+    if before >= 0 && !(std.os.target() is .Linux) {
         let dir = "${config.home}/Library/Logs/DiagnosticReports"
         for e in std.sys.Fs.list(dir) ?? [] {
             if !e.name.starts_with("Helm") || !e.name.ends_with(".ips") { continue }
@@ -321,5 +327,5 @@ priv fn diagnostics(config: helm.Config, os: str) -> str needs { Native, std.sys
     let tenths = (c.u64_or("bytes", 0) ?? 0) * 10 / 1_048_576
     let mb = "${tenths / 10}.${tenths % 10}"
     let memory = "{\"capturedAt\":$now,\"totalMB\":$mb,\"mainMB\":$mb,\"gpuMB\":0,\"rendererMB\":0,\"processCount\":1,\"rendererCount\":0,\"processes\":[{\"pid\":${c.u64_or("pid", 0) ?? 0},\"kind\":\"main\",\"type\":\"App\",\"label\":\"Helm\",\"redactedLabel\":\"Helm\",\"memoryMB\":$mb}]}"
-    "{\"generatedAt\":$now,\"appVersion\":${helm.quote(config.version)},\"platform\":\"darwin\",\"arch\":\"arm64\",\"osRelease\":${helm.quote(c.str_or("kernel", "") ?? "")},\"osPermissions\":$os,\"memory\":$memory,\"logDir\":${helm.quote(helm.clean.text(dir))},\"mainEntries\":[${std.text.join(lines, ",")}]}"
+    "{\"generatedAt\":$now,\"appVersion\":${helm.quote(config.version)},\"platform\":${helm.quote(helm.platform_name())},\"arch\":${helm.quote(config.arch)},\"osRelease\":${helm.quote(c.str_or("kernel", "") ?? "")},\"osPermissions\":$os,\"memory\":$memory,\"logDir\":${helm.quote(helm.clean.text(dir))},\"mainEntries\":[${std.text.join(lines, ",")}]}"
 }

@@ -2,12 +2,22 @@ import {
   Attachment,
   DEFAULT_MAIN_AGENT_ID,
   isCanonicalProjectThread,
+  messageParts,
   newId,
+  plainText,
   projectThreadId,
+  redactChatDebugText,
+  searchSnippet,
+  stripMarkdown,
   Thread as ThreadSchema,
   ThreadId as ThreadIdSchema,
+  threadNotices,
   type AgentId,
   type AuthorType,
+  type ChatUi,
+  type ChatUiId,
+  type ChatUiKind,
+  type ChatUiPayload,
   MessageId,
   type MessageOrder,
   type PodId,
@@ -23,11 +33,10 @@ import {
   type ThreadSearchHit,
   type ThreadStatus,
   type ToolCall,
-  redactChatDebugText,
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
 import { badRequest, conflict, notFound } from "../util/errors";
-import { compact, decodeCursor, likeEscape, opt, pageResult, parseJson, toJson } from "../util/rows";
+import { compact, decodeCursor, likeEscape, opt, pageResult, parseJson, placeholders, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 import type { RoleRepository } from "./roles";
 
@@ -211,21 +220,83 @@ export function threadSearchTokens(query: string): string[] {
 /** Excerpt length for `threads.search` snippets. */
 export const THREAD_SNIPPET_CHARS = 120;
 
+const WORD_TOKEN_RE = /^[\p{L}\p{N}]{2,}$/u;
+const WORD_PARTS_RE = /[\p{L}\p{N}]{2,}/gu;
+
+/** Build an FTS5 prefix-AND query (`"tok"*`) from clean word runs. */
+function ftsMatchQuery(words: readonly string[]): string {
+  return [...new Set(words)].map((w) => `"${w.replace(/"/g, '""')}"*`).join(" ");
+}
+
+interface SearchableMessageRow {
+  id: string;
+  thread_id: string;
+  author_type: string;
+  author_id: string;
+  author_name: string;
+  content: string;
+  attachments_json?: string | null;
+  tool_calls_json?: string | null;
+  order_json?: string | null;
+  created_at: string;
+}
+
+interface ChatUiIndexRow {
+  id: string;
+  thread_id: string;
+  run_id: string | null;
+  tool_call_id: string | null;
+  title: string;
+  fallback: string;
+  kind: string;
+  created_at: string;
+}
+
+const chatUiForSearch = (r: ChatUiIndexRow): ChatUi => ({
+  id: r.id as ChatUiId,
+  threadId: r.thread_id as ThreadId,
+  ...(r.run_id ? { runId: r.run_id as RunId } : {}),
+  ...(r.tool_call_id ? { toolCallId: r.tool_call_id } : {}),
+  title: r.title,
+  fallback: r.fallback,
+  kind: r.kind as ChatUiKind,
+  payload: {} as ChatUiPayload,
+  createdAt: r.created_at,
+});
+
 /**
- * A ~120-char excerpt of `content` centred on the first matching token (whitespace collapsed,
- * secrets redacted before slicing so a cut never exposes half a credential).
+ * Clean, mark-free, secret-redacted text stored in the pod-local `message_search` index.
+ * Uses `chat-view.ts` (`messageParts` + `plainText`) with a fast path when a message has no
+ * XML context tags, attachments, tool calls, or system event formatting.
  */
-export function threadSearchSnippet(content: string, tokens: readonly string[], width = THREAD_SNIPPET_CHARS): string {
-  const text = redactChatDebugText(content).replace(/\s+/g, " ").trim();
-  if (text.length <= width) return text;
-  const lower = text.toLowerCase();
-  const hits = tokens.map((token) => ({ at: lower.indexOf(token), len: token.length })).filter((hit) => hit.at >= 0);
-  const first = hits.sort((a, b) => a.at - b.at)[0];
-  if (!first) return `${text.slice(0, width - 1).trimEnd()}…`;
-  const center = first.at + Math.floor(first.len / 2);
-  const start = Math.max(0, Math.min(text.length - width, center - Math.floor(width / 2)));
-  const end = Math.min(text.length, start + width);
-  return `${start > 0 ? "…" : ""}${text.slice(start, end).trim()}${end < text.length ? "…" : ""}`;
+export function indexableMessageText(row: SearchableMessageRow, uis?: readonly ChatUi[]): string {
+  const hasAttachments = !!row.attachments_json && row.attachments_json !== "[]";
+  const hasTools = !!row.tool_calls_json && row.tool_calls_json !== "[]";
+  const content = row.content ?? "";
+  if (
+    row.author_type !== "system" &&
+    !hasAttachments &&
+    (!hasTools || !uis?.length) &&
+    !content.includes("<helm_") &&
+    !content.includes("</helm_") &&
+    !content.includes("<HELM_") &&
+    !content.includes("</HELM_") &&
+    !content.startsWith("[Browser Tab #")
+  ) {
+    if (!content.trim()) return "";
+    return redactChatDebugText(stripMarkdown(content));
+  }
+  const msg = {
+    id: row.id as MessageId,
+    authorType: row.author_type as AuthorType,
+    authorId: row.author_id,
+    authorName: row.author_name ?? "",
+    content,
+    attachments: hasAttachments ? parseJson<Attachment[]>(row.attachments_json!, []) : [],
+    toolCalls: hasTools ? parseJson<ToolCall[]>(row.tool_calls_json!, []) : [],
+    ...(row.order_json ? { order: parseJson<MessageOrder | undefined>(row.order_json, undefined) } : {}),
+  };
+  return plainText(messageParts(msg, uis?.length ? { uis } : {}), { mode: "plain", redact: true });
 }
 
 /**
@@ -259,7 +330,7 @@ export class ThreadRepository {
   }
 
   list(
-    q: { taskId?: string; projectId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; limit?: number; cursor?: string } = {},
+    q: { taskId?: string; projectId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; includeNotices?: boolean; limit?: number; cursor?: string } = {},
   ): { items: Thread[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
@@ -272,7 +343,8 @@ export class ThreadRepository {
     // Hidden `system_internal` threads (AgentRuntime.complete) are listed only when asked for by kind.
     else where.push("kind <> 'system_internal'");
     // One indexed lookup per auto-titled chat, with no transcript or screen context in the response.
-    const question = q.includeQuestions ? `, CASE WHEN handoff_json IS NULL AND kind != 'task_thread'
+    const needQuestion = Boolean(q.includeQuestions || q.includeNotices);
+    const question = needQuestion ? `, CASE WHEN handoff_json IS NULL AND kind != 'task_thread'
       AND (title LIKE 'Point & Ask · %' OR title LIKE 'Ask · %' OR title IN ('Main', ''))
       THEN (SELECT content FROM thread_messages WHERE thread_id = threads.id AND author_type = 'owner'
         ORDER BY created_at, id LIMIT 1) END AS question` : "";
@@ -283,10 +355,38 @@ export class ThreadRepository {
       limit + 1,
       offset,
     );
-    return pageResult(rows.map(row => {
+    const taskMap = new Map<string, { id: TaskId; key: `T-${number}`; title: string; threadId?: ThreadId }>();
+    if (q.includeNotices) {
+      const taskIds = [...new Set(rows.map((r) => r.task_id).filter((id): id is string => !!id))];
+      if (taskIds.length) {
+        const tasks = this.ctx.db.all<{ id: string; key_num: number; title: string; thread_id: string | null }>(
+          `SELECT id, key_num, title, thread_id FROM tasks WHERE id IN (${placeholders(taskIds.length)})`,
+          ...taskIds,
+        );
+        for (const t of tasks) {
+          taskMap.set(t.id, {
+            id: t.id as TaskId,
+            key: `T-${t.key_num}` as `T-${number}`,
+            title: t.title,
+            ...(t.thread_id ? { threadId: t.thread_id as ThreadId } : {}),
+          });
+        }
+      }
+    }
+    return pageResult(rows.map((row) => {
       const thread = threadFromRow(row);
-      const text = row.question?.split(/<helm_(?:point_context|view_context|citations)>/, 1)[0]?.trim();
-      if (text) thread.firstQuestion = threadSearchSnippet(text, []);
+      if (q.includeQuestions && row.question) {
+        const snippet = searchSnippet(row.question, [], THREAD_SNIPPET_CHARS);
+        if (snippet) thread.firstQuestion = snippet;
+      }
+      if (q.includeNotices) {
+        const task = thread.taskId ? taskMap.get(thread.taskId) : undefined;
+        thread.notices = threadNotices({
+          thread,
+          ...(task && { task }),
+          ...(row.question && { firstOwnerMessage: row.question }),
+        });
+      }
       return thread;
     }), limit, offset);
   }
@@ -317,12 +417,12 @@ export class ThreadRepository {
     return this.ctx.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE thread_id = ?`, threadId)?.n ?? 0;
   }
 
-  /** The thread's newest message, optionally only by one author type (non-empty content preferred). */
+  /** The thread's newest message, optionally only by one author type (non-empty content or inline UI preferred). */
   latestMessage(threadId: string, authorType?: ThreadMessage["authorType"]): ThreadMessage | undefined {
     const thread = this.require(threadId);
-    const filter = `thread_id = ?${authorType ? " AND author_type = ?" : ""} AND TRIM(content) != ''`;
-    const args = authorType ? [threadId, authorType] : [threadId];
     const table = thread.kind === "task_thread" ? "task_messages" : "thread_messages";
+    const filter = `thread_id = ?${authorType ? " AND author_type = ?" : ""} AND (TRIM(content) != '' OR (tool_calls_json != '[]' AND EXISTS (SELECT 1 FROM chat_uis u WHERE u.thread_id = ${table}.thread_id)))`;
+    const args = authorType ? [threadId, authorType] : [threadId];
     const r = this.ctx.db.get<ThreadMessageRow>(`SELECT * FROM ${table} WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 1`, ...args);
     return r ? messageFromRow(r) : undefined;
   }
@@ -377,15 +477,14 @@ export class ThreadRepository {
   }
 
   /**
-   * `threads.search`: threads whose title, or one of whose messages, contains every query word
-   * (case-insensitive substring, parameterized). One hit per thread with its newest matching message
-   * and a redacted excerpt; title matches rank first, then the most recent match.
+   * `threads.search`: threads whose title, or one of whose messages' clean plain text (no XML or
+   * Markdown marks, inline UI fallbacks included), contains every query word. One hit per thread
+   * with its newest matching message and a clean redacted excerpt; title matches rank first.
    */
   search(q: { query: string; limit?: number }): ThreadSearchHit[] {
     const tokens = threadSearchTokens(q.query);
     if (!tokens.length) return [];
     const limit = Math.max(1, Math.min(30, q.limit ?? 12));
-    // LIKE ignores ASCII case by itself; `lower(column)` would copy every message on each search.
     const all = (column: string) => tokens.map(() => `${column} LIKE ? ESCAPE '\\'`).join(" AND ");
     const patterns = tokens.map((token) => `%${likeEscape(token)}%`);
     const titled = this.ctx.db.all<ThreadRow>(
@@ -393,23 +492,47 @@ export class ThreadRepository {
       ...patterns,
       limit,
     );
-    // Newest matching messages across both stores; scan a bounded window, then keep the best one per thread.
-    const matches = this.ctx.db.all<{ id: string; thread_id: string; content: string; created_at: string }>(
-      `SELECT id, thread_id, content, created_at FROM (
-         SELECT id, thread_id, content, created_at FROM thread_messages WHERE ${all("content")}
-         UNION ALL
-         SELECT id, thread_id, content, created_at FROM task_messages WHERE ${all("content")}
-       ) ORDER BY created_at DESC, id DESC LIMIT ?`,
-      ...patterns,
-      ...patterns,
-      Math.min(600, limit * 20),
-    );
+
+    const scanLimit = Math.min(600, limit * 20);
+    const allPureWords = tokens.every((t) => WORD_TOKEN_RE.test(t));
+    const wordParts = tokens.flatMap((t) => t.match(WORD_PARTS_RE) ?? []);
+    let matches: { id: string; thread_id: string; plain_text: string; created_at: string }[];
+    if (wordParts.length > 0) {
+      const fts = ftsMatchQuery(allPureWords ? tokens : wordParts);
+      matches = this.ctx.db.all(
+        `SELECT ms.message_id AS id, ms.thread_id, ms.plain_text, ms.created_at
+         FROM message_search_fts f
+         JOIN message_search ms ON ms.rowid = f.rowid
+         WHERE message_search_fts MATCH ? AND ${all("ms.plain_text")}
+         ORDER BY ms.created_at DESC, ms.message_id DESC
+         LIMIT ?`,
+        fts,
+        ...patterns,
+        scanLimit,
+      );
+    } else {
+      matches = this.ctx.db.all(
+        `SELECT message_id AS id, thread_id, plain_text, created_at
+         FROM message_search
+         WHERE ${all("plain_text")}
+         ORDER BY created_at DESC, message_id DESC
+         LIMIT ?`,
+        ...patterns,
+        scanLimit,
+      );
+    }
+
     const best = new Map<string, (typeof matches)[number]>();
     for (const row of matches) if (!best.has(row.thread_id)) best.set(row.thread_id, row);
     const threads = new Map(titled.map((row) => [row.id, row]));
     const missing = [...best.keys()].filter((id) => !threads.has(id));
-    const rows = this.ctx.db.all<ThreadRow>(`SELECT * FROM threads WHERE kind <> 'system_internal' AND id IN (${missing.map(() => "?").join(", ")})`, ...missing);
-    for (const row of rows) threads.set(row.id, row);
+    if (missing.length) {
+      const rows = this.ctx.db.all<ThreadRow>(
+        `SELECT * FROM threads WHERE kind <> 'system_internal' AND id IN (${placeholders(missing.length)})`,
+        ...missing,
+      );
+      for (const row of rows) threads.set(row.id, row);
+    }
     const titleIds = new Set(titled.map((row) => row.id));
     const ranked = [...threads.values()].map((row) => {
       const message = best.get(row.id);
@@ -424,9 +547,128 @@ export class ThreadRepository {
       taskId: opt(row.task_id) as TaskId | undefined,
       projectId: opt(row.project_id) as ProjectId | undefined,
       messageId: message?.id as MessageId | undefined,
-      snippet: message ? threadSearchSnippet(message.content, tokens) : undefined,
+      snippet: message ? searchSnippet(message.plain_text, tokens, THREAD_SNIPPET_CHARS) : undefined,
       updatedAt: row.updated_at,
     }) as ThreadSearchHit);
+  }
+
+  /* --------------------------- search index ------------------------------ */
+
+  /** Index (or remove, if clean text is empty) one message row in pod-local `message_search`. */
+  indexMessageRow(row: SearchableMessageRow, uis?: readonly ChatUi[]): void {
+    const hasTools = !!row.tool_calls_json && row.tool_calls_json !== "[]";
+    const threadUis = uis ?? (hasTools ? this.chatUisForThread(row.thread_id) : undefined);
+    const plain = indexableMessageText(row, threadUis);
+    if (!plain) {
+      this.ctx.db.run("DELETE FROM message_search WHERE message_id = ?", row.id);
+      return;
+    }
+    this.ctx.db.run(
+      `INSERT INTO message_search (message_id, thread_id, plain_text, created_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET plain_text = excluded.plain_text, created_at = excluded.created_at`,
+      row.id,
+      row.thread_id,
+      plain,
+      row.created_at,
+    );
+  }
+
+  deleteFromSearchIndex(messageId: string): void {
+    this.ctx.db.run("DELETE FROM message_search WHERE message_id = ?", messageId);
+  }
+
+  /** Re-index messages in `threadId` that could display a newly arrived `chat_uis` snapshot. */
+  reindexThreadUis(threadId: string, runId?: string | null): void {
+    const uis = this.chatUisForThread(threadId);
+    if (!uis.length) return;
+    for (const table of ["thread_messages", "task_messages"] as const) {
+      const sql = runId
+        ? `SELECT id, thread_id, author_type, author_id, author_name, content, attachments_json, tool_calls_json, order_json, created_at
+           FROM ${table} WHERE thread_id = ? AND run_id = ? AND tool_calls_json != '[]'`
+        : `SELECT id, thread_id, author_type, author_id, author_name, content, attachments_json, tool_calls_json, order_json, created_at
+           FROM ${table} WHERE thread_id = ? AND tool_calls_json != '[]'`;
+      const rows = runId
+        ? this.ctx.db.all<SearchableMessageRow>(sql, threadId, runId)
+        : this.ctx.db.all<SearchableMessageRow>(sql, threadId);
+      for (const row of rows) this.indexMessageRow(row, uis);
+    }
+  }
+
+  /**
+   * Build `message_search` + `message_search_fts` once from all stored `thread_messages` and
+   * `task_messages` (bulk-inserting with triggers deferred, then one FTS5 `rebuild` pass).
+   */
+  rebuildSearchIndex(): { indexed: number } {
+    const hasAny =
+      this.ctx.db.get("SELECT 1 FROM thread_messages LIMIT 1") !== undefined ||
+      this.ctx.db.get("SELECT 1 FROM task_messages LIMIT 1") !== undefined;
+    if (!hasAny) {
+      this.ctx.db.run("DELETE FROM message_search");
+      return { indexed: 0 };
+    }
+    const uisByThread = new Map<string, ChatUi[]>();
+    for (const row of this.ctx.db.all<ChatUiIndexRow>(
+      "SELECT id, thread_id, run_id, tool_call_id, title, fallback, kind, created_at FROM chat_uis",
+    )) {
+      let list = uisByThread.get(row.thread_id);
+      if (!list) uisByThread.set(row.thread_id, list = []);
+      list.push(chatUiForSearch(row));
+    }
+
+    let indexed = 0;
+    this.ctx.db.tx(() => {
+      this.ctx.db.exec(`
+        DROP TRIGGER IF EXISTS message_search_ai;
+        DROP TRIGGER IF EXISTS message_search_ad;
+        DROP TRIGGER IF EXISTS message_search_au;
+        DELETE FROM message_search;
+      `);
+      const insert = this.ctx.db.raw.prepare(
+        "INSERT OR REPLACE INTO message_search (message_id, thread_id, plain_text, created_at) VALUES (?, ?, ?, ?)",
+      );
+      try {
+        for (const table of ["thread_messages", "task_messages"] as const) {
+          this.ctx.db.scan<SearchableMessageRow>(
+            `SELECT id, thread_id, author_type, author_id, author_name, content, attachments_json, tool_calls_json, order_json, created_at FROM ${table}`,
+            [],
+            (row) => {
+              const uis = row.tool_calls_json && row.tool_calls_json !== "[]" ? uisByThread.get(row.thread_id) : undefined;
+              const plain = indexableMessageText(row, uis);
+              if (plain) {
+                insert.run(row.id, row.thread_id, plain, row.created_at);
+                indexed++;
+              }
+              return true;
+            },
+          );
+        }
+      } finally {
+        insert.finalize();
+      }
+      this.ctx.db.exec(`
+        INSERT INTO message_search_fts(message_search_fts) VALUES('rebuild');
+        CREATE TRIGGER IF NOT EXISTS message_search_ai AFTER INSERT ON message_search BEGIN
+          INSERT INTO message_search_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS message_search_ad AFTER DELETE ON message_search BEGIN
+          INSERT INTO message_search_fts(message_search_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS message_search_au AFTER UPDATE OF plain_text ON message_search BEGIN
+          INSERT INTO message_search_fts(message_search_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text);
+          INSERT INTO message_search_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text);
+        END;
+      `);
+    });
+    return { indexed };
+  }
+
+  private chatUisForThread(threadId: string): ChatUi[] {
+    return this.ctx.db
+      .all<ChatUiIndexRow>(
+        "SELECT id, thread_id, run_id, tool_call_id, title, fallback, kind, created_at FROM chat_uis WHERE thread_id = ?",
+        threadId,
+      )
+      .map(chatUiForSearch);
   }
 
   /* ------------------------------- writes -------------------------------- */

@@ -6,11 +6,10 @@ import { askAgentToFix } from "../components/DiagnosticsPanel";
 import { addPendingAttachments, clearAllPendingAttachments, getPendingAttachments } from "../lib/attachments";
 import { clearAllDrafts, clearDraft, clearSendId, getDraft, moveDraft, sendIdFor, setDraft } from "../lib/drafts";
 import { HelmRpcError } from "../lib/helm-client";
-import { submitPointAsk } from "../lib/point-ask";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
 import { BoardView } from "../views/BoardView";
-import { ChatPane, composerDraftKey } from "../components/ChatPane";
+import { ChatSurface, composerDraftKey } from "../components/chat";
 import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 
 const initial: HelmState = { ...useHelmStore.getInitialState() };
@@ -113,7 +112,7 @@ describe("the id of a draft", () => {
 
 describe("the chat composer", () => {
   const thread = chat("Chat");
-  const pane = (props: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={thread.id} composerKey={thread.id} role={role} body={<div />}
+  const pane = (props: Partial<Parameters<typeof ChatSurface>[0]> = {}) => <ChatSurface threadId={thread.id} composerKey={thread.id} role={role} body={<div />}
     send={(content, { raw: _raw, ...opts }) => pod("threads.send", { threadId: thread.id, content, ...opts })} {...props} />;
   const submit = async (root: ParentNode, text?: string) => {
     if (text !== undefined) await type(box(root), text);
@@ -243,22 +242,6 @@ describe("every sender", () => {
     expect(dispatches[1]).toEqual(dispatches[0]);
     expect(dispatches[0].requestId).toBe(sends[0].id);
     expect(JSON.stringify(useHelmStore.getState().notices)).not.toContain("failed");
-  });
-
-  test("Point & Ask: asking again posts once, with the pointed-at context", async () => {
-    lose = "reply, then the check";
-    const ask = { sessionId: "s1", text: "What is this?", target: { source: "screen", kind: "element", appName: "Notes", contextText: "Budget", bounds: { x: 0, y: 0, width: 10, height: 10 } } } as never;
-    await submitPointAsk(ask);
-    lose = undefined;
-    await submitPointAsk(ask);
-    expect(sends).toHaveLength(2);
-    expect(sends[1]).toEqual(sends[0]);
-    expect(sends[0].content).toContain("<helm_point_context>");
-    expect(posted()).toHaveLength(1);
-    // The same words once more are a new question.
-    await submitPointAsk(ask);
-    expect(posted()).toHaveLength(2);
-    expect(sends[2].content).toBe("What is this?");
   });
 
   test("Ask agent to fix: one chat, one message", async () => {

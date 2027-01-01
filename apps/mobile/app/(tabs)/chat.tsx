@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
 import { useFocusEffect, useRouter } from "expo-router";
-import type { AgentRole, Thread, ThreadSearchHit } from "@helm/protocol";
+import {
+  chatPreview, isListedChat, searchSnippet, waitingChatIds,
+  type AgentRole, type Thread, type ThreadSearchHit,
+} from "@helm/protocol";
 import {
   Badge, Banner, Button, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, Screen, SectionHeader,
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
-import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { errorText, useDictation, useHelm, useActiveRuns, useOutbox, usePolled, useRunPause, useThreadList } from "../../src/lib/helm";
+import { formatElapsed, runStatusLabel } from "../../src/components/chat";
+import {
+  errorText, useActiveRuns, useDictation, useHelm, useLastRuns, useOutbox, usePendingSecrets, usePolled, useRunPause, useThreadList,
+} from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
 type Filter = "active" | "unread" | "archived";
@@ -48,6 +53,8 @@ export default function Chat() {
   const { pod, connection, refresh, badges, streamStore } = useHelm("agent");
   const pauseFor = useRunPause();
   const activeRuns = useActiveRuns();
+  const lastRuns = useLastRuns();
+  const pendingSecrets = usePendingSecrets();
   const outbox = useOutbox();
   const live = connection.state === "online";
   const [filter, setFilter] = useState<Filter>("active");
@@ -80,10 +87,8 @@ export default function Chat() {
     if (agents && pod.getSnapshot().revision === revision) setRoles(agents.roles);
   }, [live, pod]);
 
-  // Agents have few events, so also look when the screen opens and after a stream gap.
   useFocusEffect(useCallback(() => { void loadRoles(); }, [loadRoles, refresh, connection.revision, connection.streaming]));
   useEffect(() => status === "archived" ? streamStore.watchArchived() : undefined, [status, streamStore]);
-  // Without the event stream, `refresh` ticks every 10 seconds.
   useEffect(() => {
     if (live && !pod.getSnapshot().streaming) void streamStore.refreshThreads(status);
   }, [live, pod, refresh, status, streamStore]);
@@ -112,11 +117,45 @@ export default function Chat() {
     return () => { active = false; clearTimeout(timer); };
   }, [live, pod, search]);
 
-  const visible = useMemo(() => (threads ?? [])
-    .filter((thread) => filter !== "unread" || thread.unreadCount > 0), [filter, threads]);
+  const allRuns = useMemo(() => {
+    const byId = new Map<string, (typeof activeRuns)[string]>();
+    for (const run of Object.values(lastRuns)) byId.set(run.id, run);
+    for (const run of Object.values(activeRuns)) byId.set(run.id, run);
+    return [...byId.values()];
+  }, [activeRuns, lastRuns]);
+
+  const waitingIds = useMemo(
+    () => waitingChatIds({ threads: threads ?? [], runs: allRuns, secretRequests: pendingSecrets }),
+    [allRuns, pendingSecrets, threads],
+  );
+
+  // Filter out child handoffs and hidden internal threads (`isListedChat` for active/unread, `!handoff` for archived).
+  const listed = useMemo(
+    () => (threads ?? []).filter((thread) =>
+      status === "archived"
+        ? !thread.handoff && thread.kind !== "system_internal"
+        : isListedChat(thread),
+    ),
+    [status, threads],
+  );
+
+  const visible = useMemo(
+    () => listed.filter((thread) => filter !== "unread" || thread.unreadCount > 0),
+    [filter, listed],
+  );
+
+  const needsYou = useMemo(
+    () => filter === "active" ? visible.filter((thread) => waitingIds.has(thread.id)) : [],
+    [filter, visible, waitingIds],
+  );
+  const regular = useMemo(
+    () => filter === "active" && needsYou.length ? visible.filter((thread) => !waitingIds.has(thread.id)) : visible,
+    [filter, needsYou.length, visible, waitingIds],
+  );
+
   usePolled(() => (hits ?? visible).map((item) => timeAgo(item.updatedAt)).join());
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
-  const unreadIds = (threads ?? []).filter((thread) => thread.unreadCount > 0).map((thread) => thread.id);
+  const unreadIds = listed.filter((thread) => thread.unreadCount > 0).map((thread) => thread.id);
 
   async function onRefresh() {
     setRefreshing(true);
@@ -174,7 +213,6 @@ export default function Chat() {
     }
   }
 
-  /* Talk to Agent: record → transcribe → `run.dispatch` → open the thread it landed in. */
   async function startTalk() {
     if (controller.busy || !live) return;
     controller.clearError();
@@ -197,12 +235,71 @@ export default function Chat() {
     return <Screen title="Chat" subtitle="Talk to your agents"><ConnectPodCard /></Screen>;
   }
 
+  const renderThreadRow = (thread: Thread) => {
+    const role = roleById.get(thread.roleId);
+    const activeRun = activeRuns[thread.id];
+    const preview = chatPreview({ thread, runs: allRuns, secretRequests: pendingSecrets });
+    const title = preview.title === "Untitled chat" && role?.name ? `${role.name} · New chat` : preview.title;
+    const unsent = outbox.find((entry) => entry.threadId === thread.id);
+    const pause = activeRun ? pauseFor(activeRun) : undefined;
+    const waiting = preview.status === "waiting" || waitingIds.has(thread.id);
+    const statusText = unsent
+      ? (unsent.state === "failed" ? "Message not sent" : "Waiting to send")
+      : waiting
+        ? (preview.statusLabel || "Needs input")
+        : activeRun
+          ? runStatusLabel(activeRun, { pause: pause?.text })
+          : preview.status === "failed" || preview.status === "missed"
+            ? preview.statusLabel
+            : undefined;
+
+    const subtitle = [
+      role?.name,
+      thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined,
+      statusText,
+      !statusText ? preview.line : undefined,
+      timeAgo(thread.updatedAt),
+    ].filter(Boolean).join(" · ");
+
+    return (
+      <ListRow
+        key={thread.id}
+        title={title}
+        subtitle={subtitle}
+        left={<RoleAvatar name={role?.name} />}
+        onPress={() => router.push(`/thread/${thread.id}`)}
+        onLongPress={() => setActionThread(thread)}
+        right={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {waiting ? (
+              <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, backgroundColor: c.goldDark, borderWidth: 1, borderColor: c.gold + "66" }}>
+                <Text style={{ color: c.gold, fontSize: 11, fontWeight: "700" }}>{preview.statusLabel || "Needs you"}</Text>
+              </View>
+            ) : activeRun ? (
+              <StatusDot tone={activeRun.status === "waiting_input" || pause ? "gold" : "green"} pulse={!pause || pause.checking} />
+            ) : preview.status === "failed" ? (
+              <StatusDot tone="red" />
+            ) : preview.status === "missed" ? (
+              <StatusDot tone="gold" />
+            ) : null}
+            <Badge count={thread.unreadCount} tone="accent" />
+            <Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${title}`} hitSlop={10} onPress={() => setActionThread(thread)}>
+              <Text style={{ color: c.muted, fontSize: 16, fontWeight: "800", letterSpacing: 1 }}>···</Text>
+            </Pressable>
+          </View>
+        }
+      />
+    );
+  };
+
   const header = (
     <View style={s.row}>
       <Button label="🎙 Talk" size="sm" tone="violet" disabled={!live || controller.busy} accessibilityLabel="Talk to agent" onPress={() => void startTalk()} />
       <Button label="+" size="sm" tone="primary" disabled={!live || roles.length === 0} accessibilityLabel="New chat" onPress={openNewChat} style={{ minWidth: 40 }} />
     </View>
   );
+
+  const queryTokens = search.trim().split(/\s+/).filter(Boolean);
 
   return (
     <Screen
@@ -232,15 +329,18 @@ export default function Chat() {
         <View style={{ gap: 8 }}>
           <SectionHeader title="Results" detail={`${hits.length}`} />
           {hits.length === 0 && !searching && <EmptyState title="No matches" body="Every word must match a chat title or message." />}
-          {hits.map((hit) => (
-            <ListRow
-              key={`${hit.threadId}-${hit.messageId ?? "title"}`}
-              title={hit.title.trim() || "Untitled chat"}
-              subtitle={[hit.snippet, timeAgo(hit.updatedAt)].filter(Boolean).join(" · ")}
-              left={<RoleAvatar name={hit.roleId ? roleById.get(hit.roleId)?.name : undefined} />}
-              onPress={() => router.push(`/thread/${hit.threadId}`)}
-            />
-          ))}
+          {hits.map((hit) => {
+            const cleanSnippet = hit.snippet ? searchSnippet(hit.snippet, queryTokens, 140) : "";
+            return (
+              <ListRow
+                key={`${hit.threadId}-${hit.messageId ?? "title"}`}
+                title={hit.title.trim() || "Untitled chat"}
+                subtitle={[cleanSnippet, timeAgo(hit.updatedAt)].filter(Boolean).join(" · ")}
+                left={<RoleAvatar name={hit.roleId ? roleById.get(hit.roleId)?.name : undefined} />}
+                onPress={() => router.push(`/thread/${hit.threadId}`)}
+              />
+            );
+          })}
         </View>
       ) : (
         <View style={{ gap: 8 }}>
@@ -259,35 +359,16 @@ export default function Chat() {
               action={filter === "active" && live && roles.length ? <Button label="New chat" tone="primary" size="sm" onPress={openNewChat} /> : undefined}
             />
           )}
-          {visible.map((thread) => {
-            const role = roleById.get(thread.roleId);
-            const run = activeRuns[thread.id];
-            const title = thread.title.trim() || `${role?.name ?? "Helm"} · New chat`;
-            const unsent = outbox.find((entry) => entry.threadId === thread.id);
-            const pause = run ? pauseFor(run) : undefined;
-            const detail = unsent ? (unsent.state === "failed" ? "Message not sent" : "Waiting to send") : run ? runStatusLabel(run, { pause: pause?.text }) : thread.firstQuestion;
-            const subtitle = [role?.name, thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined, detail, timeAgo(thread.updatedAt)]
-              .filter(Boolean).join(" · ");
-            return (
-              <ListRow
-                key={thread.id}
-                title={title}
-                subtitle={subtitle}
-                left={<RoleAvatar name={role?.name} />}
-                onPress={() => router.push(`/thread/${thread.id}`)}
-                onLongPress={() => setActionThread(thread)}
-                right={
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    {run ? <StatusDot tone={run.status === "waiting_input" || pause ? "gold" : "green"} pulse={!pause || pause.checking} /> : null}
-                    <Badge count={thread.unreadCount} tone="accent" />
-                    <Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${title}`} hitSlop={10} onPress={() => setActionThread(thread)}>
-                      <Text style={{ color: c.muted, fontSize: 16, fontWeight: "800", letterSpacing: 1 }}>···</Text>
-                    </Pressable>
-                  </View>
-                }
-              />
-            );
-          })}
+          {needsYou.length > 0 ? (
+            <View style={{ gap: 8 }}>
+              <SectionHeader title="Needs you" detail={`${needsYou.length}`} />
+              {needsYou.map(renderThreadRow)}
+            </View>
+          ) : null}
+          {needsYou.length > 0 && regular.length > 0 ? (
+            <SectionHeader title="All chats" detail={`${regular.length}`} />
+          ) : null}
+          {regular.map(renderThreadRow)}
         </View>
       )}
 

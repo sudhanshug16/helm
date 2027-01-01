@@ -1,25 +1,55 @@
 import type { PromptMessage } from "@helm/core";
-import { matchMessageUis, plainText, toolInputLine, type AgentRole, type ChatUi, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
-import { hasPromptContent, withAttachments, type AttachmentResolver } from "../attachments/prompt";
+import { messageParts, plainText, toolInputLine, type AgentRole, type ChatUi, type MessageOrder, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { formatMessageAttachments, type AttachmentResolver } from "../attachments/prompt";
 
 /** What the prompt helpers need from core: which thread and pod a run belongs to, thread lineage, stored tool calls, and inline UIs. */
 export interface PromptCore {
   podId: string;
   podName(id: string): string | undefined;
   runs: { get(id: string): { threadId: string; podId?: string } | undefined };
-  threads: { getMessage(id: string): { toolCalls: ToolCall[] } | undefined };
+  threads: { getMessage(id: string): { toolCalls: ToolCall[]; order?: MessageOrder } | undefined };
   chatUis?: { listByThread(threadId: string): ChatUi[] };
   getThread?(id: string): (Pick<Thread, "id" | "parentThreadId" | "branchFromMessageId"> & { createdAt?: string }) | undefined;
 }
 
-/** What a model reads of any inline UIs (`helm_show` / MCP apps) attached to a past agent message: each UI's title and fallback. */
-export function messageUiFallbackText(core: PromptCore, m: PromptMessage, threadUis: readonly ChatUi[]): string {
-  if (!threadUis.length || m.authorType !== "agent") return "";
-  const toolCalls = core.threads.getMessage(m.id)?.toolCalls ?? [];
-  if (!toolCalls.length) return "";
-  const matched = matchMessageUis({ id: m.id, runId: m.runId, toolCalls }, threadUis);
-  if (!matched.length) return "";
-  return plainText(matched.map((ui) => ({ kind: "ui" as const, ui })), { mode: "model" });
+/**
+ * Canonical message body for model history (when starting fresh, switching harnesses/tools, or moving
+ * between computers): runs through `messageParts` + `plainText(..., { mode: "model" })` so inline UIs
+ * appear in interleaved order as their fallback, `<helm_…>` XML becomes clean structured context,
+ * and attachments keep their local paths / inline text.
+ */
+export function promptMessageBody(
+  core: PromptCore,
+  m: PromptMessage,
+  threadUis: readonly ChatUi[],
+  resolveAttachment?: AttachmentResolver,
+): string {
+  let toolCalls: ToolCall[] = [];
+  let order: MessageOrder | undefined;
+  if (threadUis.length > 0 && m.authorType === "agent") {
+    const stored = core.threads.getMessage(m.id);
+    if (stored) {
+      toolCalls = stored.toolCalls;
+      order = stored.order;
+    }
+  }
+  const parts = messageParts(
+    {
+      id: m.id,
+      authorType: m.authorType,
+      authorId: m.authorId,
+      authorName: m.authorName,
+      content: m.content,
+      attachments: m.attachments,
+      toolCalls,
+      ...(order?.length ? { order } : {}),
+    },
+    threadUis.length ? { uis: threadUis } : {},
+  );
+  const text = plainText(parts, { mode: "model" });
+  const att = m.attachments?.length ? formatMessageAttachments(m.attachments, resolveAttachment) : "";
+  if (text && att) return `${text}\n${att}`;
+  return text || att;
 }
 
 /** Who a history message came from, relative to the agent running this thread. */
@@ -85,7 +115,19 @@ export function steeringLine(
   m: Pick<ThreadMessage, "id" | "authorName" | "authorId" | "authorType" | "content"> & Partial<Pick<ThreadMessage, "attachments">>,
   resolveAttachment?: AttachmentResolver,
 ): string {
-  return `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${withAttachments(m, resolveAttachment)}`;
+  const parts = messageParts({
+    id: m.id,
+    authorType: m.authorType,
+    authorId: m.authorId,
+    authorName: m.authorName,
+    content: m.content,
+    attachments: m.attachments ?? [],
+    toolCalls: [],
+  });
+  const text = plainText(parts, { mode: "model" });
+  const att = m.attachments?.length ? formatMessageAttachments(m.attachments, resolveAttachment) : "";
+  const body = text && att ? `${text}\n${att}` : text || att;
+  return `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${body}`;
 }
 
 /**
@@ -177,12 +219,10 @@ export function promptTurn(
     left = Math.max(0, left - calls.length);
   }
   const threadUis = core.chatUis?.listByThread(input.thread.id) ?? [];
-  const uiText = new Map<string, string>();
-  if (threadUis.length) {
-    for (const m of pending) {
-      const rendered = messageUiFallbackText(core, m, threadUis);
-      if (rendered) uiText.set(m.id, rendered);
-    }
+  const bodies = new Map<string, string>();
+  for (const m of pending) {
+    const body = promptMessageBody(core, m, threadUis, resolveAttachment);
+    if (body) bodies.set(m.id, body);
   }
   const fmt = (m: PromptMessage): string => {
     const o = origin(m);
@@ -194,11 +234,11 @@ export function promptTurn(
       const from = sourceThread(m);
       tag = `${m.authorType}, from another thread${from && from !== input.thread.id ? ` ${from}` : ""}`;
     }
-    const body = [withAttachments(m, resolveAttachment), uiText.get(m.id), tools.get(m.id)].filter(Boolean).join("\n");
+    const body = [bodies.get(m.id), tools.get(m.id)].filter(Boolean).join("\n");
     return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${body}`;
   };
   // A reply stopped on another pod can hold only tool calls, or an agent reply can hold an inline UI.
-  const msgs = pending.filter((m) => hasPromptContent(m) || uiText.has(m.id) || tools.has(m.id));
+  const msgs = pending.filter((m) => bodies.has(m.id) || tools.has(m.id));
   const lines: string[] = [];
   if (!fresh && cursor.interrupted) {
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");

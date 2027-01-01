@@ -7,8 +7,10 @@ import {
   InternalModelConfig,
   extractUiIdFromToolCall,
   isTerminalRunStatus,
+  messageParts,
   NOBODY,
   orderFromLive,
+  plainText,
   TERMINAL_RUN_STATUSES,
   mergeInternalModelConfig,
   newId,
@@ -50,11 +52,11 @@ import {
 import { z } from "zod";
 import { HarnessLoginError } from "../acp/access";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
-import { endedNotice, messageOrigins, messageUiFallbackText, steeringLine, type PromptCore } from "../acp/prompt";
+import { endedNotice, messageOrigins, promptMessageBody, steeringLine, type PromptCore } from "../acp/prompt";
 import type { RunContinuity } from "../continuity";
 import { computerChangedNote, goOnNote, leftNote, recentMessages } from "../continuity/earlier-part";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
-import { hasPromptContent, inlineAttachments, withAttachments, type AttachmentResolver } from "../attachments/prompt";
+import { inlineAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { nowLine, triggerNote } from "../triggers/note";
@@ -309,6 +311,8 @@ export interface LiveRunSnapshot {
   text: string;
   /** Tool calls streamed during this run, oldest first; the in-flight one has status `running` / `pending`. */
   toolCalls: ToolCall[];
+  /** Interleaved order of streamed text and tool calls when recorded. */
+  order?: MessageOrder;
   /** The run's live summary (`Running git status`). */
   summary?: string;
   lastEventAt?: string;
@@ -536,14 +540,24 @@ export class AgentRuntime {
     if (!child?.handoff || !child.parentThreadId) return;
     const parent = core.getThread(child.parentThreadId);
     if (!parent || parent.status !== "active" || parent.roleId !== child.roleId) return;
-    const answer = core.listThreadMessages(child.id, { limit: 10 }).items.find((m) =>
-      m.runId === run.id && m.authorType === "agent" && m.content.trim());
+    const childUis = core.chatUis.listByThread(child.id);
+    const candidates = core.listThreadMessages(child.id, { limit: 10 }).items.filter((m) => m.runId === run.id && m.authorType === "agent");
+    let answer: ThreadMessage | undefined;
+    let answerText = "";
+    for (const m of candidates) {
+      const rendered = plainText(messageParts(m, { uis: childUis }), { mode: "model", includeContext: false });
+      if (rendered) {
+        answer = m;
+        answerText = rendered;
+        break;
+      }
+    }
     if (run.status !== "failed" && answer && this.reported.get(run.id) === answer.id) return;
     if (answer) this.reported.set(run.id, answer.id);
     const goesOn = run.status === "running" ? this.workOf(run.id).map(({ title, label }) => label ?? title).join(", ") : "";
     const state = run.status === "failed" ? "failed" : run.status === "running" ? "answered" : "finished";
     const content = run.status === "failed" ? "This work is blocked. Open the background chat for details."
-      : answer?.content || run.summary || "Finished.";
+      : answerText || run.summary || "Finished.";
     // A worker writes for Helm, not for the owner: file the report as a system event and wake the parent
     // chat to act on it (as T3 Code results do), queued behind any run already active there.
     core.sendToThread(parent.id, {
@@ -670,7 +684,11 @@ export class AgentRuntime {
     if (!run) return undefined;
     const role = core.getRole(run.agentId);
     const trace = this.live.get(run.id);
-    const text = trace?.messageId && trace.messages.get(trace.messageId)?.text || trace?.storedText || "";
+    const activeMsg = trace?.messageId ? trace.messages.get(trace.messageId) : undefined;
+    const text = activeMsg?.text || trace?.storedText || "";
+    const order = activeMsg?.tools.size
+      ? orderFromLive(activeMsg.text.length, [...activeMsg.tools.entries()].map(([id, at]) => ({ at, call: { id } })))
+      : undefined;
     // The direct-API loop also keeps its own records.
     const state = this.states.get(run.id);
     const calls = new Map<string, ToolCall>();
@@ -683,6 +701,7 @@ export class AgentRuntime {
       ...(session ? { session } : {}),
       text: text.slice(-LIVE_TEXT_CHARS),
       toolCalls: [...calls.values()],
+      ...(order?.length && text.length <= LIVE_TEXT_CHARS ? { order } : {}),
       ...(run.summary ? { summary: run.summary } : {}),
       ...(trace?.lastEventAt ? { lastEventAt: trace.lastEventAt } : {}),
     };
@@ -2082,10 +2101,9 @@ export function toLlmHistory(history: PromptMessage[], role: AgentRole, thread: 
   const inline = inlineAttachments(history, resolveAttachment);
   const threadUis = core.chatUis?.listByThread(thread.id) ?? [];
   for (const m of history) {
-    const uiText = messageUiFallbackText(core, m, threadUis);
-    if (!hasPromptContent(m) && !uiText) continue;
+    const text = promptMessageBody(core, m, threadUis, resolveAttachment);
+    if (!text) continue;
     const o = origin(m);
-    const text = [withAttachments(m, resolveAttachment), uiText].filter(Boolean).join("\n\n");
     if (o === "own") push("assistant", text);
     else if (o === "same_role_elsewhere") {
       // The same role writing from another thread (parent / sibling chat): an incoming instruction, not this thread's reply.

@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AutomationManifestSchema, DictationConfig, helmAgentTemplate, newId, T3CodeConfig, nowIso, type AgentId, type AgentRole, type AutomationSource, type T3CodeStatus, type Task, type TaskId, type Thread, type ThreadId, type UserHabit } from "@helm/protocol";
-import { ChatPane, composerDraftKey } from "../components/ChatPane";
+import { ChatSurface, composerDraftKey } from "../components/chat";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { Composer } from "../components/ui";
@@ -280,7 +280,7 @@ describe("Composer", () => {
 });
 
 describe("ChatPane", () => {
-  const pane = (props: Partial<Parameters<typeof ChatPane>[0]>) => <ChatPane placeholder="Message" send={async () => {}} body={<div />} {...props} />;
+  const pane = (props: Partial<Parameters<typeof ChatSurface>[0]>) => <ChatSurface placeholder="Message" send={async () => {}} body={<div />} {...props} />;
 
   test("the Board task sheet and Chat share one draft for the same thread", async () => {
     const threadId = newId("thread") as ThreadId;

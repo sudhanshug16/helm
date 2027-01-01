@@ -1,36 +1,25 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import type { ThreadMessage } from "@helm/protocol";
-import { parseMessageTabContext } from "../lib/browser";
-import { citationSummaryText, parseMessageCitations } from "../lib/composer-quotes";
-import { parsePointContext } from "../lib/point-context";
+import { messageParts, plainText, type ThreadMessage } from "@helm/protocol";
 import { shortTime } from "../lib/presentation";
-import { parseTalkToAgentContext } from "../lib/talk-context";
 import { cx } from "./ui";
 
 /** Minimum conversational turns required before showing the right-edge timeline minimap. */
 export const MINIMAP_MIN_TURNS = 4;
 
-/** Strip Helm context blocks, citations JSON, browser tab prefixes, and Markdown formatting noise for a clean excerpt. */
-export function minimapExcerpt(message: Pick<ThreadMessage, "content" | "attachments">): string {
-  const withoutPoint = parsePointContext(message.content).body;
-  const withoutView = parseTalkToAgentContext(withoutPoint).body;
-  const withoutTab = parseMessageTabContext(withoutView).body;
-  const parsedCitations = parseMessageCitations(withoutTab);
-  const rawBody = parsedCitations.body.trim()
-    ? parsedCitations.body
-    : citationSummaryText(parsedCitations.citations);
-  const stripped = rawBody
-    .replace(/<helm_(?:point|view)_context>[\s\S]*?<\/helm_(?:point|view)_context>/gi, " ")
-    .replace(/<helm_citations>[\s\S]*?(?:<\/helm_citations>|$)/gi, " ")
-    .replace(/\[Browser Tab #\d+[^\]]*\]/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/```[^\n]*/g, " ")
-    .replace(/^\s*#{1,6}\s+/gm, "")
-    .replace(/^\s*>\s?/gm, "")
-    .replace(/[*`#]+/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (stripped) return stripped;
+/** Plain-text excerpt of a message (strips `<helm_*>` context blocks, citations JSON, tab prefixes, and Markdown). */
+export function minimapExcerpt(message: Pick<ThreadMessage, "content" | "attachments"> & Partial<Pick<ThreadMessage, "id" | "authorType" | "authorId" | "authorName" | "toolCalls" | "order">>): string {
+  const parts = messageParts({
+    id: message.id ?? ("msg_minimap" as ThreadMessage["id"]),
+    authorType: message.authorType ?? "owner",
+    authorId: message.authorId ?? "owner",
+    authorName: message.authorName ?? "",
+    content: message.content,
+    attachments: message.attachments,
+    toolCalls: message.toolCalls ?? [],
+    ...(message.order && { order: message.order }),
+  });
+  const text = plainText(parts, { mode: "plain" });
+  if (text) return text;
   if (message.attachments.length > 0) {
     return `${message.attachments.length} attachment${message.attachments.length === 1 ? "" : "s"}`;
   }

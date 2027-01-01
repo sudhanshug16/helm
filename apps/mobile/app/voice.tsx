@@ -9,7 +9,7 @@ import type {
   DictationConfig, DictationConfigPatch, DictationHistoryEntry, DictationPolishProvider, DictationProvider,
   GeminiTranscribeMode, SarvamOutputMode,
 } from "@helm/protocol";
-import { formatElapsed } from "../src/components/ThreadPrimitives";
+import { formatElapsed } from "../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, Feedback, Panel, SectionHeader, SegmentedControl, StatusDot,
   VoiceWaveform, monoFont, useUi,
@@ -400,7 +400,7 @@ export default function VoiceScreen() {
                 <View style={s.actions}>
                   <Button size="sm" label="Copy" onPress={() => void copyText(dictation.lastText ?? "").then((ok) => ok && setFeedback({ text: "Copied" }))} />
                   {dictation.mode === "agent" && dictation.lastThreadId ? (
-                    <Button size="sm" tone="violet" label="Open Thread →" onPress={() => router.push(threadRoute(dictation.lastThreadId!))} />
+                    <Button size="sm" tone="violet" label="Open Chat →" onPress={() => router.push(threadRoute(dictation.lastThreadId!))} />
                   ) : null}
                 </View>
               </View>
@@ -425,7 +425,7 @@ export default function VoiceScreen() {
                   {event.text || event.threadId ? (
                     <View style={s.actions}>
                       {event.text ? <Button size="sm" label="Copy" onPress={() => void copyText(event.text ?? "").then((ok) => ok && setFeedback({ text: "Copied" }))} /> : null}
-                      {event.threadId ? <Button size="sm" tone="violet" label="Open Thread →" onPress={() => router.push(threadRoute(event.threadId!))} /> : null}
+                      {event.threadId ? <Button size="sm" tone="violet" label="Open Chat →" onPress={() => router.push(threadRoute(event.threadId!))} /> : null}
                     </View>
                   ) : null}
                 </View>
@@ -648,7 +648,7 @@ function PodSettings({ config, status, language, setLanguage, selectedDetail, pr
 
       <View style={[s.stack, s.divider]}>
         <Text style={s.label}>Talk to Agent</Text>
-        <Text style={s.muted}>Voice handoffs go to Helm's chat and run through Helm's agent runtime as a normal thread, from the app, keyboard or bubble.</Text>
+        <Text style={s.muted}>Voice handoffs go to Helm's chat and execute through Helm's agent runtime as a normal chat, from the app, keyboard or bubble.</Text>
       </View>
 
       {config.model ? <Text style={[s.muted, { fontFamily: monoFont }]}>Model override: {config.model}</Text> : null}

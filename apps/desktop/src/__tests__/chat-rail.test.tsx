@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
-import { draftChatTitle, earliestOwnerMessage } from "../lib/chat-list";
+import { chatPreview, draftChatTitle, earliestOwnerMessage, newId, type AgentRole, type Thread, type ThreadMessage } from "@helm/protocol";
 import { applyEvent, useHelmStore } from "../store/useHelmStore";
-import { AgentsView, chatLabel, chatPeriod, startDraftChat } from "../views/AgentsView";
+import { AgentsView, chatPeriod, startDraftChat } from "../views/AgentsView";
 
 const roleId = newId("agent");
 const chat = (title: string, overrides: Partial<Thread> = {}): Thread => ({
@@ -12,9 +11,10 @@ const chat = (title: string, overrides: Partial<Thread> = {}): Thread => ({
 });
 
 test("question labels distinguish repeated sources without exposing attached context", () => {
-  expect(chatLabel(chat("Ask · Slack"), "Who replied?\n<helm_point_context>\nprivate")).toEqual({ title: "Who replied?", source: "Slack" });
-  expect(chatLabel(chat("Point & Ask · Slack", { firstQuestion: "Where is the invoice?" }), "Follow up").title).toBe("Where is the invoice?");
-  expect(chatLabel(chat("Payroll"), "Original request").title).toBe("Payroll");
+  expect(chatPreview({ thread: chat("Ask · Slack"), firstOwnerMessage: "Who replied?\n<helm_point_context>\nprivate\n</helm_point_context>" })).toMatchObject({ title: "Who replied?", source: "Slack" });
+  expect(chatPreview({ thread: chat("Ask · Slack"), firstOwnerMessage: "Who replied?\n<helm_point_context>\nprivate" }).title).not.toContain("<helm_point_context>");
+  expect(chatPreview({ thread: chat("Point & Ask · Slack", { firstQuestion: "Where is the invoice?" }), firstOwnerMessage: "Follow up" }).title).toBe("Where is the invoice?");
+  expect(chatPreview({ thread: chat("Payroll"), firstOwnerMessage: "Original request" }).title).toBe("Payroll");
   expect(chatPeriod("2026-12-08T23:59:00", new Date("2026-12-09T00:01:00"))).toBe("Yesterday");
 });
 
@@ -27,7 +27,7 @@ test("large chat histories start with 60 recent chats and hide archived and auto
     Object.assign(state, { roles: [{ id: roleId, name: "Builder", slug: "builder", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole], defaultRoleId: roleId,
       threads: [main, chat("Archived work", { status: "archived" }), chat("Hidden work", { handoff: { originRunId: newId("run"), skill: "general", effort: "high" } }), ...threads], chatHistoryOpen: true });
     const html = renderToStaticMarkup(<AgentsView />);
-    for (const text of ["Search chats and messages", "Main thread", "Unread", "Archived", "Question number 0?", "Show more chats"]) expect(html).toContain(text);
+    for (const text of ["Search chats and messages", "Main chat", "Unread", "Archived", "Question number 0?", "Show more chats"]) expect(html).toContain(text);
     expect(html.match(/data-chat-row="/g)).toHaveLength(60);
     for (const text of ["Hidden work", "Archived work", "Question number 60?", "Point &amp; Ask · Slack"]) expect(html).not.toContain(text);
   } finally { Object.assign(state, original); }
@@ -143,45 +143,44 @@ test("earliestOwnerMessage: the first question, whatever the order, never shifti
   for (const [i, text] of ["Can you fix it?", "Ship it", "Thanks"].entries()) {
     messages = [msg(thread.id, text, `2026-12-08T09:0${i + 1}:00.000Z`), ...messages];
     expect(earliestOwnerMessage(messages)).toBe("Why is the build red?");
-    expect(chatLabel(thread, earliestOwnerMessage(messages)).title).toBe("Why is the build red?");
+    expect(chatPreview({ thread, firstOwnerMessage: earliestOwnerMessage(messages) }).title).toBe("Why is the build red?");
   }
   expect(earliestOwnerMessage([...messages].reverse())).toBe("Why is the build red?");
   expect(earliestOwnerMessage([reply])).toBeUndefined();
   expect(earliestOwnerMessage(undefined)).toBeUndefined();
 });
 
-test("chatLabel: a summarized title wins; generic titles use the first question without attached context", () => {
+test("chatPreview: a summarized title wins; generic titles use the first question without attached context", () => {
   const thread = chat("Ask · host");
-  expect(chatLabel(thread, "What changed?\n<helm_view_context>\nsecret page\n</helm_view_context>")).toEqual({ title: "What changed?", source: "host" });
-  expect(chatLabel(thread, "<helm_view_context>\nx\n</helm_view_context>\nAfter the block <helm_point_context>pointed</helm_point_context>").title).toBe("After the block");
+  expect(chatPreview({ thread, firstOwnerMessage: "What changed?\n<helm_view_context>\nsecret page\n</helm_view_context>" })).toMatchObject({ title: "What changed?", source: "host" });
+  expect(chatPreview({ thread, firstOwnerMessage: "<helm_view_context>\nx\n</helm_view_context>\nAfter the block <helm_point_context>pointed</helm_point_context>" }).title).toBe("After the block");
   // `thread.updated` with a real summary title replaces the question at once.
-  expect(chatLabel({ ...thread, title: "Build failure triage" }, "What changed?")).toEqual({ title: "Build failure triage", source: undefined });
+  const summarized = chatPreview({ thread: { ...thread, title: "Build failure triage" }, firstOwnerMessage: "What changed?" });
+  expect(summarized.title).toBe("Build failure triage");
+  expect(summarized.source).toBeUndefined();
 });
 
 test("store: thread.updated with a summarized title shows it immediately (firstQuestion kept)", () => {
   const thread = chat("Ask · host", { firstQuestion: "What changed?" });
   const state = { ...useHelmStore.getInitialState(), threads: [thread] };
-  expect(chatLabel(state.threads[0]!).title).toBe("What changed?");
+  expect(chatPreview({ thread: state.threads[0]! }).title).toBe("What changed?");
   const { threads } = applyEvent(state, { type: "thread.updated", thread: { ...thread, title: "Build failure triage", firstQuestion: undefined } });
   expect(threads?.[0]?.firstQuestion).toBe("What changed?");
-  expect(chatLabel(threads![0]!).title).toBe("Build failure triage");
+  expect(chatPreview({ thread: threads![0]! }).title).toBe("Build failure triage");
 });
 
-test("chatLabel: task_thread uses the live task title even when thread.title is stale", () => {
+test("chatPreview: task_thread uses the live task title even when thread.title is stale", () => {
   const thread = chat("T-527: https://noscrubsgroup.slack.com/archives/C123/p999", { kind: "task_thread" });
-  expect(chatLabel(thread, undefined, { key: "T-527", title: "Fold L4: fix L4 ticket assignment" })).toEqual({
-    title: "T-527: Fold L4: fix L4 ticket assignment",
-    source: undefined,
-  });
+  const taskPreview = chatPreview({ thread, task: { id: "tsk_1" as never, key: "T-527", title: "Fold L4: fix L4 ticket assignment" } });
+  expect(taskPreview.title).toBe("T-527: Fold L4: fix L4 ticket assignment");
+  expect(taskPreview.source).toBeUndefined();
   // Side chats linked to a task keep their own deliberate title, but generic placeholders adopt the task title.
   const side = chat("Link the user's PostHog profile", { kind: "side_chat" });
-  expect(chatLabel(side, undefined, { key: "T-522", title: "Add market & PostHog link" })).toEqual({
-    title: "Link the user's PostHog profile",
-    source: undefined,
-  });
+  const sidePreview = chatPreview({ thread: side, task: { id: "tsk_2" as never, key: "T-522", title: "Add market & PostHog link" } });
+  expect(sidePreview.title).toBe("Link the user's PostHog profile");
+  expect(sidePreview.source).toBeUndefined();
   const genericSide = chat("Point & Ask · Slack", { kind: "side_chat" });
-  expect(chatLabel(genericSide, "check this out https://slack.example/p1", { key: "T-531", title: "Fix scrubber pay bug" })).toEqual({
-    title: "T-531: Fix scrubber pay bug",
-    source: undefined,
-  });
+  const genericPreview = chatPreview({ thread: genericSide, firstOwnerMessage: "check this out https://slack.example/p1", task: { id: "tsk_3" as never, key: "T-531", title: "Fix scrubber pay bug" } });
+  expect(genericPreview.title).toBe("T-531: Fix scrubber pay bug");
+  expect(genericPreview.source).toBeUndefined();
 });

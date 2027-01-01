@@ -10,7 +10,7 @@ setDefaultTimeout(30_000);
 
 const { default: AppsScreen } = await import("../../app/(tabs)/apps");
 const { default: ScheduleScreen } = await import("../../app/schedule/[id]");
-const { runStatusLabel, RunMissedBanner } = await import("../components/ThreadPrimitives");
+const { runStatusLabel, RunMissedBanner } = await import("../components/chat");
 const { pod } = await import("../lib/helm");
 
 const originalSocket = globalThis.WebSocket;

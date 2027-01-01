@@ -34,6 +34,9 @@ pub struct Config {
     /// Where crash reports of the app and of helmd go, from the build. Empty: nowhere.
     pub sentry: str = ""
     pub sentry_helmd: str = ""
+    /// CPU architecture (`arm64` or `x64`), and on Linux how it was installed (`appimage`, `deb`, or empty).
+    pub arch: str = "arm64"
+    pub install_kind: str = ""
 }
 
 /// Where Helm's own pages are.

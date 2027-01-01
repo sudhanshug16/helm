@@ -203,16 +203,16 @@ describe("mesh pairing RPC", () => {
   const podId = newId("pod");
   const peerId = newId("pod");
   const peerPod = {
-    id: peerId, name: "jalebi", baseUrl: "http://100.75.158.99:4242", tailscaleIp: "100.75.158.99", status: "online",
+    id: peerId, name: "cloud-box", baseUrl: "http://100.64.0.9:4242", tailscaleIp: "100.64.0.9", status: "online",
     lastHeartbeatAt: nowIso(), version: "0.1.0", capabilities: { browsers: ["chrome_extension"], os: "linux", arch: "x64" },
   };
-  const joinCode = encodeMeshJoinCode({ url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456", podName: "jalebi" });
+  const joinCode = encodeMeshJoinCode({ url: "http://100.64.0.9:4242", meshToken: "mesh-secret-123456", podName: "cloud-box" });
 
   test("join codes are one line and round-trip", () => {
     expect(joinCode.startsWith("helm-mesh:")).toBe(true);
     expect(joinCode).not.toMatch(/[\s+/=]/);
-    expect(parseMeshJoinCode(`  ${joinCode.slice(0, 20)}\n${joinCode.slice(20)}  `)).toEqual({ url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456", podName: "jalebi" });
-    expect(() => parseMeshJoinCode("http://100.75.158.99:4242")).toThrow("helm-mesh:");
+    expect(parseMeshJoinCode(`  ${joinCode.slice(0, 20)}\n${joinCode.slice(20)}  `)).toEqual({ url: "http://100.64.0.9:4242", meshToken: "mesh-secret-123456", podName: "cloud-box" });
+    expect(() => parseMeshJoinCode("http://100.64.0.9:4242")).toThrow("helm-mesh:");
     expect(() => parseMeshJoinCode("helm-mesh:not-json")).toThrow("damaged");
   });
 
@@ -224,7 +224,7 @@ describe("mesh pairing RPC", () => {
       const result = method === "mesh.join_info"
         ? { podId, podName: "mac", advertiseUrl: "http://100.64.0.2:4242", reachable: true, meshToken: "mesh-secret-123456", joinCode, peers: [] }
         : method === "mesh.add_peer"
-          ? { ok: true, peerUrl: peerPod.baseUrl, podId: peerId, podName: "jalebi", meshTokenChanged: true, syncedOps: { pulled: 42, pushed: 7 }, pods: [peerPod] }
+          ? { ok: true, peerUrl: peerPod.baseUrl, podId: peerId, podName: "cloud-box", meshTokenChanged: true, syncedOps: { pulled: 42, pushed: 7 }, pods: [peerPod] }
           : { ok: true, removed: [peerPod.baseUrl], peers: [], pods: [] };
       return Response.json({ id, ok: true, result });
     });
@@ -232,9 +232,9 @@ describe("mesh pairing RPC", () => {
     const info = await client.callSystem("mesh.join_info", {});
     expect(info.joinCode).toBe(joinCode);
     const added = await client.callSystem("mesh.add_peer", { joinCode });
-    expect(added).toMatchObject({ ok: true, podName: "jalebi", syncedOps: { pulled: 42, pushed: 7 } });
-    expect(added.pods[0]?.name).toBe("jalebi");
-    await client.callSystem("mesh.add_peer", { url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456" });
+    expect(added).toMatchObject({ ok: true, podName: "cloud-box", syncedOps: { pulled: 42, pushed: 7 } });
+    expect(added.pods[0]?.name).toBe("cloud-box");
+    await client.callSystem("mesh.add_peer", { url: "http://100.64.0.9:4242", meshToken: "mesh-secret-123456" });
     const removed = await client.callSystem("mesh.remove_peer", { podId: peerId });
     expect(removed.removed).toEqual([peerPod.baseUrl]);
     expect(seen.map((item) => item.method)).toEqual(["mesh.join_info", "mesh.add_peer", "mesh.add_peer", "mesh.remove_peer"]);
@@ -249,9 +249,9 @@ describe("mesh pairing RPC", () => {
   test("surfaces a crisp pairing error from the daemon", async () => {
     const client = new HelmClient("http://127.0.0.1:4242", async (_url, init) => {
       const { id } = JSON.parse(String(init?.body));
-      return Response.json({ id, ok: false, error: { code: "forbidden", message: "http://100.75.158.99:4242 rejected this pod's mesh token." } });
+      return Response.json({ id, ok: false, error: { code: "forbidden", message: "http://100.64.0.9:4242 rejected this pod's mesh token." } });
     });
-    await expect(client.callSystem("mesh.add_peer", { url: "http://100.75.158.99:4242" })).rejects.toMatchObject({
+    await expect(client.callSystem("mesh.add_peer", { url: "http://100.64.0.9:4242" })).rejects.toMatchObject({
       code: "forbidden", message: expect.stringContaining("rejected this pod's mesh token"),
     });
   });

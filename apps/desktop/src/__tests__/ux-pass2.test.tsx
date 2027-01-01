@@ -144,14 +144,14 @@ describe("BoardView", () => {
     expect(code).toMatch(/const noMatches = filtering && collectionTotal > 0 && ordered\.length === 0/);
   });
 
-  test("list rows show the Running badge and clickable TaskStatusMenu without nested buttons", () => {
+  test("list rows show the Working badge and clickable TaskStatusMenu without nested buttons", () => {
     const running = task({ key: "T-9", title: "Running chore" });
     renderState({ roles: [role], tasks: [running], runs: [{ id: newId("run"), taskId: running.id, status: "running" } as unknown as HelmState["runs"][number]] });
     const list = withListView(() => renderToStaticMarkup(<BoardView addFocus={0} />));
     const row = list.match(/<div[^>]*data-task="[^"]+"[^]*?<\/div>/)?.[0] ?? "";
     expect(row).toContain(`data-task-status-trigger="${running.id}"`);
     expect(row).toContain("Running chore");
-    expect(row).toContain("Running</span>");
+    expect(row).toContain("Working</span>");
   });
 });
 
@@ -160,8 +160,8 @@ describe("AgentsView keyboard affordances", () => {
     const agents = src("views/AgentsView.tsx");
     expect(agents).toContain("group-hover:opacity-100 group-focus-within:opacity-100");
     expect(agents).toContain("Fork to new chat");
-    // The attached tab resets per conversation: ChatPane keys it on the composer key (thread / draft / role).
+    // The attached tab resets per conversation: ChatSurface keys it on the composer key (thread / draft / role).
     expect(agents).toContain('composerKey={thread?.id ?? (draft ? "draft" : role?.id)}');
-    expect(src("components/ChatPane.tsx")).toContain("useEffect(() => { setChoice(undefined); }, [composerKey]);");
+    expect(src("components/chat/ChatSurface.tsx")).toContain("useEffect(() => { setChoice(undefined); }, [composerKey]);");
   });
 });

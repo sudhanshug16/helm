@@ -145,8 +145,8 @@ describe("SecretRequestCard", () => {
   test("shows the setup page button and the delivery-specific caption", () => {
     const html = render(secretRequest({ url: "https://linear.app/settings/api", delivery: "file" }));
     expect(html).toContain("Open setup page");
-    expect(html).toContain("Written to a private 0600 temp file on this pod");
-    expect(render(secretRequest())).toContain("Saved directly to this pod&#x27;s local secret store as a reference");
+    expect(html).toContain("Written to a private 0600 temp file on this computer");
+    expect(render(secretRequest())).toContain("Saved directly to this computer&#x27;s local secret store as a reference");
   });
 
   test("submit payload keeps only this card's filled fields", () => {
@@ -193,7 +193,7 @@ describe("SecretRequestCard", () => {
     const html = renderToStaticMarkup(<SecretRequestsStrip />);
     expect(html).toContain("Secret requests");
     expect(html).toContain("Connect Stripe");
-    expect(html.match(/Open thread/g)).toHaveLength(1);
+    expect(html.match(/Open chat/g)).toHaveLength(1);
   });
 
   test("secret values never reach persistent storage", () => {
@@ -311,7 +311,7 @@ describe("waiting-on-you visibility", () => {
     renderState({ roles: [builder, otherRole], threads: [main, side], chatHistoryOpen: true, secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
     const html = renderToStaticMarkup(<AgentsView />);
     expect(html).toContain("border-warn/50");
-    expect(html).toMatch(/Main thread.*?>Secret</);
+    expect(html).toMatch(/Main chat.*?>Secret</);
     expect(html).toContain("Deploy notes");
     expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);

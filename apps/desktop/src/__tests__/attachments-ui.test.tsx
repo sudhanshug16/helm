@@ -1,13 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Attachment, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { ChatPane } from "../components/ChatPane";
-import { MessageRow, ThreadMessages } from "../components/ThreadMessages";
+import { draftChatTitle, helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Attachment, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { ChatSurface, MessageRow, Transcript } from "../components/chat";
 import { Composer } from "../components/ui";
 import {
   addPendingAttachments, clearAllPendingAttachments, filesFromClipboard, formatBytes, getPendingAttachments, isImageAttachment, MAX_ATTACHMENT_BYTES, movePendingAttachments, resolveAttachmentUrl,
 } from "../lib/attachments";
-import { draftChatTitle } from "../lib/chat-list";
 import { clearAllDrafts, getDraft } from "../lib/drafts";
 import { HelmClient } from "../lib/helm-client";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -63,7 +61,7 @@ afterEach(async () => {
 afterAll(() => dom.restore());
 
 const sent = () => calls.filter((c) => c.method === "threads.send").map((c) => c.params);
-const pane = (extra: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={thread.id} role={role}
+const pane = (extra: Partial<Parameters<typeof ChatSurface>[0]> = {}) => <ChatSurface threadId={thread.id} role={role}
   send={(content, opts) => sendChatMessage(useHelmStore.getState().call, thread.id, content, opts)} {...extra} />;
 const pendingOf = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>("[data-pending-attachment]")].map((node) => node.dataset.pendingAttachment);
 const sendButton = (root: ParentNode) => root.querySelector<HTMLButtonElement>("button[type=submit]")!;
@@ -321,7 +319,7 @@ describe("attachments in the transcript", () => {
       podConfig: { ...initial.podConfig, meshToken: "mesh tok" },
       messages: { [thread.id]: [message({ attachments: [attachment("shot.png", "image/png"), attachment("report.pdf", "application/pdf")] })] },
     });
-    const { container } = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    const { container } = await dom.mount(<Transcript threadId={thread.id} />);
     expect(container.querySelector("[data-owner-bubble]")).toBeNull();
     expect(container.querySelector('[aria-label="Copy message"]')).toBeNull();
     const image = container.querySelector<HTMLImageElement>("[data-attachment-image] img")!;

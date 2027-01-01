@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { installMockElectron, mockGlobalShortcuts } from "./mock-electron";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -29,7 +28,7 @@ import { useHelmStore } from "../store/useHelmStore";
 import { DictationConfig, mergeDictationConfig, type DictationConfigPatch } from "@helm/protocol";
 import { installDom, press, type, type TestDom } from "./helpers/dom";
 
-describe("Helm Dictation UI & crash-safe Electron guards", () => {
+describe("Helm Dictation UI", () => {
   test("DictationSettings renders Gemini Transcribe 1, arbitrary shortcut recorder, Smart Polish above Microphones, and no live-streaming toggle", () => {
     const html = renderToStaticMarkup(<DictationSettings />);
     expect(html).toContain("Voice Dictation (System-Wide)");
@@ -214,109 +213,6 @@ describe("shortcut comparison", () => {
     expect(shortcutsCollide("RightOption", "RightCommand")).toBe(false);
     expect(shortcutsCollide("", "")).toBe(false);
     expect(shortcutsCollide("Alt+Space", undefined)).toBe(false);
-  });
-});
-
-describe("DictationManager hotkey (electron mocked)", () => {
-  installMockElectron();
-  const bound = mockGlobalShortcuts;
-
-  const fakeWindow = () => {
-    const sent: Array<{ channel: string; payload: Record<string, unknown> }> = [];
-    const win = {
-      isDestroyed: () => false,
-      isFocused: () => true,
-      webContents: { send: (channel: string, payload: Record<string, unknown>) => sent.push({ channel, payload }) },
-    };
-    return { win, sent };
-  };
-  const flush = () => new Promise((r) => setTimeout(r, 5));
-  afterEach(() => bound.clear());
-
-  test("registers the Dictation hotkey, sends its toggle, replaces it, and drops it when disabled", async () => {
-    const { DictationManager } = await import("../../electron/dictation");
-    const { win, sent } = fakeWindow();
-    const manager = new DictationManager(win as never, { platform: "linux", spoolDir: "/nonexistent" });
-    expect(await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" })).toMatchObject({ ok: true, registered: true, shortcut: "Alt+Space" });
-    expect([...bound.keys()]).toEqual(["Alt+Space"]);
-    bound.get("Alt+Space")!();
-    await flush();
-    expect(sent.map((s) => s.payload)).toEqual([{ appName: "Helm", helmFocused: true, action: "toggle" }]);
-
-    expect(await manager.configureShortcut({ enabled: true, shortcut: "Control+Alt+D" })).toMatchObject({ ok: true, registered: true, shortcut: "Control+Alt+D" });
-    expect([...bound.keys()]).toEqual(["Control+Alt+D"]);
-
-    expect(await manager.configureShortcut({ enabled: false, shortcut: "Control+Alt+D" })).toMatchObject({ ok: true, registered: false });
-    expect(bound.size).toBe(0);
-
-    await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
-    manager.dispose();
-    expect(bound.size).toBe(0);
-  });
-
-  test("reports a hotkey that another app already holds, and a bare modifier outside macOS", async () => {
-    const { DictationManager } = await import("../../electron/dictation");
-    const manager = new DictationManager(fakeWindow().win as never, { platform: "linux", spoolDir: "/nonexistent" });
-    const other = () => {};
-    bound.set("Alt+Space", other);
-    const taken = await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
-    expect(taken).toMatchObject({ ok: false, registered: false, shortcut: "Alt+Space" });
-    expect(taken.error).toContain("already claimed by another app");
-    expect(await manager.configureShortcut({ enabled: true, shortcut: "RightOption" })).toMatchObject({ ok: false, registered: false, errorCode: "unsupported_platform" });
-    manager.dispose();
-    // The other app's binding is never released by us.
-    expect(bound.get("Alt+Space")).toBe(other);
-  });
-
-  test("Linux waits for xdotool on every toggle", async () => {
-    const { DictationManager } = await import("../../electron/dictation");
-    const { win, sent } = fakeWindow();
-    win.isFocused = () => false;
-    const commands: Array<{ cmd: string; args: string[]; answer: (stdout: string) => void }> = [];
-    const manager = new DictationManager(win as never, {
-      platform: "linux", spoolDir: "/nonexistent", hudIdleDestroyMs: 0,
-      runCommand: (cmd, args) => new Promise((resolve) => {
-        commands.push({ cmd, args, answer: (stdout) => resolve({ ok: true, stdout }) });
-      }),
-    });
-    await manager.configureShortcut({ enabled: true, shortcut: "Alt+Space" });
-    const live = manager as unknown as { hudState?: { phase: string; level: number; durationMs: number } };
-    for (const phase of ["idle", "listening"]) {
-      live.hudState = { phase, level: 0, durationMs: 0 };
-      bound.get("Alt+Space")!();
-      await flush();
-      const command = commands.at(-1)!;
-      expect([command.cmd, command.args]).toEqual(["xdotool", ["getactivewindow", "getwindowname"]]);
-      command.answer("Terminal");
-      await flush();
-    }
-    expect(sent.map((s) => s.payload.appName)).toEqual(["Terminal", "Terminal"]);
-    expect(commands.length).toBe(2);
-    manager.dispose();
-  });
-
-  test("the floating HUD window stays movable and clickable", () => {
-    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
-    expect(main).not.toContain("hud.setIgnoreMouseEvents(true)");
-    expect(main).toContain("movable: true");
-  });
-
-  test("the listening pill follows the active display, reusing a drag only on the display it was saved on", async () => {
-    const { dictationHudPoint } = await import("../../electron/dictation");
-    const primary = { id: 1, workArea: { x: 0, y: 24, width: 1280, height: 800 } };
-    const left = { id: 2, workArea: { x: -1024, y: -80, width: 1024, height: 768 } };
-    const size = [360, 56];
-    const saved = { displayId: 2, left: 54, top: 86 };
-    // Saved on display 2, working on display 2: the dragged spot (clamped on screen).
-    expect(dictationHudPoint([primary, left], left, size, saved)).toEqual({ x: -970, y: 6 });
-    expect(dictationHudPoint([primary, left], left, size, { ...saved, left: -80, top: 9999 })).toEqual({ x: -1024, y: 632 });
-    // Saved on display 2, working on display 1: bottom-center of display 1 (never stranded on 2).
-    expect(dictationHudPoint([primary, left], primary, size, saved)).toEqual({ x: 460, y: 746 });
-    // Saved on display 1 (primary), working on secondary display 2: follows display 2.
-    expect(dictationHudPoint([primary, left], left, size, { displayId: 1, left: 10, top: 10 })).toEqual({ x: -692, y: 610 });
-    expect(dictationHudPoint([primary, left], primary, size, { displayId: 1, left: 10, top: 10 })).toEqual({ x: 10, y: 34 });
-    expect(dictationHudPoint([primary], primary, size, saved)).toEqual({ x: 460, y: 746 });
-    expect(dictationHudPoint([primary], primary, size)).toEqual({ x: 460, y: 746 });
   });
 });
 

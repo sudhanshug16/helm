@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, useState } from "react";
+import { messageParts, type MessageId } from "@helm/protocol";
 import type { ActiveCitationEdit } from "../components/ComposerQuotes";
 import { Composer, FOLLOWUP_SHORTCUT, type ComposerDelivery } from "../components/ui";
 import {
@@ -10,7 +11,6 @@ import {
   findCitationText,
   formatQuotesForMessage,
   getQuoteDrafts,
-  parseMessageCitations,
   QUOTE_STORAGE_PREFIX,
   resolveCitationCommentDismissal,
   updateQuoteComment,
@@ -140,16 +140,16 @@ describe("composer-quotes selectors, dismissal, and <helm_citations> serializati
     })).toEqual({ x: 140, y: 160 });
   });
 
-  test("formatQuotesForMessage & parseMessageCitations round-trip multiple quotes and comments cleanly", () => {
+  test("formatQuotesForMessage & messageParts round-trip multiple quotes and comments cleanly", () => {
     const wire = formatQuotesForMessage([
       { text: "Alpha\nBeta", author: "Helm", messageId: "msg_1", prefix: "Start ", suffix: " end", start: 6, end: 16, comment: "Why Beta?" },
       { text: "Gamma", author: "Asha", messageId: "msg_2" },
     ], "Please compare");
-    const parsed = parseMessageCitations(wire);
-    expect(parsed.body).toBe("Please compare");
-    expect(parsed.citations).toEqual([
-      { id: "quote-1", text: "Alpha\nBeta", author: "Helm", messageId: "msg_1", prefix: "Start ", suffix: " end", start: 6, end: 16, comment: "Why Beta?" },
-      { id: "quote-2", text: "Gamma", author: "Asha", messageId: "msg_2" },
+    const parts = messageParts({ id: "msg_w" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: wire, attachments: [], toolCalls: [] });
+    expect(parts).toEqual([
+      { kind: "text", markdown: "Please compare" },
+      { kind: "citation", id: "quote-1", quote: "Alpha\nBeta", author: "Helm", messageId: "msg_1", anchor: { prefix: "Start ", suffix: " end", start: 6, end: 16 }, comment: "Why Beta?" },
+      { kind: "citation", id: "quote-2", quote: "Gamma", author: "Asha", messageId: "msg_2" },
     ]);
   });
 });
@@ -228,13 +228,10 @@ describe("ComposerQuotes T3-style citation chips & floating comment editor", () 
     }));
     expect(commentPopover()).toBeNull();
     expect(sent).toHaveLength(1);
-    expect(parseMessageCitations(sent[0]!)).toEqual({
-      body: "",
-      citations: [
-        { id: "quote-1", text: "Check staging first", author: "Helm", messageId: "msg_1", prefix: "", suffix: ".", comment: "Verify migrations" },
-        { id: "quote-2", text: "Then deploy to prod", author: "Asha", messageId: "msg_2", prefix: "", suffix: ".", comment: "Rollout carefully with canary" },
-      ],
-    });
+    expect(messageParts({ id: "msg_w" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: sent[0]!, attachments: [], toolCalls: [] })).toEqual([
+      { kind: "citation", id: "quote-1", quote: "Check staging first", author: "Helm", messageId: "msg_1", anchor: { prefix: "", suffix: "." }, comment: "Verify migrations" },
+      { kind: "citation", id: "quote-2", quote: "Then deploy to prod", author: "Asha", messageId: "msg_2", anchor: { prefix: "", suffix: "." }, comment: "Rollout carefully with canary" },
+    ]);
   });
 
   test("saving, cancelling or removing a citation puts the cursor back in the composer, new citations included", async () => {
@@ -391,10 +388,10 @@ describe("Inline failed-send recovery strip & shared composer props", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]!.delivery).toBe("steer");
     expect(calls[1]!.delivery).toBe("steer");
-    expect(parseMessageCitations(calls[0]!.text)).toEqual({
-      body: "ship it",
-      citations: [{ id: "quote-1", text: "keep quote" }],
-    });
+    expect(messageParts({ id: "msg_w" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: calls[0]!.text, attachments: [], toolCalls: [] })).toEqual([
+      { kind: "text", markdown: "ship it" },
+      { kind: "citation", id: "quote-1", quote: "keep quote" },
+    ]);
     expect(calls[1]!.text).toBe(calls[0]!.text);
 
     // Dismiss button clears the banner without touching draft text.

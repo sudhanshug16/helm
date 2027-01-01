@@ -2,9 +2,8 @@ import { useEffect, useState } from "react";
 import { KeyboardAvoidingView, Pressable, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import type { AgentRole, Thread, ThreadId } from "@helm/protocol";
-import { runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { ThreadConversation } from "../../src/components/ThreadConversation";
+import { chatPreview, type AgentRole, type Thread, type ThreadId } from "@helm/protocol";
+import { runStatusLabel, ThreadConversation } from "../../src/components/chat";
 import { BackHeader, EmptyState, ListRow, ModalSheet, StatusDot } from "../../src/components/ui";
 import { VOICE_ROUTE, chats, errorText, useHelm, useRunPause, useThreadLive } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
@@ -40,7 +39,10 @@ export default function ThreadScreen() {
 
   const role = roles.find((entry) => entry.id === thread?.roleId);
   const roleName = role?.name;
-  const title = thread?.title?.trim() || (roleName ? `${roleName} · New chat` : "Chat");
+  const preview = thread ? chatPreview({ thread }) : undefined;
+  const title = preview && preview.title !== "Untitled chat"
+    ? preview.title
+    : (roleName ? `${roleName} · New chat` : "Chat");
   const run = threadLive.activeRun;
   const subtitle = [roleName, run ? runStatusLabel(run, { doing: threadLive.doing?.text, pause: pauseFor(run)?.text }) : undefined, thread?.status === "archived" ? "Archived" : undefined]
     .filter(Boolean).join(" · ");
@@ -74,7 +76,7 @@ export default function ThreadScreen() {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {run ? <StatusDot tone={run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
             <Pressable
-              accessibilityRole="button" accessibilityLabel="Thread actions" hitSlop={8} onPress={() => setMenu(true)}
+              accessibilityRole="button" accessibilityLabel="Chat actions" hitSlop={8} onPress={() => setMenu(true)}
               style={({ pressed }) => ({ minWidth: 40, minHeight: 40, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
             >
               <Text style={{ color: c.text, fontSize: 20, fontWeight: "800", letterSpacing: 1 }}>···</Text>

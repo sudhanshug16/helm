@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { helmAgentTemplate, newId, nowIso, RUN_INTERRUPTED_SUMMARY, ulidTime, type AgentId, type AgentRun, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { groupMessageParts, helmAgentTemplate, isRoutineToolGroup, liveParts, newId, nowIso, RUN_INTERRUPTED_SUMMARY, toolGroupSummary, ulidTime, type AgentId, type AgentRun, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
-import { backgroundCommands, isRoutineToolGroup, streamBlocks, ThreadMessages, ToolCallRow, toolCallsSummary } from "../components/ThreadMessages";
-import type { StreamingMessage } from "../store/useHelmStore";
+import { backgroundCommands, ToolCallRow, Transcript } from "../components/chat";
+import { toLiveMessage, type StreamingMessage } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
@@ -25,7 +25,7 @@ const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "
 
 const show = (messages: ThreadMessage[], runs: AgentRun[], streaming: Record<string, StreamingMessage> = {}) => {
   renderState({ roles: [role], threads: [thread], runs, messages: { [threadId]: messages }, messageCursors: {}, streaming });
-  return renderToStaticMarkup(<ThreadMessages threadId={threadId} showMinimap={false} />);
+  return renderToStaticMarkup(<Transcript threadId={threadId} showMinimap={false} />);
 };
 
 describe("a turn that was cut short", () => {
@@ -41,7 +41,7 @@ describe("a turn that was cut short", () => {
     expect(text(html)).toContain("Interrupted by your next message. Stopped with it: Download model, Install runtime.");
     expect(html.indexOf("data-stopped-note")).toBeGreaterThan(html.indexOf("Downloading."));
     expect(html.indexOf("data-stopped-note")).toBeLessThan(html.indexOf("how big is it?"));
-    expect(text(html)).toContain("3 tool calls · 2 stopped");
+    expect(text(html)).toContain("3 steps · 2 stopped");
     expect(html).not.toContain("text-bad");
   });
 
@@ -78,9 +78,9 @@ describe("how a command ended", () => {
 
   test("the group counts errors, not searches without a result", () => {
     const calls = [exit("a", 6, "curl x"), exit("b", 1, "grep x y"), exit("c", 0, "ls")];
-    expect(toolCallsSummary(calls)).toBe("3 tool calls · 1 exited with an error");
-    expect(toolCallsSummary([calls[1]!])).toBe("1 tool call");
-    expect(toolCallsSummary([calls[0]!])).toBe("1 tool call · exit 6");
+    expect(toolGroupSummary(calls)).toBe("3 steps · 1 exited with an error");
+    expect(toolGroupSummary([calls[1]!])).toBe("1 step");
+    expect(toolGroupSummary([calls[0]!])).toBe("1 step · exit 6");
     expect(isRoutineToolGroup(calls)).toBe(false);
     expect(isRoutineToolGroup(calls.slice(1))).toBe(true);
   });
@@ -117,7 +117,7 @@ describe("commands that run on", () => {
   });
 
   test("the one command the agent waits for stays in its place", () => {
-    const blocks = (...args: Parameters<typeof live>) => backgroundCommands(streamBlocks(live(...args))).map((call) => call.id);
+    const blocks = (...args: Parameters<typeof live>) => backgroundCommands(groupMessageParts("msg_9", liveParts(toLiveMessage("msg_9" as MessageId, live(...args))), { live: true })).map((call) => call.id);
     expect(blocks([{ kind: "text", text: "Let me look." }, tool("fetch")], [fetching])).toEqual([]);
     expect(blocks([tool("fetch"), { kind: "text", text: "Meanwhile" }], [fetching])).toEqual(["fetch"]);
     expect(blocks([tool("fetch"), tool("setup")], [fetching, setup])).toEqual(["fetch", "setup"]);

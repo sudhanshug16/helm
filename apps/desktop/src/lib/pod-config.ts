@@ -1,13 +1,9 @@
 import { NOBODY } from "@helm/protocol";
-import { getDesktopBridge } from "./desktop-bridge";
 import { normalizeDaemonUrl } from "./helm-client";
 
 /**
- * Shared pod config: `~/.helm/pods.json`, written by helmd (itself, paired
- * peers, the mesh token) and by Helm's app (pods it sees, with their tokens).
- * The app's hidden page reads / writes it through the Electron main process
- * (`electron/pods.ts`); in a browser or tests it falls back to localStorage,
- * which never stores tokens.
+ * Pod config stored in localStorage by Helm's web pages (without tokens; the
+ * Helm app and helmd manage `~/.helm/pods.json` directly on disk).
  */
 export interface SharedPod {
   podId?: string;
@@ -59,37 +55,13 @@ export function parsePodConfig(raw: unknown): SharedPodConfig {
   return config;
 }
 
-/** Overlay `extra` onto `base` (base wins on tokens / ids; extra fills gaps and adds pods). */
-function overlay(base: SharedPodConfig, extra: SharedPodConfig): SharedPodConfig {
-  const pods = base.pods.map((pod) => ({ ...pod }));
-  for (const pod of extra.pods) {
-    const existing = pods.find((item) => item.baseUrl === pod.baseUrl);
-    if (!existing) pods.push({ ...pod });
-    else {
-      existing.name ||= pod.name;
-      existing.podId ??= pod.podId;
-      existing.token ??= pod.token;
-    }
-  }
-  return { ...base, pods };
-}
-
 /** Synchronous best-effort read (localStorage only). */
 export function readCachedPodConfig(): SharedPodConfig {
   try { return parsePodConfig(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")); } catch { return emptyPodConfig(); /* storage may be disabled or corrupt */ }
 }
 
 export async function loadPodConfig(): Promise<SharedPodConfig> {
-  const local = readCachedPodConfig();
-  const bridge = getDesktopBridge();
-  if (!bridge) return local;
-  try {
-    const file = parsePodConfig(await bridge.pods.read());
-    // The file decides the tokens; localStorage only adds pods it never saw.
-    return overlay(file, { ...local, pods: local.pods.map(({ token: _token, ...pod }) => pod) });
-  } catch {
-    return local;
-  }
+  return readCachedPodConfig();
 }
 
 export async function savePodConfig(config: SharedPodConfig): Promise<void> {
@@ -97,7 +69,6 @@ export async function savePodConfig(config: SharedPodConfig): Promise<void> {
     const { meshToken: _mesh, ...rest } = config;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...rest, pods: rest.pods.map(({ token: _token, ...pod }) => pod) }));
   } catch { /* storage may be disabled */ }
-  await getDesktopBridge()?.pods.write(JSON.stringify(config));
 }
 
 export function isLoopbackUrl(url: string): boolean {

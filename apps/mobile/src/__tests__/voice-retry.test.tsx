@@ -11,8 +11,7 @@ setDefaultTimeout(30_000);
 
 const { pod, dictation } = await import("../lib/helm");
 const { DictationStrip, MicButton, useInlineDictation } = await import("../components/TaskPrimitives");
-const { ThreadConversation } = await import("../components/ThreadConversation");
-const { VoiceComposer } = await import("../components/ThreadPrimitives");
+const { ThreadConversation, VoiceComposer } = await import("../components/chat");
 
 const socket = globalThis.WebSocket;
 let rpc: ReturnType<typeof installRpc>;
@@ -88,5 +87,5 @@ for (const [name, Surface, stop] of surfaces) {
 
 test("a chat whose pod is away says that messages wait on the phone", async () => {
   screen = await openScreen(<ThreadConversation threadId={newId("thread")} />);
-  await shows("Messages wait on this phone and are sent when a pod answers.");
+  await shows("Messages wait on this phone and are sent when Helm reconnects.");
 });

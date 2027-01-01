@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type HelmStreamEvent, type RunId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { MessageRow, ThreadMessages } from "../components/ThreadMessages";
+import { MessageRow, Transcript } from "../components/chat";
 import { Markdown, markdownCache } from "../components/ui";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { button, click, installDom, type TestDom } from "./helpers/dom";
@@ -101,7 +101,7 @@ describe("transcript use of the cache", () => {
 
   test("streaming adds no entries; the finished message adds one, and reopening the chat reuses it", async () => {
     useHelmStore.setState({ messages: { [thread.id]: [] } });
-    const view = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    const view = await dom.mount(<Transcript threadId={thread.id} />);
     const receive = (event: HelmStreamEvent) => act(async () => { useHelmStore.setState((state) => applyEvent(state, event)); });
     const runId = newId("run") as RunId;
     const messageId = "msg_live" as ThreadMessage["id"];
@@ -117,7 +117,7 @@ describe("transcript use of the cache", () => {
     const html = view.container.querySelector(".markdown")!.innerHTML;
 
     await view.unmount();
-    const reopened = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    const reopened = await dom.mount(<Transcript threadId={thread.id} />);
     expect(reopened.container.querySelector(".markdown")!.innerHTML).toBe(html);
     expect(markdownCache.size).toBe(1);
     expect(markdownCache.get(content)).toBe(parsed);

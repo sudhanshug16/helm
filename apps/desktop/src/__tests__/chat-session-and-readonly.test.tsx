@@ -8,7 +8,7 @@ import {
 } from "@helm/protocol";
 import { addQuoteDraft, clearAllQuoteDrafts } from "../lib/composer-quotes";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { ChatPane } from "../components/ChatPane";
+import { ChatSurface } from "../components/chat";
 import { countLiveSessionItems, LiveSessionRail, sessionNowSummary } from "../components/LiveSessionRail";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -67,7 +67,7 @@ describe("ReadOnlyComposerBar", () => {
       <ReadOnlyComposerBar kind="archived" onFork={() => { forked++; }} onUnarchive={() => { unarchived++; }} />,
     );
     expect(html).toContain('data-readonly-composer-bar="archived"');
-    expect(html).toContain("This thread is archived — read only");
+    expect(html).toContain("This chat is archived — read only");
     expect(html).toContain("data-unarchive-thread");
     expect(html).toContain("Unarchive");
     expect(html).toContain("Fork to new chat");
@@ -170,7 +170,7 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
     const html = renderToStaticMarkup(<LiveSessionRail />);
     expect(html).toContain("data-live-session-rail");
     expect(html).toContain("data-session-empty");
-    expect(html).toContain("No active subagents or background runs");
+    expect(html).toContain("No active background work");
     expect(html).not.toContain("T3 Code");
   });
 
@@ -200,14 +200,14 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
       t3Watches: [watch],
     });
     const offHtml = renderToStaticMarkup(<LiveSessionRail threadId={parent.id} />);
-    expect(offHtml).toContain("Subagents / Handoffs");
+    expect(offHtml).toContain("Background chats");
     expect(offHtml).not.toContain("T3 Code Threads");
     expect(offHtml).not.toContain("Refactor billing");
-    expect(offHtml).toContain("Active Helm Runs");
+    expect(offHtml).toContain("Active chats");
 
     useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<LiveSessionRail threadId={parent.id} />);
-    expect(html).toContain("Subagents / Handoffs");
+    expect(html).toContain("Background chats");
     expect(html).toContain("Billing · Check invoices");
     expect(html).toContain("Index logs");
     // Current thread's handoff appears before another thread's handoff.
@@ -215,7 +215,7 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
     expect(html).toContain("T3 Code Threads");
     expect(html).toContain("Refactor billing");
     expect(html).toContain("Open in T3");
-    expect(html).toContain("Active Helm Runs");
+    expect(html).toContain("Active chats");
     expect(html).toContain("Deploy release");
     expect(html).toContain("Preparing release notes");
   });
@@ -225,7 +225,7 @@ describe("ChatPane shell polish", () => {
   test("centeredWelcome centers emptyState and the real Composer together with welcomeHalo while keeping footer attrs", () => {
     renderState({ roles: [role], defaultRoleId: roleId, browserTabs: [] });
     const html = renderToStaticMarkup(
-      <ChatPane
+      <ChatSurface
         role={role}
         centeredWelcome
         composerKey="draft"
@@ -271,7 +271,7 @@ describe("ChatPane shell polish", () => {
         t3Watches: [],
       });
       addQuoteDraft(`composer:thread:${tid}`, { text: "Important architecture detail", author: "Helm", messageId: msgId });
-      const { container } = await dom.mount(<ChatPane threadId={tid} role={role} running send={async () => {}} />);
+      const { container } = await dom.mount(<ChatSurface threadId={tid} role={role} running send={async () => {}} />);
       // ActiveRunBar is docked inside the Composer form rather than floating separately.
       const composerForm = container.querySelector("[data-composer]")!;
       expect(composerForm.querySelector('[data-run-bar="running"]')).toBeTruthy();
@@ -308,7 +308,7 @@ describe("ChatPane shell polish", () => {
       t3Watches: [],
     });
     const html = renderToStaticMarkup(
-      <ChatPane
+      <ChatSurface
         threadId={tid}
         role={role}
         running
@@ -376,7 +376,7 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
     expect(container.querySelector("[data-session-drawer]")).toBeTruthy();
     expect(container.querySelector('[data-resize-handle="vertical"]')).toBeTruthy();
     expect(container.querySelector("[data-live-session-rail]")).toBeTruthy();
-    expect(container.textContent).toContain("Active Helm Runs");
+    expect(container.textContent).toContain("Active chats");
     expect(container.textContent).toContain("Indexing workspace");
   });
 
@@ -402,7 +402,7 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
     renderState({ roles: [role], defaultRoleId: roleId, threads: [main, archived], chatDraft: false, threadId: archived.id });
     const archivedHtml = renderToStaticMarkup(<AgentsView />);
     expect(archivedHtml).toContain('data-readonly-composer-bar="archived"');
-    expect(archivedHtml).toContain("This thread is archived — read only");
+    expect(archivedHtml).toContain("This chat is archived — read only");
     expect(archivedHtml).not.toContain("data-composer=");
     // Header keeps Archived pill without duplicating Fork/Unarchive buttons.
     const header = archivedHtml.match(/<header[^]*?<\/header>/)?.[0] ?? "";

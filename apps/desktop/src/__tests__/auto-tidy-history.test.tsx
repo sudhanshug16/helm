@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  helmAgentTemplate, newId, nowIso,
+  chatPreview, helmAgentTemplate, newId, nowIso,
   type AgentId, type AgentRole, type AgentRun, type SecretRequest, type T3CodeWatch, type Task, type TaskId, type Thread, type ThreadId,
 } from "@helm/protocol";
 import { CHAT_LAST_ACTIVE_KEY, selectChatsToTidy } from "../lib/auto-tidy";
-import { chatLabel } from "../lib/chat-list";
 import { OPEN_CHAT_TABS_KEY } from "../lib/open-chat-tabs";
 import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
@@ -142,11 +141,11 @@ describe("Chat auto-tidy & primary task chat title display", () => {
     const taskId = newId("task") as TaskId;
     const primarySide = makeThread("Build the proposed project", { kind: "side_chat", taskId });
     const task = makeTask("T-551", "ActiveAdmin pickup slot dropdown red highlight", "working", { id: taskId, threadId: primarySide.id });
-    expect(chatLabel(primarySide, undefined, task).title).toBe("T-551: ActiveAdmin pickup slot dropdown red highlight");
+    expect(chatPreview({ thread: primarySide, task }).title).toBe("T-551: ActiveAdmin pickup slot dropdown red highlight");
 
     // A secondary side chat linked to the same task keeps its own title
     const secondary = makeThread("QA checklist", { kind: "side_chat", taskId });
-    expect(chatLabel(secondary, undefined, task).title).toBe("QA checklist");
+    expect(chatPreview({ thread: secondary, task }).title).toBe("QA checklist");
   });
 });
 

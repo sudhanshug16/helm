@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { nowIso, type MessageId, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
-import { groupTranscriptItems, ThreadMessages, ToolCallsGroup, toolCallsSummary } from "../components/ThreadMessages";
+import { groupMessageParts, nowIso, timeline, toolGroupSummary, type MessageId, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { ToolGroup, Transcript } from "../components/chat";
 import { storeHarness } from "./helpers/store";
 
 const threadId = "thr_01TESTTHREAD00000000000000" as ThreadId;
@@ -34,76 +34,67 @@ function message(index: number, overrides: Partial<ThreadMessage> = {}): ThreadM
   };
 }
 
-describe("toolCallsSummary", () => {
-  test("summarizes counts and quiet status suffixes without shouting", () => {
-    expect(toolCallsSummary([call(1)])).toBe("1 tool call");
-    expect(toolCallsSummary([call(1), call(2), call(3)])).toBe("3 tool calls");
-    expect(toolCallsSummary([call(1, { status: "failed" })])).toBe("1 tool call · failed");
-    expect(toolCallsSummary([call(1, { status: "running" })])).toBe("1 tool call · running");
-    expect(toolCallsSummary([call(1, { status: "blocked" })])).toBe("1 tool call · not allowed");
-    expect(toolCallsSummary([
+function makeGroup(calls: ToolCall[]) {
+  const blocks = groupMessageParts("g", calls.map((c) => ({ kind: "tool" as const, call: c })));
+  return (blocks[0] as Extract<(typeof blocks)[number], { kind: "tools" }>).group;
+}
+
+describe("toolGroupSummary", () => {
+  test("summarizes counts and quiet status suffixes in plain English", () => {
+    expect(toolGroupSummary([call(1)])).toBe("1 step");
+    expect(toolGroupSummary([call(1), call(2), call(3)])).toBe("3 steps");
+    expect(toolGroupSummary([call(1, { status: "failed" })])).toBe("1 step · failed");
+    expect(toolGroupSummary([call(1, { status: "running" })])).toBe("1 step · working");
+    expect(toolGroupSummary([call(1, { status: "blocked" })])).toBe("1 step · not allowed");
+    expect(toolGroupSummary([
       call(1, { status: "succeeded" }),
       call(2, { status: "failed" }),
       call(3, { status: "failed" }),
-    ])).toBe("3 tool calls · 2 failed");
-    expect(toolCallsSummary([
+    ])).toBe("3 steps · 2 failed");
+    expect(toolGroupSummary([
       call(1, { status: "running" }),
       call(2, { status: "blocked" }),
       call(3, { status: "failed" }),
-    ])).toBe("3 tool calls · 1 running · 1 not allowed · 1 failed");
+    ])).toBe("3 steps · 1 working · 1 not allowed · 1 failed");
   });
 });
 
-describe("groupTranscriptItems", () => {
-  test("places a message's tool calls BEFORE the message they produced and merges preceding tool-only turns", () => {
+describe("timeline grouping", () => {
+  test("places a message's steps BEFORE the message they produced and merges preceding step-only turns", () => {
     const m1 = message(1, { content: "Audited the repo.", toolCalls: [call(1), call(2)] });
     const m2 = message(2, { content: "", toolCalls: [call(3)] });
     const m3 = message(3, { content: "   ", toolCalls: [call(4), call(5)] });
     const m4 = message(4, { content: "Ready to build.", toolCalls: [call(6)] });
 
-    const grouped = groupTranscriptItems([m1, m2, m3, m4]);
-    expect(grouped).toHaveLength(4);
-    expect(grouped[0]).toEqual({
-      kind: "tools",
-      key: `${m1.id}:tools`,
-      anchorIds: [],
-      calls: [call(1), call(2)],
-      sources: [m1, m1],
-    });
-    expect(grouped[1]).toEqual({ kind: "message", message: m1 });
-    expect(grouped[2]).toEqual({
-      kind: "tools",
-      key: m2.id,
-      anchorIds: [m2.id, m3.id],
-      calls: [call(3), call(4), call(5), call(6)],
-      sources: [m2, m3, m3, m4],
-    });
-    expect(grouped[3]).toEqual({ kind: "message", message: m4 });
+    const grouped = timeline({ threadId, messages: [m1, m2, m3, m4] });
+    expect(grouped.map((r) => r.kind)).toEqual(["tools", "message", "tools", "message"]);
+    expect(grouped[0]?.kind === "tools" ? grouped[0].group.calls : []).toEqual([call(1), call(2)]);
+    expect(grouped[2]?.kind === "tools" ? grouped[2].group.anchorIds : []).toEqual([m2.id, m3.id]);
+    expect(grouped[2]?.kind === "tools" ? grouped[2].group.calls : []).toEqual([call(3), call(4), call(5), call(6)]);
   });
 
-  test("groups standalone tool-only messages between two conversational messages", () => {
+  test("groups standalone step-only messages between two conversational messages", () => {
     const ownerMsg = message(1, { authorType: "owner", authorName: "Owner", content: "Check PR" });
     const toolOnly = message(2, { content: "", toolCalls: [call(1), call(2)] });
     const reply = message(3, { content: "Looks good." });
 
-    const grouped = groupTranscriptItems([ownerMsg, toolOnly, reply]);
+    const grouped = timeline({ threadId, messages: [ownerMsg, toolOnly, reply] });
     expect(grouped.map((entry) => entry.kind)).toEqual(["message", "tools", "message"]);
-    expect(grouped[1]?.kind === "tools" ? grouped[1].calls : []).toHaveLength(2);
+    expect(grouped[1]?.kind === "tools" ? grouped[1].group.calls : []).toHaveLength(2);
   });
 });
 
-describe("ToolCallsGroup", () => {
+describe("ToolGroup", () => {
   test("collapsed by default: quiet borderless inline row with muted human verb summary", () => {
     const calls = [
       call(1, { tool: "acp.read", input: { Path: "/etc/secret" } }),
       call(2, { tool: "acp.execute", input: { title: "MCP Tool helm_task_comment", input: { Arguments: { task_id: "T-512" } } }, status: "failed", error: "denied" }),
     ];
-    const html = renderToStaticMarkup(<ToolCallsGroup calls={calls} between />);
-    expect(html).toContain("2 tool calls · 1 failed");
+    const html = renderToStaticMarkup(<ToolGroup group={makeGroup(calls)} between />);
+    expect(html).toContain("2 steps · 1 failed");
     expect(html).toContain("Read, Commented on task");
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('data-tool-calls-group="2"');
-    // Quiet borderless row (no chunky bordered chip).
     expect(html).not.toContain("rounded-lg border bg-field");
     expect(html).toContain("h-6");
     expect(html).toContain("text-bad");
@@ -113,11 +104,11 @@ describe("ToolCallsGroup", () => {
     expect(html).not.toContain("acp.execute");
   });
 
-  test("expanded: shows human-readable verbs + clean details and opens single-call inspector immediately", () => {
-    const multi = renderToStaticMarkup(<ToolCallsGroup defaultExpanded calls={[
+  test("expanded: shows human-readable verbs + clean details and opens single-step inspector immediately", () => {
+    const multi = renderToStaticMarkup(<ToolGroup defaultExpanded group={makeGroup([
       call(1, { tool: "acp.read", input: { Path: "src/app.ts" } }),
       call(2, { tool: "acp.execute", input: { CommandLine: "bun test" }, status: "failed", error: "permission denied" }),
-    ]} />);
+    ])} />);
     expect(multi).toContain('aria-expanded="true"');
     expect(multi).toContain(">Read</span>");
     expect(multi).toContain("src/app.ts");
@@ -126,16 +117,16 @@ describe("ToolCallsGroup", () => {
     expect(multi).toContain(">failed</span>");
     expect(multi).toContain('data-tool-call="failed"');
 
-    const single = renderToStaticMarkup(<ToolCallsGroup defaultExpanded calls={[
+    const single = renderToStaticMarkup(<ToolGroup defaultExpanded group={makeGroup([
       call(1, { tool: "helm.task.update", input: { title: "Short title" }, output: { ok: true } }),
-    ]} />);
+    ])} />);
     expect(single).toContain(">Updated task</span>");
     expect(single).toContain("Short title");
     expect(single).toContain("Input");
     expect(single).toContain("Output");
   });
 
-  test("ThreadMessages renders grouped tool-call rows BEFORE the reply they produced", () => {
+  test("Transcript renders grouped step rows BEFORE the reply they produced", () => {
     const m1 = message(1, { content: "First reply", toolCalls: [call(1), call(2), call(3)] });
     const m2 = message(2, { content: "Second reply", toolCalls: [] });
     renderState({
@@ -148,8 +139,8 @@ describe("ToolCallsGroup", () => {
       runs: [],
       messageCursors: {},
     });
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
-    const linkPos = html.indexOf("3 tool calls");
+    const html = renderToStaticMarkup(<Transcript threadId={threadId} />);
+    const linkPos = html.indexOf("3 steps");
     const firstPos = html.indexOf("First reply");
     const secondPos = html.indexOf("Second reply");
     expect(linkPos).toBeGreaterThan(-1);

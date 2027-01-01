@@ -45,17 +45,13 @@ import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "
 import { clearActivityHistory, setActivitySharingEnabled, useActivitySharing } from "../lib/activity-sharing";
 import { isBrowserTab } from "../lib/browser-tab-flag";
 import { appDictationHotkey, appDictationSync, appMicrophone, appRecordings, holdAppHotkeys, useHelmApp } from "../lib/helm-app";
-import { getDesktopBridge } from "../lib/desktop-bridge";
 import { classifyDictationIssue } from "../lib/dictation-issues";
 import { getDraft, useDraft } from "../lib/drafts";
 import {
   clearDictationError,
   getDictationState,
-  getLastShortcutRegistration,
-  retryLocalSpool,
   setCachedDictationConfig,
   subscribeDictationState,
-  syncDictationShortcut,
   toggleDictation,
   type DictationLiveState,
 } from "../lib/dictation-recorder";
@@ -74,7 +70,6 @@ import {
 import { age } from "../lib/presentation";
 import { createShortcutRecorder, formatAcceleratorLabel, isSingleModifierShortcut } from "../lib/shortcut-recorder";
 import { errorText, useHelmStore } from "../store/useHelmStore";
-import { syncPointAsk } from "../lib/point-ask";
 import { PointAskSettings } from "./PointAskSettings";
 
 /** macOS-only: a bare modifier tap (toggle) / hold (push-to-talk) via the `helm-modifier-key` helper. */
@@ -404,11 +399,8 @@ export function DictationSettings() {
   const [loading, setLoading] = useState(true);
   /** `config` holds the pod's settings, not the built-in defaults it starts with. */
   const [configLoaded, setConfigLoaded] = useState(false);
-  const [shortcutNotice, setShortcutNotice] = useState<string | undefined>(() => {
-    const last = getLastShortcutRegistration();
-    return last && !last.registered ? last.error : undefined;
-  });
-  const [shortcutNeedsPermission, setShortcutNeedsPermission] = useState(() => getLastShortcutRegistration()?.errorCode === "permission_denied");
+  const [shortcutNotice, setShortcutNotice] = useState<string | undefined>(undefined);
+  const [shortcutNeedsPermission, setShortcutNeedsPermission] = useState(false);
 
 
   // The keys are those of the computer the Helm app listens on.
@@ -443,7 +435,6 @@ export function DictationSettings() {
   const [customModelDraft, setCustomModelDraft, clearCustomModel] = useDraft("settings.dictation.model", config.model ?? "");
   const [baseUrlDraft, setBaseUrlDraft, clearBaseUrl] = useDraft("settings.dictation.baseUrl", config.baseUrl ?? "");
 
-  const desktopDict = getDesktopBridge()?.dictation;
   /** In Ardia: the settings are for the Helm app, which holds the microphone and the hotkey. */
   const remote = isBrowserTab();
   const appReady = useHelmApp((state) => state.state === "ready");
@@ -459,14 +450,9 @@ export function DictationSettings() {
   }, [callSystem]);
 
   const loadSpools = useCallback(async () => {
-    if (remote) { setSpools(await appRecordings.list().catch(() => [])); return; }
-    if (!desktopDict) return;
-    try {
-      setSpools(await desktopDict.listSpools());
-    } catch (e) {
-      notify(`Couldn’t list saved recordings: ${errorText(e)}`);
-    }
-  }, [remote, desktopDict, notify]);
+    if (!remote) return;
+    setSpools(await appRecordings.list().catch(() => []));
+  }, [remote]);
   useWhenLooking(remote && appReady, loadSpools);
 
   const [hotkeyProblem, setHotkeyProblem] = useState<{ text: string; permission: boolean }>();
@@ -544,34 +530,29 @@ export function DictationSettings() {
     setStatus(res.status);
     setCachedDictationConfig(res.config);
     // The Helm app keeps its own copy of these settings, so it hears about every change.
-    if (remote || patch.shortcut !== undefined || patch.enabled !== undefined) {
+    if (remote) {
       let reg;
       try {
-        reg = remote ? await appDictationSync() : await syncDictationShortcut(res.config);
+        reg = await appDictationSync();
       } catch (error) {
         notify(`Saved, but the Helm app has not taken it yet: ${errorText(error)}`);
         return;
       }
       setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(dictationShortcut(res.config, isMac ? "darwin" : "other"), isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
-      if (remote) { setShortcutNotice(undefined); loadHotkeyRef.current(); }
-      void syncPointAsk();
+      setShortcutNotice(undefined);
+      loadHotkeyRef.current();
     }
     if (toast) notify(toast);
   }, [callSystem, notify, isMac, remote]);
 
-  // While a hotkey field is recording, pause the global hotkeys so the combo being pressed can't start a recording.
-  const pauseHotkeys = useCallback((recording: boolean) => {
-    if (recording) void desktopDict?.configureShortcut({ enabled: false, shortcut: "" }).catch(() => {});
-    else if (!remote) void syncDictationShortcut(config);
-  }, [desktopDict, config, remote]);
   const retrySpool = async (id: string) => {
-    if (!remote) { await retryLocalSpool(id); await refresh(); return; }
+    if (!remote) return;
     try { await appRecordings.retry(id); } catch (error) { notify(errorText(error)); }
     await loadSpools();
   };
   const deleteSpool = async (id: string) => {
-    if (!remote) { await desktopDict?.deleteSpool(id); await refresh(); return; }
+    if (!remote) return;
     try { await appRecordings.remove(id); } catch (error) { notify(errorText(error)); }
     await loadSpools();
   };
@@ -732,19 +713,6 @@ export function DictationSettings() {
                 <ShieldCheck size={11} /> {classifiedError.action.label}
               </button>
             )}
-            {live.lastError?.spoolId && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={action.busy}
-                onClick={() => void action.run(async () => {
-                  await retryLocalSpool(live.lastError!.spoolId!);
-                  await refresh();
-                })}
-              >
-                <RefreshCw size={11} /> Retry saved audio
-              </button>
-            )}
             <button type="button" className="icon-btn size-6" aria-label="Dismiss error" onClick={clearDictationError}>
               <X size={13} />
             </button>
@@ -800,7 +768,6 @@ export function DictationSettings() {
               presets={shortcutPresets}
               recordingPrompt={isMac ? "Press any shortcut or tap Right Option (⌥) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
               onCommit={commitShortcut}
-              onRecordingChange={pauseHotkeys}
               onNotice={(notice) => { setShortcutNotice(notice); setShortcutNeedsPermission(false); }}
             >
               {isSingleModifierShortcut(shortcut) && !notice && (

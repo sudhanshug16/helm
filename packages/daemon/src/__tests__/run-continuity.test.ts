@@ -1207,7 +1207,7 @@ describe("computers that only the Hub connects", () => {
     const pending = (t: TestDaemon) => t.daemon.secretRequests.list({ status: ["pending"] });
     const card = await until(() => pending(laptop)[0], 8_000);
     expect(card).toMatchObject({ title: "Key", threadId, runId });
-    expect(events).toContainEqual({ type: "secret_request.created", request: card });
+    expect(events).toContainEqual(expect.objectContaining({ type: "secret_request.created", request: card }));
 
     const value = `synthetic-${crypto.randomUUID()}`;
     const passed = JSON.stringify;

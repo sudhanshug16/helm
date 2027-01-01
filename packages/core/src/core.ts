@@ -163,6 +163,7 @@ const POD_ID_META = "pod_id";
 const QUIET_TIME_SETTING = "quiet_time";
 const SEEDED_META = "seeded_default_roles";
 const ARCHIVED_LANDED_TASK_THREADS_META = "archived_landed_task_threads_v1";
+const MESSAGE_SEARCH_INDEX_META = "message_search_index_v1";
 export { REPLICATION_EVENT_LIMIT };
 const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "connectors", "projects", "skills", "user_habits", "triggers"]);
 const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "chat_uis", "matters"]);
@@ -352,6 +353,39 @@ export class HelmCore {
       this.threads.archiveLandedTaskThreads();
       setLocalMeta(ctx, ARCHIVED_LANDED_TASK_THREADS_META, "1");
     }
+
+    // One-time build of the pod-local mark-free message search index for existing messages,
+    // followed by live projection maintenance on every local or remote message / chat UI op.
+    if (!getLocalMeta(ctx, MESSAGE_SEARCH_INDEX_META)) {
+      this.threads.rebuildSearchIndex();
+      setLocalMeta(ctx, MESSAGE_SEARCH_INDEX_META, "1");
+    }
+    this.oplog.setAfterProjection((table, entityId, doc, deleted) => {
+      if (table === "thread_messages" || table === "task_messages") {
+        if (deleted) {
+          this.threads.deleteFromSearchIndex(entityId);
+          return;
+        }
+        const threadId = typeof doc.thread_id === "string" ? doc.thread_id : "";
+        const createdAt = typeof doc.created_at === "string" ? doc.created_at : "";
+        if (!threadId || !createdAt) return;
+        this.threads.indexMessageRow({
+          id: entityId,
+          thread_id: threadId,
+          author_type: typeof doc.author_type === "string" ? doc.author_type : "owner",
+          author_id: typeof doc.author_id === "string" ? doc.author_id : "",
+          author_name: typeof doc.author_name === "string" ? doc.author_name : "",
+          content: typeof doc.content === "string" ? doc.content : "",
+          attachments_json: typeof doc.attachments_json === "string" ? doc.attachments_json : "[]",
+          tool_calls_json: typeof doc.tool_calls_json === "string" ? doc.tool_calls_json : "[]",
+          order_json: typeof doc.order_json === "string" ? doc.order_json : null,
+          created_at: createdAt,
+        });
+      } else if (table === "chat_uis" && !deleted) {
+        const threadId = typeof doc.thread_id === "string" ? doc.thread_id : "";
+        if (threadId) this.threads.reindexThreadUis(threadId, typeof doc.run_id === "string" ? doc.run_id : null);
+      }
+    });
 
     if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
       if (this.roles.list({ includeDeleted: true }).length === 0 && fresh) {

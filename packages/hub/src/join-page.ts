@@ -15,7 +15,8 @@ function getHelm(system: System): string {
   const all = `<a href="${RELEASES_PAGE}">All downloads</a>`;
   switch (system) {
     case "mac": return `${button("download/mac", "Download for Mac")}<p class="small">For Macs with an Apple chip and macOS 15 or newer. ${all}</p>`;
-    case "linux": return `${button("download/linux", "Download for Linux")}<p class="small"><a href="download/deb">Debian and Ubuntu package</a> · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
+    case "linux": return `${button("download/linux", "Download for Linux")}<p class="small"><a href="download/deb">Debian and Ubuntu package</a> (installs GTK4 &amp; layer-shell automatically) · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
+    case "linux-arm64": return `${button("download/linux-arm64", "Download for Linux (ARM64)")}<p class="small"><a href="download/deb-arm64">Debian and Ubuntu package</a> (installs GTK4 &amp; layer-shell automatically) · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
     case "android": return `${button("download/android", "Download for Android")}<p class="small">Android asks once if this browser may install apps.</p>`;
     case "iphone": return `<p>There is no Helm download for iPhone and iPad yet. Open this link on your computer instead.</p>`;
     default: return `<p>There is no Helm app for ${system === "windows" ? "Windows" : "this system"} yet, only its command line. ${all}</p>${copy("cli")}`;

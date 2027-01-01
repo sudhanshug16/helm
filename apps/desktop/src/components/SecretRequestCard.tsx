@@ -9,8 +9,8 @@ import { cx, openInHelm, Pill, Spinner, useAction } from "./ui";
 /** Plain-English reassurance shown under every secure-input card. */
 export function secretDeliveryCaption(delivery: SecretRequest["delivery"]): string {
   return delivery === "file"
-    ? "Written to a private 0600 temp file on this pod — never sent to the model or written to chat."
-    : "Saved directly to this pod's local secret store as a reference — never sent to the model or written to chat.";
+    ? "Written to a private 0600 temp file on this computer — never sent to the model or written to chat."
+    : "Saved directly to this computer's local secret store as a reference — never sent to the model or written to chat.";
 }
 
 const isRequired = (field: SecretRequestField) => field.required !== false;
@@ -118,7 +118,7 @@ export function SecretRequestCard({ request, compact = false, showThreadLink = f
         {request.url && <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void openInHelm(request.url!).catch((error) => useHelmStore.getState().notify(errorText(error)))}>
           Open setup page <ArrowUpRight size={12} /></button>}
         {showThreadLink && request.threadId && <button type="button" className="btn btn-ghost h-7 px-2 text-xs" onClick={() => openThread(request.threadId!)}>
-          <MessageSquare size={12} /> Open thread</button>}
+          <MessageSquare size={12} /> Open chat</button>}
       </div>}
       <div className="flex flex-col gap-3">
         {request.fields.map((field) => <SecretField key={field.name} id={secretFieldId(request.id, field.name)} field={field} value={values[field.name] ?? ""} disabled={action.busy}

@@ -31,9 +31,9 @@ export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "secretReq
     .map((task) => task.id).sort().join(" ");
 }
 
-/** Calm "Running" marker shared by board cards and list rows. */
+/** Calm "Working" marker shared by board cards and list rows. */
 function RunningBadge() {
-  return <span className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Running</span>;
+  return <span className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</span>;
 }
 
 /**

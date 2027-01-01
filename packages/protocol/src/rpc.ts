@@ -1184,6 +1184,61 @@ export const DaemonSystemMethods = {
     z.object({ items: z.array(ChatUi) }),
     "Fetch immutable inline UI snapshots for a chat or by UI id (resolving >64 KB payloads from the attachment store).",
   ),
+  "chats.uiAction": method(
+    z.object({
+      uiId: ChatUiId,
+      action: z.string().trim().min(1).max(128),
+      arguments: z.record(z.string(), z.unknown()).default({}),
+      /** Set only by Helm's parent confirmation dialog after the person clicks Confirm. */
+      confirmed: z.boolean().default(false),
+    }),
+    z.discriminatedUnion("status", [
+      z.object({
+        status: z.literal("confirm_required"),
+        summary: z.object({
+          action: z.string(),
+          server: z.string(),
+          tool: z.string(),
+          toolTitle: z.string().optional(),
+          description: z.string().optional(),
+          arguments: z.record(z.string(), z.unknown()),
+          readOnly: z.literal(false),
+        }),
+      }),
+      z.object({
+        status: z.literal("ok"),
+        result: z.unknown(),
+      }),
+    ]),
+    "Invoke an action declared on an inline chat UI (or an MCP App's app-visible tool). Always checks chat permissions and returns confirm_required with Helm's own summary for non-read-only actions until confirmed.",
+  ),
+  "apps.keep": method(
+    z.object({
+      uiId: ChatUiId,
+      name: z.string().trim().min(1).max(120).optional(),
+    }),
+    z.object({
+      status: z.enum(["created", "unavailable"]),
+      message: z.string(),
+      appId: AppIdSchema.optional(),
+    }),
+    "Keep an inline chat UI snapshot as a reusable Helm app (stubbed with a plain message until the new Apps workspace lands).",
+  ),
+  "chats.export": method(
+    z.object({
+      threadId: ThreadId,
+      /** Include collapsed step summaries (default false for clean human Markdown). */
+      includeTools: z.boolean().default(false),
+      /** Redact detected credentials (default true). */
+      redact: z.boolean().default(true),
+    }),
+    z.object({
+      threadId: ThreadId,
+      title: z.string(),
+      markdown: z.string(),
+    }),
+    "Export a chat conversation as clean Markdown (ordered text, citations, attachments, and inline UI fallbacks; no raw XML).",
+  ),
   "activity.record": method(
     ActivityRecordInput,
     z.object({ ok: z.literal(true), recorded: z.number().int().nonnegative() }),
@@ -1311,6 +1366,7 @@ export const RpcMethods = {
       projectId: ProjectId.optional(),
       status: ThreadStatus.optional(),
       includeQuestions: z.boolean().optional(),
+      includeNotices: z.boolean().optional(),
     }),
     pageOut(Thread),
     "List threads.",
@@ -1713,7 +1769,12 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("trigger.updated"), triggerId: TriggerId }),
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
-  z.object({ type: z.literal("run.finished"), run: AgentRun }),
+  z.object({
+    type: z.literal("run.finished"),
+    run: AgentRun,
+    /** Finished notification text from helmd (`Reply ready · …`, `Agent run failed: …`, `Missed: …`). */
+    noticeText: z.string().optional(),
+  }),
   /**
    * Runs this pod holds still until the Hub says whether they are still its own. Always the whole list; empty: none. Also sent to every new subscriber while there are any.
    */

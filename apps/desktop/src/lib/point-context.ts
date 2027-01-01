@@ -1,3 +1,4 @@
+import { dictationShortcut } from "@helm/protocol";
 import { create } from "zustand";
 
 /**
@@ -5,9 +6,12 @@ import { create } from "zustand";
  * carries it to the agent. The question stays first; the block follows with the source app,
  * the element's role + text, surrounding context and a screenshot path. `ThreadMessages`
  * folds the block into a "Pointed at …" / "Viewing …" chip, like `<helm_view_context>`.
- *
- * Shared by the Electron main process (`electron/screen-point.ts`) and the renderer.
  */
+
+/** The Dictate & Paste hotkey, which Ask Helm must not reuse. */
+export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: string } | undefined, platform: string): Array<{ label: string; shortcut: string }> {
+  return dictation?.enabled ? [{ label: "Dictate & Paste", shortcut: dictationShortcut(dictation, platform) }] : [];
+}
 
 export interface PointRect { x: number; y: number; width: number; height: number }
 
@@ -239,29 +243,6 @@ export function formatPointMessage({ question, target, screenshot }: FormatPoint
   else if (target.kind === "screen") lines.push(screenshot ? "(No text captured for this screen; see the attached screenshot.)" : "(No text or screenshot captured for this screen.)");
   const block = lines.map(sanitizeBlockText).join("\n");
   return `${text}\n\n${POINT_CONTEXT_OPEN}\n${block}\n${POINT_CONTEXT_CLOSE}`;
-}
-
-export interface ParsedPointContext {
-  body: string;
-  /** Lines inside the block (undefined when the message has none). */
-  context?: string[];
-  /** One-line summary for the chip: `Slack · "Launch review"`. */
-  summary?: string;
-  /** The block describes the whole screen the owner was on, not something they picked. */
-  viewing?: true;
-}
-
-const BLOCK = /\n*<helm_point_context>\n([\s\S]*?)\n<\/helm_point_context>\s*$/;
-
-/** Inverse of {@link formatPointMessage}: split the trailing point block from the question. */
-export function parsePointContext(content: string): ParsedPointContext {
-  const match = BLOCK.exec(content);
-  if (!match) return { body: content };
-  const context = match[1]!.split("\n").map((line) => line.trimEnd()).filter(Boolean);
-  const head = context.find((line) => line.startsWith(POINTED_AT) || line.startsWith(VIEWING));
-  const viewing = head?.startsWith(VIEWING);
-  const summary = head?.slice((viewing ? VIEWING : POINTED_AT).length).trim();
-  return { body: content.slice(0, match.index).trimEnd(), context, summary: summary || undefined, ...(viewing && { viewing }) };
 }
 
 /* ------------------------- hotkey settings (local) ------------------------ */

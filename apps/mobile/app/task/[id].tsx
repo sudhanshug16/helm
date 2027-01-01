@@ -6,7 +6,7 @@ import {
   PendingId, runOnOf, TASK_STATUS_TRANSITIONS, type AgentRole, type Breadcrumb, type BreadcrumbKind, type Project, type ProjectId, type RpcInput, type RunOn, type Task,
   type TaskId, type TaskPriority, type TaskStatus, type Thread, type ThreadId,
 } from "@helm/protocol";
-import { MarkdownText, safeLinkUrl } from "../../src/components/MarkdownText";
+import { MarkdownText, safeLinkUrl, ThreadConversation } from "../../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, ModalSheet, SectionHeader, SegmentedControl, StatusDot, useUi,
 } from "../../src/components/ui";
@@ -15,7 +15,6 @@ import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
 import { CiBadge, PRIORITY_TONE, ProjectPill, TASK_STATUS_LABEL, TaskStatusPill } from "../../src/components/TaskPrimitives";
 import { RunOnSheet } from "../../src/components/ComposerSheets";
-import { ThreadConversation } from "../../src/components/ThreadConversation";
 
 const PRIORITIES: TaskPriority[] = ["urgent", "high", "normal", "low"];
 
@@ -347,7 +346,7 @@ export default function TaskDetail() {
               <View style={[s.panel, { alignItems: "flex-start" }]}>
                 <Text style={s.subheading}>No task thread yet</Text>
                 <Text style={s.muted}>Start a thread to talk with the agent about this task, or dispatch it to have an agent pick it up.</Text>
-                <Button label="Start task thread" tone="primary" loading={busy === "thread"} disabled={!live || Boolean(busy)} onPress={() => void startThread()} />
+                <Button label="Start task chat" tone="primary" loading={busy === "thread"} disabled={!live || Boolean(busy)} onPress={() => void startThread()} />
               </View>
             </ScrollView>
           ) : (

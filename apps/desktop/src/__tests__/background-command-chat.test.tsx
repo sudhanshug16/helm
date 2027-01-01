@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { act } from "react";
-import { ChatPane } from "../components/ChatPane";
+import { ChatSurface } from "../components/chat";
 import { useHelmStore } from "../store/useHelmStore";
 import { sendChatMessage } from "../views/AgentsView";
 import { button, field, installDom, press, type, type TestDom } from "./helpers/dom";
@@ -33,7 +33,7 @@ afterAll(() => dom.restore());
 function Chat({ threadId }: { threadId: ThreadId }) {
   const call = useHelmStore((state) => state.call);
   const running = useHelmStore((state) => state.runs.some((run) => run.threadId === threadId && !isTerminalRunStatus(run.status)));
-  return <ChatPane threadId={threadId} composerKey={threadId} running={running} send={(content, opts) => sendChatMessage(call, threadId, content, opts)} />;
+  return <ChatSurface threadId={threadId} composerKey={threadId} running={running} send={(content, opts) => sendChatMessage(call, threadId, content, opts)} />;
 }
 
 /** A chat in which the download runs, with an agent that takes messages during its turn (`prompt`, as Antigravity does) or none. */
@@ -83,7 +83,7 @@ test("the question is answered below it while the download goes on; Stop ends it
   expect(container.querySelector("[data-stopped-note]")).toBeNull();
   expect(container.querySelector("[data-message-waits]")).toBeNull();
 
-  await click(button(container, "Stop this run"));
+  await click(button(container, "Stop"));
   await eventually(() => container.querySelector("[data-stopped-note]"));
   await isOver();
   expect(parts()).toBeLessThan(600);

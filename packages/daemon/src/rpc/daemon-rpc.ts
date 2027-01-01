@@ -1,11 +1,11 @@
 import { dispatchRpc, HelmError } from "@helm/core";
-import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
+import { chatPreview, DaemonSystemMethods, exportChatMarkdown, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
-import { resolveChatUiPayload } from "../agents/chat-ui-tools";
+import { executeChatUiAction, resolveChatUiPayload } from "../agents/chat-ui-tools";
 import { keepChatUiAsApp } from "../agents/app-tools";
 import { dispatchTask } from "../triggers/board";
 import { TriggerMethods } from "../triggers/rpc";
@@ -252,6 +252,32 @@ export const DaemonMethods = {
         : [];
     const items = p.includePayloads ? raw.map((ui) => resolveChatUiPayload(ui, d.attachments)) : raw;
     return { items };
+  }),
+  "chats.uiAction": system(DaemonSystemMethods["chats.uiAction"], (p, d) =>
+    executeChatUiAction(p, {
+      core: d.core,
+      attachments: d.attachments,
+      tools: d.tools,
+      mcpClients: d.mcpClients,
+    }),
+  ),
+  "apps.keep": system(DaemonSystemMethods["apps.keep"], (p, d) => {
+    const ui = d.core.chatUis.get(p.uiId);
+    if (!ui) throw new Error(`Unknown UI view "${p.uiId}".`);
+    return {
+      status: "unavailable" as const,
+      message: "Keeping chat views as apps is coming soon with the new Apps workspace.",
+    };
+  }),
+  "chats.export": system(DaemonSystemMethods["chats.export"], (p, d) => {
+    const thread = d.core.getThread(p.threadId);
+    if (!thread || thread.kind === "system_internal") throw new HelmError("not_found", `thread not found: ${p.threadId}`);
+    const task = thread.taskId ? d.core.tasks.get(thread.taskId) : undefined;
+    const messages = d.core.threads.transcript(thread.id);
+    const uis = d.core.chatUis.listByThread(thread.id);
+    const title = chatPreview({ thread, ...(task && { task }), messages, uis }).title;
+    const markdown = exportChatMarkdown({ title, messages, uis, includeTools: p.includeTools, redact: p.redact });
+    return { threadId: thread.id, title, markdown };
   }),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {

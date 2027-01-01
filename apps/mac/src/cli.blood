@@ -15,9 +15,14 @@ pub struct Places {
 priv fn places(c: helm.Config) -> Places needs { std.sys.Fs } {
     let binary = "${c.resources}/bin/helmd"
     let real = c.bundle == helm.RELEASED
+    let ephemeral = if std.os.target() is .Linux {
+        binary.contains("/tmp/.mount_") || !helm.engine.env_value(c.env, "APPIMAGE").is_empty()
+    } else {
+        binary.contains("/AppTranslocation/")
+    }
     Places {
-        // macOS runs a downloaded app that was never moved from a place that is gone the next time.
-        binary: if is_file(binary) && !binary.contains("/AppTranslocation/") { binary } else { "" }
+        // macOS runs a downloaded app from AppTranslocation; Linux AppImages mount under /tmp/.mount_*.
+        binary: if is_file(binary) && !ephemeral { binary } else { "" }
         system: if real { "/usr/local/bin".clone() } else { "${c.own}/system-bin" }
         user: if real { "${c.home}/.local/bin" } else { "${c.own}/user-bin" }
         asks: real
@@ -70,7 +75,9 @@ pub fn status(p: Places) -> Status needs { std.sys.Fs } {
         linked_paths: linked, binary_path: p.binary.clone(), in_system_path: at_system == ours
         conflict_path: if at_system == .Foreign { system.clone() } else if at_user == .Foreign { user.clone() } else { "" }
     }
-    s.detail = if !s.supported { "Move Helm to Applications to use the helm command." }
+    s.detail = if !s.supported {
+            if std.os.target() is .Linux { "Install the .deb package to link the helm command from this app." } else { "Move Helm to Applications to use the helm command." }
+        }
         else if s.in_system_path { "Linked at $system." }
         else if at_system == .Foreign && at_user == .Same { "Linked at $user. Left existing $system untouched (another program owns it)." }
         else if at_system == .Foreign { "Another program already owns $system (for example Kubernetes Helm)." }
@@ -117,8 +124,16 @@ priv fn install(p: Places) -> Status needs { std.sys.Fs, std.sys.Process } {
     let s = status(p)
     if !p.asks || !s.supported || s.in_system_path || look("${p.system}/helm", p.binary) == .Foreign { return s }
     let helmd = look("${p.system}/helmd", p.binary)
-    let c = std.sys.command("/usr/bin/osascript")
-    for a in ["-e", script(p, helmd == .Missing || helmd == .Helm)] { c.args.push(a.clone()) }
+    let c = if std.os.target() is .Linux {
+        let cmd = std.sys.command("/usr/bin/pkexec")
+        let sh = "mkdir -p ${word(p.system)} && ln -sfn ${word(p.binary)} ${word("${p.system}/helm")}${if helmd == .Missing || helmd == .Helm { " && ln -sfn ${word(p.binary)} ${word("${p.system}/helmd")}" } else { "" }}"
+        for a in ["/bin/sh", "-c", sh] { cmd.args.push(a.clone()) }
+        cmd
+    } else {
+        let cmd = std.sys.command("/usr/bin/osascript")
+        for a in ["-e", script(p, helmd == .Missing || helmd == .Helm)] { cmd.args.push(a.clone()) }
+        cmd
+    }
     std.sys.timeout(mut c, 120_000_000_000)
     let wrong = match try std.sys.Process.run_status(c) {
         .Ok(out) => if out.status == .Code(0) { "" } else if out.stderr.trim().is_empty() { "Authorization failed" } else { out.stderr.trim().clone() }

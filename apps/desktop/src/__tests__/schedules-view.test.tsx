@@ -9,7 +9,7 @@ import {
 } from "../views/SchedulesView";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
-import { ThreadMessages } from "../components/ThreadMessages";
+import { Transcript } from "../components/chat";
 import { triggersApi, type CallSystemFn } from "../lib/helm-client";
 import { postMessage } from "../lib/post-message";
 import { formatScheduleTime } from "../lib/presentation";
@@ -303,7 +303,7 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
         return { threadId: thread.id, runId: newId("run") };
       }) as unknown as CallSystemFn,
     });
-    const { container } = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    const { container } = await dom.mount(<Transcript threadId={thread.id} />);
     expect(container.querySelector("[data-missed-run]")).not.toBeNull();
     expect(container.textContent).toContain("Turn missed");
     expect(container.textContent).toContain("Missed 2 times since Thu 31 December, 9:30: no computer was there.");
@@ -316,7 +316,7 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
       startedAt: undefined, finishedAt: "2027-01-03T09:30:00.000Z", summary: "Called off", error: undefined,
     });
     show({ threads: [thread], messages: { [thread.id]: [] }, runs: [calledOff] });
-    const clean = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    const clean = await dom.mount(<Transcript threadId={thread.id} />);
     expect(clean.container.querySelector("[data-missed-run]")).toBeNull();
   });
 });

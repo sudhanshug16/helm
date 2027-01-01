@@ -11,6 +11,7 @@ import {
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
 import { shortClockTime, timeAgo } from "../../src/components/apps/types";
+import { runStatusLabel } from "../../src/components/chat";
 import { errorText, useHelm, usePodNames, usePolled } from "../../src/lib/helm";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
@@ -56,32 +57,23 @@ function isPastSchedule(item: TriggerView): boolean {
 function scheduleLastSummary(item: TriggerView): { label: string; tone: Tone; detail?: string } | undefined {
   const run = item.lastRun;
   if (!run) return undefined;
+  const label = runStatusLabel(run);
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return item.waits ? undefined : { label: "Waits for a computer that can do this", tone: "gold" };
+    return item.waits ? undefined : { label, tone: "gold" };
   }
   switch (run.status) {
-    case "completed":
-      return { label: `Done · ${timeAgo(run.finishedAt ?? run.startedAt)}`, tone: "green" };
-    case "failed":
-      return { label: "Failed", tone: "red", detail: run.error?.trim() };
+    case "completed": return { label: `${label} · ${timeAgo(run.finishedAt ?? run.startedAt)}`, tone: "green" };
+    case "failed": return { label, tone: "red", detail: run.error?.trim() };
     case "skipped": {
       const err = run.error?.trim();
-      if (err) return /^missed\b/i.test(err) ? { label: err, tone: "gold" } : { label: "Missed", tone: "gold", detail: err };
+      if (err) return /^missed\b/i.test(err) ? { label: err, tone: "gold" } : { label, tone: "gold", detail: err };
       const summary = run.summary?.trim();
-      return {
-        label: "Called off",
-        tone: "neutral",
-        detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined,
-      };
+      return { label, tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
     }
-    case "cancelled":
-      return { label: "Stopped", tone: "neutral" };
-    case "running":
-      return { label: "Running", tone: "accent" };
-    case "waiting_input":
-      return { label: "Needs input", tone: "gold" };
-    case "queued":
-      return { label: "Queued", tone: "neutral" };
+    case "cancelled": return { label, tone: "neutral" };
+    case "running": return { label, tone: "accent" };
+    case "waiting_input": return { label, tone: "gold" };
+    case "queued": return { label, tone: "neutral" };
   }
 }
 

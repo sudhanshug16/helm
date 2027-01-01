@@ -1,5 +1,6 @@
 import { HelmError } from "@helm/core";
 import {
+  chatPreview,
   formatChatDebugMarkdown,
   formatChatDebugUri,
   parseChatDebugUri,
@@ -66,9 +67,13 @@ function toolCallOf(c: ToolCall): ChatDebugToolCall {
     id: c.id,
     tool: c.tool,
     status: c.status,
+    ...(c.label ? { label: c.label } : {}),
+    ...(c.inputLine ? { inputLine: c.inputLine } : {}),
     ...(c.input !== undefined ? { input: c.input } : {}),
     ...(c.output !== undefined ? { output: c.output } : {}),
     ...(c.error ? { error: c.error } : {}),
+    ...(c.exitCode !== undefined ? { exitCode: c.exitCode } : {}),
+    ...(c.background !== undefined ? { background: c.background } : {}),
     ...(c.startedAt ? { startedAt: c.startedAt } : {}),
     ...(c.finishedAt ? { finishedAt: c.finishedAt } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
@@ -154,9 +159,11 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
   const role = d.core.getRole(thread.roleId);
   const notes: string[] = [];
   let taskKey: string | undefined;
+  let task: ReturnType<HelmDaemon["core"]["getTask"]>["task"] | undefined;
   if (thread.taskId) {
     try {
-      taskKey = d.core.getTask(thread.taskId).task.key;
+      task = d.core.getTask(thread.taskId).task;
+      taskKey = task.key;
     } catch {
       notes.push(`Task ${thread.taskId} no longer exists.`);
     }
@@ -172,6 +179,7 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
   const runPodById = new Map<string, string>(runs.map((r) => [r.id, r.podId]));
 
   const transcript = d.core.threads.transcript(thread.id);
+  const threadUis = d.core.chatUis.listByThread(thread.id);
   if (transcript.length > CHAT_DEBUG_MAX_MESSAGES) notes.push(`Transcript truncated: showing the newest ${CHAT_DEBUG_MAX_MESSAGES} of ${transcript.length} messages.`);
   const messages: ChatDebugMessage[] = transcript.slice(-CHAT_DEBUG_MAX_MESSAGES).map((m) => {
     const podId = m.podId ?? (m.runId ? (runPodById.get(m.runId) ?? d.core.runs.get(m.runId)?.podId) : undefined);
@@ -186,8 +194,25 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
       ...(podId ? { podId } : {}),
       ...(podName ? { podName } : {}),
       toolCalls: m.toolCalls.map(toolCallOf),
+      ...(m.order?.length ? { order: m.order } : {}),
+      attachments: m.attachments.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        name: a.name,
+        ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+        ...(a.sizeBytes !== undefined ? { sizeBytes: a.sizeBytes } : {}),
+      })),
     };
   });
+  const uis = threadUis.map((u) => ({
+    id: u.id,
+    ...(u.runId ? { runId: u.runId } : {}),
+    ...(u.toolCallId ? { toolCallId: u.toolCallId } : {}),
+    title: u.title,
+    fallback: u.fallback,
+    kind: u.kind,
+    createdAt: u.createdAt,
+  }));
 
   const live = d.runtime.liveRunSnapshot(thread.id);
   const activeRun: ChatDebugSnapshot["activeRun"] = live && {
@@ -195,6 +220,7 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
     elapsedMs: Math.max(0, Date.now() - Date.parse(live.run.startedAt ?? new Date().toISOString())),
     text: live.text,
     toolCalls: live.toolCalls.map(toolCallOf),
+    ...(live.order?.length ? { order: live.order } : {}),
     ...(live.summary ? { summary: live.summary } : {}),
     harness: live.harness,
     ...(live.session ? { session: live.session } : {}),
@@ -207,8 +233,9 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
 
   const logs = matchingLogLines(d.diag.tail(LOG_SCAN_LINES), [thread.id, ...runIds, ...(thread.taskId ? [thread.taskId] : [])]);
 
+  const previewTitle = chatPreview({ thread, ...(task && { task }), messages: transcript, uis: threadUis }).title;
   return {
-    ...base(d, target, thread.title || (role ? `${role.name} · ${thread.kind === "role_main" ? "main thread" : thread.kind.replace("_", " ")}` : "Agent thread")),
+    ...base(d, target, previewTitle || (role ? `${role.name} · ${thread.kind === "role_main" ? "main thread" : thread.kind.replace("_", " ")}` : "Agent thread")),
     model: modelOf(d, role, live?.harness),
     thread: {
       id: thread.id,
@@ -223,6 +250,7 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
     ...(activeRun ? { activeRun } : {}),
     runs: runs.map((r) => runOf(d, r)),
     messages,
+    uis,
     secretRequests,
     logs,
     notes,
@@ -242,7 +270,7 @@ function studioSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
   for (const t of turns) {
     const anchor = t.anchor.kind === "component" ? `components ${studioAttachedIds(t.anchor).join(", ")}`
       : t.anchor.kind === "page" ? `page ${t.anchor.pageId}` : "whole app";
-    messages.push({ id: `${t.id}:ask`, at: t.createdAt, authorType: "owner", authorName: "Owner", content: `${t.prompt}\n\n_(anchor: ${anchor}; base revision r${t.baseRevision})_`, toolCalls: [] });
+    messages.push({ id: `${t.id}:ask`, at: t.createdAt, authorType: "owner", authorName: "Owner", content: `${t.prompt}\n\n_(anchor: ${anchor}; base revision r${t.baseRevision})_`, toolCalls: [], attachments: [] });
     messages.push({
       id: t.id,
       at: t.updatedAt,
@@ -252,6 +280,7 @@ function studioSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
       status: t.status,
       ...(t.error ? { error: t.error } : {}),
       toolCalls: [],
+      attachments: [],
     });
   }
   const live = d.studio.live.get(target.appId, target.turnId);
@@ -275,6 +304,7 @@ function studioSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
     },
     runs: [],
     messages,
+    uis: [],
     secretRequests: [],
     logs,
     notes,

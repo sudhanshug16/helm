@@ -692,7 +692,7 @@ export function ThreadLinksBar({
             className="fixed z-50 flex w-[min(340px,calc(100vw-24px))] max-h-[calc(100vh-24px)] flex-col gap-3 overflow-y-auto rounded-xl border border-line-2 bg-raised p-3 text-fg shadow-pop animate-pop-in"
           >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-fg">Attach to thread</span>
+            <span className="text-xs font-semibold text-fg">Attach to chat</span>
             <Segmented
               label="Attach link type"
               size="sm"

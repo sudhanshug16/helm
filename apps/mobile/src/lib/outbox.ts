@@ -1,4 +1,4 @@
-import { newId, type Attachment, type MessageId, type PodId, type RunOn, type ThreadId } from "@helm/protocol";
+import { newId, type Attachment, type MessageDelivery, type MessageId, type PodId, type RunOn, type ThreadId } from "@helm/protocol";
 import type { ChatStore } from "./chat-store";
 import { localTimezone, PodRpcError, type PodClient } from "./pod-client";
 
@@ -26,6 +26,8 @@ export interface OutboxEntry {
   pinnedPodId?: PodId | null;
   /** Computer choice with `only` on (waits for it) or off (tries it first); `null` clears to Auto. */
   runOn?: RunOn | null;
+  /** How to deliver while a turn is active: `"steer"` (send now) or `"followup"` (wait until turn ends). */
+  delivery?: MessageDelivery;
   createdAt: string;
   state: "waiting" | "sending" | "failed";
   /** Where the last attempt went, while it is unknown whether that pod got it. */
@@ -80,11 +82,12 @@ export class ChatOutbox {
     this.off = undefined;
   }
 
-  send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; pinnedPodId?: PodId | null; runOn?: RunOn | null }): OutboxEntry {
+  send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; pinnedPodId?: PodId | null; runOn?: RunOn | null; delivery?: MessageDelivery }): OutboxEntry {
     const entry: OutboxEntry = {
       id: newId("message"), threadId: draft.threadId, content: draft.content, files: (draft.files ?? []).map((file) => this.files.keep(file)),
       ...(draft.pinnedPodId !== undefined && { pinnedPodId: draft.pinnedPodId }),
       ...(draft.runOn !== undefined && { runOn: draft.runOn }),
+      ...(draft.delivery !== undefined && { delivery: draft.delivery }),
       createdAt: new Date().toISOString(), state: "waiting",
     };
     this.store.putOutbox(entry);
@@ -195,7 +198,9 @@ export class ChatOutbox {
       this.patch(id, { triedPodUrl: url });
       const timezone = localTimezone();
       this.sent(entry, await this.pod.sendMessage({
-        threadId, messageId: id, content, attachments, wake: true, from: "phone", ...(timezone && { timezone }),
+        threadId, messageId: id, content, attachments, wake: true, from: "phone",
+        ...(entry.delivery && { delivery: entry.delivery }),
+        ...(timezone && { timezone }),
       }));
       return true;
     } catch (error) {

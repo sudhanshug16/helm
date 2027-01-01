@@ -1,4 +1,4 @@
-/** Copies the built interface for helmd to serve at `/app/`: it cannot read the one packed inside the app (electron-builder.yml). */
+/** Copies the built interface into `resources/web` for the Blood desktop app and its bundled helmd to serve at `/app/`. */
 import { cpSync, rmSync } from "node:fs";
 import { join } from "node:path";
 

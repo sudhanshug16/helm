@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, type ReactNode } from "react";
 import type { T3CodeWatch } from "@helm/protocol";
-import { ChatPane } from "../components/ChatPane";
+import { ChatSurface } from "../components/chat";
 import { T3ThreadList } from "../components/T3Status";
 import { chatPaneForTyping } from "../lib/chat-focus";
 import { useDeveloperMode } from "../lib/dev-mode";
@@ -27,7 +27,7 @@ async function key(target: Element, name: string, mods: KeyboardEventInit = {}) 
   return event;
 }
 const pane = (label: string, extra: { archived?: boolean; body?: ReactNode; emptyState?: ReactNode } = {}) =>
-  <ChatPane placeholder={label} composerKey={label} send={async () => {}} {...extra} />;
+  <ChatSurface placeholder={label} composerKey={label} send={async () => {}} {...extra} />;
 const focused = () => document.activeElement;
 const blur = () => (document.activeElement as HTMLElement | null)?.blur();
 
@@ -52,11 +52,11 @@ describe("chat click-to-focus", () => {
   });
 
   test("clicking empty space inside the composer focuses the textarea, while clicking pinned running banners does not", async () => {
-    const tid = "thr_01FOCUSCOMPOSER000000000" as Parameters<typeof ChatPane>[0]["threadId"];
+    const tid = "thr_01FOCUSCOMPOSER000000000" as Parameters<typeof ChatSurface>[0]["threadId"];
     useHelmStore.setState({
       runs: [{ id: "run_focus", threadId: tid!, status: "running", summary: "Working…", startedAt: new Date().toISOString() } as never],
     });
-    const { container } = await dom.mount(<ChatPane threadId={tid} placeholder="Msg" composerKey="focus-test" send={async () => {}} />);
+    const { container } = await dom.mount(<ChatSurface threadId={tid} placeholder="Msg" composerKey="focus-test" send={async () => {}} />);
     const composer = field(container, "Msg") as HTMLTextAreaElement;
     await type(composer, "draft text");
     composer.setSelectionRange(2, 2);

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
-import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type Attachment, type Project, type ThreadSearchHit, type AgentRole, type RunOn, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId } from "@helm/protocol";
+import {
+  chatPreview, draftChatTitle, earliestOwnerMessage, isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, searchSnippet,
+  type Attachment, type Project, type ThreadSearchHit, type AgentRole, type RunOn, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId,
+} from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
 import { BrowseChat } from "../components/BrowseChat";
-import { ChatPane, composerDraftKey } from "../components/ChatPane";
+import { ChatSurface, ChatWelcome, composerDraftKey, useThreadRead, type StarterPrompt } from "../components/chat";
 import { countLiveSessionItems, LiveSessionRail } from "../components/LiveSessionRail";
 import { mattersForProject, ProjectContextPanel, useProjectMatters } from "../components/ProjectContextPanel";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
@@ -14,13 +17,12 @@ import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { TaskLinkPicker } from "../components/TaskLinkPicker";
 import { TaskStatusMenu } from "../components/TaskStatusMenu";
 import { ThreadLinksBar } from "../components/ThreadLinksBar";
-import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
 import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { T3StatusPill } from "../components/T3Status";
 import { WaitingPill } from "../components/WaitingPill";
 import { isWaiting, threadWaiting } from "../lib/attention";
 import {
-  bulkSummary, chatLabel, draftChatTitle, earliestOwnerMessage, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
+  bulkSummary, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection, type ChatListFilter, type ChatSelection,
 } from "../lib/chat-list";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
@@ -51,7 +53,6 @@ import { applyEvent, defaultRoleOf, markThreadRead, upsert, useHelmStore } from 
 export {
   autoTaskPanelPlacement,
   canDockTaskPanelRight,
-  chatLabel,
   readTaskPanelDock,
   resolveTaskPanelPlacement,
   saveTaskPanelDock,
@@ -254,7 +255,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   const isPrimaryTaskChat = Boolean(linkedTask && thread && (thread.kind === "task_thread" || linkedTask.threadId === thread.id));
   const rawTitle = draft ? "New chat" : project ? project.name : isMain || !thread ? "Chat"
     : isPrimaryTaskChat && linkedTask ? linkedTask.title
-    : chatLabel(thread, firstMessage, linkedTask).title;
+    : chatPreview({ thread, firstOwnerMessage: firstMessage, task: linkedTask }).title;
   const title = taskId && linkedTask && rawTitle.startsWith(`${linkedTask.key}: `)
     ? rawTitle.slice(linkedTask.key.length + 2)
     : rawTitle;
@@ -295,7 +296,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       linkedThread={thread}
     />
   ) : null;
-  const chatBody = role || draft ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
+  const chatBody = role || draft ? <ChatSurface size="full" threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
     autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
     docked={taskDockedTop || showProjectPanel}
     hideRoutineTools={activityFilter === "clean"}
@@ -303,7 +304,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     belowWelcome={draft ? <BrowseChat draftKey={composerDraftKey(undefined, "draft")!} /> : undefined}
     readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
       onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
-    placeholder={archived ? "This thread is archived" : project ? `Message ${project.name}…` : "Message Helm…"}
+    placeholder={archived ? "This chat is archived" : project ? `Message ${project.name}…` : "Message Helm…"}
     composerKey={thread?.id ?? (draft ? "draft" : role?.id)}
     composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
     send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
@@ -312,7 +313,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;
   return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
-    {!draft && <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
+    {!draft && <header className={cx("@container flex h-[44px] min-w-0 shrink-0 items-center gap-2 overflow-hidden px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
         : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
@@ -365,17 +366,17 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       <div className="ml-1 flex shrink-0 items-center gap-0.5">
         <button type="button" data-activity-filter={activityFilter} aria-pressed={activityFilter === "clean"}
           title={activityFilter === "clean"
-            ? "Activity: Clean (routine completed tool calls hidden) — click to show all"
-            : "Activity: All (showing every tool call) — click to hide routine tool calls"}
+            ? "Activity: Clean (routine completed steps hidden) — click to show all"
+            : "Activity: All (showing every step) — click to hide routine steps"}
           onClick={onToggleActivityFilter}
           className={cx("btn btn-ghost h-7 gap-1 px-2 text-xs",
             activityFilter === "clean" ? "bg-info-soft text-info hover:bg-info-soft hover:text-info" : "text-fg-2")}>
           <ListFilter size={12} />
-          <span>Activity</span>
+          <span className="hidden @[560px]:inline">Activity</span>
           <span className="text-2xs opacity-75">{activityFilter === "clean" ? "Clean" : "All"}</span>
         </button>
         {thread?.kind === "side_chat" && !thread.taskId && !thread.projectId && !archived && <TaskLinkPicker threadId={thread.id} label="Link task"
-          className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /> Link task</TaskLinkPicker>}
+          className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /><span className="hidden @[600px]:inline">Link task</span></TaskLinkPicker>}
         {thread && !hasVisibleLinks && (
           <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
         )}
@@ -622,8 +623,14 @@ export function AgentsView() {
   const liveThreads = new Set<string>(liveHelmThreads);
   for (const id of t3LiveSet) liveThreads.add(id);
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
-  const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]), t.taskId ? taskById.get(t.taskId) : undefined);
-  const terms = query.split(/\s+/);
+  const previewOf = (t: Thread) => chatPreview({
+    thread: t,
+    firstOwnerMessage: earliestOwnerMessage(messages[t.id]),
+    task: t.taskId ? taskById.get(t.taskId) : undefined,
+    runs,
+    secretRequests,
+  });
+  const terms = query.split(/\s+/).filter(Boolean);
   const listed = threads.filter(t => !t.handoff && t.id !== main?.id);
   const unreadTotal = listed.filter(t => t.status !== "archived" && t.unreadCount > 0).length;
   const archivedTotal = listed.filter(t => t.status === "archived").length;
@@ -632,7 +639,7 @@ export function AgentsView() {
     if (filter === "unread" && !t.unreadCount) return false;
     if (!query || hits.has(t.id)) return true;
     const task = t.taskId && taskById.get(t.taskId);
-    const text = [t.title, label(t).title, task?.key, task?.title].join(" ").toLowerCase();
+    const text = [t.title, previewOf(t).title, task?.key, task?.title].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   // A chat that waits for the owner must stay reachable even when it is older than the first page.
@@ -710,8 +717,9 @@ export function AgentsView() {
     const checked = selected.ids.has(thread.id);
     const waiting = threadWaiting(pending, thread);
     const blocked = isWaiting(waiting);
-    const { title, source } = label(thread);
-    const excerpt = !source && hits.get(thread.id)?.snippet?.split(/<helm_(?:point_context|view_context|citations)>/, 1)[0];
+    const { title, source } = previewOf(thread);
+    const hitSnippet = hits.get(thread.id)?.snippet;
+    const excerpt = !source && hitSnippet ? searchSnippet(hitSnippet, terms, 140) : "";
     const secondary = excerpt || [source, threadProject && "Project", task?.key, thread.autoArchiveOnTaskLand && thread.status === "active" && "Archives on ship"].filter(Boolean).join(" · ");
     const Icon = threadProject ? FolderOpen : thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
     const archived = thread.status === "archived";
@@ -784,7 +792,7 @@ export function AgentsView() {
     className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
   >
     {liveSessionCount > 0 && <span aria-hidden data-session-live-dot className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}
-    <span>Session</span>
+    <span className="hidden @[480px]:inline">Session</span>
     {liveSessionCount > 0 && <span data-session-live-count className="tnum text-2xs text-fg-3">{liveSessionCount}</span>}
   </button>;
 
@@ -807,7 +815,7 @@ export function AgentsView() {
           const blocked = isWaiting(waiting);
           return <button type="button" onClick={() => select(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
             blocked ? "border-warn/50" : "border-transparent",
-            "text-fg-2 hover:bg-hover", blocked && "bg-warn/5")}><RoleAvatar slug={role?.slug} size="sm" />Main thread
+            "text-fg-2 hover:bg-hover", blocked && "bg-warn/5")}><RoleAvatar slug={role?.slug} size="sm" />Main chat
             <span className="ml-auto flex items-center gap-1.5">
               <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
               {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
@@ -850,7 +858,7 @@ export function AgentsView() {
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1">
+      <div className="@container relative flex min-h-0 flex-1">
         <ChatCanvas canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
           project={activeProject}
           projectMemoryCount={projectMemoryCount}
@@ -880,8 +888,10 @@ export function AgentsView() {
             onReset={sessionPane.reset}
             onDraggingChange={sessionPane.setDragging}
             label="Resize session drawer"
+            className="hidden @[640px]:block"
           />
-          <aside data-session-drawer style={{ width: sessionPane.size }} className="flex min-h-0 shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
+          <aside data-session-drawer style={{ width: sessionPane.size }}
+            className="absolute inset-y-0 right-0 z-20 flex max-w-[88vw] min-h-0 shrink-0 flex-col border-l border-line bg-rail shadow-pop animate-fade-in @[640px]:static @[640px]:max-w-none @[640px]:shadow-none">
             <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line px-3">
               <span className="flex items-center gap-1.5 text-xs font-semibold text-fg">
                 {liveSessionCount > 0 && <span aria-hidden className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}

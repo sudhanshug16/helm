@@ -164,7 +164,7 @@ function replaceable(path: string): Sql {
   const sql = openSql(path);
   return { ...sql, startOver: (fill) => { sql.close(); renameSync(path, `${path}.damaged`); const fresh = openSql(path); fill(fresh); return fresh; } };
 }
-const PARTS = ["threads", "messages", "runs", "meta", "outbox"];
+const PARTS = ["threads", "messages", "runs", "chat_uis", "meta", "outbox"];
 
 test("damage anywhere in the file doesn't stop the app, now or later, and unsent messages outlive it unless it hit them", () => {
   const dir = mkdtempSync(join(tmpdir(), "helm-phone-"));

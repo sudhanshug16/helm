@@ -2,15 +2,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  helmAgentTemplate, newId, nowIso,
+  collapseToolSteps, groupMessageParts, helmAgentTemplate, isRoutineToolGroup, newId, nowIso,
   type AgentId, type AgentRole, type AgentRun, type MessageId, type Project, type ProjectId,
   type SecretRequest, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { BackgroundWork } from "../components/BackgroundWork";
 import {
-  collapseConsecutiveTools, isRoutineToolGroup, LIVE_TOOL_STEP_WINDOW, LiveToolFeed, ThreadMessages,
-} from "../components/ThreadMessages";
+  LIVE_TOOL_STEP_WINDOW, ToolGroup, Transcript,
+} from "../components/chat";
 import { minimapExcerpt, minimapPreview } from "../components/TimelineMinimap";
 import type { ComposerQuote } from "../lib/composer-quotes";
 import { useDeveloperMode } from "../lib/dev-mode";
@@ -78,17 +78,21 @@ async function selectText(node: Node, start: number, end: number) {
 }
 
 describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
-  test("LIVE_TOOL_STEP_WINDOW is 6 and collapseConsecutiveTools only merges consecutive succeeded identical calls", () => {
+  const liveGroup = (calls: ToolCall[]) => {
+    const blocks = groupMessageParts("live", calls.map((c) => ({ kind: "tool" as const, call: c })), { live: true });
+    return (blocks[0] as Extract<(typeof blocks)[number], { kind: "tools" }>).group;
+  };
+  test("LIVE_TOOL_STEP_WINDOW is 6 and collapseToolSteps only merges consecutive succeeded identical calls", () => {
     expect(LIVE_TOOL_STEP_WINDOW).toBe(6);
-    expect(collapseConsecutiveTools([])).toEqual([]);
+    expect(collapseToolSteps([])).toEqual([]);
 
     const c1 = toolCall("c1", { tool: "grep", input: { query: "TODO", path: "src/" } });
     const c2 = toolCall("c2", { tool: "grep", input: { query: "TODO", path: "src/" } });
     const c3 = toolCall("c3", { tool: "grep", input: { query: "TODO", path: "src/" } });
     const c4 = toolCall("c4", { tool: "grep", input: { query: "FIXME", path: "src/" } });
     const c5 = toolCall("c5", { tool: "grep", input: { query: "TODO", path: "src/" } });
-    const collapsed = collapseConsecutiveTools([c1, c2, c3, c4, c5]);
-    expect(collapsed).toEqual([
+    const collapsed = collapseToolSteps([c1, c2, c3, c4, c5]);
+    expect(collapsed).toMatchObject([
       { call: c3, calls: [c1, c2, c3], count: 3 },
       { call: c4, calls: [c4], count: 1 },
       { call: c5, calls: [c5], count: 1 },
@@ -99,7 +103,7 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
     const r1 = toolCall("r1", { tool: "acp.read", input: { title: `File ${longPrefix}helm_task_get.json`, input: { Path: `${longPrefix}helm_task_get.json` } } });
     const r2 = toolCall("r2", { tool: "acp.read", input: { title: `File ${longPrefix}helm_task_list.json`, input: { Path: `${longPrefix}helm_task_list.json` } } });
     const r3 = toolCall("r3", { tool: "acp.read", input: { title: `File ${longPrefix}helm_project_list.json`, input: { Path: `${longPrefix}helm_project_list.json` } } });
-    expect(collapseConsecutiveTools([r1, r2, r3])).toEqual([
+    expect(collapseToolSteps([r1, r2, r3])).toMatchObject([
       { call: r1, calls: [r1], count: 1 },
       { call: r2, calls: [r2], count: 1 },
       { call: r3, calls: [r3], count: 1 },
@@ -108,7 +112,7 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
     // Truncated inputLine (omitted input ending with "…") is never collapsed either.
     const t1 = toolCall("t1", { tool: "acp.read", input: null, omitted: ["input"], inputLine: "title: File Users/sudhanshug16/.gemini/antigravity-cli/mcp/…" });
     const t2 = toolCall("t2", { tool: "acp.read", input: null, omitted: ["input"], inputLine: "title: File Users/sudhanshug16/.gemini/antigravity-cli/mcp/…" });
-    expect(collapseConsecutiveTools([t1, t2])).toEqual([
+    expect(collapseToolSteps([t1, t2])).toMatchObject([
       { call: t1, calls: [t1], count: 1 },
       { call: t2, calls: [t2], count: 1 },
     ]);
@@ -117,13 +121,13 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
     for (const status of ["running", "pending", "blocked", "failed"] as const) {
       const a = toolCall("a", { tool: "run", input: { cmd: "test" }, status });
       const b = toolCall("b", { tool: "run", input: { cmd: "test" }, status });
-      expect(collapseConsecutiveTools([a, b])).toEqual([{ call: a, calls: [a], count: 1 }, { call: b, calls: [b], count: 1 }]);
+      expect(collapseToolSteps([a, b])).toMatchObject([{ call: a, calls: [a], count: 1 }, { call: b, calls: [b], count: 1 }]);
     }
 
     // Succeeded followed by running of the same call stay separate.
     const ok = toolCall("ok", { tool: "run", input: { cmd: "test" }, status: "succeeded" });
     const live = toolCall("live", { tool: "run", input: { cmd: "test" }, status: "running" });
-    expect(collapseConsecutiveTools([ok, live])).toEqual([{ call: ok, calls: [ok], count: 1 }, { call: live, calls: [live], count: 1 }]);
+    expect(collapseToolSteps([ok, live])).toMatchObject([{ call: ok, calls: [ok], count: 1 }, { call: live, calls: [live], count: 1 }]);
   });
 
   test("expanding a genuinely repeated ×N step shows every individual call (#1..#N) with its own output", async () => {
@@ -132,7 +136,7 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
       toolCall("p2", { tool: "bash", input: { command: "git status" }, output: "second output", startedAt: "2026-12-25T11:18:03.000Z" }),
       toolCall("p3", { tool: "bash", input: { command: "git status" }, output: "third output", startedAt: "2026-12-25T11:18:05.000Z" }),
     ];
-    const { container } = await dom.mount(<LiveToolFeed calls={calls} />);
+    const { container } = await dom.mount(<ToolGroup group={liveGroup(calls)} />);
     const rowBtn = container.querySelector<HTMLButtonElement>('[data-live-tool-call="p3"] > button')!;
     expect(rowBtn.querySelector('[data-tool-repeat="3"]')?.textContent).toBe("×3");
     await click(rowBtn);
@@ -161,7 +165,7 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
       toolCall("s10", { tool: "run_tests", inputLine: "bun test", status: "running" }),
     ];
     // 10 raw calls -> 8 collapsed steps (s6+s7+s8 -> ×3) -> 2 earlier steps hidden behind toggle.
-    const { container } = await dom.mount(<LiveToolFeed calls={calls} />);
+    const { container } = await dom.mount(<ToolGroup group={liveGroup(calls)} />);
     const feed = container.querySelector<HTMLElement>("[data-live-tool-feed]")!;
     expect(feed.dataset.liveToolFeed).toBe("10");
     expect(feed.className).toContain("border-l-2");
@@ -203,7 +207,7 @@ describe("Selection Cite toolbar and ⌘⇧Q shortcut", () => {
     useHelmStore.setState({ roles: [role], threads: [mainThread], messages: { [threadId]: messages } });
 
     const view = await dom.mount(
-      <ThreadMessages threadId={threadId} onQuote={(q) => quoted.push(q)} />,
+      <Transcript threadId={threadId} onQuote={(q) => quoted.push(q)} />,
     );
     const textNode = view.container.querySelector(`#${messages[0]!.id} .markdown p`)!.firstChild!;
     await selectText(textNode, 0, 13);
@@ -283,24 +287,24 @@ describe("ChatActivity routine-tool filter", () => {
       messages: { [threadId]: items },
     });
 
-    const allHtml = renderToStaticMarkup(<ThreadMessages threadId={threadId} hideRoutineTools={false} />);
-    expect(allHtml).toContain("2 tool calls");
+    const allHtml = renderToStaticMarkup(<Transcript threadId={threadId} hideRoutineTools={false} />);
+    expect(allHtml).toContain("2 steps");
     expect(allHtml).toContain("T3 Code completed");
     expect(allHtml).toContain("Audit finished");
-    expect(allHtml).toContain("1 tool call · failed");
+    expect(allHtml).toContain("1 step · failed");
     expect(allHtml).toContain("T3 Code waiting for input");
     expect(allHtml).toContain("T3 Code failed");
-    expect(allHtml).toContain("Agent run failed");
+    expect(allHtml).toContain("Turn failed");
 
-    const cleanHtml = renderToStaticMarkup(<ThreadMessages threadId={threadId} hideRoutineTools />);
-    expect(cleanHtml).not.toContain("2 tool calls");
+    const cleanHtml = renderToStaticMarkup(<Transcript threadId={threadId} hideRoutineTools />);
+    expect(cleanHtml).not.toContain("2 steps");
     expect(cleanHtml).not.toContain("T3 Code completed");
     expect(cleanHtml).not.toContain("Audit finished");
     // Must NEVER hide failed/running/blocked tools, waiting/failed T3 events, failed run banner, or chat messages.
-    expect(cleanHtml).toContain("1 tool call · failed");
+    expect(cleanHtml).toContain("1 step · failed");
     expect(cleanHtml).toContain("T3 Code waiting for input");
     expect(cleanHtml).toContain("T3 Code failed");
-    expect(cleanHtml).toContain("Agent run failed");
+    expect(cleanHtml).toContain("Turn failed");
     expect(cleanHtml).toContain("Deploy build");
     expect(cleanHtml).toContain("Done with caveat.");
   });
@@ -339,7 +343,7 @@ describe("Right-edge TimelineMinimap", () => {
       msg(4, { authorType: "system", authorId: "t3-mcp-watcher", authorName: "T3 Code", content: "T3 Code thread x (s) settled: **completed**." }),
     ];
     renderState({ roles: [role], threads: [mainThread], runs: [], streaming: {}, messageCursors: {}, messages: { [threadId]: shortList } });
-    expect(renderToStaticMarkup(<ThreadMessages threadId={threadId} />)).not.toContain("data-timeline-minimap");
+    expect(renderToStaticMarkup(<Transcript threadId={threadId} />)).not.toContain("data-timeline-minimap");
 
     // 4 conversational messages -> renders minimap unless showMinimap={false}.
     const four = [
@@ -349,9 +353,9 @@ describe("Right-edge TimelineMinimap", () => {
       msg(4, { authorType: "agent", content: "Fourth agent reply" }),
     ];
     useHelmStore.setState({ roles: [role], threads: [mainThread], runs: [], streaming: {}, messageCursors: {}, messages: { [threadId]: four } });
-    expect(renderToStaticMarkup(<ThreadMessages threadId={threadId} showMinimap={false} />)).not.toContain("data-timeline-minimap");
+    expect(renderToStaticMarkup(<Transcript threadId={threadId} showMinimap={false} />)).not.toContain("data-timeline-minimap");
 
-    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />);
+    const { container } = await dom.mount(<Transcript threadId={threadId} />);
     const nav = container.querySelector<HTMLElement>("[data-timeline-minimap]")!;
     const ticks = container.querySelectorAll<HTMLButtonElement>("[data-minimap-tick]");
     expect(ticks).toHaveLength(4);
@@ -549,7 +553,7 @@ describe("Docked ComposerBannerStack (ActiveRunBar + BackgroundWork)", () => {
     expect(pinnedT3).not.toContain("Prod deploy audit");
 
     // Chronological chat history places done subagent (10:02) and done T3 watch (10:03) between 10:00 and 10:05!
-    const transcriptHtml = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const transcriptHtml = renderToStaticMarkup(<Transcript threadId={threadId} />);
     const iEarlier = transcriptHtml.indexOf("Kick off the audit");
     const iDoneHandoff = transcriptHtml.indexOf(`data-settled-handoff="${doneChildId}"`);
     const iDoneT3 = transcriptHtml.indexOf('data-settled-t3-watch="t3w_done"');

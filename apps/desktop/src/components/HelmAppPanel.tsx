@@ -1,7 +1,6 @@
 import { Laptop } from "lucide-react";
 import { useState } from "react";
-import type { DesktopCliInstallStatus } from "../lib/desktop-bridge";
-import { callApp, useHelmApp } from "../lib/helm-app";
+import { callApp, useHelmApp, type DesktopCliInstallStatus } from "../lib/helm-app";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { Panel, Pill, useAction } from "./ui";
 

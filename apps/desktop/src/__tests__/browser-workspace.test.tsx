@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Project, type ProjectId, type Thread, type WebApp } from "@helm/protocol";
 import { snapshot, useHelmStore } from "../store/useHelmStore";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel } from "../lib/browser";
-import { resolveTabContext } from "../components/ChatPane";
+import { resolveTabContext } from "../components/chat";
 import { BoardView } from "../views/BoardView";
 import { storeHarness } from "./helpers/store";
 

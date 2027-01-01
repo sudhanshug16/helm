@@ -6,6 +6,7 @@ import {
   isTerminalRunStatus, NOBODY, type AgentRun, type RunOn, type TriggerId, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
 import { RunOnSheet } from "../../src/components/ComposerSheets";
+import { runStatusLabel } from "../../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, Panel, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
@@ -33,7 +34,7 @@ const EVENT_SUGGESTIONS = [
   { topic: "slack.message", label: "Slack message" },
   { topic: "slack.mention", label: "Slack @helm" },
   { topic: "github.pull_request.merged", label: "PR merged" },
-  { topic: "helm.run.failed", label: "Run failed" },
+  { topic: "helm.run.failed", label: "Turn failed" },
   { topic: "helm.task.blocked", label: "Task blocked" },
   { topic: "android.sms", label: "Android SMS" },
 ] as const;
@@ -122,21 +123,22 @@ function formatWhen(iso?: string, timeZone?: string): string {
 }
 
 function runStatus(run: AgentRun): { label: string; tone: Tone; detail?: string } {
+  const label = runStatusLabel(run);
   if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
-    return { label: "Waiting", tone: "gold", detail: "Waits for a computer that can do this" };
+    return { label: "Waiting", tone: "gold", detail: label };
   }
   switch (run.status) {
-    case "completed": return { label: "Done", tone: "green", detail: run.summary };
-    case "failed": return { label: "Failed", tone: "red", detail: run.error?.trim() || "Run failed" };
+    case "completed": return { label, tone: "green", detail: run.summary };
+    case "failed": return { label, tone: "red", detail: run.error?.trim() || "Stopped without a reason" };
     case "skipped": {
-      if (run.error?.trim()) return { label: "Missed", tone: "gold", detail: run.error.trim() };
+      if (run.error?.trim()) return { label, tone: "gold", detail: run.error.trim() };
       const summary = run.summary?.trim();
-      return { label: "Called off", tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
+      return { label, tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
     }
-    case "cancelled": return { label: "Stopped", tone: "neutral" };
-    case "waiting_input": return { label: "Needs input", tone: "gold" };
-    case "running": return { label: "Running", tone: "accent" };
-    case "queued": return { label: "Queued", tone: "neutral" };
+    case "cancelled": return { label, tone: "neutral" };
+    case "waiting_input": return { label, tone: "gold" };
+    case "running": return { label, tone: "accent" };
+    case "queued": return { label, tone: "neutral" };
   }
 }
 
@@ -394,7 +396,7 @@ export default function ScheduleScreen() {
               </View>
               <View style={s.actions}>
                 <Button size="sm" tone="primary" label="Run now" loading={busy === "run"} disabled={!online || Boolean(busy)} onPress={() => void runNow()} />
-                <Button size="sm" label="Open chat" onPress={() => router.push(`/chat/${trigger.threadId}` as Href)} />
+                <Button size="sm" label="Open chat" onPress={() => router.push(`/thread/${trigger.threadId}` as Href)} />
                 <Button size="sm" tone={confirmDelete ? "danger" : "ghost"} label={confirmDelete ? "Delete?" : "Delete"}
                   loading={busy === "delete"} disabled={!online || Boolean(busy)} onPress={() => void remove()} />
               </View>
