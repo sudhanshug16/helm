@@ -21,7 +21,7 @@ import {
   type AcpNewSessionResult,
   type AcpRequestPermissionParams,
 } from "./client";
-import { isLoginError, sameLaunch, type HarnessAccess, type HarnessLaunch } from "./access";
+import { HarnessLoginError, isLoginError, sameLaunch, type HarnessAccess, type HarnessLaunch } from "./access";
 import { resolveAcpLaunch, type Env } from "./presets";
 
 /** One internal completion request (already bounded by the caller's signal / timeout). */
@@ -176,7 +176,7 @@ export class BareAcpSession {
       // Fresh process + session next time (tool use, cancelled, stuck, crashed, or sign-in needed).
       this.active = undefined;
       this.recycle();
-      if (!launch || req.signal.aborted || e instanceof InternalToolUseError || e instanceof InternalBackendUnavailableError) throw e;
+      if (!launch || req.signal.aborted || e instanceof InternalToolUseError || e instanceof InternalBackendUnavailableError || e instanceof HarnessLoginError) throw e;
       throw await this.opts.access.explain(harness, launch, e);
     } finally {
       req.signal.removeEventListener("abort", onAbort);

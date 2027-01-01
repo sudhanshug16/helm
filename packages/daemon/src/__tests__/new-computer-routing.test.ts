@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_MODEL, helmAgentTemplate, type AcpPreset, type AgentRun, type PodId } from "@helm/protocol";
+import { ACP_DEFAULT_MODEL, type AgentRun, type PodId } from "@helm/protocol";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,7 +129,7 @@ describe("two computers: routing when a harness is not signed in on a new comput
     await until(() =>
       a.t.daemon.continuity.online().includes(b.podId)
       && a.t.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${b.podId}`, { harnesses: [] }).harnesses.includes(PRESET[tool])
-      && a.t.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${a.podId}`, null) !== null,
+      && a.t.daemon.core.settings.get<{ harnesses: string[] } | null>(`run_pod.${a.podId}`, null) !== null,
     12_000);
     expect(a.t.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${a.podId}`, { harnesses: [] }).harnesses).not.toContain(PRESET[tool]);
 

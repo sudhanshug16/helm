@@ -1049,7 +1049,7 @@ export class AgentRuntime {
           backend = candidate;
           break;
         } catch (e) {
-          if (!(e instanceof InternalBackendUnavailableError) || signal.aborted) throw e;
+          if (!(e instanceof InternalBackendUnavailableError || e instanceof HarnessLoginError) || signal.aborted) throw e;
           lastUnavailable = e;
           logger.info("internal model backend unavailable; trying the next", { area: "internal", purpose: input.purpose, runId: run.id, backend: candidate.mode, error: errorMessage(e) });
         }
@@ -1104,7 +1104,7 @@ export class AgentRuntime {
     if (ctx.caller?.aborted || ctx.stop.aborted) return new InternalCompleteError("cancelled", "Internal request cancelled.", ctx.run);
     if (ctx.timeout.aborted) return new InternalCompleteError("timeout", `Internal request timed out after ${ctx.timeoutMs}ms (last error: ${errorMessage(e)})`, ctx.run);
     if (e instanceof InternalToolUseError) return new InternalCompleteError("tool_use", e.message, ctx.run);
-    if (e instanceof InternalBackendUnavailableError) return new InternalCompleteError("unavailable", e.message, ctx.run);
+    if (e instanceof InternalBackendUnavailableError || e instanceof HarnessLoginError) return new InternalCompleteError("unavailable", e.message, ctx.run);
     return new InternalCompleteError("failed", e instanceof LlmError ? e.message : errorMessage(e), ctx.run);
   }
 

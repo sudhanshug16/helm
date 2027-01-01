@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
-import { InternalBackendUnavailableError, stripHelmSecretsEnv } from "./bare-session";
+import { stripHelmSecretsEnv } from "./bare-session";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp } from "./client";
 import { codexSignedIn } from "./codex-app-server";
 import { NATIVE_HARNESSES } from "./discover";
@@ -85,7 +85,7 @@ export const isLoginError = (error: unknown): boolean =>
   (error instanceof AcpRpcError && (error.code === ACP_ERRORS.authRequired || error.code === 401)) || LOGIN_ERROR.test(errorMessage(error));
 
 /** A turn could not start because this computer has no working login for `harness` (and nothing was done yet). */
-export class HarnessLoginError extends InternalBackendUnavailableError {
+export class HarnessLoginError extends Error {
   constructor(readonly harness: Harness, message: string, readonly hubReason = false) {
     super(message);
     this.name = "HarnessLoginError";
