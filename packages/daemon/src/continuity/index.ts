@@ -183,6 +183,7 @@ export class RunContinuity {
   private readonly wentOn = new Map<string, number>();
   private settling = false;
   private taking = false;
+  private takingDone?: Promise<void>;
   private stopped = false;
 
   constructor(private readonly deps: {
@@ -534,6 +535,11 @@ export class RunContinuity {
   async decides(): Promise<"hub" | "home" | "wait"> {
     if (!this.deps.hubSetUp()) return "home";
     return this.link.answers && await this.syncOps() ? "hub" : "wait";
+  }
+
+  /** Wait for an in-flight `takeOver` sweep to finish claiming sibling waiting turns of a trigger. */
+  waitTakeOver(): Promise<void> {
+    return this.takingDone ?? Promise.resolve();
   }
 
   /** `Desk.sync`. */
@@ -1166,12 +1172,14 @@ export class RunContinuity {
     for (const [runId, podId] of this.kept) if (!this.link.gone(podId)) this.kept.delete(runId);
     if (this.taking || !this.link.answers) return;
     this.taking = true;
+    let finish!: () => void;
+    this.takingDone = new Promise<void>((resolve) => { finish = resolve; });
     try {
       /** Chats with a run that stays where it is: what came after it has to wait as well. */
       const waiting = new Set<string>();
       for (const run of core.listActiveRuns()) {
         // Nobody will begin it: no reason for the next one to wait.
-        if (run.podId === NOBODY && !this.canBegin(run)) continue;
+        if (!run.startedAt && !this.canBegin(run)) continue;
         // One that its agent sent back to its computer, or whose computer left the Hub with it, waits there and does not hold up later turns.
         if (run.podId === core.podId ? !this.claimant(run) : run.stays || this.kept.has(run.id) || waiting.has(run.threadId)) continue;
         if (!(await this.takeRun(run))) waiting.add(run.threadId);
@@ -1180,6 +1188,8 @@ export class RunContinuity {
       this.deps.logger.warn("taking over turns failed", { area: "continuity", error: errorMessage(e) });
     } finally {
       this.taking = false;
+      this.takingDone = undefined;
+      finish();
     }
   }
 
@@ -1222,6 +1232,7 @@ export class RunContinuity {
     const checkpoint = this.checkpointOf(run);
     // One that no computer has yet: whoever has the chat takes it, too.
     const free = run.podId === NOBODY;
+    if (!run.startedAt && !this.canBegin(run)) return false;
     if (free && this.chatIsElsewhere(run)) return false;
     // Nobody knows what it did: only its own computer can go on.
     if (!free && !checkpoint && !this.freshlyQueued(run)) return false;
@@ -1236,7 +1247,7 @@ export class RunContinuity {
       this.behind.set(run.id, { files: word?.unsent ?? [], until: word?.leaving ? this.now + FILES_WAIT_MS : 0 });
       logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch, steps: checkpoint?.steps.length ?? 0 });
       core.moveRun(run.id, { podId: core.podId, epoch }, () => postEarlierPart(core, run, checkpoint));
-    }, () => !free || (this.canBegin(run) && !this.chatIsElsewhere(run)));
+    }, () => (!!run.startedAt || this.canBegin(run)) && (!free || !this.chatIsElsewhere(run)));
   }
 
   /** Ask the Hub for a run that `from` has, and `use` it when it says yes. A claim that was not used is given back with the next beat. */

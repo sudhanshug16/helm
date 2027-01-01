@@ -1,7 +1,7 @@
 import { badRequest, MAX_JOINED_MESSAGES, notFound } from "@helm/core";
 import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type PodId, type RunId, type RunOn, type Thread, type Trigger, type TriggerId, type TriggerInput, type TriggerView, type When } from "@helm/protocol";
 import { errorMessage } from "../util/log";
-import { homeOf, isRegistered, isThere, TriggerClock, type ClockDeps } from "./clock";
+import { handoverKey, handoverOf, homeOf, isRegistered, isThere, TriggerClock, type ClockDeps } from "./clock";
 import type { Desk } from "./desk";
 
 export type { Desk };
@@ -72,10 +72,12 @@ export class Triggers {
       if (!sameRunOn(nextRunOn, chat)) threadId = own;
     }
     // Read before the chat is given another computer.
-    const homePodId = known && this.homeForSave(known, threadId, nextRunOn);
+    const oldHome = known && this.effectiveHome(known);
+    const homePodId = known && oldHome ? this.homeForSave(known, threadId, nextRunOn, oldHome) : undefined;
     if (threadId === own && !core.getThread(own)) core.createThread({ id: own, title: input.name ?? known?.name ?? "" });
     if (nextRunOn !== undefined && threadId === own) core.setThreadPod(own, nextRunOn?.podId ?? null, nextRunOn?.only);
     const trigger = core.saveTrigger({ ...input, id, threadId, homePodId });
+    if (oldHome) this.noteHomeChange(trigger, oldHome);
     if (threadId === own && !core.threads.require(own).title) core.retitleThread(own, trigger.name);
     return this.view(trigger);
   }
@@ -90,12 +92,13 @@ export class Triggers {
     const next = podId ? { podId, only } : null;
     if (sameRunOn(next, runOnOf(thread))) return thread;
     const affected = desk.hubSetUp() ? [] : core.listTriggers().filter((t) => t.threadId === threadId);
-    const homes = affected.map((trigger) => ({ trigger, home: homeOf(core, trigger) }));
+    const homes = affected.map((trigger) => ({ trigger, home: this.effectiveHome(trigger) }));
     for (const { home } of homes) this.requireReachableHome(home);
     const updated = core.setThreadPod(threadId, podId, only);
     for (const { trigger, home } of homes) {
       const homePodId = isRegistered(core, home) ? undefined : core.podId;
-      core.saveTrigger({ id: trigger.id, homePodId });
+      const saved = core.saveTrigger({ id: trigger.id, homePodId });
+      this.noteHomeChange(saved, home);
     }
     return updated;
   }
@@ -116,18 +119,43 @@ export class Triggers {
     return { threadId: message.threadId, runId: runId! };
   }
 
+  /** The computer that still considers itself home (an unacked old home wins until it hears of the move). */
+  private effectiveHome(trigger: Trigger): PodId {
+    const { core } = this.deps;
+    const h = handoverOf(core, trigger.id);
+    if (h && !h.ackAt && isRegistered(core, h.from)) return h.from;
+    return homeOf(core, trigger);
+  }
+
+  /** Record a two-phase handoff without a Hub so the new home waits until the old home acknowledges the move. */
+  private noteHomeChange(trigger: Trigger, oldHome: PodId): void {
+    const { core, desk } = this.deps;
+    if (desk.hubSetUp()) return;
+    const newHome = homeOf(core, trigger);
+    const now = core.clock().toISOString();
+    if (newHome === oldHome) {
+      const h = handoverOf(core, trigger.id);
+      if (h && !h.ackAt) core.settings.set(handoverKey(trigger.id), { ...h, ackAt: now });
+      return;
+    }
+    if (oldHome === core.podId || !isRegistered(core, oldHome)) {
+      core.settings.set(handoverKey(trigger.id), { from: oldHome, to: newHome, at: now, ackAt: now });
+    } else {
+      core.settings.set(handoverKey(trigger.id), { from: oldHome, to: newHome, at: now });
+    }
+  }
+
   /**
    * Without a Hub the home computer starts what is due and asks nobody. Plain edits never move the home while it is
    * still registered; moving it on purpose while the present home is registered but unreachable is refused. When the old
    * home is no longer registered, the home moves to where the change is made.
    */
-  private homeForSave(known: Trigger, threadId: ThreadId, runOn: RunOn | null | undefined): PodId | undefined {
+  private homeForSave(known: Trigger, threadId: ThreadId, runOn: RunOn | null | undefined, home: PodId): PodId | undefined {
     const { core, desk } = this.deps;
     if (desk.hubSetUp()) return undefined;
-    const home = homeOf(core, known);
     const moving = threadId !== known.threadId || runOn !== undefined;
     if (!isRegistered(core, home)) return core.podId;
-    if (!moving) return home;
+    if (!moving) return homeOf(core, known);
     this.requireReachableHome(home);
     return undefined;
   }

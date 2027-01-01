@@ -573,7 +573,7 @@ export class HelmDaemon {
     const desk = () => this.desk;
     this.triggerEvents = new TriggerEvents({ core: this.core, logger: this.logger, get desk() { return desk(); } });
     this.internalEvents = new InternalEvents({
-      core: this.core, events: this.triggerEvents, logger: this.logger, leads: () => this.desk.leads(this.desk.hubSetUp() ? "hub" : undefined),
+      core: this.core, events: this.triggerEvents, logger: this.logger, leads: () => !this.desk.hubSetUp() || this.desk.leads("hub"),
     });
     seedConnector(this.core, "android");
     this.slack = new SlackConnector({

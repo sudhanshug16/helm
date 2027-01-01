@@ -464,6 +464,14 @@ export class AgentRuntime {
 
   private onCoreEvent(e: HelmStreamEvent, remote: boolean): void {
     const { core } = this.deps;
+    if (e.type === "trigger.updated") {
+      for (const run of core.listActiveRuns()) {
+        if (run.triggerId === e.triggerId && run.podId === core.podId && run.status === "queued" && !run.startedAt && !core.stillWanted(run)) {
+          this.skip(run, { summary: "Called off" });
+        }
+      }
+      return;
+    }
     if (e.type === "run.started" || e.type === "run.updated" || e.type === "run.finished") {
       const run = e.run;
       if (run.podId !== core.podId) {
@@ -1217,10 +1225,20 @@ export class AgentRuntime {
         if (!(await this.mine(run))) return;
         run = ready();
         if (!run) return;
+        // Wait for an in-flight takeover sweep to finish claiming sibling waiting turns of this trigger so they join into one.
+        if (!run.startedAt && run.triggerId && core.listActiveRuns().some((r) =>
+          r.id !== run!.id && r.triggerId === run!.triggerId && r.threadId === run!.threadId
+          && r.podId === NOBODY && r.status === "queued" && !r.startedAt && !this.deps.continuity().tooLate(r) && core.stillWanted(r))) {
+          await this.deps.continuity().waitTakeOver();
+          if (!(await this.mine(run))) return;
+          run = ready();
+          if (!run) return;
+        }
         // In this order: after a long turn the newest of the waiting times counts, and the older ones leave no line each.
         // One that began before goes on with its own messages only.
         if (!run.startedAt) run = core.joinQueued(run);
-        if (this.deps.continuity().tooLate(run)) return this.miss(run);
+        if (!run.startedAt && !core.stillWanted(run)) return this.skip(run, { summary: "Called off" });
+        if (this.deps.continuity().tooLate(run)) return this.skip(run, { error: "Missed: it could not begin in time." });
         const latest = this.turnHistory(run).history;
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
         if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
@@ -1272,10 +1290,10 @@ export class AgentRuntime {
     }
   }
 
-  /** A turn whose time is over before it began. What somebody else wrote while it waited is still to be answered. */
-  private miss(run: AgentRun): void {
+  /** A turn that is missed or called off before it began. What somebody else wrote while it waited is still to be answered. */
+  private skip(run: AgentRun, why: { error: string } | { summary: string }): void {
     const { core } = this.deps;
-    core.skipRun(run.id, { error: "Missed: it could not begin in time." });
+    core.skipRun(run.id, why);
     for (const message of (run.waiting ?? []).flatMap((id) => core.threads.getMessage(id) ?? [])) {
       if (message.authorId !== run.triggerId) this.queueFor(message, run.agentId);
     }

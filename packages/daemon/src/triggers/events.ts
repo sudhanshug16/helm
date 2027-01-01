@@ -1,6 +1,7 @@
 import { eventKey, sourceId, type HelmCore } from "@helm/core";
 import { matchesEvent, NOBODY, type RunId, type ThreadId, type ThreadLink, type ThreadMessage, type Trigger, type TriggerId } from "@helm/protocol";
 import { errorMessage, type Logger } from "../util/log";
+import { handoverPending, homeOf } from "./clock";
 import type { Desk } from "./desk";
 
 /** Something that happened, whoever heard of it. */
@@ -25,6 +26,8 @@ export interface TriggerEvent {
 /** What happens in Helm itself starts at most this many turns of one trigger within an hour, so that no circle goes on for long. */
 const HELM_TURNS_AN_HOUR = 6;
 const fromHelm = (topic: string | undefined): boolean => !!topic?.startsWith("helm.");
+/** Events Helm itself discovers by scanning shared state (seen on every pod); without a Hub, only the trigger's home starts them. */
+const observedEverywhere = (topic: string): boolean => topic === "helm.task.overdue" || topic === "helm.computer.offline";
 
 /** An event that is told later than this says when it was: a message only shows when it was written. */
 const SAY_WHEN_MS = 10 * 60_000;
@@ -47,6 +50,7 @@ export class TriggerEvents {
     let failed: { error: unknown } | undefined;
     for (const trigger of core.listTriggers()) {
       if (!trigger.enabled || notIn?.has(trigger.threadId) || Date.parse(event.at) < Date.parse(trigger.since) || !matchesEvent(trigger.when, event)) continue;
+      if (!this.deps.desk.hubSetUp() && observedEverywhere(event.topic) && (homeOf(core, trigger) !== core.podId || handoverPending(core, trigger))) continue;
       try {
         if ((fromHelm(event.topic) || event.selfCaused) && this.tooMany(trigger, event)) {
           logger.warn("a trigger started too many turns in an hour; this event starts none", { trigger: trigger.id, topic: event.topic });
@@ -122,8 +126,9 @@ export class TriggerEvents {
 
   private start(threadId: ThreadId, key: string, { author, text, topic, at }: TriggerEvent, more: { triggerId?: Trigger["id"]; wake?: boolean }): RunId | undefined {
     const { core, desk } = this.deps;
+    const podId = desk.hubSetUp() ? NOBODY : observedEverywhere(topic) ? core.podId : undefined;
     return core.startOnce({
-      threadId, key, topic, ...(desk.hubSetUp() && { podId: NOBODY }), ...more,
+      threadId, key, topic, ...(podId && { podId }), ...more,
       message: { content: text + this.when(at), authorType: author.type, authorId: author.id, authorName: author.name },
     })?.id;
   }

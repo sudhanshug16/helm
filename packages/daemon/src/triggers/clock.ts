@@ -1,5 +1,5 @@
 import { dueKey, type HelmCore } from "@helm/core";
-import { dueBetween, momentInWords, nextDue, NOBODY, type AgentRun, type PodId, type Trigger } from "@helm/protocol";
+import { dueBetween, momentInWords, nextDue, NOBODY, type AgentRun, type PodId, type Trigger, type TriggerId } from "@helm/protocol";
 import { errorMessage, type Logger } from "../util/log";
 import type { Desk } from "./desk";
 
@@ -41,6 +41,22 @@ export const isThere = (core: HelmCore, podId: PodId): boolean => podId === core
 /** That computer is this one, or is still registered in Helm. */
 export const isRegistered = (core: HelmCore, podId: PodId): boolean => podId === core.podId || core.listPods().pods.some((p) => p.id === podId);
 
+/** Synced two-phase handoff when a trigger's home moves without a Hub: the new home waits until the old home acknowledges seeing the move. */
+export interface TriggerHandover {
+  from: PodId;
+  to: PodId;
+  at: string;
+  ackAt?: string;
+}
+
+export const handoverKey = (id: TriggerId): string => `trigger.handover.${id}`;
+export const handoverOf = (core: HelmCore, id: TriggerId): TriggerHandover | undefined =>
+  core.settings.get<TriggerHandover | undefined>(handoverKey(id), undefined);
+export const handoverPending = (core: HelmCore, trigger: Trigger): boolean => {
+  const h = handoverOf(core, trigger.id);
+  return !!h && h.to === core.podId && !h.ackAt && isRegistered(core, h.from);
+};
+
 /**
  * The one timer for due times. It writes the turn of a due time, or that it was missed; who works on the turn is not its
  * business. Every computer's clock may write the same, for the ids are made from the trigger and the due time.
@@ -58,8 +74,12 @@ export class TriggerClock {
   start(): void {
     if (this.state === "running") return;
     this.state = "running";
+    this.ackHandovers();
     this.unsubscribe = this.deps.core.subscribe((e) => {
-      if (e.type === "trigger.updated") this.wakeIn(0);
+      if (e.type === "trigger.updated" || e.type === "thread.updated") {
+        this.ackHandovers();
+        this.wakeIn(0);
+      }
     });
     this.wakeIn(0);
   }
@@ -86,9 +106,25 @@ export class TriggerClock {
     const { core, desk } = this.deps;
     if (!this.due(trigger, core.clock()).length) return undefined;
     if (desk.hubSetUp()) return this.silentSince === undefined ? undefined : "Waits for Helm Hub, which does not answer.";
+    if (handoverPending(core, trigger)) {
+      const from = handoverOf(core, trigger.id)!.from;
+      return `Waits for ${core.podName(from) ?? "another computer"}, which has not heard of the move yet.`;
+    }
     const home = homeOf(core, trigger);
     if (isThere(core, home)) return undefined;
     return `Waits for ${core.podName(home) ?? "another computer"}, which does not answer.`;
+  }
+
+  /** Acknowledge any trigger home moves away from this pod once the new home has synced here. */
+  private ackHandovers(): void {
+    const { core, desk } = this.deps;
+    if (desk.hubSetUp()) return;
+    for (const trigger of core.listTriggers()) {
+      const h = handoverOf(core, trigger.id);
+      if (h && h.from === core.podId && !h.ackAt && homeOf(core, trigger) !== core.podId) {
+        core.settings.set(handoverKey(trigger.id), { ...h, ackAt: core.clock().toISOString() });
+      }
+    }
   }
 
   private wakeIn(ms: number): void {
@@ -99,6 +135,7 @@ export class TriggerClock {
   /** In how many ms to look again. */
   private async round(): Promise<number> {
     const { core, desk, logger } = this.deps;
+    this.ackHandovers();
     let now = core.clock();
     let who: "hub" | "home" = desk.hubSetUp() ? "hub" : "home";
     if (this.mine(who).some((trigger) => this.due(trigger, now).length) || this.toEnd(now).length) {
@@ -158,10 +195,10 @@ export class TriggerClock {
     return `Missed ${missed.length > 1 ? `${missed.length} times since ${since}` : since}: ${why}.`;
   }
 
-  /** The times that start here: with a Hub all of them, else those that are at home here. */
+  /** The times that start here: with a Hub all of them, else those that are at home here (and whose old home has heard of any move). */
   private mine(who: "hub" | "home"): Trigger[] {
     const { core } = this.deps;
-    return core.listTriggers().filter((t) => t.enabled && t.when.kind !== "event" && (who === "hub" || homeOf(core, t) === core.podId));
+    return core.listTriggers().filter((t) => t.enabled && t.when.kind !== "event" && (who === "hub" || (homeOf(core, t) === core.podId && !handoverPending(core, t))));
   }
 
   /** The due times that have neither a turn nor a line. */

@@ -1650,7 +1650,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
       core: pod.core,
       events: pod.triggerEvents,
       logger: noopLogger,
-      leads: () => pod.desk.leads(pod.desk.hubSetUp() ? "hub" : undefined),
+      leads: () => !pod.desk.hubSetUp() || pod.desk.leads("hub"),
     });
 
     const FakeWS = class extends FakeSlackSocket {
@@ -1700,7 +1700,6 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
     });
 
     pod.hubEventRouter = new HubEventRouter({
-      core: pod.core,
       events: pod.triggerEvents,
       github: pod.github,
       slack: pod.slack,
@@ -2157,6 +2156,14 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
   function directSyncPair(from: SimPod, to: SimPod): void {
     if (!from.up || from.cpuFrozen || !to.up || to.cpuFrozen || from.idx === to.idx) return;
     podContext.run(to.podId, () => {
+      // Real SyncManager heartbeats each peer on mesh sync, registering it in the local pods table.
+      to.core.registerPod({
+        id: from.podId,
+        name: from.name,
+        baseUrl: `http://127.0.0.1:400${from.idx}`,
+        status: "online",
+        capabilities: { os: from.alwaysOn ? "linux" : "macos", arch: "arm64" },
+      });
       to.core.pullFrom(from.core);
     });
   }
@@ -2669,7 +2676,9 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
           const tid = triggerIdsByKey.get(act.trigKey);
           if (!tid) break;
           const view = pod.triggers.list().find((v) => v.id === tid);
-          if (view && act.expectWaits && !view.waits) {
+          const trig = pod.core.getTrigger(tid);
+          const actuallyWaiting = scenario.hubMode === "hub" ? !hub?.up : !!trig && homeOf(pod.core, trig) !== pod.podId;
+          if (view && act.expectWaits && actuallyWaiting && !view.waits) {
             fail(
               "MISSING_WAITS_REASON",
               `On ${pod.name}, trigger ${act.trigKey} (${tid}) is due while Hub/home is unavailable, but triggers.list() reported no waits reason`,

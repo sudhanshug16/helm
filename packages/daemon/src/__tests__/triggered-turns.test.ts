@@ -13,12 +13,18 @@ const DAILY: When = { kind: "repeat", cron: "0 9 * * *", timezone: "Asia/Kolkata
 const ANY: When = { kind: "event", topic: "test.*", about: [] };
 
 let t: TestDaemon;
+let clockOffset = 0;
 afterEach(async () => {
+  clockOffset = 0;
   await t.stop();
   cleanupDirs();
 });
 
-const trigger = (core: HelmCore, when: When, say = "Look at the mail", threadId = core.createThread({ title: "Chat" }).id): Trigger => core.saveTrigger({ name: "Morning", when, say, threadId });
+const trigger = (core: HelmCore, when: When, say = "Look at the mail", threadId = core.createThread({ title: "Chat" }).id): Trigger => {
+  // Created before the `ago(...)` due times used by these tests so `stillWanted` counts them as in-range.
+  clockOffset = -4 * 60 * MINUTE;
+  try { return core.saveTrigger({ name: "Morning", when, say, threadId }); } finally { clockOffset = 0; }
+};
 const due = (core: HelmCore, of: Trigger, at: Date, podId: PodId = core.podId): AgentRun => core.startOnce({
   threadId: of.threadId, key: dueKey(of.id, at), triggerId: of.id, dueAt: at.toISOString(), podId,
   message: { content: of.say, authorType: "system", authorId: of.id, authorName: of.name },
@@ -45,7 +51,7 @@ async function busy(threadId: ThreadId): Promise<() => void> {
 /** The first answer calls that tool, all later ones only say something. No two messages are written in the same millisecond: their order would be lost. */
 const start = async () => {
   let n = 0;
-  t = await startDaemon({ coreOptions: { clock: () => new Date(Date.now() + n++) }, script: (_req, i) => (i === 0 ? { toolCalls: [{ id: "call-1", name: "wait_here", input: {} }] } : { text: `Answer ${i}.` }) });
+  t = await startDaemon({ coreOptions: { clock: () => new Date(Date.now() + clockOffset + n++) }, script: (_req, i) => (i === 0 ? { toolCalls: [{ id: "call-1", name: "wait_here", input: {} }] } : { text: `Answer ${i}.` }) });
   return t.daemon.core;
 };
 
@@ -231,4 +237,65 @@ test("Retry pressed twice while the turn waits with NOBODY makes only one turn",
   expect(second.runId).toBe(first.runId);
   expect(core.runs.require(first.runId).podId).toBe(NOBODY);
   expect(core.listRuns({ threadId: chat.id }).items).toHaveLength(1);
+});
+
+test("pausing a schedule calls off a queued turn on this computer, leaves run-now alone, and answers owner messages left with it", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  t = await startDaemon({
+    coreOptions: { clock: () => new Date(Date.now() + clockOffset) },
+    script: async (_req, i) => {
+      if (i === 0) await gate;
+      return { text: `Reply ${i}.` };
+    },
+  });
+  const { core, runtime } = t.daemon;
+  const daily = trigger(core, DAILY);
+  // First turn holds the chat lock while the next scheduled turn queues on this computer behind it.
+  const first = due(core, daily, ago(10));
+  await until(() => core.runs.get(first.id)?.status === "running");
+  const queued = due(core, daily, ago(5));
+  const ownerMsg = core.replyToThread(daily.threadId, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Also check billing" });
+  core.setRunWaiting(queued.id, [...(queued.waiting ?? []), ownerMsg.id]);
+  const runNow = core.sendToThread(daily.threadId, { authorType: "system", authorId: daily.id, authorName: daily.name, content: daily.say, triggerId: daily.id, delivery: "followup" }).runId!;
+
+  // Pause the schedule: the queued due turn is called off, the owner's message gets a turn of its own, and run-now stays queued.
+  core.saveTrigger({ id: daily.id, enabled: false });
+  expect(core.runs.require(queued.id)).toMatchObject({ status: "skipped", summary: "Called off" });
+  expect(core.runs.require(runNow).status).toBe("queued");
+
+  release();
+  await runtime.waitForRun(first.id);
+  await runtime.waitForRun(runNow);
+  const ownerRun = core.listRuns({ threadId: daily.threadId, limit: 20 }).items.find((r) => r.waiting?.includes(ownerMsg.id) && r.id !== queued.id);
+  expect(ownerRun).toBeDefined();
+  await runtime.waitForRun(ownerRun!.id);
+  expect(core.runs.require(ownerRun!.id).status).toBe("completed");
+  expect(core.runs.require(runNow).status).toBe("completed");
+  expect(t.llm.requests.some((req) => told(req).includes("Also check billing"))).toBe(true);
+});
+
+test("execute waits for an in-flight takeover sweep so sibling NOBODY turns coalesce into one turn", async () => {
+  t = await startDaemon({ coreOptions: { clock: () => new Date(Date.now() + clockOffset) }, script: [{ text: "Handled both." }] });
+  const { core, runtime, continuity } = t.daemon;
+  const daily = trigger(core, DAILY);
+  const r1 = due(core, daily, ago(10), NOBODY);
+  const r2 = due(core, daily, ago(5), NOBODY);
+
+  // Hold waitTakeOver() open as if takeOver() is mid-sweep, move r1 first, then move r2 before resolving.
+  let finishTakeOver!: () => void;
+  const pending = new Promise<void>((resolve) => { finishTakeOver = resolve; });
+  continuity.waitTakeOver = () => pending;
+
+  core.moveRun(r1.id, { podId: core.podId, epoch: 3 });
+  await Bun.sleep(20);
+  // r1 has NOT called the LLM yet because r2 is still waiting on NOBODY and takeOver is in flight.
+  expect(t.llm.requests).toHaveLength(0);
+  core.moveRun(r2.id, { podId: core.podId, epoch: 3 });
+  finishTakeOver();
+
+  await runtime.waitForRun(r1.id);
+  expect(core.runs.require(r1.id).status).toBe("completed");
+  expect(core.runs.require(r2.id)).toMatchObject({ status: "cancelled", summary: RUN_TAKEN_UP_SUMMARY });
+  expect(t.llm.requests).toHaveLength(1);
 });

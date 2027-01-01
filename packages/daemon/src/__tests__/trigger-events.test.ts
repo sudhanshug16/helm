@@ -477,4 +477,34 @@ describe("what happens in Helm itself", () => {
     block();
     expect(turns(core, other)).toHaveLength(17);
   });
+
+  test("without a Hub, helm.task.overdue and helm.computer.offline only start on the trigger's home computer", () => {
+    const { first, others: [second], made } = pods(2, { hub: false });
+    const overdue = on(first.core, "helm.task.overdue");
+    const offline = on(first.core, "helm.computer.offline");
+    const external = on(first.core, "github.**");
+    first.core.createTask({ title: "Overdue invoice", dueAt: at(-1_000) });
+    sync(made);
+    const peer = { id: newId("pod") as PodId, name: "mini", baseUrl: "http://mini:4242", capabilities: { os: "macos", arch: "arm64" } as const };
+    const [e1, e2] = [lifecycle(first), lifecycle(second!)];
+    first.core.registerPod(peer);
+    second!.core.registerPod(peer);
+    now += 11_000;
+    e1.checkPeers();
+    e2.checkPeers();
+    now += 65_000;
+    // Non-home computer (`second`) checks both overdue and peers while leading: starts nothing for home=`first` triggers.
+    e2.checkOverdue();
+    e2.checkPeers();
+    expect(turns(second!.core, overdue)).toEqual([]);
+    expect(turns(second!.core, offline)).toEqual([]);
+    // External events offered on `second` still work as before.
+    expect(second!.events.offer(event("gh-1"))).toHaveLength(1);
+    expect(turns(second!.core, external)).toHaveLength(1);
+    // Home computer (`first`) starts both once, assigned to itself.
+    e1.checkOverdue();
+    e1.checkPeers();
+    expect(turns(first.core, overdue)).toMatchObject([{ podId: first.core.podId, topic: "helm.task.overdue" }]);
+    expect(turns(first.core, offline)).toMatchObject([{ podId: first.core.podId, topic: "helm.computer.offline" }]);
+  });
 });

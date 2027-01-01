@@ -1118,7 +1118,16 @@ export class HelmCore {
 
   /** End the turns that a trigger started and no computer has yet. */
   private callOff(id: TriggerId): void {
-    for (const run of this.listActiveRuns()) if (run.triggerId === id && run.podId === NOBODY && startedByItself(run)) this.skipRun(run.id, { summary: "Called off" });
+    for (const run of this.listActiveRuns()) {
+      if (run.triggerId !== id || !startedByItself(run) || run.status !== "queued" || run.startedAt) continue;
+      if (run.podId !== NOBODY && run.podId !== this.podId) continue;
+      this.skipRun(run.id, { summary: "Called off" });
+      for (const message of (run.waiting ?? []).flatMap((mid) => this.threads.getMessage(mid) ?? [])) {
+        if (message.authorId !== run.triggerId) {
+          this.startRun({ agentId: run.agentId, threadId: run.threadId, taskId: run.taskId, messageId: message.id });
+        }
+      }
+    }
   }
 
   /**
@@ -1209,13 +1218,13 @@ export class HelmCore {
    * that somebody asked for, or that has no trigger, neither takes up others nor is taken up.
    */
   joinQueued(run: AgentRun): AgentRun {
-    if (!startedByItself(run)) return run;
+    if (!startedByItself(run) || !this.stillWanted(run)) return run;
     return this.atomically(() => {
       const messages = [...run.waiting ?? []];
       const joined: AgentRun[] = [];
       for (const other of this.listActiveRuns()) {
         if (other.id === run.id || other.triggerId !== run.triggerId || other.threadId !== run.threadId || !startedByItself(other)
-          || other.podId !== this.podId || other.status !== "queued" || other.startedAt) continue;
+          || other.podId !== this.podId || other.status !== "queued" || other.startedAt || !this.stillWanted(other)) continue;
         const more = (other.waiting ?? []).filter((id) => !messages.includes(id));
         if (messages.length + more.length > MAX_JOINED_MESSAGES) break;
         messages.push(...more);
@@ -1529,6 +1538,13 @@ export class HelmCore {
         case "triggers":
           if (isIdOf("trigger", id)) events.push({ type: "trigger.updated", triggerId: id });
           break;
+        case "settings": {
+          if (id.startsWith("trigger.handover.")) {
+            const triggerId = id.slice("trigger.handover.".length);
+            if (isIdOf("trigger", triggerId)) events.push({ type: "trigger.updated", triggerId });
+          }
+          break;
+        }
         case "tasks": {
           const task = this.tasks.get(id);
           if (!task) break;

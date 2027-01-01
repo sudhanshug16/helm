@@ -404,6 +404,29 @@ describe("without a Hub", () => {
     expect(laptop.seen(off.id)).toEqual(["12-10T09:00 laptop queued"]);
   });
 
+  test("without a Hub, moving a schedule to another computer while the old home is online waits until the old home hears of the move", async () => {
+    const world = new World(["studio", "laptop"]);
+    const [studio, laptop] = world.computers as [Computer, Computer];
+    const made = studio.save({});
+    meet(studio.core, laptop.core);
+    await world.until("2026-12-07T08:59");
+    // Move to laptop while studio is online, before syncing back to studio.
+    laptop.save({ id: made.id, runOn: { podId: laptop.core.podId, only: true } });
+    await world.until("2026-12-07T09:01");
+    // Studio (old home, has not heard yet) ran 09:00; laptop (new home) waited and reported why.
+    expect(studio.seen(made.id)).toEqual(["12-07T09:00 studio queued"]);
+    expect(laptop.runs(made.id)).toEqual([]);
+    expect(laptop.view(made.id).waits).toContain("studio");
+    // Sync both ways: studio acknowledges the move and laptop receives studio's 09:00 run + ACK.
+    meet(studio.core, laptop.core);
+    await world.pass(MINUTE);
+    meet(studio.core, laptop.core);
+    await world.until("2026-12-08T09:01");
+    // Next day runs on laptop only; studio never starts it again.
+    expect(studio.seen(made.id)).toEqual(["12-07T09:00 studio queued"]);
+    expect(laptop.seen(made.id)).toEqual(["12-07T09:00 studio queued", "12-08T09:00 laptop queued"]);
+  });
+
   test("a reminder comes once, also one that is made for the next few seconds", async () => {
     const world = new World(["laptop"]);
     const [laptop] = world.computers as [Computer];
