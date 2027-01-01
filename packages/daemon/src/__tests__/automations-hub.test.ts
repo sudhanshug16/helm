@@ -808,9 +808,29 @@ describe("daemon RPC", () => {
       const acted = await t.rpc("automations.runUiAction", { id: "ui-demo", action: "go", payload: {} });
       expect(acted.spec.title).toBe("acted go");
 
-      expect((await t.rpc("automations.publish", { id: "hello" })).manifest.scope).toBe("shared");
-      const del = await t.rpcRaw("automations.delete", { id: "hello" });
-      expect(del.body).toMatchObject({ ok: false, error: { code: "forbidden" } });
+      // Sharing an automation now publishes into Company Setup on a connected Hub (no local org/shared.git fallback).
+      const pubNoHub = await t.rpcRaw("automations.publish", { id: "hello" });
+      expect(pubNoHub.body).toMatchObject({ ok: false });
+      // Verify automations.publish succeeds against a connected Hub (writes automation into Company Setup).
+      const { createHubServer } = await import("../../../hub/src/server");
+      const { createUser } = await import("../../../hub/src/__tests__/helpers");
+      const hubDataDir = mkdtempSync(join(tmpdir(), "helm-auto-pub-hub-"));
+      const pubHub = createHubServer({ dataDir: hubDataDir, dbPath: ":memory:", log: () => {} });
+      pubHub.listen(0, "127.0.0.1");
+      try {
+        const pubAdmin = await createUser(pubHub, "admin@auto.test", { name: "Admin", role: "admin" });
+        await t.rpc("hub.configure", { config: { enabled: true, url: pubHub.ctx.publicUrl }, apiKey: pubAdmin.key });
+        expect((await t.rpc("automations.publish", { id: "hello" })).manifest.scope).toBe("shared");
+        const setupRes = await fetch(`${pubHub.ctx.publicUrl}/api/setup`, {
+          headers: { authorization: `Bearer ${pubAdmin.key}` },
+        });
+        const setupJson = (await setupRes.json()) as { items?: { kind: string; id: string }[] };
+        expect(setupJson.items?.some((item) => item.kind === "automation" && item.id === "hello")).toBe(true);
+        await t.rpc("hub.configure", { config: { enabled: false, url: "" } });
+      } finally {
+        await pubHub.close();
+        rmSync(hubDataDir, { recursive: true, force: true });
+      }
       expect(await t.rpc("automations.delete", { id: "ui-demo" })).toEqual({ deleted: true });
 
       const created = await t.rpc("issues.create", { kind: "slow_tool", severity: "medium", title: "slow", description: "Bearer abcdefghijklmnop" });
