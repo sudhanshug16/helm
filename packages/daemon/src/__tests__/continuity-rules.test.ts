@@ -741,6 +741,44 @@ describe("a turn that no computer has yet", () => {
     }
   });
 
+  test("one that began, went on elsewhere and lost that computer, too, before it began there: the next one goes on with it, and with what came after it", async () => {
+    let able = true;
+    const write: Record<string, (w: World, schedule: Trigger) => string | Promise<string>> = {
+      "a time": due,
+      "an event": ({ pods: [A] }, { threadId }) => A!.event(A!.core.saveTrigger({ when: { kind: "event", topic: "test.*", about: [] }, say: "Look at it", threadId }), "it")!,
+      "a message from the phone that waited for more than a day": async (w, { threadId }) => {
+        able = false;
+        const runId = w.pods[0]!.sayFromPhone(threadId);
+        await w.play(MINUTE);
+        for (const pod of w.pods) pod.sleep();
+        await w.play(25 * 60 * MINUTE);
+        able = true;
+        openLid(w, w.pods[0]!, true);
+        return runId;
+      },
+    };
+    for (const [what, writeTurn] of Object.entries(write)) {
+      const { w, A, B, C, schedule } = await scheduled({ work: LONG, able: () => able });
+      A.core.setRunPlacement({ order: [A.id, B.id, C.id] });
+      await w.play(5 * SECOND);
+      const runId = await writeTurn(w, schedule);
+      await w.play(3 * MINUTE, () => at(A, runId) === "A3 running");
+      for (const pod of [B, C]) if (pod.asleep) openLid(w, pod, true);
+      await w.play(20 * SECOND);
+      expect([what, at(C, runId)]).toEqual([what, "A3 running"]);
+      B.helmd!.runtime.run = () => undefined; // it still fetches files
+      void A.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      A.sleep();
+      await w.play(3 * MINUTE, () => at(C, runId) === "B5 queued");
+      expect([what, at(C, runId)]).toEqual([what, "B5 queued"]);
+      B.crash();
+      const next = due(w, schedule);
+      await w.play(15 * MINUTE);
+      expect([what, at(C, runId), at(C, next), starts(w, runId), starts(w, next)]).toEqual([what, "C7 completed", "C3 completed", "AC", "C"]);
+    }
+  });
+
   test("an older one and the turn of a laptop that is closed do not wait for each other", async () => {
     const { w, A, B, schedule } = await scheduled({ pods: 2, work: LONG });
     w.hub.restart(); // nobody can take anything for 45 s
