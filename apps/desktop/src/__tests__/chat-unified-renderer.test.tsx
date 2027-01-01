@@ -36,17 +36,17 @@ const receive = (event: HelmStreamEvent) => act(async () => {
 function snapshotAgentDom(container: HTMLElement) {
   const blocks: { kind: "text" | "tools" | "ui"; text: string; stepCount?: number; repeatBadges?: string[]; uiId?: string }[] = [];
   const list = container.querySelector("[data-transcript-list]")!;
-  for (const node of list.querySelectorAll<HTMLElement>("[data-chat-block], [data-live-tool-feed], [data-tool-calls-group], [data-chat-ui]")) {
+  for (const node of list.querySelectorAll<HTMLElement>("[data-chat-block], [data-live-tool-feed], [data-tool-calls-group], [data-ui-part]")) {
     if (node.dataset.chatBlock === "text" && node.closest('[data-message-role="agent"], [data-streaming]')) {
       blocks.push({ kind: "text", text: (node.textContent ?? "").replace(/\s+/g, " ").trim() });
     } else if (node.dataset.liveToolFeed || node.dataset.toolCallsGroup) {
       const count = Number(node.dataset.liveToolFeed ?? node.dataset.toolCallsGroup);
       const repeats = [...node.querySelectorAll<HTMLElement>("[data-tool-repeat]")].map((el) => el.textContent?.trim() ?? "");
       blocks.push({ kind: "tools", text: `${count} steps`, stepCount: count, repeatBadges: repeats });
-    } else if (node.dataset.chatUi) {
+    } else if (node.dataset.uiPart) {
       blocks.push({
         kind: "ui",
-        uiId: node.dataset.chatUi,
+        uiId: node.dataset.uiPart,
         text: (node.textContent ?? "").replace(/\s+/g, " ").trim(),
       });
     }

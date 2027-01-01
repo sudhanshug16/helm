@@ -672,7 +672,7 @@ export const WAITS_WORDS = {
 } as const;
 
 /** Says that a reply was cut short, by what, and which of its calls were cut off with it. Nothing for one that was not. */
-export function cutShortText(calls: readonly ToolCall[], run: Pick<AgentRun, "status" | "summary"> | undefined, byOwner: boolean): string | undefined {
+function cutShortText(calls: readonly ToolCall[], run: Pick<AgentRun, "status" | "summary"> | undefined, byOwner: boolean): string | undefined {
   const names = calls.filter((call) => call.status === "stopped").map(toolCallName);
   if (run?.status !== "cancelled" && !names.length) return undefined;
   const why = run?.summary === RUN_INTERRUPTED_SUMMARY ? `Interrupted by ${byOwner ? "your next message" : "the next message"}.` : "Stopped before it was finished.";

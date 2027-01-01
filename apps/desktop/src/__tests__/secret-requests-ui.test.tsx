@@ -145,8 +145,8 @@ describe("SecretRequestCard", () => {
   test("shows the setup page button and the delivery-specific caption", () => {
     const html = render(secretRequest({ url: "https://linear.app/settings/api", delivery: "file" }));
     expect(html).toContain("Open setup page");
-    expect(html).toContain("Written to a private 0600 temp file on this pod");
-    expect(render(secretRequest())).toContain("Saved directly to this pod&#x27;s local secret store as a reference");
+    expect(html).toContain("Written to a private 0600 temp file on this computer");
+    expect(render(secretRequest())).toContain("Saved directly to this computer&#x27;s local secret store as a reference");
   });
 
   test("submit payload keeps only this card's filled fields", () => {
