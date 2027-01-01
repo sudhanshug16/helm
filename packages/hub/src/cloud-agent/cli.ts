@@ -11,7 +11,9 @@ const stateDir = process.env.HELM_CLOUD_AGENT_STATE_DIR?.trim() || "/var/lib/hel
 const podsRootDir = process.env.HELM_CLOUD_PODS_ROOT?.trim() || "/srv/helm-pods";
 const workspacesRootDir = process.env.HELM_CLOUD_WORKSPACES_ROOT?.trim() || podsRootDir;
 const podImage = process.env.HELM_CLOUD_POD_IMAGE?.trim() || "helm-cloud-pod:latest";
-const maxPods = Number(process.env.HELM_CLOUD_MAX_PODS ?? 40);
+const maxPods = Number(process.env.HELM_CLOUD_MAX_PODS) || undefined;
+const dns = process.env.HELM_CLOUD_POD_DNS?.split(/\s+/).filter(Boolean);
+const hubIp = process.env.HELM_CLOUD_HUB?.trim().split(":")[0]; // setup-host.sh has it with its port.
 const memoryLimit = process.env.HELM_CLOUD_POD_MEMORY?.trim() || "4g";
 const cpuLimit = process.env.HELM_CLOUD_POD_CPUS?.trim() || "2";
 
@@ -38,10 +40,12 @@ const agent = createCloudAgentServer({
   maxPods,
   memoryLimit,
   cpuLimit,
+  dns,
+  hubIp,
 });
 
 agent.listen(port, host);
-console.error(`[helm-cloud-agent] listening on http://${host}:${port} (region=${region}, maxPods=${maxPods}, image=${podImage}, workspaces=${workspacesRootDir})`);
+console.error(`[helm-cloud-agent] listening on http://${host}:${port} (region=${region}, image=${podImage}, workspaces=${workspacesRootDir})`);
 
 process.on("SIGINT", () => {
   void agent.close().finally(() => process.exit(0));

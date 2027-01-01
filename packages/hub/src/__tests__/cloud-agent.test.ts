@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BROWSER_IMAGE, createCloudAgentServer, type CloudAgentOptions } from "../cloud-agent/server";
+import { BROWSER_IMAGE, createCloudAgentServer, podsThatFit, type CloudAgentOptions } from "../cloud-agent/server";
 import { CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
 import { FakeDocker } from "./fake-docker";
 
@@ -29,8 +29,9 @@ function setup(over: Partial<CloudAgentOptions> = {}) {
   const make = () => {
     const agent = createCloudAgentServer({
       region: "test", agentToken: TOKEN, stateDir: join(root, "state"), podsRootDir: join(root, "pods"), docker: docker.run, log: () => {}, startTimeoutMs: 50,
+      maxPods: 5, diskSpace: () => ({ free: 900e9, total: 1000e9 }),
       fetch: async (req) => {
-        if (!docker.containers.get(POD)?.running) throw new Error("connection refused");
+        if (![...docker.containers].some(([name, { running }]) => running && !name.endsWith("-browser"))) throw new Error("connection refused");
         if (req.url.endsWith("/health")) await state.health?.();
         return Response.json({ path: new URL(req.url).pathname, activeRuns: state.activeRuns, activeJobs: state.activeJobs, body: await req.text() });
       },
@@ -69,6 +70,77 @@ test("a pod runs without new privileges, with Chromium's sandbox allowed, and is
   // Keys in these names would be used by helmd itself, against the vendors.
   expect(env).not.toMatch(/ANTHROPIC|OPENAI|GEMINI/);
   expect(statSync(join(root, "pods/u1/pod.env")).mode & 0o777).toBe(0o600);
+});
+
+test("each person's pod runs as a user number of its own, also after another's was deleted or the agent restarted", async () => {
+  const { root, docker, call, make } = setup();
+  const userOf = (id: string) => Number(optionsOf(docker, `helm-pod-${id}`).match(/--user (\d+):\1 /)![1]);
+  const ensure = (id: string, { call: on } = { call }) => on("POST", "/agent/pods/ensure", { ...ENSURE, userId: id, containerName: `helm-pod-${id}` });
+  await ensure("u1");
+  await ensure("u2");
+  const [first, second] = [userOf("u1"), userOf("u2")];
+  expect([first, second]).toEqual([70_000, 70_001]); // Below 60000 are logins, from 100000 on what Ubuntu reserves for theirs.
+  expect(optionsOf(docker, "helm-pod-u2")).toContain(`-v ${join(root, "pods/u2/passwd")}:/etc/passwd:ro`);
+  expect(readFileSync(join(root, "pods/u2/passwd"), "utf8")).toContain("\nhelm:x:70001:70001::/data/home:/bin/bash\n");
+
+  await call("DELETE", "/agent/pods/u1");
+  const later = make();
+  await ensure("u2", later);
+  await ensure("u3", later);
+  expect([userOf("u2"), userOf("u3")]).toEqual([second, 70_002]);
+  expect(docker.did("run").filter((name) => name === "helm-pod-u2")).toHaveLength(1);
+});
+
+test("a pod from when all had user number 1000 gets its own with its next container, which takes its folders and browser token along", async () => {
+  const { root, docker, call, make } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  const file = join(root, "state/pods.json");
+  const { uid, ...old } = JSON.parse(readFileSync(file, "utf8"))[0];
+  writeFileSync(file, JSON.stringify([old]));
+  docker.containers.get(POD)!.label = "made with other options";
+  const { agent } = make();
+  await agent.reconcile();
+  expect(docker.did("run")).toEqual([BROWSER, POD, POD]); // The browser's stays: its token is the same.
+  expect(optionsOf(docker, POD)).toContain("--user 70000:70000");
+  expect(JSON.parse(readFileSync(file, "utf8"))[0]).toEqual({ ...old, uid });
+});
+
+test("pods have no swap, ask public DNS servers, and find a Hub that has only a private address", async () => {
+  const { docker, call } = setup({ dns: ["1.1.1.1", "9.9.9.9"], hubIp: "100.101.102.103" });
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  for (const name of [POD, BROWSER]) {
+    const options = optionsOf(docker, name);
+    expect(options).toMatch(/--memory (\S+) --memory-swap \1 /);
+    expect(options).toContain("--dns 1.1.1.1 --dns 9.9.9.9");
+  }
+  expect(optionsOf(docker, POD)).toContain("--add-host hub.example.com:100.101.102.103");
+  expect(docker.calls.find(([a, b]) => a === "network" && b === "create")).toContain("--ipv6=false");
+  await call("POST", "/agent/pods/ensure", { ...ENSURE, hubUrl: "http://100.101.102.103:4343" });
+  expect(optionsOf(docker, POD)).not.toContain("--add-host");
+});
+
+test("a machine takes as many pods as its memory has room for", async () => {
+  const gib = 1024 ** 3;
+  expect([2, 16, 31, 64].map((n) => podsThatFit(n * gib, "4g"))).toEqual([1, 3, 6, 12]);
+  expect(podsThatFit(16 * gib, "2048m")).toBe(5);
+  expect(() => podsThatFit(gib, "lots")).toThrow("not an amount of memory");
+  const { call } = setup({ maxPods: 1 });
+  expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
+  expect(await call("POST", "/agent/pods/ensure", { ...ENSURE, userId: "u2" })).toMatchObject({ status: 507, body: { error: expect.stringContaining("all 1 places") } });
+});
+
+test("a machine whose disk is almost full says so and takes no new pods, while the others work on", async () => {
+  const disk = { free: 900e9, total: 1000e9 };
+  const said: string[] = [];
+  const { call, agent } = setup({ diskSpace: () => disk, log: (line) => said.push(line) });
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  expect((await call("GET", "/agent/health")).body.problem).toBeUndefined();
+  disk.free = 20e9;
+  expect(await call("POST", "/agent/pods/ensure", { ...ENSURE, userId: "u2" })).toMatchObject({ status: 507, body: { error: expect.stringContaining("has only 18.6 of 931 GB left") } });
+  expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
+  expect((await call("GET", "/agent/health")).body.problem).toContain("takes no new pods");
+  await agent.reconcile();
+  expect(said.join()).toContain("takes no new pods");
 });
 
 test("the public browser is pinned, unprivileged, limited and has no folders, port or secrets but its own token", async () => {

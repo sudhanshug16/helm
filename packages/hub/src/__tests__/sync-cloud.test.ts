@@ -381,6 +381,48 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect(selectBestCloudHost(hosts, counts, { timezone: "Asia/Kolkata" })?.region).toBe("eu-west-1");
   });
 
+  test("a new pod goes where there is room: each host says so itself, and one that is full, in trouble or away gets none", async () => {
+    const health: Record<string, unknown> = { office: { ok: true, maxPods: 1 }, spare: { ok: true, maxPods: 3, problem: "the disk is almost full" } };
+    const ensured: string[] = [];
+    const hub = createHubServer({
+      dataDir: tempDir("helm-hub-hosts-"), dbPath: ":memory:", log: () => {},
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        const answer = health[url.hostname];
+        if (!answer) throw new Error("no route to host");
+        if (url.pathname === "/agent/health") return Response.json(answer);
+        ensured.push(url.hostname);
+        return Response.json({ ok: true });
+      },
+    });
+    cleanups.push(() => hub.close());
+    const call = async (key: string, method: string, path: string, body?: unknown) => {
+      const res = await hub.fetch(new Request(`http://hub.local${path}`, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify(body) }));
+      return { status: res.status, json: (await res.json()) as any };
+    };
+    const added = [];
+    for (const region of ["office", "spare", "away"]) {
+      added.push((await call(hub.adminKey, "POST", "/api/admin/cloud/hosts", { region, label: region, endpointUrl: `http://${region}:4444`, agentToken: "hca_secret" })).json.host);
+    }
+    expect(added).toMatchObject([
+      { maxPods: 1, lastHealthError: null }, { maxPods: 3, lastHealthError: "the disk is almost full" }, { maxPods: 0, lastHealthError: "no route to host" },
+    ]);
+
+    const [ada, bob] = [await createUser(hub, "ada@example.com"), await createUser(hub, "bob@example.com")];
+    const ensure = (user: typeof ada) => call(user.apiKey.key, "POST", "/api/cloud/pod/ensure", {});
+    expect(await ensure(ada)).toMatchObject({ status: 201, json: { pod: { region: "office" } } });
+    const refused = await ensure(bob);
+    expect(refused.status).toBe(502);
+    expect(refused.json.error).toBe("No Cloud Pod host can take another pod. away: no route to host. office: all 1 places are taken. spare: the disk is almost full.");
+
+    // Not tied to the host that couldn't take it, and no check in the dashboard is needed first.
+    health.away = { ok: true, maxPods: 1 };
+    expect(await ensure(bob)).toMatchObject({ status: 201, json: { pod: { region: "away" } } });
+    health.office = { ok: true, maxPods: 1, problem: "the disk is almost full" };
+    expect((await ensure(ada)).status).toBe(200);
+    expect(ensured).toEqual(["office", "away", "office"]);
+  });
+
   test("end-to-end Hub -> regional Cloud Agent provisioning and /pods/me HTTP + WebSocket proxy", async () => {
     // 1. Start a fake per-user helmd backend (HTTP + WS echo).
     const fakePod = Bun.serve<{ auth: string | null }>({
@@ -418,6 +460,7 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
       podsRootDir: tempDir("helm-agent-pods-"),
       basePort: fakePod.port, // first allocated port hits fakePod!
       docker: docker.run,
+      diskSpace: () => ({ free: 900e9, total: 1000e9 }),
     });
     const agentSrv = agent.listen(0, "127.0.0.1");
     cleanups.push(() => agent.close());
@@ -437,7 +480,6 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
         label: "Mumbai EC2 #1",
         endpointUrl: agentUrl,
         agentToken,
-        maxPods: 40,
       }),
     });
     expect(regHost.status).toBe(201);

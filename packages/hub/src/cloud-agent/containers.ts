@@ -114,8 +114,9 @@ export class Containers {
     if (state) await this.retire(name, state.fingerprint);
   }
 
+  /** Without IPv6, because the machine's rules for pods (setup-host.sh) are about IPv4 addresses. */
   async ensureNetwork(name: string, subnet: string): Promise<void> {
-    if (!(await this.docker(["network", "inspect", name])).ok) await this.must(["network", "create", "--driver", "bridge", "--subnet", subnet, name]);
+    if (!(await this.docker(["network", "inspect", name])).ok) await this.must(["network", "create", "--driver", "bridge", "--ipv6=false", "--subnet", subnet, name]);
   }
 
   async removeNetwork(name: string): Promise<void> {

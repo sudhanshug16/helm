@@ -723,7 +723,7 @@ export const DaemonSystemMethods = {
       preferredRegion: z.string().nullable(),
       error: z.string().optional(),
     }),
-    "Read this user's AWS Cloud Pod status and available regions from Helm Hub.",
+    "Read this user's Cloud Pod status and available regions from Helm Hub.",
   ),
   "hub.cloud.ensure": method(
     z.object({
@@ -734,7 +734,7 @@ export const DaemonSystemMethods = {
       pod: HubCloudPodSchema,
       provisioned: z.boolean(),
     }),
-    "Ensure this user has a running Cloud Pod on the nearest AWS region (auto-provisions on first call).",
+    "Ensure this user has a running Cloud Pod in the nearest region (auto-provisions on first call).",
   ),
   "hub.cloud.restart": method(
     Empty,

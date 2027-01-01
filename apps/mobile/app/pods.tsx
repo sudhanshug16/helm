@@ -364,7 +364,7 @@ export default function PodsScreen() {
           <Button label="Cancel" onPress={() => setConnectingCloud(false)} />
           <Button tone="primary" label="Connect" loading={busy === "cloud-add"} disabled={!cloudForm.hubUrl.trim() || !cloudForm.apiKey.trim()} onPress={() => void connectCloudPod()} />
         </View>}>
-        <Text style={s.muted}>Auto-provisions your nearest AWS Cloud Pod and connects directly over HTTPS — no Tailscale required.</Text>
+        <Text style={s.muted}>Auto-provisions your nearest Cloud Pod and connects directly over HTTPS — no Tailscale required.</Text>
         <Field label="Helm Hub URL" placeholder="https://helm.noscrubs.dev" value={cloudForm.hubUrl}
           onChangeText={(hubUrl) => setCloudForm((now) => ({ ...now, hubUrl }))} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
         <Field label="Hub API key" placeholder="hk_…" value={cloudForm.apiKey}

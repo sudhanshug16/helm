@@ -192,6 +192,7 @@ async function cloud() {
   const agentToken = "hca_test_secret_token_123456";
   const agent = createCloudAgentServer({
     region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {},
+    diskSpace: () => ({ free: 900e9, total: 1000e9 }),
     docker: async (args) => {
       const isPod = /^helm-pod-(?!.*-(browser|net)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
       if (isPod && args[0] === "stop") {

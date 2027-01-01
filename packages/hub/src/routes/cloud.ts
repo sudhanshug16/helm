@@ -7,9 +7,9 @@ import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
 
 /**
- * Multi-region AWS Cloud Pod orchestration + Hub reverse proxy (`/pods/me/*`).
+ * Multi-region Cloud Pod orchestration + Hub reverse proxy (`/pods/me/*`).
  *
- * - Admins register one or more regional EC2 hosts (`hub_cloud_hosts`, e.g. `ap-south-1`, `us-east-1`).
+ * - Admins register one or more machines (`hub_cloud_hosts`). Their region is an AWS one, or any name (e.g. `office`).
  * - On user login / `POST /api/cloud/pod/ensure`, Hub picks the nearest enabled host with free capacity
  *   (from user preference → IANA timezone → Cloudflare country header → least-loaded fallback) and asks
  *   that regional host's Cloud Pod Agent to ensure the user's container.
@@ -118,7 +118,7 @@ function haversineKm(a: LatLon, b: LatLon): number {
 /**
  * Pick the best enabled Cloud Pod host with available capacity for a user:
  * 1. Exact preferred/requested region match (least-loaded host in that region).
- * 2. Nearest geographic host using timezone or `CF-IPCountry` hint.
+ * 2. Nearest geographic host using timezone or `CF-IPCountry` hint. One whose region is not a known AWS one comes last.
  * 3. Least-loaded enabled host globally as fallback.
  */
 export function selectBestCloudHost(
@@ -164,11 +164,10 @@ export function containerNameForUser(userId: string): string {
 }
 
 const CreateHostSchema = z.object({
-  region: z.string().trim().min(2).max(64).regex(/^[a-z0-9-]+$/i, "region must be letters, digits, or hyphens (e.g. ap-south-1)"),
+  region: z.string().trim().min(2).max(64).regex(/^[a-z0-9-]+$/i, "region must be letters, digits, or hyphens (e.g. office or ap-south-1)"),
   label: z.string().trim().min(1).max(120),
   endpointUrl: z.string().trim().url(),
   agentToken: z.string().trim().min(8).max(512),
-  maxPods: z.number().int().min(1).max(500).default(40),
   enabled: z.boolean().default(true),
 });
 
@@ -177,7 +176,6 @@ const PatchHostSchema = z.object({
   label: z.string().trim().min(1).max(120).optional(),
   endpointUrl: z.string().trim().url().optional(),
   agentToken: z.string().trim().min(8).max(512).optional(),
-  maxPods: z.number().int().min(1).max(500).optional(),
   enabled: z.boolean().optional(),
 });
 
@@ -205,6 +203,7 @@ async function callCloudAgent(
   method: string,
   path: string,
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; status: number; json: Record<string, unknown>; text: string }> {
   const url = `${host.endpointUrl.replace(/\/+$/, "")}${path}`;
   const req = new Request(url, {
@@ -214,6 +213,7 @@ async function callCloudAgent(
       ...(body !== undefined ? { "content-type": "application/json" } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const res = await ctx.fetch(req);
   const text = await res.text();
@@ -225,6 +225,17 @@ async function callCloudAgent(
     /* ignore non-JSON body */
   }
   return { ok: res.ok, status: res.status, json, text };
+}
+
+/** Asks a host how it is, and keeps what it says: how many pods it has room for, and what is wrong with it. */
+async function checkCloudHost(ctx: HubContext, host: StoredCloudHost): Promise<StoredCloudHost> {
+  const patch = await callCloudAgent(ctx, host, "GET", "/agent/health", undefined, AbortSignal.timeout(10_000)).then(
+    ({ ok, status, json }) => ok
+      ? { maxPods: Number(json.maxPods) || 0, lastHealthError: typeof json.problem === "string" ? json.problem : null }
+      : { lastHealthError: String(json.error ?? `HTTP ${status}`) },
+    (err) => ({ lastHealthError: err instanceof Error ? err.message : String(err) }),
+  );
+  return ctx.store.syncCloud.updateCloudHost(host.id, { ...patch, lastHealthAt: new Date().toISOString() }) ?? host;
 }
 
 /**
@@ -244,17 +255,18 @@ export async function ensureUserCloudPod(
   // A pod stays where its files are, also on a host that takes no new ones.
   let host: StoredCloudHost | null = existing ? ctx.store.syncCloud.getCloudHost(existing.hostId) : null;
   if (!host) {
-    const hosts = ctx.store.syncCloud.listCloudHosts({ enabledOnly: true });
-    const counts = ctx.store.syncCloud.countPodsByHost();
-    host = selectBestCloudHost(hosts, counts, {
+    // Asked now, because a pod stays where it is first put: not on a machine that is full or can't be reached.
+    const hosts = await Promise.all(ctx.store.syncCloud.listCloudHosts({ enabledOnly: true }).map((h) => checkCloudHost(ctx, h)));
+    host = selectBestCloudHost(hosts.filter((h) => !h.lastHealthError), ctx.store.syncCloud.countPodsByHost(), {
       requestedRegion: opts.requestedRegion,
       preferredRegion: ctx.store.syncCloud.getUserPreferredRegion(user.id),
       timezone: opts.timezone,
       countryCode: opts.countryCode,
     });
-  }
-  if (!host) {
-    throw new Error("No enabled Cloud Pod host has available capacity. Register a regional host in Hub Dashboard → Cloud Pods.");
+    if (!host) {
+      const why = hosts.map((h) => ` ${h.label}: ${h.lastHealthError ?? `all ${h.maxPods} places are taken`}.`).join("");
+      throw new Error(`No Cloud Pod host can take another pod.${why || " Register one in Hub Dashboard → Cloud Pods."}`);
+    }
   }
 
   const ownerToken = existing?.ownerToken ?? `hcp_${randomBytes(24).toString("base64url")}`;
@@ -375,7 +387,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, CreateHostSchema);
     if (!body.ok) return body.response;
     try {
-      const host = ctx.store.syncCloud.createCloudHost(body.data);
+      const host = await checkCloudHost(ctx, ctx.store.syncCloud.createCloudHost(body.data));
       return c.json({ host: ctx.store.syncCloud.sanitizeCloudHost(host, 0) }, 201);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -406,21 +418,8 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   app.post("/api/admin/cloud/hosts/:hostId/health", admin, async (c) => {
     const host = ctx.store.syncCloud.getCloudHost(c.req.param("hostId"));
     if (!host) return c.json({ error: "cloud host not found" }, 404);
-    const now = new Date().toISOString();
-    try {
-      const resp = await callCloudAgent(ctx, host, "GET", "/agent/health");
-      if (!resp.ok) {
-        const errMsg = String(resp.json.error ?? `HTTP ${resp.status}`);
-        const updated = ctx.store.syncCloud.updateCloudHost(host.id, { lastHealthAt: now, lastHealthError: errMsg })!;
-        return c.json({ ok: false, error: errMsg, host: ctx.store.syncCloud.sanitizeCloudHost(updated) }, 502);
-      }
-      const updated = ctx.store.syncCloud.updateCloudHost(host.id, { lastHealthAt: now, lastHealthError: null })!;
-      return c.json({ ok: true, agent: resp.json, host: ctx.store.syncCloud.sanitizeCloudHost(updated) });
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const updated = ctx.store.syncCloud.updateCloudHost(host.id, { lastHealthAt: now, lastHealthError: errMsg })!;
-      return c.json({ ok: false, error: errMsg, host: ctx.store.syncCloud.sanitizeCloudHost(updated) }, 502);
-    }
+    const checked = ctx.store.syncCloud.sanitizeCloudHost(await checkCloudHost(ctx, host));
+    return c.json({ ok: !checked.lastHealthError, host: checked });
   });
 
   // -- Admin: manage per-user Cloud Pods -----------------------------------
