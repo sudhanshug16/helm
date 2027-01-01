@@ -228,12 +228,19 @@ export function useThreadLive(threadId: string | undefined): ThreadLive {
 
 /** The only computer that runs this chat, if the owner chose one. */
 export function useThreadPin(threadId: ThreadId): PodId | undefined {
-  const stored = useMemo(() => chats.thread(threadId), [threadId]);
+  // The lists are not loaded when a chat is opened from a notification, say.
+  const [opened, setOpened] = useState(() => chats.thread(threadId));
+  useEffect(() => {
+    setOpened(chats.thread(threadId));
+    return chatSync.onEvent((event) => { if (event.type === "thread.updated" && event.thread.id === threadId) setOpened(event.thread); });
+  }, [threadId]);
   const read = () => {
     const { active, archived } = streamStore.getSnapshot().threads;
-    return ([...(active?.items ?? []), ...(archived?.items ?? [])].find((thread) => thread.id === threadId) ?? stored)?.pinnedPodId;
+    const listed = [active, archived].flatMap((list) => list?.items.find((thread) => thread.id === threadId) ?? [])[0];
+    return listed && (listed.pinnedPodId ?? null);
   };
-  return useSyncExternalStore(streamStore.subscribe, read, read);
+  const listed = useSyncExternalStore(streamStore.subscribe, read, read);
+  return (listed === undefined ? opened?.pinnedPodId : listed) ?? undefined;
 }
 
 /** Messages this phone still has to send, oldest first. */
