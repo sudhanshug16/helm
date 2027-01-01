@@ -670,6 +670,14 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           onSendMessage={callbacks.onSendMessage}
         />
       );
+    case "ui":
+      return (
+        <View style={{ alignSelf: "stretch", gap: 6 }}>
+          {!item.continued ? <AgentHeader name={callbacks.roleName ?? "Helm"} /> : null}
+          <UiPart ui={item.ui} onOpenLink={callbacks.onOpenLink} onSendMessage={callbacks.onSendMessage} />
+          {item.cutShort ? <MessageNote text={item.cutShort} /> : null}
+        </View>
+      );
     case "event":
       return <EventRow row={item} onOpenThread={callbacks.onOpenThread} onOpenLink={callbacks.onOpenLink} />;
     case "settled_handoff":

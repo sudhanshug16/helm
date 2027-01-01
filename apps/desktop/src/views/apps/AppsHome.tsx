@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { AppId, AppSummary, HubAppId, HubCatalogueApp } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
+import { useDraft } from "../../lib/drafts";
 import { MenuButton, MenuItem } from "./MenuButton";
 import { appHasAttentionDot, formatRelativeTime } from "./app-helpers";
 
@@ -61,7 +62,7 @@ function AppIconBadge({ icon, name, company }: { icon?: string; name: string; co
 export function AppsHome(props: AppsHomeProps) {
   const { apps, catalogue, catalogueLoading, catalogueError, listError, offline, now = Date.now() } = props;
   const [search, setSearch] = useState("");
-  const [prompt, setPrompt] = useState("");
+  const [prompt, setPrompt, clearPrompt] = useDraft("apps.home.prompt", "");
   const [blankName, setBlankName] = useState<string | undefined>();
   const [renaming, setRenaming] = useState<{ id: AppId; name: string } | undefined>();
   const [deleting, setDeleting] = useState<AppSummary | undefined>();
@@ -116,7 +117,7 @@ export function AppsHome(props: AppsHomeProps) {
     if (!trimmed || busy) return;
     void run("build", async () => {
       await props.onBuildFromPrompt(trimmed);
-      setPrompt("");
+      clearPrompt();
     });
   };
 

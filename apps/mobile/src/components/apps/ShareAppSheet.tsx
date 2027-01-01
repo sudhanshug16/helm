@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View } from "react-native";
 import type { AppDoc, AppOrigin } from "@helm/protocol";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Feedback, ModalSheet, SegmentedControl, useUi } from "../ui";
 import { humanizeValue } from "./types";
@@ -34,21 +35,28 @@ export function ShareAppSheet({
 }) {
   const s = useUi();
   const c = useThemeColors();
-  const [name, setName] = useState(doc.name);
-  const [about, setAbout] = useState(doc.description ?? "");
-  const [audience, setAudience] = useState<"everybody" | "opt_in">("opt_in");
-  const [words, setWords] = useState("");
+  const savedValues = useMemo(
+    () => ({
+      name: doc.name,
+      about: doc.description ?? "",
+      audience: "opt_in",
+      words: "",
+    }),
+    [doc.description, doc.name],
+  );
+  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(`app.share.${doc.id}`, savedValues);
+  const name = String(values.name ?? "");
+  const about = String(values.about ?? "");
+  const audience = values.audience === "everybody" ? "everybody" : "opt_in";
+  const words = String(values.words ?? "");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
 
   useEffect(() => {
     if (visible) {
-      setName(doc.name);
-      setAbout(doc.description ?? "");
-      setWords("");
       setResult(undefined);
     }
-  }, [doc.description, doc.name, visible]);
+  }, [visible]);
 
   const capabilities = useMemo(() => {
     const reads = new Set<string>();
@@ -86,6 +94,7 @@ export function ShareAppSheet({
         audience,
         ...(words.trim() ? { words: words.trim() } : {}),
       });
+      clearForm();
       setResult({
         text: res.state === "waiting"
           ? `Sent to an admin for approval. ${res.message}`
@@ -124,7 +133,7 @@ export function ShareAppSheet({
 
       <View style={{ gap: 6 }}>
         <Text style={s.label}>Who gets it</Text>
-        <SegmentedControl options={AUDIENCES} value={audience} onChange={setAudience} disabled={busy} />
+        <SegmentedControl options={AUDIENCES} value={audience} onChange={(v) => setField("audience", v)} disabled={busy} />
         <Text style={s.muted}>
           {audience === "everybody"
             ? "Added automatically for everybody in the company."
@@ -134,12 +143,32 @@ export function ShareAppSheet({
 
       <View style={{ gap: 6 }}>
         <Text style={s.label}>Name</Text>
-        <TextInput value={name} onChangeText={setName} placeholder="App name" placeholderTextColor={c.muted} style={s.input} accessibilityLabel="App name" />
+        <TextInput value={name} onChangeText={(text) => setField("name", text)} placeholder="App name" placeholderTextColor={c.muted} style={s.input} accessibilityLabel="App name" />
+        {Object.prototype.hasOwnProperty.call(remoteChanges, "name") ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+              Updated elsewhere: {formatRemoteFieldValue(remoteChanges.name)}
+            </Text>
+            <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue("name")}>
+              <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
 
       <View style={{ gap: 6 }}>
         <Text style={s.label}>One line about it</Text>
-        <TextInput value={about} onChangeText={setAbout} placeholder="What this app helps people do" placeholderTextColor={c.muted} style={s.input} accessibilityLabel="Description" />
+        <TextInput value={about} onChangeText={(text) => setField("about", text)} placeholder="What this app helps people do" placeholderTextColor={c.muted} style={s.input} accessibilityLabel="Description" />
+        {Object.prototype.hasOwnProperty.call(remoteChanges, "about") ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+              Updated elsewhere: {formatRemoteFieldValue(remoteChanges.about)}
+            </Text>
+            <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue("about")}>
+              <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
 
       {isUpdate ? (
@@ -147,7 +176,7 @@ export function ShareAppSheet({
           <Text style={s.label}>What changed</Text>
           <TextInput
             value={words}
-            onChangeText={setWords}
+            onChangeText={(text) => setField("words", text)}
             placeholder="e.g. Added a priority filter and bag count"
             placeholderTextColor={c.muted}
             multiline

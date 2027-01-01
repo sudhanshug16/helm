@@ -5,6 +5,7 @@ import {
   type AppRecordCommentsComponent, type AppRecordHistoryComponent, type StudioLinkValue,
 } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
+import { useDraft } from "../../lib/drafts";
 import { Banner, Button, EmptyState, Feedback, StatusDot, useUi } from "../ui";
 import { displayValue, present, shortClockTime, sourceRows, type MobileAppHost } from "./types";
 
@@ -132,7 +133,10 @@ export function RecordCommentsPart({
   const c = useThemeColors();
   const recordId = resolveRecordId(host, component.query, component.recordId);
   const [items, setItems] = useState<{ id: string; at: string; by: string; text: string }[]>();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft, clearCommentDraft] = useDraft(
+    recordId ? `app.comment.${host.appId}.${component.resource}.${recordId}` : undefined,
+    "",
+  );
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
@@ -172,7 +176,7 @@ export function RecordCommentsPart({
         addText: text,
       });
       setItems(updated);
-      setDraft("");
+      clearCommentDraft();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Couldn't post comment.");
     } finally {

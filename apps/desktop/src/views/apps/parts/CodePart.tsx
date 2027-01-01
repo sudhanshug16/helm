@@ -177,7 +177,7 @@ export function CodePart({
                 setReloadTick((t) => t + 1);
               }}
             >
-              Try again
+              Show again
             </button>
           )}
         </div>

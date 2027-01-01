@@ -835,7 +835,7 @@ export function AppSandboxFrame({
   toolInput,
   toolResult,
   hasTools = false,
-  bootTimeoutMs = 3_000,
+  bootTimeoutMs = 5_000,
   pingIntervalMs = 3_500,
   hangTimeoutMs = 2_500,
   className,
@@ -928,6 +928,13 @@ export function AppSandboxFrame({
       latest.current.onError?.(reason);
     };
 
+    // One boot deadline from mount covering both shell load (`ready`) and view boot (`booted`/`ui/initialize`).
+    if (bootTimeoutMs > 0) {
+      bootTimer = setTimeout(() => {
+        if (!booted.current) failFrame("The view stopped responding while loading.");
+      }, bootTimeoutMs);
+    }
+
     const startPingLoop = () => {
       if (pingInterval || pingIntervalMs <= 0) return;
       pingInterval = setInterval(() => {
@@ -971,11 +978,6 @@ export function AppSandboxFrame({
             theme: readHelmSandboxTheme(),
           });
           frame.current?.contentWindow?.postMessage({ __helmAppHost: "render", doc }, "*");
-          if (bootTimeoutMs > 0) {
-            bootTimer = setTimeout(() => {
-              if (!booted.current) failFrame("The view stopped responding while loading.");
-            }, bootTimeoutMs);
-          }
         } catch (err) {
           failFrame(errorText(err));
         }
