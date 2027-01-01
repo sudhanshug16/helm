@@ -857,11 +857,28 @@ export class HelmDaemon {
       triggers: this.triggers,
       secrets: this.secrets,
       hubConfig: this.hubClient,
-      automations: { has: (id) => !!this.automationStore.get(id) },
+      automations: {
+        has: (id) => !!this.automationStore.get(id),
+        get: (id) => this.automationStore.get(id),
+      },
       runtime: () => this.runtime,
       ...(this.opts.which ? { which: this.opts.which } : {}),
       dataDir: this.config.dataDir,
       purgeAppCache: () => this.apps.runtime.purgeCache(),
+      captureScreenshots: async (appId) => {
+        try {
+          const looked = await Promise.race([
+            self.appLook.look({ appId, size: "wide", theme: "light" }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
+          ]);
+          const b64 = looked?.screenshot?.base64;
+          if (!b64) return [];
+          const uri = `data:image/png;base64,${b64}`;
+          return uri.length <= 512 * 1024 ? [uri] : [];
+        } catch {
+          return [];
+        }
+      },
       onNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "hub" }),
       logger: this.logger,
     });

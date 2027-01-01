@@ -126,17 +126,26 @@ pub fn chat_of(found: str) -> str {
 
 /// A shell that outlives the app waits for its end, then opens it again without bringing Ardia up.
 priv fn relaunch(config: helm.Config) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let c = std.sys.command("/bin/sh")
-    let target = if std.os.target() is .Linux {
-        let appimage = helm.engine.env_value(config.env, "APPIMAGE")
-        if !appimage.is_empty() { appimage } else { config.path.clone() }
-    } else { config.path.clone() }
-    let script = match std.os.target() {
-        // Strip AppImage mount variables so the new binary mounts fresh.
-        .Linux => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; if [ -n \"$$APPDIR\" ]; then for k in LD_LIBRARY_PATH XDG_DATA_DIRS; do eval v=\\$$$$k; if [ -n \"$$v\" ]; then out=; IFS=:; for p in $$v; do case \"$$p\" in \"$$APPDIR\"*) ;; *) out=\"$${out:+$$out:}$$p\" ;; esac; done; unset IFS; export \"$$k=$$out\"; fi; done; fi; unset APPIMAGE APPDIR ARGV0 OWD; exec \"$$2\" --helm-quiet"
-        _ => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec /usr/bin/open -n \"$$2\" --args --helm-quiet"
+    let c = if std.os.target() is .Windows {
+        // The old instance already marked app.lock with 'e' (helm_ends), so the new helm.exe waits
+        // in helm_only_one until the old process exits, then cleans up helm.exe.old on startup.
+        let p = std.sys.command(config.path)
+        p.args.push("--helm-quiet")
+        p
+    } else {
+        let p = std.sys.command("/bin/sh")
+        let target = if std.os.target() is .Linux {
+            let appimage = helm.engine.env_value(config.env, "APPIMAGE")
+            if !appimage.is_empty() { appimage } else { config.path.clone() }
+        } else { config.path.clone() }
+        let script = match std.os.target() {
+            // Strip AppImage mount variables so the new binary mounts fresh.
+            .Linux => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; if [ -n \"$$APPDIR\" ]; then for k in LD_LIBRARY_PATH XDG_DATA_DIRS; do eval v=\\$$$$k; if [ -n \"$$v\" ]; then out=; IFS=:; for p in $$v; do case \"$$p\" in \"$$APPDIR\"*) ;; *) out=\"$${out:+$$out:}$$p\" ;; esac; done; unset IFS; export \"$$k=$$out\"; fi; done; fi; unset APPIMAGE APPDIR ARGV0 OWD; exec \"$$2\" --helm-quiet"
+            _ => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec /usr/bin/open -n \"$$2\" --args --helm-quiet"
+        }
+        for a in ["-c", script, "helm-restart", "${std.sys.Process.pid()}", target] { p.args.push(a.clone()) }
+        p
     }
-    for a in ["-c", script, "helm-restart", "${std.sys.Process.pid()}", target] { c.args.push(a.clone()) }
     let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
     match try std.sys.spawn_io(c, how) {
         .Ok(child) => {

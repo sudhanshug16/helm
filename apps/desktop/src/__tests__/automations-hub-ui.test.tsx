@@ -323,7 +323,7 @@ describe("HubSettings", () => {
       log: [{ seq: 1, at: "2027-01-01T00:00:00.000Z", actorId: "usr_boss", actor: "boss@example.com", action: "Signed out a device", userId: "usr_1", user: "sam@example.com", detail: "Old Mac" }],
     } }} />);
     expect(inputTag(html, "hubInviteLink")).toBe("");
-    for (const text of ["Your devices", "MacBook", "This one", "Cloud container", "Never used", "Add a device", "boss@example.com", "Signed out a device", "Old Mac"]) expect(html).toContain(text);
+    for (const text of ["Your devices", "MacBook", "This one", "Cloud computer", "Never used", "Add a device", "boss@example.com", "Signed out a device", "Old Mac"]) expect(html).toContain(text);
   });
 
   test("turns what was typed into settings, without the key", () => {

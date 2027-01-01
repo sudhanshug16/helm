@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppId, AppSummary, HubAppId, HubCatalogueApp } from "@helm/protocol";
+import type { AppId, AppRemovedNotice, AppSummary, HubAppId, HubCatalogueApp } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { useDraft } from "../../lib/drafts";
 import { MenuButton, MenuItem } from "./MenuButton";
@@ -25,6 +25,9 @@ import { appHasAttentionDot, formatRelativeTime } from "./app-helpers";
 export interface AppsHomeProps {
   apps: readonly AppSummary[] | undefined;
   catalogue: readonly HubCatalogueApp[] | undefined;
+  companyName?: string;
+  companyIcon?: string;
+  removedNotices?: readonly AppRemovedNotice[];
   catalogueLoading?: boolean;
   catalogueError?: string;
   listError?: string;
@@ -34,6 +37,7 @@ export interface AppsHomeProps {
   onRetryList(): void;
   onRetryCatalogue?(): void;
   onCheckUpdates?(): Promise<void>;
+  onDismissRemovedNotice?(noticeId: string): Promise<void>;
   onOpen(appId: AppId, opts?: { edit?: boolean; openHistory?: boolean; openShare?: boolean }): void;
   onBuildFromPrompt(prompt: string): Promise<void>;
   onCreateBlank(name: string): Promise<void>;
@@ -60,7 +64,9 @@ function AppIconBadge({ icon, name, company }: { icon?: string; name: string; co
 }
 
 export function AppsHome(props: AppsHomeProps) {
-  const { apps, catalogue, catalogueLoading, catalogueError, listError, offline, now = Date.now() } = props;
+  const { apps, catalogue, companyName, companyIcon, removedNotices, catalogueLoading, catalogueError, listError, offline, now = Date.now() } = props;
+  const companyDisplay = companyName?.trim();
+  const companyIconTrimmed = companyIcon?.trim();
   const [search, setSearch] = useState("");
   const [prompt, setPrompt, clearPrompt] = useDraft("apps.home.prompt", "");
   const [blankName, setBlankName] = useState<string | undefined>();
@@ -272,6 +278,36 @@ export function AppsHome(props: AppsHomeProps) {
       )}
 
       <div className="mx-auto flex w-full max-w-[820px] flex-col gap-6 px-4 pt-6 pb-12 sm:px-6">
+        {/* Notices when a company app was turned off or removed */}
+        {removedNotices && removedNotices.length > 0 && (
+          <div className="flex flex-col gap-2" data-apps-removed-notices>
+            {removedNotices.map((n) => (
+              <div
+                key={n.id}
+                role="status"
+                className="flex items-start gap-3 rounded-xl border border-warn/30 bg-warn-soft px-4 py-3 text-xs text-fg"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-fg">
+                    {n.appName} was {n.kind === "recalled" ? "removed" : "turned off"} by {companyDisplay || "your company"}
+                  </p>
+                  <p className="mt-0.5 text-fg-2">{n.reason}</p>
+                </div>
+                {props.onDismissRemovedNotice && (
+                  <button
+                    type="button"
+                    aria-label={`Dismiss notice for ${n.appName}`}
+                    onClick={() => void run(`dismiss:${n.id}`, () => props.onDismissRemovedNotice!(n.id))}
+                    className="btn h-7 shrink-0 px-2.5 text-xs"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* One prompt box: "What should it do?" */}
         <div className="flex flex-col gap-2">
           <div
@@ -460,8 +496,13 @@ export function AppsHome(props: AppsHomeProps) {
             {/* From your company */}
             {fromCompany.length > 0 && (
               <div className="flex flex-col gap-2" data-section="from-company">
-                <div className="flex items-baseline gap-2 px-0.5">
-                  <h2 className="section-title">From your company</h2>
+                <div className="flex items-center gap-2 px-0.5">
+                  {companyIconTrimmed && (
+                    companyIconTrimmed.startsWith("data:image/")
+                      ? <img src={companyIconTrimmed} alt="" className="size-4 rounded object-cover" />
+                      : <span aria-hidden className="text-xs">{companyIconTrimmed}</span>
+                  )}
+                  <h2 className="section-title">{companyDisplay ? `From ${companyDisplay}` : "From your company"}</h2>
                   <span className="text-2xs text-fg-3 tnum">{fromCompany.length}</span>
                 </div>
                 <ul className="flex flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-card">
@@ -474,7 +515,7 @@ export function AppsHome(props: AppsHomeProps) {
             {(moreFromCompany.length > 0 || catalogueLoading || catalogueError) && (
               <div className="flex flex-col gap-2" data-section="more-company">
                 <div className="flex items-baseline gap-2 px-0.5">
-                  <h2 className="section-title">More from the company</h2>
+                  <h2 className="section-title">{companyDisplay ? `More from ${companyDisplay}` : "More from the company"}</h2>
                   {moreFromCompany.length > 0 && <span className="text-2xs text-fg-3 tnum">{moreFromCompany.length}</span>}
                 </div>
 

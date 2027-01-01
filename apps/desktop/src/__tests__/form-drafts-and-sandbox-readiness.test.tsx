@@ -159,6 +159,7 @@ function makeFakeApi(opts: {
     goBack: async () => { throw new Error("unused"); },
     bindSlot: async () => ({ slotBindings: {} }),
     dismissNews: async () => ({ summary: opts.getLatest().summary }),
+    dismissNotice: async () => ({ ok: true as const }),
     keep: async () => { throw new Error("unused"); },
     page: async () => opts.getPageData(),
     action: async () => ({ ok: true, status: "done", requestId: "req_1", message: "Saved." }),

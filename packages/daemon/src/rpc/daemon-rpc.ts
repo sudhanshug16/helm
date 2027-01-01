@@ -335,11 +335,14 @@ export const DaemonMethods = {
   "automations.publish": system(DaemonSystemMethods["automations.publish"], async (p, d) => {
     const source = d.automationStore.require(p.id);
     await d.apps.sync.setupGive({ kind: "automation", itemId: p.id, ...(p.message ? { words: p.message } : {}) });
-    return { manifest: source.manifest };
+    return { manifest: { ...source.manifest, scope: "shared" as const } };
   }),
 
   /* unified apps & company setup */
-  "apps.list": system(DaemonSystemMethods["apps.list"], (p, d) => ({ items: d.apps.store.list(p) })),
+  "apps.list": system(DaemonSystemMethods["apps.list"], (p, d) => ({
+    items: d.apps.store.list(p),
+    notices: d.apps.sync.listRemovedNotices(),
+  })),
   "apps.get": system(DaemonSystemMethods["apps.get"], (p, d) => d.apps.store.get(p.appId)),
   "apps.create": system(DaemonSystemMethods["apps.create"], (p, d) => d.apps.store.create(p)),
   "apps.edit": system(DaemonSystemMethods["apps.edit"], (p, d) => d.apps.store.edit(p)),
@@ -351,6 +354,10 @@ export const DaemonMethods = {
   "apps.goBack": system(DaemonSystemMethods["apps.goBack"], (p, d) => d.apps.store.goBack(p.appId, p.versionId, p.words)),
   "apps.bindSlot": system(DaemonSystemMethods["apps.bindSlot"], (p, d) => d.apps.store.bindSlot(p.appId, p.slot, p.connectionId)),
   "apps.dismissNews": system(DaemonSystemMethods["apps.dismissNews"], (p, d) => d.apps.store.dismissNews(p.appId)),
+  "apps.dismissNotice": system(DaemonSystemMethods["apps.dismissNotice"], (p, d) => {
+    d.apps.sync.dismissRemovedNotice(p.noticeId);
+    return { ok: true as const };
+  }),
   "apps.keep": system(DaemonSystemMethods["apps.keep"], async (p, d) => {
     if (p.chatUiId) {
       const rawUi = d.core.chatUis.get(p.chatUiId);

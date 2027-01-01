@@ -108,6 +108,8 @@ export const HubIdentitySchema = z.object({
   cloudPod: z.lazy(() => HubCloudPodSchema).nullable().optional(),
   availableRegions: z.array(z.lazy(() => HubCloudRegionInfoSchema)).optional(),
   hubVersion: z.string().optional(),
+  companyName: z.string().optional(),
+  companyIcon: z.string().optional(),
 });
 export type HubIdentity = z.infer<typeof HubIdentitySchema>;
 
@@ -654,13 +656,76 @@ export type HubMasterTemplate = z.infer<typeof HubMasterTemplateSchema>;
 export type HubMasterTemplateInput = z.input<typeof HubMasterTemplateSchema>;
 
 /** Characters that could hide or reorder a part of a command where it is shown. */
-const visible = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+export const formatVisibleCommandText = (text: string): string =>
+  text.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+
+/** Format one local command (stdio tool or script) for consent prompts, audit logs, and exact agreement matching. */
+export function formatSetupCommand(
+  name: string,
+  command: string,
+  args: readonly unknown[] = [],
+): HubTemplateCommand {
+  const parts = [command.trim(), ...args.map((part) => String(part))];
+  const formatted = parts
+    .map((part) => (/^[\w@%+=:,./~$-]+$/.test(part) ? part : JSON.stringify(part)))
+    .join(" ");
+  return {
+    name: formatVisibleCommandText(name),
+    command: formatVisibleCommandText(formatted),
+  };
+}
+
+/**
+ * Local commands and scripts a Company Setup release would put on a person's computer.
+ * Shared across Hub invites, Hub audit logs, `helm hub login`, and `helmd` setup consent.
+ */
+export function setupCommandsFromItems(
+  items: readonly { kind?: unknown; id?: unknown; label?: unknown; data?: unknown }[],
+): HubTemplateCommand[] {
+  const out: HubTemplateCommand[] = [];
+  for (const item of items) {
+    const data = item.data && typeof item.data === "object" && !Array.isArray(item.data)
+      ? (item.data as Record<string, unknown>)
+      : null;
+    if (!data) continue;
+    if (item.kind === "connection") {
+      if (data.transport === "stdio" && typeof data.command === "string" && data.command.trim()) {
+        const label =
+          (typeof item.label === "string" && item.label.trim()) ||
+          (typeof data.name === "string" && data.name.trim()) ||
+          (typeof item.id === "string" && item.id.trim()) ||
+          "Connection";
+        const args = Array.isArray(data.args) ? data.args : [];
+        out.push(formatSetupCommand(label, data.command, args));
+      }
+      continue;
+    }
+    if (item.kind === "automation") {
+      const hasCode =
+        (typeof data.code === "string" && data.code.trim().length > 0) ||
+        (data.files && typeof data.files === "object" && Object.keys(data.files as Record<string, unknown>).length > 0);
+      if (hasCode) {
+        const label =
+          (typeof item.label === "string" && item.label.trim()) ||
+          (typeof data.name === "string" && data.name.trim()) ||
+          (typeof item.id === "string" && item.id.trim()) ||
+          "Automation";
+        const scriptId =
+          (typeof data.id === "string" && data.id.trim()) ||
+          (typeof item.id === "string" && item.id.trim()) ||
+          label;
+        out.push(formatSetupCommand(label, "script", [scriptId]));
+      }
+    }
+  }
+  return out;
+}
 
 /** The commands a template puts on every computer that takes it, each as one line. */
 export const templateCommands = (template: Pick<HubMasterTemplate, "mcpServers"> | null): HubTemplateCommand[] =>
-  (template?.mcpServers ?? []).filter((server) => server.transport === "stdio" && server.command).map(({ name, command, args = [] }) => ({
-    name: visible(name), command: visible( [command!, ...args].map((part) => /^[\w@%+=:,./~$-]+$/.test(part) ? part : JSON.stringify(part)).join(" ")),
-  }));
+  (template?.mcpServers ?? [])
+    .filter((server) => server.transport === "stdio" && server.command)
+    .map(({ name, command, args = [] }) => formatSetupCommand(name, command!, args));
 
 let masterTemplateJsonSchema: Record<string, unknown> | undefined;
 

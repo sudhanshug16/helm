@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { AlertCircle, Check, Eye, Globe, ShieldAlert, Users } from "lucide-react";
-import { staticCheckApp, type AppDoc, type AppSummary } from "@helm/protocol";
+import { staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { summarizeAppAccess } from "./app-helpers";
@@ -8,6 +8,9 @@ import { summarizeAppAccess } from "./app-helpers";
 export interface ShareSheetProps {
   summary: AppSummary;
   doc: AppDoc;
+  /** Caller's company role so the sheet can tell non-editors honestly when an admin will review first. */
+  userRole?: HubUserRole | null;
+  companyName?: string;
   /** Pre-computed plain-English description of what changed since the last shared version. */
   defaultChangeWords?: string;
   onShare(input: {
@@ -20,8 +23,10 @@ export interface ShareSheetProps {
   onClose(): void;
 }
 
-export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
+export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
+  const needsReview = userRole === "person";
+  const coLabel = companyName?.trim() || "the company";
   const savedValues = useMemo(
     () => ({
       name: doc.name,
@@ -177,7 +182,11 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 <Users size={15} className="mt-0.5 shrink-0 text-fg-2" />
                 <span className="flex flex-col gap-0.5">
                   <span className="text-xs font-semibold text-fg">Everybody</span>
-                  <span className="text-2xs leading-snug text-fg-3">Added to Apps for everyone in the company</span>
+                  <span className="text-2xs leading-snug text-fg-3">
+                    {needsReview
+                      ? "Added to company setup for everyone once an admin approves it"
+                      : "Added to company setup — arrives in everyone's Apps on join and next sync"}
+                  </span>
                 </span>
               </button>
               <button
@@ -193,7 +202,9 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 <Globe size={15} className="mt-0.5 shrink-0 text-fg-2" />
                 <span className="flex flex-col gap-0.5">
                   <span className="text-xs font-semibold text-fg">Whoever wants it</span>
-                  <span className="text-2xs leading-snug text-fg-3">Listed under More from the company to get in one click</span>
+                  <span className="text-2xs leading-snug text-fg-3">
+                    Listed under More from {coLabel} to get in one click
+                  </span>
                 </span>
               </button>
             </div>
@@ -244,6 +255,12 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
             </div>
           )}
 
+          {needsReview && (
+            <p className="rounded-xl border border-line bg-field px-3 py-2 text-xs text-fg-2" data-share-approval-note>
+              An admin will review what this app reads and changes before it goes live for {coLabel}.
+            </p>
+          )}
+
           {error && (
             <p role="alert" className="text-xs text-bad">
               {error}
@@ -260,7 +277,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
               disabled={busy || !name.trim() || blockers.length > 0}
             >
               {busy && <Spinner size={12} className="text-primary-ink" />}
-              {isUpdate ? "Share the new version" : "Share"}
+              {needsReview ? "Send for approval" : isUpdate ? "Share the new version" : "Share"}
             </button>
           </div>
         </form>

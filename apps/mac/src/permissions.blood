@@ -41,7 +41,7 @@ pub fn State.new() -> State { State {} }
 pub fn word(n: i32) -> str { match n { 0 => "not-determined", 1 => "restricted", 2 => "denied", 3 => "granted", _ => "unknown" } }
 
 pub fn now() -> Granted needs { Native } {
-    if std.os.target() is .Linux { return Granted { accessibility: true, microphone: true, screen: true } }
+    if std.os.target() is .Linux || std.os.target() is .Windows { return Granted { accessibility: true, microphone: true, screen: true } }
     Granted { accessibility: Native.accessibility() == 1, microphone: Native.media("microphone") == 3, screen: Native.screen() == 1 }
 }
 /// `microphone` or `camera`.
@@ -49,14 +49,15 @@ pub fn media(kind: str) -> str needs { Native } { word(Native.media(kind)) }
 
 /// All of it, for a page or a report. It waits, so only in `work`.
 pub fn status() -> Status needs { Native, std.sys.Clock } {
-    if std.os.target() is .Linux {
+    if std.os.target() is .Linux || std.os.target() is .Windows {
         return Status {
-            platform: "linux", microphone: "unknown", camera: "unknown", screen: "unknown"
+            platform: helm.platform_name(), microphone: "unknown", camera: "unknown", screen: "unknown"
             accessibility: false, notifications: word(Native.notifications())
             checked_at: std.time.format_rfc3339(std.sys.Clock.wall())
         }
     }
     Status {
+        platform: helm.platform_name()
         microphone: media("microphone"), camera: media("camera")
         // macOS doesn't say whether it was ever asked for.
         screen: if Native.screen() == 1 { "granted" } else { "denied" }

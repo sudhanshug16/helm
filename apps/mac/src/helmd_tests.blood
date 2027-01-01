@@ -2,8 +2,11 @@ namespace helm.helmd
 
 test "only a program called helmd counts as one" {
     assert is_helmd("/Applications/Helm.app/Contents/Resources/bin/helmd")
+    assert is_helmd("C:\\Program Files\\Helm\\bin\\helmd.exe")
+    assert is_helmd("helmd.exe")
     assert is_helmd("helmd\n")
     assert !is_helmd("helmd-other")
+    assert !is_helmd("C:\\opt\\helmd\\node.exe")
     assert !is_helmd("/opt/helmd/node")
     assert !is_helmd("")
 }

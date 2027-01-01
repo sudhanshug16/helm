@@ -1,7 +1,8 @@
+import { setupCommandsFromItems } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import { effectiveAppRole, isAdmin, isEditor, principalUser, type HubEnv } from "../auth";
-import { extractRequestId, gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
+import { extractRequestId, getCompanyProfile, gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import {
   AppForbiddenError,
   AppNotFoundError,
@@ -105,6 +106,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       byRole[r]++;
     }
 
+    const company = getCompanyProfile(ctx);
     return c.json({
       release: latest?.number ?? 0,
       latestRelease: latest?.number ?? 0,
@@ -114,6 +116,8 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       words: latest?.words ?? "",
       at: latest?.at ?? null,
       role,
+      ...(company.configured ? { companyName: company.name } : {}),
+      ...(company.icon ? { companyIcon: company.icon } : {}),
       items: applicable,
       doc: visibleDoc,
       peopleCounts: { everybody: activeUsers.length, byRole },
@@ -253,9 +257,13 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         preserveAdminOnlyItems: !isAdmin(principal),
       });
       if (!res.replayed) {
+        const cmds = setupCommandsFromItems(res.doc.items);
+        const cmdNote = cmds.length > 0
+          ? `, runs on people's computers: ${cmds.map((cmd) => `${cmd.name}: ${cmd.command}`).join(", ")}`
+          : "";
         ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
           user: authorUser,
-          detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
+          detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}${cmdNote}`,
         });
       }
       const adminCaller = isAdmin(principal);
@@ -369,9 +377,13 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         preserveAdminOnlyItems: !isAdmin(principal),
       });
       if (!res.replayed) {
+        const cmds = setupCommandsFromItems(res.doc.items);
+        const cmdNote = cmds.length > 0
+          ? `, runs on people's computers: ${cmds.map((cmd) => `${cmd.name}: ${cmd.command}`).join(", ")}`
+          : "";
         ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
           user: authorUser,
-          detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
+          detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}${cmdNote}`,
         });
       }
       const adminCaller = isAdmin(principal);
