@@ -741,6 +741,9 @@ test("Questions (conflicts), History preview & Go back, and Changing chat work e
   await until(() => pod.getSnapshot().state === "online");
 
   screen = await openScreen(createElement(AppInUseScreen));
+  // Compact 1-line prompt keeps orders above the fold until tapped
+  await until(() => screen!.text().includes("1 question about the update"));
+  screen.labelled("1 question about the update")[0]!.press!();
   await until(() => screen!.text().includes("Both you and the update renamed the orders list."));
   // Never uses technical jargon "conflict"
   expect(screen.text().toLowerCase()).not.toContain("conflict");

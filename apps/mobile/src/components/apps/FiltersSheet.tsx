@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import type { ComponentId, StudioFiltersComponent } from "@helm/protocol";
+import type { ComponentId, QueryId, StudioFiltersComponent } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, ModalSheet, useUi } from "../ui";
 import type { InputValues, MobileAppHost } from "./types";
@@ -31,6 +31,39 @@ export function FiltersPart({
     [component.fields],
   );
   const sheetFields = component.fields;
+
+  // Discover sortable columns from any table on this page so Sort lives inside the Filters sheet.
+  const pageSortTarget = useMemo(() => {
+    const page = host.doc.pages[host.entry.pageId];
+    if (!page) return undefined;
+    const visit = (ids: readonly ComponentId[]): { queryId: QueryId; columns: { field: string; label: string }[] } | undefined => {
+      for (const id of ids) {
+        const comp = host.doc.components[id];
+        if (!comp) continue;
+        if (comp.type === "table" && comp.query) {
+          const cols = comp.columns.filter((col) => col.sortable && !col.from).map((col) => ({ field: col.field, label: col.label }));
+          if (cols.length > 0) return { queryId: comp.query, columns: cols };
+        }
+        if (comp.type === "section") {
+          const found = visit(comp.children);
+          if (found) return found;
+        } else if (comp.type === "tabs") {
+          for (const tab of comp.tabs) {
+            const found = visit(tab.children);
+            if (found) return found;
+          }
+        } else if (comp.type === "columns") {
+          for (const col of comp.columns) {
+            const found = visit(col.children);
+            if (found) return found;
+          }
+        }
+      }
+      return undefined;
+    };
+    return visit(page.components);
+  }, [host.doc, host.entry.pageId]);
+  const activeSort = pageSortTarget ? host.entry.state.sorts?.[pageSortTarget.queryId] : undefined;
 
   useEffect(() => {
     setDraft(
@@ -127,7 +160,7 @@ export function FiltersPart({
           </View>
         ) : null}
 
-        {sheetFields.length > (searchField ? 1 : 0) ? (
+        {sheetFields.length > (searchField ? 1 : 0) || Boolean(pageSortTarget) ? (
           <Button
             label={filterButtonLabel}
             tone={nonSearchActiveCount > 0 || (!searchField && activeEntries.length > 0) ? "accent" : "normal"}
@@ -200,6 +233,25 @@ export function FiltersPart({
             )}
           </View>
         ))}
+        {pageSortTarget ? (
+          <View style={[s.divider, { gap: 6, paddingTop: 10 }]}>
+            <Text style={s.label}>Sort by</Text>
+            <View style={s.actions}>
+              {pageSortTarget.columns.map((col) => {
+                const isSelected = activeSort?.field === col.field;
+                return (
+                  <Chip
+                    key={col.field}
+                    label={`${col.label}${isSelected ? (activeSort?.dir === "asc" ? " ↑" : " ↓") : ""}`}
+                    selected={isSelected}
+                    disabled={host.offline}
+                    onPress={() => host.setSort(pageSortTarget.queryId, col.field)}
+                  />
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
       </ModalSheet>
     </View>
   );

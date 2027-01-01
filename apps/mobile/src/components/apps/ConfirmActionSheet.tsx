@@ -97,14 +97,11 @@ export function ConfirmActionSheet({
               <Text style={[s.muted, { fontSize: 11, fontWeight: "800", textTransform: "uppercase", letterSpacing: 0.6 }]}>
                 What Helm will send
               </Text>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-                <Text style={s.muted}>Connection</Text>
-                <Text style={s.label}>{humanizeValue(pending.summary.connection)}</Text>
-              </View>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-                <Text style={s.muted}>Action</Text>
-                <Text style={{ color: c.text, fontSize: 13, fontFamily: monoFont, fontWeight: "700" }}>{pending.summary.tool}</Text>
-              </View>
+              <Text style={{ color: c.text, fontSize: 14, lineHeight: 20 }}>
+                <Text style={{ fontWeight: "700" }}>{humanizeValue(pending.summary.tool)}</Text>
+                {" via "}
+                <Text style={{ fontWeight: "700" }}>{humanizeValue(pending.summary.connection)}</Text>
+              </Text>
               {argEntries.length > 0 ? (
                 <View style={[s.divider, { gap: 6, paddingTop: 8 }]}>
                   {argEntries.map(([key, val]) => (
@@ -124,6 +121,9 @@ export function ConfirmActionSheet({
               {pending.summary.undoable ? (
                 <Text style={[s.muted, { color: c.green }]}>This action can be undone.</Text>
               ) : null}
+              <Text style={[s.muted, { fontSize: 11, fontFamily: monoFont, paddingTop: 4 }]}>
+                {pending.summary.connection} · {pending.summary.tool}
+              </Text>
             </View>
           ) : null}
 

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { AppNewsBannerDto, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
-import { Button, Chip, Feedback, useUi } from "../ui";
+import { Button, Feedback, useUi } from "../ui";
 import { displayValue, shortClockTime } from "./types";
 
 function summarizeValue(val: unknown): string {
@@ -23,8 +23,8 @@ function summarizeValue(val: unknown): string {
 }
 
 /**
- * Quiet one-line update news inside an app:
- * "New: a priority filter. Your phone column stayed.  See · Go back"
+ * Compact one-line update news above the page:
+ * "New: a priority filter" — tap to expand details, "See history", or "Go back".
  */
 export function AppNewsBanner({
   news,
@@ -50,53 +50,65 @@ export function AppNewsBanner({
       accessibilityRole="alert"
       style={{
         backgroundColor: c.accentSoft,
-        borderColor: c.accent + "55",
+        borderColor: c.accent + "44",
         borderWidth: 1,
-        borderRadius: 14,
+        borderRadius: 12,
         paddingHorizontal: 12,
-        paddingVertical: 10,
+        paddingVertical: expanded ? 10 : 8,
         gap: 8,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: c.accent, marginTop: 6 }} />
-        <Pressable style={{ flex: 1 }} onPress={() => setExpanded((v) => !v)}>
-          <Text numberOfLines={expanded ? undefined : 2} style={{ color: c.text, fontSize: 13, lineHeight: 19 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.accent }} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`New: ${news.words}`}
+          style={{ flex: 1, minWidth: 0 }}
+          onPress={() => setExpanded((v) => !v)}
+        >
+          <Text numberOfLines={expanded ? undefined : 1} style={{ color: c.text, fontSize: 13, lineHeight: 18 }}>
             <Text style={{ fontWeight: "800", color: c.accent }}>New: </Text>
             {news.words}
           </Text>
-          {expanded ? (
-            <Text style={[s.muted, { marginTop: 2 }]}>Updated {shortClockTime(news.at)}</Text>
-          ) : null}
         </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="Dismiss news" hitSlop={8} onPress={onDismiss}>
-          <Text style={{ color: c.muted, fontSize: 15, fontWeight: "700" }}>✕</Text>
+          <Text style={{ color: c.muted, fontSize: 14, fontWeight: "700" }}>✕</Text>
         </Pressable>
       </View>
 
-      <View style={s.actions}>
-        <Button size="sm" tone="ghost" label="See history" onPress={onSeeHistory} />
-        <Button size="sm" label="Go back" disabled={offline} onPress={onGoBack} />
-      </View>
+      {expanded ? (
+        <View style={{ gap: 8 }}>
+          <Text style={s.muted}>Updated {shortClockTime(news.at)}</Text>
+          <View style={s.actions}>
+            <Button size="sm" tone="ghost" label="See history" onPress={onSeeHistory} />
+            <Button size="sm" label="Go back" disabled={offline} onPress={onGoBack} />
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
 
 /**
- * Plain-English question card when both you and a company update changed the same thing.
- * The rest of the app keeps working meanwhile; answering remembers the choice so it is never asked twice.
+ * Compact one-line question prompt above the page ("1 question about the update"),
+ * opened by a tap so orders stay above the fold. When open:
+ * - Single question renders directly inside the card (no box-in-a-box).
+ * - Safe answer ("Keep mine") is always the strong primary button.
  */
 export function QuestionsCard({
   conflicts,
   offline,
   onAnswer,
+  defaultOpen = false,
 }: {
   conflicts: readonly Conflict[];
   offline: boolean;
   onAnswer: (answer: ConflictResolutionAnswer) => Promise<void>;
+  defaultOpen?: boolean;
 }) {
   const s = useUi();
   const c = useThemeColors();
+  const [open, setOpen] = useState(defaultOpen);
   const [busyId, setBusyId] = useState<string>();
   const [error, setError] = useState<string>();
 
@@ -116,33 +128,74 @@ export function QuestionsCard({
     }
   }
 
+  const summaryTitle =
+    conflicts.length === 1
+      ? "1 question about the update"
+      : `${conflicts.length} questions about the update`;
+
+  if (!open) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={summaryTitle}
+        onPress={() => setOpen(true)}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          backgroundColor: c.panel,
+          borderColor: c.gold + "88",
+          borderWidth: 1,
+          borderRadius: 12,
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+        }}
+      >
+        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.gold }} />
+        <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
+          {summaryTitle}
+        </Text>
+        <Text style={{ color: c.muted, fontSize: 13, fontWeight: "700" }}>›</Text>
+      </Pressable>
+    );
+  }
+
   return (
-    <View style={{ gap: 10 }}>
+    <View
+      accessibilityRole="alert"
+      style={{
+        backgroundColor: c.panel,
+        borderColor: c.gold + "88",
+        borderWidth: 1,
+        borderRadius: 14,
+        padding: 14,
+        gap: 12,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Hide ${summaryTitle}`}
+        onPress={() => setOpen(false)}
+        style={s.spread}
+      >
+        <Text style={{ color: c.gold, fontSize: 12, fontWeight: "800" }}>{summaryTitle}</Text>
+        <Text style={s.muted}>Hide</Text>
+      </Pressable>
+
       {conflicts.map((conflict, idx) => (
         <View
           key={conflict.id}
-          accessibilityRole="alert"
-          style={{
-            backgroundColor: c.panel,
-            borderColor: c.gold + "88",
-            borderWidth: 1,
-            borderRadius: 16,
-            padding: 14,
-            gap: 10,
-          }}
+          style={[
+            { gap: 10 },
+            idx > 0 ? { borderTopWidth: 1, borderTopColor: c.line, paddingTop: 12 } : null,
+          ]}
         >
-          <View style={s.spread}>
-            <Chip label={conflicts.length > 1 ? `Question ${idx + 1} of ${conflicts.length}` : "Question"} tone="gold" selected />
-            <Text style={s.muted} numberOfLines={1}>{conflict.label}</Text>
-          </View>
-
           <Text style={{ color: c.text, fontSize: 15, fontWeight: "700", lineHeight: 21 }}>
             {conflict.question}
           </Text>
 
-          {/* Compact plain-English comparison of mine vs theirs */}
           {(conflict.mine !== undefined || conflict.theirs !== undefined) ? (
-            <View style={{ gap: 6, backgroundColor: c.panelAlt, borderRadius: 12, padding: 10 }}>
+            <View style={{ gap: 6, backgroundColor: c.panelAlt, borderRadius: 10, padding: 10 }}>
               <View style={{ flexDirection: "row", gap: 8 }}>
                 <Text style={[s.muted, { width: 64, fontWeight: "700" }]}>Yours</Text>
                 <Text style={[s.body, { fontSize: 13, flex: 1 }]} numberOfLines={2}>
@@ -163,7 +216,7 @@ export function QuestionsCard({
               <Button
                 key={opt.id}
                 size="sm"
-                tone={opt.id === "theirs" ? "primary" : opt.id === "combine" ? "violet" : "normal"}
+                tone={opt.id === "mine" ? "primary" : "normal"}
                 label={opt.label}
                 disabled={offline || Boolean(busyId)}
                 loading={busyId === `${conflict.id}:${opt.id}`}
@@ -171,12 +224,14 @@ export function QuestionsCard({
               />
             ))}
           </View>
-
-          {offline ? (
-            <Text style={[s.muted, { color: c.gold }]}>You're offline. Answer this once your computer is back online — your version stays meanwhile.</Text>
-          ) : null}
         </View>
       ))}
+
+      {offline ? (
+        <Text style={[s.muted, { color: c.gold }]}>
+          You're offline. Answer this once your computer is back online — your version stays meanwhile.
+        </Text>
+      ) : null}
 
       <Feedback text={error} error />
     </View>

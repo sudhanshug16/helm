@@ -74,6 +74,7 @@ export default function AppInUseScreen() {
 
   // Active modals / sheets
   const [moreOpen, setMoreOpen] = useState(false);
+  const [pagesMenuOpen, setPagesMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [changeOpen, setChangeOpen] = useState(params.change === "1");
@@ -610,10 +611,19 @@ export default function AppInUseScreen() {
         a === doc.homePageId ? -1 : b === doc.homePageId ? 1 : 0,
       )
     : [];
+  const navigablePages = pages.filter(([pageId, item]) => {
+    const needsParams = Object.values(item.params ?? {}).some((p) => p.required !== false);
+    return !needsParams || pageId === entry?.pageId;
+  });
+  const isRecordPage = Boolean(
+    stack.length > 1
+    || entry?.auto
+    || (page && Object.values(page.params ?? {}).some((p) => p.required !== false)),
+  );
   const isOffline = !online || Boolean(pageData?.offline);
   const lastUpdatedIso = pageData?.fetchedAt ?? pageSavedAt ?? appSavedAt;
   const appTitle = summary?.name ?? doc?.name ?? "App";
-  const headerSubtitle = page && pages.length > 1
+  const headerSubtitle = page && navigablePages.length > 1
     ? `${page.name}${lastUpdatedIso ? ` · ${timeAgo(lastUpdatedIso)}` : ""}`
     : lastUpdatedIso
       ? `Updated ${timeAgo(lastUpdatedIso)}`
@@ -654,14 +664,33 @@ export default function AppInUseScreen() {
           <Text style={{ color: c.text, fontSize: 26, fontWeight: "600", marginTop: -2 }}>‹</Text>
         </Pressable>
 
-        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800" }}>
-            {appTitle}
-          </Text>
-          {headerSubtitle ? (
-            <Text numberOfLines={1} style={[s.muted, { fontSize: 12 }]}>{headerSubtitle}</Text>
-          ) : null}
-        </View>
+        {doc && navigablePages.length > 1 && !entry?.auto ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${appTitle} pages`}
+            onPress={() => setPagesMenuOpen(true)}
+            style={({ pressed }) => ({ flex: 1, minWidth: 0, gap: 1, opacity: pressed ? 0.7 : 1 })}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800", flexShrink: 1 }}>
+                {appTitle}
+              </Text>
+              <Text style={{ color: c.muted, fontSize: 12, fontWeight: "700" }}>▾</Text>
+            </View>
+            {headerSubtitle ? (
+              <Text numberOfLines={1} style={[s.muted, { fontSize: 12 }]}>{headerSubtitle}</Text>
+            ) : null}
+          </Pressable>
+        ) : (
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800" }}>
+              {appTitle}
+            </Text>
+            {headerSubtitle ? (
+              <Text numberOfLines={1} style={[s.muted, { fontSize: 12 }]}>{headerSubtitle}</Text>
+            ) : null}
+          </View>
+        )}
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
           <Button
@@ -750,8 +779,8 @@ export default function AppInUseScreen() {
             </View>
           ) : null}
 
-          {/* News banner */}
-          {summary?.news && !summary.news.dismissedAt ? (
+          {/* Compact one-line News & Question above the page (never on a record's page) */}
+          {!isRecordPage && summary?.news && !summary.news.dismissedAt ? (
             <AppNewsBanner
               news={summary.news}
               offline={isOffline}
@@ -761,8 +790,7 @@ export default function AppInUseScreen() {
             />
           ) : null}
 
-          {/* Questions (conflicts) — app stays usable right below */}
-          {summary && summary.conflicts.length > 0 ? (
+          {!isRecordPage && summary && summary.conflicts.length > 0 ? (
             <QuestionsCard
               conflicts={summary.conflicts}
               offline={isOffline}
@@ -789,31 +817,6 @@ export default function AppInUseScreen() {
                 </View>
               }
             />
-          ) : null}
-
-          {/* Multi-page navigation bar (shows reachable pages + current page, hiding param-gated detail pages) */}
-          {doc && pages.length > 1 && !entry?.auto ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-              {pages
-                .filter(([pageId, item]) => {
-                  const needsParams = Object.values(item.params ?? {}).some((p) => p.required !== false);
-                  return !needsParams || pageId === entry?.pageId;
-                })
-                .map(([pageId, item]) => {
-                  const isCurrent = pageId === entry?.pageId;
-                  return (
-                    <Chip
-                      key={pageId}
-                      label={item.name}
-                      selected={isCurrent}
-                      tone="accent"
-                      onPress={() => {
-                        if (!isCurrent) setStack([{ pageId, params: {}, state: {} }]);
-                      }}
-                    />
-                  );
-                })}
-            </ScrollView>
           ) : null}
 
           {pageError ? (
@@ -887,6 +890,28 @@ export default function AppInUseScreen() {
       </ModalSheet>
 
       {/* Confirm write action sheet */}
+      {/* Pages switcher sheet (opened by tapping the app title in the header) */}
+      {doc && navigablePages.length > 1 ? (
+        <ModalSheet visible={pagesMenuOpen} onClose={() => setPagesMenuOpen(false)} title={`${appTitle} pages`}>
+          <View style={{ gap: 8 }}>
+            {navigablePages.map(([pageId, item]) => {
+              const isCurrent = pageId === entry?.pageId;
+              return (
+                <Button
+                  key={pageId}
+                  tone={isCurrent ? "primary" : "normal"}
+                  label={item.name}
+                  onPress={() => {
+                    setPagesMenuOpen(false);
+                    if (!isCurrent) setStack([{ pageId, params: {}, state: {} }]);
+                  }}
+                />
+              );
+            })}
+          </View>
+        </ModalSheet>
+      ) : null}
+
       <ConfirmActionSheet
         pending={pendingAction?.confirm}
         busy={acting}

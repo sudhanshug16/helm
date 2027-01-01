@@ -5,7 +5,7 @@ import {
   type ComponentId, type StudioColumn, type StudioRow, type StudioTableComponent,
 } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
-import { Button, Chip, EmptyState, monoFont, useUi } from "../ui";
+import { Button, Chip, EmptyState, ModalSheet, monoFont, useUi } from "../ui";
 import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
 import {
   actionKeyFor, badgeToneFor, connectionForSlot, displayValue, present, primaryRowLabel,
@@ -47,6 +47,7 @@ export function TablePart({
   const s = useUi();
   const c = useThemeColors();
   const [quickFind, setQuickFind] = useState("");
+  const [sortOpen, setSortOpen] = useState(false);
   const query = component.query;
   const sources = host.pageData?.sources ?? {};
   const state = query ? sources[query] : undefined;
@@ -166,8 +167,8 @@ export function TablePart({
 
   return (
     <View style={{ gap: 10 }}>
-      {/* Section heading + count */}
-      {component.title || countLine ? (
+      {/* Section heading + count + quiet Sort button (sheet, never a row of sort chips) */}
+      {component.title || countLine || (sortable.length > 0 && query) ? (
         <View style={s.spread}>
           {component.title ? (
             <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flex: 1 }}>
@@ -176,7 +177,19 @@ export function TablePart({
           ) : (
             <View style={{ flex: 1 }} />
           )}
-          {countLine ? <Text style={[s.muted, { fontWeight: "600" }]}>{countLine}</Text> : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            {countLine ? <Text style={[s.muted, { fontWeight: "600" }]}>{countLine}</Text> : null}
+            {sortable.length > 0 && query ? (
+              <Button
+                size="sm"
+                tone={sort ? "accent" : "ghost"}
+                disabled={host.offline}
+                label={sort ? `Sort: ${sortable.find((col) => col.field === sort.field)?.label ?? sort.field} ${sort.dir === "asc" ? "↑" : "↓"}` : "Sort"}
+                accessibilityLabel="Sort list"
+                onPress={() => setSortOpen(true)}
+              />
+            ) : null}
+          </View>
         </View>
       ) : null}
 
@@ -202,23 +215,26 @@ export function TablePart({
         </View>
       ) : null}
 
-      {/* Sort chips */}
+      {/* Sort sheet (keeps sort out of chip rows on phone) */}
       {sortable.length > 0 && query ? (
-        <View style={[s.actions, { gap: 6 }]}>
-          <Text style={s.muted}>Sort</Text>
-          {sortable.map((col) => {
-            const active = sort?.field === col.field;
-            return (
-              <Chip
-                key={col.id ?? col.field}
-                selected={active}
-                disabled={host.offline}
-                label={`${col.label}${active ? (sort?.dir === "asc" ? " ↑" : " ↓") : ""}`}
-                onPress={() => host.setSort(query, col.field)}
-              />
-            );
-          })}
-        </View>
+        <ModalSheet visible={sortOpen} onClose={() => setSortOpen(false)} title="Sort by">
+          <View style={{ gap: 8 }}>
+            {sortable.map((col) => {
+              const active = sort?.field === col.field;
+              return (
+                <Button
+                  key={col.id ?? col.field}
+                  tone={active ? "primary" : "normal"}
+                  label={`${col.label}${active ? (sort?.dir === "asc" ? " (A–Z ↑)" : " (Z–A ↓)") : ""}`}
+                  onPress={() => {
+                    host.setSort(query, col.field);
+                    setSortOpen(false);
+                  }}
+                />
+              );
+            })}
+          </View>
+        </ModalSheet>
       ) : null}
 
       {/* Connection prompt if slot is missing/needs sign-in/consent */}
