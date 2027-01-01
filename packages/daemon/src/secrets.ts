@@ -13,6 +13,8 @@ const NAME = /^[\w./-]+$/;
  * could name a server of its own for the value to go to. Only the `LocalOnly` methods of {@link SecretStore} read or write them.
  */
 const LOCAL_ONLY: ReadonlySet<string> = new Set(["slack.browser_session"]);
+/** Never sent to or taken from another computer. Besides those above: this computer's own key to Helm Hub, so that each has its own and one can be signed out. */
+const NOT_SYNCED: ReadonlySet<string> = new Set([...LOCAL_ONLY, "hub_api_key"]);
 
 /** Per-key last-writer-wins metadata (`<file>.meta.json`); `deleted` marks a tombstone. */
 export interface SecretMeta {
@@ -194,7 +196,7 @@ export class SecretStore {
     const all = this.load();
     const out: SecretSyncState = {};
     for (const [name, m] of Object.entries(this.meta())) {
-      if (LOCAL_ONLY.has(name)) continue;
+      if (NOT_SYNCED.has(name)) continue;
       if (m.deleted) out[name] = { updatedAt: m.updatedAt, deleted: true };
       else if (Object.hasOwn(all, name)) out[name] = { value: all[name], updatedAt: m.updatedAt };
     }
@@ -214,7 +216,7 @@ export class SecretStore {
     let deleted = 0;
     let changed = false;
     for (const [name, raw] of Object.entries(incoming as Record<string, unknown>)) {
-      if (!NAME.test(name) || LOCAL_ONLY.has(name) || !raw || typeof raw !== "object") continue;
+      if (!NAME.test(name) || NOT_SYNCED.has(name) || !raw || typeof raw !== "object") continue;
       const entry = raw as Partial<SecretSyncEntry>;
       if (typeof entry.updatedAt !== "number" || !Number.isFinite(entry.updatedAt) || entry.updatedAt <= 0) continue;
       const isDelete = entry.deleted === true;

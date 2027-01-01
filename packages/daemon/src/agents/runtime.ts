@@ -44,8 +44,8 @@ import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolD
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
+import { modelForTurn } from "./default-agent";
 import {
-  CLOUD_CREDENTIAL_REFS,
   INTERNAL_FALLBACK_ORDER,
   InternalCompleteError,
   parseStructured,
@@ -520,7 +520,7 @@ export class AgentRuntime {
     const session = this.acp?.sessionInfo(threadId);
     return {
       run,
-      harness: role ? this.harnessFor(role) : "unknown",
+      harness: role ? this.harnessFor(state?.role ?? role) : "unknown",
       ...(session ? { session } : {}),
       text: text.slice(-LIVE_TEXT_CHARS),
       toolCalls: [...calls.values()],
@@ -880,7 +880,7 @@ export class AgentRuntime {
       const model = config.mode === "cloud" && (config.provider ?? "openai") === provider ? config.model : INTERNAL_CLOUD_DEFAULT_MODELS[provider];
       const cloud = config.mode === "cloud";
       const effort = cloud ? config.effort : "none";
-      const baseCfg = {
+      const cfg = {
         provider,
         model,
         ...(effort ? { effort } : {}),
@@ -888,14 +888,11 @@ export class AgentRuntime {
         ...(cloud && config.maxTokens ? { maxTokens: config.maxTokens } : {}),
         ...(cloud && config.temperature !== undefined ? { temperature: config.temperature } : {}),
         ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
+        ...(config.apiKeyEnvOrRef ? { apiKeyEnvOrRef: config.apiKeyEnvOrRef } : {}),
       } as ModelConfig;
       if (provider === "openai-compatible" && !config.baseUrl) continue;
-      const refs = config.apiKeyEnvOrRef ? [config.apiKeyEnvOrRef] : CLOUD_CREDENTIAL_REFS[provider];
-      for (const ref of [undefined, ...refs]) {
-        const cfg = ref ? { ...baseCfg, apiKeyEnvOrRef: ref } : baseCfg;
-        if (llm.canServe(cfg)) return cfg;
-      }
-      if (!requireCredential) return config.apiKeyEnvOrRef ? { ...baseCfg, apiKeyEnvOrRef: config.apiKeyEnvOrRef } : baseCfg;
+      // The router finds the vendor's default key. Naming one here would also send it to an address in the config.
+      if (!requireCredential || llm.canServe(cfg)) return cfg;
     }
     return undefined;
   }
@@ -981,7 +978,8 @@ export class AgentRuntime {
       await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
       const run = ready();
       if (!run) return;
-      const original = core.getRole(run.agentId);
+      const saved = core.getRole(run.agentId);
+      const original = saved && { ...saved, modelConfig: await modelForTurn(saved.modelConfig, this.deps.llm) };
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");

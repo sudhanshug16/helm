@@ -1,3 +1,4 @@
+import { assertMetered } from "./paths";
 import {
   asFiniteNumber,
   base64UrlDecodeUtf8,
@@ -386,6 +387,7 @@ export function normalizeCodexRequestBody(raw: Record<string, unknown>): Normali
 export function buildCodexForwardRequest(params: CodexForwardRequestParams): UpstreamForwardPlan {
   const normalizedPath = (params.path.startsWith("/") ? params.path : `/${params.path}`).replace(/\/+$/, "") || "/";
   const method = params.method.toUpperCase();
+  codexApiPath(params.path, method, params.bodyBytes);
   const isModelsEndpoint =
     method === "GET" &&
     (normalizedPath === "/v1/models" || normalizedPath === "/models" || normalizedPath === "/codex/models");
@@ -483,6 +485,61 @@ export function buildCodexForwardRequest(params: CodexForwardRequestParams): Ups
     body,
     bufferCodexSseToJson,
   };
+}
+
+export const OPENAI_API_BASE_URL = "https://api.openai.com";
+
+/** The public API's path behind every spelling the clients use (`/responses`, `/codex/responses`, nothing). Throws for anything a shared account may not be asked. */
+function codexApiPath(path: string, method: string, body: BodyInput | undefined): string {
+  const full = `/v1${(path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "").replace(/^\/(v1|codex)(?=\/|$)/, "") || "/responses"}`;
+  if (!/^\/v1\/(responses|models)/.test(full)) throw new Error(`${full} is not available with a Codex provider`);
+  assertMetered("openai", method, full, body);
+  return full;
+}
+
+/**
+ * The same request paid with an OpenAI API key, sent to the public API. The body goes through as it is, and nothing
+ * that names a ChatGPT account or only its backend knows is sent.
+ */
+export function buildCodexApiKeyRequest(params: {
+  path: string;
+  search?: string;
+  method: string;
+  incomingHeaders?: HeadersInput;
+  bodyBytes?: BodyInput;
+  apiKey: string;
+  baseUrl?: string;
+}): UpstreamForwardPlan {
+  const path = codexApiPath(params.path, params.method, params.bodyBytes);
+  const headers = cloneSanitizedHeaders(params.incomingHeaders);
+  for (const name of [...headers.keys()]) if (name.startsWith("chatgpt-")) headers.delete(name);
+  headers.set("authorization", `Bearer ${params.apiKey}`);
+  const query = new URLSearchParams(params.search ?? "");
+  // The Codex CLI asks for ChatGPT's own model list with it; the public API does not know it.
+  query.delete("client_version");
+  const method = params.method.toUpperCase();
+  return {
+    url: `${(params.baseUrl ?? OPENAI_API_BASE_URL).replace(/\/+$/, "")}${path}${query.size ? `?${query}` : ""}`,
+    method,
+    headers,
+    body: method === "GET" || method === "HEAD" ? null : normalizeBodyBytes(params.bodyBytes),
+  };
+}
+
+/** OpenAI refused reasoning that another account or key encrypted. */
+export const isForeignReasoningError = (text: string): boolean => /invalid_encrypted_content|encrypted content .*(could not be|verified|decrypt)/i.test(text);
+
+/** The request without earlier encrypted reasoning, which only the account that made it can read; the conversation stays. */
+export function withoutEncryptedReasoning(body: Uint8Array): Uint8Array | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.input)) return null;
+  const input = parsed.input.filter((item) => !(isRecord(item) && item.type === "reasoning"));
+  return input.length === parsed.input.length ? null : new TextEncoder().encode(JSON.stringify({ ...parsed, input }));
 }
 
 const STRIPPED_BUFFERED_HEADERS = [

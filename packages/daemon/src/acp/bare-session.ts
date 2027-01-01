@@ -21,6 +21,7 @@ import {
   type AcpNewSessionResult,
   type AcpRequestPermissionParams,
 } from "./client";
+import { isLoginError, sameLaunch, type HarnessAccess, type HarnessLaunch } from "./access";
 import { resolveAcpLaunch, type Env } from "./presets";
 
 /** One internal completion request (already bounded by the caller's signal / timeout). */
@@ -73,7 +74,7 @@ export interface BareAcpLaunchConfig {
 }
 
 export interface BareAcpSessionOptions {
-  env: Env;
+  access: HarnessAccess;
   clientVersion: string;
   logger: Logger;
   /** Purpose label (temp dir prefix, diagnostics). */
@@ -95,6 +96,8 @@ export class BareAcpSession {
   private sessionId?: string;
   private cwd?: string;
   private starting?: Promise<void>;
+  /** Login the running process was started with. */
+  private launch?: HarnessLaunch;
   private turns = 0;
   private promptChars = 0;
   private costSeen = 0;
@@ -136,6 +139,7 @@ export class BareAcpSession {
     this.sessionId = undefined;
     this.cwd = undefined;
     this.starting = undefined;
+    this.launch = undefined;
     this.turns = 0;
     this.promptChars = 0;
     this.costSeen = 0;
@@ -150,55 +154,75 @@ export class BareAcpSession {
     const onAbort = () => rejectStop(abortError(req.signal));
     req.signal.addEventListener("abort", onAbort, { once: true });
     const race = <T>(p: Promise<T>) => Promise.race([p, stopped]);
+    // An own command brings its own login.
+    const harness = this.config.acpCommand ? undefined : this.config.acpPreset;
+    let launch: HarnessLaunch | undefined;
     try {
-      await race((this.starting ??= this.start()));
-      const proc = this.proc;
-      const sessionId = this.sessionId;
-      if (!proc || !sessionId) throw new Error(`${this.label}: no session`);
-      const prompt = [
-        this.turns > 0 ? "[New independent request. Ignore every earlier request and reply in this session.]\n" : "",
-        req.system,
-        "",
-        req.user,
-      ].join("\n").trim();
-      this.active = { text: "", onToolUse: (tool) => rejectStop(new InternalToolUseError(tool)) };
-      const costBefore = this.costSeen;
-      const res = await race(acp.prompt(proc, sessionId, [{ type: "text", text: prompt }]));
-      const text = this.active.text;
-      this.active = undefined;
-      this.turns++;
-      this.promptChars += prompt.length;
-      if (res?.stopReason === "cancelled") throw new Error(`${this.label} cancelled the request`);
-      if (res?.stopReason === "refusal") throw new Error(`${this.label} declined the request`);
-      const u = res?.usage ?? undefined;
-      const costUsd = Math.max(0, this.costSeen - costBefore);
-      if (this.turns >= (this.opts.recycleAfter ?? BARE_ACP_RECYCLE_TURNS) || this.promptChars >= BARE_ACP_PROMPT_BUDGET) this.recycle();
-      return {
-        text,
-        harness: `acp:${this.label}`,
-        ...(u || costUsd
-          ? {
-              usage: {
-                inputTokens: (u?.inputTokens ?? 0) + (u?.cachedWriteTokens ?? 0),
-                outputTokens: (u?.outputTokens ?? 0) + (u?.thoughtTokens ?? 0),
-                cachedTokens: u?.cachedReadTokens ?? 0,
-                costUsd,
-              },
-            }
-          : {}),
-      };
+      launch = await race(this.opts.access.launch(harness));
+      if (this.launch && !sameLaunch(this.launch, launch)) this.recycle();
+      this.launch = launch;
+      const stop = (tool: string) => rejectStop(new InternalToolUseError(tool));
+      try {
+        return await this.askOn(launch, req, race, stop);
+      } catch (e) {
+        const refused = harness && harness !== "custom" && !req.signal.aborted && !(e instanceof InternalToolUseError) && isLoginError(e);
+        const next = refused ? await race(this.opts.access.afterRefusedLogin(harness, launch)) : undefined;
+        if (!next) throw e;
+        this.recycle();
+        this.launch = launch = next;
+        return await this.askOn(launch, req, race, stop);
+      }
     } catch (e) {
       // Fresh process + session next time (tool use, cancelled, stuck, crashed, or sign-in needed).
       this.active = undefined;
       this.recycle();
-      throw e;
+      if (!launch || req.signal.aborted || e instanceof InternalToolUseError || e instanceof InternalBackendUnavailableError) throw e;
+      throw await this.opts.access.explain(harness, launch, e);
     } finally {
       req.signal.removeEventListener("abort", onAbort);
     }
   }
 
-  private async start(): Promise<void> {
-    const env = stripHelmSecretsEnv(this.opts.env);
+  private async askOn(launch: HarnessLaunch, req: InternalCompletionRequest, race: <T>(p: Promise<T>) => Promise<T>, onToolUse: (tool: string) => void): Promise<InternalCompletionResult> {
+    await race((this.starting ??= this.start(launch)));
+    const proc = this.proc;
+    const sessionId = this.sessionId;
+    if (!proc || !sessionId) throw new Error(`${this.label}: no session`);
+    const prompt = [
+      this.turns > 0 ? "[New independent request. Ignore every earlier request and reply in this session.]\n" : "",
+      req.system,
+      "",
+      req.user,
+    ].join("\n").trim();
+    this.active = { text: "", onToolUse };
+    const costBefore = this.costSeen;
+    const res = await race(acp.prompt(proc, sessionId, [{ type: "text", text: prompt }]));
+    const text = this.active.text;
+    this.active = undefined;
+    this.turns++;
+    this.promptChars += prompt.length;
+    if (res?.stopReason === "cancelled") throw new Error(`${this.label} cancelled the request`);
+    if (res?.stopReason === "refusal") throw new Error(`${this.label} declined the request`);
+    const u = res?.usage ?? undefined;
+    const costUsd = Math.max(0, this.costSeen - costBefore);
+    if (this.turns >= (this.opts.recycleAfter ?? BARE_ACP_RECYCLE_TURNS) || this.promptChars >= BARE_ACP_PROMPT_BUDGET) this.recycle();
+    return {
+      text,
+      harness: `acp:${this.label}`,
+      ...(u || costUsd
+        ? {
+            usage: {
+              inputTokens: (u?.inputTokens ?? 0) + (u?.cachedWriteTokens ?? 0),
+              outputTokens: (u?.outputTokens ?? 0) + (u?.thoughtTokens ?? 0),
+              cachedTokens: u?.cachedReadTokens ?? 0,
+              costUsd,
+            },
+          }
+        : {}),
+    };
+  }
+
+  private async start({ env, args }: HarnessLaunch): Promise<void> {
     const safePurpose = this.opts.purpose.replace(/[^\w-]/g, "_").slice(0, 40) || "internal";
     const cwd = mkdtempSync(join(tmpdir(), `helm-internal-${safePurpose}-`));
     this.cwd = cwd;
@@ -221,7 +245,7 @@ export class BareAcpSession {
     try {
       proc = new AcpProcess({
         command: launch.command,
-        args: launch.args,
+        args: [...launch.args, ...args],
         cwd: launch.cwd,
         env,
         handlers: {

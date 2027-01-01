@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { AcpRunner, type AcpTurnResult } from "../acp/runner";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
-import { until } from "./helpers";
+import { ownAccess, until } from "./helpers";
 
 /**
  * `AcpRunner` routes `codex-acp` / `claude-acp` roles to the installed native
@@ -30,6 +30,7 @@ const CODEX_LOG = join(work, "codex.log");
 const ACP_LOG = join(work, "acp.log");
 const CLAUDE_LOG = join(work, "claude.log");
 const MOCK_CLAUDE = join(work, "mock-claude.ts");
+const ENV = { PATH: BIN, HOME: work, MOCK_CODEX_LOG: CODEX_LOG, MOCK_ACP_LOG: ACP_LOG, MOCK_CLAUDE_LOG: CLAUDE_LOG };
 
 /** Minimal `claude -p --output-format stream-json` stand-in: logs each call; HANG waits for SIGINT. */
 const MOCK_CLAUDE_SRC = String.raw`
@@ -102,7 +103,8 @@ beforeAll(() => {
     mcpUrl: () => "http://127.0.0.1:9/mcp",
     ownerToken: "owner-secret",
     clientVersion: "9.9.9-test",
-    env: { PATH: BIN, HOME: work, MOCK_CODEX_LOG: CODEX_LOG, MOCK_ACP_LOG: ACP_LOG, MOCK_CLAUDE_LOG: CLAUDE_LOG },
+    env: ENV,
+    access: ownAccess(ENV),
     cancelGraceMs: 3000,
   });
   runner.start();

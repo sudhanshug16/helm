@@ -300,6 +300,8 @@ interface HelmStore extends Snapshot {
   detachThreadLink(id: ThreadLinkId): Promise<void>;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
+  /** A Hub's join link someone opened; Settings › Helm Hub asks about it. */
+  hubJoinLink?: string;
   /** Active part of the Apps section; survives leaving and returning to the section. */
   appsMode: AppsMode;
   setAppsMode(mode: AppsMode): void;
@@ -790,6 +792,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       if (current && current.updatedAt > event.watch.updatedAt) return {};
       return { t3Watches: upsert(state.t3Watches, event.watch) };
     }
+    // A notice, see `onEvent`.
+    case "hub.signed_out":
     case "system.update.client_command":
     // For Helm's browser plugin.
     case "desktop.show_chat":
@@ -873,6 +877,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return Object.keys(patch).length ? patch : state;
     });
     if (answered && !get().runs.some((run) => run.id === answered.originRunId)) void noticeOldHandoff(answered);
+    if (event.type === "hub.signed_out") get().notify(event.message, { place: "settings", tab: "hub" });
     if (event.type === "t3.watch.updated") {
       useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
     }

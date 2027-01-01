@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
@@ -153,8 +153,11 @@ export function cliToolsStatePath(opts: ToolConfigOptions = {}): string {
   return join(dataDir, "cli-tools-state.json");
 }
 
-function writeAtomic(file: string, content: string, mode?: number): void {
-  mkdirSync(dirname(file), { recursive: true });
+/** Keeps what the file had: its mode, unless `mode` says another, and the link that a shell profile often is. */
+function writeAtomic(path: string, content: string, mode?: number): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const file = existsSync(path) ? realpathSync(path) : path;
+  mode ??= existsSync(file) ? statSync(file).mode & 0o777 : undefined;
   const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, content, mode !== undefined ? { mode } : undefined);
@@ -1171,6 +1174,78 @@ export function unsetupTool(tool: CodingTool, input: ToolUnsetupInput = {}): Too
     case "openai":
       return unsetupOpenAi(input);
   }
+}
+
+/** A key that stands where `helm hub setup` put one, still next to the address it put there. */
+export interface ToolKey { tool: CodingTool; file: string; providerUrl: string; key: string }
+
+const KEY_NAME = { codex: "experimental_bearer_token", antigravity: "GEMINI_API_KEY", openai: "OPENAI_API_KEY" } as const;
+const quoteOf = (tool: CodingTool) => tool === "codex" ? tomlQuote : shellDoubleQuote;
+const blockOf = (tool: CodingTool): RegExp => {
+  const [start, end] = tool === "openai" ? [HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END] : [HELM_BLOCK_START, HELM_BLOCK_END];
+  return new RegExp(`^${escapeRegExp(start)}\\r?\\n[\\s\\S]*?^${escapeRegExp(end)}`, "m");
+};
+
+function keyIn(tool: CodingTool, text: string, providerUrl: string): string | undefined {
+  if (tool === "claude") {
+    const { env } = JSON.parse(text) as { env?: Record<string, unknown> };
+    return env?.ANTHROPIC_BASE_URL === providerUrl && typeof env.ANTHROPIC_AUTH_TOKEN === "string" ? env.ANTHROPIC_AUTH_TOKEN : undefined;
+  }
+  const block = blockOf(tool).exec(text)?.[0];
+  if (!block?.includes(quoteOf(tool)(providerUrl))) return undefined;
+  // TOML, sh and fish: `name = "…"`, `export NAME="…"`, `set -gx NAME "…"`.
+  return new RegExp(`${KEY_NAME[tool]}[\\s=]+"((?:[^"\\\\]|\\\\.)*)"`).exec(block)?.[1]?.replace(/\\(.)/g, "$1");
+}
+
+/** The keys in the files that `helm hub setup` wrote. Not in it: a tool that was not set up by it, or points somewhere else by now. */
+export function readToolKeys(opts: ToolConfigOptions, failed?: (file: string, error: Error) => void): ToolKey[] {
+  const home = resolveHomeDir(opts);
+  const { claude, codex, antigravity, openai } = loadCliToolsState(opts).tools;
+  return ([
+    ["claude", claude?.providerUrl, join(home, ".claude", "settings.json")],
+    ["codex", codex?.providerUrl, join(home, ".codex", "config.toml")],
+    ["antigravity", antigravity?.providerUrl, antigravity?.shellProfile],
+    ["openai", openai?.providerUrl, openai?.shellProfile],
+  ] as const).flatMap(([tool, providerUrl, file]) => {
+    if (!file || !providerUrl || !existsSync(file)) return [];
+    try {
+      const key = keyIn(tool, readFileSync(file, "utf8"), providerUrl);
+      return key ? [{ tool, file, providerUrl, key }] : [];
+    } catch (error) {
+      failed?.(file, error as Error);
+      return [];
+    }
+  });
+}
+
+/** Puts `newKey` in the place of each of these keys. Nothing else in the files changes. Returns the changed files. */
+export function replaceToolKeys(keys: readonly ToolKey[], newKey: string, failed: (file: string, error: Error) => void): string[] {
+  const changed = new Set<string>();
+  for (const { tool, file, key } of keys) {
+    try {
+      const text = readFileSync(file, "utf8");
+      const quote = quoteOf(tool);
+      writeAtomic(file, tool === "claude"
+        ? text.replace(new RegExp(`("ANTHROPIC_AUTH_TOKEN"\\s*:\\s*)${escapeRegExp(JSON.stringify(key))}`), (_, name: string) => name + JSON.stringify(newKey))
+        : text.replace(blockOf(tool), (block) => block.replaceAll(quote(key), () => quote(newKey))));
+      changed.add(file);
+    } catch (error) {
+      failed(file, error as Error);
+    }
+  }
+  return [...changed];
+}
+
+/**
+ * Every Hub key that `helm hub setup` left on this computer: in the tools' files, and in an environment that came from the
+ * shell profile, beside the address of a Hub. It may be an older one than Helm has, and look like the key of any vendor.
+ */
+export function setupHubKeys(env: Record<string, string | undefined>): string[] {
+  const exported = ([
+    ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"], ["OPENAI_BASE_URL", "OPENAI_API_KEY"],
+    ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"], ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"],
+  ] as const).flatMap(([address, name]) => extractSlugFromHubPath(env[address]) ? env[name]?.trim() || [] : []);
+  return [...exported, ...(env.HOME ?? env.USERPROFILE ? readToolKeys({ env }).map(({ key }) => key) : [])];
 }
 
 /**

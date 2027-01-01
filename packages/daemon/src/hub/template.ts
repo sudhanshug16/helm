@@ -17,6 +17,7 @@ import {
   type HubTemplateApplyResult,
   type HubMasterTemplateInput,
   type HubTemplateChecklistItem,
+  type HubTemplateCommand,
   type HubTemplateExportInput,
   type HubTemplateExportResult,
   type HubTemplateMcpSecret,
@@ -53,7 +54,7 @@ const MAX_DICTIONARY = 200;
 const MAX_SNIPPETS = 100;
 
 export interface HubTemplateDeps {
-  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "oldMemory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
+  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "habits" | "oldMemory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
   /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
@@ -75,6 +76,10 @@ export async function fetchHubTemplate(hubClient: { requestJson<T>(path: string)
   if (body?.template === null || body?.template === undefined) return null;
   return HubMasterTemplateSchema.parse(body.template);
 }
+
+/** The commands that the person has not been shown, in one line to tell them. Empty: they have seen all. */
+export const unseenCommands = (commands: readonly HubTemplateCommand[], agreed: readonly string[]): string =>
+  commands.filter(({ command }) => !agreed.includes(command)).map(({ name, command }) => `${name} (${command})`).join(", ");
 
 /** Publish a template to the hub (`PUT /api/admin/template`, admin only) and return what it stored. */
 export async function publishHubTemplate(
@@ -260,7 +265,7 @@ export interface ApplyHubTemplateOptions {
 
 /**
  * Apply the Master Template: add missing web apps, routing rules, MCP
- * servers, memory and dictation vocabulary. Never overwrites or deletes; items
+ * servers, memory, habits and dictation vocabulary. Never overwrites or deletes; items
  * this pod already applied once (even if since removed) are skipped.
  */
 export async function applyHubMasterTemplate(
@@ -275,7 +280,7 @@ export async function applyHubMasterTemplate(
   const failures: HubTemplateChecklistItem[] = [];
   const counts = {
     addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0,
-    addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0, skippedExisting: 0,
+    addedMemoryItems: 0, addedHabits: 0, addedDictionaryWords: 0, addedSnippets: 0, skippedExisting: 0,
   };
   const skip = (key: string) => {
     applied.add(key);
@@ -427,6 +432,17 @@ export async function applyHubMasterTemplate(
     })) counts.addedMemoryItems++;
   }
 
+  /* habits: one the person has already, even archived, is not added again */
+  const habits = new Set(core.habits.list({ includeArchived: true }).map((habit) => habit.contextSummary));
+  for (const habit of template.habits) {
+    const key = `habit:${habit.id}`;
+    if (applied.has(key) || habits.has(habit.text)) {
+      skip(key);
+      continue;
+    }
+    if (attempt(key, `habit ${habit.id}`, () => { if (!dryRun) core.habits.seed(`hub-template:habit:${habit.id}`, habit.text); })) counts.addedHabits++;
+  }
+
   /* dictation */
   const dictation = deps.dictation.getConfig();
   const tpl = template.dictation;
@@ -495,30 +511,14 @@ export async function applyHubMasterTemplate(
     counts.addedSnippets = newSnippets.length;
   }
   const wantProxyDictation = Boolean(tpl.proxyViaHub);
-  // Explicit `template.proxyLlm` wins; otherwise `dictation.proxyViaHub` turns on both dictation and LLM proxying.
-  const wantProxyLlm = template.proxyLlm ?? wantProxyDictation;
-  if (deps.hub) {
-    const hubCfg = deps.hub.getConfig();
-    const hubPatch: { proxyDictation?: boolean; proxyLlm?: boolean } = {};
-    const hubKeys: string[] = [];
-    if (wantProxyDictation && !hubCfg.proxyDictation && !applied.has("hub:proxyDictation")) {
-      hubPatch.proxyDictation = true;
-      hubKeys.push("hub:proxyDictation");
-    }
-    if (wantProxyLlm && !hubCfg.proxyLlm && !applied.has("hub:proxyLlm")) {
-      hubPatch.proxyLlm = true;
-      hubKeys.push("hub:proxyLlm");
-    }
-    if (hubKeys.length) {
-      if (dryRun) {
-        for (const key of hubKeys) applied.add(key);
-      } else {
-        try {
-          await deps.hub.configure(hubPatch);
-          for (const key of hubKeys) applied.add(key);
-        } catch (e) {
-          failures.push({ id: "apply-error:hub:proxy", title: "Could not enable Hub proxying", kind: "error", done: false, detail: e instanceof Error ? e.message : String(e) });
-        }
+  if (deps.hub && wantProxyDictation && !deps.hub.getConfig().proxyDictation && !applied.has("hub:proxyDictation")) {
+    if (dryRun) applied.add("hub:proxyDictation");
+    else {
+      try {
+        await deps.hub.configure({ proxyDictation: true });
+        applied.add("hub:proxyDictation");
+      } catch (e) {
+        failures.push({ id: "apply-error:hub:proxy", title: "Could not enable Hub proxying", kind: "error", done: false, detail: e instanceof Error ? e.message : String(e) });
       }
     }
   }
@@ -552,7 +552,7 @@ export interface HubTemplateExportDeps {
   hub?: { getConfig(): HubConfig };
 }
 
-const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyLlm", "proxyDictation", "onboardingSteps"] as const;
+const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyDictation", "onboardingSteps"] as const;
 const MAX_EXPORT_FACTS = 200;
 
 /** Header names whose values are credentials. */
@@ -832,7 +832,6 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
       ...(include.proxyDictation && hubCfg ? { proxyViaHub: hubCfg.proxyDictation } : {}),
     };
   }
-  if (include.proxyLlm && hubCfg) input.proxyLlm = hubCfg.proxyLlm;
 
   /* onboarding steps for what teammates must finish themselves */
   if (include.onboardingSteps) {

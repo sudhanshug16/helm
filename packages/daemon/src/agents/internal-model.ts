@@ -2,7 +2,6 @@ import {
   ACP_DEFAULT_MODEL,
   INTERNAL_MODEL_DEFAULT_CODEX_MODEL,
   InternalModelConfig,
-  type InternalCloudProvider,
   type InternalModelMode,
   type ModelConfig,
 } from "@helm/protocol";
@@ -38,15 +37,6 @@ export type InternalBackend =
   | { mode: "codex"; model: string; effort?: InternalModelConfig["effort"]; fast: boolean }
   | { mode: "acp"; model: string; effort?: InternalModelConfig["effort"]; acpPreset?: InternalModelConfig["acpPreset"]; acpCommand?: string; acpArgs?: string[] }
   | { mode: "cloud"; config: ModelConfig };
-
-/** Default credential refs tried for a cloud provider when none is configured (secret first, then env). */
-export const CLOUD_CREDENTIAL_REFS: Readonly<Record<InternalCloudProvider, string[]>> = {
-  openai: ["secret:openai_api_key", "env:OPENAI_API_KEY"],
-  anthropic: ["secret:anthropic_api_key", "env:ANTHROPIC_API_KEY"],
-  gemini: ["secret:gemini_api_key", "env:GEMINI_API_KEY"],
-  openrouter: ["secret:openrouter_api_key", "env:OPENROUTER_API_KEY"],
-  "openai-compatible": ["secret:openai_compatible_api_key"],
-};
 
 /**
  * The internal-model view of an agent role's model (Studio keeps using the App Builder's model):

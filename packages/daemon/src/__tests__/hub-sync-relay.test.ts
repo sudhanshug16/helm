@@ -12,6 +12,7 @@ import {
 import { HelmDaemon } from "../server";
 import { createLogger } from "../util/log";
 import { until } from "./helpers";
+import { makeMember } from "./hub-helper";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -54,16 +55,11 @@ async function twoPods(targetFetch?: typeof fetch, sourceFetch?: typeof fetch) {
   const hub = createHubServer({ dataDir: tempDir("helm-hub-reload-"), dbPath: ":memory:" });
   const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
   cleanups.push(() => hub.close());
-  const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email: "dev@example.com", name: "Dev" }),
-  });
-  const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+  const apiKey = await makeMember(hub, { email: "dev@example.com", name: "Dev" });
   const pod = async (podFetch?: typeof fetch) => {
     const daemon = new HelmDaemon({
       config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-reload-"), tailscale: false, enablePlaywright: false },
-      env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
+      env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
       background: false,
       logger: createLogger("silent"),
       fetch: podFetch,
@@ -157,12 +153,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     cleanups.push(() => hub.close());
     const hubUrl = `http://127.0.0.1:${hubSrv.port}`;
 
-    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email: "dev@noscrubs.io", name: "Dev" }),
-    });
-    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+    const apiKey = { key: await makeMember(hub, { email: "dev@example.com", name: "Dev" }) };
 
     const wsA = tempDir("helm-cloud-ws-a-");
     const wsB = tempDir("helm-cloud-ws-b-");
@@ -208,7 +199,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
 
     // Verify Hub stored secrets strictly encrypted (plaintext never present in Hub DB!).
     const rawSec = hub.store.syncCloud.getSyncSecrets(
-      hub.store.getUserByEmail("dev@noscrubs.io")!.id,
+      hub.store.getUserByEmail("dev@example.com")!.id,
     );
     expect(rawSec).not.toBeNull();
     expect(JSON.stringify(rawSec!.envelope)).not.toContain("sk_live_super_secret_123");
@@ -260,7 +251,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     expect((await files("DELETE", "entry?path=many")).status).toBe(200);
     await podB.hubSync.syncNow().then(() => podB.hubSync.syncNow());
     expect(podB.hubSync.getStatus()).toMatchObject({ decision: null, lastError: null, problems: [] });
-    expect(hub.store.syncCloud.listSyncFiles(hub.store.getUserByEmail("dev@noscrubs.io")!.id, "workspace", false).filter((f) => f.path.startsWith("many/"))).toEqual([]);
+    expect(hub.store.syncCloud.listSyncFiles(hub.store.getUserByEmail("dev@example.com")!.id, "workspace", false).filter((f) => f.path.startsWith("many/"))).toEqual([]);
 
     // The same files gone without Helm: Settings shows it, and asks.
     for (let i = 0; i < 12; i++) writeFileSync(join(wsB, `loose${i}.txt`), String(i));
@@ -339,15 +330,11 @@ async function podWithHeldUpload(path: string) {
   const hub = createHubServer({ dataDir: tempDir("helm-hub-held-"), dbPath: ":memory:" });
   const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
   cleanups.push(() => hub.close());
-  const made = (await (await fetch(`${hubUrl}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email: "owner@example.com" }),
-  })).json()) as { user: { id: string }; apiKey: { key: string } };
+  const apiKey = await makeMember(hub, { email: "owner@example.com" }), userId = hub.store.getUserByEmail("owner@example.com")!.id;
   const dir = tempDir("helm-cloud-held-");
   const pod = new HelmDaemon({
     config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-held-"), tailscale: false, enablePlaywright: false },
-    env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: made.apiKey.key, HELM_CLOUD_WORKSPACE_DIR: dir },
+    env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey, HELM_CLOUD_WORKSPACE_DIR: dir },
     background: false,
     seedMainAgent: false,
     logger: createLogger("silent"),
@@ -367,8 +354,8 @@ async function podWithHeldUpload(path: string) {
     }
     return real(input, init);
   };
-  const onHub = (namespace: "workspace" | "attachments") => hub.store.syncCloud.listSyncFiles(made.user.id, namespace, false).map((f) => f.path).sort();
-  return { pod, dir, conn: { url: hubUrl, apiKey: made.apiKey.key }, relay, onHub, started: started.promise, release: released.resolve };
+  const onHub = (namespace: "workspace" | "attachments") => hub.store.syncCloud.listSyncFiles(userId, namespace, false).map((f) => f.path).sort();
+  return { pod, dir, conn: { url: hubUrl, apiKey }, relay, onHub, started: started.promise, release: released.resolve };
 }
 
 describe("what an agent's turn waits for", () => {

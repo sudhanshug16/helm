@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { constantTimeEquals, sha256Hex } from "../auth";
 import { AS_SENT, type FetchLike } from "../context";
-import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
+import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER, containerNameForUser } from "../routes/cloud";
 import { Containers, runDocker, type ContainerSpec, type DockerCommand } from "./containers";
 
 /**
@@ -92,6 +92,8 @@ export interface CloudAgentOptions {
   startTimeoutMs?: number;
   /** How often running pods are compared with the current image and settings. */
   reconcileMs?: number;
+  /** A request in which nothing moved for this long counts as hung, and does not hold up a new container. */
+  hungRequestMs?: number;
 }
 
 interface AgentWsData {
@@ -162,6 +164,29 @@ async function ownDir(dir: string, uid: number): Promise<void> {
     throw new Error(`could not give ${dir} to the pod's user`);
   }
   chownSync(dir, uid, uid); // Last, because it marks the folder as done.
+}
+
+/** Passes a body on, and tells when a part of it went by and when it is over. */
+function watched(body: ReadableStream<Uint8Array>, moved: () => void, ended: () => void): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        moved();
+        if (!done) return controller.enqueue(value);
+        ended();
+        controller.close();
+      } catch (error) {
+        ended();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      ended();
+      return reader.cancel(reason);
+    },
+  });
 }
 
 export interface CloudAgentServer {
@@ -238,16 +263,17 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   /* ------------------------------ containers ------------------------------ */
 
-  const networkOf = (rec: PodRecord) => `${rec.containerName}-net`;
-  const browserOf = (rec: PodRecord) => `${rec.containerName}-browser`;
+  const networkOf = (containerName: string) => `${containerName}-net`;
+  const browserOf = (containerName: string) => `${containerName}-browser`;
+  const dirNameOf = (userId: string) => userId.replace(/[^a-zA-Z0-9_-]/g, "_");
 
   const dns = (opts.dns ?? []).flatMap((server) => ["--dns", server]);
 
   const browserSpec = (rec: PodRecord, envDir: string): ContainerSpec => ({
-    name: browserOf(rec),
+    name: browserOf(rec.containerName),
     image: BROWSER_IMAGE,
     options: [
-      "--restart", "unless-stopped", "--network", networkOf(rec), "--network-alias", "public-browser", ...dns,
+      "--restart", "unless-stopped", "--network", networkOf(rec.containerName), "--network-alias", "public-browser", ...dns,
       "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--memory", BROWSER_MEMORY, "--memory-swap", BROWSER_MEMORY, "--cpus", "1", "--pids-limit", "256",
     ],
@@ -264,7 +290,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     name: rec.containerName,
     image: podImage,
     options: [
-      "--restart", "unless-stopped", "--init", "--network", networkOf(rec), ...dns, ...hubHost(rec), "--user", `${rec.uid}:${rec.uid}`,
+      "--restart", "unless-stopped", "--init", "--network", networkOf(rec.containerName), ...dns, ...hubHost(rec), "--user", `${rec.uid}:${rec.uid}`,
       "--security-opt", "no-new-privileges", "--security-opt", `seccomp=${POD_SECCOMP}`,
       "--label", `helm.seccomp=${sha256Hex(readFileSync(POD_SECCOMP, "utf8"))}`, // The path stays the same when the file changes.
       // The second is memory and swap together: without it Docker allows as much swap again on top.
@@ -290,14 +316,31 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       headers: { authorization: `Bearer ${rec.ownerToken}` }, signal: AbortSignal.timeout(5000),
     }));
 
+  /** The requests on their way to each pod or back, such as a large upload, and when something last moved in them. */
+  const passing = new Map<string, Set<{ movedAt: number }>>();
+  const isPassing = (userId: string): boolean => {
+    const since = Date.now() - (opts.hungRequestMs ?? 2 * 60_000);
+    return [...(passing.get(userId) ?? [])].some((request) => request.movedAt > since);
+  };
+  const startPassing = (userId: string) => {
+    const request = { movedAt: Date.now() };
+    const open = passing.get(userId) ?? new Set();
+    passing.set(userId, open.add(request));
+    return { moved: () => { request.movedAt = Date.now(); }, ended: () => { open.delete(request); } };
+  };
+
   /**
    * Whether the pod can be replaced without ending any work in it. One that can't be reached has none, but one that is
-   * only slow to answer may have a lot.
+   * only slow to answer may have a lot. No new request reaches it meanwhile, so the short ones are over in a moment.
    */
   const isIdle = async (rec: PodRecord): Promise<boolean> => {
+    for (let waited = 0; isPassing(rec.userId); waited += 50) {
+      if (waited >= 1000) return false;
+      await Bun.sleep(50);
+    }
     try {
       const health = (await (await askHealth(rec)).json()) as { activeRuns?: number; activeJobs?: number };
-      return !health.activeRuns && !health.activeJobs;
+      return !health.activeRuns && !health.activeJobs && !isPassing(rec.userId);
     } catch (err) {
       return (err as Error).name !== "TimeoutError";
     }
@@ -344,12 +387,12 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   /** Makes, starts or replaces the pod's containers, inside a turn. True when the pod's own was started. */
   const update = async (rec: PodRecord, mayReplace: () => Promise<boolean>): Promise<boolean> => {
-    const userDir = rec.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const userDir = dirNameOf(rec.userId);
     const envDir = join(opts.podsRootDir, userDir);
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
     // Eight addresses each: Docker's own pools run out after about 30 networks. deploy/cloud-pods/setup-host.sh has the range.
     const nth = rec.port - basePort;
-    await containers.ensureNetwork(networkOf(rec), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
+    await containers.ensureNetwork(networkOf(rec.containerName), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
     try {
       await containers.ensure(browserSpec(rec, envDir), mayReplace);
     } catch (err) {
@@ -452,6 +495,12 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     try {
       await inTurn(input.userId, async () => {
         const known = pods.get(input.userId);
+        // The Hub gives a pod a new key when a device was signed out. Whoever had that device may have something running in
+        // the pod, so that ends now, also in the middle of work.
+        if (known?.hubApiKey !== input.hubApiKey) {
+          awake.delete(input.userId);
+          await containers.stop(input.containerName);
+        }
         const now = new Date().toISOString();
         const rec: PodRecord = {
           ...input,
@@ -473,8 +522,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   });
 
   /** A change that somebody asked for, to a pod that is there. */
-  const changePod = (path: string, method: "POST" | "DELETE", change: (rec: PodRecord) => Promise<void>) =>
-    app.on(method, path, async (c) => {
+  const changePod = (path: string, change: (rec: PodRecord) => Promise<void>) =>
+    app.post(path, async (c) => {
       const userId = c.req.param("userId")!;
       if (!pods.has(userId)) return c.json({ error: "pod not found" }, 404);
       try {
@@ -490,23 +539,38 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     });
 
   // Also for a pod that hangs, so nothing is asked of it first.
-  changePod("/agent/pods/:userId/restart", "POST", async (rec) => {
+  changePod("/agent/pods/:userId/restart", async (rec) => {
     if (!(await update(rec, async () => true))) await containers.restart(rec.containerName);
     await waitHealthy(rec);
     awake.add(rec.userId);
   });
 
-  changePod("/agent/pods/:userId/stop", "POST", async (rec) => {
+  changePod("/agent/pods/:userId/stop", async (rec) => {
     await containers.stop(rec.containerName);
-    await containers.stop(browserOf(rec));
+    await containers.stop(browserOf(rec.containerName));
   });
 
-  changePod("/agent/pods/:userId", "DELETE", async (rec) => {
-    await containers.remove(rec.containerName);
-    await containers.remove(browserOf(rec));
-    await containers.removeNetwork(networkOf(rec));
-    pods.delete(rec.userId);
-    persist();
+  /** `?data=1`: also the person's files, for an account that is deleted. A pod that was deleted before may have left some. */
+  app.delete("/agent/pods/:userId", async (c) => {
+    const userId = c.req.param("userId");
+    const withData = c.req.query("data") === "1";
+    if (!pods.has(userId) && !withData) return c.json({ error: "pod not found" }, 404);
+    try {
+      await inTurn(userId, async () => {
+        awake.delete(userId);
+        const name = pods.get(userId)?.containerName ?? containerNameForUser(userId);
+        if (withData) await containers.discard(name);
+        else await containers.remove(name);
+        await containers.remove(browserOf(name));
+        await containers.removeNetwork(networkOf(name));
+        if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, dirNameOf(userId)), { recursive: true, force: true });
+        pods.delete(userId);
+        persist();
+      });
+      return c.json({ ok: true, dataDeleted: withData });
+    } catch (err) {
+      return c.json({ error: errorText(err) }, 500);
+    }
   });
 
   // Internal HTTP / SSE proxy to the user's container loopback port.
@@ -533,20 +597,27 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
     const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
     for (let attempt = 1; ; attempt++) {
+      let request: ReturnType<typeof startPassing> | undefined;
       try {
         await wake(userId);
+        request = startPassing(userId);
+        const { moved, ended } = request;
         const res = await fetchImpl(new Request(targetUrl, {
           method: c.req.method,
           headers,
-          body: hasBody ? c.req.raw.body : undefined,
+          body: hasBody && c.req.raw.body ? watched(c.req.raw.body, moved, () => undefined) : undefined,
           duplex: hasBody ? "half" : undefined,
         } as RequestInit), AS_SENT);
         const outHeaders = new Headers();
         res.headers.forEach((value, key) => {
           if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);
         });
-        return new Response(res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
+        // An event stream stays open for as long as somebody listens, and is no work.
+        const counts = res.body && !res.headers.get("content-type")?.startsWith("text/event-stream");
+        if (!counts) ended();
+        return new Response(counts ? watched(res.body!, moved, ended) : res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
       } catch (err) {
+        request?.ended();
         // It may have been stopped behind the agent's back: look again. A body can be sent only once.
         const wasUp = awake.delete(userId);
         if (!wasUp || hasBody || attempt > 1) return c.json({ error: `container unreachable: ${errorText(err)}` }, 502);

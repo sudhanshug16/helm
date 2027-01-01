@@ -4,6 +4,8 @@ services:
     build:
       context: ../..
       dockerfile: packages/hub/Dockerfile
+      args:
+        HELM_BUILD_VERSION: ${SMOKE_VERSION:?}
     image: helm-hub:smoke
     init: true
     network_mode: host

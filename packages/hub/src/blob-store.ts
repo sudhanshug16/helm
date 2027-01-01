@@ -26,6 +26,19 @@ export interface HubBlobStore {
   delete(sha256: string): Promise<void>;
 }
 
+const busy = new Map<string, Promise<unknown>>();
+
+/** One thing at a time per content, so that nobody deletes what somebody else is just storing. */
+export async function withBlob<T>(sha256: string, run: () => Promise<T>): Promise<T> {
+  const mine = (busy.get(sha256) ?? Promise.resolve()).then(run, run);
+  busy.set(sha256, mine);
+  try {
+    return await mine;
+  } finally {
+    if (busy.get(sha256) === mine) busy.delete(sha256);
+  }
+}
+
 /** Local filesystem content-addressed store under `<dataDir>/sync-blobs`. */
 export class LocalBlobStore implements HubBlobStore {
   readonly kind = "local" as const;
@@ -142,11 +155,7 @@ export class S3BlobStore implements HubBlobStore {
   }
 
   async delete(sha256: string): Promise<void> {
-    try {
-      await this.client.delete(this.keyFor(sha256));
-    } catch {
-      /* ignore missing object */
-    }
+    await this.client.delete(this.keyFor(sha256));
   }
 }
 

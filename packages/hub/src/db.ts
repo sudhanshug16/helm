@@ -1,6 +1,12 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
+  HUB_API_KEY_PROVIDER_TYPES,
+  HubAccountAccessSchema,
+  HubAccountKindSchema,
+  type HubAccountAccess,
+  type HubAccountKind,
+  type HubAuditEntry,
   type HubAutomationRunReport,
   type HubBirdseyeProviderBreakdown,
   type HubBirdseyeUsageOverview,
@@ -551,6 +557,63 @@ ALTER TABLE hub_cloud_pods ADD COLUMN hub_api_key TEXT NOT NULL DEFAULT '';
 UPDATE hub_cloud_pods SET status = 'stopped';
 `,
   },
+  {
+    // Accounts belong to their users: invites, a key per device, and a log of what was done to an account.
+    // Every key goes on working. Who was disabled before this has no `delete_at`: the update deletes nobody.
+    // Before version 15 a container's key synced to all of its person's computers and took the place of theirs. Such a
+    // key belongs to a device: taken for the container's, it would stop, and sign them all out, with the container's
+    // next key. Only the key that version 15 kept for a container is that container's alone.
+    version: 16,
+    sql: `
+ALTER TABLE hub_users ADD COLUMN delete_at TEXT;
+ALTER TABLE hub_api_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'device' CHECK (kind IN ('device', 'cloud'));
+ALTER TABLE hub_api_keys ADD COLUMN revoked_why TEXT;
+UPDATE hub_api_keys SET kind = 'cloud' WHERE label LIKE 'cloud-pod-%' AND EXISTS (
+  SELECT 1 FROM hub_cloud_pods p WHERE p.user_id = hub_api_keys.user_id AND p.hub_api_key <> '' AND substr(p.hub_api_key, 1, 10) = key_prefix);
+ALTER TABLE hub_mesh_peers ADD COLUMN key_id TEXT;
+
+CREATE TABLE hub_invites (
+  user_id TEXT PRIMARY KEY REFERENCES hub_users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  key_id TEXT
+);
+
+-- Which hosts have files of a user. The files stay when a container is deleted, so this outlives hub_cloud_pods.
+-- Of containers deleted before this only the region is known, from their keys.
+CREATE TABLE hub_cloud_files (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  host_id TEXT NOT NULL REFERENCES hub_cloud_hosts(id) ON DELETE CASCADE,
+  forgotten_pod INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, host_id)
+);
+INSERT INTO hub_cloud_files (user_id, host_id) SELECT user_id, host_id FROM hub_cloud_pods;
+INSERT OR IGNORE INTO hub_cloud_files (user_id, host_id) SELECT k.user_id, h.id FROM hub_api_keys k JOIN hub_cloud_hosts h ON k.label = 'cloud-pod-' || h.region;
+UPDATE hub_api_keys SET label = 'Shared with the old container (' || label || ')' WHERE label LIKE 'cloud-pod-%' AND kind = 'device';
+
+CREATE TABLE hub_audit_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  actor_id TEXT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  user_id TEXT,
+  user_label TEXT,
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX hub_audit_log_user ON hub_audit_log(user_id, seq DESC);
+`,
+  },
+  {
+    // Company API keys next to subscriptions, and which of the two each user may use.
+    version: 17,
+    sql: `
+ALTER TABLE hub_provider_accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'subscription';
+ALTER TABLE hub_users ADD COLUMN account_access TEXT NOT NULL DEFAULT 'any';
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -566,11 +629,15 @@ export interface HubUser {
   name: string;
   role: HubRole;
   allowedProviders: string[];
+  /** Which kinds of provider account this user's requests may use. */
+  accountAccess: HubAccountAccess;
   monthlyTokenLimit: number | null;
   limit5hUsd: number | null;
   limitWeeklyUsd: number | null;
   limitMonthlyUsd: number | null;
   disabled: boolean;
+  /** When a disabled account and its data are deleted. Null for one disabled before the Hub did this: an admin decides. */
+  deleteAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -589,11 +656,13 @@ export interface HubProvider {
 export interface HubProviderAccount {
   id: string;
   providerId: string;
+  kind: HubAccountKind;
   label: string;
   email: string | null;
   accountId: string | null;
   projectId: string | null;
   planType: string | null;
+  /** The OAuth access token, or the vendor's API key of an `api_key` account. */
   accessToken: string;
   refreshToken: string | null;
   idToken: string | null;
@@ -626,6 +695,7 @@ export interface UpdateProviderPatch {
 
 export interface CreateProviderAccountInput {
   providerId: string;
+  kind?: HubAccountKind | undefined;
   label?: string | undefined;
   email?: string | null | undefined;
   accountId?: string | null | undefined;
@@ -680,15 +750,39 @@ export interface BirdseyeUsageOptions {
   now?: Date | undefined;
 }
 
+/** Why a key stopped, for the device that still has it. */
+export type KeyStopReason = "person" | "admin" | "reset" | "disabled" | "replaced";
+
 export interface HubApiKey {
   id: string;
   userId: string;
+  /** `cloud`: the one the Hub made for the user's cloud container. It never has admin rights. */
+  kind: "device" | "cloud";
   label: string;
   prefix: string;
+  revokedWhy: KeyStopReason | null;
   revokedAt: string | null;
   lastUsedAt: string | null;
   createdAt: string;
 }
+
+/** A user's newest one-time invite; making another replaces it. */
+export interface HubInvite {
+  userId: string;
+  createdAt: string;
+  expiresAt: string;
+  usedAt: string | null;
+}
+
+interface InviteRow { user_id: string; created_at: string; expires_at: string; used_at: string | null }
+
+const toInvite = (r: InviteRow): HubInvite => ({ userId: r.user_id, createdAt: r.created_at, expiresAt: r.expires_at, usedAt: r.used_at });
+
+interface AuditRow { seq: number; at: string; actor_id: string | null; actor: string; action: string; user_id: string | null; user_label: string | null; detail: string }
+
+const toAudit = (r: AuditRow): HubAuditEntry => ({
+  seq: r.seq, at: r.at, actorId: r.actor_id, actor: r.actor, action: r.action, userId: r.user_id, user: r.user_label, detail: r.detail,
+});
 
 /** A shared chat debug snapshot (`/d/<token>`), redacted before it is stored. */
 export interface HubDebugSnapshotRecord {
@@ -794,11 +888,13 @@ interface UserRow {
   name: string;
   role: string;
   allowed_providers_json: string;
+  account_access: string;
   monthly_token_limit: number | null;
   limit_5h_usd: number | null;
   limit_weekly_usd: number | null;
   limit_monthly_usd: number | null;
   disabled: number;
+  delete_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -817,6 +913,7 @@ interface ProviderRow {
 interface ProviderAccountRow {
   id: string;
   provider_id: string;
+  kind: string;
   label: string;
   email: string | null;
   account_id: string | null;
@@ -841,9 +938,11 @@ interface KeyRow {
   id: string;
   user_id: string;
   label: string;
+  kind: "device" | "cloud";
   key_prefix: string;
   key_hash: string;
   revoked_at: string | null;
+  revoked_why: KeyStopReason | null;
   last_used_at: string | null;
   created_at: string;
 }
@@ -976,11 +1075,13 @@ const toUser = (r: UserRow): HubUser => ({
   name: r.name,
   role: r.role === "admin" ? "admin" : "member",
   allowedProviders: parseJson<string[]>(r.allowed_providers_json, []),
+  accountAccess: HubAccountAccessSchema.parse(r.account_access),
   monthlyTokenLimit: r.monthly_token_limit,
   limit5hUsd: r.limit_5h_usd ?? null,
   limitWeeklyUsd: r.limit_weekly_usd ?? null,
   limitMonthlyUsd: r.limit_monthly_usd ?? null,
   disabled: r.disabled === 1,
+  deleteAt: r.delete_at,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -999,6 +1100,7 @@ const toProvider = (r: ProviderRow): HubProvider => ({
 const toProviderAccount = (r: ProviderAccountRow): HubProviderAccount => ({
   id: r.id,
   providerId: r.provider_id,
+  kind: HubAccountKindSchema.parse(r.kind),
   label: r.label,
   email: r.email,
   accountId: r.account_id,
@@ -1024,6 +1126,7 @@ export function sanitizeProviderAccount(account: HubProviderAccount): HubProvide
   return {
     id: account.id,
     providerId: account.providerId,
+    kind: account.kind,
     label: account.label,
     email: account.email,
     accountId: account.accountId,
@@ -1054,15 +1157,18 @@ export function summarizeProviderConfig(provider: Pick<HubProvider, "type" | "co
   if (provider.type === "antigravity" || provider.config.oauthClientSecret !== undefined) {
     out.hasOAuthClientSecret = Boolean(provider.config.oauthClientSecret && provider.config.oauthClientSecret.length > 0);
   }
+  if (HUB_API_KEY_PROVIDER_TYPES.includes(provider.type)) out.firstKind = provider.config.firstKind ?? "subscription";
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const toKey = (r: KeyRow): HubApiKey => ({
   id: r.id,
   userId: r.user_id,
+  kind: r.kind,
   label: r.label,
   prefix: r.key_prefix,
   revokedAt: r.revoked_at,
+  revokedWhy: r.revoked_why,
   lastUsedAt: r.last_used_at,
   createdAt: r.created_at,
 });
@@ -1522,8 +1628,9 @@ export class HubStore {
     return row ? toClip(row) : null;
   }
 
+  /** For the public link, which stops with its owner's account. */
   getClipByShareToken(token: string): HubClipRecord | null {
-    const row = this.raw.query("SELECT * FROM hub_clips WHERE share_token = ?").get(token) as ClipRow | null;
+    const row = this.raw.query("SELECT c.* FROM hub_clips c JOIN hub_users u ON u.id = c.user_id WHERE c.share_token = ? AND u.disabled = 0").get(token) as ClipRow | null;
     return row ? toClip(row) : null;
   }
 
@@ -1532,11 +1639,8 @@ export class HubStore {
     return row ? toClip(row) : null;
   }
 
-  listClips(filter: { userId?: string | undefined; limit: number }): HubClipRecord[] {
-    const sql = `SELECT * FROM hub_clips ${filter.userId ? "WHERE user_id = $user" : ""} ORDER BY created_at DESC LIMIT $limit`;
-    const params: Record<string, string | number> = { limit: filter.limit };
-    if (filter.userId) params.user = filter.userId;
-    return (this.raw.query(sql).all(params) as ClipRow[]).map(toClip);
+  listClips(userId: string, limit = -1): HubClipRecord[] {
+    return (this.raw.query("SELECT * FROM hub_clips WHERE user_id = ? ORDER BY created_at DESC LIMIT ?").all(userId, limit) as ClipRow[]).map(toClip);
   }
 
   deleteClip(id: string): boolean {
@@ -1571,10 +1675,10 @@ export class HubStore {
     return record;
   }
 
-  /** A live (unexpired) snapshot; expired rows are pruned first. */
+  /** A live (unexpired) snapshot of an account that is not disabled; expired rows are pruned first. */
   getDebugSnapshot(token: string, now: string = nowIso()): HubDebugSnapshotRecord | null {
     this.pruneDebugSnapshots(now);
-    const row = this.raw.query("SELECT * FROM hub_debug_snapshots WHERE token = ?").get(token) as DebugSnapshotRow | null;
+    const row = this.raw.query("SELECT d.* FROM hub_debug_snapshots d JOIN hub_users u ON u.id = d.user_id WHERE d.token = ? AND u.disabled = 0").get(token) as DebugSnapshotRow | null;
     return row ? toDebugSnapshot(row) : null;
   }
 
@@ -1617,6 +1721,7 @@ export class HubStore {
     name: string;
     role: HubRole;
     allowedProviders: string[];
+    accountAccess?: HubAccountAccess;
     monthlyTokenLimit: number | null;
     limit5hUsd?: number | null;
     limitWeeklyUsd?: number | null;
@@ -1627,9 +1732,9 @@ export class HubStore {
     // `webhook_token` is a leftover SQLite can't drop without rebuilding this table. Nothing reads it.
     this.raw
       .query(
-        `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit,
+        `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, account_access, monthly_token_limit,
            limit_5h_usd, limit_weekly_usd, limit_monthly_usd, disabled, created_at, updated_at)
-         VALUES ($id, $email, $name, $role, $id, $providers, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
+         VALUES ($id, $email, $name, $role, $id, $providers, $access, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
       )
       .run({
         id,
@@ -1637,6 +1742,7 @@ export class HubStore {
         name: input.name,
         role: input.role,
         providers: JSON.stringify(input.allowedProviders),
+        access: input.accountAccess ?? "any",
         limit: input.monthlyTokenLimit,
         limit5h: input.limit5hUsd ?? null,
         limitWeekly: input.limitWeeklyUsd ?? null,
@@ -1665,7 +1771,7 @@ export class HubStore {
     patch: Partial<
       Pick<
         HubUser,
-        "name" | "role" | "allowedProviders" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "disabled"
+        "name" | "role" | "allowedProviders" | "accountAccess" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd"
       >
     >,
   ): HubUser | null {
@@ -1676,34 +1782,93 @@ export class HubStore {
     this.raw
       .query(
         `UPDATE hub_users SET name = $name, role = $role, allowed_providers_json = $providers,
-           monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
-           limit_monthly_usd = $limitMonthly, disabled = $disabled, updated_at = $now WHERE id = $id`,
+           account_access = $access, monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
+           limit_monthly_usd = $limitMonthly, updated_at = $now WHERE id = $id`,
       )
       .run({
         id,
         name: next.name,
         role: next.role,
         providers: JSON.stringify(next.allowedProviders),
+        access: next.accountAccess,
         limit: next.monthlyTokenLimit,
         limit5h: next.limit5hUsd,
         limitWeekly: next.limitWeeklyUsd,
         limitMonthly: next.limitMonthlyUsd,
-        disabled: next.disabled ? 1 : 0,
         now: nowIso(),
       });
     return this.getUser(id);
   }
 
+  /** `deleteAt`: when everything of a disabled user is deleted. */
+  setUserDisabled(id: string, disabled: boolean, deleteAt: string | null): void {
+    this.raw.query("UPDATE hub_users SET disabled = ?, delete_at = ?, updated_at = ? WHERE id = ?").run(disabled ? 1 : 0, deleteAt, nowIso(), id);
+  }
+
+  /** Everything in the database that is this user's. What they spent stays, under an id that names nobody; so does the log. */
+  deleteUser(id: string): void {
+    this.raw.transaction(() => {
+      this.raw.query("DELETE FROM hub_automation_runs WHERE user_id = ?").run(id);
+      this.raw.query("DELETE FROM hub_issues WHERE user_id = ?").run(id);
+      this.raw.query("DELETE FROM hub_users WHERE id = ?").run(id);
+    })();
+  }
+
+  // -- invites ---------------------------------------------------------------
+
+  /** `keyId`: the device that made it. Null when an admin did. */
+  putInvite(userId: string, tokenHash: string, expiresAt: string, keyId: string | null): HubInvite {
+    this.raw
+      .query("INSERT OR REPLACE INTO hub_invites (user_id, token_hash, created_at, expires_at, used_at, key_id) VALUES (?, ?, ?, ?, NULL, ?)")
+      .run(userId, tokenHash, nowIso(), expiresAt, keyId);
+    return this.getInvite(userId)!;
+  }
+
+  getInvite(userId: string): HubInvite | null {
+    const row = this.raw.query("SELECT * FROM hub_invites WHERE user_id = ?").get(userId) as InviteRow | null;
+    return row ? toInvite(row) : null;
+  }
+
+  findInvite(tokenHash: string): HubInvite | null {
+    const row = this.raw.query("SELECT * FROM hub_invites WHERE token_hash = ?").get(tokenHash) as InviteRow | null;
+    return row ? toInvite(row) : null;
+  }
+
+  /** False when somebody was faster. */
+  useInvite(userId: string): boolean {
+    return this.raw.query("UPDATE hub_invites SET used_at = ? WHERE user_id = ? AND used_at IS NULL").run(nowIso(), userId).changes > 0;
+  }
+
+  deleteInvite(userId: string): void {
+    this.raw.query("DELETE FROM hub_invites WHERE user_id = ?").run(userId);
+  }
+
+  // -- audit log -------------------------------------------------------------
+
+  addAudit(entry: Omit<HubAuditEntry, "seq" | "at">): void {
+    this.raw
+      .query("INSERT INTO hub_audit_log (at, actor_id, actor, action, user_id, user_label, detail) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(nowIso(), entry.actorId, entry.actor, entry.action, entry.userId, entry.user, entry.detail);
+  }
+
+  /** Newest first: everything, or what was done to one user's account. */
+  listAudit(limit: number, userId?: string): HubAuditEntry[] {
+    const rows = userId === undefined
+      ? this.raw.query("SELECT * FROM hub_audit_log ORDER BY seq DESC LIMIT ?").all(limit)
+      : this.raw.query("SELECT * FROM hub_audit_log WHERE user_id = ? ORDER BY seq DESC LIMIT ?").all(userId, limit);
+    return (rows as AuditRow[]).map(toAudit);
+  }
+
   // -- api keys ------------------------------------------------------------
 
-  insertApiKey(input: { userId: string; label: string; prefix: string; hash: string }): HubApiKey {
+  insertApiKey(input: { userId: string; label: string; prefix: string; hash: string; kind?: HubApiKey["kind"] }): HubApiKey {
     const id = newHubId("key");
     this.raw
       .query(
-        `INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at)
-         VALUES ($id, $user, $label, $prefix, $hash, $now)`,
+        `INSERT INTO hub_api_keys (id, user_id, label, kind, key_prefix, key_hash, created_at)
+         VALUES ($id, $user, $label, $kind, $prefix, $hash, $now)`,
       )
-      .run({ id, user: input.userId, label: input.label, prefix: input.prefix, hash: input.hash, now: nowIso() });
+      .run({ id, user: input.userId, label: input.label, kind: input.kind ?? "device", prefix: input.prefix, hash: input.hash, now: nowIso() });
     return this.getApiKey(id) as HubApiKey;
   }
 
@@ -1718,6 +1883,16 @@ export class HubStore {
     return row ? toKey(row) : null;
   }
 
+  /** The key with this hash that stopped last. */
+  findStoppedKeyByHash(hash: string): HubApiKey | null {
+    const row = this.raw.query("SELECT * FROM hub_api_keys WHERE key_hash = ? AND revoked_at IS NOT NULL ORDER BY revoked_at DESC LIMIT 1").get(hash) as KeyRow | null;
+    return row ? toKey(row) : null;
+  }
+
+  activeKeys(userId: string): HubApiKey[] {
+    return this.listKeys(userId).filter((k) => k.revokedAt === null);
+  }
+
   listKeys(userId?: string): HubApiKey[] {
     const rows = userId
       ? (this.raw.query("SELECT * FROM hub_api_keys WHERE user_id = ? ORDER BY created_at").all(userId) as KeyRow[])
@@ -1725,9 +1900,10 @@ export class HubStore {
     return rows.map(toKey);
   }
 
-  revokeKey(id: string): HubApiKey | null {
-    this.raw.query("UPDATE hub_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(nowIso(), id);
-    return this.getApiKey(id);
+  /** Also stops the invite made with it, if nobody used that yet. Use `HubAuth.stopKeys`, which closes what the key has open too. */
+  revokeKey(id: string, why: KeyStopReason): void {
+    this.raw.query("DELETE FROM hub_invites WHERE key_id = ? AND used_at IS NULL").run(id);
+    this.raw.query("UPDATE hub_api_keys SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL").run(nowIso(), why, id);
   }
 
   updateApiKeyLabel(id: string, label: string): HubApiKey | null {
@@ -1909,9 +2085,10 @@ export class HubStore {
     return this.raw.query("DELETE FROM hub_webhooks WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
   }
 
-  /** For an admin, who sees nobody's webhooks but may come across an address, for example in a repository's settings. */
-  deleteAnyWebhook(idOrAddress: string): boolean {
-    return this.raw.query("DELETE FROM hub_webhooks WHERE id = $it OR address = $it").run({ it: idOrAddress }).changes > 0;
+  /** For an admin, who sees nobody's webhooks but may come across an address, for example in a repository's settings. Says whose it was. */
+  deleteAnyWebhook(idOrAddress: string): { userId: string; name: string } | null {
+    const row = this.raw.query("DELETE FROM hub_webhooks WHERE id = $it OR address = $it RETURNING user_id, name").get({ it: idOrAddress }) as { user_id: string; name: string } | null;
+    return row && { userId: row.user_id, name: row.name };
   }
 
   // -- automation runs ----------------------------------------------------------
@@ -2299,17 +2476,28 @@ export class HubStore {
     ).map(toProviderAccount);
   }
 
-  /** Enabled, non-cooled-down accounts for a provider ordered least-recently-used first. */
-  selectAvailableProviderAccounts(providerId: string, now: Date = new Date()): HubProviderAccount[] {
+  /**
+   * Accounts a request may use now, best first: the provider's first kind before the other one, then the account that
+   * served the same session before, then the least recently used.
+   */
+  selectAvailableProviderAccounts(
+    providerId: string,
+    now: Date = new Date(),
+    opts: { access?: HubAccountAccess; firstKind?: HubAccountKind | undefined; sessionAccountId?: string | undefined } = {},
+  ): HubProviderAccount[] {
     const nowMs = now.getTime();
+    const access = opts.access ?? "any";
+    const firstKind = opts.firstKind ?? "subscription";
+    const rank = (a: HubProviderAccount) => (a.kind === firstKind ? 0 : 2) + (a.id === opts.sessionAccountId ? 0 : 1);
     return this.listProviderAccounts(providerId)
       .filter((a) => {
-        if (a.disabled) return false;
+        if (a.disabled || (access !== "any" && a.kind !== access)) return false;
         if (!a.cooldownUntil) return true;
         const cd = Date.parse(a.cooldownUntil);
         return Number.isNaN(cd) || cd <= nowMs;
       })
       .sort((a, b) => {
+        if (rank(a) !== rank(b)) return rank(a) - rank(b);
         if (!a.lastUsedAt && !b.lastUsedAt) return a.createdAt.localeCompare(b.createdAt);
         if (!a.lastUsedAt) return -1;
         if (!b.lastUsedAt) return 1;
@@ -2329,12 +2517,12 @@ export class HubStore {
     this.raw
       .query(
         `INSERT INTO hub_provider_accounts (
-           id, provider_id, label, email, account_id, project_id, plan_type,
+           id, provider_id, kind, label, email, account_id, project_id, plan_type,
            access_token, refresh_token, id_token, expires_at, metadata_json,
            quota_json, quota_updated_at, disabled, created_at, updated_at
          )
          VALUES (
-           $id, $providerId, $label, $email, $accountId, $projectId, $planType,
+           $id, $providerId, $kind, $label, $email, $accountId, $projectId, $planType,
            $accessToken, $refreshToken, $idToken, $expiresAt, $metadata,
            $quota, $quotaUpdatedAt, $disabled, $now, $now
          )`,
@@ -2342,6 +2530,7 @@ export class HubStore {
       .run({
         id,
         providerId: input.providerId,
+        kind: input.kind ?? "subscription",
         label: (input.label ?? "").trim(),
         email: input.email ?? null,
         accountId: input.accountId ?? null,

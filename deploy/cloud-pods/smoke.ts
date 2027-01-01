@@ -24,7 +24,7 @@ const browserToken = key("");
 const gateway = (await $`docker network inspect bridge -f ${"{{(index .IPAM.Config 0).Gateway}}"}`.text()).trim();
 const hub = `http://${gateway}:4343`;
 const compose = ["compose", "-f", "deploy/cloud-pods/docker-compose.yml", "-f", "deploy/cloud-pods/docker-compose.smoke.yml"];
-const composeEnv = { ...process.env, HELM_CLOUD_AGENT_TOKEN: agentToken, SMOKE_HUB_URL: hub, SMOKE_ADMIN_KEY: adminKey } as Record<string, string>;
+const composeEnv = { ...process.env, HELM_CLOUD_AGENT_TOKEN: agentToken, SMOKE_HUB_URL: hub, SMOKE_VERSION: VERSION, SMOKE_ADMIN_KEY: adminKey } as Record<string, string>;
 
 function check(what: string, ok: unknown, got?: unknown): void {
   if (!ok) throw new Error(`${what}${got === undefined ? "" : `: ${typeof got === "string" ? got : JSON.stringify(got)}`}`);
@@ -59,11 +59,14 @@ async function main(): Promise<void> {
   await $`docker pull -q ${BROWSER_IMAGE}`; // The agent does this by itself, but a pod made before it is done has no public browser yet.
   await $`docker ${compose} up -d --build`.env(composeEnv);
   await until("the Hub answers", async () => (await fetch(`${hub}/healthz`)).ok);
+  const hubVersion = (await (await fetch(`${hub}/healthz`)).json()).version;
+  check("the Hub knows its version", hubVersion === VERSION, hubVersion);
   await agentAnswers();
 
   await api(adminKey, "POST", "/api/admin/cloud/hosts", { region: "smoke", label: "Smoke", endpointUrl: "http://127.0.0.1:4444", agentToken });
   for (const type of ["claude", "codex"]) await api(adminKey, "POST", "/api/admin/providers", { slug: `smoke-${type}`, type });
-  const { apiKey: { key: userKey } } = await api(adminKey, "POST", "/api/admin/users", { email: "smoke@example.com", name: "Smoke" });
+  const { invite } = await api(adminKey, "POST", "/api/admin/users", { email: "smoke@example.com", name: "Smoke" });
+  const { apiKey: { key: userKey } } = await api("", "POST", "/api/invites/accept", { token: invite.url.split("#")[1], deviceName: "Smoke" });
   const { userId } = await api(userKey, "GET", "/api/me");
   const { pod: { containerName: pod } } = await api(userKey, "POST", "/api/cloud/pod/ensure", {});
   const browser = `${pod}-browser`;

@@ -268,6 +268,19 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     expect(patchedCompat.status).toBe(200);
     expect(hub.store.getProviderBySlug("or-compat")?.config.apiKey).toBe("sk-or-secret-key-999");
 
+    // Another server needs a key of its own, and gets neither the saved key nor the saved headers.
+    const moveCompat = (config: Json) => call(hub, "PATCH", "/api/admin/providers/or-compat", { key: hub.adminKey, body: { config } });
+    for (const apiKey of [undefined, ""]) {
+      const moved = await moveCompat({ baseUrl: "https://typed.example/v1", ...(apiKey === undefined ? {} : { apiKey }) });
+      expect(moved.status).toBe(400);
+      expect(String(moved.json.error)).toContain("Enter the API key");
+    }
+    expect((await moveCompat({ baseUrl: "https://openrouter.ai/api/v1/" })).status).toBe(200);
+    expect(hub.store.getProviderBySlug("or-compat")?.config).toMatchObject({ apiKey: "sk-or-secret-key-999", headers: { "X-Secret": "hdr-secret-abc" } });
+    expect((await moveCompat({ baseUrl: "https://typed.example/v1", apiKey: "typed-key" })).status).toBe(200);
+    expect(hub.store.getProviderBySlug("or-compat")?.config).toMatchObject({ baseUrl: "https://typed.example/v1", apiKey: "typed-key", headers: {} });
+    await moveCompat({ baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-secret-key-999", headers: { "X-Secret": "hdr-secret-abc" } });
+
     // 2. Member `GET /api/providers` respects `allowedProviders` (matches slug "claude-team" + type "codex").
     const memberProviders = await call(hub, "GET", "/api/providers", { key: member.key });
     expect(memberProviders.status).toBe(200);

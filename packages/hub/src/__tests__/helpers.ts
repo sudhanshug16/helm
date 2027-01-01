@@ -28,7 +28,14 @@ export async function call(hub: HubServer, method: string, path: string, init: {
 export async function createUser(hub: HubServer, email: string, extra: Json = {}) {
   const res = await call(hub, "POST", "/api/admin/users", { key: hub.adminKey, body: { email, ...extra } });
   expect(res.status).toBe(201);
-  return { userId: res.json.user.id as string, key: res.json.apiKey.key as string, res };
+  return { userId: res.json.user.id as string, key: await acceptInvite(hub, res.json.invite.url), res };
+}
+
+/** The key that opening an invite link makes, as on the person's own computer. */
+export async function acceptInvite(hub: HubServer, url: string, deviceName = "Test device"): Promise<string> {
+  const res = await call(hub, "POST", "/api/invites/accept", { body: { token: url.split("#")[1], deviceName } });
+  expect(res.status).toBe(201);
+  return res.json.apiKey.key as string;
 }
 
 /** Event stream response that splits every event mid-line, to exercise the incremental parser. */

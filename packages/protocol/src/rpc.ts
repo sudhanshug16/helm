@@ -12,10 +12,12 @@ import {
 import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import { ChatDebugInspectResultSchema, ChatDebugPublishResultSchema } from "./debug-chat";
 import {
+  HubAuditEntrySchema,
   HubCloudFolderStatusSchema,
   HubCloudPodSchema,
   HubCloudRegionInfoSchema,
   HubConfigPatchSchema,
+  HubDeviceSchema,
   HubFleetSyncStatusSchema,
   HubIdentitySchema,
   HubMasterTemplateSchema,
@@ -35,6 +37,7 @@ import {
   IssueStatusSchema,
   AutomationRunStatusSchema,
 } from "./hub";
+import { HubInviteForPodSchema, HubInviteLinkSchema } from "./hub-join";
 import {
   AutomationIdSchema,
   AutomationKindSchema,
@@ -86,6 +89,7 @@ import {
   ThreadLinkId,
 } from "./ids";
 import {
+  ModelConfig,
   AgentRole,
   AgentRoleUpsertInput,
   AgentRun,
@@ -394,6 +398,8 @@ export const DaemonSystemMethods = {
   }), "Helm's internal / background model (Memory Writer, chat titles, Studio) and backend availability on this pod."),
   "agents.internal_model.set": method(z.object({ config: InternalModelConfigPatch }), z.object({ config: InternalModelConfig }),
     "Change the internal model (merged into the synced `agents.internalModel` setting)."),
+  "agents.stand_in": method(z.object({ id: z.string().min(1) }), z.object({ model: ModelConfig.nullable() }),
+    "The model that would answer on this pod now in place of the agent's saved one, when that is Helm's own first pick and nobody here can use it."),
   "run.dispatch": method(
     z.object({
       agent: z.string().optional(),
@@ -646,24 +652,45 @@ export const DaemonSystemMethods = {
   ),
   "hub.status": method(Empty, HubStatusSchema, "Read Helm Hub connection status, identity, and settings."),
   "hub.configure": method(
-    z.object({ config: HubConfigPatchSchema }),
+    z.object({ config: HubConfigPatchSchema, apiKey: z.string().trim().min(1).optional() }),
     HubStatusSchema,
-    "Update Helm Hub settings (URL, API key reference, proxying, polling limits).",
+    "Update Helm Hub settings (URL, proxying, polling limits). `apiKey`: a new key for this pod, which goes to its secret store together with the settings.",
   ),
+  "hub.account": method(
+    Empty,
+    z.object({ devices: z.array(HubDeviceSchema), log: z.array(HubAuditEntrySchema) }),
+    "The signed-in person's devices on Helm Hub, and what was done to their account.",
+  ),
+  "hub.devices.signOut": method(
+    z.object({ id: z.string().min(1) }),
+    z.object({ ok: z.literal(true) }),
+    "Sign one of the person's own devices out of Helm Hub, for good.",
+  ),
+  "hub.devices.invite": method(Empty, HubInviteLinkSchema, "Make a one-time link that signs in another phone or computer of this person."),
   "hub.test": method(
-    z.object({ config: HubConfigPatchSchema.optional() }).default({}),
+    z.object({ config: HubConfigPatchSchema.optional(), apiKey: z.string().trim().min(1).optional() }).default({}),
     z.object({
       ok: z.boolean(),
       identity: HubIdentitySchema.nullable(),
       latencyMs: z.number().int().nonnegative().optional(),
       error: z.string().optional(),
     }),
-    "Verify the Helm Hub connection (optionally with unsaved settings) without modifying saved settings.",
+    "Verify the Helm Hub connection (optionally with unsaved settings and an unsaved key). Saves nothing.",
   ),
   "hub.syncNow": method(
     Empty,
     z.object({ status: HubStatusSchema, eventsProcessed: z.number().int().nonnegative() }),
     "Immediately sync identity and automations with Helm Hub and poll queued events.",
+  ),
+  "hub.invite": method(
+    z.object({ link: z.string().trim().min(1).max(2_048) }),
+    HubInviteForPodSchema,
+    "Read who a Helm Hub join link is for. Does not use the link up.",
+  ),
+  "hub.join": method(
+    z.object({ link: z.string().trim().min(1).max(2_048), agreed: z.array(z.string()).default([]) }),
+    HubStatusSchema,
+    "Join a Helm Hub with a join link (`agreed`: the commands from `hub.invite` that the person saw; with another one in the template by now, nothing happens): trade it for this pod's own key, which stays in its secret store, connect, and add what the company's template has.",
   ),
   "hub.template.get": method(
     Empty,
@@ -671,14 +698,16 @@ export const DaemonSystemMethods = {
       template: HubMasterTemplateSchema.nullable(),
       appliedVersion: z.string().nullable(),
       checklist: z.array(HubTemplateChecklistItemSchema),
+      /** The company's AI accounts that agents can use through the Hub. `message`: why one can't be used right now. */
+      agents: z.array(z.object({ name: z.string(), ready: z.boolean(), message: z.string() })),
       error: z.string().nullable().optional(),
     }),
     "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",
   ),
   "hub.template.apply": method(
-    z.object({ dryRun: z.boolean().optional() }).default({}),
+    z.object({ dryRun: z.boolean().optional(), agreed: z.array(z.string()).default([]) }).prefault({}),
     z.object({ result: HubTemplateApplyResultSchema }),
-    "Apply (or preview with dryRun) the Hub Master Template: adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
+    "Apply (or preview with dryRun) the Hub Master Template (`agreed`: the commands in it that the person saw; with another one in it by now, nothing is applied): adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
   ),
   "hub.template.export": method(
     HubTemplateExportInputSchema.default({}),
@@ -1376,6 +1405,8 @@ export type LiveMessage = z.infer<typeof LiveMessage>;
 
 export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task.created"), task: Task }),
+  /** Helm Hub does not take this computer's key any more; `message` says why. */
+  z.object({ type: z.literal("hub.signed_out"), message: z.string() }),
   z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
   z.object({ type: z.literal("breadcrumb.added"), breadcrumb: Breadcrumb }),
   z.object({ type: z.literal("thread.created"), thread: Thread }),

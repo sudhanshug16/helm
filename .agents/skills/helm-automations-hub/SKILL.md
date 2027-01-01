@@ -104,8 +104,9 @@ Automations live in `<dataDir>/workspace/automations/{personal,shared}/<id>/` (`
 
 ## Helm Hub Master Template & Proxy
 
-- Org onboarding templates live on Helm Hub (`GET /api/template`, `PUT /api/admin/template`) and apply **idempotently & non-destructively** via `hub.template.apply` (Web Apps, Routing Rules, MCP Servers with `${secret:key}` header/env interpolation, Seed Memory, Dictation dictionary words/snippets, Harness & Onboarding Checklist).
-- LLM proxy routes (`/proxy/llm/{anthropic,openai,gemini,openrouter}/*`) and dictation routes (`/proxy/dictation/{sarvam,gemini,groq,openai}/*`) use the Hub's direct vendor keys (`deploy/hub/docker-compose.yml`). Subscription accounts and other OpenAI-compatible providers are at `/p/<slug>` (`routes/providers.ts`).
+- Org onboarding templates live on Helm Hub (`GET /api/template`, `PUT /api/admin/template`) and apply **idempotently & non-destructively** via `hub.template.apply` (Web Apps, Routing Rules, MCP Servers with `${secret:key}` header/env interpolation, Seed Memory, Habits, Dictation dictionary words/snippets, Harness & Onboarding Checklist).
+- A user's key belongs to one device and is shown only there: admins make one-time invites, never keys (`accounts.ts`). A new route takes the user from the key (`requireUser`), and an admin route that changes something is audited (`requireAdmin`, `auth.audit`). Only admins push to the shared automations. What the server's operator can read is in `docs/helm-hub.md`; update it when that changes.
+- LLM proxy routes (`/proxy/llm/{anthropic,openai,gemini,openrouter}/*`) and dictation routes (`/proxy/dictation/{sarvam,gemini,groq,openai}/*`) use the Hub's direct vendor keys (`deploy/hub/docker-compose.yml`). Subscriptions, company API keys for Claude and Codex, and other OpenAI-compatible providers are at `/p/<slug>` (`routes/providers.ts`; who may use what: `providers/access.ts`). Harnesses on a pod get the Hub by themselves: `packages/daemon/src/acp/access.ts`.
 
 ## Evolving the System (Checklist)
 

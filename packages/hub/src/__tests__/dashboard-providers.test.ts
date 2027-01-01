@@ -3,10 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
+import { HUB_VERSION } from "../context";
 import { renderDashboardHtml } from "../dashboard";
 import { createHubServer, type HubServer } from "../server";
 import { loadUsageDashboard, USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
-import { call } from "./helpers";
+import { acceptInvite, call } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -55,9 +56,9 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     const html = renderDashboardHtml();
 
     // Providers tab registered right after overview and gated to admins alongside users.
-    expect(html).toContain('var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers');
+    expect(html).toContain('var VIEWS = { overview: viewOverview, account: viewAccount, providers: viewProviders, users: viewUsers');
     expect(html).toContain('providers: "Providers"');
-    expect(html).toContain('var ADMIN_TABS = { providers: true, users: true }');
+    expect(html).toContain('var ADMIN_TABS = { providers: true, users: true, audit: true }');
 
     // Add Provider form with type selector, slug input, live /p/<slug> preview, and conditional fields.
     expect(html).toContain('id="create-provider"');
@@ -129,14 +130,12 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     expect(html).toContain(" / 7d");
     expect(html).toContain("Save limits");
 
-    // Inline named + exact custom API key creation & rename controls (no hardcoded dashboard label, no external CLIProxyAPI UI).
-    expect(html).toContain('name="keyLabel"');
-    expect(html).toContain('name="key"');
-    expect(html).toContain("Leave blank to auto-generate hk_...");
-    expect(html).toContain('data-create-key="');
-    expect(html).toContain('data-rename-key="');
+    // An admin invites, resets, disables and deletes; there is nothing to make somebody's key with.
+    for (const act of ["user-reset", "user-disable", "user-enable", "user-delete", "device-invite"]) expect(html).toContain(act);
     expect(html).toContain('"/api/me/keys"');
     expect(html).toContain('"/api/admin/keys/"');
+    expect(html).not.toContain("+ New key");
+    expect(html).not.toContain('name="keyLabel"');
     expect(html).not.toContain('{ label: "dashboard" }');
     expect(html).not.toContain("/api/admin/cliproxy/status");
     expect(html).not.toContain("cliproxy-refresh");
@@ -488,7 +487,7 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
     });
     expect(created.status).toBe(201);
     const devUserId = created.json.user.id as string;
-    const devKey = created.json.apiKey.key as string;
+    const devKey = await acceptInvite(hub, created.json.invite.url);
 
     const provRes = await call(hub, "POST", "/api/admin/providers", {
       key: hub.adminKey,
@@ -738,13 +737,13 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     // Lightweight DOM + browser harness executing the exact inline script served by GET /dashboard.
     const viewEl = { id: "view", innerHTML: "", querySelectorAll: () => [] };
     const providersRootEl = { id: "providers-root", innerHTML: "" };
-    const usersRootEl = { id: "users-root", innerHTML: "" };
-    const meKeysRootEl = { id: "me-keys-root", innerHTML: "" };
+    const devicesRootEl = { id: "devices-root", innerHTML: "" };
     const rootEl = { id: "app", innerHTML: "" };
     const toastEl = { id: "toast", textContent: "", classList: { add() {}, remove() {} } };
     const listeners: Record<string, ((ev: unknown) => void)[]> = {};
     const storage = new Map<string, string>([["helm-hub-key", hub.adminKey]]);
     const location = { origin: "https://hub.test", hash: "#providers" };
+    const asked: string[] = [];
 
     const win: Record<string, unknown> = {
       location,
@@ -758,7 +757,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
         (listeners[type] ??= []).push(fn);
       },
       history: { replaceState: (_s: unknown, _t: string, nextHash: string) => { location.hash = nextHash; } },
-      confirm: () => true,
+      confirm: (text: string) => { asked.push(text); return !text.startsWith("Sign out"); },
       fetch: async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
         const headers = new Headers(init?.headers);
         const res = await hub.app.request(path, { method: init?.method ?? "GET", headers, body: init?.body });
@@ -795,8 +794,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
         if (id === "app") return rootEl;
         if (id === "view") return viewEl;
         if (id === "providers-root") return providersRootEl;
-        if (id === "users-root") return usersRootEl;
-        if (id === "me-keys-root") return meKeysRootEl;
+        if (id === "devices-root") return devicesRootEl;
         if (id === "toast") return toastEl;
         if (id === "helm-starter-template") return { textContent: starterJson };
         if (id === "helm-template-schema") return { textContent: schemaJson };
@@ -825,6 +823,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     // 1. Initial `#providers` tab must render all 4 providers (including Antigravity) with zero errors.
     expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
     expect(viewEl.innerHTML).not.toContain("is not defined");
+    expect(rootEl.innerHTML).toContain(`Helm Hub <small>${HUB_VERSION}</small>`);
     expect(viewEl.innerHTML).toContain("Team Claude");
     expect(viewEl.innerHTML).toContain("Team Codex");
     expect(viewEl.innerHTML).toContain("Team Antigravity");
@@ -848,7 +847,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     expect(providersRootEl.innerHTML).not.toContain("test-ag-secret");
 
     // 3. Switch across every single admin tab and confirm zero runtime errors.
-    for (const tab of ["overview", "users", "usage", "automations", "events", "issues", "template", "providers"]) {
+    for (const tab of ["overview", "users", "cloud", "usage", "automations", "events", "issues", "template", "audit", "providers"]) {
       const tabBtn = {
         dataset: { tab },
         closest: (sel: string) => (sel.includes("[data-tab]") ? tabBtn : null),
@@ -860,70 +859,52 @@ describe("dashboard runtime execution: every admin tab and provider type renders
       expect(viewEl.innerHTML.length).toBeGreaterThan(20);
     }
 
-    // 4. Exercise Users & keys inline custom key creation + rename flows in VM against the live HubServer.
-    const usersTabBtn = { dataset: { tab: "users" }, closest: (sel: string) => (sel.includes("[data-tab]") ? usersTabBtn : null) };
-    for (const fn of listeners.click ?? []) fn({ target: usersTabBtn, preventDefault() {} });
-    await flush();
-    const devUser = hub.store.getUserByEmail("dev@team.test")!;
-    expect(viewEl.innerHTML).toContain("dev@team.test");
-    expect(viewEl.innerHTML).toContain("+ New key");
-
-    // Toggle inline key creation form open for Dev User.
-    const toggleBtn = {
-      dataset: { act: "key-form-toggle", user: devUser.id, email: devUser.email, keyScope: "admin" },
-      closest: (sel: string) => (sel.includes("[data-act]") ? toggleBtn : null),
+    // 4. Create a user: the admin gets a link to send, and no key. Then a reset, after which there is another link.
+    const click = async (dataset: Record<string, string>) => {
+      const target = { dataset, closest: (sel: string) => (sel.includes(dataset.tab ? "[data-tab]" : "[data-act]") ? target : null) };
+      for (const fn of listeners.click ?? []) fn({ target, preventDefault() {} });
+      await flush();
     };
-    for (const fn of listeners.click ?? []) fn({ target: toggleBtn, preventDefault() {} });
+    await click({ tab: "users" });
+    const field = (value = "") => ({ value });
+    const form = { id: "create-user", dataset: {}, email: field("new@team.test"), name: field("New"), role: field("member"), providers: field(), limit: field(), limit5hUsd: field(), limitWeeklyUsd: field(), limitMonthlyUsd: field() };
+    for (const fn of listeners.submit ?? []) fn({ target: form, preventDefault() {} });
     await flush();
-    expect(usersRootEl.innerHTML).toContain(`data-create-key="${devUser.id}"`);
-    expect(usersRootEl.innerHTML).toContain("Leave blank to auto-generate hk_...");
-
-    // Submit custom exact key + label via delegated form submit.
-    const customExactKey = "vm-dashboard-exact-key-2026";
-    const createKeyForm = {
-      dataset: { createKey: devUser.id, email: devUser.email, keyScope: "admin" },
-      label: { value: "Claude Code VM" },
-      key: { value: customExactKey },
-    };
-    for (const fn of listeners.submit ?? []) fn({ target: createKeyForm, preventDefault() {} });
-    await flush();
-    expect(viewEl.innerHTML).toContain('id="api-key-reveal"');
-    expect(viewEl.innerHTML).toContain("Claude Code VM");
-    expect(viewEl.innerHTML).toContain(customExactKey);
-
-    // Custom key immediately authenticates against /api/me.
-    expect((await call(hub, "GET", "/api/me", { key: customExactKey })).status).toBe(200);
-
-    // Rename that key via delegated inline rename form.
-    const createdKeyRec = hub.store.listKeys(devUser.id).find((k) => k.label === "Claude Code VM")!;
-    expect(createdKeyRec).toBeDefined();
-    const renameOpenBtn = {
-      dataset: { act: "key-rename-open", key: createdKeyRec.id, keyScope: "admin" },
-      closest: (sel: string) => (sel.includes("[data-act]") ? renameOpenBtn : null),
-    };
-    for (const fn of listeners.click ?? []) fn({ target: renameOpenBtn, preventDefault() {} });
-    await flush();
-    expect(usersRootEl.innerHTML).toContain(`data-rename-key="${createdKeyRec.id}"`);
-
-    const renameForm = {
-      dataset: { renameKey: createdKeyRec.id, keyScope: "admin" },
-      label: { value: "MacBook Pro Renamed" },
-    };
-    for (const fn of listeners.submit ?? []) fn({ target: renameForm, preventDefault() {} });
-    await flush();
-    expect(viewEl.innerHTML).toContain("MacBook Pro Renamed");
-    expect(hub.store.getApiKey(createdKeyRec.id)?.label).toBe("MacBook Pro Renamed");
+    const linkIn = (text: string) => /https:\/\/[^\s"<]+\/join#[\w-]+/.exec(text)?.[0];
+    const first = linkIn(viewEl.innerHTML)!;
+    expect(viewEl.innerHTML).toContain("Send this link to new@team.test");
+    expect(viewEl.innerHTML).toContain("Nobody is signed in. Invited until");
+    expect(viewEl.innerHTML).not.toContain("hk_");
+    const key = await acceptInvite(hub, first, "New's laptop");
+    expect((await call(hub, "GET", "/api/me", { key })).status).toBe(200);
+    await click({ act: "refresh" });
+    expect(viewEl.innerHTML).toContain("New&#39;s laptop");
+    // Signing out a device whose key is in use says what stops with it.
+    const signOut = /data-act="revoke"[^>]*data-used="([^"]+)"/.exec(viewEl.innerHTML);
+    expect(signOut).not.toBeNull();
+    for (const used of [signOut![1]!, ""]) await click({ act: "revoke", key: "k", name: "New's laptop", keyScope: "admin", ...(used ? { used } : {}) });
+    expect(asked.map((text) => text.includes("This key is still in use"))).toEqual([true, false]);
+    expect(asked[0]).toContain("Claude Code, Codex and helm hub in a terminal");
+    // One table for who it is and who is active.
+    expect(viewEl.innerHTML).toContain("People");
+    expect(viewEl.innerHTML).toMatch(/Joined <span[^>]*>/);
+    expect(viewEl.innerHTML).toContain("Used AI not in 30 days");
+    await click({ act: "user-reset", user: hub.store.getUserByEmail("new@team.test")!.id, email: "new@team.test" });
+    expect((await call(hub, "GET", "/api/me", { key })).status).toBe(401);
+    expect(linkIn(viewEl.innerHTML)).toBeDefined();
+    expect(linkIn(viewEl.innerHTML)).not.toBe(first);
+    await click({ tab: "audit" });
+    expect(viewEl.innerHTML).toContain("Reset the account");
   });
 
-  test("executes member dashboard Overview with self-service /api/me/keys custom key creation and rename", async () => {
+  test("the person's own account tab: devices, a link for another one, a key for a tool, and the log", async () => {
     const hub = makeHub();
     const created = await call(hub, "POST", "/api/admin/users", {
       key: hub.adminKey,
-      body: { email: "member@team.test", name: "Member One", role: "member", keyLabel: "Primary" },
+      body: { email: "member@team.test", name: "Member One", role: "member" },
     });
     expect(created.status).toBe(201);
-    const memberKey = created.json.apiKey.key as string;
-    const memberId = created.json.user.id as string;
+    const memberKey = await acceptInvite(hub, created.json.invite.url, "Primary");
 
     const html = renderDashboardHtml();
     const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
@@ -931,12 +912,12 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     const schemaJson = /<script id="helm-template-schema"[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "{}";
 
     const viewEl = { id: "view", innerHTML: "", querySelectorAll: () => [] };
-    const meKeysRootEl = { id: "me-keys-root", innerHTML: "" };
+    const devicesRootEl = { id: "devices-root", innerHTML: "" };
     const rootEl = { id: "app", innerHTML: "" };
     const toastEl = { id: "toast", textContent: "", classList: { add() {}, remove() {} } };
     const listeners: Record<string, ((ev: unknown) => void)[]> = {};
     const storage = new Map<string, string>([["helm-hub-key", memberKey]]);
-    const location = { origin: "https://hub.test", hash: "#overview" };
+    const location = { origin: "https://hub.test", hash: "#account" };
 
     const win: Record<string, unknown> = {
       location,
@@ -961,7 +942,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
       getElementById: (id: string) => {
         if (id === "app") return rootEl;
         if (id === "view") return viewEl;
-        if (id === "me-keys-root") return meKeysRootEl;
+        if (id === "devices-root") return devicesRootEl;
         if (id === "toast") return toastEl;
         if (id === "helm-starter-template") return { textContent: starterJson };
         if (id === "helm-template-schema") return { textContent: schemaJson };
@@ -979,25 +960,26 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     await flush();
 
     expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
-    expect(viewEl.innerHTML).toContain("Your API keys");
     expect(viewEl.innerHTML).toContain("Primary");
+    expect(viewEl.innerHTML).toContain("Signed in a device with an invite");
 
-    // Open self-service "+ New key" form and submit a custom exact key.
-    const toggleBtn = { dataset: { act: "key-form-toggle", user: "me", keyScope: "me" }, closest: (sel: string) => (sel.includes("[data-act]") ? toggleBtn : null) };
-    for (const fn of listeners.click ?? []) fn({ target: toggleBtn, preventDefault() {} });
-    await flush();
-    expect(meKeysRootEl.innerHTML).toContain('data-key-scope="me"');
-
-    const myExactKey = "member-self-service-key-42";
-    const createForm = {
-      dataset: { createKey: memberId, email: "member@team.test", keyScope: "me" },
-      label: { value: "Laptop CLI" },
-      key: { value: myExactKey },
+    const click = async (act: string) => {
+      const target = { dataset: { act }, closest: (sel: string) => (sel.includes("[data-act]") ? target : null) };
+      for (const fn of listeners.click ?? []) fn({ target, preventDefault() {} });
+      await flush();
     };
-    for (const fn of listeners.submit ?? []) fn({ target: createForm, preventDefault() {} });
+    await click("device-invite");
+    const link = /https:\/\/[^\s"<]+\/join#[\w-]+/.exec(viewEl.innerHTML)![0];
+    expect((await call(hub, "GET", "/api/me", { key: await acceptInvite(hub, link, "Phone") })).json.email).toBe("member@team.test");
+
+    await click("key-form-toggle");
+    expect(devicesRootEl.innerHTML).toContain('id="create-key"');
+    for (const fn of listeners.submit ?? []) fn({ target: { id: "create-key", dataset: {}, label: { value: "Laptop CLI" } }, preventDefault() {} });
     await flush();
-    expect(viewEl.innerHTML).toContain('id="api-key-reveal"');
-    expect(viewEl.innerHTML).toContain(myExactKey);
-    expect((await call(hub, "GET", "/api/me", { key: myExactKey })).status).toBe(200);
+    const made = /hk_[\w-]{43}/.exec(viewEl.innerHTML)![0];
+    expect((await call(hub, "GET", "/api/me", { key: made })).status).toBe(200);
+    expect(viewEl.innerHTML).toContain("Phone");
+    await click("dismiss-reveal");
+    expect(viewEl.innerHTML).not.toContain(made);
   });
 });

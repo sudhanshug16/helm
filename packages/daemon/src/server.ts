@@ -4,6 +4,8 @@ import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
+import { readStoredHubCliCredentials, renewHubKey } from "./hub/cli-hub";
+import { setupHubKeys } from "./hub/tool-config";
 import { setupToolsFromEnv } from "./hub/tool-config";
 import {
   claimNewFile,
@@ -12,7 +14,7 @@ import {
   resolveSafeLocalPath,
   saveFile,
 } from "./files/cloud-folder-sync";
-import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
+import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, unseenCommands, type HubTemplateDeps } from "./hub/template";
 import { AutomationCronRunner } from "./automations/cron";
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
@@ -42,10 +44,12 @@ import {
   MAX_SYNC_FILE_BYTES,
   APP_KEY_HEADER,
   PROTOCOL_VERSION,
+  templateCommands,
   type HelmServerFrame,
   type HelmStreamEvent,
   type HubMasterTemplate,
   type HubTemplateApplyResult,
+  type HubStatus,
   type HubTemplateChecklistItem,
   type HubTemplateExportInput,
   type HubTemplateExportResult,
@@ -58,6 +62,7 @@ import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
+import { HarnessAccess } from "./acp/access";
 import { discoverAcpAgents } from "./acp/discover";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
@@ -172,6 +177,11 @@ export interface HelmDaemonOptions {
   githubApiBaseUrl?: string;
   /** Override `gh auth token` lookup for `GithubPrWatcher` (tests). */
   readGhToken?: () => Promise<string | undefined>;
+  /**
+   * Find out which harnesses are installed and signed in, and tell the other pods. Runs each installed harness to ask
+   * it, so only the real daemon turns it on. Default false.
+   */
+  probeHarnesses?: boolean;
   /** Report an unhandled HTTP handler error (5xx) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
   /** Test-only: allow loopback `advertiseUrl`s in Hub automatic mesh discovery. */
@@ -215,6 +225,8 @@ const HTTP_IDLE_SEC = 120;
 type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void; bodyArriving?: () => void } };
 
 const HEARTBEAT_MS = 25_000;
+/** How soon other pods learn that somebody signed in to a harness here, or out of it. */
+const HARNESS_CHECK_MS = 2 * 60_000;
 /** Automation run history older than this is pruned daily… */
 const AUTOMATION_RUN_RETENTION_MS = 30 * 24 * 60 * 60_000;
 /** …except each automation's newest runs, however old. */
@@ -243,6 +255,8 @@ export class HelmDaemon {
   /** Files attached to chat messages (`<dataDir>/attachments`; a temp dir for in-memory pods). */
   readonly attachments: AttachmentStore;
   readonly runtime: AgentRuntime;
+  /** Which login each harness runs with, and which harnesses can run here. */
+  readonly harnessAccess: HarnessAccess;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
   /** Background Memory Writer: distills finished conversations and inbound events into Matters. */
@@ -304,8 +318,11 @@ export class HelmDaemon {
   private readonly ownsCore: boolean;
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private harnessTimer?: ReturnType<typeof setInterval>;
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
+  /** The commands of the company's template that the person agreed to in `helm hub login`, when this start took over a login made while helmd was not running. */
+  private cliLoginAgreed?: readonly string[];
   private readonly streamId = crypto.randomUUID();
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
@@ -338,11 +355,24 @@ export class HelmDaemon {
 
     const env = opts.env ?? process.env;
     this.env = env;
-    this.acpModels = new AcpModelRegistry({ env, clientVersion: HELMD_VERSION, logger: this.logger });
+    this.harnessAccess = new HarnessAccess({
+      env, clientVersion: HELMD_VERSION, logger: this.logger,
+      hub: {
+        agentMode: () => this.hubClient.agentMode(),
+        agentProvider: (type, maxAgeMs) => this.hubClient.agentProvider(type, maxAgeMs),
+      },
+      onRefused: () => void this.checkHarnesses(),
+    });
+    this.acpModels = new AcpModelRegistry({ access: this.harnessAccess, clientVersion: HELMD_VERSION, logger: this.logger });
     this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
     this.llm = new LlmRouter({
       secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
-      getHubProxyOverride: (provider) => this.hubClient?.getLlmProxyOverride(provider),
+      hub: {
+        agentMode: () => this.hubClient.agentMode(),
+        llmRoute: (provider) => this.hubClient.llmRoute(provider),
+        refreshLlm: (maxAgeMs) => this.hubClient.refreshLlm(maxAgeMs),
+        isHubKey: (value) => this.hubClient.isHubKey(value),
+      },
     });
     // MCP + MCP OAuth traffic to a remote `http://host:port` that refuses the connection (T3 Code binds
     // 127.0.0.1 by default) is relayed transparently via a paired Helm pod's loopback on that host.
@@ -379,6 +409,22 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       isAnchor: () => this.mesh.isAnchor(),
+      deviceName: () => this.config.podName,
+      onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
+      cliKeys: () => {
+        const cli = readStoredHubCliCredentials({ dataDir: this.config.dataDir });
+        return [cli?.apiKey, cli?.adminKey, ...setupHubKeys({ ...env, HELM_DATA_DIR: this.config.dataDir })];
+      },
+      onNewKey: async (joined, before) => {
+        const homeDir = env.HOME ?? env.USERPROFILE;
+        if (!homeDir) return;
+        const { dataDir } = this.config;
+        const files = await renewHubKey(joined, before, {
+          homeDir, dataDir, env: { ...env, HELM_DATA_DIR: dataDir }, fetch: opts.fetch,
+          failed: (file, error) => this.logger.warn("the new Hub key was not written", { area: "hub", file, error: error.message }),
+        });
+        if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
+      },
       listAutomations: () => this.automationStore.list().map((s) => s.manifest),
       runWebhookAutomation: (manifest, event) => this.automationRunner.run(manifest.id, {
         trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
@@ -387,6 +433,7 @@ export class HelmDaemon {
         await this.hubEventRouter.handleEvent(event);
       },
       syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
+      onProviders: () => void this.checkHarnesses(),
     });
     this.automationRunner = new AutomationRunner({
       store: this.automationStore,
@@ -479,6 +526,7 @@ export class HelmDaemon {
       port: this.config.port,
       intervalMs: this.config.syncIntervalMs,
       browserCapabilities: () => this.browser.localCapabilities(),
+      harnesses: () => this.harnessAccess.list(),
       logger: this.logger,
       fetch: opts.fetch,
       sync: opts.meshSync,
@@ -607,6 +655,7 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       getHubProxyOverride: (provider) => this.hubClient.getDictationProxyOverride(provider),
+      isHubKey: (value) => this.hubClient.isHubKey(value),
     });
     registerDictationTools(this.tools, this.dictation);
     this.clips = new ClipsService({
@@ -623,7 +672,7 @@ export class HelmDaemon {
       setupToolsFromEnv(env, (tool, error) => this.logger.warn(`${tool} is not set up for the Hub`, { error: error.message }));
     }
     else if (persistent) {
-      this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
+      if (this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets)) this.cliLoginAgreed = readStoredHubCliCredentials({ dataDir: this.config.dataDir })?.agreed ?? [];
     }
     this.hubSync = new HubSyncRelay({
       core: this.core,
@@ -726,6 +775,7 @@ export class HelmDaemon {
         ownerToken: this.config.ownerToken,
         clientVersion: HELMD_VERSION,
         env,
+        access: this.harnessAccess,
       },
     });
     this.memoryWriter = new MemoryWriter({
@@ -924,6 +974,7 @@ export class HelmDaemon {
       tokenChanged = true;
       this.logger.info("adopted canonical mesh token from Helm Hub account");
     }
+    this.dropSignedOutPeers(directory.peers, tokenChanged);
 
     const toSync: string[] = [];
     let changed = tokenChanged;
@@ -968,6 +1019,27 @@ export class HelmDaemon {
       const run = this.mesh.startPeerSync(url);
       run.done.catch((e) => this.logger.debug("hub auto-mesh peer sync deferred", { peer: url, error: errorMessage(e) }));
     }
+  }
+
+  /**
+   * Forgets computers the account does not list any more, before anything is sent to them: every request to a peer
+   * carries the mesh token, and a computer that was signed out must not get the new one. `HELM_PEERS` stay.
+   */
+  private dropSignedOutPeers(listed: readonly { podId: string; advertiseUrl: string }[], tokenChanged: boolean): void {
+    const ids = new Set(listed.map((p) => p.podId)), urls = new Set(listed.map((p) => p.advertiseUrl.replace(/\/$/, "")));
+    const isListed = (podId: string | undefined, url: string) => (podId !== undefined && ids.has(podId)) || urls.has(url.replace(/\/$/, ""));
+    const states = this.mesh.peerStates();
+    const configured = new Set(states.filter((p) => p.source === "config").map((p) => p.baseUrl));
+    const gone = states.filter((p) => (p.source === "hub" || (tokenChanged && p.source !== "config")) && !isListed(p.podId, p.baseUrl));
+    const goneIds = new Set(gone.map((p) => p.podId));
+    // Also those this computer only heard of from another one.
+    const pods = this.core.listPods().pods.filter((p) => p.id !== this.core.podId && (goneIds.has(p.id) || (tokenChanged && !isListed(p.id, p.baseUrl) && !configured.has(p.baseUrl.replace(/\/$/, "")))));
+    if (!gone.length && !pods.length) return;
+    for (const p of gone) this.mesh.removePeer(p.baseUrl);
+    for (const p of pods) this.core.unregisterPod(p.id);
+    this.meshPeers.drop(new Set(gone.map((p) => p.baseUrl)));
+    this.logger.info("dropped mesh peers that are not in the Helm Hub account any more", { peers: gone.map((p) => p.baseUrl) });
+    this.syncSharedPods([...gone.map((p) => ({ url: p.baseUrl })), ...pods.map((p) => ({ podId: p.id }))]);
   }
 
   /* ================================ mesh pairing ============================ */
@@ -1213,21 +1285,43 @@ export class HelmDaemon {
     };
   }
 
-  /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
-  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; error: string | null }> {
-    const appliedVersion = readAppliedState(this.core)?.version ?? null;
+  /** `hub.join`: this pod gets its own key, connects, and takes what the company set up. */
+  async hubJoin(link: string, agreed: readonly string[]): Promise<HubStatus> {
+    const status = await this.hubClient.join(link, agreed);
+    if (!status.connected) return status;
+    void this.hubSync.announceMesh().catch(() => undefined);
+    await this.takeCompanyTemplate(agreed);
+    return this.hubClient.getStatus();
+  }
+
+  /** What the company set up, right after this pod got on its Hub. */
+  private async takeCompanyTemplate(agreed: readonly string[]): Promise<void> {
     try {
-      const template = await fetchHubTemplate(this.hubClient);
-      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], error: null };
+      await this.hubTemplateApply({ agreed });
     } catch (e) {
-      return { template: null, appliedVersion, checklist: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
+      // A Hub without a template is fine. One that failed, or runs more than the person agreed to, can be applied from Settings.
+      this.logger.info("hub template not applied after joining", { error: redactSecrets(errorMessage(e)) });
     }
   }
 
-  /** `hub.template.apply`: fetch the org template and apply it (or preview with `dryRun`). */
-  async hubTemplateApply(opts: { dryRun?: boolean } = {}): Promise<HubTemplateApplyResult> {
+  /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
+  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; agents: { name: string; ready: boolean; message: string }[]; error: string | null }> {
+    const appliedVersion = readAppliedState(this.core)?.version ?? null;
+    try {
+      const [template, agents] = await Promise.all([fetchHubTemplate(this.hubClient), this.hubClient.aiAccounts()]);
+      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], agents, error: null };
+    } catch (e) {
+      return { template: null, appliedVersion, checklist: [], agents: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
+    }
+  }
+
+  /** `hub.template.apply`: fetch the org template and apply it (or preview with `dryRun`). `agreed`: the commands in it that the person saw. */
+  async hubTemplateApply({ agreed = [], ...opts }: { dryRun?: boolean; agreed?: readonly string[] } = {}): Promise<HubTemplateApplyResult> {
     const template = await fetchHubTemplate(this.hubClient);
     if (!template) throw new HelmError("not_found", "Helm Hub has no Master Template yet");
+    // The one that is applied, not the one the person was shown: an admin may have changed it since.
+    const unseen = opts.dryRun ? "" : unseenCommands(templateCommands(template), agreed);
+    if (unseen) throw new HelmError("conflict", `The template also sets up commands on this computer that you have not been shown: ${unseen}. Nothing was applied. Look at it in Settings, Helm Hub, and apply it there if you agree.`);
     return applyHubMasterTemplate(template, this.hubTemplateDeps(), opts);
   }
 
@@ -1291,7 +1385,7 @@ export class HelmDaemon {
     return {
       podName: this.config.podName,
       daemonVersion: HELMD_VERSION,
-      hub: hub ? { url: hub.url, enabled: hub.enabled, proxyLlm: hub.proxyLlm, proxyDictation: hub.proxyDictation } : null,
+      hub: hub ? { url: hub.url, enabled: hub.enabled, proxyDictation: hub.proxyDictation } : null,
       // URLs lose query strings / userinfo and stdio servers keep only the command (args and env may carry tokens).
       mcpServers: this.mcpClients.list().map((s) => ({ id: s.id, name: s.name, transport: s.transport, enabled: s.enabled, ...(s.url ? { url: safeUrl(s.url) } : {}), ...(s.command ? { command: s.command } : {}) })),
       automations: this.automationStore.list().map((m) => ({ id: m.manifest.id, scope: m.manifest.scope, enabled: m.manifest.enabled })),
@@ -1366,12 +1460,26 @@ export class HelmDaemon {
       this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
+    if (this.cliLoginAgreed) void this.takeCompanyTemplate(this.cliLoginAgreed);
+    void this.checkHarnesses();
+    this.harnessTimer = setInterval(() => void this.checkHarnesses(), HARNESS_CHECK_MS);
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
     this.logger.info("helmd listening", {
       area: "app", urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode,
       version: HELMD_VERSION, platform: process.platform, arch: process.arch, runtime: runtimeLabel(),
     });
     return this;
+  }
+
+  /** Look which harnesses can run here now, and put a change in this pod's record for the others. */
+  private async checkHarnesses(): Promise<void> {
+    if (!this.opts.probeHarnesses) return;
+    const before = JSON.stringify(this.harnessAccess.list());
+    try {
+      if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
+    } catch (e) {
+      this.logger.warn("harness check failed", { error: errorMessage(e) });
+    }
   }
 
   private pruneAutomationRuns(): void {
@@ -1402,6 +1510,7 @@ export class HelmDaemon {
   async stop(): Promise<void> {
     if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
+    clearInterval(this.harnessTimer);
     clearInterval(this.retentionTimer);
     clearTimeout(this.tailscaleWatchTimer);
     this.tailscaleWatchTimer = undefined;
@@ -1410,6 +1519,7 @@ export class HelmDaemon {
     this.internalEvents.stop();
     this.autoCorrector.stop();
     this.runtime.stop();
+    this.harnessAccess.stop();
     this.secretRequests.stop();
     this.mesh.stop();
     this.cron.stop();

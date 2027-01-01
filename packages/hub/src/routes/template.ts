@@ -1,4 +1,4 @@
-import { HubMasterTemplateSchema, type HubMasterTemplate, type HubMasterTemplateInput } from "@helm/protocol";
+import { HubMasterTemplateSchema, templateCommands, type HubMasterTemplate, type HubMasterTemplateInput } from "@helm/protocol";
 import { Hono } from "hono";
 import type { HubEnv } from "../auth";
 import { parseJsonBody, type HubContext } from "../context";
@@ -15,7 +15,6 @@ export const STARTER_MASTER_TEMPLATE: HubMasterTemplateInput = {
   version: "1.0.0",
   name: "Workspace Template",
   description: "Everything a new teammate's Helm pod should start with: apps, routing rules, tools, shared context, and dictation vocabulary.",
-  proxyLlm: false,
   webApps: [
     { id: "team-chat", name: "Team Chat", url: "https://app.slack.com/client", showInTray: true, silentNotifications: true },
     { id: "issue-tracker", name: "Issue Tracker", url: "https://linear.app" },
@@ -86,11 +85,14 @@ export function templateRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const template = { ...body.data, updatedAt: nowIso() };
     ctx.store.setSetting(MASTER_TEMPLATE_SETTING_KEY, template);
+    const commands = templateCommands(template).map(({ name, command }) => `${name}: ${command}`);
+    ctx.auth.audit(c, "Saved the Master Template", { detail: commands.length ? `${template.version}, runs on people's computers: ${commands.join("; ")}` : template.version });
     return c.json({ template });
   });
 
   app.delete("/api/admin/template", ctx.auth.requireAdmin(), (c) => {
     const deleted = ctx.store.deleteSetting(MASTER_TEMPLATE_SETTING_KEY);
+    ctx.auth.audit(c, "Deleted the Master Template");
     return c.json({ ok: true, deleted });
   });
 

@@ -1,9 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { primeAcpModels } from "../components/ModelPicker";
 import { buildSwitchedRoleTemplate, ModelSwitcher, modelTriggerLabel } from "../components/ModelSwitcher";
-import { storeHarness } from "./helpers/store";
+import { credentialHint } from "../lib/provider-credentials";
+import { field, installDom, press, type, type TestDom } from "./helpers/dom";
+import { fakeTransport, storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -102,5 +104,62 @@ describe("ModelSwitcher UI", () => {
     expect(open).toContain("OpenAI");
     expect(open).toContain("claude-sonnet-4-6");
     expect(open).toContain("Reasoning effort");
+  });
+});
+
+describe("ModelSwitcher where another vendor stands in", () => {
+  let dom: TestDom;
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(() => dom.cleanup());
+  afterAll(() => dom.restore());
+
+  test("shows the model that answers, and the saved one it stands in for", async () => {
+    const role = makeRole({ provider: "anthropic", model: "claude-opus-5-5" });
+    const shown = async (role: AgentRole, model: ModelConfig | null) => {
+      const calls = fakeTransport({ "agents.stand_in": () => ({ model }) });
+      const { container } = await dom.mount(<ModelSwitcher role={role} defaultOpen />);
+      const text = [container.querySelector("button[aria-haspopup]")!.textContent, container.querySelector('[role="status"]')?.textContent];
+      await dom.cleanup();
+      return { text, asked: calls.filter((c) => c.method === "agents.stand_in").map((c) => c.params) };
+    };
+    expect(await shown(role, { provider: "openai", model: "gpt-6.2-sol" })).toEqual({
+      text: ["OpenAI · gpt-6.2-sol", "OpenAI · gpt-6.2-sol answers for now: nothing here can use Anthropic · claude-opus-5-5, the saved model. Pick one yourself to keep it."],
+      asked: [{ id: role.id }],
+    });
+    expect((await shown(role, null)).text).toEqual(["Anthropic · claude-opus-5-5", undefined]);
+    expect((await shown(makeRole({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" }), null)).asked).toEqual([]);
+  });
+});
+
+describe("ModelSwitcher and a typed base URL", () => {
+  let dom: TestDom;
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(() => dom.cleanup());
+  afterAll(() => dom.restore());
+
+  /** Open the switcher, optionally type another address, pick a model by hand, and return the saved model config. */
+  async function pick(modelConfig: ModelConfig, baseUrl?: string): Promise<ModelConfig> {
+    const role = makeRole(modelConfig);
+    const calls = fakeTransport({ "agents.upsert": (params: { role: object }) => ({ role: { ...role, ...params.role } }) });
+    const { container } = await dom.mount(<ModelSwitcher role={role} defaultOpen />);
+    if (baseUrl) await type(field(container, "Base URL"), baseUrl);
+    await type(field(container, "Custom model id"), "other-model");
+    await press(field(container, "Custom model id"), "Enter");
+    await dom.cleanup();
+    return (calls.find((c) => c.method === "agents.upsert")!.params as { role: { modelConfig: ModelConfig } }).role.modelConfig;
+  }
+
+  test("the key of the old address does not go to the new one", async () => {
+    const saved = { provider: "openai-compatible", model: "m", baseUrl: "https://old.example/v1", apiKeyEnvOrRef: "secret:old_key" } as ModelConfig;
+    expect(await pick(saved)).toMatchObject({ baseUrl: "https://old.example/v1", apiKeyEnvOrRef: "secret:old_key", model: "other-model" });
+    const moved = await pick(saved, "https://typed.example/v1");
+    expect(moved.baseUrl).toBe("https://typed.example/v1");
+    expect(moved.apiKeyEnvOrRef).toBeUndefined();
+  });
+
+  test("the credential hint promises the vendor's key only for the vendor's address", () => {
+    expect(credentialHint("openai")).toContain("openai_api_key");
+    expect(credentialHint("openai", "https://typed.example/v1")).toBe("env:VAR or secret:name");
+    expect(credentialHint("openai-compatible", "https://typed.example/v1")).toBe("env:VAR or secret:name");
   });
 });

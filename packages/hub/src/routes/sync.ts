@@ -13,8 +13,8 @@ import {
 } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { requireUser, type HubEnv } from "../auth";
-import { LocalBlobStore, receiveUpload, removeLeftoverUploads, type HubBlobStore } from "../blob-store";
+import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
+import { receiveUpload, removeLeftoverUploads, withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
 /**
@@ -115,19 +115,9 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const auth = ctx.auth.requireAuth();
   const maxFileBytes = ctx.maxSyncFileBytes ?? MAX_SYNC_FILE_BYTES;
-  const blobStore: HubBlobStore = ctx.blobStore ?? new LocalBlobStore(ctx.dataDir);
+  const { blobStore } = ctx;
   if (!ctx.activeTransfers) ctx.activeTransfers = new Map();
   removeLeftoverUploads(ctx.dataDir);
-
-  /** One at a time per content: a clean-up may not delete what an upload is just about to use. */
-  const blobQueues = new Map<string, Promise<unknown>>();
-  const withBlob = <T>(sha256: string, work: () => Promise<T>): Promise<T> => {
-    const run = (blobQueues.get(sha256) ?? Promise.resolve()).catch(() => undefined).then(work);
-    blobQueues.set(sha256, run);
-    const done = () => { if (blobQueues.get(sha256) === run) blobQueues.delete(sha256); };
-    run.then(done, done);
-    return run;
-  };
 
   const cleanedAt = new Map<string, number>();
   /** Removes kept versions that are too old, and content nothing uses any more: after each change, and hourly for who only looks. */
@@ -137,9 +127,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     cleanedAt.set(userId, now);
     try {
       for (const sha256 of ctx.store.syncCloud.dropOldVersions(userId, now)) {
-        await withBlob(sha256, async () => {
-          if (!ctx.store.syncCloud.isBlobReferenced(sha256)) await blobStore.delete(sha256);
-        });
+        await withBlob(sha256, async () => { if (!ctx.store.syncCloud.isBlobReferenced(sha256)) await blobStore.delete(sha256); });
       }
     } catch (err) {
       ctx.log(`could not remove old file versions: ${err instanceof Error ? err.message : String(err)}`);
@@ -163,7 +151,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
     const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
-    ctx.store.syncCloud.upsertMeshPeer(user.id, {
+    ctx.store.syncCloud.upsertMeshPeer(user.id, requireKeyId(c), {
       podId: body.data.podId,
       podName: body.data.podName,
       advertiseUrl,
@@ -418,6 +406,11 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
         const refused = overQuota(upload.sizeBytes);
         if (refused) return refused;
         await blobStore.put(sha256, upload.path);
+        const stopped = stoppedMeanwhile(c);
+        if (stopped) {
+          if (!store.isBlobReferenced(sha256)) await blobStore.delete(sha256);
+          return stopped;
+        }
         const written = store.writeSyncFile({
           userId: user.id,
           ...target,
