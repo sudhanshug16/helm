@@ -197,7 +197,7 @@ jobs:
           $cFiles += (Resolve-Path "apps/mac/scripts/win-native-tests.c").Path
           $winInc = (Resolve-Path "apps/mac/native/windows").Path
           $shInc  = (Resolve-Path "apps/mac/native/shared").Path
-          & cl.exe /nologo /c /W4 /analyze /guard:cf `
+          & cl.exe /nologo /c /W4 /analyze /analyze:external- /external:anglebrackets /external:W0 /guard:cf `
             /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS `
             "/I$shInc" "/I$winInc" "/Fo$objDir\" $cFiles
           if ($LASTEXITCODE -ne 0) { throw "MSVC /analyze failed with exit $LASTEXITCODE" }

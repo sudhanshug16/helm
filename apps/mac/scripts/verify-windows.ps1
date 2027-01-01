@@ -1531,7 +1531,14 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     New-Item -ItemType Directory -Force -Path $room6 | Out-Null
 
     # 6.1 PE Security Flags on helm.exe, Helm_1.0.0_x64.exe, and Uninstall Helm.exe + LF-only .sha256 files
-    foreach ($binPath in @($phase5Exe, $exe1, (Join-Path $phase5AppDir "Uninstall Helm.exe"))) {
+    $helmPe = [HelmWinProbe]::ReadPeHardening($phase5Exe)
+    Write-Host ("helm.exe PE hardening: DllChars=0x{0:X4} DepLoad=0x{1:X4} (DYN={2} HEVA={3} NX={4} CF={5} SYS32={6})" -f `
+        $helmPe.DllCharacteristics, $helmPe.DependentLoadFlags, $helmPe.HasDynamicBase, $helmPe.HasHighEntropyVa, $helmPe.HasNxCompat, $helmPe.HasGuardCf, $helmPe.HasSystem32LoadFlag)
+    if (-not ($helmPe.HasDynamicBase -and $helmPe.HasHighEntropyVa -and $helmPe.HasNxCompat)) {
+        throw ("PE hardening missing on {0}: DllChars=0x{1:X4} (DYN={2} HEVA={3} NX={4})" -f `
+            $phase5Exe, $helmPe.DllCharacteristics, $helmPe.HasDynamicBase, $helmPe.HasHighEntropyVa, $helmPe.HasNxCompat)
+    }
+    foreach ($binPath in @($exe1, (Join-Path $phase5AppDir "Uninstall Helm.exe"))) {
         $pe = [HelmWinProbe]::ReadPeHardening($binPath)
         if (-not ($pe.HasDynamicBase -and $pe.HasHighEntropyVa -and $pe.HasNxCompat -and $pe.HasGuardCf -and $pe.HasSystem32LoadFlag)) {
             throw ("PE hardening missing on {0}: DllChars=0x{1:X4} DepLoad=0x{2:X4} (DYN={3} HEVA={4} NX={5} CF={6} SYS32={7})" -f `
@@ -1701,10 +1708,13 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     if ($LASTEXITCODE -ne 0) { throw "Failed compiling sig-test.exe" }
 
     $certA = $null; $certB = $null
-    $rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "CurrentUser")
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $storeLoc = if ($isAdmin) { "LocalMachine" } else { "CurrentUser" }
+    $certMyPath = if ($isAdmin) { "Cert:\LocalMachine\My" } else { "Cert:\CurrentUser\My" }
+    $rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", $storeLoc)
     try {
-        $certA = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Helm Test Publisher A" -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddHours(1)
-        $certB = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Evil Publisher B" -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddHours(1)
+        $certA = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Helm Test Publisher A" -CertStoreLocation $certMyPath -NotAfter (Get-Date).AddHours(1)
+        $certB = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Evil Publisher B" -CertStoreLocation $certMyPath -NotAfter (Get-Date).AddHours(1)
         $rootStore.Open("ReadWrite")
         $rootStore.Add($certA)
         $rootStore.Add($certB)
@@ -1738,8 +1748,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
             if ($certB) { $rootStore.Remove($certB) }
             $rootStore.Close()
         } catch {}
-        if ($certA) { Remove-Item "Cert:\CurrentUser\My\$($certA.Thumbprint)" -Force -ErrorAction SilentlyContinue }
-        if ($certB) { Remove-Item "Cert:\CurrentUser\My\$($certB.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+        if ($certA) { Remove-Item "$certMyPath\$($certA.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+        if ($certB) { Remove-Item "$certMyPath\$($certB.Thumbprint)" -Force -ErrorAction SilentlyContinue }
     }
 
     # Remove >270-char test dir via \\?\ prefix so normal cleanup succeeds

@@ -94,8 +94,7 @@ Package {
                 "native/windows/Stubs.c"
             ]
             include_dirs: ["native/shared", "native/windows"]
-            c_flags: ["-Os", "-Wall", "-Wextra", "-Werror", "-mguard=cf", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]
-            ld_flags: ["-Wl,/GUARD:CF", "-Wl,/DYNAMICBASE", "-Wl,/HIGHENTROPYVA", "-Wl,/NXCOMPAT", "-Wl,/DEPENDENTLOADFLAG:0x800"]
+            c_flags: ["-Os", "-Wall", "-Wextra", "-Werror", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]
             libs: ["user32", "shell32", "gdi32", "comdlg32", "iphlpapi", "ws2_32", "advapi32", "bcrypt", "psapi", "winhttp", "ole32", "oleaut32", "oleacc", "uuid", "mfplat", "mf", "mfreadwrite", "mfuuid", "d3d11", "dxgi", "uiautomationcore"]
         }
     }

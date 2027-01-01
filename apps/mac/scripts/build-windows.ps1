@@ -306,9 +306,9 @@ if ($LASTEXITCODE -ne 0) { throw "link.exe resource DLL failed (exit $LASTEXITCO
 [HelmResPatcher]::CopyResources($helmResDll, $stagedExe, @(3, 10, 14, 16, 24))
 Remove-Item -Force -ErrorAction SilentlyContinue $helmRc, $helmRes, $helmResDll, $appManifest, $modeFile
 
-# Switch helm.exe to Windows GUI subsystem so double-clicking never flashes a console window.
-& editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS $stagedExe | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "editbin.exe /SUBSYSTEM:WINDOWS failed (exit $LASTEXITCODE)" }
+# Switch helm.exe to Windows GUI subsystem and ensure ASLR/DEP/High-Entropy VA are set.
+& editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT $stagedExe | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "editbin.exe /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT failed (exit $LASTEXITCODE)" }
 
 # -----------------------------------------------------------------------------
 # 4. Compile native single-file Win32 installer / uninstaller stub (asInvoker, no admin)
