@@ -46,7 +46,7 @@ import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { endedNotice, messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import type { RunContinuity } from "../continuity";
-import { goOnNote, waitsNote } from "../continuity/earlier-part";
+import { goOnNote, leftNote } from "../continuity/earlier-part";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { hasPromptContent, inlineAttachments, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
@@ -1286,7 +1286,7 @@ export class AgentRuntime {
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
         if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
         this.agents.set(run.id, this.agentKey(saved));
-        const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest), ...this.deps.continuity().leftElsewhere(run).map((r) => waitsNote(core, r))].filter(Boolean).join("\n\n") || undefined;
+        const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest), leftNote(core, this.deps.continuity().leftElsewhere(run))].filter(Boolean).join("\n\n") || undefined;
         for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {

@@ -511,7 +511,7 @@ export class RunContinuity {
   leftElsewhere(run: AgentRun): AgentRun[] {
     const active = this.deps.core.listActiveRuns().filter((r) => r.threadId === run.threadId);
     const going = new Set(this.going(active));
-    return active.filter((r) => r.id !== run.id && r.podId !== run.podId && (r.stays || r.status !== "queued") && !going.has(r));
+    return active.filter((r) => r.id !== run.id && r.podId !== run.podId && !going.has(r));
   }
 
   /** Pods that can take a turn now: this one, the ones the Hub hears, and the ones it reaches directly. */
@@ -1147,12 +1147,14 @@ export class RunContinuity {
     if (this.taking || !this.link.answers) return;
     this.taking = true;
     try {
-      /** Chats with a run that stays where it is: what came after it has to wait as well. */
+      /** Chats with a run that somebody goes on with, but not this pod now: what came after it has to wait as well. */
       const waiting = new Set<string>();
-      for (const run of core.listActiveRuns()) {
+      const active = core.listActiveRuns();
+      const going = new Set(this.going(active));
+      for (const run of active) {
         // One that its agent sent back to its computer waits for that, and what came after it does not.
         if (run.podId === core.podId ? !this.claimant(run) : run.stays || waiting.has(run.threadId)) continue;
-        if (!(await this.takeRun(run))) waiting.add(run.threadId);
+        if (!(await this.takeRun(run)) && going.has(run)) waiting.add(run.threadId);
         if (this.stopped) return;
       }
     } catch (e) {

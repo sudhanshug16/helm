@@ -149,8 +149,13 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
   ].join("\n");
 }
 
-/** For a turn of a chat in which another one is left to its own computer. */
-export const waitsNote = (core: HelmCore, left: AgentRun): string =>
-  `Another turn of this chat ${left.status === "queued" ? "waits for" : "was at work on"} the computer "${core.podName(left.podId) ?? "another computer"}" and goes on there by itself once that is online.${left.waiting?.length ? ` It answers ${left.waiting.map((id) => `[${id}]`).join(", ")}.` : ""} Do not do its steps here, unless the owner asks for that now.`;
+/** For a turn of a chat in which others are left to their own computers. */
+export function leftNote(core: HelmCore, left: readonly AgentRun[]): string | undefined {
+  const lines = [...new Set(left.map((run) => run.podId))].map((podId) => {
+    const messages = left.flatMap((run) => (run.podId === podId ? run.waiting ?? [] : []));
+    return `An earlier part of this chat is left to the computer "${core.podName(podId) ?? "another computer"}" and goes on there by itself once that is online.${messages.length ? ` It answers ${messages.map((id) => `[${id}]`).join(", ")}.` : ""}`;
+  });
+  return lines.length ? [...lines, "Do not do that here, unless the owner asks for it now."].join("\n") : undefined;
+}
 
 const asText = (value: unknown): string => (value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value) ?? "");

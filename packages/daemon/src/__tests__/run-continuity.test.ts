@@ -328,7 +328,7 @@ describe("a turn goes on on another computer", () => {
     await until(() => runOn(cloud, next.runId)?.status === "completed");
     expect(runOn(cloud, next.runId)).toMatchObject({ podId: podId(cloud), summary: "from the cloud" });
     // It knows that the first message is answered on the laptop.
-    expect(cloud.llm.requests.at(-1)!.system).toContain(`was at work on the computer "laptop" and goes on there by itself once that is online. It answers [${transcript(cloud, threadId)[0]!.id}].`);
+    expect(cloud.llm.requests.at(-1)!.system).toContain(`left to the computer "laptop" and goes on there by itself once that is online. It answers [${transcript(cloud, threadId)[0]!.id}].`);
     openLid(laptop);
     await laptop.rpc("power.woke");
     tool.finish();
@@ -402,7 +402,7 @@ describe("a turn goes on on another computer", () => {
     const other = await cloud.rpc("threads.send", { threadId, content: "And the weather?" });
     await until(() => runOn(cloud, other.runId)?.status === "completed");
     expect(runOn(cloud, other.runId)).toMatchObject({ podId: podId(cloud), summary: "It is sunny." });
-    expect(cloud.llm.requests.at(-1)!.system).toContain('waits for the computer "laptop"');
+    expect(cloud.llm.requests.at(-1)!.system).toContain('left to the computer "laptop"');
     await Bun.sleep(2 * TIMING.silentMs);
     expect(runOn(cloud, runId)).toMatchObject(waits);
 

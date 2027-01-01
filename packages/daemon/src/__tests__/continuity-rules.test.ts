@@ -738,6 +738,23 @@ describe("who goes on, and who does not", () => {
     await w.play(3 * MINUTE);
     expect(cur.core.runs.get(runId)).toMatchObject({ status: "completed", epoch: 13 });
   });
+
+  test("a turn that nobody goes on with does not hold up a queued message behind it", async () => {
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    // Drop the checkpoint from Hub and B so A's running turn is left to A (nobody else can take it).
+    inside(B).theirs.delete(runId);
+    w.hub.store.raw.query("DELETE FROM hub_runs").run();
+    w.hub.restart();
+    A.sleep();
+    // Send a queued follow-up targeted to A while A is asleep.
+    const threadId = B.core.runs.get(runId)!.threadId;
+    const next = B.core.sendToThread(threadId, { authorType: "owner", authorId: "owner", content: "Follow up", delivery: "followup", targetPodId: A.id }).runId!;
+    expect(at(B, next)).toBe("A1 queued");
+    await w.play(2 * MINUTE);
+    // Even though `runId` stays on A (no checkpoint), `next` moves to B instead of being held up behind it.
+    expect([at(B, runId), at(B, next)]).toEqual(["A1 running", "B3 running"]);
+  });
 });
 
 describe("who waits for nobody", () => {
