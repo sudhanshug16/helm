@@ -311,13 +311,66 @@ export type AppsConnectionsResult = z.infer<typeof AppsConnectionsResultSchema>;
 export const HubUserRoleSchema = z.enum(["person", "editor", "admin"]);
 export type HubUserRole = z.infer<typeof HubUserRoleSchema>;
 
+export const HubAppStateWireSchema = z.enum(["waiting", "live", "withdrawn", "recalled"]);
+export type HubAppStateWire = z.infer<typeof HubAppStateWireSchema>;
+
+export const HubAppRecallKindSchema = z.enum(["app", "page", "component", "action"]);
+export type HubAppRecallKind = z.infer<typeof HubAppRecallKindSchema>;
+
+/**
+ * Infers the kind of a recalled app part from its canonical id prefix
+ * (`pg_` -> page, `act_` -> action, `cmp_` -> component).
+ */
+export function inferHubAppPartRecallKind(targetId: string): Exclude<HubAppRecallKind, "app"> {
+  if (targetId.startsWith("pg_")) return "page";
+  if (targetId.startsWith("act_")) return "action";
+  return "component";
+}
+
+/**
+ * Canonical wire shape for a part-level recall ("must go") inside a company app:
+ * removes a specific page (`pg_*`), component (`cmp_*`), or action (`act_*`) from every computer.
+ */
+export const HubAppPartRecallSchema = z.object({
+  targetId: z.string().min(1),
+  kind: HubAppRecallKindSchema,
+  mode: z.enum(["remove", "replace"]).default("remove"),
+  replacementId: z.string().min(1).optional(),
+  reason: z.string().min(1),
+  at: z.string().default(""),
+});
+export type HubAppPartRecall = z.infer<typeof HubAppPartRecallSchema>;
+
+/**
+ * Canonical wire shape for a whole-app recall tombstone ("must go") sent by
+ * the Hub in `GET /api/apps` (`recalls`) and in `403` recall errors.
+ */
+export const HubRecalledAppSchema = z.object({
+  hubAppId: HubAppIdSchema,
+  name: z.string().min(1),
+  reason: z.string(),
+  at: z.string(),
+});
+export type HubRecalledApp = z.infer<typeof HubRecalledAppSchema>;
+
+/**
+ * Canonical wire shape for `403` responses when a non-admin requests a recalled app
+ * (`GET /api/apps/:id`, `/releases/*`, or `POST /api/apps/:id/install`).
+ */
+export const HubAppRecalledErrorSchema = z.object({
+  error: z.string(),
+  code: z.literal("app_recalled"),
+  recall: HubRecalledAppSchema,
+});
+export type HubAppRecalledError = z.infer<typeof HubAppRecalledErrorSchema>;
+
 export const HubCatalogueAppSchema = z.object({
   hubAppId: HubAppIdSchema,
   name: z.string(),
   about: z.string(),
   icon: z.string(),
   ownerName: z.string(),
-  state: z.enum(["waiting", "live", "withdrawn"]),
+  state: HubAppStateWireSchema,
   release: z.number().int().nonnegative(),
   audience: z.enum(["everybody", "opt_in"]),
   installedAppId: AppIdSchema.optional(),
@@ -325,6 +378,69 @@ export const HubCatalogueAppSchema = z.object({
   updatedAt: z.string(),
 });
 export type HubCatalogueApp = z.infer<typeof HubCatalogueAppSchema>;
+
+/**
+ * Canonical wire shape for `GET /api/apps` parsed by both Hub and computer.
+ */
+export const HubAppsCatalogueWireSchema = z.object({
+  items: z.array(HubCatalogueAppSchema),
+  role: z.enum(["person", "editor", "admin", "member"]).nullable().optional(),
+  recalls: z.array(HubRecalledAppSchema),
+});
+export type HubAppsCatalogueWire = z.infer<typeof HubAppsCatalogueWireSchema>;
+
+/**
+ * Canonical wire shape for `GET /api/apps/:id` parsed by both Hub and computer.
+ */
+export const HubAppDetailWireSchema = z.object({
+  hubAppId: HubAppIdSchema,
+  name: z.string(),
+  about: z.string(),
+  icon: z.string(),
+  ownerId: z.string().nullable().optional(),
+  ownerName: z.string(),
+  state: HubAppStateWireSchema,
+  recalled: z.boolean(),
+  stateReason: z.string(),
+  release: z.number().int().nonnegative(),
+  audience: z.enum(["everybody", "opt_in"]),
+  latestCommit: z.string().nullable(),
+  latestHash: z.string().nullable(),
+  locks: z.array(z.string()),
+  recalls: z.array(HubAppPartRecallSchema),
+  gitUrl: z.string().optional(),
+  installedRelease: z.number().int().nonnegative().optional(),
+  installCount: z.number().int().nonnegative().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type HubAppDetailWire = z.infer<typeof HubAppDetailWireSchema>;
+
+/**
+ * Canonical wire shape for `GET /api/apps/:id/releases/:ref` parsed by both Hub and computer.
+ */
+export const HubAppReleaseWireSchema = z.object({
+  hubAppId: HubAppIdSchema,
+  name: z.string(),
+  about: z.string(),
+  icon: z.string(),
+  audience: z.enum(["everybody", "opt_in"]),
+  state: HubAppStateWireSchema,
+  recalled: z.boolean(),
+  stateReason: z.string(),
+  release: z.number().int().nonnegative(),
+  commit: z.string(),
+  hash: z.string().min(1),
+  words: z.string(),
+  authorId: z.string().nullable(),
+  authorName: z.string(),
+  approvedBy: z.string().nullable(),
+  at: z.string(),
+  locks: z.array(z.string()),
+  recalls: z.array(HubAppPartRecallSchema),
+  doc: AppDocSchema,
+});
+export type HubAppReleaseWire = z.infer<typeof HubAppReleaseWireSchema>;
 
 export const ConflictResolutionAnswerSchema = z.object({
   conflictId: z.string().min(1),

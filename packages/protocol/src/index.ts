@@ -52,6 +52,7 @@ export * from "./apps-ops";
 export * from "./apps-runtime";
 export * from "./apps-rpc";
 export * from "./plain-error";
+export * from "./locks";
 export * from "./merge";
 export * from "./studio";
 export * from "./observability";

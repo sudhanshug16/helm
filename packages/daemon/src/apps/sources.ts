@@ -1776,11 +1776,17 @@ export async function runAppPage(
       (() => {
         const src = deps.automationStore?.get(q.automationId);
         if (!src) return null;
+        const isShared = src.manifest.scope === "shared";
+        // A shared script runs only if it is the person's own (`scope !== "shared"`)
+        // or came approved from the Hub (tracked in company setup_items with state === "on").
+        const approved = isShared
+          ? deps.core.setupItems.get("automation", q.automationId)?.state === "on"
+          : true;
         return {
           code: src.code,
           entryFile: src.manifest.entryFile,
           scope: src.manifest.scope,
-          approved: src.manifest.scope !== "shared" || true,
+          approved,
           budget: src.manifest.budget,
         };
       })();
@@ -1797,12 +1803,12 @@ export async function runAppPage(
       };
     }
 
-    if (loaded.scope === "shared" && loaded.approved === false) {
+    if (loaded.scope === "shared" && loaded.approved !== true) {
       return {
         queryId: qid,
         status: "error",
         errorKind: "not_allowed",
-        errorMessage: `Shared script "${q.automationId}" needs admin approval before it can run.`,
+        errorMessage: `Shared script "${q.automationId}" needs admin approval from your company Hub before it can run.`,
         canRetry: false,
         canFixWithHelm: false,
         canTellOwner,
@@ -1823,10 +1829,23 @@ export async function runAppPage(
       maxRowsReturned: loaded.budget?.maxRowsReturned ?? DEFAULT_SCRIPT_MAX_ROWS,
       signal: opts.signal,
       callReadOnlyMcp: async (slotOrId, toolName, args, budget) => {
+        // Scripts may ONLY reach connections declared by the app that are matched and consented.
         const match = connBySlot.get(slotOrId);
-        const connId = match?.state === "matched" && match.boundConnectionId ? match.boundConnectionId : slotOrId;
+        if (!match) {
+          throw new Error(`Connection "${slotOrId}" is not declared by this app.`);
+        }
+        if (match.state !== "matched" || !match.boundConnectionId) {
+          if (match.state === "needs_consent" || match.state === "ambiguous") {
+            throw new Error(`Connection "${match.name}" needs your permission before this app can read it.`);
+          }
+          if (match.state === "needs_signin") {
+            throw new Error(`Sign in to "${match.name}" before this app can read it.`);
+          }
+          throw new Error(`Connection "${match.name}" is not connected.`);
+        }
+        const connId = match.boundConnectionId;
         const cfg = deps.mcp.get(connId);
-        if (!cfg || !cfg.enabled) throw new Error(`Connection "${slotOrId}" is not connected.`);
+        if (!cfg || !cfg.enabled) throw new Error(`Connection "${match.name}" is not connected.`);
         // Discover tools within the page deadline and strictly enforce read-only!
         let cachedAccess = toolsByConn.get(connId);
         if (!cachedAccess) {

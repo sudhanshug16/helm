@@ -16,16 +16,18 @@ import type { AutomationStore } from "../automations/store";
 import type { McpClientManager } from "../tools/mcp-client";
 import { promptToolNames } from "./mcp-compact";
 import { mcpAccessDeniedMessage, mcpServerInventory, roleAllowsMcpServer, type McpOAuthStatusFn, type McpServerAccessInfo } from "./mcp-access";
+import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface AutomationToolDeps {
-  core: Pick<HelmCore, "automationRuns" | "getRole">;
+  core: Pick<HelmCore, "automationRuns" | "getRole"> & Partial<Pick<HelmCore, "runs" | "getDefaultRoleId">>;
   store: AutomationStore;
   runner: AutomationRunner;
   hub: HubClient;
   mcpClients: Pick<McpClientManager, "list">;
   /** OAuth sign-in state per MCP server (for `helm_hub_info`). */
   mcpOAuthStatus?: McpOAuthStatusFn;
+  secretRequests?: SecretRequestManager;
 }
 
 /** `AutomationSummary` (manifest + recent run health) for one automation. */
@@ -207,9 +209,47 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
   reg.register({
     name: "helm_automation_publish",
     title: "Publish automation",
-    description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`). Only a Hub admin can.",
+    description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`). Only a Hub admin can. Always asks the person with Helm's own confirmation card first.",
     input: Id.extend({ message: z.string().trim().min(1).optional() }),
-    run: async (i) => {
+    run: async (i, ctx) => {
+      const source = store.require(i.id);
+      const activeRun = ctx.runId && core.runs ? core.runs.get(ctx.runId) : undefined;
+      const roleId = ctx.roleId ?? core.getDefaultRoleId?.();
+      if (!deps.secretRequests || !roleId || !activeRun || activeRun.status !== "running") {
+        return {
+          ok: false,
+          blocked: "requires_user_confirmation",
+          message: "Publishing an automation requires the person's confirmation through Helm's question card in an active chat.",
+        };
+      }
+      const answer = await deps.secretRequests.createAndWait(
+        {
+          roleId,
+          threadId: ctx.threadId,
+          taskId: ctx.taskId,
+          runId: ctx.runId,
+          title: `Share "${source.manifest.name}" with your company?`,
+          reason: `This publishes your personal automation "${source.manifest.id}" to your company's shared repo on Helm Hub. Type "publish" to confirm, or cancel to keep it private.`,
+          delivery: "secretRef",
+          fields: [
+            {
+              name: "confirm",
+              label: 'Type "publish" to confirm',
+              placeholder: "publish",
+              secret: false,
+              required: true,
+            },
+          ],
+        },
+        ctx.signal,
+      );
+      if (answer.status !== "submitted") {
+        return { ok: false, cancelled: true, message: answer.reason || "Publishing was cancelled." };
+      }
+      const typed = answer.results.confirm?.kind === "value" ? answer.results.confirm.value.trim().toLowerCase() : "";
+      if (typed !== "publish" && typed !== "yes") {
+        return { ok: false, cancelled: true, message: 'Publishing was not confirmed (expected "publish").' };
+      }
       const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
       return { manifest: res.manifest, commitSha: res.commitSha, pushed: res.pushed, ...(res.error ? { error: res.error } : {}) };
     },

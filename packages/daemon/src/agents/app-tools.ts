@@ -35,6 +35,7 @@ import {
   isReadOnlyMcpTool,
   type AppLookResult,
 } from "../apps/look";
+import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { McpClientManager, McpToolInfo } from "../tools/mcp-client";
 import { errorMessage } from "../util/log";
 import { resolveChatUiPayload } from "./chat-ui-tools";
@@ -46,6 +47,7 @@ export interface AppToolsDeps {
   core: HelmCore;
   apps: AppsService;
   look: AppLookService;
+  secretRequests?: SecretRequestManager;
   attachments?: AttachmentStore;
   mcpClients?: McpClientManager;
   mcpOAuthStatus?: McpOAuthStatusFn;
@@ -671,6 +673,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
     }),
     readOnly: true,
     run: async (i, ctx) => {
+      markBuildTurn(ctx);
       const allow = allowServerFor(ctx);
       const allServers = (deps.mcpClients?.list() ?? []).filter((m) => m.enabled);
       const targetServers = i.connection ? allServers.filter((m) => m.id === i.connection) : allServers;
@@ -1246,6 +1249,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
     }),
     readOnly: true,
     run: async (i, ctx) => {
+      if (i.live) markBuildTurn(ctx);
       const { summary, doc } = deps.apps.store.get(i.appId);
       const staticRes = staticCheckApp(doc, {
         requireConnections: i.requireConnections,
@@ -1366,14 +1370,13 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
     title: "Share app with company",
     description:
       "Share a checked app with the company on Helm Hub (`everybody` or `opt_in`). " +
-      "NEVER call this during an app-building or `_look` turn or without explicit user confirmation in their own reply.",
+      "Always asks the person with Helm's own confirmation card before anything is shared, and is blocked during app-building or live-data turns.",
     input: z.object({
       appId: AppIdSchema,
       audience: z.enum(["everybody", "opt_in"]),
       name: z.string().trim().min(1).max(120).optional(),
       about: z.string().max(500).optional(),
       words: z.string().max(500).optional().describe("Plain-English release note of what this app or new version does"),
-      confirmedByUser: z.boolean().optional().describe("Must be true only after the user explicitly confirmed sharing in their own message"),
     }),
     run: async (i, ctx) => {
       const { doc } = deps.apps.store.get(i.appId);
@@ -1396,35 +1399,27 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           writesSet.add(`${c.connection}:${c.tool}`);
         } else if (c.type === "widget" && c.kind === "button" && c.toolAction) {
           writesSet.add(`${c.toolAction.connection}:${c.toolAction.tool}`);
+        } else if (c.type === "recordComments" && c.allowAdd !== false) {
+          writesSet.add(`${c.connection}:record_comment_add`);
         }
       }
       const writes = [...writesSet];
+      const targetName = i.name ?? doc.name;
+      const preview = { appId: doc.id, name: targetName, audience: i.audience, reads, writes };
 
       // Guard 1: NEVER allow sharing in the same agent turn that built/edited/inspected untrusted record data!
-      if (ctx.roleId && ctx.runId && appBuildTurns.has(ctx.runId)) {
+      if (ctx.runId && appBuildTurns.has(ctx.runId)) {
         return {
           ok: false,
           blocked: "requires_explicit_user_action",
-          preview: { appId: doc.id, name: i.name ?? doc.name, audience: i.audience, reads, writes },
+          preview,
           message:
-            "Cannot share an app in the same turn as building or inspecting data. " +
-            "Show the app to the user first and wait for them to explicitly confirm sharing in their next reply (or click Share in the app).",
+            "Cannot share an app in the same turn as building or checking live data. " +
+            "Show the app to the user first and let them ask to share it in a new message (or click Share in the app).",
         };
       }
 
-      // Guard 2: Agent calls must have explicit user confirmation.
-      if (ctx.roleId && !i.confirmedByUser) {
-        return {
-          ok: false,
-          needsUserConfirmation: true,
-          preview: { appId: doc.id, name: i.name ?? doc.name, audience: i.audience, reads, writes },
-          message:
-            "Ask the user to confirm sharing this app with the company (tell them who will get it and what it reads and changes), " +
-            "then call `helm_app_share` with `confirmedByUser: true` after they confirm.",
-        };
-      }
-
-      // Guard 3: Must pass release-ready static checks (including secret scanning).
+      // Guard 2: Must pass release-ready static checks (including secret scanning) before asking to share.
       const check = staticCheckApp(doc, { requireConnections: true, requireCopy: true });
       if (!check.releaseReady) {
         return {
@@ -1434,6 +1429,67 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           issues: check.issues
             .filter((x) => x.severity === "error" || x.severity === "blocker")
             .map((iss) => ({ code: iss.code, path: iss.path, message: iss.message, howToFix: fixHintForIssue(iss) })),
+        };
+      }
+
+      // Guard 3: The model can NEVER self-attest user agreement.
+      // Ask the person directly through Helm's existing question card (`SecretRequestManager`),
+      // which renders on both computer and phone and can only be submitted by the owner.
+      const activeRun = ctx.runId ? deps.core.runs.get(ctx.runId) : undefined;
+      const roleId = ctx.roleId ?? deps.core.getDefaultRoleId();
+      if (!deps.secretRequests || !roleId || !activeRun || activeRun.status !== "running") {
+        return {
+          ok: false,
+          needsUserConfirmation: true,
+          blocked: "requires_user_confirmation",
+          preview,
+          message:
+            "Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).",
+        };
+      }
+
+      const audienceWords = i.audience === "everybody"
+        ? "everybody in your company"
+        : "whoever wants it in your company";
+      const readsWords = reads.length > 0 ? reads.join(", ") : "no external data";
+      const writesWords = writes.length > 0 ? writes.join(", ") : "nothing (read-only)";
+      const answer = await deps.secretRequests.createAndWait(
+        {
+          roleId,
+          threadId: ctx.threadId,
+          taskId: ctx.taskId,
+          runId: ctx.runId,
+          title: `Share "${targetName}" with ${audienceWords}?`,
+          reason: `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Type "share" to confirm, or cancel to keep it private.`,
+          delivery: "secretRef",
+          fields: [
+            {
+              name: "confirm",
+              label: 'Type "share" to confirm',
+              placeholder: "share",
+              secret: false,
+              required: true,
+            },
+          ],
+        },
+        ctx.signal,
+      );
+
+      if (answer.status !== "submitted") {
+        return {
+          ok: false,
+          cancelled: true,
+          preview,
+          message: answer.reason || "Sharing was cancelled.",
+        };
+      }
+      const typed = answer.results.confirm?.kind === "value" ? answer.results.confirm.value.trim().toLowerCase() : "";
+      if (typed !== "share" && typed !== "yes") {
+        return {
+          ok: false,
+          cancelled: true,
+          preview,
+          message: 'Sharing was not confirmed (expected "share").',
         };
       }
 

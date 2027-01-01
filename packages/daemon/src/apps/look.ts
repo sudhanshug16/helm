@@ -1,5 +1,11 @@
 import { HelmError } from "@helm/core";
 import {
+  APP_SANDBOX_ALLOW,
+  APP_SANDBOX_CSP,
+  APP_SANDBOX_FLAGS,
+  escapeInlineScript,
+  escapeInlineStyle,
+  stripUnsafeSandboxTags,
   type AppDoc,
   type AppId,
   type AppSourceErrorKind,
@@ -25,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { detectChromiumBinary, launchChromium, type CdpTransport } from "../browser/cdp-transport";
 import type { McpClientManager, McpToolInfo } from "../tools/mcp-client";
 import { errorMessage } from "../util/log";
+import { APP_LOOKS_DIR } from "./company-caches";
 import type { AppsService } from "./index";
 
 export const LOOK_TRUST_NOTICE =
@@ -641,12 +648,14 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
           initData[k] = sources[qid]?.rows ?? sources[qid]?.data ?? [];
         }
         const safeJson = JSON.stringify(initData).replace(/</g, "\\u003c");
-        const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:;";
-        const iframeDoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:0;padding:12px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:13px;color:${theme === "dark" ? "#e5e7eb" : "#111827"};background:transparent;}${c.css ?? ""}</style></head><body>${c.html ?? ""}<script>window.helmApp={initialData:${safeJson},callAction:function(){return Promise.resolve({ok:false,dryRun:true});}};${c.js ?? ""}</script></body></html>`;
+        const safeCss = escapeInlineStyle(c.css ?? "");
+        const safeHtml = stripUnsafeSandboxTags(c.html ?? "");
+        const safeJs = escapeInlineScript(c.js ?? "");
+        const iframeDoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${APP_SANDBOX_CSP}"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off"><style>body{margin:0;padding:12px;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:13px;color:${theme === "dark" ? "#e5e7eb" : "#111827"};background:transparent;}${safeCss}</style></head><body>${safeHtml}<script>window.helmApp={initialData:${safeJson},callAction:function(){return Promise.resolve({ok:false,dryRun:true});}};${safeJs}</script></body></html>`;
         return `
           <section class="card code-card" data-part="${escapeHtml(cid)}" data-part-type="code">
             ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}
-            <iframe class="code-frame" sandbox="allow-scripts" style="height:${c.height ?? 220}px" srcdoc="${escapeHtml(iframeDoc)}" title="${escapeHtml(c.title ?? "Custom view")}"></iframe>
+            <iframe class="code-frame" sandbox="${APP_SANDBOX_FLAGS}" allow="${APP_SANDBOX_ALLOW}" referrerpolicy="no-referrer" style="height:${c.height ?? 220}px" srcdoc="${escapeHtml(iframeDoc)}" title="${escapeHtml(c.title ?? "Custom view")}"></iframe>
           </section>`;
       }
 
@@ -1193,7 +1202,7 @@ export class AppLookService {
       };
     }
 
-    const outDir = input.outputDir ?? join(this.opts.dataDir, "app-looks");
+    const outDir = input.outputDir ?? join(this.opts.dataDir, APP_LOOKS_DIR);
     mkdirSync(outDir, { recursive: true, mode: 0o700 });
     const stamp = input.filePrefix ?? `${doc.id}-${pageId}-${Date.now()}`;
 

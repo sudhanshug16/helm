@@ -102,12 +102,21 @@ class PlayedHub {
     const canon = canonicalAppDoc(input.doc);
     const rel: HubAppReleasePayload = {
       hubAppId: input.hubAppId,
-      number,
+      name: input.name ?? canon.name,
+      about: input.about ?? canon.description ?? existing?.about ?? "",
+      icon: input.icon ?? canon.icon ?? existing?.icon ?? "box",
+      audience: input.audience ?? existing?.audience ?? "everybody",
+      state: "live",
+      recalled: false,
+      stateReason: "",
+      release: number,
+      commit: `commit_${number}`,
       hash: hashAppDoc(canon),
       words: input.words,
-      author: input.ownerName ?? existing?.ownerName ?? "Admin",
+      authorId: input.ownerId ?? existing?.ownerId ?? "usr_admin",
+      authorName: input.ownerName ?? existing?.ownerName ?? "Admin",
+      approvedBy: "admin@company.test",
       at,
-      state: "live",
       doc: canon,
       locks: input.locks ?? [],
       recalls: input.recalls ?? [],
@@ -252,8 +261,17 @@ class PlayedHub {
       // Apps catalogue
       if (path === "/api/apps" && method === "GET") {
         const items: HubCatalogueApp[] = [];
+        const recalls: { hubAppId: HubAppId; name: string; reason: string; at: string }[] = [];
         for (const a of this.apps.values()) {
-          if (a.state === "recalled") continue;
+          if (a.state === "recalled") {
+            recalls.push({
+              hubAppId: a.hubAppId,
+              name: a.name,
+              reason: a.recallReason ?? "Removed by your company.",
+              at: a.updatedAt,
+            });
+            continue;
+          }
           if (a.state === "waiting" && user.appRole !== "admin" && a.ownerId !== user.userId) continue;
           items.push({
             hubAppId: a.hubAppId,
@@ -267,9 +285,9 @@ class PlayedHub {
             updatedAt: a.updatedAt,
           });
         }
-        const etag = `"cat-${hashAppDoc({ schemaVersion: 1, id: "app_0001", name: JSON.stringify(items), revision: items.length, homePageId: "pg_home1", pages: { pg_home1: { name: "a", components: [] } }, components: {}, queries: {} }).slice(0, 12)}"`;
+        const etag = `"cat-${hashAppDoc({ schemaVersion: 1, id: "app_0001", name: JSON.stringify({ items, recalls }), revision: items.length + recalls.length, homePageId: "pg_home1", pages: { pg_home1: { name: "a", components: [] } }, components: {}, queries: {} }).slice(0, 12)}"`;
         if (headers.get("if-none-match") === etag) return record(new Response(null, { status: 304, headers: { etag } }));
-        return record(json({ items, role: user.appRole }, 200, etag));
+        return record(json({ items, role: user.appRole, recalls }, 200, etag));
       }
 
       // Share an app
@@ -289,7 +307,7 @@ class PlayedHub {
             words: parsedBody.words ?? `Shared "${parsedBody.name}"`,
             doc,
           });
-          return record(json({ hubAppId, release: rel.number, state: "live", message: "Shared with your company.", hash: rel.hash }));
+          return record(json({ hubAppId, release: rel.release, state: "live", message: "Shared with your company.", hash: rel.hash }));
         }
         const existing = this.apps.get(hubAppId);
         const nextNum = existing ? existing.releases.length + 1 : 1;
@@ -331,40 +349,54 @@ class PlayedHub {
       }
 
       // Specific app detail or release or install
-      const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs))?$/.exec(path);
+      const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs?))?$/.exec(path);
       if (appMatch) {
         const hubAppId = decodeURIComponent(appMatch[1]!) as HubAppId;
         const app = this.apps.get(hubAppId);
         if (!app) return record(json({ error: "App not found" }, 404));
         const sub = appMatch[2];
         if (!sub && method === "GET") {
+          if (app.state === "recalled" && user.appRole !== "admin") {
+            return record(json({
+              error: `An admin turned this off: ${app.recallReason ?? "Removed by your company."}`,
+              code: "app_recalled",
+              recall: {
+                hubAppId: app.hubAppId,
+                name: app.name,
+                reason: app.recallReason ?? "Removed by your company.",
+                at: app.updatedAt,
+              },
+            }, 403));
+          }
           const latest = app.releases.at(-1);
           const etag = `"app-${hubAppId}-${app.state}-${app.releases.length}-${latest?.hash.slice(0, 8) ?? "0"}"`;
           if (headers.get("if-none-match") === etag) return record(new Response(null, { status: 304, headers: { etag } }));
           return record(json({
-            app: {
-              hubAppId: app.hubAppId,
-              name: app.name,
-              about: app.about,
-              icon: app.icon,
-              ownerName: app.ownerName,
-              state: app.state,
-              release: app.releases.length,
-              audience: app.audience,
-              updatedAt: app.updatedAt,
-              ...(app.withdrawnReason ? { withdrawnReason: app.withdrawnReason } : {}),
-              ...(app.recallReason ? { recallReason: app.recallReason } : {}),
-            },
-            ...(latest ? { latestRelease: latest } : {}),
+            hubAppId: app.hubAppId,
+            name: app.name,
+            about: app.about,
+            icon: app.icon,
+            ownerId: app.ownerId,
+            ownerName: app.ownerName,
+            state: app.state,
+            recalled: app.state === "recalled",
+            stateReason: app.recallReason ?? app.withdrawnReason ?? "",
+            release: app.releases.length,
+            audience: app.audience,
+            latestCommit: latest?.commit ?? null,
+            latestHash: latest?.hash ?? null,
+            locks: latest?.locks ?? [],
+            recalls: latest?.recalls ?? [],
+            updatedAt: app.updatedAt,
           }, 200, etag));
         }
-        if (sub === "installs" && method === "POST") {
+        if ((sub === "install" || sub === "installs") && method === "POST") {
           this.installs.push({ hubAppId, userId: user.userId, release: Number(parsedBody?.release ?? 0) });
           return record(json({ ok: true }));
         }
         if (appMatch[3] && method === "GET") {
           const num = Number(appMatch[3]);
-          const rel = app.releases.find((r) => r.number === num);
+          const rel = app.releases.find((r) => r.release === num);
           if (!rel) return record(json({ error: "Release not found" }, 404));
           return record(json(rel));
         }
@@ -994,7 +1026,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
         delete d.components.cmp_legacyExport;
         if (d.actions) delete d.actions.act_exportCsv;
       },
-      recalls: [{ targetId: "cmp_legacyExport", kind: "component", mode: "remove", reason: "Old export was unsafe" }],
+      recalls: [{ targetId: "cmp_legacyExport", kind: "component", mode: "remove", reason: "Old export was unsafe", at: "2027-01-01T00:00:00.000Z" }],
     });
     const afterR16 = await rpc<{ summary: AppSummary; doc: AppDoc }>(desktop, "apps.get", { appId });
     expect(afterR16.doc.components.cmp_legacyExport).toBeUndefined();
@@ -1076,7 +1108,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
     // Must-have Driver Handbook is present on Laptop too!
     expect((await rpc<{ items: AppSummary[] }>(laptop, "apps.list")).items.some((a) => a.origin?.hubAppId === "driver-handbook")).toBe(true);
 
-    // Go back always works: Ada can restore an earlier version from before the recall (her customized export button is still in history!)
+    // History keeps Ada's earlier version readable, while going back NEVER resurrects a recalled part!
     const lapHist = await rpc<{ items: AppVersionSummaryDto[] }>(laptop, "apps.history", { appId });
     const withOldExport = lapHist.items.find((v) => {
       const loaded = laptop.core.apps.getVersion(v.id);
@@ -1084,7 +1116,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
     });
     expect(withOldExport).toBeDefined();
     const restored = await rpc<{ doc: AppDoc }>(laptop, "apps.goBack", { appId, versionId: withOldExport!.id });
-    expect(restored.doc.components.cmp_legacyExport).toBeDefined();
+    expect(restored.doc.components.cmp_legacyExport).toBeUndefined();
   });
 });
 
