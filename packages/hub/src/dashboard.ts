@@ -1368,7 +1368,7 @@ const SCRIPT = `
   function shell() {
     var s = state.session;
     var tabs = Object.keys(VIEWS).filter(hasTab);
-    root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>v' + esc(s.hubVersion) + "</small></div>" +
+    root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>' + esc(s.hubVersion) + "</small></div>" +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
       (s.isAdmin ? ' <span class="badge accent">admin</span>' : "") + '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
       '<div class="wrap"><nav class="tabs">' + tabs.map(function (t) { return '<button data-tab="' + t + '" class="' + (state.tab === t ? "on" : "") + '">' + LABELS[t] + "</button>"; }).join("") +

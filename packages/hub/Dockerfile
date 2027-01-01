@@ -3,7 +3,7 @@
 # helm-hub — Helm's self-hosted team server.
 #
 # Build from the repository root (the hub depends on the @helm/protocol workspace):
-#   docker build -f packages/hub/Dockerfile -t helm-hub .
+#   docker build -f packages/hub/Dockerfile -t helm-hub --build-arg HELM_BUILD_VERSION=$(git describe --tags) .
 # or use deploy/hub/docker-compose.yml.
 
 ARG BUN_VERSION=1.4.3
@@ -39,6 +39,10 @@ ENV NODE_ENV=production \
     HELM_HUB_HOST=0.0.0.0 \
     HELM_HUB_PORT=4343 \
     HELM_HUB_DATA_DIR=/data
+
+# What the Hub says it is, in /healthz and the dashboard. Without it that is "dev".
+ARG HELM_BUILD_VERSION
+ENV HELM_BUILD_VERSION=$HELM_BUILD_VERSION
 
 # Database, admin key, and git repos live in /data.
 RUN mkdir -p /data && chown bun:bun /data && chmod 700 /data

@@ -6,7 +6,8 @@ import type { HubBlobStore } from "./blob-store";
 import type { HubStore } from "./db";
 import type { EnsuredPod } from "./routes/cloud";
 
-export const HUB_VERSION = "0.1.0";
+/** What the image was built from (`HELM_BUILD_VERSION`, see deploy/hub/README.md), such as `0.2.19`. */
+export const HUB_VERSION = process.env.HELM_BUILD_VERSION?.trim().replace(/^v/, "") || "dev";
 
 export type FetchLike = (input: Request, init?: BunFetchRequestInit) => Promise<Response>;
 

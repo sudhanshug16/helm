@@ -12,6 +12,7 @@ import {
 } from "@helm/protocol";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { sha256Hex } from "../auth";
+import { HUB_VERSION } from "../context";
 import { HUB_MIGRATIONS, HubStore } from "../db";
 import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
 import { loadTemplateSchemaForm, TEMPLATE_FORM_SCRIPT } from "../template-schema-form";
@@ -355,6 +356,22 @@ describe("external CLIProxyAPI removal & standalone Docker deployment", () => {
     expect(compose).toContain("helm-hub-data:/data");
   });
 
+  test("the Hub says the version it was built from, and whoever follows the commands gives it one", () => {
+    const root = join(import.meta.dir, "..", "..", "..", "..");
+    const read = (file: string) => readFileSync(join(root, file), "utf8");
+    const says = (version?: string) => Bun.spawnSync([process.execPath, "packages/hub/src/cli.ts", "--version"], { cwd: root, env: { ...process.env, HELM_BUILD_VERSION: version } }).stdout.toString().trim();
+    // What `git describe --tags` prints, nothing, and what docker compose makes of nothing.
+    expect([says("v0.2.19-3-g1234567"), says(), says("")]).toEqual(["0.2.19-3-g1234567", "dev", "dev"]);
+
+    const runtime = read("packages/hub/Dockerfile").split("AS runtime")[1]!;
+    expect(runtime).toContain("\nARG HELM_BUILD_VERSION\nENV HELM_BUILD_VERSION=$HELM_BUILD_VERSION\n");
+    expect(read("deploy/hub/docker-compose.yml")).toContain("HELM_BUILD_VERSION: ${HELM_BUILD_VERSION:-}");
+    for (const file of ["deploy/hub/README.md", "deploy/hub/docker-compose.yml", "packages/hub/Dockerfile"]) {
+      const builds = read(file).match(/^.*docker (build |compose (build|up .*--build)).*$/gm)!;
+      expect([file, builds.length > 0, builds.filter((line) => !line.includes("HELM_BUILD_VERSION="))]).toEqual([file, true, []]);
+    }
+  });
+
   const hasDockerCompose = (() => {
     try {
       return Bun.which("docker") !== null && Bun.spawnSync(["docker", "compose", "version"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
@@ -506,7 +523,7 @@ describe("telemetry + issues + dashboard", () => {
     // The inline script must at least parse.
     const script = /<script>([\s\S]*)<\/script>/.exec(res.text)?.[1] ?? "";
     expect(() => new Function(script)).not.toThrow();
-    expect((await call(hub, "GET", "/healthz")).json).toMatchObject({ ok: true, service: "helm-hub" });
+    expect((await call(hub, "GET", "/healthz")).json).toMatchObject({ ok: true, service: "helm-hub", version: HUB_VERSION });
   });
 });
 

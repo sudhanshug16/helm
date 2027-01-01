@@ -23,7 +23,7 @@ const browserToken = key("");
 const gateway = (await $`docker network inspect bridge -f ${"{{(index .IPAM.Config 0).Gateway}}"}`.text()).trim();
 const hub = `http://${gateway}:4343`;
 const compose = ["compose", "-f", "deploy/cloud-pods/docker-compose.yml", "-f", "deploy/cloud-pods/docker-compose.smoke.yml"];
-const composeEnv = { ...process.env, HELM_CLOUD_AGENT_TOKEN: agentToken, SMOKE_HUB_URL: hub, SMOKE_ADMIN_KEY: adminKey } as Record<string, string>;
+const composeEnv = { ...process.env, HELM_CLOUD_AGENT_TOKEN: agentToken, SMOKE_HUB_URL: hub, SMOKE_VERSION: VERSION, SMOKE_ADMIN_KEY: adminKey } as Record<string, string>;
 
 function check(what: string, ok: unknown, got?: unknown): void {
   if (!ok) throw new Error(`${what}${got === undefined ? "" : `: ${typeof got === "string" ? got : JSON.stringify(got)}`}`);
@@ -56,6 +56,8 @@ async function main(): Promise<void> {
   await $`sudo sh deploy/cloud-pods/firewall.sh`;
   await $`docker ${compose} up -d --build`.env(composeEnv);
   await until("the Hub answers", async () => (await fetch(`${hub}/healthz`)).ok);
+  const hubVersion = (await (await fetch(`${hub}/healthz`)).json()).version;
+  check("the Hub knows its version", hubVersion === VERSION, hubVersion);
   const agentAnswers = () => until("the agent answers", async () => (await fetch("http://127.0.0.1:4444/agent/health")).status === 401);
   await agentAnswers();
 

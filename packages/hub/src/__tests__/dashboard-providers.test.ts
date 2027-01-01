@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
+import { HUB_VERSION } from "../context";
 import { renderDashboardHtml } from "../dashboard";
 import { createHubServer, type HubServer } from "../server";
 import { loadUsageDashboard, USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
@@ -822,6 +823,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     // 1. Initial `#providers` tab must render all 4 providers (including Antigravity) with zero errors.
     expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
     expect(viewEl.innerHTML).not.toContain("is not defined");
+    expect(rootEl.innerHTML).toContain(`Helm Hub <small>${HUB_VERSION}</small>`);
     expect(viewEl.innerHTML).toContain("Team Claude");
     expect(viewEl.innerHTML).toContain("Team Codex");
     expect(viewEl.innerHTML).toContain("Team Antigravity");
