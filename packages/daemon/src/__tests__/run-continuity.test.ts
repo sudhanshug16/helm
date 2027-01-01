@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, NOBODY, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ import { startHub } from "./hub-helper";
  * on with them. A computer that sleeps is cut off from the others; its harness is a real process.
  */
 
-const TIMING: RunTiming = { beatMs: 100, idleBeatMs: 100, silentMs: 900, gapMs: 1_500 };
+const TIMING = { beatMs: 100, idleBeatMs: 100, silentMs: 900, gapMs: 1_500 } satisfies Partial<RunTiming>;
 const API: ModelConfig = { provider: "anthropic", model: "claude-opus-4-8", apiKeyEnvOrRef: "env:HELM_TEST_INTERNAL_LLM" } as ModelConfig;
 const ACP = {
   provider: "acp", model: "mock-large", acpPreset: "custom", acpCommand: process.execPath,
@@ -511,7 +511,11 @@ describe("a turn goes on on another computer", () => {
     expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 1 });
     // A chat started on a computer that runs none waits for one that does.
     const later = await say(cloud, "Anybody?");
-    expect(runOn(cloud, later.runId)).toMatchObject({ podId: podId(laptop), status: "queued" });
+    expect(runOn(cloud, later.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    cutOff.clear();
+    await laptop.rpc("power.woke");
+    await until(() => runOn(cloud, later.runId)?.status === "completed");
+    expect(runOn(cloud, later.runId)).toMatchObject({ podId: podId(laptop), epoch: 3 });
   }, 30_000);
 
   test("a turn cancelled while its computer sleeps moves nowhere, and stops there", async () => {
