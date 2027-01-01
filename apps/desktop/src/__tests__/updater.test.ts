@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { flakyServer } from "../../../../packages/protocol/src/__tests__/flaky-server";
-import { createQuitHold, runChild, swapMacApp, verifyMacSignature, type ChildResult, type RunChild } from "../../electron/updater";
+import { createQuitHold, runChild, swapMacApp, verifyMacApp, type ChildResult, type RunChild, type VerifiedApp } from "../../electron/updater";
 
 const temps: string[] = [];
 const realFetch = globalThis.fetch;
@@ -19,14 +19,22 @@ const FAILED: ChildResult = { status: 1, stdout: "", stderr: "it broke" };
 const CRASHED: ChildResult = { status: null, stdout: "", stderr: "" };
 const TIMED_OUT: ChildResult = { status: null, stdout: "", stderr: "", error: new Error("timed out") };
 
-type Step = "gh" | "attach" | "plist" | "ditto" | "xattr" | "codesign -dv" | "codesign --verify" | "detach" | "detach -force" | "sysctl" | "ps";
+type Step = "gh" | "attach" | "plist" | "ditto" | "new plist" | "xattr" | "codesign -dv" | "codesign --verify" | "detach" | "detach -force" | "sysctl" | "ps";
 function stepOf(program: string, args: string[]): Step {
   if (program === "gh") return "gh";
   if (program.endsWith("hdiutil")) return args[0] === "attach" ? "attach" : args[1] === "-force" ? "detach -force" : "detach";
-  if (program.endsWith("PlistBuddy")) return "plist";
+  if (program.endsWith("PlistBuddy")) return args[2]!.includes(".helm-update") ? "new plist" : "plist";
+  if (program === "/bin/sh") return "codesign -dv";
   if (program.endsWith("codesign")) return `codesign ${args[0]}` as Step;
   if (program.endsWith("sysctl")) return "sysctl";
   return program.endsWith("ditto") ? "ditto" : program.endsWith("xattr") ? "xattr" : "ps";
+}
+
+/** What a test needs of an app. `mark`: the small one says that it is one. */
+function appAt(path: string, version: string, mark = ""): void {
+  mkdirSync(join(path, "Contents"), { recursive: true });
+  writeFileSync(join(path, "Contents/Info.plist"), `<dict>${mark}</dict>`);
+  writeFileSync(join(path, "version"), version);
 }
 
 let copies = 0;
@@ -44,8 +52,7 @@ async function simulate(
   const root = mkdtempSync(join(tmpdir(), "helm-updater-test-"));
   temps.push(root);
   const target = join(root, "Helm.app");
-  mkdirSync(target);
-  writeFileSync(join(target, "version"), "old");
+  appAt(target, "old");
   const lock = join(root, ".Helm.app.helm-update");
   const steps: Step[] = [];
   const events: string[] = [];
@@ -65,9 +72,11 @@ async function simulate(
       writeFileSync(join(stage, name), name === ASSET ? "disk image" : `${createHash("sha256").update("disk image").digest("hex")}  ${ASSET}\n`);
     }
     if (step === "plist") return { ...ok, stdout: "1.0.0\n" };
+    if (step === "new plist") return { ...ok, stdout: `${VERSION}\n` };
+    if (step === "codesign -dv") return { ...ok, stdout: "Identifier=dev.helm.desktop\nTeamIdentifier=ABCDE12345\n" };
     if (step === "sysctl") return { ...ok, stdout: "boot-now\n" };
     if (step === "ps") return { ...ok, stdout: "/sbin/launchd\n" };
-    if (step === "ditto") { mkdirSync(args[1]!); writeFileSync(join(args[1]!, "version"), "new"); }
+    if (step === "ditto") appAt(args[1]!, "new");
     return ok;
   };
   let waits = Promise.resolve(), asked = false;
@@ -87,7 +96,7 @@ async function simulate(
   };
 }
 
-const INSTALL: Step[] = ["attach", "sysctl", "plist", "ditto", "xattr", "codesign -dv", "codesign --verify", "detach"];
+const INSTALL: Step[] = ["attach", "sysctl", "plist", "ditto", "new plist", "codesign -dv", "codesign --verify", "xattr", "detach"];
 
 describe("macOS self-update", () => {
   test("installs in the same order as before and cleans up", async () => {
@@ -114,9 +123,7 @@ describe("macOS self-update", () => {
   });
 
   for (const [how, result] of [["fails", FAILED], ["crashes", CRASHED], ["times out", TIMED_OUT]] as const) {
-    for (const at of ["attach", "plist", "ditto", "codesign -dv", "codesign --verify"] as const) {
-      // A plain non-zero exit of `codesign -dv` has always been left to the strict check that follows.
-      if (at === "codesign -dv" && how === "fails") continue;
+    for (const at of ["attach", "plist", "ditto", "new plist", "codesign -dv", "codesign --verify"] as const) {
       test(`no swap when ${at} ${how}`, async () => {
         const mac = await simulate((step) => step === at ? result : undefined);
         await expect(mac.apply()).rejects.toThrow();
@@ -180,6 +187,29 @@ describe("macOS self-update", () => {
       expect(mac.installed()).toBe("old");
       expect(readdirSync(mac.root)).toEqual(["Helm.app"]);
     }
+  });
+
+  test("only this Helm goes in: signed by the same developer, of the version that was asked for, and not the small app", async () => {
+    let asked = "";
+    const right = await simulate((step, args) => { if (step === "codesign --verify") asked = args.at(-2)!; });
+    await right.apply();
+    expect(asked).toBe('-R=identifier "dev.helm.desktop" and anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"');
+    const cases: [RegExp, Parameters<typeof simulate>[0]][] = [
+      [/without a developer's signature/, (step) => step === "codesign -dv" ? { ...ok, stdout: "TeamIdentifier=not set\n" } : undefined],
+      [/has Helm 1\.9\.0 in it, not 2\.0\.0/, (step) => step === "new plist" ? { ...ok, stdout: "1.9.0\n" } : undefined],
+      [/other Mac app/, (step, args) => { if (step !== "ditto") return; appAt(args[1]!, "new", "<key>HelmSmallApp</key><true/>"); return ok; }],
+    ];
+    for (const [why, on] of cases) {
+      const mac = await simulate(on);
+      await expect(mac.apply()).rejects.toThrow(why);
+      expect(mac.installed()).toBe("old");
+      expect(readdirSync(mac.root)).toEqual(["Helm.app"]);
+    }
+    // Somebody put the small one in meanwhile. It stays.
+    const mac = await simulate();
+    writeFileSync(join(mac.target, "Contents/Info.plist"), "<dict><key>HelmSmallApp</key><true/></dict>");
+    await expect(mac.apply()).rejects.toThrow("other Mac app");
+    expect(mac.installed()).toBe("old");
   });
 
   test("a wrong checksum installs nothing", async () => {
@@ -258,16 +288,15 @@ describe("swapMacApp", () => {
   test("puts the old app back when the new one cannot be moved in", async () => {
     const root = mkdtempSync(join(tmpdir(), "helm-updater-test-"));
     temps.push(root);
-    const target = join(root, "Helm.app");
+    const target = join(root, "Helm.app"), missing = join(root, "missing") as VerifiedApp;
     mkdirSync(target);
-    const missing = await verifyMacSignature(join(root, "missing"), async () => ok);
     expect(() => swapMacApp(missing, target, join(root, "previous"))).toThrow("ENOENT");
     expect(readdirSync(root)).toEqual(["Helm.app"]);
   });
 
   test("a signature check that is not awaited does not compile", () => {
     // @ts-expect-error a promise is not a verified app
-    const forgotten = () => swapMacApp(verifyMacSignature("/x", async () => ok), "/x", "/x");
+    const forgotten = () => swapMacApp(verifyMacApp("/x", "/x", "1.0.0", async () => ok), "/x", "/x");
     // @ts-expect-error neither is an unchecked path
     const unchecked = () => swapMacApp("/x", "/x", "/x");
     expect([forgotten, unchecked]).toHaveLength(2);

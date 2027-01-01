@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { flakyServer } from "../../../protocol/src/__tests__/flaky-server";
 import { UpdateInstaller } from "./installer";
-import { CHECKSUM_NAME, daemonAsset, desktopAssets, desktopCommandAssets, parseSha256Sums, platformKey, ReleaseClient } from "./release-client";
+import { CHECKSUM_NAME, daemonAsset, desktopAsset, desktopCommandAssets, parseSha256Sums, platformKey, ReleaseClient } from "./release-client";
 
 const REPO = "sudhanshug16/helm";
 const tag = "v0.1.4";
@@ -35,12 +35,22 @@ test("selects the exact versioned assets published by the release workflow", asy
   expect(daemonAsset(release, "darwin-arm64")?.name).toBe(assetNames[2]!);
   expect(daemonAsset(release, "win32-x64")?.name).toBe(assetNames[3]!);
   expect(daemonAsset(release, "linux-arm64")).toBeUndefined();
-  expect(desktopAssets(release, platformKey("macos", "aarch64")).map((asset) => asset.name)).toEqual([assetNames[4]!]);
-  expect(desktopAssets(release, platformKey("linux", "x86_64")).map((asset) => asset.name)).toEqual(assetNames.slice(5, 7));
+  expect(desktopAsset(release, platformKey("macos", "aarch64"), "app")?.name).toBe(assetNames[4]!);
+  expect(desktopAsset(release, platformKey("linux", "x86_64"), "appimage")?.name).toBe(assetNames[5]!);
   // Older releases also carry an installer for Windows. There is no Windows app any more.
-  expect(desktopAssets(release, platformKey("windows", "x86_64"))).toEqual([]);
+  expect(desktopAsset(release, platformKey("windows", "x86_64"), "windows")).toBeUndefined();
   expect(desktopCommandAssets(release).map((asset) => asset.platform)).not.toContain("win32-x64");
   expect(desktopCommandAssets(release).map((asset) => asset.name)).not.toContain(assetNames[6]!);
+});
+
+test("the small Mac app and the other one never get each other's file, also when one of them is missing", () => {
+  const names = ["Helm-Small_1.0.0_aarch64.dmg", "Helm_1.0.0_aarch64.dmg"];
+  const made = (...some: string[]) => ({ repo: REPO, version: "1.0.0", tag: "v1.0.0", url: "", stable: true, assets: new Map(some.map((name) => [name, { name, url: name }])) });
+  const pick = (release: ReturnType<typeof made>) => (["app", "small"] as const).map((kind) => desktopAsset(release, "darwin-arm64", kind)?.name);
+  expect(pick(made(...names))).toEqual(["Helm_1.0.0_aarch64.dmg", "Helm-Small_1.0.0_aarch64.dmg"]);
+  expect(pick(made(names[1]!))).toEqual(["Helm_1.0.0_aarch64.dmg", undefined]);
+  expect(pick(made(names[0]!))).toEqual([undefined, "Helm-Small_1.0.0_aarch64.dmg"]);
+  expect(desktopCommandAssets(made(...names)).map(({ platform, name }) => [platform, name])).toEqual([["darwin-arm64", names[1]!], ["darwin-arm64-small", names[0]!]]);
 });
 
 test("uses ETag, supports target tags, and only sends bearer authentication to the API", async () => {
@@ -199,6 +209,6 @@ test("falls back to GitHub web redirect + SHA256SUMS.txt when the API is rate-li
   expect(release.tag).toBe(tag);
   expect(release.version).toBe("0.1.4");
   expect(daemonAsset(release, "linux-x64")?.url).toBe(`https://github.com/${REPO}/releases/download/${tag}/helmd-0.1.4-linux-x64.tar.gz`);
-  expect(desktopAssets(release, "darwin-arm64")[0]?.name).toBe("Helm_0.1.4_aarch64.dmg");
+  expect(desktopAsset(release, "darwin-arm64", "app")?.name).toBe("Helm_0.1.4_aarch64.dmg");
   expect(release.assets.get(CHECKSUM_NAME)?.url).toBe(`https://github.com/${REPO}/releases/download/${tag}/${CHECKSUM_NAME}`);
 });

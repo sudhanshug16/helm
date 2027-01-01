@@ -88,10 +88,18 @@ test("an unreadable Helm.app version is treated as outdated", async () => {
   expect(await readFile(helmd, "utf8")).toBe("signed helmd");
 });
 
+/** What a test needs of an app in place. `mark`: the small one says that it is one. */
+async function appAt(path: string, mark = "") {
+  await mkdir(join(path, "Contents"), { recursive: true });
+  await writeFile(join(path, "Contents/Info.plist"), `<dict>${mark}</dict>`);
+}
+const SMALL = "<key>HelmSmallApp</key><true/>";
+
 test("the Mac app installer only removes the quarantine attribute", async () => {
   const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
   temp.push(root);
   const target = join(root, "Helm.app");
+  await appAt(target);
   const calls: string[][] = [];
   const releases = { downloadVerified: async () => {} } as unknown as ReleaseClient;
   const installer = new UpdateInstaller(releases, {
@@ -101,7 +109,8 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
       if (command === "/usr/bin/xattr") throw new Error("No such xattr: com.apple.quarantine");
       // Stop before the macOS-only atomic swap; everything up to it ran through the hooks.
       if (command === "/usr/bin/pgrep") throw new Error("stop here");
-      return "";
+      if (command === "/usr/bin/ditto") await appAt(args[1]!);
+      return command.endsWith("PlistBuddy") ? VERSION : command === "/bin/sh" ? "TeamIdentifier=ABCDE12345\n" : "";
     },
   });
   const asset = { name: `Helm_${VERSION}_aarch64.dmg`, url: "https://example.invalid/Helm.dmg" };
@@ -110,6 +119,43 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
   const xattr = calls.filter(([command]) => command === "/usr/bin/xattr");
   expect(xattr).toEqual([["/usr/bin/xattr", "-dr", "com.apple.quarantine", join(root, ".Helm.app.helm-update", "Helm.app")]]);
   expect(calls.some(([command]) => command === "/usr/bin/pgrep")).toBe(true);
+});
+
+test("the Mac app installer puts in only the same one of Helm's two apps, of that version, signed by the same developer", async () => {
+  /** What went wrong, and whether it got as far as the swap. */
+  const install = async (kind: "app" | "small", { inside = kind, version = VERSION, team = "ABCDE12345", signature = true } = {}) => {
+    const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
+    temp.push(root);
+    const target = join(root, "Helm.app"), calls: string[][] = [];
+    await appAt(target, kind === "small" ? SMALL : "");
+    const installer = new UpdateInstaller({ downloadVerified: async () => {} } as unknown as ReleaseClient, {
+      platform: "darwin", arch: "arm64", home: root,
+      run: async (command, args) => {
+        calls.push([command, ...args]);
+        if (command === "/usr/bin/ditto") await appAt(args[1]!, inside === "small" ? SMALL : "");
+        if (command === "/usr/bin/codesign" && !signature) throw new Error("failed to satisfy specified code requirement");
+        if (command === "/usr/bin/xattr") throw new Error("it goes in");
+        if (command === "/usr/bin/pgrep") return "";
+        return command.endsWith("PlistBuddy") ? version : command === "/bin/sh" ? `Identifier=dev.helm.desktop\nTeamIdentifier=${team}\n` : "";
+      },
+    });
+    const asset = { name: "Helm.dmg", url: "https://example.invalid/Helm.dmg" };
+    const error: string = await installer.installDesktop(release, asset, new Map(), { path: target, version: "0.1.0", kind }, () => {}).then(() => "", (e: Error) => e.message);
+    return { error, goesIn: calls.some(([command]) => command === "/usr/bin/xattr"), asked: calls.find(([command, first]) => command === "/usr/bin/codesign" && first === "--verify")?.[4], left: await readdir(root) };
+  };
+  for (const kind of ["app", "small"] as const) {
+    const right = await install(kind);
+    expect(right.goesIn).toBe(true);
+    expect(right.asked).toBe('-R=identifier "dev.helm.desktop" and anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345"');
+    for (const [wrong, why] of [
+      [{ inside: kind === "app" ? "small" as const : "app" as const }, "other Mac app"], [{ version: "0.1.5" }, "has Helm 0.1.5 in it, not 0.2.0"],
+      [{ team: "not set" }, "without a developer's signature"], [{ signature: false }, "signature of the new Helm isn't right"],
+    ] as const) {
+      const refused = await install(kind, wrong);
+      expect(refused).toMatchObject({ goesIn: false, left: ["Helm.app"] });
+      expect(refused.error).toContain(why);
+    }
+  }
 });
 
 test("the Mac app installer recovers a killed updater's lock and respects a live or recordless one", async () => {

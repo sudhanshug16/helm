@@ -392,3 +392,27 @@ test("a daemon-only update of a helmd bundled in Helm.app updates the app first 
     event.status.phase === "error" && event.status.error === "disk full"));
   expect(failing.ops).toEqual(["desktop"]);
 });
+
+test("a small Mac app waits for a release that has it, and updates with the helmd inside it then", async () => {
+  const names = [CHECKSUM_NAME, `helmd-${VERSION}-darwin-arm64.tar.gz`, `Helm_${VERSION}_aarch64.dmg`, `Helm-Small_${VERSION}_aarch64.dmg`];
+  const made = (some: string[]): Release => ({ ...release, assets: new Map(some.map((name) => [name, { name, url: urls(name) }])) });
+  const small: ClientUpdateRegistration = { ...desktop, clientId: "app-pod_a", platform: "darwin-arm64-small" };
+  for (const [assets, components] of [[names.slice(0, 3), []], [names, ["daemon", "desktop"]]] as const) {
+    const { manager, events } = fixture({
+      releases: { release: async () => made([...assets]), checksums: async () => new Map() },
+      installer: {
+        platform: "darwin-arm64", bundledDesktopApp: () => "/Applications/Helm.app",
+        desktop: async () => ({ path: "/Applications/Helm.app", version: "0.1.0", kind: "small" }),
+        desktopAsset: () => undefined, installDesktop: async () => {}, installDaemon: async () => async () => {},
+      },
+    });
+    manager.registerClient(small, {});
+    const status = await manager.check();
+    expect(status.pods[0]).toMatchObject({ availableComponents: components, updateAvailable: components.length > 0, phase: components.length ? "available" : "idle" });
+    expect(status.desktopPlatforms).toEqual(components.length ? ["darwin-arm64", "darwin-arm64-small"] : ["darwin-arm64"]);
+    // The app that is asked to update itself gets its own file, or isn't asked.
+    await manager.apply({ scope: "client" });
+    const command = events.findLast((event) => event.type === "system.update.client_command");
+    expect(command?.type === "system.update.client_command" && command.command.assets.find(({ platform }) => platform === small.platform)?.name).toBe(components.length ? names[3]! : false);
+  }
+});

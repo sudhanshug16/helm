@@ -6,8 +6,9 @@ import { basename, dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { UpdatePhase } from "@helm/protocol";
+import { checkMacApp, isSmallApp } from "@helm/protocol/mac-app-node";
 import { withUpdateLock } from "@helm/protocol/update-lock-node";
-import { desktopAssets, platformKey, type Release, type ReleaseAsset, type ReleaseClient } from "./release-client";
+import { desktopAsset, platformKey, type DesktopKind, type Release, type ReleaseAsset, type ReleaseClient } from "./release-client";
 import { compareSemver, isNewerVersion } from "./semver";
 import { parseSemver } from "@helm/protocol";
 
@@ -18,7 +19,7 @@ type Detached = (command: string, args: string[], options?: SpawnOptions) => Pro
 export interface DesktopInstallation {
   path: string;
   version?: string;
-  kind: "app" | "appimage" | "deb";
+  kind: Exclude<DesktopKind, "windows">;
 }
 
 export interface InstallerHooks {
@@ -45,7 +46,7 @@ export function bundledMacAppPath(execPath: string, os: string = process.platfor
   return /^(.+?\.app)\/Contents\//i.exec(execPath)?.[1];
 }
 const exec = promisify(execFile);
-const run: Run = async (command, args) => (await exec(command, args, { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
+const run: Run = async (command, args) => (await exec(command, args, { timeout: 120_000, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
 const detached: Detached = (command, args, options) => new Promise((resolve, reject) => {
   const child = spawn(command, args, { ...options, detached: true, stdio: "ignore" });
   child.once("error", reject);
@@ -104,8 +105,11 @@ export class UpdateInstaller {
 
   async desktop(): Promise<DesktopInstallation | undefined> {
     if (this.os === "darwin" && existsSync(MAC_APP)) {
+      let kind: "app" | "small";
+      // While it is being replaced or deleted there is nothing to update.
+      try { kind = isSmallApp(MAC_APP) ? "small" : "app"; } catch { return undefined; }
       const version = await this.run("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", join(MAC_APP, "Contents/Info.plist")]).catch(() => undefined);
-      return { path: MAC_APP, version, kind: "app" };
+      return { path: MAC_APP, version, kind };
     }
     if (this.os === "linux") {
       const path = join(this.home, ".local/bin/Helm.AppImage");
@@ -122,8 +126,7 @@ export class UpdateInstaller {
   }
 
   desktopAsset(release: Release, desktop: DesktopInstallation): ReleaseAsset | undefined {
-    const suffixes = desktop.kind === "app" ? [".dmg"] : desktop.kind === "appimage" ? [".AppImage"] : [];
-    return desktopAssets(release, this.platform).find(({ name }) => suffixes.some((suffix) => name.endsWith(suffix)));
+    return desktopAsset(release, this.platform, desktop.kind);
   }
 
   /** The macOS `.app` bundle that ships this helmd, if any; its files must only change via a Desktop update. */
@@ -201,7 +204,7 @@ export class UpdateInstaller {
       const download = join(stage, asset.name);
       await this.download(release, asset, sums, download, progress);
       progress("installing", `Installing Helm Desktop ${release.tag}`);
-      if (desktop.kind === "app") {
+      if (desktop.kind === "app" || desktop.kind === "small") {
         await this.installMacApp(release, desktop.path, stage, download, !!options.force);
       } else if (desktop.kind === "appimage") {
         await this.installAppImage(release, desktop.path, download, !!options.force);
@@ -230,6 +233,7 @@ export class UpdateInstaller {
         if (!force && installed?.version && !isNewerVersion(release.version, installed.version)) return;
         const app = join(lock, "Helm.app");
         await this.run("/usr/bin/ditto", [join(mount, "Helm.app"), app]);
+        await checkMacApp(this.run, { installed: target, next: app, version: release.version });
         // Only drop quarantine: clearing every xattr can strip data a signed bundle depends on.
         await this.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app]).catch(() => "");
         pids = (await this.run("/usr/bin/pgrep", ["-f", "^/Applications/Helm\\.app/Contents/MacOS/"]).catch(() => ""))
