@@ -8,6 +8,8 @@ import {
   type SkillEffort,
   type SkillId,
 } from "@helm/protocol";
+import { BUILD_AN_APP_SKILL, BUILD_AN_APP_SKILL_BODY } from "./built-in-apps-skill";
+export { BUILD_AN_APP_SKILL, BUILD_AN_APP_SKILL_BODY };
 import type { CoreContext } from "../repositories/context";
 import { nowOf } from "../repositories/context";
 import { conflict, notFound } from "../util/errors";
@@ -190,13 +192,14 @@ export class SkillStore {
   }
 
   /**
-   * Seed the built-in worker skills (`general`, `builder`, `browser`) that are missing. Seed ops with
-   * fixed ids and timestamps: identical on every pod, and any real edit wins over them.
+   * Seed the built-in skills (`general`, `builder`, `browser`, `build-an-app`) that are missing.
+   * Seed ops with fixed ids and timestamps: identical on every pod, and any real edit wins over them.
    */
   seedBuiltins(): number {
     let created = 0;
+    const builtins = [...BUILTIN_SKILLS, BUILD_AN_APP_SKILL];
     this.ctx.db.tx(() => {
-      for (const b of BUILTIN_SKILLS) {
+      for (const b of builtins) {
         const id = skillIdForSlug(b.slug);
         if (this.get(id) || this.getBySlug(b.slug)) continue;
         this.ctx.oplog.commit(

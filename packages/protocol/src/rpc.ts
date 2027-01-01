@@ -1053,7 +1053,14 @@ export const DaemonSystemMethods = {
     "Dismiss an app's 'What's new' update banner.",
   ),
   "apps.keep": method(
-    z.object({ name: z.string().trim().min(1).max(120), description: z.string().max(500).optional(), doc: AppDocSchema }),
+    z.object({
+      name: z.string().trim().min(1).max(120).optional(),
+      description: z.string().max(500).optional(),
+      doc: AppDocSchema.optional(),
+      chatUiId: ChatUiId.optional(),
+    }).refine((v) => Boolean(v.chatUiId || (v.doc && v.name)), {
+      message: "Provide chatUiId, or both name and doc.",
+    }),
     z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
     "Save a chat view as a permanent app ('Keep as app').",
   ),
