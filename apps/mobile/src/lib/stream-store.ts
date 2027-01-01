@@ -2,7 +2,8 @@ import { useMemo, useSyncExternalStore } from "react";
 import {
   isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, runningCallsText, type AgentRun, type HelmStreamEvent, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
-import { localTimezone, type PodClient } from "./pod-client";
+import type { PodClient } from "./pod-client";
+import { localTimezone } from "./timezone";
 import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
 
 /** The slice of `PodClient` the live store needs (keeps the store unit-testable with a fake pod). */

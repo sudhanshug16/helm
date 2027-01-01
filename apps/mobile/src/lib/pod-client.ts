@@ -8,6 +8,9 @@ import {
 } from "@helm/protocol";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 import { covers, freshest } from "./pod-choice";
+import { localTimezone } from "./timezone";
+
+export { localTimezone };
 
 /** Origin of the pod the owner chose (non-secret). Another one can stand in for it while it is unreachable. */
 const ORIGIN_KEY = "helm.pod.origin";
@@ -89,15 +92,6 @@ export const STREAM_TOPICS = [
   "task", "breadcrumb", "memory", "thread", "message", "agent", "run", "project",
   "secret_request", "skill", "mesh", "trigger",
 ] as const;
-
-/** The phone's local IANA time zone, when available. */
-export function localTimezone(): string | undefined {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
   "dictation.transcribe": 65_000,
