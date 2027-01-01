@@ -127,10 +127,10 @@ pub fn chat_of(found: str) -> str {
 /// A shell that outlives the app waits for its end, then opens it again without bringing Ardia up.
 priv fn relaunch(config: helm.Config) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let c = if std.os.target() is .Windows {
-        let p = std.sys.command("powershell.exe")
-        let escaped = config.path.replace("'", "''")
-        let ps = "Wait-Process -Id ${std.sys.Process.pid()} -Timeout 60 -ErrorAction SilentlyContinue; Start-Process -FilePath '$escaped' -ArgumentList '--helm-quiet'"
-        for a in ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps] { p.args.push(a.clone()) }
+        // The old instance already marked app.lock with 'e' (helm_ends), so the new helm.exe waits
+        // in helm_only_one until the old process exits, then cleans up helm.exe.old on startup.
+        let p = std.sys.command(config.path)
+        p.args.push("--helm-quiet")
         p
     } else {
         let p = std.sys.command("/bin/sh")

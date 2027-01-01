@@ -367,20 +367,28 @@ void helm_signals(void) {
 
 // --- Main Win32 message loop --------------------------------------------------------------------------------------------
 
+static void delete_retry_wide(const wchar_t *path) {
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    for (int i = 0; i < 40; i++) {
+        if (DeleteFileW(path) || GetLastError() == ERROR_FILE_NOT_FOUND) return;
+        Sleep(25);
+    }
+}
+
 static void cleanup_old_binaries(void) {
     wchar_t exe[4096];
     if (!HelmWinGetExePathWide(exe, 4000)) return;
     wchar_t old_exe[4096];
     _snwprintf(old_exe, 4096, L"%s.old", exe);
     old_exe[4095] = L'\0';
-    DeleteFileW(old_exe);
+    delete_retry_wide(old_exe);
     wchar_t *sep = wcsrchr(exe, L'\\');
     if (sep) {
         *sep = L'\0';
         wchar_t old_helmd[4096];
         _snwprintf(old_helmd, 4096, L"%s\\resources\\bin\\helmd.exe.old", exe);
         old_helmd[4095] = L'\0';
-        DeleteFileW(old_helmd);
+        delete_retry_wide(old_helmd);
     }
 }
 
