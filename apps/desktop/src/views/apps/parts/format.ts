@@ -371,7 +371,7 @@ function sampleMaxLen(
   cap: number,
 ): number {
   let max = 0;
-  const limit = Math.min(rows.length, 25);
+  const limit = Math.min(rows.length, 12);
   for (let i = 0; i < limit; i++) {
     const raw = cellValue(doc, column, rows[i]!, results);
     if (raw === null || raw === undefined || raw === "") continue;

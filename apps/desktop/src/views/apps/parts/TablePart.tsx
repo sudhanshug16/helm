@@ -67,7 +67,7 @@ import type { AppPageContext } from "./types";
 
 const ROW_HEIGHT = 42;
 const VIRTUAL_THRESHOLD = 80;
-const VIRTUAL_OVERSCAN = 12;
+const VIRTUAL_OVERSCAN = 8;
 const DEFAULT_VIEWPORT_HEIGHT = 540;
 
 export function TablePart({

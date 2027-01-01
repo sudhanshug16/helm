@@ -29,6 +29,12 @@ interface UploadedFilePayload {
   previewUrl?: string;
 }
 
+function escapeAttr(value: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, "\\$&");
+}
+
 function initialFormValues(component: AppFormComponent, record?: StudioRow): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const field of component.fields) {
@@ -110,7 +116,7 @@ export function FormPart({
       setFieldErrors(missing);
       const firstKey = Object.keys(missing)[0];
       if (firstKey) {
-        const el = formRef.current?.querySelector<HTMLElement>(`[data-form-field="${CSS.escape(firstKey)}"]`);
+        const el = formRef.current?.querySelector<HTMLElement>(`[data-form-field="${escapeAttr(firstKey)}"]`);
         el?.focus({ preventScroll: false });
       }
       return;
@@ -170,7 +176,7 @@ export function FormPart({
         setFieldErrors(result.fieldErrors);
         const firstKey = Object.keys(result.fieldErrors)[0];
         if (firstKey) {
-          const el = formRef.current?.querySelector<HTMLElement>(`[data-form-field="${CSS.escape(firstKey)}"]`);
+          const el = formRef.current?.querySelector<HTMLElement>(`[data-form-field="${escapeAttr(firstKey)}"]`);
           el?.focus({ preventScroll: false });
         }
       } else if (result?.status === "done") {
