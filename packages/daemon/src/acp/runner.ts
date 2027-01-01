@@ -12,7 +12,7 @@ import {
   type ToolCall,
   type ToolCallStatus,
 } from "@helm/protocol";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel, type ReplyPart } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
@@ -915,14 +915,16 @@ export class AcpRunner {
     const path = String(p.path ?? "");
     if (!isAbsolute(path)) throw new AcpRpcError(ACP_ERRORS.invalidParams, "path must be absolute");
     const write = method === "fs/write_text_file";
+    const stat = statSync(path, { throwIfNoEntry: false });
+    // A pipe would hold the agent up for good, and some devices never end.
+    if (stat && !stat.isFile()) throw new AcpRpcError(ACP_ERRORS.invalidParams, `not a file: ${path}`);
     if (write) {
       mkdirSync(dirname(path), { recursive: true });
       await Bun.write(path, String(p.content ?? ""));
       return null;
     }
-    const file = Bun.file(path);
-    if (!(await file.exists())) throw new AcpRpcError(ACP_ERRORS.resourceNotFound, `file not found: ${path}`);
-    let content = await file.text();
+    if (!stat) throw new AcpRpcError(ACP_ERRORS.resourceNotFound, `file not found: ${path}`);
+    let content = await Bun.file(path).text();
     if (p.line || p.limit) {
       const lines = content.split("\n");
       const start = Math.max(0, Number(p.line ?? 1) - 1);

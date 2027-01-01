@@ -71,6 +71,10 @@ describe("tool errors agents can act on", () => {
       expect(readFileSync(attachments.resolve(message!.attachments[0]!)!.path, "utf8")).toBe("a picture");
       expect((await reply("phone.png")).error).toContain("not a full path");
       expect((await reply(join(dir, "gone.png"))).error).toContain("ENOENT");
+      // Reading this would never end, and helmd with it.
+      Bun.spawnSync(["mkfifo", join(dir, "pipe.png")]);
+      expect((await reply(join(dir, "pipe.png"))).error).toContain("is not a file");
+      expect((await reply(dir)).error).toContain("is not a file");
       expect(core.threads.transcript(thread.id)).toHaveLength(1);
     } finally {
       rmSync(dir, { recursive: true });

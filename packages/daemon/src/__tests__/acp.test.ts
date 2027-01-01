@@ -404,6 +404,10 @@ describe("ACP agent runs inside Helm", () => {
     await t.daemon.runtime.waitForRun(r2);
     expect(lastAgentMessage(thread.id)?.content).toBe("fs ok");
     expect(existsSync(secret)).toBe(true);
+    // Nobody reads this, so writing would never end.
+    Bun.spawnSync(["mkfifo", join(work, "pipe")]);
+    await t.daemon.runtime.waitForRun(await send(thread.id, `FSWRITE:${join(work, "pipe")}`));
+    expect(lastAgentMessage(thread.id)?.content).toStartWith("fs error: not a file");
   });
 
   test("agents without HTTP MCP get Helm through the stdio bridge", async () => {

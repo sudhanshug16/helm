@@ -97,7 +97,10 @@ export class AttachmentStore {
   /** Saves a copy of a file on this machine. */
   saveFile(path: string): Attachment {
     if (!isAbsolute(path)) throw new Error(`"${path}" is not a full path.`);
-    if (statSync(path).size > this.maxBytes) throw new AttachmentTooLargeError(this.maxBytes);
+    const stat = statSync(path);
+    // Reading a named pipe would hold up all of helmd, and some devices never end.
+    if (!stat.isFile()) throw new Error(`"${path}" is not a file.`);
+    if (stat.size > this.maxBytes) throw new AttachmentTooLargeError(this.maxBytes);
     return this.save({ bytes: readFileSync(path), name: basename(path) });
   }
 
