@@ -127,27 +127,42 @@ jobs:
           }
           exit 1
 
-      - name: Blood check and test
+      - name: Blood check and build helm.exe (release)
         working-directory: apps/mac
-        env:
-          BLOOD_TEST_PROFILE: "1"
         run: |
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test --timeout 20 --slowest 10
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build helm.exe (release)
-        working-directory: apps/mac
-        run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
           blood build --release --opt=z --lto=thin -o build/helm.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rc = $LASTEXITCODE
+          $sw.Stop()
+          Write-Host ("blood build finished in {0:N1}s (exit {1})" -f $sw.Elapsed.TotalSeconds, $rc)
+          if ($rc -ne 0) { exit $rc }
           $fi = Get-Item build/helm.exe
           Write-Host ("Built build/helm.exe: {0:N2} MB ({1} bytes)" -f ($fi.Length / 1MB), $fi.Length)
           if (Get-Command dumpbin -ErrorAction SilentlyContinue) {
             dumpbin /dependents build/helm.exe
           }
+
+      - name: Blood test
+        working-directory: apps/mac
+        env:
+          BLOOD_TEST_PROFILE: "1"
+        run: |
+          $outLog = Join-Path $env:RUNNER_TEMP "blood-test-out.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "blood-test-err.log"
+          $p = Start-Process -FilePath "blood" -ArgumentList @("test", "--timeout", "15", "--slowest", "10", "--format=compact") -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $finished = $p.WaitForExit(180000)
+          if (-not $finished) {
+            Write-Host "=== BLOOD TEST TIMED OUT AFTER 180s ==="
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'blood|clang|link|helm|test' } | Select-Object ProcessId, ParentProcessId, Name, CommandLine | Format-List | Out-String | Write-Host
+            try { $p.Kill($true) } catch {}
+          }
+          if (Test-Path $outLog) { Write-Host "=== stdout ==="; Get-Content $outLog }
+          if (Test-Path $errLog) { Write-Host "=== stderr ==="; Get-Content $errLog }
+          if (-not $finished) { exit 124 }
+          exit $p.ExitCode
 
       - uses: oven-sh/setup-bun@v2
         with:
