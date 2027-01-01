@@ -46,7 +46,6 @@ import {
   APP_KEY_HEADER,
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
-  LATE_MS,
   PROTOCOL_VERSION,
   toolValueBudget,
   templateCommands,
@@ -633,13 +632,14 @@ export class HelmDaemon {
       const { enabled, url, syncData } = this.hubClient.getConfig();
       return enabled && !!url && syncData !== false;
     };
-    const sync = async () => !!this.runHub() && this.hubSync.syncOps().then(() => true, () => false);
     this.desk = {
-      hubSetUp, sync,
-      decides: async () => (!hubSetUp() ? "home" : await sync() ? "hub" : "wait"),
-      leads: () => this.mesh.isAnchor(),
+      hubSetUp,
+      decides: () => this.continuity.decides(),
+      leads: (among) => this.continuity.leads(among),
+      sync: () => this.continuity.sync(),
     };
-    this.triggers = new Triggers({ core: this.core, desk: this.desk, logger: this.logger, lateMs: LATE_MS });
+    const timing = runTiming(env, opts.runTiming);
+    this.triggers = new Triggers({ core: this.core, desk: this.desk, logger: this.logger, lateMs: timing.lateMs });
 
     this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub, this.logger);
     this.autoCorrector = new AutoCorrector({
@@ -754,6 +754,7 @@ export class HelmDaemon {
         const cloud = this.hubSync.getStatus();
         return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
       },
+      alwaysOn: env.HELM_CLOUD_POD === "1",
     });
     this.runtime = new AgentRuntime({
       continuity: () => this.continuity,
@@ -808,6 +809,8 @@ export class HelmDaemon {
       runtime: () => this.runtime,
       computers,
       runHub: () => this.runHub(),
+      hubSetUp,
+      onLeads: () => this.reloadConnectors(),
       toolProcesses: () => this.cli.processes(),
       files: {
         unsent: () => this.hubSync.unsentFiles(),
@@ -817,7 +820,7 @@ export class HelmDaemon {
       network: () => Object.values(networkInterfaces()).flatMap((list) => list ?? []).filter((a) => !a.internal && !a.address.startsWith("fe80:")).map((a) => a.address).sort().join(),
       dropRequests: () => this.hubSync.dropRequests(),
       forms: this.secretRequests,
-      timing: runTiming(env, opts.runTiming),
+      timing,
     });
     this.cli.held = (runId) => this.continuity.holds(runId);
     this.secretRequests.onNews = () => this.continuity.news();

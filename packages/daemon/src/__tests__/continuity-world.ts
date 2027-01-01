@@ -1,7 +1,7 @@
-import { HelmCore } from "@helm/core";
+import { dueKey, HelmCore } from "@helm/core";
 import {
-  isTerminalRunStatus, RunBeatRequest, RunClaimRequest,
-  type AgentRun, type MessageId, type ModelConfig, type OpLogEntry, type PodId, type RunCheckpoint,
+  isTerminalRunStatus, LATE_MS, NOBODY, RunBeatRequest, RunClaimRequest,
+  type AgentRun, type MessageId, type ModelConfig, type OpLogEntry, type PodId, type RunCheckpoint, type Trigger,
 } from "@helm/protocol";
 import { HubStore } from "../../../hub/src/db";
 import { RunKeepers } from "../../../hub/src/run-keeper";
@@ -21,7 +21,7 @@ import { silentLogger } from "../util/log";
  */
 
 const SECOND = 1_000;
-const TIMING = { beatMs: 2 * SECOND, idleBeatMs: 10 * SECOND, silentMs: 45 * SECOND, gapMs: 10 * SECOND };
+const TIMING = { beatMs: 2 * SECOND, idleBeatMs: 10 * SECOND, silentMs: 45 * SECOND, gapMs: 10 * SECOND, lateMs: LATE_MS };
 const MODEL = { provider: "anthropic", model: "claude-opus-4-8" } as ModelConfig;
 
 export function dice(seed: number): () => number {
@@ -43,6 +43,8 @@ export interface WorldOptions {
   /** One harness process for all turns of a pod, one for each, or none (turns in helmd itself). */
   harness?: (pod: number) => "shared" | "own" | "none";
   able?: (pod: number) => boolean;
+  /** Containers in the cloud. */
+  alwaysOn?: (pod: number) => boolean;
   /** The Hub is turned on in Helm's settings there. */
   usesHub?: (pod: Computer) => boolean;
   /** The owner also takes computers off the Hub and back. */
@@ -304,7 +306,33 @@ export class Computer {
   /** A message to a new chat, or to the one of `after`. Returns its run. */
   say(after?: string): string {
     const thread = after ? { id: this.core.runs.get(after)!.threadId } : this.core.createThread({ title: "Chat" });
-    return this.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Go" } as never).runId!;
+    return this.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Go" }).runId!;
+  }
+
+  /** The same from the phone, which is connected to this computer. */
+  sayFromPhone(threadId: string): string {
+    return this.core.sendToThread(threadId, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Go", fromPhone: true }).runId!;
+  }
+
+  /** A schedule. Only what starts its turns is played (`due`). */
+  schedule(threadId = this.core.createThread({ title: "Schedule" }).id): Trigger {
+    return this.core.saveTrigger({ when: { kind: "repeat", cron: "0 9 * * *", timezone: "UTC" }, say: "Do it", threadId });
+  }
+
+  /** What the clock on a computer does with a Hub when a time is due. Undefined when that turn is there already. */
+  due(trigger: Trigger, at = this.core.clock()): string | undefined {
+    return this.core.startOnce({
+      threadId: trigger.threadId, key: dueKey(trigger.id, at), triggerId: trigger.id, dueAt: at.toISOString(), podId: NOBODY,
+      message: { content: trigger.say, authorType: "system", authorId: trigger.id, authorName: trigger.name },
+    })?.id;
+  }
+
+  /** What every computer does with something that happened. */
+  event(trigger: Trigger, key: string): string | undefined {
+    return this.core.startOnce({
+      threadId: trigger.threadId, key: `${trigger.id}:${key}`, triggerId: trigger.id, topic: "test.event", podId: NOBODY,
+      message: { content: key, authorType: "system", authorId: "test", authorName: "Test" },
+    })?.id;
   }
 }
 
@@ -401,8 +429,12 @@ export class Helmd {
     this.continuity = new RunContinuity({
       core, hub: this.runtime.hub, podName: computer.name, store: disk,
       runtime: () => this.runtime as unknown as AgentRuntime,
-      computers: { publish: () => undefined, canRun: (podId: string) => world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true } as unknown as Computers,
-      runHub: () => (computer.usesHub ? this.hub : undefined),
+      computers: {
+        publish: () => undefined,
+        canRun: (podId: PodId) => !core.getRunPlacement().off.includes(podId) && (world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true),
+        alwaysOn: () => world.pods.filter((p) => world.opts.alwaysOn?.(p.index)).map((p) => p.id),
+      } as unknown as Computers,
+      runHub: () => (computer.usesHub ? this.hub : undefined), hubSetUp: () => computer.usesHub,
       toolProcesses: () => computer.processes.filter((p) => p.isTool).map((p) => ({ pid: p.pid, ...(p.forRun && { runId: p.forRun }) })), files: { unsent: async () => [], sync: async () => undefined, has: () => true },
       forms: { asks: () => [], answers: () => [], setForeign: () => undefined, receive: () => undefined },
       timing: TIMING, clock: this.clock, logger: { ...silentLogger, info: say, warn: say },
@@ -528,7 +560,7 @@ class Runtime {
   private async execute(runId: string): Promise<void> {
     const { computer, clock } = this.helmd;
     const { core, world } = computer;
-    const run = core.runs.get(runId);
+    let run = core.runs.get(runId)!;
     const ready = () => { const now = core.runs.get(runId); return now?.status === "queued" && now.podId === core.podId && now.epoch === run?.epoch; };
     if (!run || !ready() || this.turns.get(runId)?.run.epoch === run.epoch) return;
     const turn: Turn = { run, over: false };
@@ -538,6 +570,9 @@ class Runtime {
       if (this.turns.get(runId) === turn) this.turns.delete(runId);
       return;
     }
+    run = turn.run = core.runs.get(runId)!;
+    if (!run.startedAt) run = turn.run = core.joinQueued(run);
+    if (this.helmd.continuity.tooLate(run)) return core.skipRun(runId, { error: "Missed" });
     core.updateRunStatus(runId, "running", { epoch: run.epoch });
     world.note(`${computer.name} starts ${runId.slice(-4)} at epoch ${run.epoch}`);
     const { work } = world.opts;

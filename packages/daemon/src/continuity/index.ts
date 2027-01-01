@@ -5,8 +5,10 @@ import {
   IDLE_BEAT_MS,
   idTime,
   isTerminalRunStatus,
+  LATE_MS,
   MAX_UNSENT_FILES,
   mergeCheckpoint,
+  NOBODY,
   outranks,
   pickPod,
   POD_SILENT_MS,
@@ -51,12 +53,14 @@ export interface RunTiming {
   silentMs: number;
   /** A timer this late means that the computer slept. */
   gapMs: number;
+  /** A turn with a due time begins at most this long after it. */
+  lateMs: number;
 }
 
 /** `HELM_RUN_TIMING={"beatMs":200,…}` shortens these for simulations. */
 export function runTiming(env: Record<string, string | undefined>, given: Partial<RunTiming> = {}): RunTiming {
   return {
-    beatMs: RUN_BEAT_MS, idleBeatMs: IDLE_BEAT_MS, silentMs: POD_SILENT_MS, gapMs: SLEEP_GAP_MS,
+    beatMs: RUN_BEAT_MS, idleBeatMs: IDLE_BEAT_MS, silentMs: POD_SILENT_MS, gapMs: SLEEP_GAP_MS, lateMs: LATE_MS,
     ...(env.HELM_RUN_TIMING ? JSON.parse(env.HELM_RUN_TIMING) as Partial<RunTiming> : {}),
     ...given,
   };
@@ -141,6 +145,8 @@ export class RunContinuity {
   private readonly met = new Set<string>();
   /** The computers clients know, as JSON. */
   private announced?: string;
+  /** What `leads` said last. */
+  private led?: boolean;
   private readonly unsubs: (() => void)[] = [];
   /** Cancels the next tick. */
   private timer?: () => void;
@@ -188,6 +194,10 @@ export class RunContinuity {
     computers: Computers;
     /** The Hub, while data syncs with it. */
     runHub: () => RunHub | undefined;
+    /** Some computer of the owner is on a Hub, also when this one cannot reach it. */
+    hubSetUp: () => boolean;
+    /** `leads` changed. */
+    onLeads?: () => void;
     /** Processes that tools started, next to the harnesses, and the run each one works for. None: somebody else started it. */
     toolProcesses: () => { pid: number; runId?: string }[];
     files: SyncedFiles;
@@ -234,7 +244,8 @@ export class RunContinuity {
       core.oplog.subscribe((entry, origin) => this.onOp(entry, origin)),
     );
     this.link.look();
-    core.setRunPlaces({ pick: (thread) => this.podFor(thread), computers: () => this.computers() });
+    core.setRunPlaces({ pick: (thread, { here }) => this.podFor(thread, here), computers: () => this.computers() });
+    this.led = this.leads();
     this.recover();
     if (!loop) return;
     this.lastTick = this.now;
@@ -404,31 +415,49 @@ export class RunContinuity {
     return !this.waitsOrWorks(run) || (!!run.stays && run.status === "queued" && run.podId !== this.deps.core.podId);
   }
 
-  /** What waits behind a turn that goes on is wanted, however long that turn's computer was away. */
+  /**
+   * What waits behind a turn that goes on is wanted, however long that turn's computer was away. So is one that a trigger
+   * started, or that somebody took from another computer or `NOBODY`: its id does not say since when it waits. That it began
+   * before, elsewhere, changes nothing: what it did there is in the chat, and it has not begun where it waits now.
+   */
   private freshlyQueued(run: AgentRun): boolean {
-    return run.status === "queued" && (this.now - idTime(run.id) < QUEUED_FRESH_MS || !!this.runBefore(run));
+    if (run.status !== "queued") return false;
+    return run.epoch > 1 || !!run.triggerId || !!run.topic || this.now - idTime(run.id) < QUEUED_FRESH_MS || !!this.runBefore(run);
   }
 
   /** Not a run that some pod left behind long ago: its pod is there, or another one will go on with it. */
   waitsOrWorks(run: AgentRun): boolean {
+    if (run.podId === NOBODY) return false;
     if (run.podId === this.deps.core.podId || this.online().includes(run.podId)) return true;
     // Without a Hub no turn moves.
     return !run.stays && this.link.hears && !this.kept.has(run.id) && (this.checkpointOf(run) !== undefined || this.freshlyQueued(run));
   }
 
   /** The pod for a new run of `thread`: where it is worked on, its own computer, or the first in the owner's order that can. */
-  private podFor(thread: Thread): PodId {
+  private podFor(thread: Thread, here: boolean): PodId {
     const atWork = this.runBefore({ threadId: thread.id })?.podId;
     if (atWork && (!thread.pinnedPodId || thread.pinnedPodId === atWork)) return atWork;
-    return thread.pinnedPodId ?? this.first(thread);
+    return thread.pinnedPodId ?? this.first(thread, here);
   }
 
-  /** The first in the owner's order that can. When none is there: this pod, or the first one to come back if it runs no agents. */
-  private first(thread: Thread): PodId {
+  /**
+   * The first in the owner's order that can. When none is there: this pod, if somebody wrote here and it runs agents.
+   * Else `NOBODY` when a Hub can give the turn away, and without one the first computer to come back.
+   */
+  private first(thread: Thread, here: boolean): PodId {
     const { core, computers } = this.deps;
     const role = core.getRole(core.getDefaultRoleId() ?? thread.roleId);
-    const pick = (podIds: string[]) => pickPod(core.getRunPlacement(), role ? podIds.filter((podId) => computers.canRun(podId, role)) : [], core.podId) as PodId | undefined;
-    return pick(this.online()) ?? (this.runsAgents ? core.podId : pick(this.computers().map((c) => c.podId)) ?? core.podId);
+    const pick = (podIds: string[]) => this.pick(thread, role ? podIds.filter((podId) => computers.canRun(podId, role)) : [], here ? core.podId : undefined);
+    const now = pick(this.online());
+    if (now) return now;
+    if (this.deps.hubSetUp() && !(here && this.runsAgents)) return NOBODY;
+    return this.runsAgents ? core.podId : pick(this.computers().map((c) => c.podId)) ?? core.podId;
+  }
+
+  /** The first of `podIds` for `thread`: its own first computer, the owner's order, the ones that are always on, the others. */
+  private pick({ firstPodId }: Thread, podIds: readonly string[], here?: PodId): PodId | undefined {
+    const { order, off } = this.deps.core.getRunPlacement();
+    return pickPod({ order: firstPodId ? [firstPodId, ...order] : order, off }, podIds, here, this.deps.computers.alwaysOn()) as PodId | undefined;
   }
 
   private get runsAgents(): boolean {
@@ -443,9 +472,9 @@ export class RunContinuity {
   allow(run: AgentRun, thread: Thread): boolean {
     const { core } = this.deps;
     if (this.runsAgents || run.epoch > 1 || this.runBefore(run)?.podId === core.podId) return true;
-    const to = thread.pinnedPodId ?? this.first(thread);
+    const to = thread.pinnedPodId ?? this.first(thread, true);
     const off = `"${this.deps.podName}" runs no agents (Settings, Pods & Mesh)`;
-    if (to === core.podId) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
+    if (to === core.podId || to === NOBODY) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
     core.moveRun(run.id, { podId: to, epoch: run.epoch + 1 });
     return false;
   }
@@ -478,9 +507,36 @@ export class RunContinuity {
     return true;
   }
 
-  /** An earlier turn of the chat waits for a computer that is away. */
+  /** An earlier turn of the chat waits for a computer that is away, or for any that can do it. */
   waitingBefore(run: AgentRun): AgentRun | undefined {
-    return this.deps.core.listActiveRuns().find((r) => r.threadId === run.threadId && r.id !== run.id && r.stays && !this.waitsOrWorks(r));
+    const chat = this.deps.core.listActiveRuns().filter((r) => r.threadId === run.threadId);
+    return chat.find((r) => r.id !== run.id && r.stays && !this.waitsOrWorks(r))
+      ?? chat.slice(0, chat.findIndex((r) => r.id === run.id)).find((r) => r.podId === NOBODY && !this.tooLate(r));
+  }
+
+  /* ------------------------------ for triggers ------------------------------ */
+
+  /** Its due time is over for so long that it must not begin any more. */
+  tooLate({ dueAt, startedAt }: AgentRun): boolean {
+    return !!dueAt && !startedAt && this.deps.core.clock().getTime() - Date.parse(dueAt) > this.deps.timing.lateMs;
+  }
+
+  /** `Desk.leads`. Two that do not see each other may both lead. */
+  leads(among?: "hub"): boolean {
+    const { podId } = this.deps.core;
+    if (among === "hub" && !this.link.answers) return false;
+    return (among === "hub" ? this.link.others().map((pod) => pod.podId) : this.online()).every((other) => podId <= other);
+  }
+
+  /** `Desk.decides`. */
+  async decides(): Promise<"hub" | "home" | "wait"> {
+    if (!this.deps.hubSetUp()) return "home";
+    return this.link.answers && await this.syncOps() ? "hub" : "wait";
+  }
+
+  /** `Desk.sync`. */
+  sync(): Promise<boolean> {
+    return this.syncOps();
   }
 
   /** Pods that can take a turn now: this one, the ones the Hub hears, and the ones it reaches directly. */
@@ -495,8 +551,9 @@ export class RunContinuity {
     const online = new Set(this.online());
     for (const podId of online) this.met.add(podId);
     const { off } = core.getRunPlacement();
+    const alwaysOn = this.deps.computers.alwaysOn();
     return [...new Set([...core.mesh.listPods().pods.map((pod) => pod.id), ...this.met as Set<PodId>])]
-      .map((podId) => ({ podId, online: online.has(podId), ...(off.includes(podId) && { off: true as const }) }));
+      .map((podId) => ({ podId, online: online.has(podId), ...(off.includes(podId) && { off: true as const }), ...(alwaysOn.includes(podId) && { alwaysOn: true as const }) }));
   }
 
   /** Tell the registry who is gone, and clients who came or went. */
@@ -507,6 +564,10 @@ export class RunContinuity {
     const state = JSON.stringify(computers);
     if (this.announced !== undefined && this.announced !== state) hub.publish({ type: "run.computers", computers });
     this.announced = state;
+    const leads = this.leads();
+    if (leads === this.led) return;
+    this.led = leads;
+    this.deps.onLeads?.();
   }
 
   /* --------------------------------- sleep ---------------------------------- */
@@ -1105,6 +1166,8 @@ export class RunContinuity {
       /** Chats with a run that stays where it is: what came after it has to wait as well. */
       const waiting = new Set<string>();
       for (const run of core.listActiveRuns()) {
+        // Nobody will begin it: no reason for the next one to wait.
+        if (run.podId === NOBODY && !this.canBegin(run)) continue;
         // One that its agent sent back to its computer waits for that, and what came after it does not.
         if (run.podId === core.podId ? !this.claimant(run) : run.stays || waiting.has(run.threadId)) continue;
         if (!(await this.takeRun(run))) waiting.add(run.threadId);
@@ -1114,6 +1177,18 @@ export class RunContinuity {
     } finally {
       this.taking = false;
     }
+  }
+
+  /** A turn that `NOBODY` has: its time is not over, and its trigger still wants it. */
+  private canBegin(run: AgentRun): boolean {
+    return !this.tooLate(run) && this.deps.core.stillWanted(run);
+  }
+
+  /** Another computer, which is there, works on the chat of `run`. */
+  private chatIsElsewhere(run: AgentRun): boolean {
+    const { core } = this.deps;
+    const online = this.online();
+    return core.listActiveRuns().some((r) => r.threadId === run.threadId && r.podId !== core.podId && online.includes(r.podId));
   }
 
   /** The newest checkpoint of `run`, if it is from its present holder. */
@@ -1141,11 +1216,14 @@ export class RunContinuity {
     const since = this.goneSince.get(run.id) ?? this.now;
     this.goneSince.set(run.id, since);
     const checkpoint = this.checkpointOf(run);
+    // One that no computer has yet: whoever has the chat takes it, too.
+    const free = run.podId === NOBODY;
+    if (free && this.chatIsElsewhere(run)) return false;
     // Nobody knows what it did: only its own computer can go on.
-    if (!checkpoint && !this.freshlyQueued(run)) return false;
+    if (!free && !checkpoint && !this.freshlyQueued(run)) return false;
     if ((thread.pinnedPodId && thread.pinnedPodId !== core.podId) || !computers.canRun(core.podId, role)) return false;
     // The first in the owner's order goes at once, the next ones only if it does not.
-    const rank = thread.pinnedPodId ? 0 : this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
+    const rank = thread.pinnedPodId ? 0 : this.rank(thread, this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
     if (this.now - since < rank * 5 * timing.beatMs) return false;
     return this.claim(run, from, (epoch) => {
       this.goneSince.delete(run.id);
@@ -1154,7 +1232,7 @@ export class RunContinuity {
       this.behind.set(run.id, { files: word?.unsent ?? [], until: word?.leaving ? this.now + FILES_WAIT_MS : 0 });
       logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch, steps: checkpoint?.steps.length ?? 0 });
       core.moveRun(run.id, { podId: core.podId, epoch }, () => postEarlierPart(core, run, checkpoint));
-    });
+    }, () => !free || (this.canBegin(run) && !this.chatIsElsewhere(run)));
   }
 
   /** Ask the Hub for a run that `from` has, and `use` it when it says yes. A claim that was not used is given back with the next beat. */
@@ -1177,12 +1255,11 @@ export class RunContinuity {
   }
 
   /** This pod's place in the owner's order among `able`. */
-  private rank(able: string[]): number {
+  private rank(thread: Thread, able: string[]): number {
     const { core } = this.deps;
-    const placement = core.getRunPlacement();
     let left = able;
     for (let place = 0; left.length; place++) {
-      const first = pickPod(placement, left);
+      const first = this.pick(thread, left);
       if (!first || first === core.podId) return place;
       left = left.filter((podId) => podId !== first);
     }

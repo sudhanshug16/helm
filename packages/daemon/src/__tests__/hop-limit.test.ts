@@ -6,7 +6,7 @@ import { cleanupDirs, startDaemon } from "./helpers";
 afterAll(() => cleanupDirs());
 
 describe("agent-to-agent hop limit", () => {
-  test("T3 Code results and schedules never use it up; agent messages and background chat reports do", async () => {
+  test("T3 Code results, schedules and events never use it up; agent messages and background chat reports do", async () => {
     const h = await startDaemon({ coreOptions: { seedDefaults: true }, script: () => ({ text: "Noted." }) });
     try {
       const { core, runtime } = h.daemon;
@@ -24,24 +24,14 @@ describe("agent-to-agent hop limit", () => {
       expect((await Promise.all(burst)).map((r) => r.status)).toEqual(Array(9).fill("completed"));
 
       const eventChat = chat();
-      const { event } = core.ingestEvent({ source: "cron", connectorId: "conn_cron", dedupeKey: "hops", summary: "tick", payload: {} });
-      for (let i = 0; i < 9; i++) {
-        core.replyToThread(eventChat, { content: "[cron] tick", authorType: "system", authorId: "cron" });
-        expect((await runtime.waitForRun(core.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: eventChat, triggerEventId: event.id }).id)).status).toBe("completed");
+      const schedule = core.saveTrigger({ when: { kind: "repeat", cron: "0 9 * * *", timezone: "UTC" }, say: "Look", threadId: eventChat });
+      const message = { content: "Look", authorType: "agent", authorId: "another", authorName: "Another" } as const;
+      for (const of of [{ triggerId: schedule.id }, { triggerId: schedule.id, topic: "helm.task.in_review" }, { topic: "github.pull_request.merged" }]) {
+        for (let i = 0; i < 9; i++) {
+          const run = core.startOnce({ threadId: eventChat, key: JSON.stringify([of, i]), message, ...of });
+          expect((await runtime.waitForRun(run!.id)).status).toBe("completed");
+        }
       }
-
-      // A status rule can wake the agent that caused the change, so that chain must still end.
-      const statusChat = chat();
-      const task = core.createTask({ title: "Loop" });
-      const internal = core.ingestEvent({ source: "internal", connectorId: "conn_internal", channelOrRepo: "task.status.in_review", dedupeKey: "status-loop", summary: task.key, payload: {} }).event;
-      let status = "completed";
-      let wakes = 0;
-      while (status === "completed" && wakes < 12) {
-        core.replyToThread(statusChat, { content: "[internal] in review", authorType: "system", authorId: "internal" });
-        status = (await runtime.waitForRun(core.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: statusChat, triggerEventId: internal.id }).id)).status;
-        wakes++;
-      }
-      expect({ status, wakes }).toEqual({ status: "failed", wakes: 8 });
 
       for (const from of [{ authorType: "agent", authorId: DEFAULT_MAIN_AGENT_ID }, { authorType: "system", authorId: HANDOFF_RESULT_AUTHOR_ID }] as const) {
         const threadId = chat();

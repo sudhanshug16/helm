@@ -1,4 +1,4 @@
-import { isTerminalRunStatus, RUN_BEAT_MAX_BYTES, type MessageId, type RunBeatRequest, type RunCheckpoint } from "@helm/protocol";
+import { isTerminalRunStatus, NOBODY, RUN_BEAT_MAX_BYTES, type MessageId, type RunBeatRequest, type RunCheckpoint, type Trigger } from "@helm/protocol";
 import { afterEach, describe, expect, test } from "bun:test";
 import { HubStore } from "../../../hub/src/db";
 import { RunKeepers } from "../../../hub/src/run-keeper";
@@ -131,6 +131,7 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
   const w = world = new World(seed, options);
   try {
     checkWork(w);
+    const schedule = w.pods[0]!.schedule();
     await w.play(20 * SECOND);
     if (w.random() < 0.4) {
       const first = w.pods[Math.floor(w.random() * w.pods.length)]!;
@@ -139,6 +140,11 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
     }
     for (let i = 0; i < 6; i++) {
       for (const pod of w.pods) if (pod.helmd && !pod.asleep && w.random() < 0.5) w.note(`${pod.name} gets ${pod.say().slice(-4)}`);
+      // A time of the schedule, which any number of computers write down, and maybe some of them later.
+      const time = new Date(w.now);
+      for (const pod of w.pods) {
+        if (w.random() < 0.6) w.after(w.random() < 0.7 ? 0 : w.between(0, 30 * SECOND), () => { if (pod.helmd && pod.usesHub && pod.core.getTrigger(schedule.id)) w.note(`${pod.name} hears that it is time${pod.due(schedule, time) ? "" : ", again"}`); }, pod);
+      }
       const pod = w.pods[Math.floor(w.random() * w.pods.length)]!;
       const other = pod.core.listActiveRuns().find((r) => r.podId !== pod.id);
       if (pod.helmd && !pod.asleep && other) w.note(`${pod.name} gets ${pod.say(other.id).slice(-4)} after ${other.id.slice(-4)}`);
@@ -215,7 +221,7 @@ async function begin(w: World, pod: Computer): Promise<string> {
 }
 const at = (pod: Computer, runId: string) => {
   const run = pod.core.runs.get(runId)!;
-  return `${pod.world.pods.find((p) => p.id === run.podId)!.name}${run.epoch} ${run.status}`;
+  return `${pod.world.pods.find((p) => p.id === run.podId)?.name ?? "-"}${run.epoch} ${run.status}`;
 };
 /** Who works on the run right now. */
 const works = (w: World, runId: string) => w.workers(runId).map((p) => p.name).join();
@@ -570,6 +576,297 @@ describe("who goes on, and who does not", () => {
     w.hub.asleep = false;
     await w.play(MINUTE);
     expect([held(A), ...[one, two, three].map((id) => at(A, id))]).toEqual([0, "A1 running", "A1 running", "A1 running"]);
+  });
+});
+
+describe("a turn that no computer has yet", () => {
+  const SHORT = { steps: 4, stepMs: 5 * SECOND };
+  const starts = (w: World, runId: string) => w.trail.filter((line) => line.includes(` starts ${runId.slice(-4)} `)).map((line) => /(\w) starts/.exec(line)![1]).join("");
+  /** It is time, and every computer that is there says so. */
+  const due = (w: World, schedule: Trigger) => {
+    const time = w.pods[0]!.core.clock();
+    const ids = w.pods.flatMap((p) => (p.asleep || !p.helmd ? [] : p.due(schedule, time) ?? []));
+    expect(new Set(ids).size).toBe(1);
+    return ids[0]!;
+  };
+  async function scheduled(options: Partial<WorldOptions> = {}) {
+    const s = stage({ work: SHORT, ...options });
+    const schedule = s.A.schedule();
+    await s.w.play(MINUTE);
+    return { ...s, schedule };
+  }
+
+  test("all computers are there and say that it is time: the first in the owner's order does it, once", async () => {
+    for (const place of places) {
+      const { w, B, schedule } = await scheduled(place);
+      B.core.setRunPlacement({ order: [B.id] });
+      await w.play(5 * SECOND);
+      const runId = due(w, schedule);
+      expect(at(B, runId)).toBe("-1 queued");
+      await w.play(5 * SECOND);
+      expect(works(w, runId)).toBe("B");
+      await w.play(2 * MINUTE);
+      expect([starts(w, runId), ...w.pods.map((p) => at(p, runId))]).toEqual(["B", ...Array(3).fill("B3 completed")]);
+    }
+  });
+
+  test("without an order a container in the cloud comes first, and a chat's own first computer before all", async () => {
+    const { w, A, C, schedule } = await scheduled({ alwaysOn: (i) => i === 2 });
+    const first = due(w, schedule);
+    await w.play(MINUTE);
+    expect(starts(w, first)).toBe("C");
+    expect(A.core.listPods().computers.filter((c) => c.alwaysOn).map((c) => c.podId)).toEqual([C.id]);
+    A.core.setRunPlacement({ order: [C.id] });
+    A.core.setThreadPod(schedule.threadId, A.id, false);
+    await w.play(5 * SECOND);
+    const second = due(w, schedule);
+    await w.play(MINUTE);
+    expect(starts(w, second)).toBe("A");
+    // That one is away: the next one does it, for it was only the first choice.
+    A.sleep();
+    await w.play(MINUTE);
+    const third = due(w, schedule);
+    await w.play(MINUTE);
+    expect(starts(w, third)).toBe("C");
+  });
+
+  test("a computer that wakes in the same minute starts no second one", async () => {
+    const { w, A, B, schedule } = await scheduled({ pods: 2 });
+    B.sleep();
+    await w.play(2 * MINUTE);
+    const time = A.core.clock();
+    const runId = A.due(schedule, time)!;
+    await w.play(8 * SECOND);
+    expect(works(w, runId)).toBe("A");
+    openLid(w, B, true);
+    B.due(schedule, time);
+    await w.play(2 * MINUTE);
+    expect([starts(w, runId), at(A, runId), at(B, runId)]).toEqual(["A", "A3 completed", "A3 completed"]);
+  });
+
+  test("nobody begins it more than two hours after its time, and the chat does not wait for it", async () => {
+    for (const late of [-30 * SECOND, 5 * SECOND]) {
+      const { w, A, B, schedule } = await scheduled({ pods: 2 });
+      w.hub.asleep = true;
+      await w.play(MINUTE);
+      const runId = A.due(schedule)!;
+      await w.play(SECOND);
+      for (const pod of [A, B]) pod.sleep();
+      await w.play(2 * 60 * MINUTE + late - SECOND);
+      w.hub.asleep = false;
+      for (const pod of [A, B]) openLid(w, pod, true);
+      const next = A.due(schedule)!;
+      await w.play(5 * MINUTE);
+      expect([starts(w, runId).length, at(A, next).slice(-9)]).toEqual([late < 0 ? 1 : 0, "completed"]);
+      if (late > 0) expect(A.core.runs.require(runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    }
+  });
+
+  test("the Hub decides: two that lost it wait although they see each other, and show the turn of the third one later", async () => {
+    const { w, A, B, C, schedule } = await scheduled({ linked: (a, b) => a < 2 && b < 2 && a !== b });
+    for (const pod of [A, B]) w.cut(pod.id, "hub");
+    await w.play(2 * MINUTE);
+    const runId = due(w, schedule);
+    await w.play(3 * MINUTE);
+    expect([starts(w, runId), at(C, runId)]).toEqual(["C", "C3 completed"]);
+    expect([A, B].map((p) => p.core.runs.require(runId).podId)).toEqual([NOBODY, NOBODY]);
+    w.heal();
+    await w.play(2 * MINUTE);
+    expect([starts(w, runId), at(A, runId), at(B, runId)]).toEqual(["C", "C3 completed", "C3 completed"]);
+  });
+
+  test("while the Hub is silent nobody starts it, and one does afterwards; what somebody asks for now can go on here, like any message", async () => {
+    for (const place of places) {
+      const { w, A, schedule } = await scheduled(place);
+      w.hub.asleep = true;
+      await w.play(MINUTE);
+      const runId = due(w, schedule);
+      const now = A.core.sendToThread(A.core.createThread({ title: "Now" }).id, { authorType: "system", authorId: schedule.id, authorName: "", content: "Do it", triggerId: schedule.id }).runId!;
+      await w.play(10 * MINUTE);
+      expect([starts(w, runId), A.helmd!.continuity.continueHere(now), A.helmd!.continuity.continueHere(runId)]).toEqual(["", true, false]);
+      await w.play(10 * SECOND);
+      expect([starts(w, runId), starts(w, now)]).toEqual(["", "A"]);
+      w.hub.restart();
+      w.hub.asleep = false;
+      await w.play(40 * SECOND);
+      expect(starts(w, runId)).toBe("");
+      await w.play(5 * MINUTE);
+      expect([starts(w, runId).length, new Set(w.pods.map((p) => at(p, runId))).size]).toEqual([1, 1]);
+    }
+  });
+
+  test("the Hub is started again right after it gave the turn away: still one computer does it, also when that one is gone", async () => {
+    for (const gone of [false, true]) {
+      const { w, A, schedule } = await scheduled();
+      const ask = w.ask.bind(w);
+      let claimer: Computer | undefined;
+      w.ask = (from, to, what, body, ms) => {
+        if (what === "claim" && !claimer) {
+          claimer = from.computer;
+          // The answer is under way, and nothing else of the one that gets the turn arrives any more.
+          if (gone) w.after(500, () => { claimer!.sleep(); });
+          w.after(600, () => w.hub.restart());
+        }
+        return ask(from, to, what, body, ms);
+      };
+      const runId = due(w, schedule);
+      await w.play(6 * MINUTE);
+      const other = w.pods.find((p) => p !== claimer)!;
+      const did = gone ? w.pods.find((p) => p.id === other.core.runs.require(runId).podId)! : claimer!;
+      if (gone) expect(did).not.toBe(claimer);
+      expect(starts(w, runId).replace(claimer!.name, "")).toBe(gone ? did.name : "");
+      w.heal();
+      await w.play(3 * MINUTE);
+      expect(at(A, runId)).toBe(`${did.name}${gone ? 5 : 3} completed`);
+      expect(new Set(w.pods.map((p) => at(p, runId))).size).toBe(1);
+    }
+  });
+
+  test("one that gets the turn and dies before it begins: the next one does it, once", async () => {
+    for (const heard of [false, true]) {
+      const { w, A, B, schedule } = await scheduled({ pods: 2 });
+      B.core.setRunPlacement({ order: [A.id] });
+      A.helmd!.runtime.run = () => undefined; // it takes too long to begin
+      await w.play(5 * SECOND);
+      const runId = due(w, schedule);
+      // Killed as soon as it has the turn, or when the Hub has heard so as well.
+      await w.play(MINUTE, () => (heard ? at(B, runId) : at(A, runId)) === "A3 queued");
+      expect(at(A, runId)).toBe("A3 queued");
+      A.crash();
+      await w.play(3 * MINUTE);
+      expect([starts(w, runId), at(B, runId)]).toEqual(["B", "B5 completed"]);
+      A.boot();
+      await w.play(2 * MINUTE);
+      expect([starts(w, runId), at(A, runId)]).toEqual(["B", "B5 completed"]);
+    }
+  });
+
+  test("one that began, went on elsewhere and lost that computer, too, before it began there: the next one goes on with it, and with what came after it", async () => {
+    let able = true;
+    const write: Record<string, (w: World, schedule: Trigger) => string | Promise<string>> = {
+      "a time": due,
+      "an event": ({ pods: [A] }, { threadId }) => A!.event(A!.core.saveTrigger({ when: { kind: "event", topic: "test.*", about: [] }, say: "Look at it", threadId }), "it")!,
+      "a message from the phone that waited for more than a day": async (w, { threadId }) => {
+        able = false;
+        const runId = w.pods[0]!.sayFromPhone(threadId);
+        await w.play(MINUTE);
+        for (const pod of w.pods) pod.sleep();
+        await w.play(25 * 60 * MINUTE);
+        able = true;
+        openLid(w, w.pods[0]!, true);
+        return runId;
+      },
+    };
+    for (const [what, writeTurn] of Object.entries(write)) {
+      const { w, A, B, C, schedule } = await scheduled({ work: LONG, able: () => able });
+      A.core.setRunPlacement({ order: [A.id, B.id, C.id] });
+      await w.play(5 * SECOND);
+      const runId = await writeTurn(w, schedule);
+      await w.play(3 * MINUTE, () => at(A, runId) === "A3 running");
+      for (const pod of [B, C]) if (pod.asleep) openLid(w, pod, true);
+      await w.play(20 * SECOND);
+      expect([what, at(C, runId)]).toEqual([what, "A3 running"]);
+      B.helmd!.runtime.run = () => undefined; // it still fetches files
+      void A.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      A.sleep();
+      await w.play(3 * MINUTE, () => at(C, runId) === "B5 queued");
+      expect([what, at(C, runId)]).toEqual([what, "B5 queued"]);
+      B.crash();
+      const next = due(w, schedule);
+      await w.play(15 * MINUTE);
+      expect([what, at(C, runId), at(C, next), starts(w, runId), starts(w, next)]).toEqual([what, "C7 completed", "C3 completed", "AC", "C"]);
+    }
+  });
+
+  test("an older one and the turn of a laptop that is closed do not wait for each other", async () => {
+    const { w, A, B, schedule } = await scheduled({ pods: 2, work: LONG });
+    w.hub.restart(); // nobody can take anything for 45 s
+    const older = due(w, schedule);
+    await w.play(10 * SECOND);
+    const newer = A.core.sendToThread(schedule.threadId, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Go" }).runId!;
+    await w.play(20 * SECOND);
+    expect([at(B, older), at(B, newer)]).toEqual(["-1 queued", "A1 running"]);
+    A.sleep();
+    await w.play(10 * MINUTE);
+    expect([at(B, older), at(B, newer)]).toEqual(["B3 completed", "B3 completed"]);
+  });
+
+  test("it goes to the computer that works on its chat", async () => {
+    const { w, A, B, schedule } = await scheduled({ work: LONG });
+    const before = A.core.sendToThread(schedule.threadId, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Go" }).runId!;
+    await w.play(20 * SECOND);
+    B.core.setRunPlacement({ order: [B.id] });
+    const runId = due(w, schedule);
+    await w.play(MINUTE);
+    expect([at(B, before), at(B, runId)]).toEqual(["A1 running", "A3 running"]);
+  });
+
+  test("a message from the phone goes to a computer that can answer, or waits for one without expiring", async () => {
+    const { w, A, B, C } = stage({ work: SHORT, able: (i) => i !== 2 });
+    await w.play(MINUTE);
+    // The phone is connected to C.
+    C.core.setRunPlacement({ order: ["here"], off: [C.id] });
+    const chat = C.core.createThread({ title: "Chat" }).id;
+    await w.play(5 * SECOND);
+    const first = C.sayFromPhone(chat);
+    await w.play(MINUTE);
+    expect(at(C, first)).toMatch(/^[AB]1 completed$/);
+    for (const pod of [A, B]) pod.sleep();
+    await w.play(2 * MINUTE);
+    const [second, third] = [C.sayFromPhone(chat), C.sayFromPhone(C.core.createThread({ title: "Another" }).id)];
+    expect([second, third].map((id) => C.core.runs.require(id).podId)).toEqual([NOBODY, NOBODY]);
+    await w.play(MINUTE);
+    C.sleep();
+    await w.play(60 * 60 * MINUTE);
+    for (const pod of w.pods) openLid(w, pod, true);
+    await w.play(5 * MINUTE);
+    for (const id of [second, third]) expect([at(C, id), starts(w, id).length]).toEqual([expect.stringMatching(/^[AB]3 completed$/), 1]);
+  });
+
+  test("three days of turns wait, and a laptop that takes them closes again after the first: the other computer does the rest", async () => {
+    const { w, A, B, C } = stage({ work: LONG, able: (i) => i !== 2 });
+    const watch = C.core.saveTrigger({ when: { kind: "event", topic: "test.*", about: [] }, say: "Look at it", threadId: C.core.createThread({ title: "Watch" }).id });
+    await w.play(MINUTE);
+    for (const pod of [A, B]) pod.sleep();
+    const chat = C.core.createThread({ title: "Phone" }).id;
+    await w.play(2 * MINUTE);
+    const ids: string[] = [];
+    for (let day = 0; day < 3; day++) {
+      ids.push(C.event(watch, `event ${day}`)!, C.sayFromPhone(chat));
+      await w.play(MINUTE);
+      C.sleep();
+      await w.play(24 * 60 * MINUTE);
+      openLid(w, C, true);
+    }
+    openLid(w, A, true);
+    await w.play(10 * MINUTE, () => ids.every((id) => C.core.runs.require(id).podId === A.id || isTerminalRunStatus(C.core.runs.require(id).status)));
+    expect(ids.filter((id) => at(C, id) === "A3 queued" || at(C, id) === "A3 running").length).toBeGreaterThan(1);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    openLid(w, B, true);
+    await w.play(20 * MINUTE);
+    const left = ids.filter((id) => !/^(A3|B5) (completed|cancelled)$/.test(at(C, id))).map((id) => at(C, id));
+    expect(left).toEqual([]);
+    // Each message of the schedule is in one turn that went through.
+    const messages = ids.flatMap((id) => { const run = C.core.runs.require(id); return run.status === "completed" ? run.waiting! : []; });
+    expect([messages.length, new Set(messages).size]).toEqual([6, 6]);
+  });
+
+  test("one computer of those that are there leads, and the next one when it is gone", async () => {
+    const { w, A } = stage();
+    const order = [...w.pods].sort((a, b) => (a.id < b.id ? -1 : 1));
+    await w.play(MINUTE);
+    const leads = (among?: "hub") => w.pods.filter((p) => !p.asleep && p.helmd!.continuity.leads(among)).map((p) => p.name);
+    expect([leads(), leads("hub")]).toEqual([[order[0]!.name], [order[0]!.name]]);
+    order[0]!.sleep();
+    await w.play(2 * MINUTE);
+    expect([leads(), leads("hub")]).toEqual([[order[1]!.name], [order[1]!.name]]);
+    w.hub.asleep = true;
+    await w.play(MINUTE);
+    expect(leads("hub")).toEqual([]);
+    expect(await Promise.race([A.asleep ? "wait" : A.helmd!.continuity.decides(), w.play(MINUTE)])).toBe("wait");
   });
 });
 
