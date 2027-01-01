@@ -553,7 +553,9 @@ export class McpClientManager {
     opts: { signal?: AbortSignal; deadline?: number } = {},
   ): Promise<T> {
     const connPromise = this.connect(id);
-    const conn = await this.waitForConnection(id, connPromise, opts.deadline, opts.signal);
+    // Stdio servers do not use the HTTP handshake limit or the caller's deadline while starting.
+    const connectDeadline = this.servers.get(id)?.transport === "http" ? opts.deadline : undefined;
+    const conn = await this.waitForConnection(id, connPromise, connectDeadline, opts.signal);
     try {
       return await op(conn);
     } catch (e) {
@@ -561,7 +563,7 @@ export class McpClientManager {
       this.invalidateIfSame(id, connPromise);
       if (opts.signal?.aborted || (opts.deadline !== undefined && Date.now() >= opts.deadline)) throw e;
       this.logger?.info("mcp session expired; re-initializing", { area: "mcp", serverId: id });
-      const fresh = await this.waitForConnection(id, this.connect(id), opts.deadline, opts.signal);
+      const fresh = await this.waitForConnection(id, this.connect(id), connectDeadline, opts.signal);
       return op(fresh);
     }
   }
