@@ -5,7 +5,7 @@ import type { HelmDaemon } from "../server";
 import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
-import { resolveChatUiPayload } from "../agents/chat-ui-tools";
+import { executeChatUiAction, resolveChatUiPayload } from "../agents/chat-ui-tools";
 import { dispatchTask } from "../triggers/board";
 import { TriggerMethods } from "../triggers/rpc";
 import { MeshPeerError } from "../mesh/sync-manager";
@@ -251,6 +251,22 @@ export const DaemonMethods = {
         : [];
     const items = p.includePayloads ? raw.map((ui) => resolveChatUiPayload(ui, d.attachments)) : raw;
     return { items };
+  }),
+  "chats.uiAction": system(DaemonSystemMethods["chats.uiAction"], (p, d) =>
+    executeChatUiAction(p, {
+      core: d.core,
+      attachments: d.attachments,
+      tools: d.tools,
+      mcpClients: d.mcpClients,
+    }),
+  ),
+  "apps.keep": system(DaemonSystemMethods["apps.keep"], (p, d) => {
+    const ui = d.core.chatUis.get(p.uiId);
+    if (!ui) throw new Error(`Unknown UI view "${p.uiId}".`);
+    return {
+      status: "unavailable" as const,
+      message: "Keeping chat views as apps is coming soon with the new Apps workspace.",
+    };
   }),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {

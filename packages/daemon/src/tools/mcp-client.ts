@@ -20,6 +20,20 @@ export interface McpToolInfo {
   description?: string;
   inputSchema: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  /** Raw `_meta` declared on the tool (e.g. MCP Apps `_meta.ui.resourceUri`). */
+  _meta?: Record<string, unknown>;
+}
+
+export interface McpResourceContent {
+  uri: string;
+  mimeType?: string;
+  text?: string;
+  blob?: string;
+  _meta?: Record<string, unknown>;
+}
+
+export interface McpResourceReadResult {
+  contents: McpResourceContent[];
 }
 
 export interface McpCallResult {
@@ -462,7 +476,13 @@ export class McpClientManager {
       try {
         await conn.request("initialize", {
           protocolVersion: MCP_PROTOCOL_VERSION,
-          capabilities: {},
+          capabilities: {
+            extensions: {
+              "io.modelcontextprotocol/ui": {
+                mimeTypes: ["text/html;profile=mcp-app"],
+              },
+            },
+          },
           clientInfo: { name: "helmd", version: "0.1.0" },
         }, limit);
         await conn.notify("notifications/initialized", undefined, limit);
@@ -586,6 +606,22 @@ export class McpClientManager {
     const meta = result._meta;
     if (meta && typeof meta === "object" && !Array.isArray(meta)) result.meta = meta;
     return result;
+  }
+
+  /** Read one MCP resource by URI (e.g. MCP Apps `ui://…` views). */
+  async readResource(id: string, uri: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<McpResourceReadResult> {
+    const startedAt = Date.now();
+    const deadline = opts.timeoutMs ? startedAt + opts.timeoutMs : undefined;
+    const raw = (await this.withSessionRetry(
+      id,
+      (conn) => {
+        const remaining = deadline !== undefined ? Math.max(1, deadline - Date.now()) : undefined;
+        return conn.request("resources/read", { uri }, { timeoutMs: remaining, signal: opts.signal });
+      },
+      { signal: opts.signal, deadline },
+    )) as McpResourceReadResult | undefined;
+    const contents = Array.isArray(raw?.contents) ? raw.contents : [];
+    return { contents };
   }
 
   close(): void {

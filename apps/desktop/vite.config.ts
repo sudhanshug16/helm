@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from "vite";
 /** Production CSP for the packaged shell (`file://`); the dev server needs inline HMR scripts, so it only applies to builds. */
 const CSP = [
   "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob: http: https:", "media-src 'self' data: blob: http: https:", "font-src 'self' data:",
-  "connect-src 'self' http: https: ws: wss:", "object-src 'none'", "form-action 'none'", "base-uri 'none'",
+  "connect-src 'self' http: https: ws: wss:", "frame-src 'self'", "object-src 'none'", "form-action 'none'", "base-uri 'none'",
 ].join("; ");
 
 const contentSecurityPolicy = (): Plugin => ({

@@ -101,12 +101,38 @@ export type HelmShowValidationResult =
   | { ok: false; error: string };
 
 const BLOCK_TYPES = "header, metrics, filters, table, detail, form, chart, markdown, or alert";
+const KNOWN_BLOCK_TYPES = new Set(["header", "metrics", "filters", "table", "detail", "form", "chart", "markdown", "alert"]);
 const RAW_HTML_IN_FALLBACK = /<(?:!doctype|html|head|body|script|style|div|table|svg|iframe|form)\b/i;
+const PLACEHOLDER_FALLBACK = /^(?:see (?:above|below|ui|chart|table|view)|chart|table|form|ui|view|widget|dashboard|graph|summary|n\/a|\.+|-+)$/i;
 const EXTERNAL_URL_ATTR = /<(?:script|img|iframe|audio|video|source|embed)\b[^>]*\bsrc\s*=\s*["']https?:\/\//i;
 const EXTERNAL_LINK_ATTR = /<link\b[^>]*\bhref\s*=\s*["']https?:\/\//i;
 const EXTERNAL_CSS_URL = /url\(\s*["']?https?:\/\//i;
 const EXTERNAL_FETCH = /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\s*\(/;
 const OPAQUE_ORIGIN_API = /\b(?:localStorage|sessionStorage|document\.cookie|indexedDB)\b/;
+const HARDCODED_LIGHT_DARK = /(?:background(?:-color)?|color)\s*:\s*(?:#(?:fff(?:fff)?|000(?:000)?|f[0-9a-f]{5}|0[0-9a-f]{5})\b|white\b|black\b|rgb\(\s*(?:255\s*,\s*255\s*,\s*255|0\s*,\s*0\s*,\s*0)\s*\))/i;
+const THEME_TOKEN_USAGE = /(?:var\(\s*--(?:c-|color-)|light-dark\(|prefers-color-scheme)/i;
+
+const CSP_DOMAIN_KEYS = ["connectDomains", "resourceDomains", "frameDomains", "baseUriDomains"] as const;
+
+/**
+ * Extract any external network/frame/base domains requested by an MCP App's `_meta.ui.csp`.
+ * In this version Helm refuses external network access in the sandbox and surfaces these
+ * requested addresses plainly in the UI card.
+ */
+export function mcpAppBlockedDomains(csp: Record<string, unknown> | undefined): string[] {
+  if (!csp || typeof csp !== "object") return [];
+  const seen = new Set<string>();
+  for (const key of CSP_DOMAIN_KEYS) {
+    const raw = csp[key];
+    if (!Array.isArray(raw)) continue;
+    for (const entry of raw) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (trimmed) seen.add(trimmed);
+    }
+  }
+  return [...seen];
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -153,12 +179,20 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
 
   const kind = raw.kind;
   if (kind !== "blocks" && kind !== "html" && kind !== "app") {
+    if (typeof kind === "string" && KNOWN_BLOCK_TYPES.has(kind)) {
+      return {
+        ok: false,
+        error: `Set kind to "blocks" and put { type: "${kind}", … } inside blocks[] (kind must be "blocks", "html", or "app").`,
+      };
+    }
     return { ok: false, error: 'Set kind to "blocks", "html", or "app".' };
   }
 
   const warnings: string[] = [];
   if (RAW_HTML_IN_FALLBACK.test(fallback)) {
     warnings.push("fallback looks like raw HTML; use plain text or Markdown so search, Slack, and older views read cleanly.");
+  } else if (PLACEHOLDER_FALLBACK.test(fallback)) {
+    warnings.push("fallback is too vague; write a short plain-text or Markdown summary of the key figures or rows so phone, search, Slack, and later turns understand the view.");
   }
 
   // Height
@@ -206,6 +240,9 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
 
   if (kind === "blocks") {
     if (!Array.isArray(raw.blocks) || raw.blocks.length === 0) {
+      if (typeof raw.html === "string" && raw.html.trim()) {
+        return { ok: false, error: 'You passed html with kind "blocks". Either change kind to "html" or pass a non-empty blocks array.' };
+      }
       return { ok: false, error: `kind "blocks" requires a non-empty blocks array (${BLOCK_TYPES}).` };
     }
     if (raw.blocks.length > CHAT_UI_MAX_BLOCKS) {
@@ -217,9 +254,37 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
       if (!isRecord(item) || typeof item.type !== "string") {
         return { ok: false, error: `blocks[${i}]: object must have a type (${BLOCK_TYPES}).` };
       }
+      // Catch the most common LLM block-shape mistakes before Zod emits a terse error.
+      if (item.type === "bar" || item.type === "line" || item.type === "sparkline") {
+        return {
+          ok: false,
+          error: `blocks[${i}]: use { type: "chart", chartType: "${item.type}", data: [{ … }], xKey: "…", yKey: "…" } instead of type "${item.type}".`,
+        };
+      }
+      if (item.type === "table") {
+        if (!Array.isArray(item.columns) && Array.isArray(item.headers)) {
+          return { ok: false, error: `blocks[${i}] (table): rename "headers" to columns: [{ key: "…", label: "…", kind?: "text"|"number"|"badge"|"date"|"mono" }].` };
+        }
+        if (Array.isArray(item.columns) && item.columns.some((c) => typeof c === "string")) {
+          return { ok: false, error: `blocks[${i}] (table): each entry in columns[] must be an object { key, label, kind? }, not a plain string.` };
+        }
+        if (!Array.isArray(item.rows) && Array.isArray(item.data)) {
+          return { ok: false, error: `blocks[${i}] (table): rename "data" to rows: [{ <columnKey>: value, … }].` };
+        }
+      } else if (item.type === "metrics" && !Array.isArray(item.items) && Array.isArray(item.metrics)) {
+        return { ok: false, error: `blocks[${i}] (metrics): rename "metrics" to items: [{ label: "…", value: 123, delta?: "…", tone?: "ok"|"warn"|"danger"|"accent"|"neutral" }].` };
+      } else if (item.type === "chart") {
+        if (!item.chartType && typeof item.kind === "string") {
+          return { ok: false, error: `blocks[${i}] (chart): rename "kind" to chartType ("bar" | "line" | "sparkline").` };
+        }
+        if (!Array.isArray(item.data) && Array.isArray(item.series)) {
+          return { ok: false, error: `blocks[${i}] (chart): pass data: [{ <xKey>: "…", <yKey>: 123 }] with xKey and yKey instead of "series".` };
+        }
+      }
+
       const parsed = AutomationUiBlockSchema.safeParse(item);
       if (!parsed.success) {
-        const knownType = ["header", "metrics", "filters", "table", "detail", "form", "chart", "markdown", "alert"].includes(item.type);
+        const knownType = KNOWN_BLOCK_TYPES.has(item.type);
         if (!knownType) return { ok: false, error: `blocks[${i}]: unknown type "${item.type}" — use ${BLOCK_TYPES}.` };
         return { ok: false, error: firstZodHint(parsed.error, `blocks[${i}] (${item.type})`) };
       }
@@ -236,6 +301,9 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
             warnings.push(`blocks[${i}] (table): column keys (${block.columns.map((c) => c.key).join(", ")}) do not match rows[0] keys (${Object.keys(sample).join(", ")}); cells will be blank.`);
           }
         }
+        if (block.rows.length > 200) {
+          warnings.push(`blocks[${i}] (table) has ${block.rows.length} rows; it will be paginated client-side, or consider showing the top rows with a summary.`);
+        }
         for (const a of block.rowActions ?? []) {
           if (!actionNames.has(a.action)) warnings.push(`blocks[${i}] (table): rowAction "${a.action}" is not declared in actions[].`);
         }
@@ -247,7 +315,19 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
         else {
           const first = block.data[0]!;
           if (!Object.prototype.hasOwnProperty.call(first, block.xKey) || !Object.prototype.hasOwnProperty.call(first, block.yKey)) {
-            warnings.push(`blocks[${i}] (chart): xKey "${block.xKey}" or yKey "${block.yKey}" is missing from data[0].`);
+            warnings.push(`blocks[${i}] (chart): xKey "${block.xKey}" or yKey "${block.yKey}" is missing from data[0] (keys: ${Object.keys(first).join(", ")}).`);
+          } else {
+            const numericCount = block.data.filter((row) => {
+              const v = row[block.yKey];
+              if (v === null || v === undefined || v === "") return false;
+              const n = typeof v === "number" ? v : Number(v);
+              return Number.isFinite(n);
+            }).length;
+            if (numericCount === 0) {
+              warnings.push(`blocks[${i}] (chart): yKey "${block.yKey}" values are not numbers (got ${JSON.stringify(first[block.yKey])}); pass plain numbers and use valueSuffix for units.`);
+            } else if (numericCount < block.data.length) {
+              warnings.push(`blocks[${i}] (chart): ${block.data.length - numericCount} of ${block.data.length} points have non-numeric "${block.yKey}" values and will be skipped.`);
+            }
           }
         }
       } else if (block.type === "form") {
@@ -262,6 +342,9 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
     payload.blocks = blocks;
   } else if (kind === "html") {
     if (typeof raw.html !== "string" || !raw.html.trim()) {
+      if (Array.isArray(raw.blocks) && raw.blocks.length > 0) {
+        return { ok: false, error: 'You passed blocks with kind "html". Either change kind to "blocks" or pass a non-empty html string.' };
+      }
       return { ok: false, error: 'kind "html" requires a non-empty html string.' };
     }
     payload.html = raw.html;
@@ -272,6 +355,9 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
     }
     if (OPAQUE_ORIGIN_API.test(raw.html)) {
       warnings.push("the HTML sandbox has an opaque origin (no localStorage, sessionStorage, cookies, or indexedDB); keep state in memory or pass it in data.");
+    }
+    if (HARDCODED_LIGHT_DARK.test(raw.html) && !THEME_TOKEN_USAGE.test(raw.html)) {
+      warnings.push("HTML uses hardcoded white/black colors without Helm theme tokens; use var(--c-fg), var(--c-fg-2), var(--c-surface), var(--c-line) so both dark and light themes stay readable.");
     }
   } else {
     if (!isRecord(raw.app)) {

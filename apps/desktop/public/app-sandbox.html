@@ -3,11 +3,13 @@
 <head>
 <meta charset="utf-8">
 <!--
-  Helm automation sandbox shell. Loaded in <iframe sandbox="allow-scripts"> (opaque origin).
-  It accepts exactly one document from its parent and replaces itself with it; the
-  document carries the same strict CSP plus the nonce-stamped window.helmApp bridge.
+  Helm universal HTML sandbox shell. Loaded in <iframe sandbox="allow-scripts"> (opaque origin).
+  It accepts exactly one document from its parent (within the 2 MB limit) and replaces itself
+  with it; the document carries the same strict CSP (no network, no frames, no forms, no base)
+  plus the nonce-stamped window.helmApp + MCP Apps JSON-RPC bridge.
 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none'; base-uri 'none';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';">
+<meta http-equiv="x-dns-prefetch-control" content="off">
 <meta name="referrer" content="no-referrer">
 </head>
 <body>
@@ -15,10 +17,12 @@
 (function () {
   "use strict";
   var done = false;
+  var MAX_BYTES = 2 * 1024 * 1024 + 65536;
   window.addEventListener("message", function (event) {
     if (done || event.source !== window.parent) return;
     var data = event.data;
     if (!data || data.__helmAppHost !== "render" || typeof data.doc !== "string") return;
+    if (data.doc.length > MAX_BYTES) return;
     done = true;
     document.open();
     document.write(data.doc);

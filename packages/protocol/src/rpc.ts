@@ -976,6 +976,46 @@ export const DaemonSystemMethods = {
     z.object({ items: z.array(ChatUi) }),
     "Fetch immutable inline UI snapshots for a chat or by UI id (resolving >64 KB payloads from the attachment store).",
   ),
+  "chats.uiAction": method(
+    z.object({
+      uiId: ChatUiId,
+      action: z.string().trim().min(1).max(128),
+      arguments: z.record(z.string(), z.unknown()).default({}),
+      /** Set only by Helm's parent confirmation dialog after the person clicks Confirm. */
+      confirmed: z.boolean().default(false),
+    }),
+    z.discriminatedUnion("status", [
+      z.object({
+        status: z.literal("confirm_required"),
+        summary: z.object({
+          action: z.string(),
+          server: z.string(),
+          tool: z.string(),
+          toolTitle: z.string().optional(),
+          description: z.string().optional(),
+          arguments: z.record(z.string(), z.unknown()),
+          readOnly: z.literal(false),
+        }),
+      }),
+      z.object({
+        status: z.literal("ok"),
+        result: z.unknown(),
+      }),
+    ]),
+    "Invoke an action declared on an inline chat UI (or an MCP App's app-visible tool). Always checks chat permissions and returns confirm_required with Helm's own summary for non-read-only actions until confirmed.",
+  ),
+  "apps.keep": method(
+    z.object({
+      uiId: ChatUiId,
+      name: z.string().trim().min(1).max(120).optional(),
+    }),
+    z.object({
+      status: z.enum(["created", "unavailable"]),
+      message: z.string(),
+      appId: AppIdSchema.optional(),
+    }),
+    "Keep an inline chat UI snapshot as a reusable Helm app (stubbed with a plain message until the new Apps workspace lands).",
+  ),
   "activity.record": method(
     ActivityRecordInput,
     z.object({ ok: z.literal(true), recorded: z.number().int().nonnegative() }),
