@@ -313,7 +313,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;
   return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
-    {!draft && <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
+    {!draft && <header className={cx("@container flex h-[44px] min-w-0 shrink-0 items-center gap-2 overflow-hidden px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
         : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
@@ -372,11 +372,11 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
           className={cx("btn btn-ghost h-7 gap-1 px-2 text-xs",
             activityFilter === "clean" ? "bg-info-soft text-info hover:bg-info-soft hover:text-info" : "text-fg-2")}>
           <ListFilter size={12} />
-          <span>Activity</span>
+          <span className="hidden @[560px]:inline">Activity</span>
           <span className="text-2xs opacity-75">{activityFilter === "clean" ? "Clean" : "All"}</span>
         </button>
         {thread?.kind === "side_chat" && !thread.taskId && !thread.projectId && !archived && <TaskLinkPicker threadId={thread.id} label="Link task"
-          className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /> Link task</TaskLinkPicker>}
+          className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /><span className="hidden @[600px]:inline">Link task</span></TaskLinkPicker>}
         {thread && !hasVisibleLinks && (
           <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
         )}
@@ -792,7 +792,7 @@ export function AgentsView() {
     className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
   >
     {liveSessionCount > 0 && <span aria-hidden data-session-live-dot className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}
-    <span>Session</span>
+    <span className="hidden @[480px]:inline">Session</span>
     {liveSessionCount > 0 && <span data-session-live-count className="tnum text-2xs text-fg-3">{liveSessionCount}</span>}
   </button>;
 
@@ -858,7 +858,7 @@ export function AgentsView() {
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1">
+      <div className="@container relative flex min-h-0 flex-1">
         <ChatCanvas canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
           project={activeProject}
           projectMemoryCount={projectMemoryCount}
@@ -888,8 +888,10 @@ export function AgentsView() {
             onReset={sessionPane.reset}
             onDraggingChange={sessionPane.setDragging}
             label="Resize session drawer"
+            className="hidden @[640px]:block"
           />
-          <aside data-session-drawer style={{ width: sessionPane.size }} className="flex min-h-0 shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
+          <aside data-session-drawer style={{ width: sessionPane.size }}
+            className="absolute inset-y-0 right-0 z-20 flex max-w-[88vw] min-h-0 shrink-0 flex-col border-l border-line bg-rail shadow-pop animate-fade-in @[640px]:static @[640px]:max-w-none @[640px]:shadow-none">
             <div className="flex h-[44px] shrink-0 items-center justify-between border-b border-line px-3">
               <span className="flex items-center gap-1.5 text-xs font-semibold text-fg">
                 {liveSessionCount > 0 && <span aria-hidden className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}

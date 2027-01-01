@@ -424,7 +424,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       className="absolute inset-0 block size-full cursor-default bg-scrim/60 animate-fade-in" />
     <section role="region" aria-label={task?.title ?? "Task detail"}
       style={{ width: `min(${sheetWidth.size}px, calc(100% - 36px))` }}
-      className="absolute inset-y-0 right-0 flex flex-col border-l border-line-2 bg-canvas text-fg shadow-pop animate-slide-in">
+      className="@container absolute inset-y-0 right-0 flex flex-col border-l border-line-2 bg-canvas text-fg shadow-pop animate-slide-in">
     <ResizeHandle
       orientation="vertical"
       edge="start"
@@ -506,8 +506,9 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
           onReset={railWidth.reset}
           onDraggingChange={railWidth.setDragging}
           label="Resize task properties panel"
+          className="hidden @[680px]:block"
         />
-        <aside style={{ width: railWidth.size }} className="flex shrink-0 flex-col gap-6 overflow-y-auto border-l border-line bg-rail px-5 py-5">
+        <aside style={{ width: railWidth.size }} className="hidden @[680px]:flex shrink-0 flex-col gap-6 overflow-y-auto border-l border-line bg-rail px-5 py-5">
           <TaskProperties editor={editor} />
 
           {sideChats.length > 0 && <section className="flex flex-col">

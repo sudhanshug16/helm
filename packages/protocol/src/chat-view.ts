@@ -1638,12 +1638,28 @@ export function stripChatContext(content: string): string {
   return "";
 }
 
+/** Clean a truncated JSON fragment produced when SQLite FTS slices inside a `<helm_citations>` payload. */
+function cleanTruncatedCitationJson(raw: string): string {
+  if (!/(?:^\s*…?\s*":\s*"|"\s*,\s*"(?:text|comment|author|messageId)"\s*:\s*")/.test(raw)) return raw;
+  const pieces: string[] = [];
+  const leading = /^\s*…?\s*":\s*"((?:\\.|[^"\\])+)"/.exec(raw);
+  if (leading?.[1]) pieces.push(leading[1]);
+  for (const m of raw.matchAll(/"(?:text|comment)"\s*:\s*"((?:\\.|[^"\\])+)(?:"|$)/g)) {
+    if (m[1]) pieces.push(m[1]);
+  }
+  if (!pieces.length) return raw;
+  const unescaped = pieces
+    .map((s) => s.replace(/\\n/g, " ").replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim())
+    .filter(Boolean);
+  return unescaped.join(" — ");
+}
+
 /** Redacted plain-text excerpt centred on the first matching search token (no raw XML or Markdown). */
 export function searchSnippet(contentOrParts: string | readonly MessagePart[], tokens: readonly string[], width = 120): string {
   const parts = typeof contentOrParts === "string"
     ? (() => {
         const out: MessagePart[] = [];
-        parseContentSlice(contentOrParts, true, out);
+        parseContentSlice(cleanTruncatedCitationJson(contentOrParts), true, out);
         return out;
       })()
     : contentOrParts;

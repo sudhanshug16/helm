@@ -782,4 +782,27 @@ describe("timeline() speed", () => {
     // 200 streamed words over 5,000 messages + 400 tools must finish fast (< 1.5s total)
     expect(streamMs).toBeLessThan(1_500);
   });
+
+  test("hideRoutineTools does not merge routine tool calls across skipped system events", () => {
+    const messages: ThreadMessage[] = [
+      msg({ id: "msg_01J00000000000000000000010" as MessageId, authorType: "agent", authorId: agt, content: "", toolCalls: [tool("ok1"), tool("ok2")], createdAt: "2027-01-01T00:00:01.000Z" }),
+      msg({ id: "msg_01J00000000000000000000011" as MessageId, authorType: "system", authorId: HANDOFF_RESULT_AUTHOR_ID, authorName: "Background chat", content: 'Background chat "Audit" (thr_01J00000000000000000000099) finished.', createdAt: "2027-01-01T00:00:02.000Z" }),
+      msg({ id: "msg_01J00000000000000000000012" as MessageId, authorType: "agent", authorId: agt, content: "", toolCalls: [tool("bad1", { status: "failed", error: "boom" })], createdAt: "2027-01-01T00:00:03.000Z" }),
+    ];
+    const rows = timeline({ threadId: thr, messages, hideRoutineTools: true, developerMode: true });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "tools" });
+    if (rows[0]?.kind === "tools") {
+      expect(rows[0].group.calls.map((c) => c.id)).toEqual(["bad1"]);
+    }
+  });
+
+  test("searchSnippet cleans truncated <helm_citations> JSON slices from FTS", () => {
+    const ftsSlice = '…":"The single discrepancy of +$42.18 comes from batch EU-2026-03-B","comment":"Use the March 31 closing ra…';
+    const clean = searchSnippet(ftsSlice, ["EU-2026-03-B"], 140);
+    expect(clean).toContain("EU-2026-03-B");
+    expect(clean).toContain("Use the March 31 closing");
+    expect(clean).not.toContain('":"');
+    expect(clean).not.toContain('"comment"');
+  });
 });

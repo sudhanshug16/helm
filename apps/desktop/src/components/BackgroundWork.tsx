@@ -4,7 +4,8 @@ import { isHandoffActive, isTerminalRunStatus, type Thread, type ThreadId } from
 import { useShallow } from "zustand/react/shallow";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
-import { Transcript, useThreadRead } from "./chat";
+import { Transcript } from "./chat/Transcript";
+import { useThreadRead } from "./chat/shared";
 import { cx, Dot } from "./ui";
 
 /** Active (running or waiting) child handoff threads for `parent`. Done handoffs live chronologically in chat history. */

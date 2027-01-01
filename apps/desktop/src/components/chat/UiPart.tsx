@@ -39,7 +39,7 @@ export function UiPart({ ui, call, compact = false }: {
         <span className="min-w-0 flex-1 truncate text-xs font-semibold text-fg">{ui.title}</span>
         <Pill tone="quiet" className="h-[18px] shrink-0 px-1.5">{kindLabel[ui.kind]}</Pill>
       </header>
-      <div className="min-w-0 text-sm text-fg-2">
+      <div className="min-w-0 overflow-x-auto text-sm text-fg-2 [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
         <Markdown content={ui.fallback} className="markdown-chat" cached />
       </div>
     </section>
