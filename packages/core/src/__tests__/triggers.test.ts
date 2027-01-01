@@ -8,7 +8,7 @@ import {
   SLACK_TRIGGER_ID, type AgentRun, type HelmStreamEvent, type PodId, type RunId, type Trigger, type TriggerId, type When,
 } from "@helm/protocol";
 import { HelmCore, MAX_JOINED_MESSAGES } from "../core";
-import { MIGRATIONS } from "../db/schema";
+import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { dueKey, eventKey } from "../repositories/triggers";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { replicatedSnapshot, syncPair, testClock } from "./helpers";
@@ -551,7 +551,7 @@ describe("S22: data from before triggers", () => {
 
       const core = new HelmCore({ path });
       open.push(core);
-      expect(core.db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(21);
+      expect(core.db.get<{ user_version: number }>("PRAGMA user_version")?.user_version).toBe(LATEST_SCHEMA_VERSION);
       expect(core.getThread("thr_V19")).toMatchObject({ title: "Existing chat", status: "active" });
       expect(core.threads.transcript("thr_V19").map((m) => m.content)).toEqual(["Keep this"]);
       expect(core.runs.get("run_V19")).toMatchObject({ status: "completed", epoch: 1 });

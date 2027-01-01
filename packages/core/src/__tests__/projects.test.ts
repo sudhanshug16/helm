@@ -59,6 +59,9 @@ function downgradeToV1(path: string): void {
     ALTER TABLE memory_facts DROP COLUMN scope_project_id;
     ALTER TABLE memory_episodes DROP COLUMN project_id;
     ALTER TABLE task_messages DROP COLUMN tool_calls_json;
+    ALTER TABLE task_messages DROP COLUMN order_json;
+    ALTER TABLE thread_messages DROP COLUMN order_json;
+    DROP TABLE IF EXISTS chat_uis;
     ALTER TABLE task_messages DROP COLUMN pod_id;
     ALTER TABLE thread_messages DROP COLUMN pod_id;
     DROP TABLE IF EXISTS projects;

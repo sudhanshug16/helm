@@ -1182,6 +1182,28 @@ export const MIGRATIONS: readonly Migration[] = [
       DROP TABLE IF EXISTS event_inbox;
     `,
   },
+  {
+    version: 22,
+    name: "message order and inline chat uis",
+    sql: `
+      ALTER TABLE thread_messages ADD COLUMN order_json TEXT;
+      ALTER TABLE task_messages ADD COLUMN order_json TEXT;
+
+      CREATE TABLE IF NOT EXISTS chat_uis (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        run_id TEXT,
+        tool_call_id TEXT,
+        title TEXT NOT NULL,
+        fallback TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_uis_thread ON chat_uis(thread_id, created_at, id);
+      CREATE INDEX IF NOT EXISTS idx_chat_uis_run ON chat_uis(run_id) WHERE run_id IS NOT NULL;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
