@@ -245,4 +245,21 @@ test("an interrupted reply names what was stopped; a waiting message stands belo
   screen.labelled("Stop and send now")[0]!.press!();
   await waitFor(() => sentOf("runs.cancel").length === 1, "the run to be stopped");
   expect(sentOf("runs.cancel")[0]!.params).toEqual({ runId: going.id });
+  // The pod does not know this run. Its answer has to arrive before the screen closes.
+  await shows("run not found");
+});
+
+test("a reply in two parts, with a question between them, says only under the last part that it was stopped", async () => {
+  const { core } = daemon.daemon;
+  const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
+  const run: AgentRun = { id: newId("run"), agentId: newId("agent"), threadId, podId: newId("pod"), model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, status: "cancelled" };
+  for (const [authorType, content] of [["owner", "download it"], ["agent", "Download started."], ["owner", "how much is left?"], ["agent", "Half of it."]] as const) {
+    await Bun.sleep(2);
+    core.replyToThread(threadId, { content, authorType, authorId: authorType, ...(authorType === "agent" && { runId: run.id }) });
+  }
+  screen = await openScreen(createElement(ThreadConversation, { threadId }));
+  await shows("Half of it.");
+  streamStore.handle({ type: "run.finished", run });
+  await shows("Stopped before it was finished.");
+  expect(screen.text().split("Stopped before it was finished.")).toHaveLength(2);
 });

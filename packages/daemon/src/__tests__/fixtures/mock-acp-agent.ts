@@ -4,10 +4,11 @@
  * Every inbound frame is appended to $MOCK_ACP_LOG. Prompt keywords drive
  * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, SLOWTOOLS (text + tool calls, then
  * waits for cancel), SLOWSTOP (takes a while to stop), SILENT (first turn: no output until cancel), FSWRITE:<abs path>, WORK:<abs path> (a background
- * command that is done once that file exists; THENWRITE keeps writing after it, until cancel);
+ * command that is done once that file exists; THENWRITE keeps writing after it, until cancel), FETCH:<abs path> (the same with
+ * a real command, which writes a line to that file every 0.1 s and is done after 600, or once <abs path>.end exists);
  * anything else streams a greeting with thought/tool/plan/usage updates.
  */
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 type Msg = { jsonrpc: "2.0"; id?: number | string; method?: string; params?: any; result?: any; error?: any };
 
@@ -20,7 +21,7 @@ const send = (m: Msg) => {
   process.stdout.write(`${JSON.stringify(m)}\n`);
 };
 
-const sessions = new Map<string, { turns: number; mcpServers: any[]; cancelled: boolean; onCancel?: () => void; work?: Promise<void>; handOver?: () => void }>();
+const sessions = new Map<string, { turns: number; mcpServers: any[]; cancelled: boolean; onCancel?: () => void; work?: Promise<void>; progress?: () => number; handOver?: () => void }>();
 /** How it takes a message for a running turn: `ext` (OpenCode), `prompt` (Antigravity), else not at all. */
 const STEER = process.argv.find((arg) => arg.startsWith("--steer="))?.split("=")[1];
 const pending = new Map<number, (m: Msg) => void>();
@@ -124,20 +125,32 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
   });
 
   // Antigravity: a prompt during a turn takes that turn over, with its commands.
-  if (STEER === "prompt" && s.work && !text.includes("WORK:")) {
+  if (STEER === "prompt" && s.work && !/(WORK|FETCH):/.test(text)) {
     s.handOver?.();
-    chunk(sid, `answer to: ${text}`);
+    chunk(sid, s.progress ? `It has ${s.progress()} of 600 parts, and goes on.` : `answer to: ${text}`);
     await Promise.race([s.work, waitCancel()]);
     if (!s.cancelled) chunk(sid, "the command is done");
     return done(s.cancelled ? "cancelled" : "end_turn", { usage: { inputTokens: 1, outputTokens: 1 } });
   }
 
-  const work = text.match(/WORK:(\S+)/);
+  const work = text.match(/(WORK|FETCH):(\S+)/);
   if (work) {
+    const file = work[2]!;
+    const fetching = work[1] === "FETCH"
+      ? Bun.spawn(["sh", "-c", 'i=0; while [ $i -lt 600 ] && [ ! -e "$1.end" ]; do i=$((i+1)); echo "part $i of 600" >> "$1"; sleep 0.1; done', "fetch", file])
+      : undefined;
+    const written = () => existsSync(file) ? readFileSync(file, "utf8").trim().split("\n") : [];
+    s.progress = fetching && (() => written().length);
     const call = { sessionUpdate: "tool_call_update", toolCallId: `work-${s.turns}` };
     const settle = (status: string) => update(sid, { ...call, status });
     s.work = (async () => {
-      while (!existsSync(work[1]!) && !s.cancelled) await new Promise((r) => setTimeout(r, 20));
+      let shown = "";
+      while ((fetching ? fetching.exitCode === null : !existsSync(file)) && !s.cancelled) {
+        const line = fetching && written().at(-1);
+        if (line && line !== shown) update(sid, { ...call, content: [{ type: "content", content: { type: "text", text: (shown = line) } }] });
+        await new Promise((r) => setTimeout(r, fetching ? 200 : 20));
+      }
+      fetching?.kill();
       // Like the real ones, it calls what a cancel ended "failed".
       settle(s.cancelled ? "failed" : "completed");
       s.work = undefined;

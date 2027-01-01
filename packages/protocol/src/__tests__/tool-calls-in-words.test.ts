@@ -89,7 +89,7 @@ test("the message that waits is the one its queued run was started for", () => {
   const live = run(10, "running"), next = run(5_003, "queued"), last = run(9_003, "queued");
   const first = message(0), steered = message(3_000), waits = message(5_000), waitsToo = message(9_000);
   const messages = [first, steered, waits, waitsToo];
-  expect(firstWaitingMessage(messages, [live, last, next], live)).toBe(waits.id);
+  for (const any of [messages, [...messages].reverse()]) expect(firstWaitingMessage(any, [live, last, next], live)?.id).toBe(waits.id);
   // Without a run behind the live one, the live one took the messages in.
   expect(firstWaitingMessage(messages, [live, run(20, "completed")], live)).toBeUndefined();
   expect(firstWaitingMessage([first], [live, next], live)).toBeUndefined();

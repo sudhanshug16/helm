@@ -55,7 +55,7 @@ export function selectMessageWaitsFor(threadId: ThreadId) {
     const run = selectLiveRun(threadId)(state);
     const messages = state.messages[threadId] ?? [];
     const first = run && firstWaitingMessage(messages, state.runs, run);
-    if (!first || !messages.slice(messages.findIndex((message) => message.id === first)).some((message) => message.authorType === "owner")) return [];
+    if (!first || !messages.some((message) => message.authorType === "owner" && message.createdAt >= first.createdAt)) return [];
     return Object.values(state.streaming).filter((item) => item.runId === run.id).flatMap((item) => Object.values(item.toolCalls ?? {}).filter(isToolCallGoing));
   };
 }

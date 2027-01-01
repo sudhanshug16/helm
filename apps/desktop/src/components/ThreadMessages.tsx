@@ -1480,7 +1480,7 @@ export function ThreadMessages({
     }));
   }, [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
-  const waitingFrom = useMemo(() => going && firstWaitingMessage(items, allRuns, going), [items, allRuns, going]);
+  const waitingFrom = useMemo(() => going && firstWaitingMessage(items, allRuns, going)?.id, [items, allRuns, going]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 

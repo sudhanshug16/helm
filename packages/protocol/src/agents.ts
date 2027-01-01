@@ -204,16 +204,20 @@ export type AgentRun = z.infer<typeof AgentRun>;
 export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";
 
 /**
- * The first of `messages` (oldest first) that waits for a run queued behind the one that is going, `live`. What `live`
+ * The first of `messages` (in any order) that waits for a run queued behind the one that is going, `live`. What `live`
  * writes stands before it, as its reply will once it is stored (`AgentRuntime.firstLeftFor`).
  */
-export function firstWaitingMessage(
-  messages: readonly Pick<ThreadMessage, "id" | "runId" | "createdAt">[], runs: readonly Pick<AgentRun, "id" | "threadId" | "status">[],
+export function firstWaitingMessage<M extends Pick<ThreadMessage, "id" | "runId" | "createdAt">>(
+  messages: readonly M[], runs: readonly Pick<AgentRun, "id" | "threadId" | "status">[],
   live: Pick<AgentRun, "id" | "threadId">,
-): ThreadMessage["id"] | undefined {
+): M | undefined {
   const queuedAt = Math.min(...runs.filter((run) => run.threadId === live.threadId && run.status === "queued" && run.id !== live.id).map((run) => ulidTime(run.id)));
   if (!Number.isFinite(queuedAt)) return undefined;
   // The message that queued a run was posted right before it.
-  const wake = messages.findLast((message) => message.runId !== live.id && Date.parse(message.createdAt) <= queuedAt);
-  return wake && Date.parse(wake.createdAt) > ulidTime(live.id) ? wake.id : undefined;
+  let wake: M | undefined;
+  for (const message of messages) {
+    if (message.runId === live.id || Date.parse(message.createdAt) > queuedAt) continue;
+    if (!wake || message.createdAt > wake.createdAt || (message.createdAt === wake.createdAt && message.id > wake.id)) wake = message;
+  }
+  return wake && Date.parse(wake.createdAt) > ulidTime(live.id) ? wake : undefined;
 }

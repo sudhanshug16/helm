@@ -14,8 +14,11 @@ const began = ulidTime(threadId) + 1_000;
 const ids = { running: newId("run", began), queued: newId("run", began + 2_000) };
 const run = (status: "running" | "queued") =>
   ({ id: ids[status], threadId, status, ...(status === "running" && { startedAt: new Date(began).toISOString() }) }) as unknown as AgentRun;
+const message = (id: string, authorType: ThreadMessage["authorType"], content: string, at: number) =>
+  ({ id, threadId, authorType, content, toolCalls: [], attachments: [], createdAt: new Date(began + at).toISOString() }) as unknown as ThreadMessage;
+/** The store has new messages first. */
 const sent = (authorType: ThreadMessage["authorType"]) => ({
-  messages: { [threadId]: [{ id: "msg_1", threadId, authorType, content: "how much is left?", toolCalls: [], attachments: [], createdAt: new Date(began + 1_999).toISOString() }] as unknown as ThreadMessage[] },
+  messages: { [threadId]: [message("msg_2", authorType, "how much is left?", 1_999), message("msg_1", "owner", "download it", -1)] },
 });
 const command = (status: ToolCall["status"]): ToolCall =>
   ({ id: "c1", tool: "acp.execute", input: { title: "fetch-model big", input: { CommandLine: "fetch-model big", toolSummary: "Download the big model" } }, status });

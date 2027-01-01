@@ -157,12 +157,16 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const { live: liveStream, activeRun, queuedRun, lastRun } = threadLive;
   const commands = runningCommands(liveStream?.toolCalls ?? []).length > 0;
   const rows = useMemo<Row[]>(() => {
-    const waitingFrom = activeRun && queuedRun && firstWaitingMessage([...messages].reverse(), [queuedRun], activeRun);
+    const waitingFrom = activeRun && queuedRun && firstWaitingMessage(messages, [queuedRun], activeRun)?.id;
     // Newest first: these wait for a later run, so they stand below the reply that goes on.
     const waiting = waitingFrom ? messages.findIndex((message) => message.id === waitingFrom) + 1 : 0;
+    // A reply can be in several parts, with messages between them: the note is under the last.
+    const noted = new Set<string>();
     const list: Row[] = messages.map((message, index) => {
       if (index === 0 && waiting > 0) return { kind: "message", key: message.id, message, note: commands ? "Waits while commands run" : "Waits until Helm is done", waits: true };
-      const note = message.authorType === "agent" ? cutShortText(message.toolCalls, lastRun?.id === message.runId ? lastRun : undefined, messages[index - 1]?.authorType === "owner") : undefined;
+      const ends = message.authorType === "agent" && !(message.runId && noted.has(message.runId));
+      if (message.runId) noted.add(message.runId);
+      const note = ends ? cutShortText(message.toolCalls, lastRun?.id === message.runId ? lastRun : undefined, messages[index - 1]?.authorType === "owner") : undefined;
       return { kind: "message", key: message.id, message, ...(note && { note }) };
     });
     if (liveStream && !messages.some((message) => message.id === liveStream.messageId)) {
