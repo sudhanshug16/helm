@@ -78,6 +78,34 @@ describe("LLM router adapters (native fetch, streaming)", () => {
     expect(sent.messages[2].content[0]).toEqual({ type: "tool_result", tool_use_id: "toolu_1", content: "[]" });
   });
 
+  test("an answer that broke off is not begun again at another provider of the Hub, for its first part is shown already", async () => {
+    for (const [before, asked] of [["", ["one", "two"]], ["Half", ["one"]]] as const) {
+      let slug = "one";
+      const urls: string[] = [];
+      const router = new LlmRouter({
+        secrets: new SecretStore(undefined, {}),
+        hub: {
+          agentMode: () => "hub_first", isHubKey: () => false,
+          llmRoute: () => ({ ready: true, baseUrl: `https://hub.test/p/${slug}`, apiKey: "hk" }),
+          refreshLlm: async (maxAgeMs) => { if (!maxAgeMs) slug = "two"; },
+        },
+        providers: { anthropic: { id: "anthropic", complete: async (req) => {
+          const at = req.config.baseUrl!.split("/").at(-1)!;
+          urls.push(at);
+          if (at === "one") { if (before) req.onTextDelta?.(before); throw new Error("HTTP 403"); }
+          req.onTextDelta?.("All of it");
+          return { content: [{ type: "text", text: "All of it" }], stopReason: "end_turn", model: req.config.model, usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0 } } as any;
+        } } },
+      });
+      const shown: string[] = [];
+      const answer = router.complete({ config: DEFAULT_FLAGSHIP_MODEL, system: "", messages: [], tools: [], onTextDelta: (d) => shown.push(d) });
+      if (before) await expect(answer).rejects.toThrow("HTTP 403");
+      else await answer;
+      expect(urls).toEqual([...asked]);
+      expect(shown).toEqual([before || "All of it"]);
+    }
+  });
+
   test("anthropic: missing credential fails without leaking anything", async () => {
     const router = new LlmRouter({ secrets: new SecretStore(undefined, {}) });
     await expect(router.complete({ config: DEFAULT_FLAGSHIP_MODEL, system: "", messages: [], tools: [] })).rejects.toThrow("missing credential env:ANTHROPIC_API_KEY");

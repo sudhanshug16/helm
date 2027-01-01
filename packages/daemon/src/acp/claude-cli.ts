@@ -362,11 +362,16 @@ function attemptError(a: Attempt): string | undefined {
   return `Claude Code failed: ${res.errors.join("; ") || res.text || res.subtype}`.slice(0, 1000);
 }
 
+/** How the Hub answers when somebody may not use a provider any more, or it is gone. */
+const REFUSED = /\b40[134]\b/;
+
 interface Turn {
   runId: string;
   thread: AcpTurnInput["thread"];
   requester: ToolContext["requester"];
   messageId: MessageId;
+  /** This result says that the login of a process it took over is not good any more, before the turn did anything. */
+  refused?: (res: Result) => boolean;
   text: string;
   assistantText: string;
   streamed: boolean;
@@ -590,7 +595,6 @@ export class ClaudeCliRunner {
     const keyFor = (l: HarnessLaunch) => JSON.stringify([command, cwd, l.login, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
     const passed = this.passedOn.get(input.thread.id);
-    if (passed && !passed.ended && !sameLaunch(passed.login, login)) this.end(passed);
     const goOnIn = passed?.ended ? undefined : passed;
     // It ended between the two runs: say what ended with it, in the chat and to Claude.
     const ended = passed?.ended ? finalizeCancelledToolCalls([...passed.turn.toolCalls.values()].filter(isToolCallGoing)) : [];
@@ -600,8 +604,11 @@ export class ClaudeCliRunner {
     // Else it is for the run after this one.
     if (!over || ended.length) this.passedOn.delete(input.thread.id);
     if (over) return cancelled(ended);
-    // One that goes on keeps the prompt and the login it has: a new process would end its commands.
-    if (!goOnIn && existing && existing.key !== keyFor(login)) this.dropSession(input.thread.id);
+    // One that goes on keeps the prompt and the login it has: a new process would end its commands. If the Hub no longer
+    // lets it use that login, it is refused below and starts over.
+    const oldLogin = !!goOnIn && !sameLaunch(goOnIn.login, login);
+    if (goOnIn) login = goOnIn.login;
+    else if (existing && existing.key !== keyFor(login)) this.dropSession(input.thread.id);
 
     const turn: Turn = {
       runId: input.run.id,
@@ -648,17 +655,27 @@ export class ClaudeCliRunner {
         return run();
       };
       const resumed = this.hasSession(input.thread.id);
+      const before = goOnIn?.turn.toolCalls.size ?? 0;
+      turn.refused = (res) => oldLogin && REFUSED.test(attemptError({ result: res, exit: "", stderr: "", resumeMissing: false }) ?? "") && turn.toolCalls.size === before && turn.messageId === messageId;
       let attempt = await (goOnIn ? this.goOn(goOnIn, turn, input) : run());
       // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
       if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
       const refused = attemptError(attempt);
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
-      if (refused && !turn.cancelled && !turn.toolCalls.size && turn.messageId === messageId) {
+      if (refused && !turn.cancelled && turn.toolCalls.size === before && turn.messageId === messageId) {
         const next = login.via === "hub"
           ? await this.opts.access.afterHubFailure("claude-acp", login)
           : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
         if (next) {
           login = next;
+          if (goOnIn) {
+            this.end(goOnIn);
+            const stopped = [...turn.toolCalls.values()].filter(isToolCallGoing);
+            ended.push(...finalizeCancelledToolCalls([...turn.toolCalls.values()]));
+            turn.toolCalls.clear();
+            turn.tasks.clear();
+            if (stopped.length) input = { ...input, notice: [input.notice, endedNotice(workEnded(finalizeCancelledToolCalls(stopped)))].filter(Boolean).join("\n\n") };
+          }
           if (!turn.cancelled) attempt = await startOver(next.via === "hub" ? "Hub provider changed" : "own Claude login refused");
         } else if (resumed && isForeignHistoryError(refused)) attempt = await startOver("claude session belongs to another login");
       }
@@ -903,6 +920,8 @@ export class ClaudeCliRunner {
       const sum = (key: keyof ClaudeUsage) => (turn.usage?.[key] ?? 0) + (res.usage?.[key] ?? 0);
       turn.usage = { input_tokens: sum("input_tokens"), output_tokens: sum("output_tokens"), cache_creation_input_tokens: sum("cache_creation_input_tokens"), cache_read_input_tokens: sum("cache_read_input_tokens") };
     }
+    // Its commands may run for hours, and each answer until then would be this error.
+    if (turn.refused?.(res)) return live.settle({ result: res, exit: "", stderr: "", resumeMissing: false });
     // The turn fails with it.
     if (res.isError && !turn.background) return turn.endInput?.();
     // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"), already streamed

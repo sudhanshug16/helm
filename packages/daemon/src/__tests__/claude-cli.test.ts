@@ -71,7 +71,11 @@ if (mode === "hang") {
   out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_bg", content: "started" }] } });
   out({ type: "result", subtype: "success", is_error: false, result: "It serves.", total_cost_usd: 0 });
   const more = await nextMessage();
-  if (more && process.env.MOCK_CLAUDE_TOOL) {
+  if (more && process.env.MOCK_CLAUDE_REFUSE_MORE) {
+    out({ ...more, isReplay: true });
+    out({ type: "result", subtype: "success", is_error: true, result: "API Error: 403 This provider is not allowed for your account", total_cost_usd: 0 });
+    await nextMessage();
+  } else if (more && process.env.MOCK_CLAUDE_TOOL) {
     out({ type: "system", subtype: "init", model: opt("--model") ?? "claude-sonnet-5-5" });
     out({ ...more, isReplay: true });
     out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, parent_tool_use_id: null });
@@ -605,42 +609,51 @@ describe("ClaudeCliRunner", () => {
     expect(calls().at(-1)!.stdin).toContain("- serve app\nNone of it is running any more");
   }, 20_000);
 
-  test("when the Hub provider changes after a turn hands off a background process, the next turn ends the old process instead of reusing the withdrawn provider", async () => {
+  /** Two turns on the Hub: the first leaves `serve app` running, and the Hub gives the chat another provider before the second. */
+  const providerChanges = async (env: Record<string, string>) => {
     let provider = "claude-a";
-    const h = harness({ MOCK_CLAUDE_MODE: "background" });
+    const h = harness({ MOCK_CLAUDE_MODE: "background", ...env });
+    const launch = () => ({ via: "hub", login: `hub:https://hub.test/p/${provider}`, key: "hk_1", env: { ...h.env, ANTHROPIC_BASE_URL: `https://hub.test/p/${provider}` }, args: [] });
     (h.runner as any).opts.access = {
-      launch: async () => ({
-        via: "hub",
-        login: `hub:https://hub.test/p/${provider}`,
-        key: "hk_1",
-        env: { ...h.env, ANTHROPIC_BASE_URL: `https://hub.test/p/${provider}`, ANTHROPIC_AUTH_TOKEN: "hk_1" },
-        args: [],
-      }),
+      launch: async () => launch(),
       afterRefusedLogin: async () => undefined,
-      afterHubFailure: async () => undefined,
+      afterHubFailure: async (_harness: unknown, was: { login: string }) => (was.login === launch().login ? undefined : launch()),
       explain: async (_harness: unknown, _login: unknown, error: unknown) => error,
     };
     h.say("serve it");
     const stored: string[] = [];
-    const done = h.runner.runTurn({ ...h.turn(), store: (part) => void stored.push(part.text) });
+    const first = h.runner.runTurn({ ...h.turn(), store: (part) => void stored.push(part.text) });
     await until(() => stored.length, 10_000);
-    const nextTurn = h.turn();
+    h.say("check git status");
+    const second = h.turn();
     h.runner.passOn("thr_1");
-    expect(await done).toMatchObject({ stopReason: "end_turn", text: "", toolCalls: [] });
-    const oldPid = calls()[0]!.pid;
-    process.kill(oldPid, 0);
-
-    // Withdraw claude-a and switch to claude-b before the next turn starts.
+    await first;
     provider = "claude-b";
     h.env.MOCK_CLAUDE_MODE = "normal";
-    h.say("continue on new provider");
-    const res = await h.runner.runTurn(nextTurn);
-    expect(res.stopReason).toBe("end_turn");
-    // Old process was ended, and a fresh process started for the new provider.
-    await until(() => { try { process.kill(oldPid, 0); return false; } catch { return true; } });
+    return { h, second, pid: calls()[0]!.pid };
+  };
+
+  test("another provider of the Hub does not end the commands that a chat left running", async () => {
+    const { h, second, pid } = await providerChanges({ MOCK_CLAUDE_TOOL: "1" });
+    const stored: string[] = [];
+    const done = h.runner.runTurn({ ...second, store: (part) => void stored.push(part.text) });
+    await until(() => stored.length, 10_000);
+    expect(stored).toEqual(["All clean."]);
+    expect(calls()).toHaveLength(1);
+    process.kill(pid, 0);
+    h.runner.cancel(second.run.id);
+    await done;
+  }, 20_000);
+
+  test("when the Hub refuses the provider that such a process has, the turn starts over with the new one and says what ended", async () => {
+    const { h, second, pid } = await providerChanges({ MOCK_CLAUDE_REFUSE_MORE: "1" });
+    const res = await h.runner.runTurn(second);
+    expect(res).toMatchObject({ stopReason: "end_turn", text: "All clean." });
     expect(calls()).toHaveLength(2);
-    expect(calls()[1]!.pid).not.toBe(oldPid);
+    expect(calls()[1]!.env.ANTHROPIC_BASE_URL).toBe("https://hub.test/p/claude-b");
+    expect(calls()[1]!.stdin).toContain("- serve app\nNone of it is running any more");
     expect(res.toolCalls.map((call) => [call.id, call.status])).toEqual([["toolu_bg", "stopped"], ["toolu_1", "succeeded"]]);
+    await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
   }, 20_000);
 
   test("a run that takes a background process over leaves out progress text from before its tool calls", async () => {
