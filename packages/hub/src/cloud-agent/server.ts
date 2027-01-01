@@ -76,6 +76,8 @@ export interface CloudAgentOptions {
   startTimeoutMs?: number;
   /** How often running pods are compared with the current image and settings. */
   reconcileMs?: number;
+  /** A request in which nothing moved for this long counts as hung, and does not hold up a new container. */
+  hungRequestMs?: number;
 }
 
 interface AgentWsData {
@@ -128,6 +130,29 @@ async function ownDir(dir: string): Promise<void> {
     throw new Error(`could not give ${dir} to the pod's user`);
   }
   chownSync(dir, POD_UID, POD_UID); // Last, because it marks the folder as done.
+}
+
+/** Passes a body on, and tells when a part of it went by and when it is over. */
+function watched(body: ReadableStream<Uint8Array>, moved: () => void, ended: () => void): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        moved();
+        if (!done) return controller.enqueue(value);
+        ended();
+        controller.close();
+      } catch (error) {
+        ended();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      ended();
+      return reader.cancel(reason);
+    },
+  });
 }
 
 export interface CloudAgentServer {
@@ -233,14 +258,31 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       headers: { authorization: `Bearer ${rec.ownerToken}` }, signal: AbortSignal.timeout(5000),
     }));
 
+  /** The requests on their way to each pod or back, such as a large upload, and when something last moved in them. */
+  const passing = new Map<string, Set<{ movedAt: number }>>();
+  const isPassing = (userId: string): boolean => {
+    const since = Date.now() - (opts.hungRequestMs ?? 2 * 60_000);
+    return [...(passing.get(userId) ?? [])].some((request) => request.movedAt > since);
+  };
+  const startPassing = (userId: string) => {
+    const request = { movedAt: Date.now() };
+    const open = passing.get(userId) ?? new Set();
+    passing.set(userId, open.add(request));
+    return { moved: () => { request.movedAt = Date.now(); }, ended: () => { open.delete(request); } };
+  };
+
   /**
    * Whether the pod can be replaced without ending any work in it. One that can't be reached has none, but one that is
-   * only slow to answer may have a lot.
+   * only slow to answer may have a lot. No new request reaches it meanwhile, so the short ones are over in a moment.
    */
   const isIdle = async (rec: PodRecord): Promise<boolean> => {
+    for (let waited = 0; isPassing(rec.userId); waited += 50) {
+      if (waited >= 1000) return false;
+      await Bun.sleep(50);
+    }
     try {
       const health = (await (await askHealth(rec)).json()) as { activeRuns?: number; activeJobs?: number };
-      return !health.activeRuns && !health.activeJobs;
+      return !health.activeRuns && !health.activeJobs && !isPassing(rec.userId);
     } catch (err) {
       return (err as Error).name !== "TimeoutError";
     }
@@ -478,20 +520,27 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
     const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
     for (let attempt = 1; ; attempt++) {
+      let request: ReturnType<typeof startPassing> | undefined;
       try {
         await wake(userId);
+        request = startPassing(userId);
+        const { moved, ended } = request;
         const res = await fetchImpl(new Request(targetUrl, {
           method: c.req.method,
           headers,
-          body: hasBody ? c.req.raw.body : undefined,
+          body: hasBody && c.req.raw.body ? watched(c.req.raw.body, moved, () => undefined) : undefined,
           duplex: hasBody ? "half" : undefined,
         } as RequestInit), AS_SENT);
         const outHeaders = new Headers();
         res.headers.forEach((value, key) => {
           if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);
         });
-        return new Response(res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
+        // An event stream stays open for as long as somebody listens, and is no work.
+        const counts = res.body && !res.headers.get("content-type")?.startsWith("text/event-stream");
+        if (!counts) ended();
+        return new Response(counts ? watched(res.body!, moved, ended) : res.body, { status: res.status, statusText: res.statusText, headers: outHeaders });
       } catch (err) {
+        request?.ended();
         // It may have been stopped behind the agent's back: look again. A body can be sent only once.
         const wasUp = awake.delete(userId);
         if (!wasUp || hasBody || attempt > 1) return c.json({ error: `container unreachable: ${errorText(err)}` }, 502);

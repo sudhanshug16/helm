@@ -131,6 +131,63 @@ test("the agent itself moves running pods to a new image, but not while there is
   expect(docker.containers.get(POD)!.running).toBe(false);
 });
 
+test("a pod is not replaced while a file is on its way to it or back, unless nothing moves any more", async () => {
+  const { docker, agent, call } = setup({
+    hungRequestMs: 300,
+    fetch: async (req) => {
+      const { pathname } = new URL(req.url);
+      if (pathname === "/up") return Response.json({ received: (await req.text()).length });
+      if (pathname === "/down") return new Response(file.readable);
+      if (pathname === "/events") return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
+      if (pathname === "/short") await Bun.sleep(100);
+      return Response.json({ activeRuns: 0 });
+    },
+  });
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  const made = () => docker.did("run").filter((name) => name === POD).length;
+  const newImage = () => { docker.images["helm-cloud-pod:latest"] = `sha256:${made() + 1}`; };
+  const send = (method: string, path: string, body?: ReadableStream) =>
+    agent.fetch(new Request(`http://agent/agent/proxy/u1${path}`, { method, headers: { [CLOUD_AGENT_TOKEN_HEADER]: TOKEN }, ...(body && { body, duplex: "half" }) } as RequestInit));
+  let file = new TransformStream<Uint8Array, Uint8Array>();
+  let writer = file.writable.getWriter();
+  const keepWriting = async (until: Promise<unknown>) => {
+    let over = false;
+    void until.then(() => { over = true; });
+    for (; !over; await Bun.sleep(50)) await writer.write(new Uint8Array(10));
+  };
+
+  const upload = send("PUT", "/up", file.readable);
+  newImage();
+  await keepWriting(agent.reconcile());
+  expect(made()).toBe(1);
+  await writer.close();
+  expect((await (await upload).json() as { received: number }).received).toBeGreaterThan(50);
+
+  file = new TransformStream();
+  writer = file.writable.getWriter();
+  const download = (await send("GET", "/down")).body!.pipeTo(new WritableStream());
+  await keepWriting(agent.reconcile());
+  expect(made()).toBe(1);
+  await writer.close();
+  await download;
+  // Somebody who only listens does not hold it up, and a short request is waited for.
+  await send("GET", "/events");
+  const short = send("GET", "/short");
+  await agent.reconcile();
+  expect((await short).status).toBe(200);
+  expect(made()).toBe(2);
+
+  file = new TransformStream();
+  writer = file.writable.getWriter();
+  const hung = Promise.resolve(send("PUT", "/up", file.readable));
+  await writer.write(new Uint8Array(10));
+  newImage();
+  await agent.reconcile();
+  expect(made()).toBe(3);
+  await writer.close();
+  await hung;
+});
+
 test("the images that pods have moved away from are removed, once no container uses them", async () => {
   const { docker, state, agent, call } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);
