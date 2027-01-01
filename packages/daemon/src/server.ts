@@ -1284,8 +1284,8 @@ export class HelmDaemon {
   }
 
   /** `hub.join`: this pod gets its own key, connects, and takes what the company set up. */
-  async hubJoin(link: string): Promise<HubStatus> {
-    const status = await this.hubClient.join(link);
+  async hubJoin(link: string, agreed: readonly string[]): Promise<HubStatus> {
+    const status = await this.hubClient.join(link, agreed);
     if (!status.connected) return status;
     void this.hubSync.announceMesh().catch(() => undefined);
     await this.takeCompanyTemplate();

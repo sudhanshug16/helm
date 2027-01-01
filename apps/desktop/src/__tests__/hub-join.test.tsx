@@ -35,7 +35,7 @@ function fakeApi(answers: Record<string, unknown>) {
   }) as unknown as CallSystemFn;
   return { api: hubAutomationsApi(callSystem), calls };
 }
-const invite = { hubId: "hub_1", leaves: null, hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z", hubUrl: "https://hub.acme.test" };
+const invite = { hubId: "hub_1", leaves: null, hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z", hubUrl: "https://hub.acme.test", commands: [] as { name: string; command: string }[] };
 
 describe("a join link", () => {
   test("is a deep link the app takes, and nothing else on helm://join is", () => {
@@ -73,7 +73,7 @@ describe("a join link", () => {
     expect(container.textContent).toContain("Join Acme at hub.acme.test as Sam (sam@acme.test)?");
     expect(calls).toEqual([["hub.invite", { link: LINK }]]);
     await click(button(container, "Join"));
-    expect(calls.at(-1)).toEqual(["hub.join", { link: LINK }]);
+    expect(calls.at(-1)).toEqual(["hub.join", { link: LINK, agreed: [] }]);
     expect(got).toEqual([joined]);
     expect(useHelmStore.getState().hubJoinLink).toBeUndefined();
   });
@@ -100,6 +100,24 @@ describe("a join link", () => {
     const { api } = fakeApi({ "hub.invite": { ...invite, leaves: { url: "https://old.example", email: "" } } });
     const { container } = await dom.mount(<JoinHubPanel api={api} status={on} onJoined={() => {}} />);
     expect(container.textContent).toContain("This computer leaves old.example. Everything in this Helm goes to sam@acme.test.");
+  });
+
+  test("names the commands the company's template runs here before the person agrees", async () => {
+    const commands = [{ name: "Tracker", command: "npx -y tracker-mcp --root /" }, { name: "Notes", command: "notes-mcp" }];
+    const shown = async (over: Partial<typeof invite>) => {
+      useHelmStore.setState({ hubJoinLink: LINK });
+      const { api, calls } = fakeApi({ "hub.invite": { ...invite, ...over }, "hub.join": status({ connected: true }) });
+      const { container } = await dom.mount(<JoinHubPanel api={api} status={status()} onJoined={() => {}} />);
+      return { container, calls };
+    };
+    const without = await shown({});
+    expect(without.container.textContent).toContain("It can hold tools that run commands on this computer. Right now there are none.");
+    await dom.cleanup();
+    const { container, calls } = await shown({ commands });
+    expect(container.textContent).toContain("Tools in it run these commands on this computer");
+    for (const { name, command } of commands) expect(container.textContent).toContain(`${name} ${command}`);
+    await click(button(container, "Join"));
+    expect(calls.at(-1)).toEqual(["hub.join", { link: LINK, agreed: commands.map(({ command }) => command) }]);
   });
 
   test("of someone else on the same Hub shows why, and no way to join", async () => {

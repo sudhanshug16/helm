@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import {
-  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, parseHubJoinLink, requestHubJoin,
-  type HubAccountKind, type HubJoinLink,
+  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin,
+  type HubAccountKind, type HubInvite, type HubInviteForPod, type HubJoinLink,
 } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
@@ -595,6 +595,20 @@ async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps):
   return configured?.ok ? "synced" : "skipped";
 }
 
+/** What joining does to this computer that a person may not expect. Stops when they don't agree. */
+async function agreeToJoin(invite: HubInvite & Partial<Pick<HubInviteForPod, "leaves">>, yes: boolean, deps: HubCliDeps): Promise<void> {
+  const { leaves, commands, email, hubName } = invite;
+  const warnings = [
+    ...(leaves ? [`This computer leaves ${new URL(leaves.url).host}${leaves.email && `, where you are ${leaves.email}`}. Everything in Helm on this computer goes to ${email}.`] : []),
+    ...(commands.length ? [`The template of ${hubName} sets up tools in Helm that run these commands on this computer:\n${commands.map(({ name, command }) => `  ${name}: ${command}\n`).join("")}`] : []),
+  ].join("\n");
+  if (!warnings) return;
+  if (yes) return void (deps.stdout ?? console.log)(warnings);
+  if (!deps.promptLine && !process.stdin.isTTY) throw new Error(`${warnings} Nothing was changed. Add --yes if you want this.`);
+  const answer = await (deps.promptLine ?? defaultPromptLine)(`${warnings} Go on? (yes/no) `);
+  if (!/^y(es)?$/i.test(answer.trim())) throw new Error("Nothing was changed.");
+}
+
 /**
  * Lets the helmd of this computer join, which checks whose chats it holds and takes what the company set up. False when
  * no helmd answers; the link is not used then.
@@ -603,14 +617,9 @@ async function joinWithLocalDaemon(link: HubJoinLink, yes: boolean, deps: HubCli
   const read = await askLocalDaemon(deps, "hub.invite", { link: link.link }, 45_000);
   if (!read) return false;
   if (!read.ok) throw new Error(read.error?.message ?? "Helm on this computer did not take the link.");
-  const { email, leaves } = HubInviteForPodSchema.parse(read.result);
-  if (leaves && !yes) {
-    const warning = `This computer leaves ${new URL(leaves.url).host}${leaves.email && `, where you are ${leaves.email}`}. Everything in Helm on this computer goes to ${email}.`;
-    if (!deps.promptLine && !process.stdin.isTTY) throw new Error(`${warning} Nothing was changed. Add --yes if you want this.`);
-    const answer = await (deps.promptLine ?? defaultPromptLine)(`${warning} Go on? (yes/no) `);
-    if (!/^y(es)?$/i.test(answer.trim())) throw new Error("Nothing was changed.");
-  }
-  const joined = await askLocalDaemon(deps, "hub.join", { link: link.link }, 120_000);
+  const invite = HubInviteForPodSchema.parse(read.result);
+  await agreeToJoin(invite, yes, deps);
+  const joined = await askLocalDaemon(deps, "hub.join", { link: link.link, agreed: invite.commands.map(({ command }) => command) }, 120_000);
   if (!joined) throw new Error("Helm on this computer did not answer in time. It may have joined: see Settings, Helm Hub.");
   if (!joined.ok) throw new Error(joined.error?.message ?? "Helm on this computer could not join.");
   return true;
@@ -970,6 +979,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
       key = (await readLocalDaemonHubFallback(deps)).apiKey;
       if (!key) return 0;
     } else {
+      await agreeToJoin(await requestHubJoin(invite, HubInviteSchema, { fetch: fetchImpl }), boolFlag(flags, "--yes"), deps);
       key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer" }, fetch: fetchImpl })).apiKey.key;
     }
     rawUrl = invite.hubUrl;

@@ -53,7 +53,7 @@ Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade
 
 ### 1. Invite people
 
-An admin makes an invite link on the Hub dashboard, under **People**, and sends it. The link opens a page with the right download and a button that opens Helm. Helm asks once, connects, and adds what the company's template has: sites, connectors, habits and skills. **Settings → Helm Hub** then shows the company's AI accounts, whether agents on this computer use them, and what is left to do, such as signing in to a connector.
+An admin makes an invite link on the Hub dashboard, under **People**, and sends it. The link opens a page with the right download and a button that opens Helm. Helm asks once, connects, and adds what the company's template has: sites, connectors, habits and skills. If the template has tools that run a command on the computer, Helm names each command before the person agrees. **Settings → Helm Hub** then shows the company's AI accounts, whether agents on this computer use them, and what is left to do, such as signing in to a connector.
 
 - **Phone, or another computer:** in Helm on a computer that has joined, press **Settings → Helm Hub → Your devices → Add a device**. Point the phone's camera at the code, or open the link on the other computer. The phone works through the person's always-on container.
 - **Always-on container:** starts by itself once the Hub has a server for containers (**Cloud Pods** tab). One that an admin removed stays off until someone asks for it: with **Provision Cloud Pod** in Settings or on the dashboard, or by joining with a phone. If its server does not answer, the container stays on the list with an error; the dashboard then asks whether that server is gone for good.
@@ -68,7 +68,7 @@ Install the CLI first ([docs/installation.md](installation.md#cli--daemon-only--
 ```sh
 # With an invite link, from your admin or from another of your devices. Keep the quotes.
 # When helmd runs on this computer, it joins and takes the company's template; otherwise it does both when it starts.
-# Moving to another account asks first (--yes to skip).
+# It asks first when the template runs commands on this computer, or the computer moves to another account (--yes to skip).
 helm hub login 'https://hub.example.com/join#...'
 
 # With a key you made for this device in the Hub dashboard, under Your account
@@ -255,6 +255,7 @@ An admin still has ways to reach more, so give the role only to people you would
 
 - They can reset an account and open the new invite themselves. That signs out all of the person's devices, and the person sees it in their log.
 - What they push to the shared automations runs on everybody's computers. Only admins can push there.
+- The company's template (**Master Template** in the dashboard) can hold tools that are commands. Each computer that joins, or on which somebody presses **Apply / Sync Template**, adds them and runs them with that person's rights. Helm and `helm hub login` name the commands before the person agrees, **Settings → Helm Hub** lists them, and the audit log entry for a saved template has them in full.
 - They choose the providers' addresses, so where prompts go.
 
 Each of these is in the audit log, under the admin's name. The server's own admin key can also add cloud hosts, which get the keys of the containers they run. It belongs to no person, so the log cannot say who used it: keep it for setting up, and give people their own admin accounts.

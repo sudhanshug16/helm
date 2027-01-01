@@ -17,7 +17,7 @@ function fakeHub(container: () => Response) {
     calls.push({ path, method: init.method ?? "GET", auth: new Headers(init.headers).get("authorization"), body: init.body ? JSON.parse(String(init.body)) : undefined });
     if (path === "/api/cloud/pod/ensure") return container();
     if (used || calls.at(-1)?.body === undefined || (calls.at(-1)!.body as { token: string }).token !== TOKEN) return Response.json({ error: "This invite link was already used." }, { status: 410 });
-    if (path === "/api/invites/read") return Response.json({ hubId: "hub_1", hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z" });
+    if (path === "/api/invites/read") return Response.json({ hubId: "hub_1", hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z", commands: [] });
     used = true;
     return Response.json({ hubUrl: "https://hub.acme.test", email: "sam@acme.test", name: "Sam", apiKey: { key: "hk_phone" } });
   }) as unknown as typeof fetch;

@@ -7,9 +7,10 @@ import type {
   DaemonSystemOutput, HubAgentMode, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
+import { templateCommands } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { HubAccountPanel, type HubAccount } from "../components/HubAccountPanel";
-import { companyItems, JoinHubPanel } from "../components/HubJoin";
+import { CommandList, companyItems, JoinHubPanel } from "../components/HubJoin";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
@@ -274,6 +275,7 @@ export function HubTemplatePanel({ api, status, initial, initialApply, connected
   // What is left to do comes first.
   const checklist = [...state ? companyItems({ ...state, status }) : [], ...state?.checklist ?? []].sort((a, b) => Number(a.done) - Number(b.done));
   const done = checklist.filter((item) => item.done).length;
+  const commands = templateCommands(template);
   const outdated = !!template && state?.appliedVersion !== template.version;
 
   return <Panel title="Set up by your company" icon={LayoutTemplate} actions={<>
@@ -304,6 +306,7 @@ export function HubTemplatePanel({ api, status, initial, initialApply, connected
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
               {templateCounts(template).map((count) => <Stat key={count.label} label={count.label}>{formatInt(count.value)}</Stat>)}
             </div>
+            {commands.length > 0 && <div className="flex flex-col gap-1.5 text-xs text-fg-2"><p>Tools in it run these commands on this computer:</p><CommandList commands={commands} /></div>}
             {lastApply && <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-fg-2">
               <Pill tone={lastApply.dryRun ? "info" : "ok"}>{lastApply.dryRun ? "Preview" : `Applied v${lastApply.appliedVersion}`}</Pill>
               <span>{lastApply.dryRun ? "Would add " : ""}{templateApplySummary(lastApply)}</span>

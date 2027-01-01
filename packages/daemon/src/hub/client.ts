@@ -513,9 +513,14 @@ export class HubClient implements HubAgents, HubLlm {
     return { ...invite, hubUrl: link.hubUrl, leaves: account && !sameAccount(account, invite) ? { url: account.url, email: account.email } : null };
   }
 
-  /** Trades a join link for a key of this computer, and connects with it. */
-  async join(raw: string): Promise<HubStatus> {
-    const { hubId, email } = await this.readJoinLink(raw);
+  /**
+   * Trades a join link for a key of this computer, and connects with it. `agreed`: the commands the person was shown that
+   * the company's template runs here. An admin may have added one since, and then the person has to see it first.
+   */
+  async join(raw: string, agreed: readonly string[] = []): Promise<HubStatus> {
+    const { hubId, email, commands } = await this.readJoinLink(raw);
+    const unseen = commands.filter(({ command }) => !agreed.includes(command));
+    if (unseen.length) throw new HelmError("conflict", `Joining also sets up commands on this computer that you have not been shown: ${unseen.map(({ name, command }) => `${name} (${command})`).join(", ")}. Open the link again if you agree.`);
     const link = this.joinLink(raw);
     const deviceName = (this.deps.deviceName?.() || "Helm").slice(0, 80);
     const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName }, fetch: this.fetchImpl }).catch(joinFailed);

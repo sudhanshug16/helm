@@ -1,3 +1,4 @@
+import type { HubTemplateCommand } from "./hub-join";
 import { z } from "zod";
 import { HubWebhookId } from "./ids";
 import { ThreadLinkKind } from "./thread-links";
@@ -683,6 +684,15 @@ export const HubMasterTemplateSchema = z.object({
 }).meta(ui("Master Template", "Everything a new teammate's pod should start with."));
 export type HubMasterTemplate = z.infer<typeof HubMasterTemplateSchema>;
 export type HubMasterTemplateInput = z.input<typeof HubMasterTemplateSchema>;
+
+/** Characters that could hide or reorder a part of a command where it is shown. */
+const visible = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+
+/** The commands a template puts on every computer that takes it, each as one line. */
+export const templateCommands = (template: Pick<HubMasterTemplate, "mcpServers"> | null): HubTemplateCommand[] =>
+  (template?.mcpServers ?? []).filter((server) => server.transport === "stdio" && server.command).map(({ name, command, args = [] }) => ({
+    name: visible(name), command: visible( [command!, ...args].map((part) => /^[\w@%+=:,./~$-]+$/.test(part) ? part : JSON.stringify(part)).join(" ")),
+  }));
 
 let masterTemplateJsonSchema: Record<string, unknown> | undefined;
 

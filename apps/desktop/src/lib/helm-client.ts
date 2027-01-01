@@ -45,7 +45,7 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
     hubTest: (input: Params<"hub.test"> = {}, signal?: AbortSignal) => callSystem("hub.test", input, signal),
     /** Who a join link is for; reading it does not use it up. */
     hubInvite: (link: string, signal?: AbortSignal) => callSystem("hub.invite", { link }, signal),
-    hubJoin: (link: string) => callSystem("hub.join", { link }),
+    hubJoin: (link: string, agreed: string[]) => callSystem("hub.join", { link, agreed }),
     hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
     /** The org's Master Template from Helm Hub plus this pod's live onboarding checklist. */
     hubTemplateGet: (signal?: AbortSignal) => callSystem("hub.template.get", {}, signal),

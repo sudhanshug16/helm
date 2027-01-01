@@ -1,4 +1,4 @@
-import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, type HubInvite, type HubPerson } from "@helm/protocol";
+import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, templateCommands, type HubInvite, type HubPerson } from "@helm/protocol";
 import { Hono } from "hono";
 import { acceptInvite, openInvite } from "../accounts";
 import type { HubEnv } from "../auth";
@@ -6,6 +6,7 @@ import { hubId, parseJsonBody, type HubContext } from "../context";
 import { createDownloads, systemOf } from "../downloads";
 import { JOIN_PAGE_CSP, renderJoinPage } from "../join-page";
 import { publicKey } from "./admin";
+import { readMasterTemplate } from "./template";
 
 /** Shown to someone who joins. */
 const hubName = (ctx: HubContext): string => new URL(ctx.publicUrl).host;
@@ -33,7 +34,7 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("Cache-Control", "no-store");
     const opened = openInvite(ctx, body.data.token);
     if ("error" in opened) return c.json(opened, 410);
-    return c.json({ hubId: hubId(ctx), hubName: hubName(ctx), email: opened.user.email, name: opened.user.name, expiresAt: opened.invite.expiresAt } satisfies HubInvite);
+    return c.json({ hubId: hubId(ctx), hubName: hubName(ctx), email: opened.user.email, name: opened.user.name, expiresAt: opened.invite.expiresAt, commands: templateCommands(readMasterTemplate(ctx)) } satisfies HubInvite);
   });
 
   app.post("/api/invites/accept", async (c) => {

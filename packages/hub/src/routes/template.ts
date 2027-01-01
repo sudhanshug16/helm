@@ -1,4 +1,4 @@
-import { HubMasterTemplateSchema, type HubMasterTemplate, type HubMasterTemplateInput } from "@helm/protocol";
+import { HubMasterTemplateSchema, templateCommands, type HubMasterTemplate, type HubMasterTemplateInput } from "@helm/protocol";
 import { Hono } from "hono";
 import type { HubEnv } from "../auth";
 import { parseJsonBody, type HubContext } from "../context";
@@ -85,7 +85,8 @@ export function templateRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const template = { ...body.data, updatedAt: nowIso() };
     ctx.store.setSetting(MASTER_TEMPLATE_SETTING_KEY, template);
-    ctx.auth.audit(c, "Saved the Master Template", { detail: template.version });
+    const commands = templateCommands(template).map(({ name, command }) => `${name}: ${command}`);
+    ctx.auth.audit(c, "Saved the Master Template", { detail: commands.length ? `${template.version}, runs on people's computers: ${commands.join("; ")}` : template.version });
     return c.json({ template });
   });
 

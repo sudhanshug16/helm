@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { LogIn } from "lucide-react";
-import type { DaemonSystemOutput, HubAgentMode, HubMasterTemplate, HubStatus, HubTemplateChecklistItem } from "@helm/protocol";
+import type { DaemonSystemOutput, HubAgentMode, HubMasterTemplate, HubStatus, HubTemplateChecklistItem, HubTemplateCommand } from "@helm/protocol";
 import { encode } from "uqr";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -41,7 +41,7 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
     if (!invite) return;
     setError("");
     try {
-      const next = await api.hubJoin(link);
+      const next = await api.hubJoin(link, invite.commands.map(({ command }) => command));
       cancel();
       notify(next.connected ? `Joined ${invite.hubName}` : `Joined ${invite.hubName}, but it does not answer yet`);
       onJoined(next);
@@ -58,6 +58,9 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
       {invite ? <>
         <p className="text-sm text-fg">Join <span className="font-semibold">{invite.hubName}</span> at <span className="font-mono">{hostOf(invite.hubUrl)}</span> as {invite.name || invite.email}{invite.name && <span className="text-fg-3"> ({invite.email})</span>}?</p>
         <p className="text-xs text-fg-2">Helm keeps your chats, tasks, files and secrets in sync through this Hub. Join only if you know this address.</p>
+        {invite.commands.length
+          ? <div className="flex flex-col gap-1.5 text-xs text-warn"><p>Joining adds what your company set up, its template. Tools in it run these commands on this computer, with your rights:</p><CommandList commands={invite.commands} /></div>
+          : <p className="text-xs text-fg-2">Joining adds what your company set up, its template. It can hold tools that run commands on this computer. Right now there are none.</p>}
         {leaves && <p className="text-xs text-warn">This computer leaves {hostOf(leaves.url)}{leaves.email && `, where you are ${leaves.email}`}. Everything in this Helm goes to {invite.email}.</p>}
         <div className="flex gap-2">
           <button type="button" className="btn btn-primary" disabled={joining.busy} onClick={() => void joining.run(join)}>{joining.busy && <Spinner size={12} className="text-primary-ink" />} Join</button>
@@ -73,6 +76,13 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
       {error && <p role="alert" className="text-xs text-bad">{error}</p>}
     </div>
   </Panel>;
+}
+
+/** The commands a company's template runs on this computer, in full: an admin of the Hub chose them. */
+export function CommandList({ commands }: { commands: HubTemplateCommand[] }) {
+  return <ul className="flex flex-col gap-1">
+    {commands.map(({ name, command }, i) => <li key={i} className="min-w-0"><span className="font-medium text-fg">{name}</span> <code className="font-mono break-all whitespace-pre-wrap text-fg selectable">{command}</code></li>)}
+  </ul>;
 }
 
 /** Black on white with a margin in every theme: cameras need both. */

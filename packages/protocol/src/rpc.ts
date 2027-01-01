@@ -685,9 +685,9 @@ export const DaemonSystemMethods = {
     "Read who a Helm Hub join link is for. Does not use the link up.",
   ),
   "hub.join": method(
-    z.object({ link: z.string().trim().min(1).max(2_048) }),
+    z.object({ link: z.string().trim().min(1).max(2_048), agreed: z.array(z.string()).default([]) }),
     HubStatusSchema,
-    "Join a Helm Hub with a join link: trade it for this pod's own key, which stays in its secret store, connect, and add what the company's template has.",
+    "Join a Helm Hub with a join link (`agreed`: the commands from `hub.invite` that the person saw; with another one in the template by now, nothing happens): trade it for this pod's own key, which stays in its secret store, connect, and add what the company's template has.",
   ),
   "hub.template.get": method(
     Empty,

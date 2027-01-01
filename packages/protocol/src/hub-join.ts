@@ -7,6 +7,10 @@ import { z } from "zod";
  */
 
 /** What `POST /api/invites/read` says about a link. Reading does not use it up. */
+/** A tool of the company's template that runs as a program on each computer that takes the template. */
+export const HubTemplateCommandSchema = z.object({ name: z.string(), command: z.string() });
+export type HubTemplateCommand = z.infer<typeof HubTemplateCommandSchema>;
+
 export const HubInviteSchema = z.object({
   /** Which Hub this is, whatever address the link has. The same as `HubIdentity.hubId`. */
   hubId: z.string().min(1),
@@ -14,6 +18,8 @@ export const HubInviteSchema = z.object({
   name: z.string(),
   email: z.string(),
   expiresAt: z.string(),
+  /** What joining sets up to run on the computer, for the person to see before they agree. */
+  commands: z.array(HubTemplateCommandSchema),
 });
 export type HubInvite = z.infer<typeof HubInviteSchema>;
 
