@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  formatToolCall, lastOutputLine, nonZeroExit, previewToolCall, runningCallsText, toolCallText, toolExitCode, toolRowBudget, waitingMessages,
-  type AgentRun, type ThreadId, type ToolCall,
+  cutShortNotes, formatToolCall, lastOutputLine, messageWaitsFor, nonZeroExit, previewToolCall, RUN_INTERRUPTED_SUMMARY, runningCallsText, toolCallText, toolExitCode, toolRowBudget, waitingMessages,
+  type AgentRun, type MessageId, type RunId, type ThreadId, type ThreadMessage, type ToolCall,
 } from "../index";
 
 const SCRIPT = `/Users/sam/Code/search/venv/bin/python3 -c 'import sys; sys.path.insert(0, "/Users/sam/Code/search/scripts"); import embed; print(embed.install())'`;
@@ -73,10 +73,14 @@ describe("what a run does now", () => {
     expect(runningCallsText([exited(0)])).toBeUndefined();
   });
 
-  test("the newest line a command wrote", () => {
+  test("the newest line a command wrote, skipping Claude's background receipt", () => {
     expect(lastOutputLine({ output: "Fetching\r 10%\r\u001b[32m 20%\u001b[0m\r\n" })).toBe("20%");
     expect(lastOutputLine({ output: { output: "a\nb\n", exitCode: null } })).toBe("b");
     expect(lastOutputLine({})).toBeUndefined();
+    expect(lastOutputLine({ output: "Command running in background with ID: b1.", background: true })).toBeUndefined();
+    expect(lastOutputLine({ output: "Command running in background with ID: b1. Output is being written to: /tmp/b1.output" })).toBeUndefined();
+    expect(lastOutputLine({ output: "Command running in background with ID: b1.", background: false })).toBeUndefined();
+    expect(lastOutputLine({ output: "started", background: true })).toBeUndefined();
   });
 });
 
@@ -86,4 +90,38 @@ test("the messages that wait are those its thread's queued runs were given", () 
   // msg_3 came after msg_2, but the run that goes on took it up.
   expect([...waitingMessages(runs, "thr_x")]).toEqual(["msg_2", "msg_4", "msg_5"]);
   expect(waitingMessages([{ threadId: "thr_x" as ThreadId, status: "queued" }], "thr_x").size).toBe(0);
+});
+
+test("messageWaitsFor picks running non-background calls only while an owner message waits", () => {
+  const queued = { threadId: "thr_x" as ThreadId, status: "queued" as const, waiting: ["msg_2" as MessageId] };
+  const owner = [{ id: "msg_2" as MessageId, authorType: "owner" as const }];
+  const system = [{ id: "msg_2" as MessageId, authorType: "system" as const }];
+  const going = command("fetch-model big", { status: "running" }, "Download model");
+  const bg = { ...going, id: "c2", background: true };
+  const done = command("ls", { id: "c3", status: "succeeded" });
+  expect(messageWaitsFor([queued], "thr_x", owner, [going, bg, done])).toEqual([going]);
+  expect(messageWaitsFor([queued], "thr_x", owner, [bg, done])).toEqual([]);
+  expect(messageWaitsFor([queued], "thr_x", system, [going])).toEqual([]);
+  expect(messageWaitsFor([], "thr_x", owner, [going])).toEqual([]);
+});
+
+test("cutShortNotes marks interrupted and stopped turns on their last part, using each turn's own run", () => {
+  const msg = (id: string, authorType: ThreadMessage["authorType"], runId?: string, toolCalls: ToolCall[] = []) =>
+    ({ id: id as MessageId, authorType, ...(runId && { runId: runId as RunId }), toolCalls });
+  const stopped = (id: string, label: string) => command(id, { id, status: "stopped" }, label);
+  const messages = [
+    msg("m1", "owner"),
+    msg("m2", "agent", "r1", [stopped("c1", "Download model")]),
+    msg("m3", "owner"),
+    msg("m4", "agent", "r1", [stopped("c2", "Install runtime")]),
+    msg("m5", "owner"),
+    msg("m6", "agent", "r2"),
+  ];
+  const runs = [
+    { id: "r1" as RunId, status: "cancelled" as const, summary: RUN_INTERRUPTED_SUMMARY },
+    { id: "r2" as RunId, status: "completed" as const },
+  ];
+  expect([...cutShortNotes(messages, runs)]).toEqual([
+    ["m4", "Interrupted by your next message. Stopped with it: Download model, Install runtime."],
+  ]);
 });

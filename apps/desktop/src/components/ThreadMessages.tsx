@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import {
-  cutShortText, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
+  cutShortNotes, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
   type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -1468,17 +1468,7 @@ export function ThreadMessages({
     return new Map([...byRun.values()].flatMap((entry) => entry.last ? [[entry.last, entry.tools] as const] : []));
   }, [items]);
   /** What to say under turns that were cut short, by the id of their last message. */
-  const cutShort = useMemo(() => {
-    const byRun = new Map<string, { at: number; calls: ToolCall[] }>();
-    items.forEach((message, at) => {
-      if (!message.runId || message.authorType !== "agent") return;
-      byRun.set(message.runId, { at, calls: [...byRun.get(message.runId)?.calls ?? [], ...message.toolCalls] });
-    });
-    return new Map([...byRun].flatMap(([runId, { at, calls }]) => {
-      const text = cutShortText(calls, allRuns.find((run) => run.id === runId), items[at + 1]?.authorType === "owner");
-      return text ? [[items[at]!.id as string, text] as const] : [];
-    }));
-  }, [items, allRuns]);
+  const cutShort = useMemo(() => cutShortNotes(items, allRuns), [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
   const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.

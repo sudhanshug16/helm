@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { isTerminalRunStatus, isToolCallGoing, runningCallsText, runningCommands, toolCallName, toolCallText, waitingMessages, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
+import { isTerminalRunStatus, messageWaitsFor, runningCallsText, runningCommands, toolCallName, toolCallText, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
@@ -53,10 +53,11 @@ export function useRunNow(run: AgentRun | undefined): { text: string; since?: st
 export function selectMessageWaitsFor(threadId: ThreadId) {
   return (state: HelmState): ToolCall[] => {
     const run = selectLiveRun(threadId)(state);
-    const waiting = waitingMessages(state.runs, threadId);
-    if (!run || !waiting.size || !(state.messages[threadId] ?? []).some((message) => message.authorType === "owner" && waiting.has(message.id))) return [];
-    return Object.values(state.streaming).filter((item) => item.runId === run.id)
-      .flatMap((item) => Object.values(item.toolCalls ?? {}).filter((call) => isToolCallGoing(call) && !call.background));
+    if (!run) return [];
+    const calls = Object.values(state.streaming)
+      .filter((item) => item.runId === run.id)
+      .flatMap((item) => Object.values(item.toolCalls ?? {}));
+    return messageWaitsFor(state.runs, threadId, state.messages[threadId] ?? [], calls);
   };
 }
 
