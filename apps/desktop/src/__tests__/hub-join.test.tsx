@@ -146,6 +146,19 @@ test("another device gets a QR code with a link, which leaves when the link ends
   expect(container.querySelector('svg[aria-label="QR code"]')).toBeNull();
 });
 
+test("signing out a device says what stops with it while its key is in use", async () => {
+  const device = (id: string, lastUsedAt: string | null, kind: "device" | "cloud" = "device") => ({ id, label: id, kind, current: false, prefix: "hk_", createdAt: "2026-01-01T00:00:00.000Z", lastUsedAt });
+  const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const devices = [device("old-key", ago(1)), device("lost-laptop", ago(30)), device("never", null), device("container", ago(0), "cloud")];
+  const { container } = await dom.mount(<HubAccountPanel api={fakeApi({}).api} initial={{ devices, log: [] }} />);
+  const warned: string[] = [];
+  for (const { id } of devices) {
+    await click(container.querySelector(`button[aria-label="Sign out ${id}"]`)!);
+    if (container.querySelector('[role="alert"]')?.textContent?.includes("still in use. All that has it stops, also Claude Code, Codex and helm hub in a terminal")) warned.push(id);
+  }
+  expect(warned).toEqual(["old-key"]);
+});
+
 describe("what the company set up", () => {
   const template = HubMasterTemplateSchema.parse({
     habits: [{ id: "a", text: "One" }, { id: "b", text: "Two" }], memory: { workingBlocks: [{ id: "g", title: "guide:release", content: "x" }, { id: "n", title: "Glossary", content: "x" }] },

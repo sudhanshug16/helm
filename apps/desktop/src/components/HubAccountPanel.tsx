@@ -9,6 +9,9 @@ import { Panel, Pill, Spinner, useAction, useCopy } from "./ui";
 
 export type HubAccount = DaemonSystemOutput<"hub.account">;
 
+/** Something had this key within the last week. */
+const inUse = (device: HubAccount["devices"][number]): boolean => device.kind !== "cloud" && !!device.lastUsedAt && Date.now() - Date.parse(device.lastUsedAt) < 7 * 86_400_000;
+
 /** Settings → Helm Hub: the person's devices, a link for another one, and what was done to their account. */
 export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; initial?: HubAccount }) {
   const [account, setAccount] = useState<HubAccount | undefined>(initial);
@@ -55,7 +58,7 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
       {error && <p role="alert" className="text-xs text-bad selectable">{error}</p>}
       {!account && !error && <div className="grid h-12 place-items-center"><Spinner /></div>}
       {account && <ul className="flex flex-col rounded-lg border border-line">
-        {account.devices.map((device) => <li key={device.id} className="flex items-center gap-3 border-b border-line px-3 py-2 last:border-0">
+        {account.devices.map((device) => <li key={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-2 last:border-0">
           <div className="min-w-0 flex-1">
             <p className="flex min-w-0 items-center gap-1.5 text-sm text-fg"><span className="truncate">{device.label || "Unnamed"}</span>
               {device.current && <Pill tone="ok">This one</Pill>}{device.kind === "cloud" && <Pill>Cloud container</Pill>}</p>
@@ -66,6 +69,7 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
                 onClick={() => void signingOut.run(async () => { await api.hubSignOutDevice(device.id); setConfirming(undefined); await load(); })}>
                 {signingOut.busy && <Spinner size={12} />} Sign out for good</button>
             : <button type="button" className="btn h-7 px-2.5 text-xs" aria-label={`Sign out ${device.label}`} onClick={() => setConfirming(device.id)}>Sign out</button>}
+          {confirming === device.id && inUse(device) && <p role="alert" className="basis-full text-xs text-warn">This key is still in use. All that has it stops, also Claude Code, Codex and <span className="font-mono">helm hub</span> in a terminal. To keep a computer that uses it, add that computer with a link of its own first.</p>}
         </li>)}
       </ul>}
       {!!account?.log.length && <details>

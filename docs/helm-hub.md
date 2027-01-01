@@ -162,6 +162,8 @@ Pass `--provider <slug>` if you have multiple providers of the same type (e.g., 
 | **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
 | **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<your-hub-api-key>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your Hub API key) and any OpenAI SDK. |
 
+When this computer joins the Hub again with a new link, the files above and `~/.helm/hub-cli.json` get its new key, where Helm wrote the old one. Nothing else in them changes.
+
 Helm itself never takes a Hub key from `OPENAI_API_KEY` or `GEMINI_API_KEY` for a key of the vendor, so it is not sent to OpenAI or Google.
 
 #### Clean rollback (`helm hub unsetup`)

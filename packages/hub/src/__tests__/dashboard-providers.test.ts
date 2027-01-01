@@ -742,6 +742,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     const listeners: Record<string, ((ev: unknown) => void)[]> = {};
     const storage = new Map<string, string>([["helm-hub-key", hub.adminKey]]);
     const location = { origin: "https://hub.test", hash: "#providers" };
+    const asked: string[] = [];
 
     const win: Record<string, unknown> = {
       location,
@@ -755,7 +756,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
         (listeners[type] ??= []).push(fn);
       },
       history: { replaceState: (_s: unknown, _t: string, nextHash: string) => { location.hash = nextHash; } },
-      confirm: () => true,
+      confirm: (text: string) => { asked.push(text); return !text.startsWith("Sign out"); },
       fetch: async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
         const headers = new Headers(init?.headers);
         const res = await hub.app.request(path, { method: init?.method ?? "GET", headers, body: init?.body });
@@ -876,6 +877,12 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     expect((await call(hub, "GET", "/api/me", { key })).status).toBe(200);
     await click({ act: "refresh" });
     expect(viewEl.innerHTML).toContain("New&#39;s laptop");
+    // Signing out a device whose key is in use says what stops with it.
+    const signOut = /data-act="revoke"[^>]*data-used="([^"]+)"/.exec(viewEl.innerHTML);
+    expect(signOut).not.toBeNull();
+    for (const used of [signOut![1]!, ""]) await click({ act: "revoke", key: "k", name: "New's laptop", keyScope: "admin", ...(used ? { used } : {}) });
+    expect(asked.map((text) => text.includes("This key is still in use"))).toEqual([true, false]);
+    expect(asked[0]).toContain("Claude Code, Codex and helm hub in a terminal");
     // One table for who it is and who is active.
     expect(viewEl.innerHTML).toContain("People");
     expect(viewEl.innerHTML).toMatch(/Joined <span[^>]*>/);

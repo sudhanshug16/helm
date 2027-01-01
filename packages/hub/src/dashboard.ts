@@ -333,7 +333,7 @@ const SCRIPT = `
       '<span class="muted">' + (k.lastUsedAt ? "used " + ago(k.lastUsedAt) : "never used") + "</span>" +
       '<span class="usr-key-actions">' +
         (scope === "me" && k.kind !== "cloud" ? '<button type="button" class="btn small ghost" data-act="key-rename-open" data-key="' + esc(k.id) + '">Rename</button>' : "") +
-        '<button type="button" class="btn small danger ghost" data-act="revoke" data-key="' + esc(k.id) + '" data-name="' + esc(k.label) + '" data-key-scope="' + esc(scope) + '">Sign out</button>' +
+        '<button type="button" class="btn small danger ghost" data-act="revoke" data-key="' + esc(k.id) + '" data-name="' + esc(k.label) + '" data-key-scope="' + esc(scope) + '"' + (k.kind !== "cloud" && k.lastUsedAt && Date.now() - Date.parse(k.lastUsedAt) < 7 * 86400000 ? ' data-used="' + esc(ago(k.lastUsedAt)) + '"' : "") + '>Sign out</button>' +
       "</span></div>";
   }
 
@@ -1910,7 +1910,8 @@ const SCRIPT = `
       if (act === "issue-status") { await api("PATCH", "/api/issues/" + encodeURIComponent(el.dataset.issue), { status: el.dataset.status }); toast("Issue " + el.dataset.status); return render(); }
       if (act === "revoke") {
         var own = el.dataset.keyScope === "me";
-        if (!confirm("Sign out " + (el.dataset.name || "this device") + "? Its key stops now and for good. If you have a cloud container, it starts anew with another key, and agents that run in it stop.")) return;
+        if (!confirm("Sign out " + (el.dataset.name || "this device") + "? Its key stops now and for good." +
+          (el.dataset.used ? "\\n\\nThis key is still in use (used " + el.dataset.used + "). All that has it stops, also Claude Code, Codex and helm hub in a terminal. To keep a computer that uses it, add that computer with a link of its own first.\\n\\n" : " ") + "If you have a cloud container, it starts anew with another key, and agents that run in it stop.")) return;
         await api("DELETE", (own ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(el.dataset.key));
         toast("Signed out");
         return render();

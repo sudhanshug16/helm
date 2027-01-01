@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
@@ -153,8 +153,11 @@ export function cliToolsStatePath(opts: ToolConfigOptions = {}): string {
   return join(dataDir, "cli-tools-state.json");
 }
 
-function writeAtomic(file: string, content: string, mode?: number): void {
-  mkdirSync(dirname(file), { recursive: true });
+/** Keeps what the file had: its mode, unless `mode` says another, and the link that a shell profile often is. */
+function writeAtomic(path: string, content: string, mode?: number): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const file = existsSync(path) ? realpathSync(path) : path;
+  mode ??= existsSync(file) ? statSync(file).mode & 0o777 : undefined;
   const tmp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
   try {
     writeFileSync(tmp, content, mode !== undefined ? { mode } : undefined);
@@ -1171,6 +1174,50 @@ export function unsetupTool(tool: CodingTool, input: ToolUnsetupInput = {}): Too
     case "openai":
       return unsetupOpenAi(input);
   }
+}
+
+/** The text of a tool's file with `newKey` where Helm wrote one of `oldKeys` next to the Hub's address. Nothing else in it changes. */
+function withNewKey(tool: CodingTool, text: string, providerUrl: string, oldKeys: readonly string[], newKey: string): string {
+  if (tool === "claude") {
+    const { env } = JSON.parse(text) as { env?: Record<string, unknown> };
+    const old = oldKeys.find((key) => key === env?.ANTHROPIC_AUTH_TOKEN);
+    if (!old || env?.ANTHROPIC_BASE_URL !== providerUrl) return text;
+    return text.replace(new RegExp(`("ANTHROPIC_AUTH_TOKEN"\\s*:\\s*)${escapeRegExp(JSON.stringify(old))}`), (_, name: string) => name + JSON.stringify(newKey));
+  }
+  const [start, end] = tool === "openai" ? [HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END] : [HELM_BLOCK_START, HELM_BLOCK_END];
+  const quote = tool === "codex" ? tomlQuote : shellDoubleQuote;
+  return text.replace(new RegExp(`^${escapeRegExp(start)}\\r?\\n[\\s\\S]*?^${escapeRegExp(end)}`, "m"), (block) =>
+    block.includes(quote(providerUrl)) ? oldKeys.reduce((changed, old) => changed.replaceAll(quote(old), () => quote(newKey)), block) : block);
+}
+
+/**
+ * For a computer that got a new key from its Hub: puts it in the files that `helm hub setup` wrote an old one to. Left
+ * alone: a tool that was not set up by it, points somewhere else by now, or has another key. Returns the changed files.
+ */
+export function replaceToolKeys(
+  { hubUrl, oldKeys, newKey, failed, ...opts }: ToolConfigOptions & { hubUrl: string; oldKeys: readonly string[]; newKey: string; failed: (file: string, error: Error) => void },
+): string[] {
+  const home = resolveHomeDir(opts);
+  const { claude, codex, antigravity, openai } = loadCliToolsState(opts).tools;
+  const changed: string[] = [];
+  for (const [tool, providerUrl, path] of [
+    ["claude", claude?.providerUrl, join(home, ".claude", "settings.json")],
+    ["codex", codex?.providerUrl, join(home, ".codex", "config.toml")],
+    ["antigravity", antigravity?.providerUrl, antigravity?.shellProfile],
+    ["openai", openai?.providerUrl, openai?.shellProfile],
+  ] as const) {
+    if (!path || !providerUrl?.startsWith(`${normalizeHubUrl(hubUrl)}/p/`) || !existsSync(path)) continue;
+    try {
+      const text = readFileSync(path, "utf8");
+      const next = withNewKey(tool, text, providerUrl, oldKeys, newKey);
+      if (next === text) continue;
+      writeAtomic(path, next);
+      if (!changed.includes(path)) changed.push(path);
+    } catch (error) {
+      failed(path, error as Error);
+    }
+  }
+  return changed;
 }
 
 /**

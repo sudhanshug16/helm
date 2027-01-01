@@ -91,6 +91,8 @@ export interface HubClientDeps {
   secrets: { resolveRef(ref: string | undefined): string | undefined; set(name: string, value: string): void };
   /** What this computer is called in the person's list of devices. */
   deviceName?: () => string;
+  /** This computer joined and has a new key. `before`: the one it had. Finishes before the join does. */
+  onNewKey?: (joined: { hubUrl: string; hubId: string; email: string; key: string }, before: string | undefined) => Promise<void>;
   /** The Hub refused this computer's key, and said why. Called once per reason. */
   onSignedOut?: (message: string) => void;
   fetch?: typeof fetch;
@@ -489,9 +491,12 @@ export class HubClient implements HubAgents, HubLlm {
     const link = this.joinLink(raw);
     const deviceName = (this.deps.deviceName?.() || "Helm").slice(0, 80);
     const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName }, fetch: this.fetchImpl }).catch(joinFailed);
+    const before = this.apiKey();
     this.deps.secrets.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), apiKey.key);
     // Now, not at the first connection: a Hub that does not answer at once has this computer all the same.
     this.saveAccount({ hubId, url: link.hubUrl, email });
+    // A container goes on with the key it was started with.
+    if (!this.envConnection) await this.deps.onNewKey?.({ hubUrl: link.hubUrl, hubId, email, key: apiKey.key }, before);
     // The address the person saw and agreed to, which just answered, not the one the reply names.
     return this.configure({ url: link.hubUrl, apiKeyRef: DEFAULT_HUB_API_KEY_REF, enabled: true });
   }

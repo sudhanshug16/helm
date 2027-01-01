@@ -1,6 +1,6 @@
 /** Joining a Hub with a link: a real Hub, and real daemons. */
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HubMasterTemplateInput } from "@helm/protocol";
@@ -42,10 +42,10 @@ async function startHub() {
   return { hub, url, link: await inviteFor("Sam"), inviteFor, accepted: () => hub.store.listKeys().length };
 }
 /** `dataDir`: keeps its files there, as the installed helmd does. */
-async function computer(fetch?: typeof globalThis.fetch, dataDir?: string): Promise<TestDaemon> {
+async function computer(fetch?: typeof globalThis.fetch, dataDir?: string, home?: string): Promise<TestDaemon> {
   const files = mkdtempSync(join(tmpdir(), "helm-join-files-"));
   cleanups.push(() => rmSync(files, { recursive: true, force: true }));
-  const daemon = await startDaemon({ env: { HELM_CLOUD_WORKSPACE_DIR: files }, ...(fetch ? { fetch } : {}), ...(dataDir ? { config: { dataDir, dbPath: join(dataDir, "helm.db") } } : {}) });
+  const daemon = await startDaemon({ env: { HELM_CLOUD_WORKSPACE_DIR: files, ...(home ? { HOME: home, PATH: "" } : {}) }, ...(fetch ? { fetch } : {}), ...(dataDir ? { config: { dataDir, dbPath: join(dataDir, "helm.db") } } : {}) });
   const { stop } = daemon;
   let stopped: Promise<void> | undefined;
   daemon.stop = () => (stopped ??= stop());
@@ -309,5 +309,86 @@ describe("joining a Hub with a link", () => {
     await again.stop();
     expect(await cli.login([await inviteFor("Sam")])).toBe(0);
     expect((await (await computer(undefined, cli.dataDir)).rpc("hub.status")).configured).toBe(true);
+  }, 30_000);
+
+  /** A home folder from before: `helm hub login` and `helm hub setup` ran there with an old key, and the person wrote more into the same files. */
+  async function oldHome(hub: Awaited<ReturnType<typeof startHub>>, link: string) {
+    if (!hub.hub.store.listProviders().length) for (const [slug, type] of [["claude", "claude"], ["codex", "codex"], ["agy", "antigravity"], ["router", "openai_compatible"]] as const) hub.hub.store.createProvider({ slug, name: slug, type });
+    const home = mkdtempSync(join(tmpdir(), "helm-old-home-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const at = (path: string) => join(home, path);
+    for (const dir of [".claude", ".codex", "dotfiles"]) mkdirSync(at(dir));
+    writeFileSync(at("dotfiles/zshrc"), "export EDITOR=vim\n");
+    symlinkSync(at("dotfiles/zshrc"), at(".zshrc"));
+    writeFileSync(at(".codex/config.toml"), 'model = "gpt-6.3-astra"\n\n[projects."/work"]\ntrust_level = "trusted"\n');
+    const lines: string[] = [];
+    const deps = { homeDir: home, dataDir: at(".helm"), env: { SHELL: "/bin/zsh", PATH: "" }, daemonUrl: null, stdout: (line: string) => { lines.push(line); }, stderr: (line: string) => { lines.push(line); } };
+    const cli = (...args: string[]) => runHubCli(args, deps);
+    expect(await cli("login", link)).toBe(0);
+    for (const tool of ["claude", "codex", "antigravity", "openai"]) expect(await cli("setup", tool)).toBe(0);
+    // Written by the person afterwards, one of them with the old key in it.
+    const key = (JSON.parse(readFileSync(at(".helm/hub-cli.json"), "utf8")) as { apiKey: string }).apiKey;
+    writeFileSync(at(".claude/settings.json"), readFileSync(at(".claude/settings.json"), "utf8").replace('"env": {', '"model":   "opus",\n  "env": {'));
+    writeFileSync(at(".zshrc"), `${readFileSync(at(".zshrc"), "utf8")}export MY_TOOL_KEY="${key}"\n`);
+    chmodSync(at("dotfiles/zshrc"), 0o640);
+    const files = [".claude/settings.json", ".codex/config.toml", ".zshrc"];
+    return { home, key, cli, text: () => lines.join("\n"), read: () => files.map((file) => readFileSync(at(file), "utf8")), saved: () => JSON.parse(readFileSync(at(".helm/hub-cli.json"), "utf8")) as { apiKey: string; account: { email: string } } };
+  }
+
+  for (const how of ["Helm", "helm hub login"]) test(`${how} that joins puts its new key where the command line wrote the old one, and nowhere else`, async () => {
+    const hub = await startHub();
+    const { home, key, cli, read, saved, text } = await oldHome(hub, hub.link);
+    const before = read();
+    const link = await hub.inviteFor("Sam");
+    if (how === "Helm") {
+      const pod = await computer(undefined, join(home, ".helm"), home);
+      await pod.rpc("hub.join", { link });
+      expect(saved().apiKey).toBe(pod.daemon.secrets.resolveRef("secret:hub_api_key")!);
+    } else {
+      expect(await cli("login", link)).toBe(0);
+      expect(text()).toContain(`Put the new key in ${join(home, ".claude/settings.json")}`);
+      expect(text()).not.toContain(saved().apiKey);
+    }
+    const next = saved().apiKey;
+    expect(next).not.toBe(key);
+    expect(saved().account.email).toBe("sam@acme.test");
+    // What the person wrote keeps the old key; it is not Helm's to change.
+    expect(read()).toEqual(before.map((file) => file.replaceAll(key, next).replace(`MY_TOOL_KEY="${next}"`, `MY_TOOL_KEY="${key}"`)));
+    expect(before.every((file, i) => file !== read()[i])).toBe(true);
+    expect(lstatSync(join(home, ".zshrc")).isSymbolicLink()).toBe(true);
+    expect(statSync(join(home, "dotfiles/zshrc")).mode & 0o777).toBe(0o640);
+
+    hub.hub.ctx.auth.stopKeys([hub.hub.store.findActiveKeyByHash(sha256Hex(key))!.id], "person");
+    expect(await cli("status")).toBe(0);
+    const { env } = JSON.parse(read()[0]!) as { env: Record<string, string> };
+    const res = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${env.ANTHROPIC_AUTH_TOKEN}`, "content-type": "application/json" }, body: "{}" });
+    expect(res.status).not.toBe(401);
+  }, 30_000);
+
+  test("a key of somebody else, of another Hub, or that the person entered stays where it is", async () => {
+    const [hub, other] = [await startHub(), await startHub()];
+    const bobs = await oldHome(hub, await hub.inviteFor("Bob"));
+    const sams = await oldHome(other, other.link);
+    const mine = await oldHome(hub, await hub.inviteFor("Sam"));
+    writeFileSync(join(mine.home, ".claude/settings.json"), mine.read()[0]!.replace(mine.key, "hk_entered-by-hand"));
+    // Helm here is Sam's, and the command line Bob's.
+    const [aside, file] = [join(bobs.home, "aside.json"), join(bobs.home, ".helm/hub-cli.json")];
+    renameSync(file, aside);
+    const bobsPod = await computer(undefined, join(bobs.home, ".helm"), bobs.home);
+    await bobsPod.rpc("hub.join", { link: await hub.inviteFor("Sam") });
+    renameSync(aside, file);
+    // Helm here leaves the Hub of its command line.
+    const samsPod = await computer(undefined, join(sams.home, ".helm"), sams.home);
+    for (const [pod, { read, saved, key }] of [[bobsPod, bobs], [samsPod, sams]] as const) {
+      const before = read();
+      expect(await pod.rpc("hub.join", { link: await hub.inviteFor("Sam") })).toMatchObject({ url: hub.url, connected: true });
+      expect(read()).toEqual(before);
+      expect(saved().apiKey).toBe(key);
+    }
+    expect(await bobs.cli("login", await hub.inviteFor("Sam"))).toBe(0);
+    expect(bobs.read()[0]).toContain(bobs.key);
+    expect(await mine.cli("login", await hub.inviteFor("Sam"))).toBe(0);
+    expect(mine.read()[0]).toContain("hk_entered-by-hand");
+    expect(mine.read()[1]).toContain(mine.saved().apiKey);
   }, 30_000);
 });
