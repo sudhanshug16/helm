@@ -60,6 +60,7 @@ const settingsFile = "/etc/helm-cloud.env";
 async function main(): Promise<void> {
   await $`echo ${`HELM_CLOUD_POD_DISK=${DISK}g\nHELM_CLOUD_POD_SYSTEM_DISK=${SYSTEM_DISK}g`} | sudo tee -a ${settingsFile}`.quiet();
   await $`sudo ./deploy/cloud-pods/setup-host.sh --region smoke --hub ${own[0]}:4343 --version ${VERSION}`;
+  check("the machine remembers its version", (await $`grep HELM_CLOUD_VERSION ${settingsFile}`.text()).trim() === `HELM_CLOUD_VERSION="${VERSION}"`);
   await $`sudo podman tag ${IMAGE} helm-cloud-pod:built`;
   await tagPodImage(1);
   console.log(`pod image: ${Math.round(Number(await $`sudo podman image inspect -f ${"{{.Size}}"} ${IMAGE}`.text()) / 1e6)} MB`);
@@ -143,6 +144,10 @@ async function main(): Promise<void> {
   const fromHelmd = await tool("cli_run", { cli: "node", args: ["-p", "process.execPath + ' ' + child_process.execSync('pnpm --version', { cwd: '/tmp' })"] });
   check("an agent's own version comes before the image's, in what helmd starts", fromHelmd.stdout.trim() === "/usr/local/bin/node 9.15.0", fromHelmd);
   check("and in a login shell", (await asAgent("cd /tmp && pnpm --version")) === "9.15.0");
+  // For an old project. Codex, npm and pnpm don't run with it.
+  const old = await asAgent("npm install -g --no-fund --no-audit node@12.22.12 >/dev/null && node --version");
+  const codex = await tool("cli_run", { cli: "codex", args: ["--version"] });
+  check("an old Node at home comes first, and the image's own CLIs run with the image's", old === "v12.22.12" && codex.exitCode === 0 && (await asAgent("npm uninstall -g node >/dev/null && node --version")).startsWith("v24"), { old, codex });
   await asAgent("mkdir -p ~/page && cd ~/page && npm init -y >/dev/null && npm install --no-fund --no-audit playwright-core@1.57.0");
   const page390 = await asAgent(`cd ~/page && node -e '(async () => {
     const browser = await require("playwright-core").chromium.launch({ channel: "chrome" });
@@ -240,8 +245,14 @@ async function main(): Promise<void> {
   await installed("a new image");
   check("something in /etc doesn't stay", (await inPod("ls /etc/smoke 2>/dev/null || echo gone")) === "gone");
   await until("what was installed with apt is back", async () => !!(await inPod("redis-server --version")));
-  console.log(`putting packages back:\n${await inPod("until [ -e /var/lib/helm-packages-restored ]; do sleep 1; done; tail -5 /data/apt/restore.log")}`);
+  const restored = () => until("packages are put back", async () => (await inPod("[ -e /var/lib/helm-packages-restored ] && echo yes")) === "yes");
+  await restored();
+  console.log(`putting packages back:\n${await inPod("tail -5 /data/apt/restore.log")}`);
   check("and it is known to be there by choice", (await inPod("cat /data/apt/packages")).split("\n").includes("redis-server"));
+  // As a restart leaves it that came while packages were put back.
+  await inPod("sudo rm /var/lib/helm-packages-restored; sudo dpkg --unpack /data/apt/archives/redis-server_*.deb >/dev/null; sudo helm-packages start");
+  await restored();
+  check("a restart in the middle of that breaks nothing", (await inPod("sudo dpkg --audit; cat /data/apt/missing; grep -x redis-server /data/apt/packages; redis-server --version | cut -c 1-5")) === "redis-server\nRedis");
   // The other pod is still made from the old image.
   await api(adminKey, "DELETE", `/api/admin/cloud/pods/${colleague.userId}`);
   // The agent does this after it has looked at every pod: every five minutes, and when it starts.
