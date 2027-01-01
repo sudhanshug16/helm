@@ -1061,7 +1061,8 @@ const parts: Record<string, () => Promise<void>> = {
     check("its state", (await get("dictation.hotkey")).result.state === "permission");
     check("resting", (await get("hotkeys.pause", { on: true })).result === null && (await get("dictation.hotkey")).result.state === "off");
     check("back", (await get("hotkeys.pause", { on: false })).result.shortcut === "RightOption" && (await get("dictation.hotkey")).result.state === "permission");
-    check("microphones", (await get("microphone.get")).result.devices.length === 3);
+    const { devices } = (await get("microphone.get")).result;
+    check("microphones, the one macOS uses first", devices.length === 3 && devices[0].deviceId === "pretend-1");
     const { chosen } = (await get("microphone.name", { name: "Home", deviceId: "pretend-2" })).result;
     check("a name", chosen.deviceId === "pretend-2" && JSON.parse(read(join(own(), "microphones.json"))).named[0].name === "Home");
     check("forgotten", !(await get("microphone.forget", { setup: chosen.setup })).result.chosen);

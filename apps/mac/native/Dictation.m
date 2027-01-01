@@ -18,8 +18,9 @@ static NSString *pretended(void) {
     });
     return path;
 }
+/// `pretend-1` is the one macOS uses. It isn't the first, as it needn't be for real either.
 static NSArray<NSDictionary *> *pretendedMics(void) {
-    return @[@{@"deviceId": @"pretend-1", @"label": @"Pretended Microphone"}, @{@"deviceId": @"pretend-2", @"label": @"Pretended Headset"}, @{@"deviceId": @"pretend-broken", @"label": @"Broken Microphone"}];
+    return @[@{@"deviceId": @"pretend-2", @"label": @"Pretended Headset"}, @{@"deviceId": @"pretend-1", @"label": @"Pretended Microphone"}, @{@"deviceId": @"pretend-broken", @"label": @"Broken Microphone"}];
 }
 
 #pragma mark - The microphone
@@ -70,12 +71,17 @@ __attribute__((constructor)) static void makeQueues(void) {
     ears = dispatch_queue_create("helm dictation sound", DISPATCH_QUEUE_SERIAL);
 }
 
+static NSDictionary *named(AVCaptureDevice *device) { return @{@"deviceId": device.uniqueID, @"label": device.localizedName ?: @""}; }
+
 int64_t helm_dictation_mics(uint8_t *out, size_t room) { @autoreleasepool {
     NSMutableArray *all = [NSMutableArray new];
+    AVCaptureDevice *usual = pretended() ? nil : [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
     if (pretended()) [all addObjectsFromArray:pretendedMics()];
     else for (AVCaptureDevice *device in [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeMicrophone] mediaType:AVMediaTypeAudio
-        position:AVCaptureDevicePositionUnspecified].devices) [all addObject:@{@"deviceId": device.uniqueID, @"label": device.localizedName ?: @""}];
-    return HelmGive([[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:all options:0 error:nil] encoding:NSUTF8StringEncoding], out, room);
+        position:AVCaptureDevicePositionUnspecified].devices) [all addObject:named(device)];
+    NSMutableDictionary *seen = [@{@"all": all} mutableCopy];
+    if (pretended()) seen[@"usual"] = pretendedMics()[1]; else if (usual) seen[@"usual"] = named(usual);
+    return HelmGive([[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:seen options:0 error:nil] encoding:NSUTF8StringEncoding], out, room);
 }}
 
 int32_t helm_dictation_may(void) { return pretended() ? 3 : (int32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]; }

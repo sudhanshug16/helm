@@ -10,7 +10,7 @@
 namespace helm.dictation
 
 pub shareable extern service Native {
-    /// `[{deviceId, label}]`, without asking for anything.
+    /// `{usual, all: [{deviceId, label}]}`, without asking for anything. `usual` is the one macOS uses, when it has one.
     fn mics(mut out: [u8]) -> i64 = "helm_dictation_mics"
     /// Whether Helm may listen, as AVFoundation counts: 0 not asked yet, 1 and 2 no, 3 yes.
     fn may() -> i32 = "helm_dictation_may"
@@ -196,8 +196,7 @@ priv fn text_of(ask: |mut [u8]| -> i64 from { ask }) -> str {
 }
 priv fn connected() -> Vec<helm.mics.Mic> needs { Native } {
     let json = text_of({ mut out => Native.mics(mut out) })
-    let all: Vec<helm.mics.Mic> = std.json.decode<Vec<helm.mics.Mic>>(json) catch { std.json.Bad { .. } => return [] }
-    helm.mics.real(all)
+    helm.mics.read(json)
 }
 priv fn look(mut app: helm.App) needs { Native } {
     app.dictation.mics = connected()

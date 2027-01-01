@@ -26,8 +26,20 @@ pub struct Saved {
     pub chosen: str = ""
 }
 
+/// What macOS says: the one it uses itself, and all of them in an order that means nothing (it can begin with an app's virtual one).
+@derive(std.Json)
+priv struct Seen { usual: Mic = Mic {}, all: Vec<Mic> = [] }
+
+/// The connected ones, macOS's own choice first, as that is what Helm uses until the person chose.
+pub fn read(json: str) -> Vec<Mic> {
+    let seen = std.json.decode<Seen>(json) catch { std.json.Bad { .. } => return [] }
+    let all: Vec<Mic> = [seen.usual.clone()]
+    for m in seen.all { all.push(m.clone()) }
+    real(all)
+}
+
 /// Without macOS's helpers for several devices at once, and each device once.
-pub fn real(all: [Mic]) -> Vec<Mic> {
+priv fn real(all: [Mic]) -> Vec<Mic> {
     let out: Vec<Mic> = []
     for m in all {
         let low = std.text.ascii_lower_str(m.label)
@@ -70,6 +82,7 @@ pub struct Pick {
     pub missing: Option<Kept> = .None
 }
 
+/// `mics` as `read` gives them: without a choice it is the first.
 pub fn pick(mics: [Mic], saved: Saved, now: Option<Mic>) -> Pick {
     let usual: Option<Mic> = .None
     let missing: Option<Kept> = .None

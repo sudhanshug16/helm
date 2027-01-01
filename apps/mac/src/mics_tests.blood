@@ -9,6 +9,18 @@ test "what macOS makes up for itself is not a microphone, and each counts once" 
     assert all == [mic("b", "Studio Mic"), mic("c", "Microphone")]
 }
 
+test "without a choice it is the microphone macOS uses, wherever that is in the list" {
+    let camo = "{\"deviceId\":\"CamoAudioDevice_UID\",\"label\":\"Camo Microphone\"}"
+    let built = "{\"deviceId\":\"BuiltInMicrophoneDevice\",\"label\":\"MacBook Pro Microphone\"}"
+    let mics = read("{\"usual\":$built,\"all\":[$camo,$built]}")
+    assert mics == [mic("BuiltInMicrophoneDevice", "MacBook Pro Microphone"), mic("CamoAudioDevice_UID", "Camo Microphone")]
+    assert id_of(pick(mics, Saved {}, .None).mic) == "BuiltInMicrophoneDevice"
+    assert id_of(pick(mics, Saved {}, .None).usual) == "BuiltInMicrophoneDevice"
+    // macOS has none of its own.
+    assert id_of(pick(read("{\"all\":[$camo]}"), Saved {}, .None).mic) == "CamoAudioDevice_UID"
+    assert read("{\"all\":[]}").is_empty()
+}
+
 test "the same devices are the same setup in any order" {
     assert setup(desk()).key == "macbook air microphone|studio mic"
     assert setup([mic("usb", "Studio Mic"), mic("built", "MacBook Air Microphone")]).label == "MacBook Air Microphone + Studio Mic"

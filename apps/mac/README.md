@@ -320,8 +320,8 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - Sound goes to `~/.helm/dictation/recordings` every 2 seconds, as a WAV file that is whole after each, so a crash loses nothing. It is
   made into a small M4A before it is sent. Keeps 30 finished ones, and all that couldn't be written down.
 - Stops 380 ms after the key (80 when it was quiet already). Pieces are sent at pauses, for cloud engines, and polished at the end.
-- Microphone: the one remembered for the devices connected now, or a named one (`microphones.json`); one picked in the pill counts
-  for now; unplugged while recording, the next one goes on in the same recording.
+- Microphone: the one remembered for the devices connected now, or a named one (`microphones.json`), and until one was chosen the one
+  macOS uses; one picked in the pill counts for now; unplugged while recording, the next one goes on in the same recording.
 - Puts the text into the app in front with ⌘V and gives the clipboard back, pictures too; copies only, and says so, without
   Accessibility. When macOS would ask about reading the clipboard each time, the text stays on it.
 - The menu's line for a key that doesn't work. `dictation.*`, `recordings.*`, `microphone.*`.
