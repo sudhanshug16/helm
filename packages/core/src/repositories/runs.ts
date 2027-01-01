@@ -10,6 +10,7 @@ import {
   type AgentRun,
   type EventId,
   type PodId,
+  type RunHolder,
   type RunId,
   type TaskId,
   type ThreadId,
@@ -292,13 +293,20 @@ export class RunRepository {
     return row && { run: runFromRow(row), steered: active.length > 0 };
   }
 
-  /** Every non-terminal run (queued, running, waiting for input), oldest first; ties in insertion order. */
-  /** The pod that started a run, and when, as the op log has it. */
-  startedBy(id: string): { podId: PodId; at: number } | undefined {
-    const op = this.ctx.db.get<{ pod_id: string; hlc: Hlc }>("SELECT pod_id, hlc FROM op_log WHERE entity_id = ? AND kind = 'upsert' ORDER BY seq LIMIT 1", id);
-    return op && { podId: op.pod_id as PodId, at: decodeHlc(op.hlc).wallMs };
+  /**
+   * From when on a pod that has a run must have said something, by the ops, so that it is the same on every pod: when
+   * the run began. 0 when another pod sent it there, for then it may have been gone already. A hold that no op names
+   * is a claim, and a pod claims for itself.
+   */
+  heldSince({ runId, epoch, podId }: RunHolder): number {
+    const first = (where = "", ...params: SqlParam[]) =>
+      this.ctx.db.get<{ pod_id: string; hlc: Hlc }>(`SELECT pod_id, hlc FROM op_log WHERE entity_id = ? ${where} ORDER BY hlc LIMIT 1`, runId, ...params);
+    const began = first();
+    const given = first("AND json_extract(payload_json, '$.fields.epoch') = ? AND json_extract(payload_json, '$.fields.pod_id') = ?", epoch, podId);
+    return began && (!given || given.pod_id === podId || began.pod_id === podId) ? decodeHlc(began.hlc).wallMs : 0;
   }
 
+  /** Every non-terminal run (queued, running, waiting for input), oldest first; ties in insertion order. */
   listActive(): AgentRun[] {
     return this.ctx.db
       .all<RunRow>(`SELECT * FROM agent_runs WHERE ${ACTIVE_RUN_FILTER} ORDER BY created_at, rowid`, ...ACTIVE_RUN_PARAMS)

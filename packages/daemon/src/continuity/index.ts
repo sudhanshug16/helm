@@ -602,8 +602,8 @@ export class RunContinuity {
   /** No witness has answered for too long: somebody else may soon go on with what runs here. */
   private noticeCut(): void {
     if (!this.timer || this.asleep) return;
-    for (const run of this.own()) if (this.free.has(run.id) && this.witnesses.confirmed(this.ownSince(run))) this.free.delete(run.id);
-    const runs = this.own().filter((run) => !this.held.has(run.id) && !this.free.has(run.id) && this.knownElsewhere(run) && !this.witnesses.permitted(this.ownSince(run)));
+    for (const run of this.own()) if (this.free.has(run.id) && this.witnesses.confirmed(this.since(run))) this.free.delete(run.id);
+    const runs = this.own().filter((run) => !this.held.has(run.id) && !this.free.has(run.id) && this.knownElsewhere(run) && !this.witnesses.permitted(this.since(run)));
     if (!runs.length) return;
     this.deps.logger.info("no other computer answers: turns wait", { area: "continuity", runs: runs.length });
     this.holdAll(runs);
@@ -613,17 +613,9 @@ export class RunContinuity {
     return (this.came.get(run.id) ?? 0) <= this.lastContact;
   }
 
-  /**
-   * Since when others may know that this pod has the run (rule 4, for both sides of it). Whoever knows a run that its
-   * owner started itself has that from the owner. Of any other run they may have known before the owner did: 0.
-   */
-  private since(hold: RunHolder): number {
-    const started = hold.epoch === 1 ? this.deps.core.runs.startedBy(hold.runId) : undefined;
-    return started?.podId === hold.podId ? started.at : 0;
-  }
-
-  private ownSince(run: AgentRun): number {
-    return this.since({ runId: run.id, epoch: run.epoch, podId: run.podId });
+  /** What this pod named as its witnesses before that does not count for the run (rule 4). */
+  private since({ id, epoch, podId }: AgentRun): number {
+    return this.deps.core.runs.heldSince({ runId: id, epoch, podId });
   }
 
   /** Something the others should hear of soon. */
@@ -671,7 +663,7 @@ export class RunContinuity {
         if (!waits()) return;
         // The Hub hears most of the others. A network that comes back in pieces may reach it a little later.
         const early = this.witnesses.hubSilent(since) && this.now - since < this.deps.timing.silentMs / 3;
-        if (!early && synced.some(Boolean)) this.release([...this.held.values()].filter((h) => this.sharing(h).every((other) => this.witnesses.confirmed(this.ownSince(other.run)))));
+        if (!early && synced.some(Boolean)) this.release([...this.held.values()].filter((h) => this.sharing(h).every((other) => this.witnesses.confirmed(this.since(other.run)))));
         if (this.held.size) await pause(this.clock, this.deps.timing.beatMs);
       }
     })().catch((e) => this.deps.logger.warn("checking turns after sleep failed", { area: "continuity", error: errorMessage(e) }))
@@ -1117,7 +1109,7 @@ export class RunContinuity {
     const gone = (since?: number) => {
       const worked = this.workedAt.get(run.id);
       return this.witnesses.gone(from.podId, {
-        ...(since && { since }), ...(worked?.podId === from.podId && { workedAt: worked.at }), hasSince: this.since({ ...from, runId: run.id }),
+        ...(since && { since }), ...(worked?.podId === from.podId && { workedAt: worked.at }), heldSince: core.runs.heldSince({ ...from, runId: run.id }),
       });
     };
     if (from.podId === core.podId || !gone()) {

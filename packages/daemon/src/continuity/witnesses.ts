@@ -48,9 +48,12 @@ export interface KnownWitness {
   /** When the last beat it answered was sent. */
   okAt: number;
   alone: boolean;
-  /** Whom it takes for this pod's witnesses. */
-  names: string[];
+  /** As in `State`. The last list may have been sent again up to KNOWN_LATE_MS after its `at`. */
+  lists: { at: number; names: string[] }[];
 }
+
+/** How much older than the truth the times in a stored `KnownWitness` may be. */
+export const KNOWN_LATE_MS = 2 * 60_000;
 
 interface State {
   /** `hub`, or its pod id once that is known. */
@@ -74,7 +77,7 @@ interface State {
   heard?: Omit<View, "name"> & { at: number };
 }
 
-/** The lists that `state` may go by for a run that this pod has since `since`. */
+/** The lists that `state` may go by for a run whose `heldSince` is `since`. */
 const listsFor = ({ lists }: State, since: number): State["lists"] => lists.filter((l) => l.at >= since);
 
 /** A beat holds at most this many characters of checkpoints; JSON in UTF-8 can take more bytes than characters. */
@@ -114,11 +117,14 @@ export class Witnesses {
     known?: Record<string, KnownWitness>;
   }) {
     this.awakeSince = this.now;
+    const known = Object.entries(deps.known ?? {});
+    // The clock may have been set back.
+    this.lastStamp = Math.max(0, ...known.flatMap(([, { lists }]) => lists.map((l) => l.at)));
     const at = this.stamp();
-    for (const [id, { name, okAt, alone, names }] of Object.entries(deps.known ?? {})) {
+    for (const [id, { name, okAt, alone, lists }] of known) {
       // One from the future is from before the clock was set back, nobody knows how long ago.
       const since = okAt < this.now ? { okAt } : { okAt: 0, toldAt: this.now };
-      this.states.set(id, { ...this.fresh(), ...since, name, alone, lists: [{ at, names }] });
+      this.states.set(id, { ...this.fresh(), ...since, name, alone, lists: lists.map((l, i) => (i < lists.length - 1 ? l : { ...l, at: Math.min(at, l.at + KNOWN_LATE_MS) })) });
     }
   }
 
@@ -243,7 +249,7 @@ export class Witnesses {
   }
 
   /**
-   * Rule 2: this pod may work on a run that it has since `since` (by `sentAt`), for a witness answered not long ago, or
+   * Rule 2: this pod may work on a run whose `heldSince` is `since`, for a witness answered not long ago, or
    * nobody is there who could give the run away.
    */
   permitted(since: number): boolean {
@@ -258,12 +264,12 @@ export class Witnesses {
     return [...this.states.values()].some((s) => s.okAt >= after && this.counts(s, since));
   }
 
-  /** Rule 4: everybody who was told about this pod's witnesses since it has the run knows of this one. */
+  /** Rule 4: everybody who was told about this pod's witnesses since then knows of this one. */
   private counts({ name }: State, since: number): boolean {
     return name !== undefined && [...this.states].every(([id, s]) => !this.binds(id, s, since) || listsFor(s, since).every((l) => l.names.includes(name)));
   }
 
-  /** This one may know of a run that this pod has since `since`, and let somebody else go on with it. */
+  /** This one may let somebody else go on with such a run. */
   private binds(id: string, state: State, since: number): boolean {
     return this.remembers(id, state) && listsFor(state, since).length > 0;
   }
@@ -309,8 +315,7 @@ export class Witnesses {
 
   /** For the next helmd. */
   known(): Record<string, KnownWitness> {
-    return Object.fromEntries([...this.states].flatMap(([id, { name, okAt, alone, lists }]) => (name && lists.length
-      ? [[id, { name, okAt, alone, names: lists.map((l) => l.names).reduce((a, b) => a.filter((x) => b.includes(x))) }]] : [])));
+    return Object.fromEntries([...this.states].flatMap(([id, { name, okAt, alone, lists }]) => (name && lists.length ? [[id, { name, okAt, alone, lists }]] : [])));
   }
 
   /* ----------------------------- is another one gone? ------------------------- */
@@ -331,9 +336,9 @@ export class Witnesses {
   /**
    * Rule 3: nobody works on that pod's runs any more. `since`: by answers that came after it. About the run in question,
    * by that pod's clock: `workedAt`, when it did something with it (if it had said before that it leaves, it is back),
-   * and `hasSince`, when it got it (rule 4).
+   * and `heldSince`, from when on its words count (rule 4).
    */
-  gone(podId: string, { since, workedAt = 0, hasSince = 0 }: { since?: number; workedAt?: number; hasSince?: number } = {}): boolean {
+  gone(podId: string, { since, workedAt = 0, heldSince = 0 }: { since?: number; workedAt?: number; heldSince?: number } = {}): boolean {
     const { silentMs } = this.deps;
     const others = this.deps.targets().filter((w) => w.podId !== podId);
     const answers = this.views(since).filter((v) => v.name !== podId);
@@ -351,7 +356,7 @@ export class Witnesses {
       return !others.length || answers.length > 0 || (!!heardItself?.leaving && heardItself.silentMs < silentMs);
     }
     const { witnesses, namedAt } = words.reduce((a, b) => (a.namedAt >= b.namedAt ? a : b));
-    if (!answers.length || namedAt < hasSince) return false;
+    if (!answers.length || namedAt < heldSince) return false;
     const needed = new Set([...witnesses, ...others.filter((w) => w.id === HUB).map((w) => w.id)]);
     needed.delete(podId);
     const silent = (view: View) => {

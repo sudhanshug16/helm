@@ -45,6 +45,8 @@ export interface WorldOptions {
   able?: (pod: number) => boolean;
   /** The Hub is turned on in Helm's settings there. */
   usesHub?: (pod: Computer) => boolean;
+  /** More happens: helmd is now and then started again in good order, and the owner also writes to chats of other pods. */
+  lively?: boolean;
   /** How long after its start helmd knows of the pods it reaches directly (found through Tailscale). */
   findsPeersMs?: () => number;
   /** Steps of a turn, and how long each one takes. */
@@ -250,12 +252,18 @@ export class Computer {
     this.helmd = undefined;
   }
 
-  async shutDown(): Promise<void> {
+  async shutDown(opts?: { restarting: boolean }): Promise<void> {
     const { helmd } = this;
     this.helmd = undefined;
     helmd?.runtime.stop();
-    await helmd?.continuity.stop();
+    await helmd?.continuity.stop(opts);
     helmd?.crash();
+  }
+
+  /** Helm is updated. */
+  async restart(): Promise<void> {
+    await this.shutDown({ restarting: true });
+    this.boot();
   }
 
   sleep(): void {
@@ -274,9 +282,9 @@ export class Computer {
     return this.helmd.answer(what, body);
   }
 
-  /** A message to a new chat. Returns its run. */
-  say(pinned?: PodId): string {
-    const thread = this.core.createThread({ title: "Chat", ...(pinned && { pinnedPodId: pinned }) });
+  /** A message to a new chat, or to the one of `after`. Returns its run. */
+  say(after?: string): string {
+    const thread = after ? { id: this.core.runs.get(after)!.threadId } : this.core.createThread({ title: "Chat" });
     return this.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Go" } as never).runId!;
   }
 }

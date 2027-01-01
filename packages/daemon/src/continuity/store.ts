@@ -3,11 +3,11 @@ import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, rename
 import { join } from "node:path";
 import { writePrivateJson } from "../config";
 import { markProcesses, type ProcessMark } from "./processes";
-import type { KnownWitness } from "./witnesses";
+import { KNOWN_LATE_MS, type KnownWitness } from "./witnesses";
 
 const LOST_KEPT_MS = 7 * 24 * 3_600_000;
-/** How much older a stored time may be than the real one. */
-const WITNESS_TIMES_MS = 60_000;
+/** Times that change with every beat are written this often. The rest of KNOWN_LATE_MS is for a beat after the last look. */
+const WITNESS_TIMES_MS = KNOWN_LATE_MS / 2;
 
 /**
  * What this pod's runs did, on its own disk, so that a restart goes on with them. One file for each run, readable by
@@ -17,7 +17,7 @@ const WITNESS_TIMES_MS = 60_000;
 export class CheckpointStore {
   private readonly saved = new Map<string, { of: RunCheckpoint; whole: number; added: number }>();
   private pids = "";
-  private witnesses?: Record<string, KnownWitness>;
+  private witnesses?: string;
 
   /** Without `dir` nothing is kept (a pod in memory). */
   constructor(private readonly dir?: string) {
@@ -95,10 +95,13 @@ export class CheckpointStore {
 
   /** Remember who could let somebody else go on with this pod's runs. */
   saveWitnesses(known: Record<string, KnownWitness>): void {
-    const rough = Object.fromEntries(Object.entries(known).map(([id, w]) => [id, { ...w, okAt: w.okAt - (w.okAt % WITNESS_TIMES_MS) }]));
-    if (!this.dir || JSON.stringify(this.witnesses) === JSON.stringify(rough)) return;
-    this.witnesses = rough;
-    writePrivateJson(join(this.dir, "witnesses.json"), rough);
+    const rough = (at: number) => Math.floor(at / WITNESS_TIMES_MS);
+    const key = JSON.stringify(Object.entries(known).map(([id, w]) => [id, {
+      ...w, okAt: rough(w.okAt), lists: w.lists.map((l, i) => (i < w.lists.length - 1 ? l : { ...l, at: rough(l.at) })),
+    }]));
+    if (!this.dir || this.witnesses === key) return;
+    this.witnesses = key;
+    writePrivateJson(join(this.dir, "witnesses.json"), known);
   }
 
   knownWitnesses(): Record<string, KnownWitness> {

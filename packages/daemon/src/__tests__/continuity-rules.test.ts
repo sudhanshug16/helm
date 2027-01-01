@@ -22,6 +22,7 @@ const PLACES: Record<string, WorldOptions> = {
   "four computers without a Hub": { pods: 4, hub: false, linked: pair, harness: (i) => (i ? "own" : "shared"), findsPeersMs: () => 2 * SECOND },
   "two computers without a Hub": { pods: 2, hub: false, linked: pair, harness: () => "shared" },
   "a chain of four computers without a Hub": { pods: 4, hub: false, linked: (a, b) => Math.abs(a - b) === 1, harness: (i) => (i % 2 ? "own" : "shared") },
+  "three computers that hear of the Hub later, one after the other": { pods: 3, hub: true, linked: pair, harness: () => "own", usesHub: ({ index, world: w }) => w.now - w.start > (1 + index) * MINUTE, lively: true },
   "two computers and a Hub": { pods: 2, hub: true, linked: pair, harness: (i) => (i ? "none" : "shared") },
 };
 
@@ -48,7 +49,8 @@ function checkWork(w: World): { left: Set<string>; untold: Set<string> } {
     const todo: (Computer | Hub)[] = [from];
     for (let node = todo.pop(); node; node = todo.pop()) {
       for (const next of nodes) {
-        const wired = node === w.hub || next === w.hub || w.opts.linked((node as Computer).index, (next as Computer).index);
+        const uses = (n: Computer | Hub) => w.opts.usesHub?.(n as Computer) ?? true;
+        const wired = node === w.hub ? uses(next) : next === w.hub ? uses(node) : w.opts.linked((node as Computer).index, (next as Computer).index);
         if (!seen.has(next.id) && wired && w.open(node.id, next.id) && w.open(next.id, node.id)) { seen.add(next.id); todo.push(next); }
       }
     }
@@ -122,8 +124,10 @@ function trouble(w: World, left: Set<string>): void {
     for (const n of nodes) if (n !== pod) w.cut(pod.id, n.id);
     later(ms, () => { for (const n of nodes) { w.cuts.delete(`${pod.id}>${n.id}`); w.cuts.delete(`${n.id}>${pod.id}`); } });
   } else if (dice < 0.9) {
-    w.note(`${pod.name}'s helmd is killed`);
-    pod.crash();
+    const killed = !w.opts.lively || w.random() < 0.5;
+    w.note(`${pod.name}'s helmd is ${killed ? "killed" : "updated"}`);
+    if (killed) pod.crash();
+    else void pod.shutDown({ restarting: true });
     later(w.between(200, 10 * SECOND), () => { if (!pod.helmd) pod.boot(); });
   } else if (dice < 0.94) {
     w.note(`${pod.name}'s helmd stops`);
@@ -154,6 +158,11 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
     await w.play(20 * SECOND);
     for (let i = 0; i < 6; i++) {
       for (const pod of w.pods) if (pod.helmd && !pod.asleep && w.random() < 0.5) w.note(`${pod.name} gets ${pod.say().slice(-4)}`);
+      if (w.opts.lively) {
+        const pod = w.pods[Math.floor(w.random() * w.pods.length)]!;
+        const other = pod.core.listActiveRuns().find((r) => r.podId !== pod.id);
+        if (pod.helmd && !pod.asleep && other) w.note(`${pod.name} gets ${pod.say(other.id).slice(-4)} after ${other.id.slice(-4)}`);
+      }
       for (let j = 0; j < 5; j++) {
         await w.play(w.between(SECOND, 20 * SECOND));
         trouble(w, left);
@@ -417,6 +426,21 @@ describe("who goes on, and who does not", () => {
     }
   });
 
+  test("a message sent from elsewhere to a computer that is just gone is answered by another one", async () => {
+    for (const hub of [true, false]) {
+      const { w, A, B } = stage({ hub, linked: pair });
+      const runId = await begin(w, A);
+      A.sleep();
+      const next = B.say(runId);
+      expect(at(B, next)).toBe("A1 queued");
+      await w.play(2 * MINUTE);
+      expect([at(B, runId), at(B, next)].map((s) => s.slice(1))).toEqual(["2 running", expect.stringMatching(/^2 (queued|running)$/)]);
+      await w.play(10 * MINUTE);
+      expect([at(B, runId), at(B, next)].map((s) => s.slice(1))).toEqual(["2 completed", "2 completed"]);
+      w.close();
+    }
+  });
+
   test("a claimer that vanishes before it begins keeps nobody from going on", async () => {
     const { w, A, B, C, left } = stage();
     const runId = await begin(w, A);
@@ -542,6 +566,99 @@ describe("who may work on", () => {
     const next = A.say();
     await w.play(MINUTE);
     expect([at(A, next), held(A)]).toEqual(["A1 running", 0]);
+  });
+
+  /** B and C fell asleep before anybody knew of the Hub, which is there now. */
+  async function hubAfterGoodbye(): Promise<ReturnType<typeof stage>> {
+    let on = false;
+    const all = stage({ linked: pair, usesHub: () => on, work: { steps: 500, stepMs: 5 * SECOND } });
+    const { w, B, C } = all;
+    await w.play(15 * SECOND);
+    for (const pod of [B, C]) void pod.helmd!.continuity.sleeping();
+    await w.play(2 * SECOND);
+    for (const pod of [B, C]) pod.sleep();
+    await w.play(6 * MINUTE);
+    on = true;
+    await w.play(MINUTE);
+    return all;
+  }
+
+  test("a turn goes on after helmd was started again, whatever computers that are away were told before it began", async () => {
+    for (const again of ["updated", "killed"]) {
+      const { w, A } = await hubAfterGoodbye();
+      const runId = A.say();
+      await w.play(MINUTE);
+      expect([at(A, runId), held(A)]).toEqual(["A1 running", 0]);
+      for (const epoch of [2, 3]) {
+        if (again === "updated") await A.restart();
+        else {
+          A.crash();
+          A.boot();
+        }
+        await w.play(MINUTE);
+        expect([again, at(A, runId), held(A)]).toEqual([again, `A${epoch} running`, 0]);
+      }
+      w.close();
+    }
+  });
+
+  test("the same without a Hub, when the one that answers was away while the one that sleeps was told", async () => {
+    const { w, A, B, C } = stage({ hub: false, linked: pair, work: { steps: 500, stepMs: 5 * SECOND } });
+    await w.play(15 * SECOND);
+    C.sleep();
+    await w.play(2 * MINUTE);
+    B.sleep();
+    await w.play(MINUTE);
+    C.wake();
+    await w.play(MINUTE);
+    const runId = A.say();
+    await w.play(MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A1 running", 0]);
+    await A.restart();
+    await w.play(MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A2 running", 0]);
+  });
+
+  test("the same when a nap broke the turn, and when it went on at another computer", async () => {
+    const { w, A, B } = await hubAfterGoodbye();
+    const startedAt = A.helmd!.continuity.now;
+    const runId = A.say();
+    await w.play(MINUTE);
+    A.sleep();
+    await w.play(MINUTE);
+    A.wake();
+    await w.play(20 * SECOND);
+    expect(A.helmd!.continuity.brokenBySleep(A.core.runs.get(runId)!, startedAt)).toBe(true);
+    await w.play(MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A2 running", 0]);
+
+    // C still sleeps, with what B told it before all this.
+    B.wake();
+    B.helmd!.continuity.woke();
+    await w.play(MINUTE);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(2 * MINUTE);
+    expect([at(B, runId), held(B)]).toEqual(["B3 running", 0]);
+  });
+
+  test("a turn that somebody who sleeps may take stays held after helmd was started again", async () => {
+    // C is told of the turn and that only B and C count, then the Hub comes, and B and C are away.
+    let on = false;
+    const { w, A, B, C } = stage({ linked: pair, usesHub: () => on, work: { steps: 500, stepMs: 5 * SECOND } });
+    const runId = await begin(w, A);
+    for (const pod of [B, C]) pod.sleep();
+    await w.play(MINUTE);
+    on = true;
+    await w.play(MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A1 running", 1]);
+    await A.restart();
+    await w.play(3 * MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A1 running", 1]);
+    C.wake();
+    await w.play(MINUTE);
+    expect([at(A, runId), held(A)]).toEqual(["A2 running", 0]);
   });
 
   test("the Hub is turned off during a turn of the only computer: the turn goes on", async () => {

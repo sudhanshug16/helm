@@ -20,9 +20,11 @@ import { SecretRequest } from "./secret-requests";
  *    by then), or it was silent for POD_SILENT_MS at every witness it had named, each asked just now. Who reaches
  *    nobody else may be the one that is cut off, so silence proves nothing to it: two computers without a Hub hand over
  *    only when one says that it leaves.
- * 4. Only a witness that the owner had named to all its others counts for rule 2. For a run that the owner started itself,
- *    only what it said since then matters: nobody knew of the run before, and in rule 3 older words do not count. So whoever lets the owner go on is always asked in rule 3, however the
- *    network falls apart. The Hub is always named while it is set up.
+ * 4. Only a witness that the owner had named to all its others counts for rule 2. What it named before the run began, by
+ *    the run's first op, counts neither here nor in rule 3: an old list holds nobody up, and nobody takes a run by it.
+ *    Only when somebody else sent the run to it do all its words count: it may have said nothing since.
+ *    So whoever lets the owner go on is always asked in rule 3, however the network falls apart. The Hub is always named
+ *    while it is set up.
  * 5. A claim asks every witness that answers, in one order for everybody (the Hub first), and needs a yes from all. A
  *    witness says no when it has heard the owner since, when the run ended, or when somebody else has it or claims it.
  *    So of two claimers one wins, and the other one names the claim no longer in its next beat, which frees it.

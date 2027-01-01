@@ -8,6 +8,7 @@ import type { RunTiming } from "../continuity";
 import { goOnNote, postEarlierPart, UNKNOWN_RESULT } from "../continuity/earlier-part";
 import { RunRecorder } from "../continuity/recorder";
 import { CheckpointStore } from "../continuity/store";
+import { KNOWN_LATE_MS } from "../continuity/witnesses";
 import type { MockScript } from "../llm/router";
 import { handleRpc } from "../rpc/daemon-rpc";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -735,6 +736,25 @@ test("what a turn did is on disk step by step, also when the last line was cut o
   expect([existsSync(file), existsSync(`${file}.tmp`)]).toEqual([true, false]);
   store.sweep(new Set());
   expect(existsSync(file)).toBe(false);
+});
+
+test("who was told what, and when, is on disk: to the moment for an old list, and often enough for one that is sent again and again", () => {
+  const dir = join(work, "witnesses");
+  const store = new CheckpointStore(dir);
+  const old = { at: 1_234_567_890_123.004, names: ["a", "b"] };
+  const known = (now: number) => ({ c: { name: "c", okAt: now, alone: false, lists: [old, { at: now, names: ["a", "b", "hub"] }] } });
+  let writes = 0;
+  let before = "";
+  for (let now = old.at + 1; now < old.at + 600_000; now += 2_000) {
+    store.saveWitnesses(known(now));
+    const text = readFileSync(join(dir, "witnesses.json"), "utf8");
+    if (text !== before) writes++;
+    before = text;
+    const { lists } = new CheckpointStore(dir).knownWitnesses().c!;
+    expect(lists[0]).toEqual(old);
+    expect(now - lists[1]!.at).toBeLessThan(KNOWN_LATE_MS);
+  }
+  expect(writes).toBeLessThan(12);
 });
 
 describe("a helmd that is started again", () => {
