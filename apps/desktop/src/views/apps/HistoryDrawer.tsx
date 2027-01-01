@@ -11,6 +11,7 @@ export interface HistoryDrawerProps {
   previewVersionId?: AppVersionId;
   previewDoc?: AppDoc;
   offline?: boolean;
+  initialItems?: AppVersionSummaryDto[];
   loadHistory(): Promise<AppVersionSummaryDto[]>;
   onPreview(version: AppVersionSummaryDto): Promise<void>;
   onClearPreview(): void;
@@ -31,13 +32,14 @@ export function HistoryDrawer({
   previewVersionId,
   previewDoc,
   offline,
+  initialItems,
   loadHistory,
   onPreview,
   onClearPreview,
   onGoBack,
   onClose,
 }: HistoryDrawerProps) {
-  const [items, setItems] = useState<AppVersionSummaryDto[]>();
+  const [items, setItems] = useState<AppVersionSummaryDto[] | undefined>(initialItems);
   const [error, setError] = useState<string>();
   const [loadingVersionId, setLoadingVersionId] = useState<AppVersionId>();
   const [restoringId, setRestoringId] = useState<AppVersionId>();
@@ -55,7 +57,7 @@ export function HistoryDrawer({
   };
 
   useEffect(() => {
-    fetchList();
+    if (!initialItems) fetchList();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run on mount
   }, []);
 

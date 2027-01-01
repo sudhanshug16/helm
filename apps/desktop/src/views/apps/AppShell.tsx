@@ -516,7 +516,7 @@ export function AppShell({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-canvas" data-app-shell={doc.id}>
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas" data-app-shell={doc.id}>
       {/* Clean App header — always keeps Back + Name visible even at 420 px */}
       <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line bg-surface px-3 sm:px-4">
         <button

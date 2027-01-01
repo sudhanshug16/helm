@@ -743,17 +743,21 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                                 key={col.id ?? col.field}
                                 title={text}
                                 className={cx(
-                                  "max-w-[240px] truncate px-3 py-2.5",
-                                  col.format === "mono" ? "font-mono text-xs text-fg" : "text-fg-2",
+                                  "px-3 py-2.5",
+                                  col.format === "mono" ? "font-mono text-xs text-fg whitespace-nowrap" : "text-fg-2",
                                 )}
                               >
-                                {col.format === "badge" ? <Pill tone={badgeTone(raw)}>{text}</Pill> : text}
+                                {col.format === "badge" ? (
+                                  <Pill tone={badgeTone(raw)}>{text}</Pill>
+                                ) : (
+                                  <span className="block max-w-[170px] truncate">{text}</span>
+                                )}
                               </td>
                             );
                           })}
                           {(comp.rowButtons?.length || comp.rowLink) && (
                             <td
-                              className="sticky right-0 bg-surface px-3 py-2 text-right whitespace-nowrap"
+                              className="sticky right-0 border-l border-line/60 bg-surface px-3 py-2 text-right whitespace-nowrap"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-1.5">
@@ -777,7 +781,6 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                                     }}
                                     className={cx(
                                       "btn h-7 px-2.5 text-xs",
-                                      btn.tone === "accent" && "btn-primary",
                                       btn.tone === "danger" && "btn-danger",
                                     )}
                                   >
@@ -840,7 +843,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                             <button
                               key={btn.id ?? btn.label}
                               type="button"
-                              className={cx("btn h-7 px-2.5 text-xs", btn.tone === "accent" && "btn-primary")}
+                              className={cx("btn h-7 px-2.5 text-xs", btn.tone === "danger" && "btn-danger")}
                               onClick={() => {
                                 if (btn.action) {
                                   void invokeAction({

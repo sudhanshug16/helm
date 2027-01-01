@@ -53,6 +53,7 @@ export interface AppEditorProps {
   pageData?: AppsPageResult;
   pageLoading?: boolean;
   offline?: boolean;
+  initialSelectedId?: ComponentId;
   /** Prompt passed from Apps home "What should it do?" or an error's "Ask Helm to fix it". */
   initialPrompt?: { text: string; autoSend?: boolean; nonce: number };
   /** Optional custom send hook for played-agent tests. */
@@ -98,6 +99,7 @@ export function AppEditor({
   pageData,
   pageLoading,
   offline = false,
+  initialSelectedId,
   initialPrompt,
   customChatSend,
   onSelectPage,
@@ -125,7 +127,7 @@ export function AppEditor({
   const [recoveredNotice, setRecoveredNotice] = useState<boolean>(Boolean(recovered));
   const [undoStack, setUndoStack] = useState<AppDoc[]>([]);
   const [redoStack, setRedoStack] = useState<AppDoc[]>([]);
-  const [selectedId, setSelectedId] = useState<ComponentId | undefined>();
+  const [selectedId, setSelectedId] = useState<ComponentId | undefined>(initialSelectedId);
   const [saving, setSaving] = useState(false);
   const [unsaved, setUnsaved] = useState<boolean>(Boolean(recovered));
   const [notice, setNotice] = useState<string>();
