@@ -223,14 +223,49 @@ New-Item -ItemType Directory -Force -Path $resDst | Out-Null
 $stagedExe = Join-Path $stage "helm.exe"
 Copy-Item -Path $HelmExe -Destination $stagedExe
 
-# Compile helm.rc (icon + version info) -> resource DLL -> inject into staged helm.exe
+# Compile helm.rc (icon + PerMonitorV2/UTF-8 manifest + version info) -> resource DLL -> inject into staged helm.exe
 $icoEsc = $icoPath.Replace('\', '\\')
+$appManifest = Join-Path $OutDir "helm-app.manifest"
+Set-Content -Path $appManifest -Encoding UTF8 -Value @"
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"
+          xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <assemblyIdentity version="$($verNums[0]).$($verNums[1]).$($verNums[2]).0"
+                    processorArchitecture="amd64"
+                    name="Helm.Desktop"
+                    type="win32"/>
+  <description>Helm Desktop</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+                        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"@
+$appManEsc = $appManifest.Replace('\', '\\')
 $helmRc = Join-Path $OutDir "helm-app.rc"
 $helmRes = Join-Path $OutDir "helm-app.res"
 $helmResDll = Join-Path $OutDir "helm-app-res.dll"
 Set-Content -Path $helmRc -Encoding Ascii -Value @"
 #include <winver.h>
 1 ICON "$icoEsc"
+1 24 "$appManEsc"
 1 VERSIONINFO
 FILEVERSION $verComma
 PRODUCTVERSION $verComma
@@ -262,9 +297,9 @@ END
 Compile-ResourceFile -RcPath $helmRc -ResPath $helmRes
 & link.exe /NOLOGO /DLL /NOENTRY /MACHINE:X64 "/OUT:$helmResDll" $helmRes | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "link.exe resource DLL failed (exit $LASTEXITCODE)" }
-# RT_ICON=3, RT_GROUP_ICON=14, RT_VERSION=16
-[HelmResPatcher]::CopyResources($helmResDll, $stagedExe, @(3, 14, 16))
-Remove-Item -Force -ErrorAction SilentlyContinue $helmRc, $helmRes, $helmResDll
+# RT_ICON=3, RT_GROUP_ICON=14, RT_VERSION=16, RT_MANIFEST=24
+[HelmResPatcher]::CopyResources($helmResDll, $stagedExe, @(3, 14, 16, 24))
+Remove-Item -Force -ErrorAction SilentlyContinue $helmRc, $helmRes, $helmResDll, $appManifest
 
 # Switch helm.exe to Windows GUI subsystem so double-clicking never flashes a console window.
 & editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS $stagedExe | Out-Null
@@ -353,7 +388,7 @@ $winNative = Join-Path $here "native\windows"
     (Join-Path $winNative "Zip.c") `
     $instRes `
     -luser32 -lshell32 -lgdi32 -ladvapi32 -lole32 -lcomctl32 -luuid `
-    -Wl,/SUBSYSTEM:WINDOWS `
+    "-Wl,/SUBSYSTEM:WINDOWS" `
     -o $stubExe
 if ($LASTEXITCODE -ne 0) { throw "clang failed building Windows installer stub (exit $LASTEXITCODE)" }
 Remove-Item -Force -ErrorAction SilentlyContinue $instRc, $instRes, $instManifest
