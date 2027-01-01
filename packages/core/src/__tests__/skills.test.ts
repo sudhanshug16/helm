@@ -10,19 +10,22 @@ import { replicatedSnapshot, syncPair } from "./helpers";
 
 
 describe("built-in skills", () => {
-  test("seeds general, builder and browser once, with their effort and tool scope", () => {
+  test("seeds general, builder, browser and build-an-app once, with their effort and tool scope", () => {
     const core = new HelmCore();
     expect(core.skills.list()).toEqual([]);
     expect(core.oplog.count()).toBe(0);
-    expect(core.skills.seedBuiltins()).toBe(3);
+    expect(core.skills.seedBuiltins()).toBe(4);
     const bySlug = Object.fromEntries(core.skills.list().map((s) => [s.slug, s]));
-    expect(Object.keys(bySlug).sort()).toEqual([...BUILTIN_SKILL_SLUGS].sort());
+    expect(Object.keys(bySlug).sort()).toEqual([...BUILTIN_SKILL_SLUGS, "build-an-app"].sort());
     expect(bySlug.browser).toMatchObject({ id: skillIdForSlug("browser"), builtin: true, defaultEffort: "low", scopeTools: ["helm_browser_*", "skill_read"] });
     expect(bySlug.browser?.body).toContain("browser work only");
     expect(bySlug.builder).toMatchObject({ builtin: true, defaultEffort: "high" });
     expect(bySlug.builder?.body).toMatch(/verify/i);
     expect(bySlug.builder?.scopeTools).toBeUndefined();
     expect(bySlug.general).toMatchObject({ builtin: true, defaultEffort: "high" });
+    expect(bySlug["build-an-app"]).toMatchObject({ id: skillIdForSlug("build-an-app"), builtin: true, defaultEffort: "high" });
+    expect(bySlug["build-an-app"]!.body.split("\n").length).toBeLessThan(150);
+    expect(bySlug["build-an-app"]?.body).toContain("helm_app_look");
 
     const ops = core.oplog.count();
     expect(core.skills.seedBuiltins()).toBe(0);
@@ -32,7 +35,7 @@ describe("built-in skills", () => {
   test("seedDefaults seeds the built-ins next to the canonical Helm agent", () => {
     const core = new HelmCore({ seedDefaults: true });
     expect(core.listRoles().map((r) => r.slug)).toEqual(["helm"]);
-    expect(core.skills.list().map((s) => s.slug).sort()).toEqual(["browser", "builder", "general"]);
+    expect(core.skills.list().map((s) => s.slug).sort()).toEqual(["browser", "build-an-app", "builder", "general"]);
   });
 
   test("pods that seed independently converge on one row per built-in", () => {
@@ -41,7 +44,7 @@ describe("built-in skills", () => {
     a.skills.seedBuiltins();
     b.skills.seedBuiltins();
     syncPair(a, b);
-    expect(a.skills.list()).toHaveLength(3);
+    expect(a.skills.list()).toHaveLength(4);
     expect(replicatedSnapshot(a).skills).toEqual(replicatedSnapshot(b).skills);
     // A real edit wins over the seed on both pods.
     a.skills.upsert({ slug: "builder", description: "Ship it" });
@@ -96,9 +99,9 @@ describe("skill store CRUD", () => {
     expect(await dispatchRpc(rpc, { id: "3", method: "skills.get", params: { id } })).toMatchObject({ ok: true });
     expect(await dispatchRpc(rpc, { id: "4", method: "skills.archive", params: { id } })).toMatchObject({ ok: true, result: { skill: { archivedAt: expect.any(String) } } });
     const list = await dispatchRpc(rpc, { id: "5", method: "skills.list", params: {} });
-    expect((list as { result: { skills: { slug: string }[] } }).result.skills.map((s) => s.slug)).toEqual(["browser", "builder", "general"]);
+    expect((list as { result: { skills: { slug: string }[] } }).result.skills.map((s) => s.slug)).toEqual(["browser", "build-an-app", "builder", "general"]);
     const all = await dispatchRpc(rpc, { id: "6", method: "skills.list", params: { includeArchived: true } });
-    expect((all as { result: { skills: unknown[] } }).result.skills).toHaveLength(4);
+    expect((all as { result: { skills: unknown[] } }).result.skills).toHaveLength(5);
     expect(await dispatchRpc(rpc, { id: "7", method: "skills.get", params: { slug: "nope" } })).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
 });

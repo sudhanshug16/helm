@@ -554,7 +554,7 @@ describe("helm_show validation, limits, blob store, chats.uis RPC, and model his
       expect(out).toContain("raw HTML");
     }
 
-    // Studio draft app snapshot + warning
+    // Unified app snapshot (no draft/published split: created apps are immediately live)
     const created = t.daemon.studio.create({ name: "Orders" });
     const appRes = await t.daemon.tools.invoke(
       "helm_show",
@@ -569,11 +569,10 @@ describe("helm_show validation, limits, blob store, chats.uis RPC, and model his
     expect(appRes.status).toBe("ok");
     if (appRes.status === "ok") {
       expect(String(appRes.output)).toMatch(/^shown as ui_/);
-      expect(String(appRes.output)).toContain("not published yet");
     }
     const storedAppUi = t.daemon.core.chatUis.listByThread(thread.id).find((u) => u.kind === "app")!;
     expect(storedAppUi.payload.snapshotAt).toBeDefined();
-    expect(storedAppUi.payload.snapshot).toMatchObject({ appName: "Orders", draftOnly: true });
+    expect(storedAppUi.payload.snapshot).toMatchObject({ appName: "Orders", pageId: created.draft.homePageId });
 
     // Unknown pageId returns a single-line error
     const badPage = await t.daemon.tools.invoke(

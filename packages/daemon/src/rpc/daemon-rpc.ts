@@ -6,6 +6,7 @@ import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
 import { resolveChatUiPayload } from "../agents/chat-ui-tools";
+import { keepChatUiAsApp } from "../agents/app-tools";
 import { dispatchTask } from "../triggers/board";
 import { TriggerMethods } from "../triggers/rpc";
 import { MeshPeerError } from "../mesh/sync-manager";
@@ -332,7 +333,16 @@ export const DaemonMethods = {
   "apps.goBack": system(DaemonSystemMethods["apps.goBack"], (p, d) => d.apps.store.goBack(p.appId, p.versionId, p.words)),
   "apps.bindSlot": system(DaemonSystemMethods["apps.bindSlot"], (p, d) => d.apps.store.bindSlot(p.appId, p.slot, p.connectionId)),
   "apps.dismissNews": system(DaemonSystemMethods["apps.dismissNews"], (p, d) => d.apps.store.dismissNews(p.appId)),
-  "apps.keep": system(DaemonSystemMethods["apps.keep"], (p, d) => d.apps.store.keep(p)),
+  "apps.keep": system(DaemonSystemMethods["apps.keep"], (p, d) => {
+    if (p.chatUiId) {
+      const kept = keepChatUiAsApp(
+        { core: d.core, apps: d.apps, attachments: d.attachments, mcpClients: d.mcpClients },
+        { chatUiId: p.chatUiId, name: p.name, description: p.description },
+      );
+      return { summary: kept.summary, doc: kept.doc, version: kept.version };
+    }
+    return d.apps.store.keep({ name: p.name!, description: p.description, doc: p.doc! });
+  }),
   "apps.page": system(DaemonSystemMethods["apps.page"], (p, d, ctx) => d.apps.runtime.page(p, ctx.signal)),
   "apps.action": system(DaemonSystemMethods["apps.action"], (p, d, ctx) => d.apps.runtime.action(p, ctx.signal)),
   "apps.autoPage": system(DaemonSystemMethods["apps.autoPage"], (p, d, ctx) => d.apps.runtime.autoPage(p, ctx.signal)),

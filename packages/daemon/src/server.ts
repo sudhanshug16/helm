@@ -1,6 +1,7 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerAutomationAndHubTools } from "./agents/automation-tools";
 import { registerChatUiTools } from "./agents/chat-ui-tools";
+import { registerAppTools } from "./agents/app-tools";
 import { registerTriggerTools } from "./agents/trigger-tools";
 import { registerWaitTool } from "./continuity/wait-tool";
 import { mcpServerInventory } from "./agents/mcp-access";
@@ -20,6 +21,7 @@ import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTempl
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
 import { AppsService } from "./apps";
+import { AppLookService } from "./apps/look";
 import { StudioService } from "./studio/service";
 import { allowedConnections, suggestStudioEdit } from "./studio/suggest";
 import { AutoCorrector } from "./events/auto-correct";
@@ -319,6 +321,8 @@ export class HelmDaemon {
   readonly automationRunner: AutomationRunner;
   /** Unified Apps store, runtime, and Hub/company setup service (A1/A3/A4). */
   readonly apps: AppsService;
+  /** Headless screenshot & layout inspection service for `helm_app_look` (A8). */
+  readonly appLook: AppLookService;
   /** Helm Studio Apps: compatibility facade over the unified Apps store. */
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
@@ -467,6 +471,11 @@ export class HelmDaemon {
       },
     });
     this.apps = new AppsService(this.core);
+    this.appLook = new AppLookService({
+      apps: this.apps,
+      mcpClients: this.mcpClients,
+      dataDir: this.config.dataDir,
+    });
     this.studio = new StudioService({
       dataDir: this.config.dataDir,
       assistant: {
@@ -755,8 +764,17 @@ export class HelmDaemon {
     registerChatUiTools(this.tools, {
       core: this.core,
       attachments: this.attachments,
+      apps: this.apps,
       studio: this.studio,
       mcpClients: this.mcpClients,
+    });
+    registerAppTools(this.tools, {
+      core: this.core,
+      apps: this.apps,
+      look: this.appLook,
+      attachments: this.attachments,
+      mcpClients: this.mcpClients,
+      mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
     });
     const computers = new Computers({
       core: this.core,
@@ -1663,7 +1681,7 @@ export class HelmDaemon {
     await this.t3McpWatcher.stop();
     this.mcpClients.close();
     this.mcpOAuth.close();
-    await Promise.all([this.cdpBrowser.stop(), this.publicBrowser?.stop()]);
+    await Promise.all([this.cdpBrowser.stop(), this.publicBrowser?.stop(), this.appLook.close()]);
     for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
     if (this.config.dbPath === ":memory:") this.attachments.destroy();
