@@ -18,6 +18,7 @@ import {
   type ComponentId,
   type PageId,
   type QueryId,
+  redactText,
   staticCheckApp,
   type StudioIssue,
   ulid,
@@ -547,17 +548,25 @@ export class AppRuntimeService {
   // ---------------------------------------------------------------------------
 
   async recordHistory(
-    input: { connection: string; resource: string; recordId: string; limit?: number },
+    input: { appId?: AppId; connection: string; resource: string; recordId: string; limit?: number },
     signal?: AbortSignal,
   ): Promise<{ items: { id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[] }> {
-    return await fetchRecordHistory(input, { mcp: this.requireMcp(), schemaWatch: this.schemaWatch }, signal);
+    return await fetchRecordHistory(
+      input,
+      { core: this.core, mcp: this.requireMcp(), mcpOAuth: this.deps.mcpOAuth, schemaWatch: this.schemaWatch },
+      signal,
+    );
   }
 
   async recordComments(
-    input: { connection: string; resource: string; recordId: string; addText?: string },
+    input: { appId?: AppId; connection: string; resource: string; recordId: string; addText?: string },
     signal?: AbortSignal,
   ): Promise<{ items: { id: string; at: string; by: string; text: string }[] }> {
-    return await fetchRecordComments(input, { mcp: this.requireMcp(), schemaWatch: this.schemaWatch }, signal);
+    return await fetchRecordComments(
+      input,
+      { core: this.core, mcp: this.requireMcp(), mcpOAuth: this.deps.mcpOAuth, schemaWatch: this.schemaWatch },
+      signal,
+    );
   }
 
   async flagIssue(input: {
@@ -571,8 +580,8 @@ export class AppRuntimeService {
     const entry: FlaggedAppIssue = {
       issueId,
       appId: input.appId,
-      title: input.title,
-      ...(input.detail ? { detail: input.detail } : {}),
+      title: redactText(input.title),
+      ...(input.detail ? { detail: redactText(input.detail) } : {}),
       ...(input.sourceId ? { sourceId: input.sourceId } : {}),
       ...(input.componentId ? { componentId: input.componentId } : {}),
       at: this.clock().toISOString(),

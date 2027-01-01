@@ -1,3 +1,5 @@
+import { redactText, redactValue } from "@helm/protocol";
+
 export type LogLevel = "debug" | "info" | "warn" | "error" | "silent";
 
 export interface Logger {
@@ -9,21 +11,16 @@ export interface Logger {
 
 const ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40, silent: 100 };
 
-/** Keys whose values are never written to logs. */
-const REDACT = /(token|secret|password|authorization|api[_-]?key|signature|cookie)/i;
-
 function redact(data: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   if (!data) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(data)) out[k] = REDACT.test(k) ? "[redacted]" : v;
-  return out;
+  return redactValue(data);
 }
 
 export function createLogger(level: LogLevel = "info", scope = "helmd"): Logger {
   const min = ORDER[level];
   const write = (lvl: Exclude<LogLevel, "silent">, msg: string, data?: Record<string, unknown>) => {
     if (ORDER[lvl] < min) return;
-    const line = JSON.stringify({ t: new Date().toISOString(), lvl, scope, msg, ...redact(data) });
+    const line = JSON.stringify({ t: new Date().toISOString(), lvl, scope, msg: redactText(msg), ...redact(data) });
     if (lvl === "error" || lvl === "warn") console.error(line);
     else console.log(line);
   };

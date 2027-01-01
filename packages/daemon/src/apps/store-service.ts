@@ -2,6 +2,7 @@ import { type AppRecord, type AppVersionRecord, HelmCore, HelmError } from "@hel
 import {
   type AppDoc,
   type AppId,
+  type AppOrigin,
   type AppsCreateInput,
   type AppsEditInput,
   type AppsEditResult,
@@ -16,14 +17,21 @@ import {
   changes,
   createBlankApp,
   describeLockedNotice,
+  enforceLocks,
   newStudioId,
   staticCheckApp,
   words,
 } from "@helm/protocol";
 import {
   enforceCompanyAppGuards,
+  findCompanyProvenanceForDoc,
+  findLatestCompanyBaseDoc,
   formatAdminRecallMessage,
+  getActiveAppLocks,
+  getActivePartRecalls,
   getWholeAppRecall,
+  recordCompanyAppProvenance,
+  stripRecalledPartsFromDoc,
 } from "./recalls";
 
 export function toAppSummary(app: AppRecord, doc?: AppDoc): AppSummary {
@@ -86,27 +94,74 @@ export class AppStoreService {
     };
   }
 
-  create(input: AppsCreateInput): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
-    if (input.doc?.id) {
-      const prior = this.core.apps.get(input.doc.id, { includeDeleted: true });
-      if (prior?.origin?.hubAppId) {
-        const recall = getWholeAppRecall(this.core, prior.origin.hubAppId);
-        if (recall) throw new HelmError("forbidden", formatAdminRecallMessage(recall.reason));
+  create(
+    input: AppsCreateInput & { origin?: AppOrigin; sourceAppId?: AppId },
+  ): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    // Detect whether this app doc is a copy, import, kept view, or fork of a company app
+    // (even when given a fresh `doc.id`), so recalls and locks stay attached.
+    const provenance = input.origin
+      ? { hubAppId: input.origin.hubAppId, origin: input.origin, sourceAppId: input.sourceAppId }
+      : input.doc
+        ? findCompanyProvenanceForDoc(this.core, input.doc)
+        : undefined;
+
+    if (provenance) {
+      const wholeRecall = getWholeAppRecall(this.core, provenance.hubAppId);
+      if (wholeRecall) {
+        throw new HelmError("forbidden", formatAdminRecallMessage(wholeRecall.reason));
       }
     }
-    const doc = input.doc
+
+    let doc = input.doc
       ? canonicalAppDoc({ ...input.doc, name: input.name, ...(input.icon !== undefined ? { icon: input.icon } : {}), ...(input.description !== undefined ? { description: input.description } : {}) })
       : createBlankApp({ name: input.name, icon: input.icon, description: input.description });
+
+    let inheritedBase: { origin: AppOrigin; doc: AppDoc } | undefined;
+    if (provenance) {
+      const partRecalls = getActivePartRecalls(this.core, provenance.hubAppId);
+      if (partRecalls.length > 0) {
+        doc = stripRecalledPartsFromDoc(doc, partRecalls, doc.homePageId).doc;
+      }
+      inheritedBase = findLatestCompanyBaseDoc(this.core, provenance.hubAppId, provenance.sourceAppId);
+      const locks = getActiveAppLocks(this.core, provenance.hubAppId);
+      if (locks.length > 0 && inheritedBase) {
+        const baseForId = canonicalAppDoc({ ...inheritedBase.doc, id: doc.id });
+        doc = canonicalAppDoc({
+          ...enforceLocks(baseForId, doc, locks, { itemKind: "app" }).result,
+          id: doc.id,
+          revision: doc.revision,
+        });
+      }
+    }
+
     const check = staticCheckApp(doc);
     if (!check.ok) {
       throw new HelmError("bad_request", check.oneLineIssues[0] ?? "App has validation errors.", { issues: check.issues });
     }
+
+    const effectiveOrigin = provenance ? (inheritedBase?.origin ?? provenance.origin) : undefined;
     const created = this.core.apps.create({
       doc,
       icon: input.icon,
       about: input.description,
       words: input.words ?? `Created "${doc.name}"`,
+      ...(effectiveOrigin ? { origin: effectiveOrigin } : {}),
     });
+
+    if (effectiveOrigin) {
+      const baseSnapshotDoc = inheritedBase
+        ? canonicalAppDoc({ ...inheritedBase.doc, id: created.app.id })
+        : created.doc;
+      this.core.apps.putBaseSnapshot(created.app.id, effectiveOrigin, baseSnapshotDoc);
+      recordCompanyAppProvenance(this.core, {
+        hubAppId: effectiveOrigin.hubAppId,
+        appId: created.app.id,
+        release: effectiveOrigin.release,
+        baseHash: effectiveOrigin.baseHash,
+        doc: baseSnapshotDoc,
+      });
+    }
+
     return {
       summary: toAppSummary(created.app, created.doc),
       doc: created.doc,
@@ -114,7 +169,16 @@ export class AppStoreService {
     };
   }
 
-  keep(input: { name: string; description?: string; doc: AppDoc }): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+  keep(input: {
+    name: string;
+    description?: string;
+    doc: AppDoc;
+    origin?: AppOrigin;
+    sourceAppId?: AppId;
+  }): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    const provenance = input.origin
+      ? { hubAppId: input.origin.hubAppId, origin: input.origin, sourceAppId: input.sourceAppId }
+      : findCompanyProvenanceForDoc(this.core, input.doc);
     const freshId = newStudioId("app");
     const doc = canonicalAppDoc({
       ...input.doc,
@@ -129,6 +193,7 @@ export class AppStoreService {
       icon: doc.icon,
       doc,
       words: `Kept "${doc.name}" from chat`,
+      ...(provenance ? { origin: provenance.origin, sourceAppId: provenance.sourceAppId } : {}),
     });
   }
 

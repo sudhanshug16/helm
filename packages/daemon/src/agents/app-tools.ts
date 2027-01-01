@@ -561,7 +561,14 @@ export function keepChatUiAsApp(
   }
   const ui = deps.attachments ? resolveChatUiPayload(rawUi, deps.attachments) : rawUi;
   let existingApp: AppDoc | undefined;
+  let sourceOrigin: import("@helm/protocol").AppOrigin | undefined;
+  let sourceAppId: AppId | undefined;
   if (ui.kind === "app" && ui.payload.app?.appId) {
+    const sourceRec = deps.core.apps.get(ui.payload.app.appId, { includeDeleted: true });
+    if (sourceRec?.origin) {
+      sourceOrigin = sourceRec.origin;
+      sourceAppId = sourceRec.id;
+    }
     try {
       existingApp = deps.apps.store.get(ui.payload.app.appId).doc;
     } catch {
@@ -578,6 +585,7 @@ export function keepChatUiAsApp(
     name: doc.name,
     description: doc.description,
     doc,
+    ...(sourceOrigin ? { origin: sourceOrigin, sourceAppId } : {}),
   });
   return { ...kept, isSnapshot };
 }

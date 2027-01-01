@@ -2,7 +2,7 @@ import { HelmError, sourceId, type HelmCore, type SetupItemRecord } from "@helm/
 import {
   apply,
   canonicalJson,
-  describeLockedNotice,
+  describeLockedStayNotice,
   DictationPolishProvider,
   DictationProvider,
   enforceLocks,
@@ -684,12 +684,73 @@ export class CompanySetupEngine {
     let conflictCount = 0;
     const needsAgreement: string[] = [];
     const newsBits: string[] = [];
-    const presentKeys = new Set<string>();
+    const presentKeys = new Set<string>(applicableItems.map((spec) => itemKey(spec.kind, spec.itemId)));
 
-    // Apply each item independently so one failing item never breaks the rest or corrupts old state.
+    // 1. Apply recalls & removals FIRST, before any merging, so nothing failing on another item can block a recall.
+    for (const rec of this.deps.core.setupItems.list()) {
+      const key = itemKey(rec.kind, rec.itemId);
+      if (presentKeys.has(key)) continue;
+      if (rec.state === "removed_upstream") continue;
+
+      const label = shared.itemMeta[key]?.label ?? inferItemLabel(rec.kind, rec.itemId, rec.base);
+      const recallReason = recallMap.get(key);
+      const recalled = recallReason !== undefined;
+
+      try {
+        if (rec.kind === "app") {
+          const res = await this.deps.removeAppItem(rec.itemId, payload.release, {
+            recalled,
+            reason: recallReason,
+          });
+          this.deps.core.setupItems.markRemovedUpstream("app", rec.itemId, payload.release);
+          if (res.changed) updatedCount++;
+          if (res.news) newsBits.push(res.news);
+          continue;
+        }
+
+        const currentLocal = this.readLocalItem(rec.kind, rec.itemId, pod);
+        if (currentLocal === undefined) {
+          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
+          continue;
+        }
+
+        const locallyEdited = !eq(rec.base, currentLocal);
+        if (recalled) {
+          // Recall ("must go"): remove from all, keep what the person did in history.
+          this.pushHistory(pod, key, payload.release, currentLocal, `Saved before removal: ${recallReason}`);
+          this.removeLocalItem(rec.kind, rec.itemId, pod);
+          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
+          updatedCount++;
+          newsBits.push(
+            locallyEdited
+              ? `Removed ${label} (${scrubPlainWords(recallReason, 120)}). Your earlier version is saved in history.`
+              : `Removed ${label} (${scrubPlainWords(recallReason, 120)}).`,
+          );
+        } else if (!locallyEdited) {
+          // Unchanged locally: quietly remove and note why.
+          this.pushHistory(pod, key, payload.release, currentLocal, "Removed in company update");
+          this.removeLocalItem(rec.kind, rec.itemId, pod);
+          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
+          updatedCount++;
+          newsBits.push(`Removed ${label}.`);
+        } else {
+          // Locally customized: keep the person's own copy and detach from company setup.
+          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
+          updatedCount++;
+          newsBits.push(`The company removed ${label}. Your own version stayed.`);
+        }
+      } catch (e) {
+        this.recordErrorOnce(
+          key,
+          payload.release,
+          `Could not finish removing ${label}. Your previous version is still working.`,
+        );
+      }
+    }
+
+    // 2. Apply each active item independently so one failing item never breaks the rest or corrupts old state.
     for (const spec of applicableItems) {
       const key = itemKey(spec.kind, spec.itemId);
-      presentKeys.add(key);
 
       const label = spec.label ? scrubPlainWords(spec.label, 80) : inferItemLabel(spec.kind, spec.itemId, spec.data);
       shared.itemMeta[key] = {
@@ -755,68 +816,6 @@ export class CompanySetupEngine {
           key,
           payload.release,
           `Could not update ${label}. Your previous version is still working.`,
-        );
-      }
-    }
-
-    // Handle items previously installed from company setup that are NO LONGER in this release (removed or recalled).
-    for (const rec of this.deps.core.setupItems.list()) {
-      const key = itemKey(rec.kind, rec.itemId);
-      if (presentKeys.has(key)) continue;
-      if (rec.state === "removed_upstream") continue;
-
-      const label = shared.itemMeta[key]?.label ?? inferItemLabel(rec.kind, rec.itemId, rec.base);
-      const recallReason = recallMap.get(key);
-      const recalled = recallReason !== undefined;
-
-      try {
-        if (rec.kind === "app") {
-          const res = await this.deps.removeAppItem(rec.itemId, payload.release, {
-            recalled,
-            reason: recallReason,
-          });
-          this.deps.core.setupItems.markRemovedUpstream("app", rec.itemId, payload.release);
-          if (res.changed) updatedCount++;
-          if (res.news) newsBits.push(res.news);
-          continue;
-        }
-
-        const currentLocal = this.readLocalItem(rec.kind, rec.itemId, pod);
-        if (currentLocal === undefined) {
-          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
-          continue;
-        }
-
-        const locallyEdited = !eq(rec.base, currentLocal);
-        if (recalled) {
-          // Recall ("must go"): remove from all, keep what the person did in history.
-          this.pushHistory(pod, key, payload.release, currentLocal, `Saved before removal: ${recallReason}`);
-          this.removeLocalItem(rec.kind, rec.itemId, pod);
-          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
-          updatedCount++;
-          newsBits.push(
-            locallyEdited
-              ? `Removed ${label} (${scrubPlainWords(recallReason, 120)}). Your earlier version is saved in history.`
-              : `Removed ${label} (${scrubPlainWords(recallReason, 120)}).`,
-          );
-        } else if (!locallyEdited) {
-          // Unchanged locally: quietly remove and note why.
-          this.pushHistory(pod, key, payload.release, currentLocal, "Removed in company update");
-          this.removeLocalItem(rec.kind, rec.itemId, pod);
-          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
-          updatedCount++;
-          newsBits.push(`Removed ${label}.`);
-        } else {
-          // Locally customized: keep the person's own copy and detach from company setup.
-          this.deps.core.setupItems.markRemovedUpstream(rec.kind, rec.itemId, payload.release);
-          updatedCount++;
-          newsBits.push(`The company removed ${label}. Your own version stayed.`);
-        }
-      } catch (e) {
-        this.recordErrorOnce(
-          key,
-          payload.release,
-          `Could not finish removing ${label}. Your previous version is still working.`,
         );
       }
     }
@@ -1219,7 +1218,7 @@ export class CompanySetupEngine {
       const enforced = enforceLocks(rec.base, targetData, itemMeta.locked, { itemKind: input.kind });
       if (enforced.reverted.length > 0) {
         targetData = enforced.result;
-        this.recordCompanyNews(rec.release, describeLockedNotice(enforced.reverted, itemMeta.label));
+        this.recordCompanyNews(rec.release, describeLockedStayNotice(enforced.reverted));
       }
     }
 

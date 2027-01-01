@@ -1,4 +1,5 @@
 import type { AppSourceErrorKind } from "./apps-rpc";
+import { redactText } from "./redact";
 
 /**
  * Single shared plain-English error translator used by computer (daemon), desktop, and phone.
@@ -37,17 +38,8 @@ export interface PlainErrorOptions {
   isHub?: boolean;
 }
 
-const SECRET_PATTERNS: [RegExp, string][] = [
-  [/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]"],
-  [/\b(?:hhk|sk|pk|ghp|gho|xoxb|xoxp|pat)_[A-Za-z0-9_-]{8,}/g, "[redacted]"],
-  [/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[redacted]@"],
-];
-
 function redactTechnicalDetails(text: string): string {
-  let out = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
-  for (const [re, replacement] of SECRET_PATTERNS) {
-    out = out.replace(re, replacement);
-  }
+  let out = redactText(text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim());
   if (out.length > 600) out = `${out.slice(0, 597).trimEnd()}…`;
   return out;
 }
@@ -70,9 +62,9 @@ export function looksTechnicalError(raw: string): boolean {
   );
 }
 
-/** Strip garbled prose suffixes and keep a plain-English error concise. */
+/** Strip garbled prose suffixes and keep a plain-English error concise and redacted. */
 function cleanPlainSentence(text: string, maxChars = 260): string {
-  let out = text.replace(/\s*\(fields:\s*[^)]+\)\s*$/i, "").replace(/\s+/g, " ").trim();
+  let out = redactText(text.replace(/\s*\(fields:\s*[^)]+\)\s*$/i, "").replace(/\s+/g, " ").trim());
   if (out.length > maxChars) out = `${out.slice(0, maxChars - 3).trimEnd()}…`;
   return out;
 }
@@ -140,7 +132,8 @@ export function toPlainError(err: unknown, opts: PlainErrorOptions = {}): PlainE
       : subject
         ? `${subject} changed what it expects. This page needs an update.`
         : "This service changed what it expects. This page needs an update.";
-    const schemaDiff = opts.schemaDiff ?? (raw && looksTechnicalError(raw) ? raw.slice(0, 400) : undefined);
+    const rawSchemaDiff = opts.schemaDiff ?? (raw && looksTechnicalError(raw) ? raw.slice(0, 400) : undefined);
+    const schemaDiff = rawSchemaDiff ? redactTechnicalDetails(rawSchemaDiff) : undefined;
     const details = explicitDetails ?? (rawDetails && rawDetails !== message ? rawDetails : schemaDiff);
     return {
       kind: "changed",
