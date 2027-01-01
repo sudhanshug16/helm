@@ -1,0 +1,43 @@
+/// Helm's Mac app. README.md says what is where.
+Package {
+    name: "helm"
+    entry: "helm.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "semver", source: .Blood }
+    ]
+    // What http's own packages may do. The app gives them tls.Disabled: only plain HTTP to this computer.
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["helm_*"]
+        macos: Link {
+            c_sources: [
+                "native/App.m"
+                "native/Helmd.m"
+                "native/Tray.m"
+                "native/Login.m"
+                "native/Setup.m"
+                "native/Permissions.m"
+                "native/Links.m"
+                "native/Power.m"
+                "native/Hotkeys.m"
+                "native/Dictation.m"
+                "native/Point.m"
+                "native/Clips.m"
+                "native/ClipCapture.m"
+                "native/Search.m"
+                "native/Notices.m"
+                "native/Updates.m"
+                "native/Report.m"
+            ]
+            c_flags: ["-fobjc-arc", "-Os", "-Wall", "-Wextra", "-Werror"]
+            // All the parts together need these. A framework nobody calls costs a line in the app, not memory.
+            frameworks: ["AppKit", "ApplicationServices", "Foundation", "IOKit", "ServiceManagement", "AVFoundation", "Carbon", "CoreImage", "CoreMedia", "CoreVideo", "ImageIO", "QuartzCore", "ScreenCaptureKit", "UniformTypeIdentifiers", "UserNotifications", "VideoToolbox", "WebKit"]
+        }
+    }
+}

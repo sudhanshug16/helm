@@ -24,6 +24,7 @@ import {
   ACP_DEFAULT_MODEL,
   isTerminalRunStatus,
   newId,
+  toolCallText,
   type AcpModelOption,
   type AgentRole,
   type AgentRun,
@@ -37,7 +38,7 @@ import type { Subprocess } from "bun";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
@@ -47,7 +48,7 @@ import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch,
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
@@ -257,7 +258,8 @@ export class CodexAppServerProcess {
       "initialize",
       {
         clientInfo: { name: "helm", title: "Helm", version: clientVersion },
-        capabilities: { experimentalApi: false, requestAttestation: false, optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATIONS] },
+        // For `thread/backgroundTerminals/terminate`.
+        capabilities: { experimentalApi: true, requestAttestation: false, optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATIONS] },
       },
       { timeoutMs },
     );
@@ -535,6 +537,8 @@ interface ItemMeta {
   title: string;
   target: string;
   input?: unknown;
+  /** Of a command, to end it with. */
+  processId?: string;
 }
 
 interface Turn {
@@ -548,6 +552,12 @@ interface Turn {
   messageId: MessageId;
   /** Agent message text per item id, in arrival order. */
   messages: Map<string, string>;
+  /** The agent message it is in the middle of. */
+  writing?: string;
+  /** A message that came in meanwhile: the reply is cut before it once that text is complete. */
+  cutFor?: SteerMessage;
+  /** Agent messages that went into a part of the reply that is stored. */
+  stored: Set<string>;
   toolCalls: Map<string, ToolCall>;
   itemMeta: Map<string, ItemMeta>;
   cancelled: boolean;
@@ -859,15 +869,17 @@ export class CodexAppServerRunner {
    * ending, not steerable such as review / compact, or the expected turn id no longer matches).
    * `undefined` when the run has no started turn here.
    */
-  steer(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
+  steer(runId: string, message: SteerMessage): Promise<boolean> | undefined {
     const turn = this.turnsByRun.get(runId);
     const conn = turn?.conn;
     if (!turn || turn.cancelled || !turn.turnId || !conn?.proc.alive) return undefined;
     const params = {
       threadId: turn.codexThreadId,
-      input: codexInput(message.text, message.imagePaths),
+      input: codexInput(message.text, promptImagePaths([message], this.opts.resolveAttachment)),
       expectedTurnId: turn.turnId,
     };
+    turn.cutFor ??= message;
+    if (!turn.writing) this.cutReply(turn);
     return conn.proc.request<{ turnId?: string }>("turn/steer", params, { timeoutMs: 30_000 }).then(
       () => {
         turn.steered.add(message.id);
@@ -875,19 +887,29 @@ export class CodexAppServerRunner {
         return true;
       },
       (e) => {
-        this.opts.logger.info("codex turn/steer rejected; interrupting instead", { area: "steer", runId, error: errorMessage(e) });
+        this.opts.logger.info("codex turn/steer rejected", { area: "steer", runId, error: errorMessage(e) });
         return false;
       },
     );
   }
 
-  /** Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. */
+  /**
+   * Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. Codex leaves the turn's
+   * commands running when it is interrupted, so they are ended one by one.
+   */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
     if (!turn || turn.cancelled) return false;
     this.releaseTurn(turn);
     const { conn } = turn;
-    this.interrupt(turn);
+    const commands = [...turn.itemMeta].flatMap(([id, { processId }]) => processId && turn.toolCalls.get(id)?.status === "running" ? [processId] : []);
+    void this.interrupt(turn).then(() => {
+      for (const processId of commands) {
+        conn.proc.request("thread/backgroundTerminals/terminate", { threadId: turn.codexThreadId, processId }, { timeoutMs: 30_000 }).catch((e) => {
+          this.opts.logger.warn("codex did not end a command of a stopped turn", { runId, error: errorMessage(e) });
+        });
+      }
+    });
     const timer = setTimeout(() => {
       if (this.turnsByRun.get(runId) === turn && conn.proc.alive) {
         this.opts.logger.warn("codex app-server ignored turn/interrupt; killing it", { runId, pid: conn.proc.pid });
@@ -950,6 +972,7 @@ export class CodexAppServerRunner {
       interruptPending: false,
       messageId,
       messages: new Map(),
+      stored: new Set(),
       toolCalls: new Map(),
       itemMeta: new Map(),
       cancelled: false,
@@ -970,8 +993,8 @@ export class CodexAppServerRunner {
     const partial = (): AcpTurnResult => {
       const text = this.turnText(turn);
       session.interrupted = true;
-      if (text || turn.toolCalls.size) markSeen(session, input.history, turn.steered);
-      return { text, messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+      if (text || turn.toolCalls.size || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
+      return { text, messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       const params = this.turnStartParams(session, input);
@@ -980,7 +1003,7 @@ export class CodexAppServerRunner {
       const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
       if (res?.turn?.id) {
         turn.turnId = res.turn.id;
-        if (turn.interruptPending) this.interrupt(turn);
+        if (turn.interruptPending) void this.interrupt(turn);
       }
       const done = await turn.completed;
       const toolCalls = [...turn.toolCalls.values()];
@@ -989,13 +1012,13 @@ export class CodexAppServerRunner {
       if (done.status === "failed") {
         session.interrupted = true;
         const msg = done.error?.message || turn.lastError || "turn failed";
-        const Failure = turn.toolCalls.size || turn.messages.size ? StartedWorkError : Error;
+        const Failure = turn.toolCalls.size || turn.messages.size || turn.stored.size ? StartedWorkError : Error;
         throw new Failure(`Codex: ${msg}${login.via === "own" && /(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
       markSeen(session, input.history, turn.steered);
-      return { text: this.turnText(turn), messageId, toolCalls, stopReason: "end_turn" };
+      return { text: this.turnText(turn), messageId: turn.messageId, toolCalls, stopReason: "end_turn" };
     } catch (e) {
       if (turn.cancelled) return partial();
       session.interrupted = true;
@@ -1036,6 +1059,17 @@ export class CodexAppServerRunner {
     return { text: memory ? `${memory}\n\n${body}` : body, imagePaths: promptImagePaths(messages, resolveAttachment) };
   }
 
+  /** Put what the turn wrote so far before the message that came in, and the rest of the reply below it. */
+  private cutReply(turn: Turn): void {
+    const message = turn.cutFor;
+    turn.cutFor = turn.writing = undefined;
+    if (!message || turn.cancelled) return;
+    const text = this.turnText(turn);
+    for (const id of turn.messages.keys()) turn.stored.add(id);
+    turn.messages.clear();
+    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
+  }
+
   private turnText(turn: Turn): string {
     return [...turn.messages.values()].map((t) => t.trim()).filter(Boolean).join("\n\n").trim();
   }
@@ -1060,7 +1094,7 @@ export class CodexAppServerRunner {
     }
   }
 
-  private interrupt(turn: Turn): void {
+  private async interrupt(turn: Turn): Promise<void> {
     const { conn } = turn;
     if (!conn.proc.alive) return;
     if (!turn.turnId) {
@@ -1068,7 +1102,7 @@ export class CodexAppServerRunner {
       return;
     }
     turn.interruptPending = false;
-    conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch((e) => {
+    await conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch((e) => {
       this.opts.logger.debug("codex turn/interrupt failed", { runId: turn.runId, error: errorMessage(e) });
     });
   }
@@ -1246,7 +1280,7 @@ export class CodexAppServerRunner {
       case "turn/started":
         if (!turn.turnId && p.turn?.id) {
           turn.turnId = String(p.turn.id);
-          if (turn.interruptPending) this.interrupt(turn);
+          if (turn.interruptPending) void this.interrupt(turn);
         }
         return;
       case "turn/completed": {
@@ -1291,6 +1325,8 @@ export class CodexAppServerRunner {
   private appendAgentText(turn: Turn, itemId: string, delta: string): void {
     if (!delta) return;
     turn.thinking = false;
+    if (turn.writing !== itemId) this.cutReply(turn);
+    turn.writing = itemId;
     const prior = turn.messages.get(itemId);
     let out = delta;
     if (prior === undefined) {
@@ -1306,7 +1342,7 @@ export class CodexAppServerRunner {
   private onAgentMessageCompleted(turn: Turn, item: CodexThreadItem): void {
     const text = typeof item.text === "string" ? item.text : "";
     const streamed = turn.messages.get(item.id);
-    if (!text) return;
+    if (!text || turn.stored.has(item.id)) return;
     if (streamed === undefined || !streamed.trim()) {
       this.appendAgentText(turn, item.id, text);
       turn.messages.set(item.id, text);
@@ -1319,7 +1355,10 @@ export class CodexAppServerRunner {
     if (!item || typeof item.type !== "string" || !item.id) return;
     switch (item.type) {
       case "agentMessage":
-        if (completed) this.onAgentMessageCompleted(turn, item);
+        if (completed) {
+          this.onAgentMessageCompleted(turn, item);
+          this.cutReply(turn);
+        }
         return;
       case "reasoning":
         if (!completed && !turn.thinking) {
@@ -1336,10 +1375,11 @@ export class CodexAppServerRunner {
     const d = describeItem(item);
     if (!d) return;
     turn.thinking = false;
-    turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input });
+    turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input, ...(typeof item.processId === "string" && { processId: item.processId }) });
     const prev = turn.toolCalls.get(item.id);
-    const status: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
-    const done = status === "succeeded" || status === "failed" || (completed && status === "blocked");
+    const reported: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
+    const status = turn.cancelled ? statusAfterCancel(reported, prev?.status) : reported;
+    const done = status === "succeeded" || status === "failed" || status === "stopped" || (completed && status === "blocked");
     turn.toolCalls.set(item.id, {
       ...prev,
       id: item.id,
@@ -1352,7 +1392,7 @@ export class CodexAppServerRunner {
       ...(done ? { finishedAt: new Date().toISOString() } : {}),
     });
     this.publishToolCall(turn, item.id);
-    if (!completed) this.telemetry(turn, `⚙ ${d.title}`, true);
+    if (!completed) this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(item.id)!, status: "running" }), true);
   }
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */

@@ -1,0 +1,155 @@
+/// Bringing things up in the Ardia browser, where Helm's interface is.
+namespace helm.ardia
+
+pub const BUNDLE: str = "dev.ardia.browser"
+
+/// What the app keeps in `ardia.json` about Ardia, for this person's eyes only: the key is what Helm's pages send along.
+@derive(std.Json)
+pub struct Saved {
+    /// The person added Helm to Ardia.
+    pub added: bool = false
+    pub key: str = ""
+    /// What the app wrote into Ardia, file by file with a fingerprint each, so that a copy someone changed is recognised.
+    pub files: Map<str, str> = Map.new()
+    /// The plugin has reached helmd since it was put there, so the person switched it on.
+    @std.Json(rename: "turnedOn") pub turned_on: bool = false
+    @std.Json(rename: "permissionsSeen") pub permissions_seen: bool = false
+    /// Open at Login was set once. From then on it is the person's switch.
+    @std.Json(rename: "loginSet") pub login_set: bool = false
+}
+
+/// Something on its way into Ardia.
+priv struct Way { id: u64, place: helm.link.Place, url: str, shown: bool = false }
+
+pub struct State {
+    pub saved: Saved = Saved {}
+    priv ways: Vec<Way> = []
+    priv count: u64 = 0
+    /// The address somebody wanted while Ardia was missing or helmd was down. Setup opens it when all is there.
+    pub wanted: str = ""
+}
+pub fn State.new() -> State { State {} }
+
+/// Empty while Helm isn't in Ardia: then every call is refused.
+pub fn State.key(s: State) -> str { if s.saved.added { s.saved.key.clone() } else { "" } }
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    let (what, id) = split(msg.kind)
+    match what {
+        "started" => app.ardia.saved = load(app.config)
+        // The menu bar item's own line.
+        "menu" => open(mut app, "")
+        "go" => go(mut app, id, true)
+        "shown" => {
+            let .Some(i) = find(app, id) else { return }
+            app.ardia.ways[i].shown = msg.data == "yes"
+            // The plugin has put it on screen, so Ardia only has to come to the front.
+            launch(app.config, if msg.data == "yes" { "" } else { app.ardia.ways[i].url }, "opened $id")
+        }
+        "opened" => {
+            let .Some(i) = find(app, id) else { return }
+            let w = app.ardia.ways.remove(i) catch { NotFound {} => return }
+            // The search panel stays over the browser until then.
+            app.tell("search", "there", "")
+            if msg.data == "yes" { return }
+            helm.log.warn(app.config, "app", "could not open Ardia", "")
+            missing(mut app, w.url)
+        }
+        _ => {}
+    }
+}
+
+priv fn split(kind: str) -> (str, u64) {
+    let w = kind.split(" ")
+    (w[0].clone(), if w.len() > 1 { std.num.parse_u64(w[1]) ?? 0 } else { 0 })
+}
+priv fn find(app: helm.App, id: u64) -> Option<u64> { app.ardia.ways.find_index { w => w.id == id } }
+
+/// Ardia to the front, on an address when there is one. What can't be opened makes the setup window come up.
+pub fn open(mut app: helm.App, url: str) {
+    // One of Helm's own pages goes to the tab that has it.
+    let own = "${app.config.page()}/app/"
+    begin(mut app, .Page(if url.starts_with(own) { url[own.len() - 5..url.len()].clone() } else { "" }), url)
+}
+
+/// A chat, in the tab that has it when there is one.
+pub fn open_chat(mut app: helm.App, thread: str) {
+    let url = "${app.config.page()}/app/?popout=section:agents&bare=1#thread="
+    std.url.encode_component(mut url, thread)
+    begin(mut app, .Chat(thread.clone()), url)
+}
+
+/// One of Helm's pages: `section` and what comes after the `#` (places-url.ts).
+pub fn open_page(mut app: helm.App, section: str, hash: str) {
+    let path = "/app/?popout=section:$section&bare=1${if hash.is_empty() { "" } else { "#$hash" }}"
+    begin(mut app, .Page(path.clone()), "${app.config.page()}$path")
+}
+
+priv fn begin(mut app: helm.App, place: helm.link.Place, url: str) {
+    app.ardia.count += 1
+    app.ardia.ways.push(Way { id: app.ardia.count, place: place.clone(), url: url.clone() })
+    app.tell("ardia", "go ${app.ardia.count}", "")
+}
+
+/// Helm may have been started by this very link. Its pages answer only once helmd is up, and the plugin joins a moment later;
+/// opening the address before that would make a second tab for a chat that has one.
+priv fn go(mut app: helm.App, id: u64, wait: bool) needs { helm.Quick } {
+    let .Some(i) = find(app, id) else { return }
+    let url = app.ardia.ways[i].url.clone()
+    let own = url.starts_with(app.config.page())
+    let young = app.now < app.config.since + 20_000
+    if own && app.engine.facts.phase == .Failed {
+        let _ = app.ardia.ways.remove(i) catch { NotFound {} => return }
+        missing(mut app, url)
+        return
+    }
+    if wait && own && young && (app.engine.facts.phase == .Starting || !app.link.browser && app.ardia.saved.turned_on) {
+        app.after(200, "ardia", "go $id", "")
+        return
+    }
+    if own && app.link.browser { helm.link.show(mut app, app.ardia.ways[i].place, "ardia", "shown $id") }
+    else { launch(app.config, url, "opened $id") }
+}
+
+priv fn missing(mut app: helm.App, url: str) {
+    if !url.is_empty() { app.ardia.wanted = url.clone() }
+    app.tell("setup", "show", "")
+}
+
+priv fn launch(c: helm.Config, url: str, kind: str) needs { helm.Mac } { helm.Mac.open_in(program(c), url, "ardia", kind) }
+
+/// Ardia's bundle id. A test must be able to leave the person's own Ardia alone, and names another app or path.
+pub fn program(c: helm.Config) -> str {
+    let other = if c.bundle == helm.RELEASED { "" } else { helm.engine.env_value(c.env, "HELM_ARDIA_APP") }
+    if other.is_empty() { BUNDLE.clone() } else { other }
+}
+
+/// What happened once and stays so.
+@derive(Copy) pub enum Once { TurnedOn, PermissionsSeen, LoginSet }
+pub fn remember(mut app: helm.App, what: Once) needs { std.sys.Fs, std.sys.Clock } {
+    let was = match what { .TurnedOn => app.ardia.saved.turned_on, .PermissionsSeen => app.ardia.saved.permissions_seen, .LoginSet => app.ardia.saved.login_set }
+    if was { return }
+    match what { .TurnedOn => app.ardia.saved.turned_on = true, .PermissionsSeen => app.ardia.saved.permissions_seen = true, .LoginSet => app.ardia.saved.login_set = true }
+    save(app)
+}
+
+pub fn save(app: helm.App) needs { std.sys.Fs, std.sys.Clock } {
+    try { write_private("${app.config.own}/ardia.json", std.json.encode(app.ardia.saved))? } catch {
+        std.sys.IoError { kind, .. } => helm.log.error(app.config, "app", "could not save ardia.json", "{\"error\":${helm.quote("$kind")}}")
+    }
+}
+
+/// Whole or not at all, and only this person can read it, also when a file was there that others could.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "$path.new"
+    std.sys.Fs.remove_tree(next)?
+    std.sys.Fs.write(next, std.bytes.of_str("$text\n"))?
+    std.sys.Fs.rename(next, path)?
+}
+
+pub fn load(config: helm.Config) -> Saved needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${config.own}/ardia.json") catch { _ => return Saved {} }
+    std.json.decode<Saved>(text) catch { std.json.Bad { .. } => Saved {} }
+}
+
+pub fn menu() -> Vec<helm.Item> { [helm.Item.press("ardia", "open", "Open Ardia")] }

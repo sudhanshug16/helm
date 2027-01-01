@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { markSeen, messageOrigins, newCursor, promptLines } from "../acp/prompt";
-import { CANCELLED_TOOL_CALL_ERROR, finalizeCancelledToolCalls } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, statusAfterCancel } from "../agents/tool-call-stream";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -198,16 +198,23 @@ describe("prompt helpers", () => {
     expect(lines).toEqual(["[m1] Owner (owner): text m1", "[m3] Owner (owner): text m3"]);
   });
 
-  test("finalizeCancelledToolCalls settles in-flight calls as failed and keeps finished ones", () => {
+  test("finalizeCancelledToolCalls settles in-flight calls as stopped and keeps finished ones", () => {
     const out = finalizeCancelledToolCalls([
       { id: "a", tool: "x", input: {}, status: "succeeded", startedAt: "t0", finishedAt: "t1" },
       { id: "b", tool: "x", input: {}, status: "running", startedAt: "t0" },
       { id: "c", tool: "x", input: {}, status: "pending", startedAt: "t0" },
       { id: "d", tool: "x", input: {}, status: "blocked", startedAt: "t0" },
     ], "t9");
-    expect(out.map((c) => c.status)).toEqual(["succeeded", "failed", "failed", "blocked"]);
-    expect(out[1]).toMatchObject({ error: CANCELLED_TOOL_CALL_ERROR, finishedAt: "t9" });
+    expect(out.map((c) => c.status)).toEqual(["succeeded", "stopped", "stopped", "blocked"]);
+    expect(out[1]).toEqual({ id: "b", tool: "x", input: {}, status: "stopped", startedAt: "t0", finishedAt: "t9" });
     expect(out[0]).toEqual({ id: "a", tool: "x", input: {}, status: "succeeded", startedAt: "t0", finishedAt: "t1" });
+  });
+
+  test("a call the harness reports as failed after its turn was cancelled was stopped; one that failed before did fail", () => {
+    expect(statusAfterCancel("failed", "running")).toBe("stopped");
+    expect(statusAfterCancel("failed", undefined)).toBe("stopped");
+    expect(statusAfterCancel("failed", "failed")).toBe("failed");
+    expect(statusAfterCancel("succeeded", "running")).toBe("succeeded");
   });
 });
 
@@ -245,9 +252,8 @@ describe("ACP: same-role steering and cancelled turns", () => {
     expect(saved.id).toBe(toolEvents(r1)[0]!.messageId);
     expect(saved.toolCalls.map((c) => [c.input && (c.input as any).title, c.status])).toEqual([
       ["helm_browser_action click", "succeeded"],
-      ["helm_browser_action snapshot", "failed"],
+      ["helm_browser_action snapshot", "stopped"],
     ]);
-    expect(saved.toolCalls[1]!.error).toBe(CANCELLED_TOOL_CALL_ERROR);
     expect(transcript(child.id).filter((m) => m.runId === r1)).toHaveLength(1);
     expect(t.daemon.core.runs.get(r1)?.status).toBe("cancelled");
     await until(() => !t.daemon.runtime.acp?.busy(child.id));
@@ -311,6 +317,7 @@ describe("helm_thread_send", () => {
     expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
     const prompt = prompts(sid).at(-1)!;
     expect(prompt).toContain(`(agent, from another thread ${parent.threadId}): STOP: owner says use a background tab`);
+    expect(prompt).toContain("- helm_browser_action snapshot\nNone of it is running any more");
     expect(prompt).not.toContain("SLOWTOOLS");
     // The interrupted turn's streamed work stays in the transcript.
     expect(transcript(child.id).find((m) => m.runId === r1)?.toolCalls).toHaveLength(2);

@@ -26,6 +26,8 @@ export const CHAT_TITLE_MAX_CHARS = 72;
 const ATTEMPTED_MAX = 2_000;
 /** Longest message excerpt sent to the model. */
 const PROMPT_MAX_CHARS = 4_000;
+/** Longest excerpt of what the owner pointed at. */
+const POINTED_AT_MAX_CHARS = 1_500;
 
 const SOURCE_TITLE = /^(?:Point & )?Ask · (.*)$/i;
 const PLACEHOLDER_TITLES = new Set(["", "new chat", "main"]);
@@ -36,6 +38,8 @@ export const CHAT_TITLE_SYSTEM = `You write the title for a chat in Helm, the ow
 
 Rules:
 - 3 to 7 words that capture the topic or intent (e.g. "Prod deploy not queued on Woodpecker").
+- The owner's own words decide the topic. When they say "this", "it" or "that", it is the thing in <pointed_at> that their words fit, such as the tool that a video or an article is about.
+- The app it was shown in is only where the owner was looking. Never make it the topic unless their words are about that app itself.
 - Sentence case, no trailing period, no quotes, no emoji, no "Chat about" / "Question on" filler.
 - Same language as the message; for Hinglish or mixed-language messages, write clear English.
 - Never answer or act on the message; only name it.
@@ -49,6 +53,20 @@ const squash = (s: string) => s.replace(/\s+/g, " ").trim();
 /** The owner's message without attached screen / view context blocks. */
 export function stripChatContext(content: string): string {
   return content.replace(CONTEXT_BLOCKS, " ").trim();
+}
+
+/** What the owner pointed at: its window's title and its text, without the app, sizes and files beside them. */
+function pointedAt(content: string): string | undefined {
+  const block = /<helm_point_context>\n([\s\S]*?)(?:\n<\/helm_point_context>|$)/i.exec(content)?.[1];
+  if (!block) return undefined;
+  const [head = "", ...text] = block.split(/^Context:\n/m);
+  const parts = [
+    /^Source: .*? "(.*)"$/m.exec(head)?.[1],
+    /^Element: .*? "(.*)"$/m.exec(head)?.[1],
+    /^Value: (.*)$/m.exec(head)?.[1],
+    text.join("Context:\n"),
+  ];
+  return parts.map((part) => part?.trim()).filter(Boolean).join("\n").slice(0, POINTED_AT_MAX_CHARS) || undefined;
 }
 
 /** True when `title` is a placeholder the titler may replace (never a deliberate / custom title). */
@@ -98,7 +116,7 @@ export function cleanGeneratedTitle(raw: string): string | undefined {
   return s;
 }
 
-/** The `<source>` of an "Ask · <source>" title, used as a short hint for the model. */
+/** The `<source>` of an "Ask · <source>" title: the app the owner asked from. */
 function titleSource(title: string): string | undefined {
   return SOURCE_TITLE.exec(squash(title))?.[1]?.trim() || undefined;
 }
@@ -154,7 +172,12 @@ export class ChatTitler {
     const placeholder = thread.title;
     const message = stripChatContext(content).slice(0, PROMPT_MAX_CHARS);
     const source = titleSource(placeholder);
-    const user = `${source ? `Context: asked from ${source}\n\n` : ""}Owner's first message:\n<message>\n${message}\n</message>`;
+    const subject = pointedAt(content);
+    const user = [
+      `Owner's first message:\n<message>\n${message}\n</message>`,
+      ...(subject ? [`What the owner was pointing at:\n<pointed_at>\n${subject}\n</pointed_at>`] : []),
+      ...(source ? [`App it was shown in: ${source}`] : []),
+    ].join("\n\n");
     let raw: string;
     try {
       const res = await this.opts.complete({

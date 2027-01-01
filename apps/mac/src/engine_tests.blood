@@ -1,0 +1,60 @@
+namespace helm.engine
+
+test "helmd finds the person's tools, and what was in PATH stays first" {
+    let path = search_path("/usr/bin:/bin:/usr/bin", "/Users/a")
+    assert path.starts_with("/usr/bin:/bin:/opt/homebrew/bin:")
+    assert path.contains(":/Users/a/.bun/bin:")
+    assert path.ends_with(":/usr/sbin:/sbin")
+}
+
+test "a name is in the environment once, with the new value" {
+    let env = with_env(["A=1", "HELM_PORT=1", "HELM_PORTS=2"], [("HELM_PORT", "4342")])
+    assert env == ["A=1", "HELM_PORTS=2", "HELM_PORT=4342"]
+    assert env_value(env, "HELM_PORT") == "4342"
+    assert env_value(env, "NONE") == ""
+}
+
+test "a test build's helmd keeps to itself" {
+    provide { std.sys.MemFs } {
+        let c = helm.Config { bundle: "dev.helm.mac.test", data: "/t/helmd", home: "/Users/a", port: 4342, env: ["HOME=/Users/a"] }
+        let env = helmd_env(c, false)
+        assert env_value(env, "HELM_TAILSCALE") == "0"
+        assert env_value(env, "HELM_TELEMETRY") == "0"
+        assert env_value(env, "HOME") == "/t/helmd/home"
+        assert env_value(env, "HELM_DATA_DIR") == "/t/helmd"
+        let real = helmd_env(helm.Config { bundle: helm.RELEASED, env: ["HOME=/Users/a"], ..c }, true)
+        assert env_value(real, "HELM_TAILSCALE") == ""
+        assert env_value(real, "HOME") == "/Users/a"
+    }
+}
+
+test "the reason fits what is on the port" {
+    assert reason_of(.Other, "", false) == .PortTaken
+    assert reason_of(.Silent, "helmd", false) == .Stuck
+    assert reason_of(.Silent, "", false) == .Stuck
+    assert reason_of(.Silent, "node", false) == .PortTaken
+    assert reason_of(.Free, "", true) == .Missing
+    assert reason_of(.Free, "", false) == .Stopped
+}
+
+test "a helmd that crashes is tried again after longer and longer waits" {
+    let t = Times {}
+    assert wait_after(1, .Stopped, t) == 2000
+    assert wait_after(2, .Stopped, t) == 4000
+    assert wait_after(20, .Stopped, t) == 60_000
+    // Someone else's port is only looked at, so that may happen more often.
+    assert wait_after(20, .PortTaken, t) == 10_000
+}
+
+test "facts arrive as they were sent" {
+    let f = Facts { phase: .Failed, reason: .PortTaken, holder: "Some App Helper", owned: true }
+    assert read(write(f)) == f
+    assert read(write(Facts {})) == Facts {}
+    assert read("nonsense") == Facts {}
+}
+
+test "only lines that look like trouble are kept from helmd's log" {
+    let lines = error_lines("started\n{\"lvl\":\"error\",\"msg\":\"x\"}\nEADDRINUSE here\nfine\n")
+    assert lines.len() == 2
+    assert error_lines("error 1\nerror 2\nerror 3\nerror 4\nerror 5\nerror 6")[0] == "error 2"
+}

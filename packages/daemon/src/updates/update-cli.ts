@@ -185,7 +185,7 @@ export async function runUpdateCli(args: string[], deps: UpdateCliDeps = {}): Pr
     const bundledApp = installer.bundledDesktopApp();
     if (bundledApp) {
       const desktop = await installer.desktop();
-      if (!desktop || desktop.kind !== "app" || desktop.path !== bundledApp) {
+      if (!desktop || desktop.path !== bundledApp) {
         errOut(
           `helm update: helm is bundled inside ${bundledApp}. Update it from Helm's Settings -> Updates in Ardia, or re-run scripts/install.sh so macOS code signing stays intact.`,
         );

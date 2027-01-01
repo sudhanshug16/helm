@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, type RunWork, RUN_TAKEN_UP_SUMMARY, helmAgentTemplate, newId, workEnded, workGoing } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,8 +8,9 @@ import { cleanupDirs, sleep, startDaemon, until, type TestDaemon } from "./helpe
 /**
  * `threads.send` while Helm is mid-run: the owner's message steers the active run by default
  * (`delivery: "steer"`), or queues behind it with `delivery: "followup"`. Covered on every harness:
- * native `codex app-server` (`turn/steer`, with interrupt fallback), the `claude` CLI and generic ACP
- * (interrupt + immediate continuation), and the direct-API loop (in-run injection).
+ * native `codex app-server` (`turn/steer`, with interrupt fallback), the `claude` CLI and ACP agents that can (into the
+ * live turn), other ACP agents (interrupt + immediate continuation), and the direct-API loop (in-run injection).
+ * A message never ends a command the turn has running; only Stop does.
  */
 
 const MOCK_CODEX = join(import.meta.dir, "fixtures", "mock-codex-app-server.ts");
@@ -21,21 +22,93 @@ const ACP_LOG = join(work, "acp.log");
 const CLAUDE_LOG = join(work, "claude.log");
 const MOCK_CLAUDE = join(work, "mock-claude.ts");
 
-/** `claude -p --output-format stream-json` stand-in: logs stdin per call; HANG streams then waits for SIGINT. */
+/**
+ * `claude -p` stand-in with stream-json both ways, as Claude Code 2.1.358 does it. HANG streams, then waits for a message or
+ * SIGINT; DEAF takes none. BACKGROUND starts a command in the background that is done once the file named after it exists, and
+ * dies with it (THENFAIL: what Claude does about it then fails; TWICE: it was two, with a step for each). A reply to a message
+ * with ENDS, in BACKGROUND or later, is not complete before the command is done. BUILD runs one in the foreground, after a while with LATE.
+ */
 const MOCK_CLAUDE_SRC = String.raw`
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("2.1.341 (Claude Code)"); process.exit(0); }
-const stdin = await new Response(Bun.stdin.stream()).text();
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const nextMessage = async () => { const { value, done } = await input.next(); return done ? undefined : JSON.parse(value); };
+const stdin = (await nextMessage()).message.content[0].text;
 appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, stdin, pid: process.pid }) + "\n");
 const i = args.indexOf("--session-id");
 const r = args.indexOf("--resume");
 const sid = i >= 0 ? args[i + 1] : r >= 0 ? args[r + 1] : "11111111-2222-4333-8444-555555555555";
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: sid }) + "\n");
 out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
-if (stdin.includes("HANG")) {
-  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working on it" } } });
+const say = (text, error) => {
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
+  out({ type: "result", subtype: "success", is_error: !!error, result: error ?? text, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } });
+};
+if (stdin.includes("DEAF")) {
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "A long text" } } });
   setInterval(() => {}, 1000);
+} else if (stdin.includes("BUILD")) {
+  const [, late, file] = /BUILD( LATE)? (\S+)/.exec(stdin);
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Building." } } });
+  let more;
+  void nextMessage().then((message) => { more = message; });
+  if (late) while (!more) await Bun.sleep(20);
+  out({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_fg", name: "Bash", input: { command: "build app", description: "Build the app" } }] } });
+  while (!existsSync(file)) await Bun.sleep(20);
+  out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_fg", content: "built" }] } });
+  if (more) out({ ...more, isReplay: true });
+  say(more ? "answer to: " + more.message.content[0].text : "Built.");
+  process.exit(0);
+} else if (stdin.includes("HANG")) {
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working on it" } } });
+  const more = await nextMessage();
+  out({ ...more, isReplay: true });
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "answer to: " + more.message.content[0].text } } });
+  out({ type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0 });
+} else if (stdin.includes("BACKGROUND")) {
+  const file = /BACKGROUND (\S+)/.exec(stdin)[1];
+  out({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_bg", name: "Bash", input: { command: "fetch-model big", description: "Download the big model", run_in_background: true } }] } });
+  out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1" }] });
+  out({ type: "system", subtype: "task_started", task_id: "b1", tool_use_id: "toolu_bg" });
+  out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_bg", content: "Command running in background with ID: b1." }] } });
+  process.on("SIGINT", () => process.exit(0));
+  const ended = () => {
+    out({ type: "system", subtype: "task_notification", task_id: "b1", tool_use_id: "toolu_bg", status: "completed", summary: "done" });
+    out({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+  };
+  const step = (text, error) => {
+    out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
+    say(text, error);
+  };
+  let timer;
+  const reply = async (text, to) => {
+    if (!to.includes("ENDS")) return say(text);
+    clearInterval(timer);
+    out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Well. " } } });
+    while (!existsSync(file)) await Bun.sleep(20);
+    ended();
+    say(text);
+    step("The download is done.");
+  };
+  if (!stdin.includes("ENDS")) timer = setInterval(async () => {
+    if (!existsSync(file)) return;
+    clearInterval(timer);
+    ended();
+    stdin.includes("THENFAIL") ? step("", "You have hit your limit") : step("The download is done.");
+    if (stdin.includes("TWICE")) step("The other one too.");
+  }, 20);
+  await reply("Download started.", stdin);
+  for (let more = await nextMessage(); more; more = await nextMessage()) {
+    out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
+    out({ ...more, isReplay: true });
+    // No answer comes in the millisecond of its question.
+    await Bun.sleep(5);
+    await reply("answer to: " + more.message.content[0].text, more.message.content[0].text);
+  }
 } else {
   out({ type: "assistant", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "claude answered" }] } });
   out({ type: "result", subtype: "success", is_error: false, result: "claude answered", total_cost_usd: 0 });
@@ -50,7 +123,8 @@ const acpPrompts = (sessionId?: string): string[] =>
   lines(ACP_LOG)
     .filter((f) => f.dir === "in" && f.m?.method === "session/prompt" && (!sessionId || f.m.params.sessionId === sessionId))
     .map((f) => (f.m.params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n"));
-const claudeCalls = (): { args: string[]; stdin: string }[] => lines(CLAUDE_LOG);
+const acpCancels = (sessionId: string): number => lines(ACP_LOG).filter((f) => f.dir === "in" && f.m?.method === "session/cancel" && f.m.params.sessionId === sessionId).length;
+const claudeCalls = (): { args: string[]; stdin: string; pid: number }[] => lines(CLAUDE_LOG);
 
 let t: TestDaemon;
 const events: HelmStreamEvent[] = [];
@@ -77,15 +151,16 @@ const template = (modelConfig: Partial<ModelConfig>): AgentRoleTemplate => ({
 const useRole = (tpl: AgentRoleTemplate): AgentRole => t.daemon.core.upsertRole({ role: tpl }).role;
 const onHarness = (role: AgentRole, harness: string) => expect(t.daemon.runtime.harnessFor(role)).toBe(harness);
 const useCodex = () => onHarness(useRole(template({ acpPreset: "codex-acp", model: "mock-large" })), "codex-app-server");
-const useClaude = () => onHarness(useRole(template({ acpPreset: "claude-acp" })), "claude-cli");
+const useClaude = (model = "default") => onHarness(useRole(template({ acpPreset: "claude-acp", model })), "claude-cli");
 const useAcp = () => onHarness(useRole(template({ acpPreset: "custom", acpCommand: process.execPath, acpArgs: [MOCK_ACP], model: "mock-large" })), "acp");
 const useDirect = () => onHarness(useRole(helmAgentTemplate()), "direct-api:anthropic");
 
 const newChat = (title: string) => t.daemon.core.createThread({ roleId: t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title });
 const send = (threadId: string, content: string, extra: Record<string, unknown> = {}) =>
-  t.rpc("threads.send", { threadId, content, ...extra }) as Promise<{ message: { id: string }; runId?: string; steered?: boolean }>;
+  t.rpc("threads.send", { threadId, content, ...extra }) as Promise<{ message: { id: string }; runId?: string; steered?: boolean; waitsFor?: RunWork[] }>;
 const run = (id: string) => t.daemon.core.runs.get(id)!;
 const transcript = (threadId: string) => t.daemon.core.threads.transcript(threadId);
+const texts = (threadId: string) => transcript(threadId).map((m) => m.content);
 const runsOn = (threadId: string) => t.daemon.core.listRuns({ threadId, limit: 50 } as never).items.filter((r: { threadId: string }) => r.threadId === threadId);
 const waitRun = (id: string, ms = 15_000) => t.daemon.runtime.waitForRun(id, undefined, ms);
 const toolEvents = (runId: string) =>
@@ -159,8 +234,8 @@ describe("codex app-server: native turn/steer", () => {
     expect(codexIn("turn/interrupt", codexThread)).toHaveLength(0);
     expect(codexIn("turn/start", codexThread)).toHaveLength(startsBefore);
     expect(runsOn(chat.id)).toHaveLength(1);
-    const reply = transcript(chat.id).find((m) => m.runId === r1)!;
-    expect(reply.content).toContain(`steered: [${sent.message.id}] Owner (owner): use the staging db`);
+    // What it wrote before the message stands before it, and its answer below.
+    expect(texts(chat.id)).toEqual(["SLOW job", "working", "use the staging db", `steered: [${sent.message.id}] Owner (owner): use the staging db`]);
 
     // The steered message is not re-sent on the next turn.
     const next = (await send(chat.id, "PLAIN:done")).runId!;
@@ -190,6 +265,28 @@ describe("codex app-server: native turn/steer", () => {
     expect(transcript(chat.id).find((m) => m.runId === r1)?.content).toBe("working");
   });
 
+  test("turn/steer rejected while a command runs: the message waits; Stop ends the command, and the next prompt says so", async () => {
+    const chat = newChat("codex command");
+    const r1 = (await send(chat.id, "SLOW NOSTEER COMMAND job")).runId!;
+    await until(() => toolEvents(r1).length);
+    const codexThread = t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId;
+    await send(chat.id, "how many GB?");
+    const r2 = await until(() => runsOn(chat.id).find((r: { id: string }) => r.id !== r1));
+    await sleep(400);
+    expect(run(r1).status).toBe("running");
+    expect(codexIn("turn/interrupt", codexThread)).toHaveLength(0);
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await waitRun(r2.id)).status).toBe("completed");
+    await until(() => codexIn("thread/backgroundTerminals/terminate", codexThread).length);
+    expect(codexIn("thread/backgroundTerminals/terminate", codexThread)[0].m.params.processId).toBe("4711");
+    const [, before, cut] = transcript(chat.id);
+    expect([before!.content, cut!.runId as string]).toEqual(["working", r1]);
+    expect(workEnded(cut!.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+    const text = codexTurnText(codexIn("turn/start", codexThread).at(-1));
+    expect(text).toContain("how many GB?");
+    expect(text).toContain("- fetch-model big\nNone of it is running any more");
+  });
+
   test("delivery: followup never steers or interrupts; it runs after the active turn", async () => {
     const chat = newChat("codex followup");
     const r1 = (await send(chat.id, "SLOW job")).runId!;
@@ -209,27 +306,247 @@ describe("codex app-server: native turn/steer", () => {
   });
 });
 
-describe("claude CLI: interrupt + immediate continuation", () => {
-  beforeAll(useClaude);
+describe("claude CLI: the message goes into the running turn", () => {
+  beforeEach(() => useClaude());
 
-  test("steer interrupts the running turn and continues right away with the message", async () => {
+  test("steer reaches the live process: same run, no interrupt, and it is not sent again", async () => {
     const chat = newChat("claude steer");
     const r1 = (await send(chat.id, "HANG please")).runId!;
-    await until(() => run(r1).status === "running" && events.some((e) => e.type === "message.delta" && e.runId === r1));
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
     const callsBefore = claudeCalls().length;
     const sent = await send(chat.id, "actually summarize instead");
-    expect(sent.steered).toBe(true);
-    expect(sent.runId).not.toBe(r1);
+    expect(sent).toMatchObject({ steered: true, runId: r1 });
+    expect((await waitRun(r1)).status).toBe("completed");
+    expect(claudeCalls()).toHaveLength(callsBefore);
+    expect(runsOn(chat.id)).toHaveLength(1);
+    expect(texts(chat.id)).toEqual(["HANG please", "Working on it", "actually summarize instead", `answer to: [${sent.message.id}] Owner (owner): actually summarize instead`]);
+    await waitRun((await send(chat.id, "next")).runId!);
+    expect(claudeCalls().at(-1)!.stdin).toContain("next");
+    expect(claudeCalls().at(-1)!.stdin).not.toContain("summarize instead");
+  });
+
+  test("a question during a background command is answered at once; the command goes on and every answer is kept", async () => {
+    const chat = newChat("claude background");
+    const file = join(work, "claude-bg-done");
+    const r1 = (await send(chat.id, `BACKGROUND ${file}`)).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+    const sent = await send(chat.id, "how many GB?");
+    expect(sent).toMatchObject({ steered: true, runId: r1 });
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("how many GB?")));
+    expect(run(r1).status).toBe("running");
+    expect(workGoing(t.daemon.runtime.liveRunSnapshot(chat.id)!.toolCalls)).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
+    writeFileSync(file, "");
+    expect((await waitRun(r1)).status).toBe("completed");
+    const [, before, , , after] = transcript(chat.id);
+    expect(texts(chat.id)).toEqual([`BACKGROUND ${file}`, "Download started.", "how many GB?", `answer to: [${sent.message.id}] Owner (owner): how many GB?`, "The download is done."]);
+    // The command that went on is in the part of the reply in which it ended.
+    expect(before!.toolCalls).toEqual([]);
+    expect(after!.toolCalls.map((c) => c.status)).toEqual(["succeeded"]);
+    expect(run(r1)).toMatchObject({ inputTokens: 3, outputTokens: 3 });
+  });
+
+  /** A chat in which Claude answered and has a command in the background that ends once `file` exists. */
+  const inBackground = async (title: string, extra = "", thread: Record<string, unknown> = {}) => {
+    const chat = t.daemon.core.createThread({ roleId: t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title, ...thread });
+    const file = join(work, title.replaceAll(" ", "-"));
+    const r1 = t.daemon.core.sendToThread(chat.id, { authorType: "system", authorId: "test", content: `BACKGROUND ${file} ${extra}` }).runId!;
+    if (!extra.includes("ENDS")) await until(() => texts(chat.id).includes("Download started."));
+    return { chat, file, r1 };
+  };
+
+  test("a command that ends while Claude answers a question: the answer comes first, once, and what it says about the command last", async () => {
+    const { chat, file, r1 } = await inBackground("claude ends in answer");
+    const sent = await send(chat.id, "is it done? ENDS");
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta === "Well. "));
+    writeFileSync(file, "");
+    expect(await waitRun(r1)).toMatchObject({ status: "completed", summary: "The download is done." });
+    expect(texts(chat.id).slice(1)).toEqual([
+      "Download started.", "is it done? ENDS", `Well. \n\nanswer to: [${sent.message.id}] Owner (owner): is it done? ENDS`, "The download is done.",
+    ]);
+  });
+
+  test("a step that Claude still does after the input ended comes after the answer before it", async () => {
+    const { chat, file, r1 } = await inBackground("claude two steps", "TWICE");
+    writeFileSync(file, "");
+    expect(await waitRun(r1)).toMatchObject({ status: "completed", summary: "The other one too." });
+    expect(texts(chat.id).slice(1)).toEqual(["Download started.", "The download is done.", "The other one too."]);
+  });
+
+  test("an answer is stored when it comes, and stays when the step after the command fails", async () => {
+    const { chat, file, r1 } = await inBackground("claude limit", "THENFAIL");
+    expect(run(r1)).toMatchObject({ status: "running", summary: "Download started." });
+    writeFileSync(file, "");
+    expect(await waitRun(r1)).toMatchObject({ status: "failed", error: expect.stringContaining("hit your limit") });
+    expect(texts(chat.id).slice(1)).toEqual(["Download started."]);
+  });
+
+  test("a run queued behind a command that never ends starts all the same, and has the command", async () => {
+    const { chat, file, r1 } = await inBackground("claude queue");
+    const { length } = claudeCalls();
+    const second = await send(chat.id, "then this", { delivery: "followup" });
+    await until(() => texts(chat.id).some((text) => text.includes("then this") && text.startsWith("answer to:")));
+    expect(run(r1).status).toBe("completed");
+    expect(run(second.runId!).status).toBe("running");
+    const going = () => workGoing(t.daemon.runtime.liveRunSnapshot(chat.id)!.toolCalls);
+    expect(going()).toMatchObject([{ title: "fetch-model big" }]);
+    const third = await send(chat.id, "and that", { delivery: "followup" });
+    await until(() => texts(chat.id).some((text) => text.includes("and that") && text.startsWith("answer to:")));
+    expect(run(second.runId!).status).toBe("completed");
+    expect(going()).toMatchObject([{ title: "fetch-model big" }]);
+    expect(claudeCalls()).toHaveLength(length);
+    writeFileSync(file, "");
+    expect((await waitRun(third.runId!)).status).toBe("completed");
+    expect(transcript(chat.id).map((m) => m.toolCalls.map((c) => c.status)).filter((c) => c.length)).toEqual([["succeeded"]]);
+    expect(transcript(chat.id).find((m) => m.toolCalls.length)!.toolCalls[0]!.background).toBeUndefined();
+    expect(texts(chat.id).at(-1)).toBe("The download is done.");
+    await waitRun((await send(chat.id, "next")).runId!);
+    expect(claudeCalls().at(-1)!.stdin).toContain("next");
+    expect(claudeCalls().at(-1)!.stdin).not.toContain("and that");
+  });
+
+  test("Stop ends a command that the run got from the one before it", async () => {
+    const { chat } = await inBackground("claude queue stop");
+    const runId = (await send(chat.id, "then this", { delivery: "followup" })).runId!;
+    await until(() => texts(chat.id).some((text) => text.includes("then this") && text.startsWith("answer to:")));
+    await t.rpc("runs.cancel", { runId });
+    const saved = await until(() => transcript(chat.id).find((m) => m.toolCalls.length));
+    expect(saved.runId as string).toBe(runId);
+    expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+    await until(() => { try { process.kill(claudeCalls().at(-1)!.pid, 0); return false; } catch { return true; } });
+  });
+
+  test("a background chat whose command goes on reports its answer, once", async () => {
+    const parent = newChat("claude parent");
+    const { file, r1 } = await inBackground("claude worker", "", { parentThreadId: parent.id, handoff: { originRunId: newId("run"), skill: "general", effort: "low" } });
+    const reports = () => texts(parent.id).filter((text) => text.startsWith("Background chat"));
+    await until(() => reports().length);
+    expect(reports()[0]).toMatch(/^Background chat "claude worker" \(thr_\w+\) answered\. Still running there: Download the big model\./);
+    expect(reports()[0]).toEndWith("Download started.");
+    writeFileSync(file, "");
+    await waitRun(r1);
+    await until(() => reports().length === 2);
+    expect(reports()[1]).toMatch(/\) finished\.\n[^]*The download is done\.$/);
+  });
+
+  test("a background chat whose command ends while it writes reports the answers in order", async () => {
+    const parent = newChat("claude parent 2");
+    const { file, r1 } = await inBackground("claude worker 2", "ENDS", { parentThreadId: parent.id, handoff: { originRunId: newId("run"), skill: "general", effort: "low" } });
+    writeFileSync(file, "");
+    await waitRun(r1);
+    const reports = () => texts(parent.id).filter((text) => text.startsWith("Background chat"));
+    await until(() => reports().length === 2);
+    expect(reports()[0]).toMatch(/\) answered\.\n[^]*Download started\.$/);
+    expect(reports()[1]).toMatch(/\) finished\.\n[^]*The download is done\.$/);
+  });
+
+  /** The command as the chat has it. */
+  const shown = (runId: string) => toolEvents(runId).at(-1)!.toolCall;
+
+  test.each([["another agent", useAcp], ["another model", () => useClaude("opus")]])("after the owner chose %s, a message waits for the command, and Stop gives it to the new one", async (name, choose) => {
+    const { chat, r1 } = await inBackground(`claude to ${name}`);
+    const { length } = claudeCalls();
+    expect(shown(r1).background).toBe(true);
+    choose();
+    const sent = await send(chat.id, "go on with this");
+    expect(sent.steered).toBeUndefined();
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
+    // This is what makes the chat show "Your message waits for: …" with "Stop and send now".
+    expect(shown(r1).background).toBe(false);
+    await sleep(300);
+    expect([run(r1).status, run(sent.runId!).status]).toEqual(["running", "queued"]);
+    expect(texts(chat.id)).not.toContainEqual(expect.stringContaining("answer to:"));
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    const call = claudeCalls().slice(length).find(({ stdin }) => stdin.includes("go on with this"));
+    expect(call?.args.join(" ")).toEqual(choose === useAcp ? undefined : expect.stringContaining("--model opus"));
+    const prompt = call?.stdin ?? acpPrompts().at(-1);
+    expect(prompt).toContain("go on with this");
+    expect(prompt).toContain("- fetch-model big (Download the big model)\nNone of it is running any more");
+  });
+
+  test("a follow-up for another agent waits for the command too, and goes to the agent that is chosen when its turn comes", async () => {
+    const { chat, file, r1 } = await inBackground("claude there and back");
+    const { length } = claudeCalls();
+    useAcp();
+    const followup = await send(chat.id, "then this", { delivery: "followup" });
+    await until(() => shown(r1).background === false);
+    await sleep(300);
+    expect([run(r1).status, run(followup.runId!).status]).toEqual(["running", "queued"]);
+    useClaude();
+    await send(chat.id, "how long?");
+    await until(() => texts(chat.id).some((text) => text.startsWith("answer to:") && text.includes("then this")));
+    expect(run(r1).status).toBe("completed");
+    expect(shown(followup.runId!)).toMatchObject({ status: "running", background: true });
+    expect(claudeCalls()).toHaveLength(length);
+    writeFileSync(file, "");
+    expect((await waitRun(followup.runId!)).status).toBe("completed");
+  });
+
+  test("while Claude only writes, a message for another agent interrupts it", async () => {
+    const chat = newChat("claude to another");
+    const r1 = (await send(chat.id, "HANG please")).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+    useAcp();
+    const sent = await send(chat.id, "you do it");
     expect(run(r1).status).toBe("cancelled");
     expect((await waitRun(sent.runId!)).status).toBe("completed");
-    const call = claudeCalls().at(-1)!;
-    expect(claudeCalls().length).toBe(callsBefore + 1);
-    expect(call.args).toContain("--resume");
-    expect(call.stdin).toContain(`[${sent.message.id}] Owner (owner): actually summarize instead`);
-    expect(call.stdin).toContain("previous turn was stopped");
-    expect(call.stdin).not.toContain("HANG please");
-    expect(transcript(chat.id).find((m) => m.runId === r1)?.content).toBe("Working on it");
-    expect(transcript(chat.id).find((m) => m.runId === sent.runId)?.content).toBe("claude answered");
+    expect(acpPrompts().at(-1)).toContain("you do it");
+  });
+
+  test("a message during a foreground command says what it waits for, and the turn takes it up after that", async () => {
+    const chat = newChat("claude foreground");
+    const file = join(work, "claude-built");
+    const r1 = (await send(chat.id, `BUILD ${file}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sent = await send(chat.id, "how long?");
+    expect(sent.steered).toBeUndefined();
+    expect(sent.waitsFor).toMatchObject([{ title: "build app", label: "Build the app" }]);
+    expect(run(sent.runId!)).toMatchObject({ status: "queued", waiting: [sent.message.id] });
+    writeFileSync(file, "");
+    expect((await waitRun(r1)).status).toBe("completed");
+    expect(run(sent.runId!)).toMatchObject({ status: "cancelled", summary: RUN_TAKEN_UP_SUMMARY });
+    expect(transcript(chat.id).map((m) => [m.content, m.toolCalls.map((c) => c.status)])).toEqual([
+      [`BUILD ${file}`, []], ["Building.", ["succeeded"]], ["how long?", []], [`answer to: [${sent.message.id}] Owner (owner): how long?`, []],
+    ]);
+  });
+
+  test("so does one whose command starts only after it was sent", async () => {
+    const chat = newChat("claude late");
+    const file = join(work, "claude-built-late");
+    const r1 = (await send(chat.id, `BUILD LATE ${file}`)).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+    const sent = await send(chat.id, "how long?");
+    expect(sent).toMatchObject({ steered: true, runId: r1 });
+    const waits = await until(() => runsOn(chat.id).find((r) => r.status === "queued"));
+    expect(waits.waiting as string[]).toEqual([sent.message.id]);
+    writeFileSync(file, "");
+    expect((await waitRun(r1)).status).toBe("completed");
+    expect(run(waits.id).status).toBe("cancelled");
+  });
+
+  test.each([["during a command", "BUILD /nonexistent/never"], ["while Claude writes", "DEAF"]])("Stop answers a message that Claude has not taken up, %s", async (name, prompt) => {
+    const chat = newChat(`claude stop ${name}`);
+    const r1 = (await send(chat.id, prompt)).runId!;
+    await until(() => prompt === "DEAF" ? events.some((e) => e.type === "message.delta" && e.runId === r1) : toolEvents(r1).length);
+    const sent = await send(chat.id, "how long?");
+    await t.rpc("runs.cancel", { runId: r1 });
+    await until(() => texts(chat.id).at(-1) === "claude answered");
+    expect(claudeCalls().at(-1)!.stdin).toContain(`[${sent.message.id}] Owner (owner): how long?`);
+    await sleep(100);
+    expect(runsOn(chat.id)).toHaveLength(2);
+  });
+
+  test("Stop ends the background command: the chat says so, and so does the next prompt, once", async () => {
+    const chat = newChat("claude stop");
+    const r1 = (await send(chat.id, `BACKGROUND ${join(work, "never")}`)).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+    await t.rpc("runs.cancel", { runId: r1 });
+    const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1 && m.toolCalls.length));
+    expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+    await waitRun((await send(chat.id, "go on")).runId!);
+    expect(claudeCalls().at(-1)!.stdin).toContain("- fetch-model big (Download the big model)\nNone of it is running any more");
+    await waitRun((await send(chat.id, "and now?")).runId!);
+    expect(claudeCalls().at(-1)!.stdin).not.toContain("fetch-model");
   });
 
   test("followup waits for the active turn without interrupting it", async () => {
@@ -249,19 +566,87 @@ describe("claude CLI: interrupt + immediate continuation", () => {
 describe("generic ACP: interrupt + immediate continuation", () => {
   beforeAll(useAcp);
 
-  test("steer cancels the turn (keeping its tool calls) and runs the steering message at once", async () => {
+  test("while only the reply is going, steer cancels the turn and runs the message at once", async () => {
     const chat = newChat("acp steer");
-    const r1 = (await send(chat.id, "SLOWTOOLS keep clicking")).runId!;
-    await until(() => toolEvents(r1).some((e) => e.toolCall.status === "running"));
+    const r1 = (await send(chat.id, "SLOW essay")).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
     const sid = t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId;
-    const sent = await send(chat.id, "stop and use a background tab");
-    expect(sent.steered).toBe(true);
+    const sent = await send(chat.id, "make it one line");
+    expect(sent).toMatchObject({ steered: true });
+    expect(sent.waitsFor).toBeUndefined();
     expect(run(r1).status).toBe("cancelled");
     expect((await waitRun(sent.runId!)).status).toBe("completed");
     const prompt = acpPrompts(sid).at(-1)!;
-    expect(prompt).toContain(`[${sent.message.id}] Owner (owner): stop and use a background tab`);
-    expect(prompt).not.toContain("SLOWTOOLS");
-    expect(transcript(chat.id).find((m) => m.runId === r1)?.toolCalls).toHaveLength(2);
+    expect(prompt).toContain(`[${sent.message.id}] Owner (owner): make it one line`);
+    expect(prompt).not.toContain("SLOW");
+    expect(transcript(chat.id).find((m) => m.runId === r1)?.content).toBe("working…");
+  });
+
+  test("with a command running, the message waits for it, and the turn is interrupted once only the reply is going", async () => {
+    const chat = newChat("acp work");
+    const file = join(work, "acp-done");
+    const r1 = (await send(chat.id, `WORK:${file} THENWRITE`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sid = t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId;
+    const messageId = newId("message");
+    const sent = await send(chat.id, "how many GB?", { messageId });
+    expect(sent.steered).toBeUndefined();
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
+    // Sent again because the reply was lost.
+    expect(await send(chat.id, "how many GB?", { messageId })).toMatchObject({ runId: sent.runId });
+    await sleep(500);
+    expect(run(r1).status).toBe("running");
+    expect(run(sent.runId!).status).toBe("queued");
+    expect(acpCancels(sid)).toBe(0);
+    writeFileSync(file, "");
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    expect(run(r1).status).toBe("cancelled");
+    const saved = transcript(chat.id).find((m) => m.runId === r1)!;
+    expect(saved.toolCalls.map((c) => c.status)).toEqual(["succeeded"]);
+    expect(acpPrompts(sid).at(-1)).toContain("how many GB?");
+    expect(acpPrompts(sid).at(-1)).not.toContain("running any more");
+    expect(runsOn(chat.id)).toHaveLength(2);
+  });
+
+  test("a turn that ends with its command is not cancelled, and the waiting message runs next", async () => {
+    const chat = newChat("acp work end");
+    const file = join(work, "acp-end");
+    const r1 = (await send(chat.id, `WORK:${file}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sent = await send(chat.id, "how many GB?");
+    writeFileSync(file, "");
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    expect(run(r1).status).toBe("completed");
+  });
+
+  test("a waiting message whose run is cancelled does not interrupt the turn later", async () => {
+    const chat = newChat("acp changed mind");
+    const file = join(work, "acp-changed-mind");
+    const r1 = (await send(chat.id, `WORK:${file} THENWRITE`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sent = await send(chat.id, "how many GB?");
+    await t.rpc("runs.cancel", { runId: sent.runId });
+    writeFileSync(file, "");
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("Writing it all down")));
+    await sleep(500);
+    expect(run(r1).status).toBe("running");
+    await t.rpc("runs.cancel", { runId: r1 });
+  });
+
+  test("stop and send now: the chat records what ended, and the agent is told", async () => {
+    const chat = newChat("acp stop now");
+    const r1 = (await send(chat.id, `WORK:${join(work, "never")}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sid = t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId;
+    const sent = await send(chat.id, "forget it, do this");
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    expect(workEnded(transcript(chat.id).find((m) => m.runId === r1)!.toolCalls)).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
+    const prompt = acpPrompts(sid).at(-1)!;
+    expect(prompt).toContain("forget it, do this");
+    expect(prompt).toContain("- fetch-model big (Download the big model)\nNone of it is running any more");
+    await waitRun((await send(chat.id, "thanks")).runId!);
+    expect(acpPrompts(sid).at(-1)).not.toContain("fetch-model");
   });
 
   test("followup queues behind the running turn", async () => {
@@ -275,6 +660,70 @@ describe("generic ACP: interrupt + immediate continuation", () => {
     await t.rpc("runs.cancel", { runId: r1 });
     expect((await waitRun(sent.runId!)).status).toBe("completed");
     expect(acpPrompts(t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId).at(-1)).toContain("FYI check the invoice too");
+  });
+});
+
+describe.each([
+  ["ext", "custom", "_session/steering"],
+  ["prompt", "antigravity-acp", "session/prompt"],
+] as const)("ACP agent that takes messages during a turn (%s)", (steer, acpPreset, method) => {
+  beforeAll(() => onHarness(useRole(template({ acpPreset, acpCommand: process.execPath, acpArgs: [MOCK_ACP, `--steer=${steer}`], model: "mock-large" })), "acp"));
+
+  test("the question is answered while the command goes on, in the same run", async () => {
+    const chat = newChat(`acp ${steer}`);
+    const file = join(work, `acp-${steer}`);
+    const r1 = (await send(chat.id, `WORK:${file}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sid = t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId;
+    // Every mock process counts its sessions from 1.
+    const cancels = acpCancels(sid);
+    const sent = await send(chat.id, "how many GB?");
+    expect(sent).toMatchObject({ steered: true, runId: r1 });
+    expect(sent.waitsFor).toBeUndefined();
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("how many GB?")));
+    const second = await send(chat.id, "and how long?");
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("and how long?")));
+    expect(run(r1).status).toBe("running");
+    writeFileSync(file, "");
+    expect((await waitRun(r1)).status).toBe("completed");
+    const frames = lines(ACP_LOG).filter((f) => f.dir === "in" && f.m.params?.sessionId === sid);
+    expect(frames.filter((f) => f.m.method === method && JSON.stringify(f.m.params).includes("how many GB?"))).toHaveLength(1);
+    expect(acpCancels(sid)).toBe(cancels);
+    // Each answer stands under its question.
+    expect(texts(chat.id)).toEqual([
+      `WORK:${file}`, "Download started.",
+      "how many GB?", `answer to: [${sent.message.id}] Owner (owner): how many GB?`,
+      "and how long?", expect.stringContaining(`answer to: [${second.message.id}] Owner (owner): and how long?`),
+    ]);
+    expect(transcript(chat.id).map((m) => m.toolCalls.map((c) => c.status)).filter((c) => c.length)).toEqual([["succeeded"]]);
+    expect(runsOn(chat.id)).toHaveLength(1);
+    await waitRun((await send(chat.id, "thanks")).runId!);
+    expect(acpPrompts(sid).at(-1)).toContain("thanks");
+    expect(acpPrompts(sid).at(-1)).not.toContain("how many GB?");
+  });
+
+  test("Stop after such a message ends the command and says so", async () => {
+    const chat = newChat(`acp ${steer} stop`);
+    const r1 = (await send(chat.id, `WORK:${join(work, "never")}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    await send(chat.id, "how many GB?");
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("how many GB?")));
+    await t.rpc("runs.cancel", { runId: r1 });
+    const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1 && m.toolCalls.length));
+    expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+  });
+
+  test("but not a question for another model: that waits for the command", async () => {
+    const chat = newChat(`acp ${steer} model`);
+    const file = join(work, `acp-${steer}-model`);
+    const r1 = (await send(chat.id, `WORK:${file}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    useRole(template({ acpPreset, acpCommand: process.execPath, acpArgs: [MOCK_ACP, `--steer=${steer}`], model: "mock-small" }));
+    const sent = await send(chat.id, "how many GB?");
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big" }]);
+    expect(run(r1).status).toBe("running");
+    writeFileSync(file, "");
+    expect(await waitRun(sent.runId!)).toMatchObject({ status: "completed", model: "mock-small" });
   });
 });
 
@@ -292,6 +741,7 @@ describe("direct API: in-run injection", () => {
     expect(runsOn(chat.id)).toHaveLength(1);
     const mine = transcript(chat.id).filter((m) => m.runId === r1);
     expect(mine.map((m) => m.content)).toEqual(["Draft ans", expect.stringMatching(/^direct steered/)]);
+    expect(texts(chat.id)).toEqual(["STREAM_HANG write a long essay", "Draft ans", "STEER: make it one line", expect.stringMatching(/^direct steered/)]);
     expect(mine[0]!.id).toBe(delta.messageId);
     const req = t.llm.requests.slice(before).find((r) => JSON.stringify(r.messages).includes("STEER:"))!;
     const msgs = req.messages;

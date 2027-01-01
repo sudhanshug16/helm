@@ -1,0 +1,204 @@
+/// Where it starts. AppKit has the main thread; the core, helmd's watcher, the link and slow work have threads of their own.
+namespace helm
+
+/// Another port and other folders only for a copy that runs beside the real one.
+priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clock } {
+    let c = Config { version: bundle("version"), bundle: bundle("id"), path: bundle("path"), resources: bundle("resources"), sentry: bundle("HelmSentryDSN"), sentry_helmd: bundle("HelmBackendSentryDSN") }
+    c.home = std.sys.Env.var("HOME") ?? ""
+    c.since = std.sys.Clock.now() / 1_000_000
+    for v in std.sys.Env.vars_bytes() { c.env.push("${std.text.from_utf8_lossy(v.key)}=${std.text.from_utf8_lossy(v.value)}") }
+    for a in std.os.args() { if a == "--helm-quiet" { c.quiet = true } }
+    let is_test = c.bundle != RELEASED
+    let room = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/${if c.bundle.is_empty() { "dev.helm.mac.test" } else { c.bundle }}"
+    c.data = std.sys.Env.var("HELM_DATA_DIR") ?? if is_test { "$room/helmd" } else { "${c.home}/.helm" }
+    c.own = std.sys.Env.var("HELM_APP_DIR") ?? if is_test { "$room/app" } else { released_folder(c.home) }
+    let port = std.num.parse_u64(std.sys.Env.var("HELM_LOCAL_PORT") ?? "") ?? if is_test { 4342 } else { 4242 }
+    if port < 1000 || port > 65_535 { return .Err("HELM_LOCAL_PORT isn't a port.") }
+    c.port = port.to_u16()
+    // A test build must never reach the person's own Helm, whatever its environment says.
+    if is_test && (c.port == 4242 || is_real(c.data, c.home) || is_real(c.own, c.home)) {
+        return .Err("A test build of Helm doesn't use the real Helm's port or folders.")
+    }
+    .Ok(c)
+}
+
+/// Where the released app keeps its own files. Electron named the folder after its package, and this app goes on with what is in
+/// it: `ardia.json`, `telemetry.json`, clips not sent yet.
+pub fn released_folder(home: str) -> str { "$home/Library/Application Support/@helm/desktop" }
+
+/// Whether a folder is one of the released app's, or in one, however it is written.
+pub fn is_real(folder: str, home: str) -> bool {
+    let path = std.text.ascii_lower_str("${std.path.normalize(folder)}/")
+    path.starts_with(std.text.ascii_lower_str("$home/.helm/")) || path.starts_with(std.text.ascii_lower_str("${released_folder(home)}/"))
+}
+
+/// The core's ways to the other threads.
+pub linear struct Ways {
+    config: Config
+    engine: std.sync.Sink<helm.engine.Order>
+    link: std.sync.Sink<helm.socket.Out>
+    feed: std.sync.Sink<helm.socket.Out>
+    link_waker: std.sys.Waker
+    feed_waker: std.sys.Waker
+    jobs: std.sync.Sink<Job>
+    long: std.sync.Sink<Job>
+}
+
+/// Hears one thing after the other, for as long as the app runs.
+priv fn core(move w: Ways) needs { Quick } {
+    let app = App.new(w.config.clone())
+    let room: Vec<u8> = Vec.filled(65_536, 0)
+    // The menu bar item is there once AppKit has started.
+    let ready = false
+    while !helm.quit.is_over(app) {
+        app.now = std.sys.Clock.now() / 1_000_000
+        while app.next() is .Some(msg) { helm.modules.hear(mut app, msg) }
+        for order in app.take_orders() { let _ = w.engine.send(order.clone()) }
+        for job in app.take_jobs() { let _ = if job.long { w.long.send(job.clone()) } else { w.jobs.send(job.clone()) } }
+        let frames = app.take_frames()
+        for f in frames { if app.link.up { let _ = w.link.send(.Text(f.clone())) } }
+        let dial = app.take_dial()
+        if dial { let _ = w.link.send(.Dial); let _ = w.feed.send(.Dial) }
+        if app.is_link_over() { let _ = w.link.send(.Stop); let _ = w.feed.send(.Stop) }
+        if frames.len() > 0 || dial || app.is_link_over() { w.link_waker.wake() }
+        if dial || app.is_link_over() { w.feed_waker.wake() }
+        if ready && app.take_stale() { helm.tray.draw(mut app) }
+        let n = Mac.next(app.idle_ms(), mut room)
+        if n < 0 { room = Vec.filled((-n).to_u64(), 0); continue }
+        if n == 0 { continue }
+        app.now = std.sys.Clock.now() / 1_000_000
+        let msg = parse(room[0..n.to_u64()])
+        if msg.to == "app" { ready = true; from_mac(mut app, msg) } else { helm.modules.hear(mut app, msg) }
+    }
+    let Ways { config: _, engine, link, feed, link_waker, feed_waker, jobs, long } = move w
+    engine.release()
+    link.release()
+    feed.release()
+    jobs.close()
+    jobs.release()
+    long.close()
+    long.release()
+    link_waker.release()
+    feed_waker.release()
+}
+
+/// What macOS tells the app itself.
+priv fn from_mac(mut app: App, msg: Msg) needs { Quick } {
+    match msg.kind {
+        "started" => {
+            if msg.data == "login" { app.config.quiet = true }
+            helm.log.info(app.config, "app", "Helm launched", "{\"version\":${quote(app.config.version)},\"port\":${app.config.port}}")
+            // `link`: started by an address, which comes next.
+            app.tell("*", "started", if app.config.quiet { "quiet" } else { msg.data })
+        }
+        "reopened" => app.tell("*", "reopened", "")
+        "link" => app.tell("links", "open", msg.data)
+        "quit" | "ending" => app.tell("quit", msg.kind, "")
+        _ => {}
+    }
+}
+
+pub fn parse(bytes: [u8]) -> Msg {
+    let (a, b) = (bytes.len(), bytes.len())
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { if a == bytes.len() { a = i } else { b = i; break } }
+    }
+    if b == bytes.len() { return Msg { to: "", kind: "" } }
+    Msg { to: std.text.from_utf8_lossy(bytes[0..a]), kind: std.text.from_utf8_lossy(bytes[a + 1..b]), data: std.text.from_utf8_lossy(bytes[b + 1..bytes.len()]) }
+}
+
+priv struct Worker { config: Config }
+
+/// Does slow work, one job after the other.
+priv fn slow(config: Config, jobs: std.sync.Receiver<Job>) needs { Quick, http.Client, std.sys.Net } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        Core.post(job.to, job.kind, helm.modules.work(config, job))
+    }
+}
+
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mac, Natives, Core.Live, std.sys.Threads.Live, http.LiteralLookup, tls.Disabled } {
+        let config = match configure() {
+            .Ok(c) => c
+            .Err(why) => { std.sys.Stdio.eprintln(why); return 1 }
+        }
+        Mac.private_file("${config.own}/logs/main.jsonl")
+        if Mac.only_one(config.own) == 0 { return 0 }
+        Mac.signals()
+        helm.report.watch(config)
+        try { run(config)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Helm couldn't start its threads."); return 1 } }
+        0
+    }
+}
+
+// HTTP keeps something of its own, so each thread has to have its own.
+priv fn with_http_slow(config: Config, jobs: std.sync.Receiver<Job>) needs { All } { provide { http.ClientFetch(HTTP) } { slow(config, jobs) } }
+priv fn with_http_socket(move w: helm.socket.Wire) needs { All } { provide { http.ClientFetch(HTTP) } { helm.socket.run(move w) } }
+priv fn with_http_engine(config: Config, move orders: std.sync.Receiver<helm.engine.Order>) needs { All } {
+    provide { http.ClientFetch(HTTP) } { helm.engine.run(config, helm.engine.Times {}, move orders) }
+}
+
+priv linear struct EngineArgs { config: Config, orders: std.sync.Receiver<helm.engine.Order> }
+priv linear struct SlowArgs { config: Config, jobs: std.sync.Receiver<Job> }
+
+/// A thread for as long as the app runs. Without one of them there is no Helm, so a Mac that has none left ends it.
+priv fn start<A: ?Discard + std.Portable>(name: str, move arg: A, entry: (move A) -> ()) -> std.sys.Thread<()> needs { std.sys.Threads, Mac } {
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options { name: .Some(name.clone()) }, entry) {
+        .Ok(t) => t
+        .Err(e) => {
+            // This ends the program.
+            Mac.fail("Helm couldn't start its threads.")
+            start(name, move e.arg, entry)
+        }
+    }
+}
+
+priv fn start_slow(config: Config, jobs: std.sync.Channel<Job>) -> std.sys.Thread<()> needs { All } {
+    start("helm slow", SlowArgs { config: config.clone(), jobs: jobs.with_receiver { r => r.share() } }, { move a =>
+        let SlowArgs { config, jobs } = move a
+        with_http_slow(config, jobs)
+        jobs.release()
+    })
+}
+
+/// Starts every thread, and gives this one to AppKit, which keeps it to the end.
+priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
+    let link_poller = std.sys.Poll.open()?
+    let link_waker = link_poller.waker(std.sys.WAKE_TOKEN)?
+    errdefer link_waker.release()
+    let feed_poller = std.sys.Poll.open()?
+    let feed_waker = feed_poller.waker(std.sys.WAKE_TOKEN)?
+    let orders = std.sync.Channel.unbounded<helm.engine.Order>()
+    let link_out = std.sync.Channel.unbounded<helm.socket.Out>()
+    let feed_out = std.sync.Channel.unbounded<helm.socket.Out>()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let long = std.sync.Channel.unbounded<Job>()
+
+    let engine = start("helm engine", EngineArgs { config: config.clone(), orders: orders.with_receiver { r => r.share() } }, { move a =>
+        let EngineArgs { config, orders } = move a
+        with_http_engine(config, move orders)
+    })
+    let link = start("helm link", helm.socket.Wire.new(.Link, config, link_out.with_receiver { r => r.share() }, move link_poller), { move w => with_http_socket(move w) })
+    let feed = start("helm feed", helm.socket.Wire.new(.Feed, config, feed_out.with_receiver { r => r.share() }, move feed_poller), { move w => with_http_socket(move w) })
+    // Two kinds, so that what takes minutes never holds up a small question.
+    let threads: Vec<std.sys.Thread<()>> = []
+    for _ in 0..3 { threads.push(start_slow(config, jobs)) }
+    for _ in 0..5 { threads.push(start_slow(config, long)) }
+    let core = start("helm core", Ways { config: config.clone(), engine: orders.sink(), link: link_out.sink(), feed: feed_out.sink(), link_waker: move link_waker, feed_waker: move feed_waker, jobs: jobs.sink(), long: long.sink() }, { move w =>
+        core(move w)
+    })
+    Mac.run()
+    // Never reached: `helm_exit` ends the program.
+    std.sys.Thread.join(move core)
+    std.sys.Thread.join(move engine)
+    std.sys.Thread.join(move link)
+    std.sys.Thread.join(move feed)
+    for t in move threads { std.sys.Thread.join(move t) }
+    orders.release()
+    link_out.release()
+    feed_out.release()
+    jobs.release()
+    long.release()
+}

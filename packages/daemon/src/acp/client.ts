@@ -30,6 +30,7 @@ export interface AcpInitializeResult {
     [k: string]: unknown;
   };
   authMethods?: { id: string; name: string; description?: string | null }[];
+  _meta?: { steering?: { supported?: boolean }; [k: string]: unknown } | null;
   agentInfo?: { name: string; title?: string; version?: string };
 }
 
@@ -355,5 +356,8 @@ export const acp = {
   setConfigOption: (p: AcpProcess, sessionId: string, configId: string, value: string) =>
     p.request<{ configOptions?: AcpConfigOption[] }>("session/set_config_option", { sessionId, configId, value }, { timeoutMs: 30_000 }),
   prompt: (p: AcpProcess, sessionId: string, prompt: AcpContentBlock[]) => p.request<AcpPromptResult>("session/prompt", { sessionId, prompt }),
+  /** An extension that agents announce in `_meta.steering`, as OpenCode does: a message for the running turn. */
+  steer: (p: AcpProcess, sessionId: string, prompt: AcpContentBlock[]) =>
+    p.request<{ outcome?: "injected" | "promptRequired" }>("_session/steering", { sessionId, prompt }, { timeoutMs: 30_000 }),
   cancel: (p: AcpProcess, sessionId: string) => p.notify("session/cancel", { sessionId }),
 };

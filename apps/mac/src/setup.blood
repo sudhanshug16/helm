@@ -1,0 +1,318 @@
+/// The setup window, the only one of Helm's: it comes up while something Helm needs is missing, does what the app can do
+/// without asking, and closes when all is there. What it says is decided in `setup_view.blood`.
+namespace helm.setup
+
+pub shareable extern service Native {
+    /// Draws the window, and makes it if there is none. JSON: a `Drawn`.
+    fn show(view: [u8]) = "helm_setup_show"
+    fn front() = "helm_setup_front"
+    /// Closes it. The `closed` that is heard comes only when the person does it.
+    fn close() = "helm_setup_close"
+    /// Bit 0: that app is on this Mac. Bit 1: it runs.
+    fn find(app: [u8]) -> i32 = "helm_setup_find"
+    fn random(mut out: [u8]) = "helm_setup_random"
+    /// In the default browser, or in Safari when that is Helm itself.
+    fn web(url: [u8]) = "helm_setup_web"
+}
+
+pub const GET_ARDIA: str = "https://ardia.dev"
+/// By its source Ardia opens its plugin settings for this. Untested on a Mac.
+const PLUGIN_SETTINGS: str = "ardia://settings/plugins"
+/// How long a plugin that is switched on may need to find helmd again. Its own longest wait is 30 seconds.
+const GRACE_MS: u64 = 40_000
+const POLL_MS: u64 = 1_500
+/// Long enough to see the last tick.
+const TICK_MS: u64 = 900
+/// How long helmd may take after the app's start before that is shown.
+const START_MS: u64 = 15_000
+
+/// Helm was opened, and it has to be seen what comes to the front.
+@derive(Copy, Eq) priv enum Opening { No, Waits, Looks }
+
+pub struct State {
+    /// Everything Helm needs is there.
+    pub done: bool = false
+    pub ardia_found: bool = false
+    priv view: View = View {}
+    priv open: bool = false
+    /// It came up because something was missing: then it also closes by itself.
+    priv closes_itself: bool = false
+    /// Something was set up in this window, not only waited out.
+    priv had_steps: bool = false
+    priv quiet_since: u64 = 0
+    priv plugin_error: str = ""
+    /// The plugin's files are being looked at or written, on another thread. Never twice at once.
+    priv at_work: bool = false
+    priv look_again: bool = false
+    priv add_next: bool = false
+    /// The next look ends with the window.
+    priv show_next: bool = false
+    priv opening: Opening = .No
+    priv quiet: bool = false
+    /// Past the first look. Before that a failure isn't news.
+    priv started: bool = false
+    /// The button that was pressed, until what it does is done and seen.
+    priv busy: str = ""
+    priv acted: bool = false
+    priv error: str = ""
+    priv drawn: str = ""
+}
+pub fn State.new() -> State { State {} }
+
+@derive(std.Json) priv struct Look { runs: bool = false, taken: bool = false, found: bool = false, in_place: bool = false }
+@derive(std.Json) priv struct Put { saved: helm.ardia.Saved = helm.ardia.Saved {}, what: str = "", why: str = "" }
+/// `busy`: the button that is at work. `error`: what went wrong with the last one. `front`: come to the front, with a Dock icon.
+@derive(std.Json) priv struct Drawn { view: View, busy: str, error: str, front: bool }
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "started" => {
+            app.setup.quiet_since = app.now
+            app.setup.at_work = true
+            app.work("setup", "kept", std.json.encode(app.ardia.saved))
+            begin(mut app, !msg.data.is_empty())
+        }
+        // From Finder or Spotlight.
+        "reopened" => if app.setup.open { show(mut app, true) } else if app.setup.started { begin(mut app, false) }
+        "engine" => {
+            // Helm just stopped working and only this app can say so. Once per failure, and not while it is being fixed.
+            if app.engine.facts.phase == .Failed && app.setup.started { app.setup.show_next = true }
+            engine_looked(mut app)
+            if app.engine.facts.phase != .Starting { decide(mut app) }
+        }
+        "engine-looked" => engine_looked(mut app)
+        "slow" => decide(mut app)
+        "browser" => {
+            if msg.data == "yes" { helm.ardia.remember(mut app, .TurnedOn) } else { app.setup.quiet_since = app.now }
+            look(mut app)
+        }
+        // "Set Up…", or Ardia couldn't be brought up.
+        "menu" | "show" => { app.setup.show_next = true; look(mut app) }
+        "kept" => {
+            app.setup.at_work = false
+            let p = std.json.decode<Put>(msg.data) catch { std.json.Bad { .. } => Put {} }
+            if !p.why.is_empty() { helm.log.warn(app.config, "app", "could not update Helm in Ardia", "{\"error\":${helm.quote(p.why)}}") }
+            else if p.what != "Off" { helm.log.info(app.config, "app", "ardia plugin", "{\"state\":${helm.quote(p.what)}}") }
+            if p.what == "Updated" { app.ardia.saved.files = p.saved.files; helm.ardia.save(app) }
+            look(mut app)
+        }
+        "added" => {
+            app.setup.at_work = false
+            let p = std.json.decode<Put>(msg.data) catch { std.json.Bad { .. } => Put { why: "Helm couldn’t add itself to Ardia." } }
+            app.setup.plugin_error = p.why.clone()
+            if p.why.is_empty() {
+                app.ardia.saved.added = true
+                app.ardia.saved.key = p.saved.key
+                app.ardia.saved.files = p.saved.files
+                app.ardia.saved.turned_on = false
+                helm.ardia.save(app)
+                helm.log.info(app.config, "app", "helm added to Ardia", "")
+            } else { helm.log.warn(app.config, "app", "could not add helm to Ardia", "{\"error\":${helm.quote(p.why)}}") }
+            if app.setup.busy == "addPlugin" { app.setup.acted = true }
+            look(mut app)
+        }
+        "looked" => looked(mut app, std.json.decode<Look>(msg.data) catch { std.json.Bad { .. } => Look {} })
+        "tick" => if app.setup.open { look(mut app) }
+        "finish" => {
+            close(mut app)
+            // After a passing problem the person goes back to what they were doing.
+            let home = app.setup.had_steps
+            app.setup.had_steps = false
+            go_home(mut app, home)
+        }
+        "closed" => gone(mut app)
+        "act" => act(mut app, msg.data)
+        "plugins" => if msg.data == "yes" { acted(mut app) } else { helm.Mac.open_in(helm.ardia.program(app.config), "", "setup", "plugins-plain") }
+        "plugins-plain" => if msg.data == "yes" { acted(mut app) } else {
+            app.setup.busy = ""
+            app.setup.error = "Ardia didn’t open. Open it yourself."
+            draw(mut app)
+        }
+        "asked" => acted(mut app)
+        _ => {}
+    }
+}
+
+priv fn engine_looked(mut app: helm.App) needs { helm.Quick } {
+    if app.setup.busy == "tryAgain" || app.setup.busy == "restartEngine" { app.setup.acted = true }
+    look(mut app)
+}
+
+// --- What comes to the front when Helm is opened ---------------------------------------------------------------------------
+
+/// Ardia when all is there, otherwise the window. `quiet`: started, but not by the person, or by a link that goes somewhere.
+/// helmd needs a moment after a start. Nothing is shown for it unless it fails.
+priv fn begin(mut app: helm.App, quiet: bool) {
+    app.setup.quiet = quiet
+    app.setup.opening = .Waits
+    if app.engine.facts.phase == .Starting { app.after(START_MS, "setup", "slow", "") } else { app.tell("setup", "slow", "") }
+}
+priv fn decide(mut app: helm.App) needs { helm.Quick } {
+    if app.setup.opening != .Waits { return }
+    app.cancel("setup", "slow")
+    app.setup.opening = .Looks
+    look(mut app)
+}
+
+/// Ardia on what the person wanted when setup came up, or on a new chat.
+priv fn go_home(mut app: helm.App, home: bool) {
+    let wanted = std.mem.take(mut app.ardia.wanted)
+    if !wanted.is_empty() { helm.ardia.open(mut app, wanted) } else if home { helm.ardia.open_page(mut app, "agents", "new") }
+}
+
+// --- Looking ----------------------------------------------------------------------------------------------------------------
+
+/// Sees what is there, now or as soon as the plugin's files are free. `looked` follows.
+priv fn look(mut app: helm.App) {
+    if app.setup.at_work { app.setup.look_again = true; return }
+    app.setup.at_work = true
+    app.setup.look_again = false
+    app.work("setup", "looked", std.json.encode(app.ardia.saved))
+}
+
+priv fn looked(mut app: helm.App, l: Look) needs { helm.Quick } {
+    app.setup.at_work = false
+    if app.setup.add_next { add(mut app); return }
+    app.setup.ardia_found = l.found || app.link.browser
+    // The first time Helm puts itself into Ardia. Taken out by the person, it comes back only when they say so.
+    if l.found && !app.ardia.saved.added && app.setup.plugin_error.is_empty() {
+        if !l.taken { add(mut app); return }
+        app.setup.plugin_error = "Another Helm on this computer is in Ardia. Add this one to use it instead."
+    }
+    if app.setup.look_again { look(mut app); return }
+    let granted = helm.permissions.now()
+    if granted.all() { helm.ardia.remember(mut app, .PermissionsSeen) }
+    let saved_added = app.ardia.saved.added
+    let quiet_long = app.now > app.setup.quiet_since + GRACE_MS || !app.ardia.saved.turned_on
+    let v = view(Facts {
+        engine: app.engine.facts.clone(), port: app.config.port, ardia_found: l.found
+        ardia_running: !app.link.browser && quiet_long && l.runs
+        plugin: if l.in_place { .Added } else if saved_added { .Removed } else { .None }, plugin_error: app.setup.plugin_error.clone()
+        connected: app.link.browser, turned_on: app.ardia.saved.turned_on, granted, permissions_skipped: app.ardia.saved.permissions_seen
+    })
+    if app.setup.acted { app.setup.busy = ""; app.setup.acted = false }
+    // What went wrong at one step is no news at the next.
+    if v.current() != app.setup.view.current() || v.title != app.setup.view.title { app.setup.error = ""; app.setup.busy = "" }
+    let was = app.setup.done
+    app.setup.done = v.done
+    app.setup.view = v
+    if app.setup.done != was { app.menu_changed() }
+    if app.setup.done && !was { completed(mut app) }
+    if app.setup.open {
+        draw(mut app)
+        app.after(POLL_MS, "setup", "tick", "")
+        if app.setup.done && app.setup.closes_itself { app.setup.closes_itself = false; app.after(TICK_MS, "setup", "finish", "") }
+    }
+    if app.setup.opening == .Looks {
+        app.setup.opening = .No
+        if !app.setup.started { helm.log.info(app.config, "app", "started", "{\"ready\":${app.setup.done}}") }
+        app.setup.started = true
+        if !app.setup.done { app.setup.show_next = true } else if !app.setup.quiet { helm.ardia.open(mut app, "") }
+    }
+    if app.setup.show_next { app.setup.show_next = false; show(mut app, true) }
+}
+
+/// Chats in Ardia need helmd, so a Mac that restarts brings it back. Set once; from then on it is the person's switch.
+priv fn completed(mut app: helm.App) needs { helm.Quick } {
+    if app.config.bundle != helm.RELEASED || app.ardia.saved.login_set { return }
+    if helm.Mac.login_set(1) == 0 { helm.log.warn(app.config, "app", "macOS refused Open at Login", "") }
+    helm.ardia.remember(mut app, .LoginSet)
+    app.menu_changed()
+}
+
+/// Puts Helm into Ardia. `added` follows.
+priv fn add(mut app: helm.App) {
+    if app.setup.at_work { app.setup.add_next = true; return }
+    app.setup.at_work = true
+    app.setup.add_next = false
+    app.work("setup", "added", std.json.encode(app.ardia.saved))
+}
+
+// --- The window -------------------------------------------------------------------------------------------------------------
+
+priv fn show(mut app: helm.App, closes_itself: bool) needs { helm.Quick } {
+    if app.setup.open { if app.config.bundle == helm.RELEASED { helm.setup.Native.front() } } else {
+        app.setup.open = true
+        app.setup.drawn = ""
+        helm.log.info(app.config, "app", "setup window opened", "{\"step\":${helm.quote(app.setup.view.current())},\"problem\":${helm.quote(if app.setup.view.has_problem() { app.setup.view.title } else { "" })}}")
+        draw(mut app)
+    }
+    app.setup.closes_itself = closes_itself && !app.setup.done
+    if !app.setup.view.has_problem() && !app.setup.done { app.setup.had_steps = true }
+    app.after(POLL_MS, "setup", "tick", "")
+}
+
+priv fn draw(mut app: helm.App) needs { helm.Quick } {
+    if !app.setup.open { return }
+    // A test's window stays behind what the person does.
+    let front = app.config.bundle == helm.RELEASED
+    let now = std.json.encode(Drawn { view: app.setup.view.clone(), busy: app.setup.busy.clone(), error: app.setup.error.clone(), front })
+    if now == app.setup.drawn { return }
+    helm.setup.Native.show(now)
+    // A test can read what the window says, as with the menu.
+    if !front { let _: Option<()> = try std.sys.write_text("${app.config.own}/setup.json", now) }
+    app.setup.drawn = now
+}
+
+priv fn close(mut app: helm.App) needs { helm.Quick } {
+    if app.setup.open { helm.setup.Native.close() }
+    gone(mut app)
+}
+priv fn gone(mut app: helm.App) needs { helm.Quick } {
+    app.setup.open = false
+    app.setup.busy = ""
+    app.setup.error = ""
+    app.cancel("setup", "tick")
+    if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.Fs.remove_tree("${app.config.own}/setup.json") }
+}
+
+/// A button was pressed. What a page or another program says never comes here.
+priv fn act(mut app: helm.App, what: str) needs { helm.Quick } {
+    if !app.setup.open || !app.setup.busy.is_empty() { return }
+    let name = what.split(" ")
+    helm.log.info(app.config, "app", "setup action", "{\"action\":${helm.quote(name[0])}}")
+    app.setup.busy = what.clone()
+    app.setup.error = ""
+    draw(mut app)
+    match name[0] {
+        "getArdia" => { helm.setup.Native.web(GET_ARDIA); acted(mut app) }
+        "addPlugin" => add(mut app)
+        "openPlugins" => helm.Mac.open_in(helm.ardia.program(app.config), PLUGIN_SETTINGS, "setup", "plugins")
+        "openArdia" => { close(mut app); app.setup.had_steps = false; go_home(mut app, true) }
+        "permission" => if name.len() == 2 { helm.permissions.ask(mut app, name[1], "setup", "asked") } else { acted(mut app) }
+        "skipPermissions" => { helm.ardia.remember(mut app, .PermissionsSeen); acted(mut app) }
+        "tryAgain" => app.tell("engine", "again", "")
+        "restartEngine" => app.tell("engine", "restart", "")
+        _ => acted(mut app)
+    }
+}
+/// What the button does is done. It rests once that was seen.
+priv fn acted(mut app: helm.App) { app.setup.acted = true; look(mut app) }
+
+// --- Slow work --------------------------------------------------------------------------------------------------------------
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    let saved = std.json.decode<helm.ardia.Saved>(job.data) catch { std.json.Bad { .. } => return "" }
+    let p = helm.plugin.Places.of(config)
+    match job.kind {
+        "kept" => {
+            let what = helm.plugin.keep_current(p, mut saved) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
+            std.json.encode(Put { saved, what: "$what" })
+        }
+        "added" => {
+            // 256 bits, a new one each time.
+            let bytes: [u8; 32] = [0; 32]
+            helm.setup.Native.random(mut bytes)
+            let next = helm.plugin.add(p, saved, std.enc.base64_str(bytes, .UrlNoPad)) catch { helm.plugin.Wrong { why } => return std.json.encode(Put { why }) }
+            std.json.encode(Put { saved: next })
+        }
+        _ => {
+            let seen = helm.setup.Native.find(helm.ardia.program(config))
+            std.json.encode(Look { found: seen == 1 || seen == 3, runs: seen == 2 || seen == 3, taken: helm.plugin.taken(p), in_place: helm.plugin.in_place(p, saved) })
+        }
+    }
+}
+
+/// "Set Up…" in the menu.
+pub fn menu(_app: helm.App) -> Vec<helm.Item> { [helm.Item.press("setup", "show", "Set Up…")] }

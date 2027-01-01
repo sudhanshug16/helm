@@ -507,6 +507,119 @@ jobs:
           if [ "$SIGNED" = "true" ]; then codesign --verify --deep --strict --verbose=2 "$app"; fi
           scripts/release/smoke-helmd.sh "$app/Contents/Resources/bin/helmd" "$VERSION"
 
+  # Helm's Mac app without Electron (apps/mac): a second download beside the one of `release-desktop`, with a name that no
+  # updater, install.sh or download page takes for that one. `publish-release` adds it when it is ready in time.
+  small-mac-app:
+    name: Small Mac app (arm64)
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    # Blood, the language it is written in, has no compiler for Intel Macs.
+    runs-on: macos-15
+    timeout-minutes: 30
+    # What everybody gets doesn't depend on it, except for "Start helmd". Its failure shows here, and as a warning of `publish-release`.
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
+
+      # CI doesn't run its tests and Release doesn't wait for mac-app.yml, so nothing else keeps a broken one back.
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          blood test
+
+      - name: Compile helmd and build its pages
+        env:
+          VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+        run: apps/mac/scripts/prepare.sh
+
+      # macOS lends helmd its own, older SQLite, which no Linux machine has. wait-for-small-app.sh looks for this step by name.
+      - name: Start helmd
+        run: scripts/release/smoke-helmd.sh apps/desktop/resources/bin/helmd "$VERSION"
+
+      # Never published without the developer's signature: such an app could not update itself, and macOS would not open it.
+      - name: Build and sign
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CSC_LINK" ] || [ -z "$CSC_KEY_PASSWORD" ]; then echo "::error::No signing secrets."; exit 1; fi
+          keychain="$RUNNER_TEMP/helm-mac.keychain-db"
+          certificate="$RUNNER_TEMP/helm-mac.p12"
+          password="$(openssl rand -hex 24)"
+          trap 'rm -f "$certificate"; security delete-keychain "$keychain" || true' EXIT
+          (umask 077; printf '%s' "${CSC_LINK#data:*;base64,}" | base64 --decode > "$certificate")
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          # shellcheck disable=SC2046 # one word for each keychain
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          found="$(security find-identity -v -p codesigning "$keychain" | grep 'Developer ID Application: ' | head -n 1)" || { echo "::error::CSC_LINK has no valid Developer ID Application certificate."; exit 1; }
+          identity="$(sed -nE 's/.* ([0-9A-F]{40}) .*/\1/p' <<< "$found")"
+          echo "TEAM=$(sed -nE 's/.*\(([0-9A-Z]{10})\)"$/\1/p' <<< "$found")" >> "$GITHUB_ENV"
+          apps/mac/scripts/build.sh --release --version "$VERSION" --sign "$identity" --dmg
+
+      - name: Notarize and staple
+        env:
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_API_KEY_BASE64" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then echo "::error::No App Store Connect API key."; exit 1; fi
+          dmg="apps/mac/build/Helm-Small_${VERSION}_aarch64.dmg"
+          key_file="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          trap 'rm -f "$key_file"' EXIT
+          (umask 077; printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$key_file")
+          key=(--key "$key_file" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+          result="$(xcrun notarytool submit "$dmg" "${key[@]}" --wait --output-format json)"
+          echo "$result"
+          field() { printf '%s' "$result" | plutil -extract "$1" raw -o - - 2>/dev/null || true; }
+          if [ "$(field status)" != "Accepted" ]; then
+            echo "::error::Apple notarization returned status '$(field status)' (id=$(field id))"
+            if [ -n "$(field id)" ]; then xcrun notarytool log "$(field id)" "${key[@]}" || true; fi
+            exit 1
+          fi
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+
+      - name: Look at what came out
+        run: |
+          set -euo pipefail
+          [ -n "$TEAM" ] || { echo "::error::The certificate names no team."; exit 1; }
+          apps/mac/scripts/verify.sh "apps/mac/build/Helm-Small_${VERSION}_aarch64.dmg" "$VERSION" "$TEAM"
+          mkdir small
+          cp "apps/mac/build/Helm-Small_${VERSION}_aarch64.dmg" small/
+          cd small
+          shasum -a 256 "Helm-Small_${VERSION}_aarch64.dmg" | tee "Helm-Small_${VERSION}_aarch64.dmg.sha256"
+
+      # Not `release-…`: `publish-release` takes those without asking.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: small-mac-app
+          path: small/*
+          compression-level: 0 # already compressed
+          if-no-files-found: error
+
   release-android:
     name: Android sideload APK
     needs: prepare
@@ -661,14 +774,25 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare, release-daemon, verify-windows, release-desktop, release-android]
     # `verify-macos` is not in `needs`: GitHub can take 15 minutes to give up on finding an Apple Silicon runner, and a
-    # newer push cancels a release that is still waiting. The first step waits for it, but not for a runner.
+    # newer push cancels a release that is still waiting. The first step waits for it, but not for a runner. Nor is
+    # `small-mac-app`, which may fail or be late without holding up the rest, unless helmd itself didn't start there.
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       actions: read
       contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/release
+            apps/mac
+
       - name: Wait for the macOS check, but at most 4 minutes for its runner
         env:
           GH_TOKEN: ${{ github.token }}
@@ -692,11 +816,36 @@ jobs:
           done
           echo "::warning::No Apple Silicon runner was available, so the macOS app was published without its start check."
 
+      - name: Wait for the small Mac app, but not long
+        id: small
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # 3: helmd didn't start on a Mac, so nothing may be published.
+        run: scripts/release/wait-for-small-app.sh >> "$GITHUB_OUTPUT" || { [ $? -ne 3 ] || exit 3; echo "there=false" >> "$GITHUB_OUTPUT"; }
+
+      - uses: actions/download-artifact@v8
+        if: steps.small.outputs.there == 'true'
+        continue-on-error: true
+        with:
+          name: small-mac-app
+          path: small
+
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-assets
           merge-multiple: true
+
+      # With its words in the release notes, or neither.
+      - name: Add the small Mac app
+        run: |
+          touch notes.md
+          if (cd small 2> /dev/null && sha256sum -c "Helm-Small_${VERSION}_aarch64.dmg.sha256"); then
+            mv small/* release-assets/
+            sed "s/VERSION/$VERSION/g" apps/mac/release-notes.md > notes.md
+          else
+            echo "Published without the small Mac app. See the job \"Small Mac app (arm64)\"." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Aggregate checksums
         working-directory: release-assets
@@ -706,7 +855,7 @@ jobs:
           ls -la
 
       # Creates the tag on the exact built commit if it does not exist yet; release notes are
-      # generated from the previous tag.
+      # generated from the previous tag, and come after those of the small Mac app.
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
@@ -714,6 +863,7 @@ jobs:
           target_commitish: ${{ needs.prepare.outputs.sha }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           make_latest: ${{ !contains(needs.prepare.outputs.tag, '-') }}
+          body_path: notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*

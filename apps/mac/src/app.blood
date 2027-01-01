@@ -1,0 +1,216 @@
+/// What every module is written against: messages, timers, slow work, lines in the menu, calls from Helm's pages.
+///
+/// One thread, the core, owns all of `App`. A module changes its own part of it, inside `hear`, and never waits there.
+namespace helm
+
+/// Something happened. `to` is the module it is for, or `*` for all of them. What `data` holds depends on `kind`:
+/// plain text, or JSON.
+pub struct Msg {
+    pub to: str
+    pub kind: str
+    pub data: str = ""
+}
+
+/// Facts that don't change while the app runs. Every thread has its own copy.
+pub struct Config {
+    pub version: str = ""
+    /// `dev.helm.desktop`, or another one for a test build.
+    pub bundle: str = ""
+    /// The `.app` itself, and its `Contents/Resources`.
+    pub path: str = ""
+    pub resources: str = ""
+    pub home: str = ""
+    /// helmd's folder, `~/.helm`.
+    pub data: str = ""
+    /// The app's own folder: `ardia.json`, its log, clips not sent yet.
+    pub own: str = ""
+    pub port: u16 = 4242
+    /// The environment helmd inherits, as `NAME=value`.
+    pub env: Vec<str> = []
+    /// Milliseconds on the clock of `App.now` when the app started.
+    pub since: u64 = 0
+    /// Started again after an update, or by macOS at login: nothing comes to the front.
+    pub quiet: bool = false
+    /// Where crash reports of the app and of helmd go, from the build. Empty: nowhere.
+    pub sentry: str = ""
+    pub sentry_helmd: str = ""
+}
+
+/// Where Helm's own pages are.
+pub fn Config.page(c: Config) -> str { "http://helm.localhost:${c.port}" }
+
+priv struct Timer { due: u64, msg: Msg }
+
+/// Work that takes a while. It runs on a thread of its own in the module's `work`, and comes back as a message.
+pub struct Job {
+    pub to: str
+    pub kind: str
+    pub data: str
+    /// It has other threads than what is over in seconds.
+    pub long: bool = false
+}
+
+/// Everything the core knows. Each module has its part under its own name.
+pub struct App {
+    pub config: Config
+    /// Milliseconds since some moment. Set before every message.
+    pub now: u64 = 0
+    priv timers: Vec<Timer> = []
+    /// Told by a module, and heard before the next message from outside.
+    priv told: Vec<Msg> = []
+    priv jobs: Vec<Job> = []
+    /// For the link's thread and the engine's, in this order.
+    priv frames: Vec<str> = []
+    priv orders: Vec<helm.engine.Order> = []
+    /// Everybody is done: the link ends too.
+    priv link_over: bool = false
+    /// The link's thread waits for its next try, and now is a good moment.
+    priv dial_now: bool = false
+    /// The menu has to be made again.
+    priv stale: bool = true
+    /// Who still has to finish something before the app may end.
+    pub holds: Vec<str> = []
+
+    pub engine: helm.engine.State = helm.engine.State.new()
+    pub link: helm.link.State = helm.link.State.new()
+    pub ardia: helm.ardia.State = helm.ardia.State.new()
+    pub quit: helm.quit.State = helm.quit.State.new()
+    pub tray: helm.tray.State = helm.tray.State.new()
+    pub setup: helm.setup.State = helm.setup.State.new()
+    pub permissions: helm.permissions.State = helm.permissions.State.new()
+    pub power: helm.power.State = helm.power.State.new()
+    pub hotkeys: helm.hotkeys.State = helm.hotkeys.State.new()
+    pub dictation: helm.dictation.State = helm.dictation.State.new()
+    pub point: helm.point.State = helm.point.State.new()
+    pub clips: helm.clips.State = helm.clips.State.new()
+    pub search: helm.search.State = helm.search.State.new()
+    pub feed: helm.feed.State = helm.feed.State.new()
+    pub notices: helm.notices.State = helm.notices.State.new()
+    pub updates: helm.updates.State = helm.updates.State.new()
+    pub report: helm.report.State = helm.report.State.new()
+}
+
+/// Tells another module, or this one, something. It hears it right after this message.
+pub fn App.tell(mut app: App, to: str, kind: str, data: str) {
+    app.told.push(Msg { to: to.clone(), kind: kind.clone(), data: data.clone() })
+}
+
+/// The same, after `ms` milliseconds. One waiting for the same module and kind is replaced.
+pub fn App.after(mut app: App, ms: u64, to: str, kind: str, data: str) {
+    app.cancel(to, kind)
+    app.timers.push(Timer { due: app.now + ms, msg: Msg { to: to.clone(), kind: kind.clone(), data: data.clone() } })
+}
+
+pub fn App.cancel(mut app: App, to: str, kind: str) {
+    app.timers.retain { t => !(t.msg.to == to && t.msg.kind == kind) }
+}
+
+/// Something slow: a request, a file, a program that has to end. `kind` comes back to `to` with what `work` made of it. Seconds at
+/// most: Quit's question, the settings and the message before the Mac sleeps wait in the same line.
+pub fn App.work(mut app: App, to: str, kind: str, data: str) {
+    app.jobs.push(Job { to: to.clone(), kind: kind.clone(), data: data.clone() })
+}
+
+/// The same for what may take longer: sound that becomes words, a download, an administrator who has to be asked.
+pub fn App.work_long(mut app: App, to: str, kind: str, data: str) {
+    app.jobs.push(Job { to: to.clone(), kind: kind.clone(), data: data.clone(), long: true })
+}
+
+/// One frame to helmd, over the link. Lost when there is no link.
+pub fn App.send(mut app: App, frame: str) { app.frames.push(frame.clone()) }
+/// Tells the thread that has helmd.
+pub fn App.order(mut app: App, move what: helm.engine.Order) { app.orders.push(what) }
+/// helmd is there: the link doesn't wait for its next try.
+pub fn App.dial(mut app: App) { app.dial_now = true }
+pub fn App.take_dial(mut app: App) -> bool { let was = app.dial_now; app.dial_now = false; was }
+pub fn App.end_link(mut app: App) { app.link_over = true }
+
+/// Something the menu bar item shows has changed.
+pub fn App.menu_changed(mut app: App) { app.stale = true }
+
+/// The app doesn't end before `release`, or 25 seconds. For a recording that has to be saved, or an update being put in.
+pub fn App.hold(mut app: App, who: str) { if !app.holds.contains(who) { app.holds.push(who.clone()) } }
+pub fn App.release(mut app: App, who: str) {
+    app.holds.retain { h => h != who }
+    app.tell("quit", "released", who)
+}
+
+pub fn App.new(move config: Config) -> App { App { config } }
+
+/// What the core has to hear next, if anything: what modules told each other first, then timers that are due.
+pub fn App.next(mut app: App) -> Option<Msg> {
+    if app.told.len() > 0 { return .Some(app.told.remove(0) catch { NotFound {} => return .None }) }
+    for i in 0..app.timers.len() {
+        if app.timers[i].due <= app.now {
+            let t = app.timers.remove(i) catch { NotFound {} => return .None }
+            return .Some(t.msg)
+        }
+    }
+    .None
+}
+
+/// How long the core may sleep, or -1 for as long as it likes.
+pub fn App.idle_ms(app: App) -> i64 {
+    let least: i64 = -1
+    for t in app.timers {
+        let left = if t.due > app.now { (t.due - app.now).to_i64() } else { 0 }
+        if least < 0 || left < least { least = left }
+    }
+    least
+}
+
+pub fn App.take_frames(mut app: App) -> Vec<str> { std.mem.take(mut app.frames) }
+pub fn App.take_orders(mut app: App) -> Vec<helm.engine.Order> { std.mem.take(mut app.orders) }
+pub fn App.is_link_over(app: App) -> bool { app.link_over }
+pub fn App.take_jobs(mut app: App) -> Vec<Job> { std.mem.take(mut app.jobs) }
+pub fn App.take_stale(mut app: App) -> bool { let was = app.stale; app.stale = false; was }
+
+/// One line of the menu bar item.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub to: str = ""
+    /// Comes back to `to` as a message of the kind `menu`. Empty: a line that is only read.
+    pub id: str = ""
+    /// Empty: a line between two groups.
+    pub label: str = ""
+    pub on: bool = false
+    /// The key shown beside it, and whether it takes Shift with Command.
+    pub key: str = ""
+    pub shift: bool = false
+}
+
+pub fn Item.press(to: str, id: str, label: str) -> Item { Item { to: to.clone(), id: id.clone(), label: label.clone() } }
+pub fn Item.read(label: str) -> Item { Item { label: label.clone() } }
+pub fn Item.gap() -> Item { Item {} }
+
+/// A call from one of Helm's pages (docs/ardia/app-link.md). It has passed the key and the limit already.
+pub struct Call {
+    pub id: str
+    pub method: str
+    /// JSON.
+    pub params: str
+}
+
+pub enum Reply {
+    /// The answer, as JSON.
+    Now(str)
+    /// Why not, in words the person can read.
+    No(str)
+    /// The module answers with `helm.link.answer` or `helm.link.refuse`, within a minute.
+    Later
+}
+
+/// Text as JSON.
+pub fn quote(text: str) -> str { std.json.encode(text) }
+
+/// `text` cut to `most` letters, with "…" for what is gone. A letter is what a person sees as one, such as a whole emoji.
+pub fn cut(text: str, most: u64) -> str {
+    let (n, at, short) = (0u64, 0u64, 0u64)
+    while at < text.len() {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+        if n + 1 == most { short = at }
+        if n > most { return "${text[0..short].trim_end()}…" }
+    }
+    "$text"
+}

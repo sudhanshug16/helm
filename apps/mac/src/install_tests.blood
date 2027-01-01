@@ -1,0 +1,218 @@
+/// A pretended GitHub and pretended programs, in a real temporary folder. Nothing is installed.
+namespace helm.install
+
+const IMAGE: str = "0123456789"
+const NEW: str = "Helm-Small_2.0.0_aarch64.dmg"
+const HASH: str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+priv fn write(path: str, text: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.write_text(path, text) }
+
+/// Which of Helm's two apps one is.
+priv fn mark(app: str, small: bool) needs { std.sys.Fs } {
+    let _: Option<()> = try std.sys.Fs.make_dir_all("$app/Contents")
+    write("$app/Contents/Info.plist", if small { "<key>HelmSmallApp</key><true/>" } else { "<dict/>" })
+}
+
+/// `how` names the step that goes wrong, or the way the server behaves. What was done is in `<dir>/steps`.
+layer Pretend(dir: str, how: str): Tools needs { std.sys.Fs } {
+    fn run(program: str, args: [str], _env: [str], _seconds: u64) -> Ran {
+        let p = program.split("/")
+        let step = match p[p.len() - 1] {
+            "hdiutil" => if args[1] == "-force" { "force" } else { args[0].clone() }
+            "codesign" => if args[0] == "-dv" { "who" } else { "codesign" }, "PlistBuddy" => "plist", "ditto" => "ditto", "xattr" => "xattr", "sysctl" => "sysctl", other => other.clone()
+        }
+        write("$dir/steps", "${read("$dir/steps")}$step ")
+        if step == how { return Ran { code: 1, err: "tool: WARNING: use another one.\nit broke\n" } }
+        match step {
+            "plist" => {
+                let new = args[2].contains(".helm-update")
+                Ran { out: if how == "there" || (new && how != "other version") { "2.0.0\n" } else { "1.0.0\n" } }
+            }
+            "who" => Ran { err: "Identifier=dev.helm.mac.test\nTeamIdentifier=${if how == "signed" { "ABCDE12345" } else { "not set" }}\n" }
+            // An app of somebody else's, or nobody's.
+            "codesign" => if how == "signed" && !args[3].contains("ABCDE12345") { Ran { code: 3, err: "no" } } else { Ran {} }
+            "ditto" => { let _: Option<()> = try std.sys.Fs.make_dir_all(args[1]); write("${args[1]}/version", "new"); mark(args[1], how != "other inside"); Ran {} }
+            "sysctl" => Ran { out: "boot-now\n" }
+            "ps" => Ran { out: if how == "copying" { "ditto ${helm.lock.folder("$dir/Helm.app")}/x" } else { "/sbin/launchd\n" } }
+            _ => Ran {}
+        }
+    }
+    fn fetch(ask: Ask) -> Got {
+        write("$dir/steps", "${read("$dir/steps")}get:${ask.from} ")
+        if how == "offline" { return Got { error: "offline" } }
+        if how == "http" { return Got { status: 200, url: "http://elsewhere/x", got: 1 } }
+        if ask.path.ends_with(SUMS) {
+            let hash = if how == "tampered" { "b" } else { HASH[0..1].clone() }
+            write(ask.path, "$hash${HASH[1..64]}  $NEW\n")
+            return Got { status: 200, url: ask.url.clone(), size: 90, got: 90 }
+        }
+        if ask.from == 0 {
+            // It breaks off after 9 of 10.
+            let first = if how == "whole" { 10u64 } else { 9 }
+            write(ask.path, IMAGE[0..first])
+            return Got { status: 200, url: ask.url.clone(), size: 10, got: first, etag: "a", error: if first == 9 { "cut" } else { "" } }
+        }
+        if how == "changed" { return Got { status: 206, url: ask.url.clone(), range: "bytes 9-10/11", etag: "a", got: 2 } }
+        if how == "restarts" { return Got { status: 200, url: ask.url.clone() } }
+        if how == "stuck" { return Got { status: 206, url: ask.url.clone(), range: "bytes 9-9/10", etag: "a", error: "cut" } }
+        write(ask.path, IMAGE)
+        Got { status: 206, url: ask.url.clone(), range: "bytes 9-9/10", etag: "a", got: 1 }
+    }
+    fn sha256(path: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(read(path)))) }
+}
+
+/// A whole update with an old app in place: what went wrong, what is installed then, the steps, and what lies beside the app.
+priv fn update(how: str) -> (str, str, str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let t = std.test.TempDir.with_prefix("helm-mac-update-") catch { std.sys.IoError { .. } => return ("no folder", "", "", 0) }
+    let dir = t.path().clone()
+    defer std.test.TempDir.close_quiet(move t)
+    let c = helm.Config { bundle: "dev.helm.mac.test", own: "$dir/own" }
+    for d in ["$dir/own", "$dir/Helm.app"] { let _: Option<()> = try std.sys.Fs.make_dir_all(d) }
+    write("$dir/Helm.app/version", "old")
+    mark("$dir/Helm.app", how != "other there")
+    let want = Want { repo: "example/helm", version: "2.0.0", target: "$dir/Helm.app" }
+    if how == "held" || how == "dead" || how == "copying" || how == "rebooted" {
+        let pid = if how == "held" || how == "rebooted" { std.sys.Process.pid().to_u64() } else { 999_999 }
+        let lock = helm.lock.folder(want.target)
+        let _: Option<()> = try std.sys.Fs.make_dir_all("$lock/Helm.app")
+        let owner = std.json.encode(helm.lock.Owner { token: "t", pid, boot: if how == "rebooted" { "boot-before" } else { "boot-now" } })
+        let _: Option<()> = try std.sys.Fs.symlink(owner, "$lock/owner")
+    }
+    let why = provide { Pretend(dir, how) } {
+        try {
+            download_within(c, want, Limits { retry_ms: 0 })?
+            put_in(c, want)?
+            ""
+        } catch { Failed { why } => why }
+    }
+    let out = (why, read("$dir/Helm.app/version"), read("$dir/steps").trim().clone(), 0u64)
+    if std.sys.Fs.exists("$dir/own/update") ?? true { out.0.push(" and the stage is left") }
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name != "own" && e.name != "steps" && e.name != "Helm.app" { out.3 += 1 } }
+    out
+}
+
+const PUT: str = "attach sysctl plist ditto plist who codesign xattr detach"
+
+test "a download that breaks off goes on, and the new app is in place" {
+    provide { std.sys.Host } {
+        assert update("") == ("", "new", "get:0 get:0 get:9 $PUT", 0)
+        assert update("whole") == ("", "new", "get:0 get:0 $PUT", 0)
+    }
+}
+
+test "what fails leaves the old app, and nothing beside it" {
+    provide { std.sys.Host } {
+        for m in [("attach", "attach"), ("plist", "attach sysctl plist detach"), ("ditto", "attach sysctl plist ditto detach"), ("who", "attach sysctl plist ditto plist who detach"), ("codesign", "attach sysctl plist ditto plist who codesign detach")] {
+            let (why, there, steps, left) = update(m.0)
+            assert why.ends_with(": it broke")
+            assert there == "old"
+            assert steps == "get:0 get:0 get:9 ${m.1}"
+            assert left == 0
+        }
+        // There was no quarantine to take off, and a disk image that won't close is made to.
+        assert update("xattr").1 == "new"
+        assert update("detach") == ("", "new", "get:0 get:0 get:9 $PUT force", 0)
+    }
+}
+
+test "a download that isn't right installs nothing" {
+    provide { std.sys.Host } {
+        for m in [
+            ("offline", "offline", "get:0"), ("http", "HTTPS", "get:0"), ("tampered", "isn't what the release says", "get:0 get:0 get:9")
+            ("changed", "changed during the download", "get:0 get:0 get:9"), ("restarts", "can't go on", "get:0 get:0 get:9 get:9 get:9")
+            ("stuck", "cut", "get:0 get:0 get:9 get:9 get:9")
+        ] {
+            let (why, there, steps, left) = update(m.0)
+            assert why.contains(m.1)
+            assert steps == m.2
+            assert there == "old"
+            assert left == 0
+        }
+    }
+}
+
+test "another version than the release says is never put in" {
+    provide { std.sys.Host } {
+        let (why, there, steps, left) = update("other version")
+        assert why == "The release's disk image has another version of Helm in it."
+        assert there == "old" && left == 0
+        assert !steps.contains("codesign")
+    }
+}
+
+test "the Electron app never takes its place, nor the other way round" {
+    provide { std.sys.Host } {
+        for (how, said, done) in [("other inside", "has Helm's other Mac app in it", "attach sysctl plist ditto detach"), ("other there", "other Mac app is in its place now", "attach sysctl plist detach")] {
+            let (why, there, steps, left) = update(how)
+            assert why.contains(said) && there == "old" && left == 0
+            assert steps == "get:0 get:0 get:9 $done"
+        }
+    }
+}
+
+test "an update is signed by whoever signed this Helm" {
+    provide { std.sys.Host } { assert update("signed").1 == "new" }
+    let released = helm.Config { bundle: helm.RELEASED }
+    assert requirement(released, "ABCDE12345")? == "identifier \"dev.helm.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\""
+    // Without a name there is nothing to compare, and only a test build may do without.
+    assert (try requirement(released, "")).is_err()
+    assert requirement(helm.Config { bundle: "dev.helm.mac.test" }, "")? == "identifier \"dev.helm.mac.test\""
+}
+
+test "a version that is there already stays" {
+    provide { std.sys.Host } {
+        let (why, there, steps, _) = update("there")
+        assert why == ""
+        assert there == "old"
+        assert !steps.contains("ditto")
+    }
+}
+
+test "a dead owner's lock is taken over, a living one's is not" {
+    provide { std.sys.Host } {
+        assert update("dead").1 == "new"
+        assert update("dead").3 == 0
+        assert update("rebooted").1 == "new"
+        for how in ["held", "copying"] {
+            let (why, there, steps, left) = update(how)
+            assert why == "Something else is updating this Helm."
+            assert there == "old"
+            assert steps.ends_with("detach")
+            assert left == 1
+        }
+    }
+}
+
+test "the old app goes back when the new one can't go in" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("helm-mac-update-")?
+        let dir = t.path().clone()
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("$dir/Helm.app")?
+        let why = try { exchange("$dir/none", "$dir/Helm.app", "$dir/old")?; "" } catch { Failed { why } => why }
+        assert why.starts_with("The new Helm couldn't be put in")
+        assert std.sys.Fs.exists("$dir/Helm.app")?
+        assert !std.sys.Fs.exists("$dir/old")?
+    }
+}
+
+test "the only copy left by a crash between the two renames comes back" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("helm-mac-update-")?
+        let dir = t.path().clone()
+        defer std.test.TempDir.close_quiet(move t)
+        let app = "$dir/Helm.app"
+        std.sys.Fs.make_dir_all("${helm.lock.folder(app)}/${helm.lock.PREVIOUS}")?
+        std.sys.Fs.symlink(std.json.encode(helm.lock.Owner { token: "t", pid: 999_999, boot: "boot-now" }), "${helm.lock.folder(app)}/owner")?
+        provide { Pretend(dir, "") } { let lock = helm.lock.take(app)?; assert std.sys.Fs.exists(app)?; helm.lock.release(lock, app) }
+        assert std.sys.Fs.exists(app)?
+    }
+}
+
+test "one checksum, and only that of the file" {
+    assert checksum("$HASH  x\n${HASH}  *$NEW\r\nabc $NEW\n", NEW)? == HASH
+    assert (try checksum("$HASH  $NEW\n$HASH  $NEW\n", NEW)).is_err()
+    assert (try checksum("$HASH  other\n", NEW)).is_err()
+    assert (try checksum("", NEW)).is_err()
+}

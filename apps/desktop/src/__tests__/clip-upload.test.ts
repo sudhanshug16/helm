@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, truncateSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,6 +56,23 @@ describe("uploading a recorded clip to the pod", () => {
       return Response.json({ clip: { id: "clp_x" } }, { status: 201 });
     }, async (origin) => { await upload("good", origin); });
     expect(status("good")).toBe("uploaded");
+  });
+
+  test("what the small Mac app recorded and could not send goes from here after a change back, and what was discarded there doesn't", async () => {
+    for (const [id, state] of [["small", "error"], ["thrown", "discarded"]] as const) {
+      mkdirSync(join(clips.spoolsDir, id), { recursive: true });
+      writeFileSync(join(clips.spoolsDir, id, "raw.mp4"), "an MP4");
+      writeFileSync(join(clips.spoolsDir, id, "meta.json"), JSON.stringify({ id, title: "Small", createdAt: "2026-12-30T10:00:00Z", durationMs: 900, mimeType: "video/mp4", bytes: 6, status: state, hasCamera: false, clipId: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA" }));
+    }
+    expect([status("small"), status("thrown")]).toEqual(["error", undefined]);
+    let got: unknown[] = [];
+    await against(async (req) => {
+      const form = await req.formData(), video = form.get("video") as File;
+      got = [video.name, video.type, await video.text(), JSON.parse(String(form.get("meta"))).id];
+      return Response.json({ clip: {} }, { status: 201 });
+    }, async (origin) => { await upload("small", origin); });
+    expect(got).toEqual(["video.mp4", "video/mp4", "an MP4", "clp_01JAAAAAAAAAAAAAAAAAAAAAAA"]);
+    expect(status("small")).toBe("uploaded");
   });
 
   test("asked twice, as by a page that crashed in between, it is sent once, and always under the same id", async () => {

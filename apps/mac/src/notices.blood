@@ -1,0 +1,78 @@
+/// Helm's notifications, and where a click on one goes. macOS keeps them: also one from before Helm was opened again leads
+/// to its place.
+///
+/// `helm.notices.show(mut app, Notice { text: "Reply ready", chat: id, read: true })`. A chat that was read takes its
+/// notification away, `helm.notices.read`, unless an agent waits there for the person (`asks`): that one stays until
+/// `helm.notices.answered`.
+namespace helm.notices
+
+pub shareable extern service Native {
+    fn show(notice: [u8]) = "helm_notices_show"
+    fn drop(id: [u8]) = "helm_notices_drop"
+}
+
+@derive(std.Json)
+pub struct Notice {
+    pub text: str = ""
+    /// What it is about: a chat, or one of Helm's pages as `helm.ardia.open_page` takes it. Neither: a click brings up Ardia.
+    pub chat: str = ""
+    pub section: str = ""
+    pub hash: str = ""
+    /// The page of its chat has just shown it. That is enough when the person is looking at Ardia.
+    pub read: bool = false
+    /// An agent waits for an answer there.
+    pub asks: bool = false
+    /// Only so that it takes no other one's place: the clip it is about, when a click can't lead to that.
+    pub about: str = ""
+}
+
+/// A newer one about the same thing takes the place of the older.
+pub fn Notice.key(n: Notice) -> str {
+    if !n.chat.is_empty() { "chat:${n.chat}" } else if !n.section.is_empty() { "page:${n.section}#${n.hash}${n.about}" } else { "text:${helm.cut(n.text, 400)}" }
+}
+
+/// What macOS gets to know. `at` comes back with a click.
+@derive(std.Json)
+priv struct Shown { id: str, body: str, at: Notice, unless_front: str }
+
+pub struct State {
+    /// By its key, whether the one that was shown last is a question. One from before Helm was opened again isn't here.
+    priv held: Map<str, bool> = Map.new()
+}
+pub fn State.new() -> State { State {} }
+
+pub fn show(mut app: helm.App, n: Notice) needs { helm.Quick } {
+    if n.text.trim().is_empty() { return }
+    let shown = std.json.encode(Shown {
+        id: n.key(), body: helm.cut(n.text, 400), at: Notice { chat: n.chat.clone(), section: n.section.clone(), hash: n.hash.clone() }
+        unless_front: if n.read { helm.ardia.program(app.config) } else { "" }
+    })
+    app.notices.held.insert(n.key(), n.asks)
+    // A test build never makes macOS ask. What it would have shown is in its folder.
+    if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.write_text("${app.config.own}/notice.json", shown); return }
+    Native.show(shown)
+}
+
+/// The chat was read. `asks`: whether a question was the last one said there, for one from before Helm was opened again.
+pub fn read(mut app: helm.App, chat: str, asks: bool) needs { helm.Quick } {
+    let key = Notice { chat: chat.clone() }.key()
+    if !(app.notices.held.get_cloned(key) ?? asks) { drop(mut app, key) }
+}
+/// Nothing waits for the person in that chat any more; without one, in the settings.
+pub fn answered(mut app: helm.App, chat: str) needs { helm.Quick } {
+    let key = if chat.is_empty() { Notice { section: "settings", hash: "tab=secrets" }.key() } else { Notice { chat: chat.clone() }.key() }
+    if app.notices.held.get_cloned(key) ?? true { drop(mut app, key) }
+}
+priv fn drop(mut app: helm.App, key: str) needs { helm.Quick } {
+    let _ = app.notices.held.remove(key)
+    if app.config.bundle == helm.RELEASED { Native.drop(key) } else { let _: Option<()> = try std.sys.write_text("${app.config.own}/notice-gone.txt", key) }
+}
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind != "clicked" { return }
+    let at = std.json.decode<Notice>(msg.data) catch { std.json.Bad { .. } => Notice {} }
+    helm.log.info(app.config, "app", "notification clicked", "{\"place\":${helm.quote(if !at.chat.is_empty() { "chat" } else if at.section.is_empty() { "none" } else { at.section })}}")
+    if !at.chat.is_empty() { helm.ardia.open_chat(mut app, at.chat) }
+    else if !at.section.is_empty() { helm.ardia.open_page(mut app, at.section, at.hash) }
+    else { helm.ardia.open(mut app, "") }
+}

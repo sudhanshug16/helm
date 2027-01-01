@@ -46,7 +46,7 @@ export interface ResolvedMicChoice {
 
 const emptyState = (): MicProfilesState => ({ setups: {}, manualProfiles: {}, manualProfileId: null });
 
-/** Filter out Chromium pseudo-devices (`default`, `communications`) and blank entries. */
+/** Without Chromium's pseudo-devices (`default`, `communications`) and blank entries. The one `default` stands for is first: Helm uses it until another is chosen. */
 export function realAudioInputs(devices: readonly AudioInputDevice[]): AudioInputDevice[] {
   const seen = new Set<string>();
   const out: AudioInputDevice[] = [];
@@ -59,6 +59,9 @@ export function realAudioInputs(devices: readonly AudioInputDevice[]): AudioInpu
     seen.add(id);
     out.push({ deviceId: id, label: label || "Microphone" });
   }
+  const system = cleanDeviceLabel(devices.find((d) => d.deviceId === "default")?.label || "");
+  const at = system ? out.findIndex((d) => d.label === system) : -1;
+  if (at > 0) out.unshift(...out.splice(at, 1));
   return out;
 }
 

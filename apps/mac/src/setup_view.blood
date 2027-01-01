@@ -1,0 +1,112 @@
+/// What the setup window says, from what is known. native/Setup.m only draws it.
+namespace helm.setup
+
+@derive(Copy, Eq) pub enum Plugin { None, Added, Removed }
+
+pub struct Facts {
+    pub engine: helm.engine.Facts
+    pub port: u16
+    pub ardia_found: bool = false
+    pub ardia_running: bool = false
+    /// `Removed`: Helm had put the plugin there and it is gone.
+    pub plugin: Plugin = .None
+    /// Something went wrong while putting the plugin there.
+    pub plugin_error: str = ""
+    /// The plugin talks to helmd right now.
+    pub connected: bool = false
+    /// It has done so since it was put there. Closed later, Ardia simply isn't running.
+    pub turned_on: bool = false
+    pub granted: helm.permissions.Granted = helm.permissions.Granted {}
+    pub permissions_skipped: bool = false
+}
+
+/// `act` comes back as the data of `act` when it is pressed. No label: no button.
+@derive(std.Json, Eq)
+pub struct Button { pub label: str = "", pub act: str = "" }
+
+@derive(std.Json, Eq)
+pub struct Step {
+    pub id: str = ""
+    pub title: str = ""
+    /// `done`, `now` or `later`. Exactly one step is `now` until everything is done.
+    pub state: str = ""
+    /// One line and a button, only while the step is `now`.
+    pub text: str = ""
+    pub button: Button = Button {}
+}
+
+@derive(std.Json, Eq)
+pub struct Row { pub title: str, pub text: str, pub granted: bool, pub button: Button }
+
+@derive(std.Json, Eq)
+pub struct View {
+    /// Shown instead of the steps: either nothing else helps until this is solved, or all is there.
+    pub title: str = ""
+    pub text: str = ""
+    pub button: Button = Button {}
+    pub steps: Vec<Step> = []
+    /// The rows of the permissions step, while that is `now`.
+    pub rows: Vec<Row> = []
+    pub skip: Button = Button {}
+    /// Everything needed is there. The window closes by itself, unless the person opened it to look.
+    pub done: bool = false
+}
+
+/// Which step is `now`, or empty.
+pub fn View.current(v: View) -> str { for s in v.steps { if s.state == "now" { return s.id.clone() } }; "" }
+pub fn View.has_problem(v: View) -> bool { !v.done && !v.title.is_empty() }
+
+priv fn button(label: str, act: str) -> Button { Button { label: label.clone(), act: act.clone() } }
+priv fn problem(title: str, text: str, act: str, label: str) -> View { View { title: title.clone(), text: text.clone(), button: button(label, act) } }
+
+priv fn problem_of(e: helm.engine.Facts, port: u16) -> View {
+    let (again, label) = ("tryAgain", "Try Again")
+    match e.reason {
+        .PortTaken => problem("Helm can’t start", "${if e.holder.is_empty() { "Another app" } else { e.holder }} is using port $port. Quit it, then try again.", again, label)
+        .Stuck => problem("Helm isn’t responding", "Restart Helm’s engine to try again.", "restartEngine", "Restart Engine")
+        .Missing => problem("Helm is incomplete", "A part of the app is missing. Install Helm again, then try again.", again, label)
+        .Refused => problem("Another Helm is running", "The engine on port $port belongs to a different Helm on this computer. Quit that one, then try again.", again, label)
+        .NoPages => problem("Another Helm is running", "The engine on port $port was started outside this app and can’t show Helm in a browser. Stop or update it, then try again.", again, label)
+        _ => problem("Helm couldn’t start", "Its engine stopped right after starting.", again, label)
+    }
+}
+
+pub fn view(f: Facts) -> View {
+    if f.engine.phase == .Failed { return problem_of(f.engine, f.port) }
+    let g = f.granted
+    let added = f.plugin == .Added || f.connected
+    let add = if !f.plugin_error.is_empty() || f.plugin == .Removed { button("Add Helm", "addPlugin") } else { Button {} }
+    let why = if !f.plugin_error.is_empty() { f.plugin_error.clone() } else if f.plugin == .Removed { "Helm was taken out of Ardia." } else { "Helm is installing the plugin…" }
+    let list: Vec<(bool, Step)> = [
+        (f.ardia_found || f.connected, step("ardia", "Install Ardia", "Helm runs inside the Ardia browser.", button("Get Ardia", "getArdia")))
+        (added, step("add", "Add Helm to Ardia", why, add))
+        // A closed Ardia is fine, a plugin that is silent in an open one is not.
+        (f.connected || (added && f.turned_on && !f.ardia_running), step("enable", "Turn Helm on", "In Ardia, open Settings › Plugins. If you don’t see Helm, quit and reopen Ardia.", button("Open Ardia", "openPlugins")))
+        (f.permissions_skipped || g.all(), step("permissions", "Allow ⌘J and dictation", "", Button {}))
+    ]
+    let v = View {}
+    let now = ""
+    for item in list {
+        let (ok, s) = item
+        if ok || !now.is_empty() { v.steps.push(Step { id: s.id.clone(), title: s.title.clone(), state: if ok { "done" } else { "later" } }); continue }
+        now = s.id.clone()
+        v.steps.push(Step { state: "now", ..s.clone() })
+    }
+    if now == "permissions" {
+        v.rows = [
+            row("Accessibility", "Use the Right Option key and type what you say", g.accessibility, "accessibility")
+            row("Microphone", "Hear you when you dictate", g.microphone, "microphone")
+            // macOS tells an app that it may record the screen only after it was opened again.
+            row("Screen Recording", if g.screen { "Let ⌘J see what you point at" } else { "For what you point at. Allowed? Reopen Helm." }, g.screen, "screen")
+        ]
+        v.skip = button("Not Now", "skipPermissions")
+    }
+    if now.is_empty() && f.engine.phase == .Ready {
+        v.done = true
+        v.title = "Helm is ready"
+        v.button = button("Open Ardia", "openArdia")
+    }
+    v
+}
+priv fn step(id: str, title: str, text: str, b: Button) -> Step { Step { id: id.clone(), title: title.clone(), text: text.clone(), button: b.clone() } }
+priv fn row(title: str, text: str, granted: bool, kind: str) -> Row { Row { title: title.clone(), text: text.clone(), granted, button: button("Allow", "permission $kind") } }

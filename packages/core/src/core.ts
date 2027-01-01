@@ -31,6 +31,7 @@ import {
   type Project,
   type ProjectCreateInput,
   type ProjectUpdateInput,
+  type RunWork,
   type Task,
   type TaskCreateInput,
   type TaskStatus,
@@ -82,7 +83,7 @@ import { badRequest, conflict, HelmError, notFound } from "./util/errors";
 export const HELM_CORE_VERSION = "0.1.0";
 
 /** `HelmCore.setSteerHandler`: route a steering message to a thread's active run(s). */
-export type SteerHandler = (input: { thread: Thread; message: ThreadMessage; activeRuns: AgentRun[] }) => { runId: AgentRun["id"] } | undefined;
+export type SteerHandler = (input: { thread: Thread; message: ThreadMessage; activeRuns: AgentRun[] }) => Pick<SentMessage, "waitsFor"> & { runId: AgentRun["id"] } | undefined;
 
 /** `threads.send`: the stored message and the run acting on it. */
 export interface SentMessage {
@@ -90,6 +91,8 @@ export interface SentMessage {
   runId?: AgentRun["id"];
   /** The message went to a run that was already active. */
   steered?: boolean;
+  /** Work of the active run that the message waits for. */
+  waitsFor?: RunWork[];
 }
 
 /** The owner's message goes to the active run unless asked otherwise; everyone else's waits for the next one. */
@@ -645,6 +648,10 @@ export class HelmCore {
       throw conflict(`message id ${message.id} is already in use`);
     }
     if (input.wake === false) return { message };
+    const active = this.listActiveRuns().filter((r) => r.threadId === message.threadId);
+    // It waits for the running one to finish its work.
+    const waiting = active.some((r) => r.status === "running") && active.find((r) => r.status === "queued" && r.waiting?.includes(message.id));
+    if (waiting) return { message, runId: waiting.id };
     const steer = wakeDelivery(input) === "steer" && !input.targetPodId;
     const found = this.runs.forMessage(message, steer);
     // None: the message was sent through another pod, and its run has not synced to this one yet.
@@ -677,13 +684,13 @@ export class HelmCore {
       if (activeRuns.length) {
         try {
           const steered = this.steerHandler({ thread: this.threads.require(threadId), message, activeRuns });
-          if (steered) return { message, runId: steered.runId, steered: true };
+          if (steered) return { message, ...steered, ...(!steered.waitsFor && { steered: true }) };
         } catch {
           // Could not steer (run finished concurrently, harness gone): queue a follow-up run instead.
         }
       }
     }
-    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId });
+    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId, messageId: message.id });
     return { message, runId: run.id };
   }
 
@@ -908,6 +915,13 @@ export class HelmCore {
       this.emit({ type: "run.started", run });
       return run;
     });
+  }
+
+  /** Which messages a queued run is to answer. */
+  setRunWaiting(runId: string, messageIds: readonly string[]): AgentRun {
+    const run = this.runs.setWaiting(runId, messageIds);
+    this.emit({ type: "run.updated", run });
+    return run;
   }
 
   updateRunTokens(runId: string, delta: TokenUsageDelta): AgentRun {

@@ -1,0 +1,83 @@
+namespace helm.hotkeys
+
+priv const RIGHT: u32 = 61
+// Right Option down: the family's bit and its own.
+priv const DOWN: u64 = 0x80040
+
+test "a quick tap of a lone modifier toggles" {
+    let t = Tap {}
+    assert t.flags(RIGHT, 61, DOWN, 1000) == .Down
+    assert t.flags(RIGHT, 61, 0, 1200) == .Toggle
+    assert t.flags(RIGHT, 61, DOWN, 2000) == .Down
+    assert t.flags(RIGHT, 61, 0, 3500) == .Up
+}
+
+test "held it is push-to-talk, and what is pressed meanwhile doesn't end it" {
+    let t = Tap {}
+    assert t.flags(RIGHT, 61, DOWN, 0) == .Down
+    assert t.held()
+    assert !t.other()
+    assert t.flags(RIGHT, 61, 0, 5000) == .Stop
+    assert !t.held()
+}
+
+test "part of a combination is neither" {
+    let t = Tap {}
+    assert t.flags(RIGHT, 61, DOWN, 0) == .Down
+    assert t.other()
+    assert !t.held()
+    assert t.flags(RIGHT, 61, 0, 100) == .Up
+    // With Shift or the other Option down already, it never begins.
+    assert t.flags(RIGHT, 61, DOWN | 0x20002, 200) == .Nothing
+    assert t.flags(RIGHT, 61, 0, 300) == .Nothing
+    assert t.flags(RIGHT, 61, 0x80060, 400) == .Nothing
+    // Another modifier while it is down.
+    assert t.flags(RIGHT, 61, 0, 500) == .Nothing
+    assert t.flags(RIGHT, 61, DOWN, 600) == .Down
+    assert t.flags(RIGHT, 56, DOWN | 0x20002, 650) == .Nothing
+    assert t.flags(RIGHT, 61, 0x20002, 700) == .Up
+}
+
+test "a keyboard that doesn't tell left from right" {
+    let t = Tap {}
+    assert t.flags(RIGHT, 61, 0x80000, 0) == .Down
+    assert t.flags(RIGHT, 61, 0x80000, 100) == .Toggle
+    let fn_key = Tap {}
+    assert fn_key.flags(63, 63, 0x800000, 0) == .Down
+    assert fn_key.flags(63, 63, 0, 100) == .Toggle
+}
+
+test "combinations as Electron writes them" {
+    assert read("CommandOrControl+Shift+2") == .Some(Combo { code: 19, mods: COMMAND | SHIFT, plain: true })
+    assert read("Alt+Space") == .Some(Combo { code: 49, mods: OPTION, plain: true })
+    assert read("F5") == .Some(Combo { code: 96, mods: 0, plain: false })
+    assert read("Alt+Nonsense").is_none()
+    assert read("Alt+").is_none()
+    assert read("A+B").is_none()
+    assert same("Cmd+J", "commandorcontrol+j")
+    assert !same("Cmd+J", "Cmd+K")
+    assert !same("", "")
+}
+
+test "keys as people read them" {
+    assert label("CommandOrControl+Shift+2") == "⌘ ⇧ 2"
+    assert label("RightOption") == "Right Option (⌥)"
+    assert label("Alt+Space") == "⌥ Space"
+    assert label("") == "Not set"
+}
+
+test "two of Helm's own can't be the same, and typing stays typing" {
+    let all: Vec<Hotkey> = [Hotkey { who: "point", shortcut: "Cmd+J" }, Hotkey { who: "dictation", shortcut: "Command+J" }, Hotkey { who: "clips", shortcut: "Cmd+Shift+2" }]
+    let .Some(no) = refuse(all, 0) else { assert false; return }
+    assert no.code == "conflict"
+    assert no.error == "⌘ J is already your Dictate & Paste hotkey. Pick a different key for Ask Helm."
+    assert refuse(all, 1).is_none()
+    assert refuse(all, 2).is_none()
+    let more: Vec<Hotkey> = [Hotkey { who: "point", shortcut: "RightOption" }, Hotkey { who: "dictation", shortcut: "A" }]
+    let .Some(lone) = refuse(more, 0) else { assert false; return }
+    assert lone.state == .Unusable
+    let .Some(plain) = refuse(more, 1) else { assert false; return }
+    assert plain.code == "invalid"
+    assert refuse([Hotkey { who: "dictation", shortcut: "RightOption" }], 0).is_none()
+    assert refuse([Hotkey { who: "dictation", shortcut: "F5" }], 0).is_none()
+}

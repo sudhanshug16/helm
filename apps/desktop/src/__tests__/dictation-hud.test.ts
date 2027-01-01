@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installMockElectron } from "./mock-electron";
 import {
-  MIC_PROFILES_STORAGE_KEY, rememberMicForCurrentSetup, resolveActiveDictationMic, readMicProfiles, shortMicLabel,
+  MIC_PROFILES_STORAGE_KEY, realAudioInputs, rememberMicForCurrentSetup, resolveActiveDictationMic, resolveActiveMic, readMicProfiles, shortMicLabel,
 } from "../lib/mic-profiles";
 import type { DesktopDictationHudState } from "../lib/desktop-bridge";
 
@@ -25,6 +25,12 @@ Object.defineProperty(globalThis, "localStorage", {
 const MACBOOK = { deviceId: "mic_mb", label: "MacBook Air Microphone" };
 const AIRPODS = { deviceId: "mic_ap", label: "AirPods Pro (Bluetooth)" };
 const YETI = { deviceId: "mic_yeti", label: "Blue Yeti USB" };
+
+test("without a choice it is the microphone the system uses, wherever that is in the list", () => {
+  const listed = [{ deviceId: "default", label: `Default - ${YETI.label}` }, MACBOOK, YETI, AIRPODS];
+  expect(realAudioInputs(listed)).toEqual([YETI, MACBOOK, AIRPODS]);
+  expect(resolveActiveMic(listed, { setups: {}, manualProfiles: {}, manualProfileId: null }).device).toEqual(YETI);
+});
 
 describe("temporary microphone override (mic-profiles)", () => {
   afterEach(() => storage.clear());

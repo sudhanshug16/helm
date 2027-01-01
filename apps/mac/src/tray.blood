@@ -1,0 +1,80 @@
+/// Helm's menu bar item: all there is to see of the app once it is set up. Every module gives its own lines; the order is here.
+namespace helm.tray
+
+pub struct State {
+    priv shown: str = ""
+    priv title: str = ""
+}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind == "menu" && msg.data == "login" {
+        let on = helm.Mac.login_get() == 0
+        if helm.Mac.login_set(if on { 1 } else { 0 }) == 0 { helm.log.warn(app.config, "app", "macOS refused Open at Login", "") }
+        // From now on it is the person's switch: setup doesn't turn it on any more.
+        helm.ardia.remember(mut app, .LoginSet)
+        app.menu_changed()
+    }
+}
+
+/// One plain line that says whether anything needs the person.
+pub fn status(app: helm.App) -> str {
+    match app.engine.facts.phase {
+        .Starting => "Helm is starting…"
+        .Failed => match app.engine.facts.reason {
+            // As the setup window's headings say it (setup-state.ts).
+            .PortTaken => "Helm can’t start"
+            .Stuck => "Helm isn’t responding"
+            .Missing => "Helm is incomplete"
+            .Refused | .NoPages => "Another Helm is running"
+            _ => "Helm couldn't start"
+        }
+        .Ready => if app.link.browser || app.setup.done { "Helm ${app.config.version} is running" } else { "Helm isn't set up yet" }
+    }
+}
+
+/// What the menu shows, from top to bottom. A module that has nothing to say gives no lines.
+pub fn lines(app: helm.App, login: i32) -> Vec<helm.Item> {
+    let recording = helm.clips.under_way(app)
+    let out: Vec<helm.Item> = [helm.Item.read(if recording.is_empty() { status(app) } else { recording })]
+    add(mut out, helm.dictation.menu(app))
+    out.push(helm.Item.gap())
+    add(mut out, helm.clips.menu_recording(app))
+    add(mut out, helm.feed.menu(app))
+    add(mut out, helm.clips.menu(app))
+    add(mut out, helm.ardia.menu())
+    add(mut out, helm.setup.menu(app))
+    // A test build is never offered to macOS as something to open at login.
+    if login >= 0 { out.push(helm.Item { on: login > 0, ..helm.Item.press("tray", "login", "Open at Login") }) }
+    out.push(helm.Item.gap())
+    add(mut out, helm.updates.menu(app))
+    add(mut out, helm.quit.menu())
+    out
+}
+priv fn add(mut out: Vec<helm.Item>, more: Vec<helm.Item>) { for m in more { out.push(m.clone()) } }
+
+/// Beside the picture: a clip being recorded, so that it is always plain to see, or how many chats have something new.
+pub fn title(app: helm.App) -> str {
+    let clip = helm.clips.title(app)
+    if !clip.is_empty() { return clip }
+    let n = helm.feed.count(app)
+    if n > 99 { "99+" } else if n > 0 { "$n" } else { "" }
+}
+
+/// Called by the core after every message that changed something the menu shows.
+pub fn draw(mut app: helm.App) needs { helm.Quick } {
+    let login = if app.config.bundle == helm.RELEASED { helm.Mac.login_get() } else { -1 }
+    let menu = std.json.encode(lines(app, login))
+    if menu != app.tray.shown {
+        helm.Mac.tray_menu(menu)
+        app.tray.shown = menu.clone()
+        // So that a test can read what the menu shows. Reading it off the screen takes Accessibility.
+        if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.write_text("${app.config.own}/menu.json", menu) }
+    }
+    let title = title(app)
+    if title != app.tray.title {
+        let tip = if title.is_empty() { "Helm" } else if helm.clips.title(app).is_empty() { "Helm: $title new" } else { "Helm: $title" }
+        helm.Mac.tray_title(title, tip)
+        app.tray.title = title
+    }
+}

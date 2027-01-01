@@ -71,7 +71,7 @@ function startTurn(thread: Thread, content: string, r: AgentRole = role): { runI
   core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content, wake: false });
   const run = core.startRun({ agentId: r.id, threadId: thread.id, targetPodId: core.podId });
   const history = core.threads.transcript(thread.id);
-  const done = runner.runTurn({ run, role: r, thread, history, system: "HELM SYSTEM PROMPT", requester: { type: "owner", id: "owner", name: "Owner" } });
+  const done = runner.runTurn({ run, role: r, thread, history, system: "HELM SYSTEM PROMPT", requester: { type: "owner", id: "owner", name: "Owner" }, store: () => {} });
   return { runId: run.id, done };
 }
 
@@ -161,11 +161,11 @@ describe("CodexAppServerRunner", () => {
     expect(res.toolCalls).toHaveLength(1);
     expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded", input: { title: "ls -la" }, output: { exitCode: 0, output: "a.ts\nb.ts\n" } });
     const summaries = events.flatMap((e) => (e.type === "run.updated" && e.run.id === runId && e.run.summary ? [e.run.summary] : []));
-    expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 1/2: Answer", "⚙ ls -la"]));
+    expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 1/2: Answer", "Running ls -la"]));
     expect(core.runs.get(runId)).toMatchObject({ inputTokens: 300, cachedTokens: 200, outputTokens: 5 });
 
     const init = inbound("initialize")[0]!.m.params;
-    expect(init).toMatchObject({ clientInfo: { name: "helm", version: "9.9.9-test" }, capabilities: { experimentalApi: false } });
+    expect(init).toMatchObject({ clientInfo: { name: "helm", version: "9.9.9-test" }, capabilities: { experimentalApi: true } });
     expect(inbound("initialized")).toHaveLength(1);
     const start = inbound("thread/start")[0]!.m.params;
     expect(start).toMatchObject({ cwd: work, model: "mock-large", approvalPolicy: "never", sandbox: "danger-full-access" });

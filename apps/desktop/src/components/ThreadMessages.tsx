@@ -1,10 +1,14 @@
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
+import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
+import {
+  cutShortText, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
+  type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
+} from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isHandoffActive } from "../lib/attention";
+import { selectRunningCommands } from "./ActiveRunBar";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { captureTranscriptCitation, type CitationSourceAnchor } from "../lib/citation-highlight";
 import {
@@ -30,7 +34,7 @@ import {
 } from "../lib/selection-actions";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, type T3WatchPhase } from "../lib/t3-watches";
-import { formatToolCall, type ToolFormatKind } from "../lib/tool-format";
+
 import { whenOnScreen } from "../lib/on-screen";
 import { carrySelection, restoreSelection, selectedIn } from "../lib/transcript-selection";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
@@ -59,17 +63,24 @@ function pretty(value: unknown) {
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
+/** The call itself failed. A command that ran and ended with an error code did not: its row shows that code. */
+const isFailure = (call: ToolCall) => call.status === "failed" && !nonZeroExit(call);
+
 /** Quiet single-line label for a collapsed group of tool calls between messages. */
 export function toolCallsSummary(calls: readonly ToolCall[]): string {
   const count = calls.length;
   const base = count === 1 ? "1 tool call" : `${count} tool calls`;
   const running = calls.filter((call) => call.status === "running").length;
   const blocked = calls.filter((call) => call.status === "blocked").length;
-  const failed = calls.filter((call) => call.status === "failed").length;
+  const failed = calls.filter(isFailure).length;
+  const errors = calls.filter((call) => nonZeroExit(call)?.harmless === false).length;
+  const stopped = calls.filter((call) => call.status === "stopped").length;
   const notes: string[] = [];
   if (running) notes.push(count === 1 ? "running" : `${running} running`);
   if (blocked) notes.push(count === 1 ? "not allowed" : `${blocked} not allowed`);
   if (failed) notes.push(count === 1 ? "failed" : `${failed} failed`);
+  if (errors) notes.push(count === 1 ? `exit ${nonZeroExit(calls[0]!)!.code}` : `${errors} exited with an error`);
+  if (stopped) notes.push(count === 1 ? "stopped" : `${stopped} stopped`);
   return notes.length ? `${base} · ${notes.join(" · ")}` : base;
 }
 
@@ -79,16 +90,24 @@ const toolDotClass: Record<ToolCall["status"], string> = {
   succeeded: "bg-ok/80",
   blocked: "bg-warn",
   failed: "bg-bad",
+  stopped: "bg-fg-3/60",
 };
-const toolStatusTone: Record<ToolCall["status"], Tone> = { pending: "quiet", running: "info", succeeded: "quiet", blocked: "warn", failed: "bad" };
-const toolStatusLabel: Record<ToolCall["status"], string> = { pending: "pending", running: "running", succeeded: "done", blocked: "not allowed", failed: "failed" };
+const toolStatusTone: Record<ToolCall["status"], Tone> = { pending: "quiet", running: "info", succeeded: "quiet", blocked: "warn", failed: "bad", stopped: "quiet" };
+const toolStatusLabel: Record<ToolCall["status"], string> = { pending: "pending", running: "running", succeeded: "done", blocked: "not allowed", failed: "failed", stopped: "stopped" };
 
-function ToolStatusMark({ status }: { status: ToolCall["status"] }) {
+/** What a row says about how its call ended, beside the time it took. Nothing when it was simply done. */
+function toolOutcome(call: ToolCall): { label: string; tone: Tone; dot: string } {
+  const exit = nonZeroExit(call);
+  if (exit) return { label: `exit ${exit.code}`, tone: exit.harmless ? "quiet" : "warn", dot: exit.harmless ? "bg-fg-3/60" : "bg-warn" };
+  return { label: call.status === "succeeded" ? "" : toolStatusLabel[call.status], tone: toolStatusTone[call.status], dot: toolDotClass[call.status] };
+}
+
+function ToolStatusMark({ call, quiet = false }: { call: ToolCall; quiet?: boolean }) {
   // Fixed-size slot so a spinner swapping to a dot never shifts the tool name.
   return <span className="grid size-[11px] shrink-0 place-items-center">
-    {status === "running"
+    {call.status === "running" && !quiet
       ? <Spinner size={11} className="shrink-0 text-info" />
-      : <span aria-hidden className={cx("size-1.5 rounded-full", toolDotClass[status])} />}
+      : <span aria-hidden className={cx("size-1.5 rounded-full", toolOutcome(call).dot, call.status === "running" && "animate-pulse-dot")} />}
   </span>;
 }
 
@@ -234,7 +253,7 @@ export function collapseConsecutiveTools(calls: readonly ToolCall[]): CollapsedT
 
 /** Whether a tool group contains only settled routine (`succeeded`) calls. */
 export function isRoutineToolGroup(calls: readonly ToolCall[]): boolean {
-  return calls.length > 0 && calls.every((call) => call.status === "succeeded");
+  return calls.length > 0 && calls.every((call) => call.status === "succeeded" && nonZeroExit(call)?.harmless !== false);
 }
 
 const toolKindIcon: Record<ToolFormatKind, LucideIcon> = {
@@ -254,7 +273,7 @@ function ToolCallInspector({ call, source }: { call: ToolCall; source?: ToolCall
   const online = useHelmStore((state) => state.streamOnline);
   useResized(true, !!whole, loadError);
   return <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
-    <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
+    <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolOutcome(call).label || toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
     {!whole && (loadError
       ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
         <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
@@ -278,7 +297,7 @@ function RepeatedCallSubRow({ call, index, total, defaultOpen = false }: {
   return <div className="flex min-w-0 max-w-full flex-col" data-tool-repeat-item={index + 1}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       className="flex h-6 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
-      <ToolStatusMark status={call.status} />
+      <ToolStatusMark call={call} />
       <span className="shrink-0 font-mono font-medium text-fg-2 tnum">#{index + 1}</span>
       {call.startedAt && <time className="min-w-0 truncate tnum" dateTime={call.startedAt} title={dateTime(call.startedAt)}>{shortTime(call.startedAt)}</time>}
       {isLatest && <span className="shrink-0 rounded bg-hover px-1 text-[10px] text-fg-3">latest</span>}
@@ -290,30 +309,36 @@ function RepeatedCallSubRow({ call, index, total, defaultOpen = false }: {
   </div>;
 }
 
-export function ToolCallRow({ call, calls, source, defaultOpen = false, live = false, count = 1 }: {
+export function ToolCallRow({ call, calls, source, defaultOpen = false, live = false, count = 1, background = false }: {
   call: ToolCall; calls?: readonly ToolCall[]; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean; count?: number;
+  /** One of the commands listed in {@link RunningCommands}, which says that it runs: show its newest output instead. */
+  background?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   useResized(open);
   const formatted = useMemo(() => formatToolCall(call), [call]);
   const Icon = toolKindIcon[formatted.kind];
-  const activeRunning = live && call.status === "running";
+  const activeRunning = live && call.status === "running" && !background;
+  const outcome = toolOutcome(call);
+  const detail = (background && lastOutputLine(call)) || formatted.detail;
   const items = calls && calls.length > 1 ? calls : undefined;
   const repeatCount = items ? items.length : count;
   return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status} {...(live && { "data-live-tool-call": call.id })}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
-      title={call.error ?? `${call.tool} · ${call.status}${repeatCount > 1 ? ` · ${repeatCount} identical calls` : ""}`}
+      title={call.error ?? `${formatted.label && formatted.detail ? `${formatted.detail}\n` : ""}${call.tool} · ${outcome.label || toolStatusLabel[call.status]}${repeatCount > 1 ? ` · ${repeatCount} identical calls` : ""}`}
       className={cx(
         "group/tool flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
         activeRunning ? "border border-info/20 bg-info-soft/50 hover:bg-info-soft/70" : "hover:bg-hover",
       )}>
-      <ToolStatusMark status={call.status} />
-      <Icon size={12} strokeWidth={1.8} className="shrink-0 text-fg-3 group-hover/tool:text-fg-2" />
-      <span className="shrink-0 text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.verb}</span>
+      <ToolStatusMark call={call} quiet={background} />
+      {!background && <Icon size={12} strokeWidth={1.8} className="shrink-0 text-fg-3 group-hover/tool:text-fg-2" />}
+      {formatted.label
+        ? <span data-tool-label className="min-w-0 truncate text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.label}</span>
+        : !(background && detail) && <span className="shrink-0 text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.verb}</span>}
       {repeatCount > 1 && <span data-tool-repeat={repeatCount} className="shrink-0 rounded bg-hover px-1 font-mono text-[10px] font-medium text-fg-3 tnum">×{repeatCount}</span>}
-      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{formatted.detail}</span>
+      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{detail}</span>
       <ToolElapsed call={call} />
-      {call.status !== "succeeded" && <Pill tone={toolStatusTone[call.status]} className="h-[18px] px-1.5">{toolStatusLabel[call.status]}</Pill>}
+      {outcome.label && !background && <Pill tone={outcome.tone} className="h-[18px] shrink-0 px-1.5">{outcome.label}</Pill>}
       <ChevronRight size={11} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-90")} />
     </button>
     {open && (items
@@ -343,6 +368,8 @@ export function ToolCallsGroup({ calls, sources, between = false, flush = false,
   const [expanded, setExpanded] = useState(defaultExpanded);
   useResized(expanded);
   const verbSummary = useMemo(() => {
+    const label = calls.length === 1 && formatToolCall(calls[0]!).label;
+    if (label) return label;
     const seen: string[] = [];
     for (const call of calls) {
       const verb = formatToolCall(call).verb;
@@ -355,7 +382,7 @@ export function ToolCallsGroup({ calls, sources, between = false, flush = false,
   }, [calls]);
   if (!calls.length) return null;
   const running = calls.some((call) => call.status === "running");
-  const failed = calls.some((call) => call.status === "failed");
+  const failed = calls.some(isFailure);
   const blocked = calls.some((call) => call.status === "blocked");
   const summary = toolCallsSummary(calls);
   return <div data-tool-calls-group={calls.length}
@@ -453,16 +480,16 @@ export function isHandoffResult(message: Pick<ThreadMessage, "authorType" | "aut
   return message.authorType === "system" && message.authorId === "helm-handoff";
 }
 
-/** `Background chat "<title>" (<id>) finished.` → the same one-line row a T3 Code run gets. */
+/** `Background chat "<title>" (<id>) finished.` (or `answered.`: its commands go on) → the same one-line row a T3 Code run gets. */
 export function parseHandoffResult(content: string): ParsedT3CodeEvent {
-  const [, title, state] = /^Background chat "(.*)" \(thr_\w+\) (finished|failed)\./.exec(content.trimStart()) ?? [];
+  const [, title, state] = /^Background chat "(.*)" \(thr_\w+\) (finished|answered|failed)\./.exec(content.trimStart()) ?? [];
   const failed = state === "failed";
-  return { summary: `${title || "Background chat"} ${failed ? "failed" : "finished"}`, tone: failed ? "bad" : "ok" };
+  return { summary: `${title || "Background chat"} ${state ?? "finished"}`, tone: failed ? "bad" : "ok" };
 }
 
 /** Extract the child handoff thread id from a `helm-handoff` system message when present. */
 export function parseHandoffThreadId(content: string): ThreadId | undefined {
-  const match = /^Background chat ".*" \((thr_\w+)\) (?:finished|failed)\./.exec(content.trimStart());
+  const match = /^Background chat ".*" \((thr_\w+)\) (?:finished|answered|failed)\./.exec(content.trimStart());
   return match?.[1] as ThreadId | undefined;
 }
 
@@ -741,6 +768,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const run = useHelmStore((state) => message.runId ? state.runs.find((item) => item.id === message.runId) : undefined);
   const machine = usePodMachineLabel(message.podId ?? run?.podId);
+  // A reply that stands before messages it does not answer was still written when its run ended.
   const usage = runToolCount !== undefined ? <RunUsage run={run} toolCount={runToolCount} /> : undefined;
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
@@ -804,9 +832,25 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
     {toolCalls}
     {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" cached />}
     {attachments}
-    <MessageActions className="mt-1" copyText={message.content} createdAt={message.createdAt} machine={machine} onFork={fork} forking={action.busy} trailing={usage} />
+    <MessageActions className="mt-1" copyText={message.content} createdAt={runToolCount === undefined ? message.createdAt : run?.finishedAt ?? message.createdAt} machine={machine} onFork={fork} forking={action.busy} trailing={usage} />
   </article>;
 });
+
+/** Says under a reply that it was cut short. */
+function StoppedNote({ text }: { text: string }) {
+  return <p data-stopped-note className="-mt-2 mb-4 flex min-w-0 items-start gap-2 text-xs leading-[1.5] text-fg-2">
+    <CircleStop size={13} aria-hidden className="mt-[2.5px] shrink-0 text-warn" />
+    <span className="min-w-0 break-words selectable">{text}</span>
+  </p>;
+}
+
+/** Under messages that wait for a later run: what they wait for. */
+function WaitingNote({ run }: { run: AgentRun }) {
+  const commands = useHelmStore(selectRunningCommands(run.threadId));
+  return <p data-waiting-note className="-mt-2 flex items-center gap-1.5 self-end text-2xs text-fg-3">
+    <Clock size={11} aria-hidden /> {commands === 0 ? "Waits until Helm is done" : commands === 1 ? "Waits while a command runs" : `Waits while ${commands} commands run`}
+  </p>;
+}
 
 /** Shimmering "Thinking…" pill shown before the first token arrives. */
 export function ThinkingIndicator() {
@@ -836,6 +880,27 @@ export function LiveToolFeed({ calls }: { calls: readonly ToolCall[] }) {
     </button>}
     {visible.map(({ call, calls: stepCalls, count }) => <ToolCallRow key={call.id} call={call} calls={stepCalls} count={count} live />)}
   </div>;
+}
+
+/**
+ * The commands that go on beside the rest of a live reply: more than one at a time, or one the agent has moved on from.
+ * They are listed once, below what the agent wrote, and go back to their place when they end.
+ */
+export function backgroundCommands(blocks: readonly StreamBlock[]): ToolCall[] {
+  const all = blocks.flatMap((block) => block.kind === "tools" ? block.calls : []);
+  const running = runningCommands(all);
+  const tail = blocks.at(-1);
+  return running.length > 1 || (running.length === 1 && !(tail?.kind === "tools" && tail.calls.at(-1) === running[0])) ? running : [];
+}
+
+/** The commands still running under a live reply, as one quiet list. */
+function RunningCommands({ calls }: { calls: readonly ToolCall[] }) {
+  return <section data-running-commands={calls.length} aria-label="Running commands" className="mt-3 flex min-w-0 max-w-full flex-col rounded-lg border border-line bg-field/40 p-1 animate-fade-in">
+    <p className="flex h-6 items-center gap-2 px-2 text-2xs font-medium text-fg-3">
+      <Spinner size={11} className="shrink-0 text-info" /> {calls.length === 1 ? "1 command running" : `${calls.length} commands running`}
+    </p>
+    {calls.map((call) => <ToolCallRow key={call.id} call={call} live background />)}
+  </section>;
 }
 
 export type StreamBlock =
@@ -879,17 +944,24 @@ const StreamingRow = memo(function StreamingRow({ id, slug, name, continued = fa
     const article = row.current;
     return () => { if (article) carrySelection(id, article); };
   }, [id]);
-  const blocks = useMemo(() => stream ? streamBlocks(stream) : [], [stream]);
-  const busy = blocks.some((block) => block.kind === "tools" && block.calls.some(toolCallUnsettled));
+  const all = useMemo(() => stream ? streamBlocks(stream) : [], [stream]);
+  const background = useMemo(() => backgroundCommands(all), [all]);
+  const blocks = useMemo(() => !background.length ? all : all.flatMap((block): StreamBlock[] => {
+    if (block.kind === "text") return [block];
+    const calls = block.calls.filter((call) => !background.includes(call));
+    return calls.length ? [{ ...block, calls }] : [];
+  }), [all, background]);
+  const busy = all.some((block) => block.kind === "tools" && block.calls.some(toolCallUnsettled));
   const tail = blocks.at(-1);
   return <article ref={row} aria-live="polite" aria-busy="true" data-streaming className="flex min-w-0 flex-col">
     {!continued && <AuthorLine slug={slug} name={name ?? "Agent"} live />}
-    {!blocks.length && <ThinkingIndicator />}
+    {!all.length && <ThinkingIndicator />}
     {blocks.map((block) => block.kind === "text"
       ? <div key={block.key} className={cx("min-w-0", block === tail && !busy && "streaming-caret")}>
         <Markdown content={block.text} className="markdown-chat" /></div>
       : <LiveToolFeed key={block.key} calls={block.calls} />)}
     {last && tail?.kind === "tools" && !busy && <div className="mt-1.5 flex"><ThinkingIndicator /></div>}
+    {background.length > 0 && <RunningCommands calls={background} />}
   </article>;
 });
 
@@ -959,7 +1031,7 @@ export function selectThreadView(threadId?: ThreadId) {
   };
 }
 
-const toolStatusWeight: Record<ToolCall["status"], number> = { pending: 1, running: 2, blocked: 3, succeeded: 4, failed: 5 };
+const toolStatusWeight: Record<ToolCall["status"], number> = { pending: 1, running: 2, blocked: 3, succeeded: 4, failed: 5, stopped: 6 };
 
 /**
  * A cheap, comparable signal for auto-scroll that changes whenever a thread's live replies grow:
@@ -1395,6 +1467,20 @@ export function ThreadMessages({
     }
     return new Map([...byRun.values()].flatMap((entry) => entry.last ? [[entry.last, entry.tools] as const] : []));
   }, [items]);
+  /** What to say under turns that were cut short, by the id of their last message. */
+  const cutShort = useMemo(() => {
+    const byRun = new Map<string, { at: number; calls: ToolCall[] }>();
+    items.forEach((message, at) => {
+      if (!message.runId || message.authorType !== "agent") return;
+      byRun.set(message.runId, { at, calls: [...byRun.get(message.runId)?.calls ?? [], ...message.toolCalls] });
+    });
+    return new Map([...byRun].flatMap(([runId, { at, calls }]) => {
+      const text = cutShortText(calls, allRuns.find((run) => run.id === runId), items[at + 1]?.authorType === "owner");
+      return text ? [[items[at]!.id as string, text] as const] : [];
+    }));
+  }, [items, allRuns]);
+  const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
+  const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 
@@ -1429,7 +1515,7 @@ export function ThreadMessages({
   let lastAuthor: string | undefined;
   const authorKey = (message: ThreadMessage) => `${message.authorType}:${message.authorId}`;
   const AGENT_TURN = "agent:*";
-  const rows = chronologicalEntries.map((item) => {
+  const toRow = (item: ChronologicalEntry) => {
     if (item.kind === "settled_handoff") {
       lastAuthor = "system:handoff";
       return <SettledHandoffRow key={`handoff:${item.thread.id}`} thread={item.thread} projectName={item.projectName} failed={item.failed} timestamp={item.createdAt} />;
@@ -1443,18 +1529,28 @@ export function ThreadMessages({
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
       const group = <ToolCallsGroup key={entry.key} calls={entry.calls} sources={entry.sources} between={!opensTurn} flush={opensTurn} compact anchorIds={entry.anchorIds} />;
-      return opensTurn
+      const row = opensTurn
         ? <div key={entry.key} className="flex min-w-0 flex-col"><AuthorLine slug={agentSlug} name={agentName ?? "Agent"} />{group}</div>
         : group;
+      return withNote(row, entry.anchorIds.at(-1));
     }
     const { message } = entry;
     const key = authorKey(message);
     const continued = message.authorType !== "owner" && (lastAuthor === key || (lastAuthor === AGENT_TURN && message.authorType === "agent"));
     lastAuthor = key;
-    return <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
+    const row = <MessageRow key={message.id} message={message} fallbackSlug={agentSlug} focused={message.id === focusMessageId}
       onFork={onFork} onJumpToCitation={onJumpToCitation} hideToolCalls continued={continued} runToolCount={runUsage.get(message.id)} />;
-  });
+    return withNote(row, message.id);
+  };
+  const withNote = (row: ReactElement, id?: string) => {
+    const cut = id && cutShort.get(id);
+    return cut ? <Fragment key={row.key}>{row}<StoppedNote text={cut} /></Fragment> : row;
+  };
+  const waits = (item: ChronologicalEntry) => !!waiting && item.kind === "timeline" && item.entry.kind === "message" && waiting.has(item.entry.message.id);
+  const rows = chronologicalEntries.filter((item) => !waits(item)).map(toRow);
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
+  // What waits for a later run stands below the reply it waits for.
+  const waitingRows = chronologicalEntries.filter(waits).map(toRow);
 
   const list = <div data-transcript-list className={cx("@container mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4", docked ? "pt-6" : "pt-4")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
@@ -1464,6 +1560,8 @@ export function ThreadMessages({
       Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
     {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}
+    {waitingRows.length > 0 && <div data-waiting-messages className="mt-3 flex min-w-0 flex-col gap-3">{waitingRows}</div>}
+    {waitingRows.length > 0 && going && <WaitingNote run={going} />}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;
 

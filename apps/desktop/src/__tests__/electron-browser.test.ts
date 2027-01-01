@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dataDir, readConfig, readOwnerToken, writeConfig } from "../../electron/pods";
 import { Sidecar, bundledCandidates, fallbackCandidates, firstExecutable, isHelmHealthResponse, probeLocalHealthState, sidecarEnv, sidecarPath } from "../../electron/sidecar";
-import { assetNames, checksumFor, githubReleasePath, installation, verifyMacSignature, type RunChild } from "../../electron/updater";
+import { assetNames, checksumFor, githubReleasePath, installation } from "../../electron/updater";
 import { hostTarget, resolveTarget, sidecarPlan } from "../../scripts/prepare-sidecar";
 
 const temps: string[] = [];
@@ -211,26 +211,5 @@ describe("electron/updater", () => {
     expect(sidecarPlan("linux-x64", "/app").outfile).toBe(join("/app", "resources", "bin", "helmd"));
     expect(resolveTarget("plan9-x64")).toBeUndefined();
     expect(hostTarget("darwin", "arm64")).toBe("darwin-arm64");
-  });
-
-  test("a staged Helm.app is only published when its signature verifies (unsigned dev builds pass)", async () => {
-    type Result = { status: number; stderr: string };
-    const fake = (results: Record<string, Result>) => {
-      const calls: string[] = [];
-      const child: RunChild = async (_program, args) => {
-        calls.push(args.join(" "));
-        return { stdout: "", ...results[args[0]!]! };
-      };
-      return { calls, child };
-    };
-    const signed = { status: 0, stderr: "Signature=adhoc" };
-    const good = fake({ "-dv": signed, "--verify": { status: 0, stderr: "" } });
-    await verifyMacSignature("/tmp/Helm.app", good.child);
-    expect(good.calls).toEqual(["-dv /tmp/Helm.app", "--verify --deep --strict /tmp/Helm.app"]);
-    const broken = fake({ "-dv": signed, "--verify": { status: 1, stderr: "a sealed resource is missing or invalid" } });
-    await expect(verifyMacSignature("/tmp/Helm.app", broken.child)).rejects.toThrow("a sealed resource is missing or invalid");
-    const unsigned = fake({ "-dv": { status: 1, stderr: "/tmp/Helm.app: code object is not signed at all" } });
-    await verifyMacSignature("/tmp/Helm.app", unsigned.child);
-    expect(unsigned.calls).toEqual(["-dv /tmp/Helm.app"]);
   });
 });

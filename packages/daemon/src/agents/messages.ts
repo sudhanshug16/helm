@@ -7,6 +7,8 @@ export interface AgentMessageInput {
   authorName: string;
   runId?: string;
   toolCalls?: ToolCall[];
+  /** The message it takes its place right before. */
+  before?: MessageId;
 }
 
 /**
