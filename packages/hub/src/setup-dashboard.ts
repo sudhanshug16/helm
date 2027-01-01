@@ -556,7 +556,7 @@ var HelmSetup = (function () {
 
     var body = '<div class="grid kpis" style="margin:0">' +
       '<div class="kpi"><div class="label">People affected</div><div class="value">' + Number(diff.affectedPeople || 0).toLocaleString() + '</div><div class="sub">of ' + Number(counts.everybody || 0).toLocaleString() + ' active ' + (counts.everybody === 1 ? "person" : "people") + '</div></div>' +
-      '<div class="kpi"><div class="label">Added</div><div class="value" style="color:var(--ok)">+' + diff.added.length + '</div><div class="sub">new items</div></div>' +
+      '<div class="kpi"><div class="label">Added</div><div class="value" style="color:var(--ok)">' + (diff.added.length ? "+" + diff.added.length : "0") + '</div><div class="sub">new items</div></div>' +
       '<div class="kpi"><div class="label">Updated</div><div class="value" style="color:var(--accent)">' + diff.updated.length + '</div><div class="sub">changed items</div></div>' +
       '<div class="kpi ' + (hasRemovals ? "danger" : "") + '"><div class="label">Removed</div><div class="value">' + (hasRemovals ? "-" + diff.removed.length : "0") + '</div><div class="sub">' + (hasRemovals ? "confirmation required" : "no removals") + '</div></div>' +
     "</div>";

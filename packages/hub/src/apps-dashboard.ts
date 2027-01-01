@@ -23,10 +23,10 @@ export const APPS_DASHBOARD_STYLE = `
 .ap-appr-head h3 { margin: 0; font-size: 14.5px; font-weight: 600; color: var(--text); }
 .ap-appr-body { padding: 14px 16px; display: grid; gap: 14px; }
 .ap-appr-warn { background: var(--warn-soft); border: 1px solid rgba(242,196,109,0.45); border-radius: 9px; padding: 9px 12px; font-size: 12.5px; color: var(--text); }
-.ap-shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 10px; }
+.ap-shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 10px; }
 .ap-shot-btn { display: block; padding: 0; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; overflow: hidden; cursor: pointer; text-align: left; }
 .ap-shot-btn:hover { border-color: var(--accent); }
-.ap-shot-btn img { display: block; width: 100%; height: 150px; object-fit: cover; background: var(--bg); }
+.ap-shot-btn img { display: block; width: 100%; aspect-ratio: 16 / 10; height: auto; object-fit: contain; background: var(--bg); }
 .ap-shot-cap { padding: 6px 9px; font-size: 11.5px; color: var(--text-2); }
 .ap-shot-empty { padding: 14px; background: var(--bg-raised); border: 1px dashed var(--line-strong); border-radius: 10px; color: var(--text-3); font-size: 12.5px; text-align: center; }
 .ap-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; }

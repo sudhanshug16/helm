@@ -229,7 +229,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .usr-limits-foot { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .usr-create-grid { display: grid; gap: 8px; }
 .usr-create-label { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 2px; }
-.usr-keys-list { display: grid; gap: 6px; margin-bottom: 6px; min-width: 240px; }
+.usr-keys-list { display: grid; gap: 6px; margin-bottom: 6px; min-width: 165px; }
 .usr-key-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; background: var(--bg-raised); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
 .usr-key-lbl { font-size: 12px; font-weight: 500; color: var(--text); }
 .usr-key-actions { display: inline-flex; gap: 4px; align-items: center; margin-left: auto; }
@@ -243,6 +243,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
   .copyline .lbl { width: 100%; }
   .usr-limits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   th, td { padding: 8px 10px; }
+  .who .who-email { display: none; }
 }
 `;
 
@@ -885,7 +886,7 @@ const SCRIPT = `
       var offboardHtml = !u.disabled && peopleSt.offboardOpen[u.id] ? HelmPeople.offboardPanel(u, owned, editorsAndAdmins, ui) : "";
       var roleVal = HelmPeople.normalizeRole(u.role);
       return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">Left the company</span>' : "") + '</div><div class="muted">' + esc(u.email) + "</div>" + gone + (person ? HelmPeople.activity(person, ui) : "") +
-        (u.allowedProviders && u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + offboardHtml + "</td>" +
+        (u.allowedProviders && u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
         '<td><div class="pp-role-box"><span class="badge ' + HelmPeople.roleBadgeTone(roleVal) + '">' + esc(HelmPeople.roleLabel(roleVal)) + "</span>" +
           (!u.disabled ? '<select class="field" aria-label="Role for ' + esc(u.name) + '" data-role-for="' + esc(u.id) + '">' + HelmPeople.roleOptions(roleVal) + '</select><button type="button" class="btn small" data-act="save-role" data-user="' + esc(u.id) + '">Save role</button>' : "") +
         "</div></td>" +
@@ -902,16 +903,17 @@ const SCRIPT = `
           '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
           '<label class="usr-lim-field" style="margin-top:5px"><span>Accounts</span><select class="field" data-access-for="' + esc(u.id) + '">' + accessOptions(u.accountAccess) + "</select></label>" +
           '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></details></td>' +
-        '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage ? u.usage.estimatedCostUsd : 0) + "</td>" +
+        '<td class="num"><div>' + usd(u.usage ? u.usage.estimatedCostUsd : 0) + '</div><div class="muted" style="font-size:11.5px">' + num(tokens) + " tok</div></td>" +
         '<td><div class="usr-key-actions" style="flex-wrap:wrap">' + (u.disabled
           ? btn("user-enable", "Enable") + btn("user-delete", "Delete now", "danger")
-          : btn("user-reset", (u.keys || []).length ? "Reset" : "New invite") + btn("user-offboard", "Left the company", "danger")) + "</div></td></tr>";
+          : btn("user-reset", (u.keys || []).length ? "Reset" : "New invite") + btn("user-offboard", "Left the company", "danger")) + "</div></td></tr>" +
+        (offboardHtml ? '<tr class="pp-offboard-row"><td colspan="7">' + offboardHtml + "</td></tr>" : "");
     });
 
     var emptyMsg = (users || []).length ? "No people match that search or filter." : "Nobody yet. Invite the first person above.";
     var moreHtml = filtered.length > limit ? '<div class="st-more"><button type="button" class="btn small" data-act="people-show-more">Show all ' + filtered.length + " people</button></div>" : "";
     html += card("People", filtered.length + (filtered.length !== (users || []).length ? " of " + (users || []).length : ""), table(
-      [{ label: "Person &amp; last seen" }, { label: "Role" }, { label: "Apps" }, { label: "Devices" }, { label: "USD &amp; token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
+      [{ label: "Person & last seen" }, { label: "Role" }, { label: "Apps" }, { label: "Devices" }, { label: "Budgets & limits" }, { label: "Month usage", num: true }, { label: "" }],
       rows,
       emptyMsg
     ) + moreHtml) + '<p class="muted">The Hub shows you when and how much, never what someone wrote.</p>';
@@ -1680,7 +1682,7 @@ const SCRIPT = `
     var themeMode = currentTheme();
     var themeLabel = themeMode === "light" ? "Dark mode" : themeMode === "dark" ? "Light mode" : "Theme";
     root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>' + esc(s.hubVersion) + "</small></div>" +
-      '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
+      '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted who-email">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
       (roleText ? ' <span class="badge accent">' + esc(roleText) + "</span>" : "") +
       '<button class="btn small ghost" data-act="toggle-theme" title="Switch light or dark theme">' + themeLabel + "</button>" +
       '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +

@@ -17,11 +17,12 @@ export const PEOPLE_DASHBOARD_STYLE = `
 .pp-role-card strong { font-size: 13px; }
 .pp-role-card span { font-size: 12px; color: var(--text-2); }
 .pp-apps-list { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
-.pp-app-pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--bg-raised); border: 1px solid var(--line-strong); color: var(--text-2); max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp-app-pill { display: inline-block; vertical-align: middle; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--bg-raised); border: 1px solid var(--line-strong); color: var(--text-2); max-width: 168px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-app-pill.owned { border-color: rgba(143,179,255,0.45); color: var(--accent); background: var(--accent-soft); }
-.pp-role-box { display: grid; gap: 6px; min-width: 132px; }
+.pp-role-box { display: grid; gap: 6px; min-width: 116px; }
 .pp-role-box select.field { padding: 4px 8px; font-size: 12.5px; }
-.pp-offboard { margin-top: 10px; background: var(--danger-soft); border: 1px solid rgba(255,138,138,0.55); border-radius: 10px; padding: 12px 14px; display: grid; gap: 9px; font-size: 12.5px; }
+.pp-offboard-row td { background: var(--bg-raised); padding: 0 14px 14px; }
+.pp-offboard { margin-top: 4px; background: var(--danger-soft); border: 1px solid rgba(255,138,138,0.55); border-radius: 10px; padding: 14px 16px; display: grid; gap: 10px; font-size: 13px; }
 .pp-offboard h4 { margin: 0; font-size: 13.5px; color: var(--danger); }
 .pp-offboard ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--text-2); }
 .pp-offboard ul strong { color: var(--text); }
