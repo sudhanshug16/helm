@@ -17,6 +17,13 @@ import { parseDate } from "../../lib/dates";
 import { errorText, useHelm } from "../../lib/helm";
 import { useTheme, type ThemeColors } from "../../lib/theme";
 import { MarkdownText } from "./MarkdownText";
+import {
+  createViewDraftGate,
+  createViewLinkGate,
+  type PendingLinkRequest,
+  type ViewDraftGate,
+  type ViewLinkGate,
+} from "./sandbox-gate";
 import { Banner, Button, Chip, Feedback, ModalSheet, monoFont, useUi, type ButtonTone, type Tone } from "../ui";
 
 export type MobileUiActionOutcome = DaemonSystemOutput<"chats.uiAction">;
@@ -50,8 +57,10 @@ export interface SandboxWebViewProps {
 export interface MobileUiPartProps {
   ui: ChatUi;
   call?: ToolCall;
+  /** Called for markdown fallback taps, or ONLY after the person explicitly taps "Open" in Helm's link bar. */
   onOpenLink?: (url: string) => void;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  /** Place text from an interactive view into the chat composer as a draft (never auto-sent). */
+  onDraftMessage?: (text: string) => void;
   onRunAction?: (input: {
     uiId: ChatUi["id"];
     action: string;
@@ -152,6 +161,13 @@ export function buildMobileSandboxDocument(opts: {
         window.parent.postMessage(msg, "*");
       }
     }
+    try {
+      ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel"].forEach(function (name) {
+        if (name in window) {
+          Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+        }
+      });
+    } catch (e) {}
     var api = {
       initialData: ${scriptJson(opts.initialData)},
       data: ${scriptJson(opts.initialData)},
@@ -278,15 +294,6 @@ function formatCell(value: unknown, kind?: string): string {
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "object") return JSON.stringify(value).slice(0, 240);
   return String(value);
-}
-
-function validWebUrl(raw: string): string | undefined {
-  try {
-    const u = new URL(raw);
-    return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password ? u.href : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 interface NativeBlockCtx {
@@ -537,7 +544,7 @@ interface MobilePendingConfirm {
 export function UiPart({
   ui,
   onOpenLink,
-  onSendMessage,
+  onDraftMessage,
   onRunAction,
   onKeepAsApp,
   WebViewComponent,
@@ -551,11 +558,33 @@ export function UiPart({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; error?: boolean }>();
   const [pendingConfirm, setPendingConfirm] = useState<MobilePendingConfirm>();
+  const [pendingLink, setPendingLink] = useState<PendingLinkRequest | null>(null);
   const [webHeight, setWebHeight] = useState(() =>
     Math.max(CHAT_UI_MIN_HEIGHT, Math.min(CHAT_UI_MAX_HEIGHT, ui.payload.height ?? 240)),
   );
   const nonce = useMemo(() => newNonce(), [ui.id, ui.payload.html]);
   const bootedRef = useRef(false);
+  const linkGateRef = useRef<ViewLinkGate>(createViewLinkGate());
+  const draftGateRef = useRef<ViewDraftGate>(createViewDraftGate());
+
+  useEffect(() => {
+    setPendingLink(null);
+    linkGateRef.current = createViewLinkGate();
+    draftGateRef.current = createViewDraftGate();
+  }, [nonce]);
+
+  const confirmPendingLink = useCallback(() => {
+    const href = linkGateRef.current.confirm();
+    setPendingLink(null);
+    if (!href) return;
+    if (onOpenLink) onOpenLink(href);
+    else void Linking.openURL(href).catch(() => undefined);
+  }, [onOpenLink]);
+
+  const cancelPendingLink = useCallback(() => {
+    linkGateRef.current.cancel();
+    setPendingLink(null);
+  }, []);
 
   const blockedDomains = useMemo(
     () => (ui.kind === "mcp_app" ? mcpAppBlockedDomains(ui.payload.csp) : []),
@@ -624,6 +653,17 @@ export function UiPart({
     }
   }, [onKeepAsApp, pod, ui]);
 
+  const requestLink = useCallback((rawUrl: string) => {
+    const outcome = linkGateRef.current.request(rawUrl);
+    if (outcome.kind === "prompt") setPendingLink(outcome.link);
+  }, []);
+
+  const requestDraft = useCallback((rawText: string) => {
+    if (!onDraftMessage) return;
+    const outcome = draftGateRef.current.request(rawText);
+    if (outcome.kind === "draft") onDraftMessage(outcome.text);
+  }, [onDraftMessage]);
+
   const handleSandboxMessage = useCallback((raw: string) => {
     let data: unknown;
     try { data = JSON.parse(raw); } catch { return; }
@@ -636,6 +676,10 @@ export function UiPart({
       if (msg.type === "callAction" && typeof msg.action === "string") {
         const payload = msg.payload && typeof msg.payload === "object" && !Array.isArray(msg.payload) ? msg.payload as Payload : {};
         void triggerAction(msg.action, payload);
+      } else if (msg.type === "openLink" && typeof msg.url === "string") {
+        requestLink(msg.url);
+      } else if (msg.type === "sendMessage" && typeof msg.text === "string") {
+        requestDraft(msg.text);
       }
       return;
     }
@@ -647,19 +691,15 @@ export function UiPart({
         const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments as Payload : {};
         void triggerAction(params.name, args);
       } else if (msg.method === "ui/open-link" && typeof params.url === "string") {
-        const href = validWebUrl(params.url);
-        if (href) {
-          if (onOpenLink) onOpenLink(href);
-          else void Linking.openURL(href).catch(() => undefined);
-        }
+        requestLink(params.url);
       } else if (msg.method === "ui/message" && params.role === "user") {
         const content = params.content as { type?: string; text?: string } | undefined;
-        if (content?.type === "text" && typeof content.text === "string" && content.text.trim()) {
-          void onSendMessage?.(content.text.trim());
+        if (content?.type === "text" && typeof content.text === "string") {
+          requestDraft(content.text);
         }
       }
     }
-  }, [nonce, onSendMessage, triggerAction]);
+  }, [nonce, requestDraft, requestLink, triggerAction]);
 
   const sandboxDoc = useMemo(() => {
     if ((ui.kind !== "html" && ui.kind !== "mcp_app") || !ui.payload.html?.trim()) return undefined;
@@ -718,27 +758,62 @@ export function UiPart({
 
       if (NativeWebView) {
         return (
-          <NativeWebView
-            source={{ html: sandboxDoc, baseUrl: "about:blank" }}
-            originWhitelist={["about:blank"]}
-            javaScriptEnabled
-            domStorageEnabled={false}
-            sharedCookiesEnabled={false}
-            thirdPartyCookiesEnabled={false}
-            incognito
-            allowFileAccess={false}
-            allowFileAccessFromFileURLs={false}
-            allowUniversalAccessFromFileURLs={false}
-            setSupportMultipleWindows={false}
-            javaScriptCanOpenWindowsAutomatically={false}
-            mixedContentMode="never"
-            style={{ height: webHeight, width: "100%", backgroundColor: "transparent" }}
-            onShouldStartLoadWithRequest={(req) => isAllowedMobileSandboxUrl(req.url)}
-            onMessage={(ev) => handleSandboxMessage(ev.nativeEvent.data)}
-            onError={() => setBrokenReason("The view could not be loaded.")}
-            onRenderProcessGone={() => setBrokenReason("The view stopped responding.")}
-            onContentProcessDidTerminate={() => setBrokenReason("The view stopped responding.")}
-          />
+          <View
+            style={{ gap: 8 }}
+            onTouchStart={() => {
+              linkGateRef.current.noteUserClick();
+              draftGateRef.current.noteUserClick();
+            }}
+          >
+            <NativeWebView
+              source={{ html: sandboxDoc, baseUrl: "about:blank" }}
+              originWhitelist={["about:blank"]}
+              javaScriptEnabled
+              domStorageEnabled={false}
+              sharedCookiesEnabled={false}
+              thirdPartyCookiesEnabled={false}
+              incognito
+              allowFileAccess={false}
+              allowFileAccessFromFileURLs={false}
+              allowUniversalAccessFromFileURLs={false}
+              setSupportMultipleWindows={false}
+              javaScriptCanOpenWindowsAutomatically={false}
+              mixedContentMode="never"
+              style={{ height: webHeight, width: "100%", backgroundColor: "transparent" }}
+              onShouldStartLoadWithRequest={(req) => isAllowedMobileSandboxUrl(req.url)}
+              onMessage={(ev) => handleSandboxMessage(ev.nativeEvent.data)}
+              onError={() => setBrokenReason("The view could not be loaded.")}
+              onRenderProcessGone={() => setBrokenReason("The view stopped responding.")}
+              onContentProcessDidTerminate={() => setBrokenReason("The view stopped responding.")}
+            />
+            {pendingLink ? (
+              <View
+                accessibilityRole="summary"
+                accessibilityLabel="Open this address?"
+                style={{
+                  borderTopWidth: 1,
+                  borderTopColor: c.line,
+                  backgroundColor: c.panelAlt,
+                  borderRadius: 10,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", gap: 6 }}>
+                  <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>Open this address?</Text>
+                  <Text selectable style={{ color: c.muted, fontSize: 12, fontWeight: "600" }}>{pendingLink.host}</Text>
+                </View>
+                <Text selectable style={{ color: c.muted, fontSize: 11, fontFamily: monoFont, lineHeight: 16 }}>
+                  {pendingLink.href}
+                </Text>
+                <View style={[s.actions, { justifyContent: "flex-end" }]}>
+                  <Button size="sm" label="Cancel" onPress={cancelPendingLink} />
+                  <Button size="sm" tone="primary" label="Open" onPress={confirmPendingLink} />
+                </View>
+              </View>
+            ) : null}
+          </View>
         );
       }
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { MessageDelivery } from "@helm/protocol";
 import { joinDictatedText } from "../../lib/dictation";
@@ -27,6 +27,9 @@ export function VoiceComposer({
   onAttach,
   runOn,
   onRunOn,
+  inputRef,
+  draftNote,
+  onDismissDraftNote,
 }: {
   value: string;
   onChangeText: (text: string) => void;
@@ -45,6 +48,12 @@ export function VoiceComposer({
   /** The computer the next message runs on, shown while there is a choice (`onRunOn`). */
   runOn?: string;
   onRunOn?: () => void;
+  /** Ref to the message input so inline view drafts can focus it. */
+  inputRef?: RefObject<TextInput | null>;
+  /** Short quiet note shown above the message input (e.g. "From the view above"). */
+  draftNote?: string;
+  /** Dismiss `draftNote`. */
+  onDismissDraftNote?: () => void;
 }) {
   const c = useThemeColors();
   const dictation = useDictation();
@@ -169,6 +178,38 @@ export function VoiceComposer({
         </View>
       ) : null}
 
+      {draftNote && value.trim() ? (
+        <View
+          accessibilityRole="text"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: c.line,
+            backgroundColor: c.panelAlt,
+          }}
+        >
+          <Text style={{ color: c.muted, fontSize: 12, fontWeight: "600", flex: 1 }} numberOfLines={1}>
+            {draftNote}
+          </Text>
+          {onDismissDraftNote ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss note"
+              onPress={onDismissDraftNote}
+              hitSlop={8}
+            >
+              <Text style={{ color: c.muted, fontSize: 13 }}>✕</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
       <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
         {onAttach ? (
           <Pressable
@@ -192,6 +233,7 @@ export function VoiceComposer({
           </Pressable>
         ) : null}
         <TextInput
+          ref={inputRef}
           value={value}
           onChangeText={onChangeText}
           placeholder={placeholder}

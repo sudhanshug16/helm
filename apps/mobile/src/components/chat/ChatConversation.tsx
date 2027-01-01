@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ActivityIndicator, FlatList, Platform, Pressable, Text, View,
+  ActivityIndicator, FlatList, Platform, Pressable, Text, TextInput, View,
   type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
 import { useRouter, type Href } from "expo-router";
@@ -22,6 +22,7 @@ import { mergeMessages, mergeRuns, messageDetails, messagePage, runPage } from "
 import { ActiveRunBar } from "./ActiveRunBar";
 import { BackgroundWork } from "./BackgroundWork";
 import { VoiceComposer } from "./Composer";
+import { appendDraftFromView } from "./sandbox-gate";
 import { PinnedSecretsDock } from "./SecretRequestCard";
 import { TranscriptRowView, type TranscriptItem, type TranscriptRowCallbacks } from "./Transcript";
 
@@ -88,6 +89,7 @@ export function ThreadConversation({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string>();
   const [draft, setDraft] = useState("");
+  const [draftNote, setDraftNote] = useState<string>();
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [delivery, setDelivery] = useState<MessageDelivery>("steer");
   const [choice, setChoice] = useState<RunOn | null>();
@@ -109,6 +111,7 @@ export function ThreadConversation({
   const [showJumpLatest, setShowJumpLatest] = useState(false);
 
   const listRef = useRef<FlatList<TranscriptItem>>(null);
+  const composerInputRef = useRef<TextInput>(null);
   const nearBottomRef = useRef(true);
   const didInitialScrollRef = useRef(false);
   const pagedOlder = useRef(false);
@@ -130,6 +133,7 @@ export function ThreadConversation({
     nearBottomRef.current = true;
     setShowJumpLatest(false);
     setDraft("");
+    setDraftNote(undefined);
     setFiles([]);
     setDelivery("steer");
     setChoice(undefined);
@@ -237,6 +241,7 @@ export function ThreadConversation({
       });
       latest.current = { draft: "", files: [], delivery: "steer" };
       setDraft("");
+      setDraftNote(undefined);
       setFiles([]);
       setChoice(undefined);
       setError(undefined);
@@ -397,17 +402,15 @@ export function ThreadConversation({
   const retryOutbox = useCallback((id: MessageId) => outbox.retry(id), []);
   const discardOutbox = useCallback((id: MessageId) => outbox.discard(id), []);
 
-  const sendFollowUpText = useCallback((text: string) => {
-    const content = text.trim();
-    if (!content || readOnly) return;
-    try {
-      outbox.send({ threadId, content, files: [] });
-      setError(undefined);
-      nearBottomRef.current = true;
-    } catch (failure) {
-      setError(errorText(failure));
-    }
-  }, [readOnly, threadId]);
+  const draftFromView = useCallback((text: string) => {
+    const clean = text.trim();
+    if (!clean || readOnly) return;
+    setDraft((current) => appendDraftFromView(current, clean));
+    setDraftNote("From the view above");
+    setError(undefined);
+    composerInputRef.current?.focus();
+    requestAnimationFrame(() => composerInputRef.current?.focus());
+  }, [readOnly]);
 
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
@@ -424,10 +427,10 @@ export function ThreadConversation({
     onDiscardOutbox: discardOutbox,
     onOpenThread: openThread,
     onJumpToMessage: jumpToMessage,
-    onSendMessage: sendFollowUpText,
+    onDraftMessage: draftFromView,
   }), [
-    commandsRunning, discardOutbox, dismissedRunId, jumpToMessage, loadDetails,
-    machineLabelFor, openThread, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, sendFollowUpText,
+    commandsRunning, discardOutbox, dismissedRunId, draftFromView, jumpToMessage, loadDetails,
+    machineLabelFor, openThread, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
   ]);
 
   const renderItem = useCallback(
@@ -591,8 +594,14 @@ export function ThreadConversation({
       ) : null}
 
       <VoiceComposer
+        inputRef={composerInputRef}
         value={draft}
-        onChangeText={setDraft}
+        onChangeText={(next) => {
+          setDraft(next);
+          if (!next.trim()) setDraftNote(undefined);
+        }}
+        draftNote={draftNote}
+        onDismissDraftNote={() => setDraftNote(undefined)}
         onSend={send}
         disabled={readOnly || connection.state === "unpaired"}
         offline={!online}

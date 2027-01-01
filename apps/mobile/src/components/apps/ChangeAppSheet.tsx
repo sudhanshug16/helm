@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   ActivityIndicator, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View,
 } from "react-native";
@@ -13,8 +12,7 @@ import { errorText, outbox, useHelm } from "../../lib/helm";
 import { useThemeColors } from "../../lib/theme";
 import { ThreadConversation } from "../chat";
 import { Banner, Button, Chip, Feedback, useUi } from "../ui";
-
-const CHANGE_THREAD_PREFIX = "helm.apps.changeThread.v1.";
+import { loadChangeThreadId, saveChangeThreadId } from "./offline-cache";
 
 function partLabel(cid: ComponentId, comp: StudioComponent): string {
   if (comp.type === "table") return comp.title || "List";
@@ -133,9 +131,8 @@ export function ChangeAppSheet({
     setCreating(true);
     setError(undefined);
     const deterministicThreadId = deterministicId("thread", `app:${doc.id}:page:${pageId}`) as ThreadId;
-    const key = `${CHANGE_THREAD_PREFIX}${doc.id}.${pageId}`;
     try {
-      const saved = await AsyncStorage.getItem(key);
+      const saved = await loadChangeThreadId(doc.id, pageId);
       if (saved === deterministicThreadId) {
         setThreadId(deterministicThreadId);
         return;
@@ -145,7 +142,7 @@ export function ChangeAppSheet({
         title: `${doc.name} · ${page?.name ?? "Home"}`,
         kind: "side_chat",
       });
-      await AsyncStorage.setItem(key, thread.id);
+      await saveChangeThreadId(doc.id, pageId, thread.id);
       setThreadId(thread.id);
     } catch (cause) {
       setError(errorText(cause));

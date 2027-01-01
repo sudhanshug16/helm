@@ -10,7 +10,7 @@ import { shortClockTime, timeAgo } from "../src/components/apps/types";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, SectionHeader, StatusDot, useUi, type Tone,
 } from "../src/components/ui";
-import { errorText, useHelm } from "../src/lib/helm";
+import { errorText, purgeCompanyDataOnPhone, useHelm } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
 
 const KIND_LABELS: Record<SetupItemKind, string> = {
@@ -56,7 +56,7 @@ function roleLabel(role: CompanySetupStatus["role"]): string {
 export default function CompanySettingsScreen() {
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod } = useHelm();
+  const { connection, pod, refresh: streamRefresh } = useHelm("hub");
   const online = connection.state === "online";
 
   const [status, setStatus] = useState<CompanySetupStatus>();
@@ -94,8 +94,13 @@ export default function CompanySettingsScreen() {
       setError(undefined);
       const url = pod.getSnapshot().url;
       if (url) {
-        const cached = await saveCompanyStatusCache(url, next);
-        setSavedAt(cached.savedAt);
+        if (next.connected) {
+          const cached = await saveCompanyStatusCache(url, next);
+          setSavedAt(cached.savedAt);
+        } else {
+          await purgeCompanyDataOnPhone("sign_out", url);
+          setSavedAt(undefined);
+        }
       }
       if (next.connected) {
         const [relRes, appRes] = await Promise.all([
@@ -104,6 +109,9 @@ export default function CompanySettingsScreen() {
         ]);
         setReleases(relRes.releases);
         setApprovals(appRes.items);
+      } else {
+        setReleases([]);
+        setApprovals([]);
       }
     } catch (cause) {
       setError(errorText(cause));
@@ -114,7 +122,7 @@ export default function CompanySettingsScreen() {
 
   useEffect(() => {
     if (online) void load();
-  }, [connection.revision, load, online]);
+  }, [connection.revision, load, online, streamRefresh]);
 
   async function refresh() {
     setRefreshing(true);

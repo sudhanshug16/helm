@@ -463,6 +463,10 @@ export function clearMarkdownCache(): void {
   docCache.clear();
 }
 
+export function markdownCacheSize(): number {
+  return docCache.size;
+}
+
 /* ------------------------------------------------------------------------ */
 /* Link & image helpers                                                     */
 /* ------------------------------------------------------------------------ */

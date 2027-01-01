@@ -95,6 +95,14 @@ export function setDraft(key: string, value: string): void {
   else store(key, value);
 }
 
+/** Append text suggested by an inline view below what the person already typed, never replacing it. */
+export function appendDraftFromView(existing: string, incoming: string): string {
+  const clean = incoming.trim();
+  if (!clean) return existing;
+  if (!existing.trim()) return clean;
+  return `${existing.replace(/\s+$/, "")}\n${clean}`;
+}
+
 export function clearDraft(key: string): void {
   restore();
   remove(key);

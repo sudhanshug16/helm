@@ -94,7 +94,7 @@ export default function AppsScreen() {
   const router = useRouter();
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod, pods, refresh: streamRefresh } = useHelm("trigger");
+  const { connection, pod, pods, refresh: streamRefresh } = useHelm("trigger hub");
   const podNamesById = usePodNames();
   const online = connection.state === "online";
   const [tab, setTab] = useState<Tab>("apps");
