@@ -1,5 +1,6 @@
 import type { HelmCore } from "@helm/core";
 import {
+  decodeHlc,
   IDLE_BEAT_MS,
   idTime,
   isTerminalRunStatus,
@@ -114,6 +115,8 @@ export class RunContinuity {
   /** Runs that ended here a while ago at most. */
   private readonly ended = new Map<string, BeatBody["ended"][number]>();
   private readonly goneSince = new Map<string, number>();
+  /** When each run was last written to the log, by the clock of the pod that did it. */
+  private readonly workedAt = new Map<string, { podId: PodId; at: number }>();
   private readonly triedSync = new Map<string, { state: string; at: number }>();
   /** Pods that were online since this one started, by what the witnesses said. */
   private readonly met = new Set<string>();
@@ -290,6 +293,7 @@ export class RunContinuity {
 
   /** Start one of this pod's runs again from its last saved step. One that is held waits until it is let go. */
   startAgain(run: AgentRun): void {
+    if (this.lost.has(run.id)) return;
     const held = this.held.get(run.id);
     if (held) {
       held.go = () => this.startAgain(run);
@@ -660,10 +664,10 @@ export class RunContinuity {
     if (this.stopped) return;
     this.contact();
     this.claimed.set(answer.witness.id, answer.lost.filter((holder) => !holder.decided));
-    for (const { decided, ...holder } of answer.lost) {
-      if (decided) this.onLost(holder);
-      else this.onClaimed(holder.runId);
-    }
+    const gone = answer.lost.flatMap(({ decided, ...holder }) => (decided && this.isLost(holder) ? [holder] : []));
+    // All of them are marked before the first is stopped: turns that share its harness process must not start again.
+    for (const holder of gone) this.letGo(holder.runId, holder);
+    for (const { runId, decided } of answer.lost) if (!decided) this.onClaimed(runId);
     for (const checkpoint of answer.checkpoints) this.onCheckpoint(checkpoint);
     this.syncIfDifferent(answer);
     void this.takeOver();
@@ -697,12 +701,12 @@ export class RunContinuity {
       .filter((h) => h.runId === run.id && h.podId !== this.deps.core.podId && outranks(h, run)).reduce<RunHolder | undefined>((a, b) => (a && outranks(a, b) ? a : b), undefined);
   }
 
-  /** Another pod went on with a run of ours. */
-  private onLost(holder: RunHolder): void {
+  /** Another pod went on with a run of ours: remember it. */
+  private isLost(holder: RunHolder): boolean {
     const run = this.deps.core.runs.get(holder.runId);
-    if (!run || run.podId !== this.deps.core.podId || isTerminalRunStatus(run.status) || !outranks(holder, run)) return;
+    if (!run || run.podId !== this.deps.core.podId || isTerminalRunStatus(run.status) || !outranks(holder, run)) return false;
     this.lost.set(run.id, holder);
-    this.letGo(run.id, holder);
+    return true;
   }
 
   /** Stop working on a run. What it did since its last beat stays in a local file and is never shown as an answer. */
@@ -735,7 +739,7 @@ export class RunContinuity {
     if (lost && !outranks(lost, run)) this.lost.delete(run.id);
     if (isTerminalRunStatus(run.status)) {
       this.hasEnded(run, this.now);
-      for (const map of [this.records, this.shown, this.lost, this.given, this.goneSince, this.refused, this.came]) map.delete(run.id);
+      for (const map of [this.records, this.shown, this.lost, this.given, this.goneSince, this.refused, this.came, this.workedAt]) map.delete(run.id);
       this.free.delete(run.id);
       this.deps.store.drop(run.id);
       const held = this.held.get(run.id);
@@ -771,10 +775,14 @@ export class RunContinuity {
 
   private onOp(entry: OpLogEntry, origin: "local" | "remote"): void {
     this.lastOp = this.now;
+    const { wallMs } = decodeHlc(entry.hlc);
     if (origin === "remote") this.contact();
+    else this.witnesses.wrote(wallMs);
     if (entry.payload.table === "agent_runs") {
       const { epoch, pod_id, status } = (entry.payload.fields ?? {}) as { epoch?: number; pod_id?: PodId; status?: AgentRun["status"] };
       this.witness.learn({ runId: entry.entityId as AgentRun["id"], epoch: epoch ?? 1, podId: pod_id ?? entry.podId }, status);
+      if (status && isTerminalRunStatus(status)) this.workedAt.delete(entry.entityId);
+      else this.workedAt.set(entry.entityId, { podId: entry.podId, at: wallMs });
     }
     // The agent changed: say with the next tick whether this pod can run it.
     if (entry.payload.table === "agent_roles") this.lastHousekeeping = 0;
@@ -834,6 +842,7 @@ export class RunContinuity {
     if (beat.leaving) this.nudge();
     return {
       ...answer, opsCursor: this.deps.core.getSyncCursor(), sentAt: this.witnesses.stamp(),
+      ...(this.witnesses.reachesHub && { hub: true }),
       ...(this.deps.targets().every((w) => w.podId === beat.podId) && { alone: true }),
     };
   }
@@ -890,7 +899,11 @@ export class RunContinuity {
       .reduce<RunHolder>((a, b) => (b && outranks(b, a) ? { runId: run.id, epoch: b.epoch, podId: b.podId } : a), row);
     // A claim of this pod that it did not use.
     const from = holder.podId === core.podId && run.podId !== core.podId ? row : holder;
-    if (from.podId === core.podId || !this.witnesses.gone(from.podId)) {
+    const gone = (since?: number) => {
+      const worked = this.workedAt.get(run.id);
+      return this.witnesses.gone(from.podId, { ...(since && { since }), ...(worked?.podId === from.podId && { workedAt: worked.at }) });
+    };
+    if (from.podId === core.podId || !gone()) {
       this.goneSince.delete(run.id);
       return false;
     }
@@ -915,7 +928,7 @@ export class RunContinuity {
     await within(this.clock, this.witnesses.sync(), SYNC_TIMEOUT_MS);
     if (!this.stillAt(run)) return false;
     // That took a while. Ask everybody again, also the one that seemed to be gone.
-    return this.claim(run, from, (askedAt) => this.witnesses.gone(from.podId, askedAt), () => {
+    return this.claim(run, from, gone, () => {
       this.goneSince.delete(run.id);
       logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch: from.epoch + 1, steps: checkpoint?.steps.length ?? 0 });
       core.moveRun(run.id, { podId: core.podId, epoch: from.epoch + 1 }, () => postEarlierPart(core, run, checkpoint));

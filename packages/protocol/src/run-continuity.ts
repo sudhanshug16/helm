@@ -24,6 +24,7 @@ import { MessageId, PodId, RunId, ThreadId } from "./ids";
  * 5. A claim asks every witness that answers, in one order for everybody (the Hub first), and needs a yes from all. A
  *    witness says no when it has heard the owner since, when the run ended, or when somebody else has it or claims it.
  *    So of two claimers one wins, and the other one names the claim no longer in its next beat, which frees it.
+ *    Who cannot ask the Hub leaves the run to the others when one of them can.
  * 6. A claim is not a move: until the claimer works, the old owner is told to wait, not that it lost the run. A claimer
  *    that vanishes before that is gone like any other (rule 3), and the next one claims above it.
  * 7. Every process that was stopped is continued or killed: it stays stopped only while one of its runs waits for rule 2.
@@ -159,6 +160,8 @@ export const RunBeatResponse = z.object({
   sentAt: z.number().optional(),
   /** Of a pod: it knows nobody but the sender, so it never takes a run because the sender is silent. */
   alone: z.boolean().optional(),
+  /** Of a pod: the Hub answers it. */
+  hub: z.boolean().optional(),
 });
 export type RunBeatResponse = z.infer<typeof RunBeatResponse>;
 

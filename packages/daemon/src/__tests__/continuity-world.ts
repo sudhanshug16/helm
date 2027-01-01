@@ -60,6 +60,8 @@ export class World {
   readonly random: () => number;
   /** Extra time for some answers, by what was asked. */
   delay: (from: string, to: string, what: string) => number = () => 0;
+  /** Who brought each turn to its end, and when. */
+  readonly finished = new Map<string, { pod: Computer; at: number }[]>();
   /** Called whenever all events of a moment are done. */
   watch: () => void = () => undefined;
   private tasks: Task[] = [];
@@ -421,6 +423,8 @@ export class Helmd {
     this.dead = true;
     this.runtime.stop();
     for (const unsub of (this.continuity as unknown as { unsubs: (() => void)[] }).unsubs.splice(0)) unsub();
+    // These are helmd itself.
+    for (const p of [...this.computer.processes]) if (p.name === "step") p.kill();
   }
 }
 
@@ -513,6 +517,7 @@ class Runtime {
       if (!this.unsub || !(await this.mine(run))) return;
       this.turns.delete(runId);
       if (isTerminalRunStatus(core.runs.get(runId)!.status)) return;
+      world.finished.set(runId, [...(world.finished.get(runId) ?? []), { pod: computer, at: world.now }]);
       world.note(`${computer.name} finished ${runId.slice(-4)} at epoch ${run.epoch}`);
       core.updateRunStatus(runId, "completed", { epoch: run.epoch, summary: `done by ${computer.name}` });
     };

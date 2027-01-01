@@ -8,7 +8,7 @@ import { World, type Computer, type Hub, type WorldOptions } from "./continuity-
 /**
  * The rules at the top of `run-continuity.ts`, played with several computers, a Hub and a broken network in a time of
  * their own. A failure names its seed: `SIM_SEED=7 bun test continuity-rules` plays that one alone and prints what
- * happened, `SIM_SEEDS=500` plays more of them.
+ * happened, `SIM_SEEDS=500` plays more of them, `SIM_SEEDS=501-900` others.
  */
 
 const SECOND = 1_000;
@@ -30,9 +30,13 @@ afterEach(() => {
   world = undefined;
 });
 
-/** Runs whose owner said that it leaves while it had them: only these may be worked on twice, in parts of the network that are apart. */
-function checkWork(w: World): { left: Set<string> } {
+/**
+ * `left`: runs whose owner said that it leaves while it had them: only these may be worked on twice, in parts of the
+ * network that are apart. `untold`: runs that ended where nobody could hear it.
+ */
+function checkWork(w: World): { left: Set<string>; untold: Set<string> } {
   const left = new Set<string>();
+  const untold = new Set<string>();
   const runs = () => new Set(w.pods.flatMap((p) => p.core.listActiveRuns().map((r) => r.id as string)));
   const together = new Map<string, number>();
   const reach = (from: Computer): Set<string> => {
@@ -52,6 +56,7 @@ function checkWork(w: World): { left: Set<string> } {
   w.watch = () => {
     // Also what comes in between the word and the sleep.
     for (const pod of w.pods) if (pod.helmd?.leaves) for (const run of pod.core.listActiveRuns()) if (run.podId === pod.id) left.add(run.id);
+    for (const [runId, ends] of w.finished) if (ends.some((end) => w.now - end.at < 20 * SECOND && reach(end.pod).size < 2)) untold.add(runId);
     for (const a of w.pods) {
       const near = reach(a);
       for (const b of w.pods) if (a.index < b.index) {
@@ -69,7 +74,7 @@ function checkWork(w: World): { left: Set<string> } {
       throw new Error(`${a!.name} and ${b!.name} both work on ${runId.slice(-4)}${left.has(runId) ? ", although they reach each other" : ""}`);
     }
   };
-  return { left };
+  return { left, untold };
 }
 
 /** The lid is open again; `warned`: the app says so a moment later. */
@@ -138,7 +143,7 @@ function trouble(w: World, left: Set<string>): void {
 async function playSeed(seed: number, name: string, options: WorldOptions): Promise<void> {
   const w = world = new World(seed, options);
   try {
-    const { left } = checkWork(w);
+    const { left, untold } = checkWork(w);
     await w.play(20 * SECOND);
     for (let i = 0; i < 6; i++) {
       for (const pod of w.pods) if (pod.helmd && !pod.asleep && w.random() < 0.5) w.note(`${pod.name} gets ${pod.say().slice(-4)}`);
@@ -154,6 +159,7 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
     const over = () => w.pods.every((p) => p.helmd && p.core.listActiveRuns().length === 0 && JSON.stringify(rows(p)) === JSON.stringify(rows(w.pods[0]!)));
     await w.play(12 * MINUTE, over);
     if (!over()) throw new Error(`not every turn ended the same everywhere:\n${w.pods.map((p) => `${p.name} ${p.id.slice(-4)} held ${p.helmd?.continuity.heldEvent().runIds.map((id) => id.slice(-4))} ${JSON.stringify(rows(p).filter((r) => !isTerminalRunStatus(r[1] as never)).map((r) => [String(r[0]).slice(-4), r[1], String(r[2]).slice(-4), r[3]]))}`).join("\n")}`);
+    for (const [runId, ends] of w.finished) if (ends.length > 1 && !left.has(runId) && !untold.has(runId)) throw new Error(`${runId.slice(-4)} was finished ${ends.length} times`);
     await w.play(30 * SECOND);
     const stuck = w.pods.flatMap((p) => p.processes.filter((x) => x.frozen).map((x) => `${p.name}'s ${x.name}`));
     if (one !== undefined) console.log(w.trail.join("\n"));
@@ -170,10 +176,11 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
 const one = process.env.SIM_SEED;
 
 describe("whatever breaks, one computer works on a turn and every turn ends", () => {
-  const count = Number(process.env.SIM_SEEDS ?? 8);
+  const [last, first = 1] = (process.env.SIM_SEEDS ?? "8").split("-").map(Number).reverse() as [number, number?];
+  const count = last - first + 1;
   for (const [name, options] of Object.entries(PLACES)) {
     test(name, async () => {
-      for (const seed of one ? [Number(one)] : Array.from({ length: count }, (_, i) => i + 1)) await playSeed(seed, name, options);
+      for (const seed of one ? [Number(one)] : Array.from({ length: count }, (_, i) => first + i)) await playSeed(seed, name, options);
     }, Math.max(60_000, count * 5_000));
   }
 });
@@ -292,6 +299,48 @@ describe("who goes on, and who does not", () => {
       await w.play(MINUTE);
       expect([at(B, runId), held(A)]).toEqual(["A1 running", 0]);
     }
+  });
+
+  test("whoever cannot ask the Hub leaves the turn to those who can; when nobody can, they go on without it", async () => {
+    // A, B and C reach each other, D only the Hub.
+    const places = { pods: 4, linked: (a: number, b: number) => a !== b && a < 3 && b < 3 };
+    for (const down of [false, true]) {
+      const { w, A, B, C } = stage(places);
+      const D = w.pods[3]!;
+      const runId = await begin(w, A);
+      // C is the first in line, and cut off from the Hub.
+      for (const pod of w.pods) (pod.helmd!.continuity as unknown as { rank: () => number }).rank = () => (pod === C || pod === D ? 0 : 1);
+      w.cut(C.id, "hub");
+      await w.play(20 * SECOND);
+      if (down) w.hub!.asleep = true;
+      void A.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      A.sleep();
+      await w.play(40 * SECOND);
+      expect(w.workers(runId)).toEqual([down ? C : D]);
+      w.heal();
+      await w.play(6 * MINUTE);
+      expect(w.pods.map((p) => at(p, runId))).toEqual(Array(4).fill(`${down ? "C" : "D"}2 completed`));
+      expect(B.core.listRuns({}).items).toHaveLength(1);
+    }
+  });
+
+  test("turns of one harness process that all went on elsewhere are stopped together, and none starts again", async () => {
+    const { w, A, B, C } = stage({ linked: pair, harness: () => "shared", work: { steps: 4, stepMs: 5 * SECOND } });
+    await w.play(15 * SECOND);
+    const runs = [A.say(), A.say(), A.say()];
+    await w.play(12 * SECOND);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(2 * MINUTE);
+    openLid(w, A, true);
+    await w.play(MINUTE);
+    for (const runId of runs) {
+      expect(at(B, runId)).toMatch(/^[BC]2 completed$/);
+      expect([at(A, runId), at(C, runId)]).toEqual([at(B, runId), at(B, runId)]);
+    }
+    expect(w.trail.filter((line) => line.includes("A starts"))).toHaveLength(3);
   });
 
   test("a turn that ended right before the lid closed is not done again, although the ops that say so came too late", async () => {

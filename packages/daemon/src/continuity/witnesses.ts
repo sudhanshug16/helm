@@ -66,7 +66,7 @@ interface State {
   busy: boolean;
   failures: number;
   retryAt: number;
-  heard?: { at: number; pods: PodWord[]; listeningMs: number };
+  heard?: Omit<View, "name"> & { at: number };
 }
 
 /** A beat holds at most this many characters of checkpoints; JSON in UTF-8 can take more bytes than characters. */
@@ -77,6 +77,8 @@ interface View {
   name: string;
   pods: PodWord[];
   listeningMs: number;
+  /** The Hub answers it. */
+  hub?: boolean;
 }
 
 /** Talks to every witness, keeps what they said last, and says whether they still let this pod work (rules 2 to 5). */
@@ -84,6 +86,8 @@ export class Witnesses {
   private readonly states = new Map<string, State>();
   /** Only answers to beats sent since then say that a run is still this pod's. */
   private awakeSince: number;
+  /** The last word of each pod that any witness passed on, for one that forgets it. */
+  private readonly words = new Map<string, PodWord & { at: number }>();
   private lastStamp = 0;
   private lists = 0;
 
@@ -122,6 +126,11 @@ export class Witnesses {
   /** The time of a beat or a claim. It only grows, also when the computer's clock is set back. */
   stamp(): number {
     return this.lastStamp = Math.max(this.now, this.lastStamp + 0.001);
+  }
+
+  /** This pod wrote an op with this time, which runs ahead when another computer's clock does: beats come after it. */
+  wrote(at: number): void {
+    this.lastStamp = Math.max(this.lastStamp, at);
   }
 
   /* ---------------------------------- beats ---------------------------------- */
@@ -176,7 +185,8 @@ export class Witnesses {
       state.lists = state.lists.filter((l) => l.n >= list.n);
       state.got = res.got;
       state.alone = !!res.alone;
-      state.heard = { at: this.now, pods: res.pods, listeningMs: res.listeningMs };
+      state.heard = { at: this.now, pods: res.pods, listeningMs: res.listeningMs, hub: !!res.hub };
+      for (const word of res.pods) if (word.sentAt > (this.words.get(word.podId)?.sentAt ?? 0)) this.words.set(word.podId, { ...word, at: this.now });
       if (witness.podId && res.sentAt !== undefined) own.saw(witness.podId, res.sentAt);
       answer.lost = res.lost;
       answer.opsCursor = res.opsCursor;
@@ -280,7 +290,7 @@ export class Witnesses {
   private views(since = this.now - this.deps.silentMs): View[] {
     return this.deps.targets().flatMap((w) => {
       const { name, failures, heard } = this.state(w);
-      return !failures && heard && heard.at >= since ? [{ name: name ?? w.id, pods: heard.pods, listeningMs: heard.listeningMs }] : [];
+      return !failures && heard && heard.at >= since ? [{ ...heard, name: name ?? w.id }] : [];
     });
   }
 
@@ -289,16 +299,24 @@ export class Witnesses {
     return { name: podId, pods: own.podList(), listeningMs: own.listeningMs };
   }
 
-  /** Rule 3: nobody works on that pod's runs any more. `since`: by answers that came after it. */
-  gone(podId: string, since?: number): boolean {
+  /**
+   * Rule 3: nobody works on that pod's runs any more. `since`: by answers that came after it. `workedAt`: when, by that
+   * pod's clock, it did something with the run in question: if it had said before that it leaves, it is back.
+   */
+  gone(podId: string, { since, workedAt = 0 }: { since?: number; workedAt?: number } = {}): boolean {
     const { silentMs } = this.deps;
     const others = this.deps.targets().filter((w) => w.podId !== podId);
     const answers = this.views(since).filter((v) => v.name !== podId);
     const own = this.ownView();
     const about = (view: View) => view.pods.find((p) => p.podId === podId);
-    const newest = [own, ...answers].flatMap((view) => about(view) ?? []).reduce<PodWord | undefined>((a, b) => (a && a.sentAt >= b.sentAt ? a : b), undefined);
+    const before = this.words.get(podId);
+    const newest = [own, ...answers].flatMap((view) => about(view) ?? [])
+      .reduce<PodWord | undefined>((a, b) => (a && a.sentAt >= b.sentAt ? a : b), before && { ...before, silentMs: before.silentMs + this.now - before.at });
     if (!newest) return false;
-    if (newest.leaving) {
+    // A witness that was started again since then cannot say that the pod did not come back.
+    if (newest.leaving && workedAt <= newest.sentAt && answers.every((view) => about(view) || view.listeningMs >= newest.silentMs)) {
+      // Somebody could get a yes at the Hub, which this pod cannot ask: then leave it to those who can.
+      if (!answers.some((v) => v.name === HUB) && answers.some((v) => v.hub)) return false;
       const heardItself = about(own);
       return !others.length || answers.length > 0 || (!!heardItself?.leaving && heardItself.silentMs < silentMs);
     }
@@ -310,7 +328,7 @@ export class Witnesses {
       return word ? word.silentMs >= silentMs : !needed.has(view.name) || view.listeningMs >= silentMs;
     };
     const views = [own, ...answers];
-    return views.every(silent) && [...needed].every((name) => views.some((v) => v.name === name));
+    return newest.silentMs >= silentMs && views.every(silent) && [...needed].every((name) => views.some((v) => v.name === name));
   }
 
   /** Pods some witness heard a moment ago, with this one. */
@@ -326,6 +344,11 @@ export class Witnesses {
       if (!known || p.sentAt > known.sentAt || (p.sentAt === known.sentAt && p.silentMs < known.silentMs)) newest.set(p.podId, p);
     }
     return new Set([podId, ...[...newest.values()].filter((p) => !p.leaving && p.silentMs < silentMs).map((p) => p.podId)]);
+  }
+
+  /** The Hub answered the last time it was asked. */
+  get reachesHub(): boolean {
+    return this.views().some((v) => v.name === HUB);
   }
 
   /** The Hub is set up, and its last answer is from before `since`. */
