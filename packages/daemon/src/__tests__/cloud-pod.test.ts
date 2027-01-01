@@ -76,6 +76,13 @@ test("the images and the deploy command have every folder they are built from", 
   }
 });
 
+test("whoever follows the build commands gets a helmd that knows its version", () => {
+  for (const file of ["provision-aws.sh", "README.md", "docker-compose.yml", "smoke.ts", "Dockerfile.pod"]) {
+    const builds = read(`deploy/cloud-pods/${file}`).match(/docker build .*Dockerfile\.pod/g)!;
+    expect([file, builds.length > 0, builds.filter((command) => !command.includes("--build-arg HELM_BUILD_VERSION="))]).toEqual([file, true, []]);
+  }
+});
+
 test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
   const home = tempDir();
   mkdirSync(join(home, ".claude"));
