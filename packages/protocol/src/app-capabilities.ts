@@ -142,6 +142,11 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
     });
   }
 
+  const connLabel = (slotRaw: string): string => {
+    const slot = slotRaw.trim();
+    return connections.get(slot)?.name || slot;
+  };
+
   for (const [qid, q] of Object.entries(doc.queries)) {
     if (q.kind === "script") {
       reads.add(`Runs script "${q.automationId}"`);
@@ -152,11 +157,11 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
       });
     } else if (q.kind === "tool") {
       ensureSlot(q.connection);
-      reads.add(`Reads ${q.connection}.${q.tool}`);
+      reads.add(`Reads ${q.tool.replace(/_/g, " ")} from ${connLabel(q.connection)}`);
       readKeys.add(`${q.connection}:${q.tool}`);
     } else {
       ensureSlot(q.connection);
-      reads.add(`Reads ${q.resource} from ${q.connection}`);
+      reads.add(`Reads ${q.resource} from ${connLabel(q.connection)}`);
       readKeys.add(`${q.connection}:${q.resource}`);
     }
   }
@@ -173,7 +178,8 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
     const tool = toolRaw.trim();
     ensureSlot(connection);
     writeConnections.add(connection);
-    writes.add(`Can run ${connection}.${tool}`);
+    const displayLabel = label.trim() || tool.replace(/_/g, " ");
+    writes.add(`${displayLabel} via ${connLabel(connection)}`);
     writeKeys.add(`${connection}:${tool}`);
     writeActions.set(key, {
       key,
@@ -230,7 +236,7 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
       for (const field of comp.fields ?? []) {
         if (field.lookup) {
           ensureSlot(field.lookup.connection);
-          reads.add(`Reads ${field.lookup.resource} from ${field.lookup.connection}`);
+          reads.add(`Reads ${field.lookup.resource} from ${connLabel(field.lookup.connection)}`);
           readKeys.add(`${field.lookup.connection}:${field.lookup.resource}`);
         }
       }
@@ -245,11 +251,11 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
       );
     } else if (comp.type === "recordHistory") {
       ensureSlot(comp.connection);
-      reads.add(`Reads history of ${comp.resource} from ${comp.connection}`);
+      reads.add(`Reads history of ${comp.resource} from ${connLabel(comp.connection)}`);
       readKeys.add(`${comp.connection}:record_versions`);
     } else if (comp.type === "recordComments") {
       ensureSlot(comp.connection);
-      reads.add(`Reads comments on ${comp.resource} from ${comp.connection}`);
+      reads.add(`Reads comments on ${comp.resource} from ${connLabel(comp.connection)}`);
       readKeys.add(`${comp.connection}:record_comments`);
       // `allowAdd` defaults to enabled (`allowAdd !== false`) across desktop, mobile, and daemon.
       if (comp.allowAdd !== false) {

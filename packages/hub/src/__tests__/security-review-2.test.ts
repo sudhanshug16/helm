@@ -239,7 +239,7 @@ describe("Hub audience, setup bookkeeping, and capability rules", () => {
   test("if Hub setup bookkeeping fails during an app share, the whole request fails and rolls back app git and SQLite", async () => {
     const hub = makeHub();
     const editor = await createUser(hub, "ed-tx@company.test", { name: "Ed Tx", role: "editor" });
-    const editorRecord = hub.ctx.store.getUser(editor.user.id)!;
+    const editorRecord = hub.ctx.store.getUser(editor.userId)!;
 
     await expect(
       shareAppLocked(hub.ctx, {
