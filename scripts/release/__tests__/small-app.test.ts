@@ -27,6 +27,12 @@ test("its file has one name everywhere, which is never the Electron app's", () =
   expect(text("apps/desktop/electron-builder.yml")).not.toContain("HelmSmallApp");
 });
 
+test("a release has it only after its own tests passed", () => {
+  const yaml = text(".github/workflows/release.yml"), job = yaml.slice(yaml.indexOf("  small-mac-app:"), yaml.indexOf("  release-android:"));
+  expect(job).toContain("blood test\n");
+  expect(job.indexOf("blood test\n")).toBeLessThan(job.indexOf("apps/mac/scripts/build.sh"));
+});
+
 test("the compiler is the version that the app names, with a checksum for it", () => {
   const version = /toolchain: "([\d.]+)"/.exec(text("apps/mac/package.blood"))![1]!;
   expect(text("apps/mac/blood.sha256")).toMatch(new RegExp(`^[0-9a-f]{64}  blood-${version.replaceAll(".", "\\.")}-macos-arm64\\.tar\\.gz\n$`));

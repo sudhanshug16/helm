@@ -2,7 +2,7 @@ name: Small Mac app
 
 # The Mac app without Electron (apps/mac). Not a part of CI: Release waits for all of CI, and GitHub can take long to find an
 # Apple silicon runner, the only kind the language it is written in has a compiler for. A failure here is red on the commit
-# and holds nothing up; release.yml builds the app again and signs it.
+# and holds nothing up; release.yml tests and builds the app again and signs it.
 on:
   push:
     branches: [master]

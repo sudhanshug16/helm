@@ -535,7 +535,13 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
 
-      # Its tests ran in mac-app.yml.
+      # CI doesn't run its tests and Release doesn't wait for mac-app.yml, so nothing else keeps a broken one back.
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          blood test
+
       - name: Compile helmd and build its pages
         env:
           VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}

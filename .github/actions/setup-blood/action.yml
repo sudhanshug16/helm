@@ -1,5 +1,5 @@
 name: Set up Blood
-description: The compiler of the small Mac app, in the one version that apps/mac/package.blood names. Apple silicon only.
+description: The compiler of the small Mac app, in the one version that apps/mac/package.blood names, and the packages it uses. Apple silicon only.
 runs:
   using: composite
   steps:
@@ -13,3 +13,20 @@ runs:
       run: |
         set -euo pipefail
         apps/mac/scripts/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+    # Blood clones its packages from GitHub, gives up after two minutes and doesn't try again. It checks each against
+    # package.lock, also those that come from here.
+    - uses: actions/cache@v6
+      with:
+        path: ~/.cache/blood/v1/pkgs
+        key: blood-packages-${{ runner.os }}-${{ hashFiles('apps/mac/package.lock') }}
+
+    - shell: bash
+      working-directory: apps/mac
+      run: |
+        for attempt in 1 2 3; do
+          if blood pkg fetch; then exit 0; fi
+          echo "::warning::Fetching Blood's packages failed (attempt $attempt of 3)."
+          sleep 5
+        done
+        exit 1
