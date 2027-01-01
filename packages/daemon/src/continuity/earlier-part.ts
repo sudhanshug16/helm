@@ -1,5 +1,5 @@
 import type { HelmCore, PromptMessage } from "@helm/core";
-import { CHECKPOINT_VALUE_CHARS, newId, NOBODY, toolInputLine, type AgentRun, type MessageId, type PodId, type RunCheckpoint, type ThreadMessage, type ToolCall, type UnsentFile } from "@helm/protocol";
+import { CHECKPOINT_VALUE_CHARS, newId, NOBODY, toolInputLine, trimOrderedText, type AgentRun, type MessageId, type MessageOrder, type MessageOrderEntry, type PodId, type RunCheckpoint, type ThreadMessage, type ToolCall, type UnsentFile } from "@helm/protocol";
 import { postAgentMessage } from "../agents/messages";
 import { WAIT_TOOL } from "./wait-tool";
 
@@ -21,23 +21,51 @@ export function postEarlierPart(core: HelmCore, run: AgentRun, checkpoint: RunCh
   const role = core.getRole(run.agentId);
   if (!checkpoint?.steps.length || !role) return;
   const texts = new Map<MessageId, string>();
+  const orders = new Map<MessageId, MessageOrderEntry[]>();
   const calls: { messageId: MessageId; call: ToolCall }[] = [];
   const stored = new Set(storedParts(core, run).flatMap((m) => m.toolCalls.map((c) => c.id)));
   for (const step of checkpoint.steps) {
-    if (step.kind === "tool" && !stored.has(step.call.id)) calls.push({ messageId: step.messageId, call: step.call });
+    let entries = orders.get(step.messageId);
+    if (!entries) orders.set(step.messageId, entries = []);
+    if (step.kind === "tool") {
+      if (!stored.has(step.call.id)) {
+        calls.push({ messageId: step.messageId, call: step.call });
+        entries.push({ tool: step.call.id });
+      }
+    } else if (step.text.length > 0) {
+      entries.push({ text: step.text.length });
+    }
     texts.set(step.messageId, (texts.get(step.messageId) ?? "") + (step.kind === "text" ? step.text : ""));
   }
-  const post = (id: MessageId, content: string, toolCalls: ToolCall[]) => void postAgentMessage(core, run.threadId, id, {
-    content, toolCalls, authorId: role.id, authorName: role.name, runId: run.id, podId: checkpoint.podId,
+  const post = (id: MessageId, content: string, toolCalls: ToolCall[], order?: MessageOrder) => void postAgentMessage(core, run.threadId, id, {
+    content,
+    toolCalls,
+    ...(toolCalls.length && order?.length ? { order } : {}),
+    authorId: role.id,
+    authorName: role.name,
+    runId: run.id,
+    podId: checkpoint.podId,
   });
   let waiting: ToolCall[] = [];
-  for (const [messageId, text] of texts) {
-    waiting.push(...settle(calls.filter((c) => c.messageId === messageId).map((c) => c.call)));
-    if (core.threads.getMessage(messageId) || !text.trim()) continue;
-    post(messageId, text.trim(), waiting);
+  for (const [messageId, rawText] of texts) {
+    const carried = waiting;
+    const own = settle(calls.filter((c) => c.messageId === messageId).map((c) => c.call));
+    const combinedCalls = [...carried, ...own];
+    if (core.threads.getMessage(messageId) || !rawText.trim()) {
+      waiting = combinedCalls;
+      continue;
+    }
+    const rawEntries: MessageOrderEntry[] = [
+      ...carried.map((c): MessageOrderEntry => ({ tool: c.id })),
+      ...(orders.get(messageId) ?? []),
+    ];
+    const { content, order } = trimOrderedText(rawText, rawEntries);
+    post(messageId, content, combinedCalls, order);
     waiting = [];
   }
-  if (waiting.length) post(newId("message") as MessageId, "", waiting);
+  if (waiting.length) {
+    post(newId("message") as MessageId, "", waiting, waiting.map((c) => ({ tool: c.id })));
+  }
 }
 
 /** Characters of tool results in the note below; the newest calls get them. */

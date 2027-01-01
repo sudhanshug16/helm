@@ -91,7 +91,7 @@ describe("collaborative request → post → ship → auto-archive; habits steer
     await stream.waitEvent("thread.updated", (e) => e.thread.id === side.id && e.thread.status === "archived");
     expect(t.daemon.core.listTaskMessages(task.id).some((m) => m.content === "Fix shipped; customer notified in #support.")).toBe(true);
     const final = t.daemon.core.threads.transcript(done.threadId).at(-1)!;
-    expect(final.content).toBe("Done — the customer has been updated.");
+    expect(final.content).toBe("Let me let the customer know.\n\nDone — the customer has been updated.");
     expect(final.toolCalls.map((c) => [c.tool, c.status])).toEqual([
       ["slack_post_message", "succeeded"],
       ["helm_task_move", "succeeded"],

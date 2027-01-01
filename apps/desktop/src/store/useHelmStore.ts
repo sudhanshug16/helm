@@ -804,6 +804,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         messages: withCachedMessages(state.messages, threadId, upsert(state.messages[threadId] ?? [], event.message), state.threadId),
       };
     }
+    case "message.ui":
+      return {};
     case "message.delta": {
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
       const { cut, ...current } = state.streaming[event.messageId] ?? emptyStream(event.threadId, event.runId);

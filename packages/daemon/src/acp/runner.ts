@@ -8,13 +8,14 @@ import {
   type AgentRun,
   type Attachment,
   type MessageId,
+  type MessageOrder,
   type Thread,
   type ToolCall,
   type ToolCallStatus,
 } from "@helm/protocol";
 import { mkdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel, type ReplyPart } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, OrderTracker, publishToolCall, statusAfterCancel, type ReplyPart } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
@@ -93,6 +94,7 @@ export interface AcpTurnResult {
   text: string;
   messageId: MessageId;
   toolCalls: ToolCall[];
+  order?: MessageOrder;
   stopReason: AcpStopReason;
 }
 
@@ -144,6 +146,7 @@ interface Turn {
   /** A new one each time the reply is cut for a message that came in. */
   messageId: MessageId;
   text: string;
+  order: OrderTracker;
   toolCalls: Map<string, ToolCall>;
   toolMeta: Map<string, ToolMeta>;
   cancelled: boolean;
@@ -399,9 +402,10 @@ export class AcpRunner {
       taken = next.then(() => true);
     } else return undefined;
     turn.steered.add(message.id);
-    const text = turn.text.trim();
+    const raw = turn.text;
     turn.text = "";
-    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
+    turn.hadToolSinceText = false;
+    cutReply(turn, raw, message.storeBefore, (id) => this.publishToolCall(turn, id));
     return taken.catch((e) => {
       this.opts.logger.info("acp agent rejected a message for its running turn", { area: "steer", runId, error: errorMessage(e) });
       return false;
@@ -492,6 +496,7 @@ export class AcpRunner {
       requester: input.requester,
       messageId,
       text: "",
+      order: new OrderTracker(),
       toolCalls: new Map(),
       toolMeta: new Map(),
       cancelled: false,
@@ -514,8 +519,10 @@ export class AcpRunner {
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       session.interrupted = true;
-      if (turn.text.trim() || turn.toolCalls.size || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
-      return { text: turn.text.trim(), messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+      const toolCalls = finalizeCancelledToolCalls([...turn.toolCalls.values()]);
+      const { content, order } = turn.order.finalize(turn.text, toolCalls.map((c) => c.id));
+      if (content || toolCalls.length || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
+      return { text: content, messageId: turn.messageId, toolCalls, ...(toolCalls.length && order.length ? { order } : {}), stopReason: "cancelled" };
     };
     try {
       let res = await acp.prompt(conn.proc, session.sessionId, prompt);
@@ -538,7 +545,9 @@ export class AcpRunner {
         });
       }
       const stopReason: AcpStopReason = res?.stopReason ?? "end_turn";
-      return { text: turn.text.trim(), messageId: turn.messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
+      const toolCalls = [...turn.toolCalls.values()];
+      const { content, order } = turn.order.finalize(turn.text, toolCalls.map((c) => c.id));
+      return { text: content, messageId: turn.messageId, toolCalls, ...(toolCalls.length && order.length ? { order } : {}), stopReason };
     } catch (e) {
       if (turn.cancelled) return partial();
       session.interrupted = true;
@@ -825,8 +834,9 @@ export class AcpRunner {
         let out = text;
         if (turn.hadToolSinceText && turn.text && !turn.text.endsWith("\n") && !text.startsWith("\n")) out = `\n\n${text}`;
         turn.hadToolSinceText = false;
+        const { offset, partIndex } = turn.order.addText(out);
         turn.text += out;
-        this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: out });
+        this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: out, offset, partIndex });
         return;
       }
       case "agent_thought_chunk":
@@ -892,7 +902,7 @@ export class AcpRunner {
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
   private publishToolCall(turn: Turn, id: string): void {
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id), turn.order?.placeOf(id));
   }
 
   private telemetry(turn: Turn, summary: string, important = false): void {

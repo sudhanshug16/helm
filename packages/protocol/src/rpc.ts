@@ -72,6 +72,7 @@ import {
   HubCatalogueAppSchema,
   HubUserRoleSchema,
 } from "./apps-rpc";
+import { ChatUi } from "./chat-ui";
 import { ConflictSchema, SetupItemKindSchema } from "./merge";
 import {
   StudioAppSummarySchema,
@@ -98,6 +99,7 @@ import { SecretRequestCreatedEvent, SecretRequestResolvedEvent, UpdateClientComm
 import { Attachment, RunWork, Timestamp, ToolCall } from "./common";
 import {
   AgentId,
+  ChatUiId,
   ConnectorId,
   HubWebhookId,
   MatterEdgeId,
@@ -118,6 +120,7 @@ import {
   AgentRoleUpsertInput,
   AgentRun,
   AgentRunStatus,
+  MessageOrder,
   RunOn,
   Thread,
   ThreadBulkAction,
@@ -1164,6 +1167,16 @@ export const DaemonSystemMethods = {
     z.object({ ok: z.literal(true), state: z.enum(["live", "rejected"]) }),
     "Approve or decline a waiting company app release on Helm Hub.",
   ),
+  "chats.uis": method(
+    z.object({
+      threadId: ThreadId.optional(),
+      ids: z.array(ChatUiId).max(500).optional(),
+      /** Resolve >64 KB payloads from the attachment store (default true). */
+      includePayloads: z.boolean().default(true),
+    }).refine((p) => Boolean(p.threadId || p.ids?.length), { message: "Provide threadId or ids." }),
+    z.object({ items: z.array(ChatUi) }),
+    "Fetch immutable inline UI snapshots for a chat or by UI id (resolving >64 KB payloads from the attachment store).",
+  ),
   "activity.record": method(
     ActivityRecordInput,
     z.object({ ok: z.literal(true), recorded: z.number().int().nonnegative() }),
@@ -1626,6 +1639,10 @@ export const LiveMessage = z.object({
   text: z.string(),
   /** In the order they started. `at`: how much of `text` came before the call. Large values may be `omitted`. */
   tools: z.array(z.object({ at: z.number().int().nonnegative(), call: ToolCall })),
+  /** Canonical interleaved order matching `ThreadMessage.order` (derived from `text` and `tools` when omitted). */
+  order: MessageOrder.optional(),
+  /** Inline UIs created during this live reply. */
+  uis: z.array(ChatUi).optional(),
 });
 export type LiveMessage = z.infer<typeof LiveMessage>;
 
@@ -1641,6 +1658,8 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thread.created"), thread: Thread }),
   z.object({ type: z.literal("thread.updated"), thread: Thread }),
   z.object({ type: z.literal("message.created"), message: ThreadMessage }),
+  /** An inline UI snapshot was created for a chat (from `helm_show` or an MCP App result). */
+  z.object({ type: z.literal("message.ui"), ui: ChatUi }),
   /** Incremental assistant text while a run streams; finalized by `message.created`. */
   z.object({
     type: z.literal("message.delta"),
@@ -1648,6 +1667,10 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     runId: RunId,
     messageId: MessageId,
     delta: z.string(),
+    /** UTF-16 character offset in this message's streamed text where `delta` starts. */
+    offset: z.number().int().nonnegative().optional(),
+    /** Index in the message's `order` array where this text belongs. */
+    partIndex: z.number().int().nonnegative().optional(),
   }),
   /**
    * Live tool call state while a run streams (created, input updated,
@@ -1660,6 +1683,10 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     runId: RunId,
     messageId: MessageId,
     toolCall: ToolCall,
+    /** UTF-16 characters of this message's text emitted before this tool call started. */
+    at: z.number().int().nonnegative().optional(),
+    /** Index in the message's `order` array where this tool call sits. */
+    partIndex: z.number().int().nonnegative().optional(),
   }),
   /**
    * Every reply this pod is streaming right now, sent to one subscriber when it subscribes: after the replayed events and

@@ -9,6 +9,7 @@ import {
   type AgentId,
   type AuthorType,
   MessageId,
+  type MessageOrder,
   type PodId,
   type ProjectId,
   type RunId,
@@ -60,6 +61,7 @@ interface ThreadMessageRow {
   content: string;
   attachments_json: string;
   tool_calls_json: string;
+  order_json?: string | null;
   run_id: string | null;
   pod_id?: string | null;
   copied_from_message_id: string | null;
@@ -77,6 +79,7 @@ export interface TaskMessageRow {
   content: string;
   attachments_json: string;
   tool_calls_json: string;
+  order_json?: string | null;
   run_id: string | null;
   pod_id?: string | null;
   source_ref: string | null;
@@ -114,6 +117,7 @@ const messageFromRow = (r: Omit<ThreadMessageRow, "copied_from_message_id">): Th
     content: r.content,
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
     toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
+    order: r.order_json ? parseJson<MessageOrder | undefined>(r.order_json, undefined) : undefined,
     runId: opt(r.run_id) as RunId | undefined,
     podId: opt(r.pod_id ?? null) as PodId | undefined,
     createdAt: r.created_at,
@@ -130,6 +134,7 @@ export const taskMessageFromRow = (r: TaskMessageRow): TaskThreadMessage =>
     content: r.content,
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
     toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
+    order: r.order_json ? parseJson<MessageOrder | undefined>(r.order_json, undefined) : undefined,
     podId: opt(r.pod_id ?? null) as PodId | undefined,
     createdAt: r.created_at,
   });
@@ -183,6 +188,8 @@ export interface PostMessageInput {
   authorName?: string;
   attachments?: Attachment[];
   toolCalls?: ToolCall[];
+  /** Interleaved order of `content` slices and `toolCalls` ids. Omit when absent. */
+  order?: MessageOrder;
   runId?: string;
   createdAt?: string;
   /** The pod whose work this is, when another one writes it down: the pod that went on with a run stores what the first one did. */
@@ -530,6 +537,7 @@ export class ThreadRepository {
         content: m.content,
         attachments_json: toJson(m.attachments),
         tool_calls_json: toJson(m.toolCalls),
+        ...(m.order?.length ? { order_json: toJson(m.order) } : {}),
         run_id: m.runId ?? null,
         copied_from_message_id: m.id,
         created_at: m.createdAt,
@@ -619,6 +627,7 @@ export class ThreadRepository {
         content: input.content,
         attachments_json: toJson(parsedAttachments),
         tool_calls_json: toJson(input.toolCalls ?? []),
+        ...(input.order?.length ? { order_json: toJson(input.order) } : {}),
         run_id: input.runId ?? null,
         pod_id: input.podId,
         copied_from_message_id: null,
@@ -649,6 +658,7 @@ export class ThreadRepository {
         content: input.content,
         attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
+        ...(input.order?.length ? { order_json: toJson(input.order) } : {}),
         run_id: input.runId ?? null,
         pod_id: input.podId,
         created_at: this.placeBefore("task_messages", id, input.before) ?? at,

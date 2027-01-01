@@ -1,5 +1,6 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerAutomationAndHubTools } from "./agents/automation-tools";
+import { registerChatUiTools } from "./agents/chat-ui-tools";
 import { registerTriggerTools } from "./agents/trigger-tools";
 import { registerWaitTool } from "./continuity/wait-tool";
 import { mcpServerInventory } from "./agents/mcp-access";
@@ -750,6 +751,12 @@ export class HelmDaemon {
       hub: this.hubClient,
       mcpClients: this.mcpClients,
       mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
+    });
+    registerChatUiTools(this.tools, {
+      core: this.core,
+      attachments: this.attachments,
+      studio: this.studio,
+      mcpClients: this.mcpClients,
     });
     const computers = new Computers({
       core: this.core,

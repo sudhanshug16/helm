@@ -33,6 +33,7 @@ export const ID_PREFIXES = {
   threadLink: "lnk",
   hubWebhook: "whs",
   trigger: "trg",
+  chatUi: "ui",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -156,6 +157,7 @@ export const MatterEdgeId = idSchema("medg");
 export const ThreadLinkId = idSchema("lnk");
 export const HubWebhookId = idSchema("whs");
 export const TriggerId = idSchema("trg");
+export const ChatUiId = idSchema("ui");
 
 export type TaskId = z.infer<typeof TaskId>;
 export type ThreadId = z.infer<typeof ThreadId>;
@@ -177,6 +179,7 @@ export type MatterEdgeId = z.infer<typeof MatterEdgeId>;
 export type ThreadLinkId = z.infer<typeof ThreadLinkId>;
 export type HubWebhookId = z.infer<typeof HubWebhookId>;
 export type TriggerId = z.infer<typeof TriggerId>;
+export type ChatUiId = z.infer<typeof ChatUiId>;
 
 /** Holds a turn that no computer has yet, at epoch 1. Never a computer: not in lists, not online, never the target of a move. */
 export const NOBODY = "pod_00000000000000000000000000" as PodId;

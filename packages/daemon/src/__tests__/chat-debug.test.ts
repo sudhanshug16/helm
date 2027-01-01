@@ -98,7 +98,7 @@ describe("chat debug: Agent threads", () => {
     const done = await t.rpc<ChatDebugInspectResult>("debug.inspectChat", { ref: threadId });
     expect(done.snapshot.activeRun).toBeUndefined();
     expect(done.snapshot.runs.at(-1)).toMatchObject({ id: runId, status: "completed" });
-    const final = done.snapshot.messages.find((m) => m.content === "All done.");
+    const final = done.snapshot.messages.find((m) => m.authorType === "agent" && m.content.includes("All done."));
     expect(final?.toolCalls[0]).toMatchObject({ id: "toolu_hang", status: "succeeded", output: { rows: 3 } });
     expect(final?.toolCalls[0]?.durationMs).toBeGreaterThanOrEqual(0);
     expect(done.markdown).toContain(`Idle. Last run \`${runId}\` completed`);

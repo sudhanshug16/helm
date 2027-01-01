@@ -1,14 +1,25 @@
 import type { PromptMessage } from "@helm/core";
-import { toolInputLine, type AgentRole, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { matchMessageUis, plainText, toolInputLine, type AgentRole, type ChatUi, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { hasPromptContent, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 
-/** What the prompt helpers need from core: which thread and pod a run belongs to, thread lineage, and stored tool calls. */
+/** What the prompt helpers need from core: which thread and pod a run belongs to, thread lineage, stored tool calls, and inline UIs. */
 export interface PromptCore {
   podId: string;
   podName(id: string): string | undefined;
   runs: { get(id: string): { threadId: string; podId?: string } | undefined };
   threads: { getMessage(id: string): { toolCalls: ToolCall[] } | undefined };
+  chatUis?: { listByThread(threadId: string): ChatUi[] };
   getThread?(id: string): (Pick<Thread, "id" | "parentThreadId" | "branchFromMessageId"> & { createdAt?: string }) | undefined;
+}
+
+/** What a model reads of any inline UIs (`helm_show` / MCP apps) attached to a past agent message: each UI's title and fallback. */
+export function messageUiFallbackText(core: PromptCore, m: PromptMessage, threadUis: readonly ChatUi[]): string {
+  if (!threadUis.length || m.authorType !== "agent") return "";
+  const toolCalls = core.threads.getMessage(m.id)?.toolCalls ?? [];
+  if (!toolCalls.length) return "";
+  const matched = matchMessageUis({ id: m.id, runId: m.runId, toolCalls }, threadUis);
+  if (!matched.length) return "";
+  return plainText(matched.map((ui) => ({ kind: "ui" as const, ui })), { mode: "model" });
 }
 
 /** Who a history message came from, relative to the agent running this thread. */
@@ -165,6 +176,14 @@ export function promptTurn(
     tools.set(m.id, remoteToolLines(calls, left));
     left = Math.max(0, left - calls.length);
   }
+  const threadUis = core.chatUis?.listByThread(input.thread.id) ?? [];
+  const uiText = new Map<string, string>();
+  if (threadUis.length) {
+    for (const m of pending) {
+      const rendered = messageUiFallbackText(core, m, threadUis);
+      if (rendered) uiText.set(m.id, rendered);
+    }
+  }
   const fmt = (m: PromptMessage): string => {
     const o = origin(m);
     let tag: string = m.authorType;
@@ -175,11 +194,11 @@ export function promptTurn(
       const from = sourceThread(m);
       tag = `${m.authorType}, from another thread${from && from !== input.thread.id ? ` ${from}` : ""}`;
     }
-    const body = [withAttachments(m, resolveAttachment), tools.get(m.id)].filter(Boolean).join("\n");
+    const body = [withAttachments(m, resolveAttachment), uiText.get(m.id), tools.get(m.id)].filter(Boolean).join("\n");
     return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${body}`;
   };
-  // A reply stopped on another pod can hold only tool calls.
-  const msgs = pending.filter((m) => hasPromptContent(m) || tools.has(m.id));
+  // A reply stopped on another pod can hold only tool calls, or an agent reply can hold an inline UI.
+  const msgs = pending.filter((m) => hasPromptContent(m) || uiText.has(m.id) || tools.has(m.id));
   const lines: string[] = [];
   if (!fresh && cursor.interrupted) {
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");

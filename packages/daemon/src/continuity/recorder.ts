@@ -4,10 +4,12 @@ import {
   previewToolCall,
   toolInputLine,
   type HelmStreamEvent,
+  type MessageId,
   type RunCheckpoint,
   type RunStep,
   type ToolCall,
 } from "@helm/protocol";
+import { OrderTracker } from "../agents/tool-call-stream";
 
 const LEFT_OUT = "[left out: this turn did too much to keep all of it]";
 
@@ -99,13 +101,30 @@ function withoutValues(call: ToolCall): ToolCall {
 export function liveDifference(before: RunCheckpoint | undefined, after: RunCheckpoint): Extract<HelmStreamEvent, { type: "message.delta" | "message.tool_call" }>[] {
   const old = new Map(before?.epoch === after.epoch && before.podId === after.podId ? before.steps.map((s) => [s.id, s]) : []);
   const { threadId, runId } = after;
-  return after.steps.flatMap((step): ReturnType<typeof liveDifference> => {
+  const trackers = new Map<MessageId, OrderTracker>();
+  const trackerFor = (messageId: MessageId): OrderTracker => {
+    let t = trackers.get(messageId);
+    if (!t) trackers.set(messageId, t = new OrderTracker());
+    return t;
+  };
+  const events: Extract<HelmStreamEvent, { type: "message.delta" | "message.tool_call" }>[] = [];
+  for (const step of after.steps) {
+    const tracker = trackerFor(step.messageId);
     const was = old.get(step.id);
     if (step.kind === "tool") {
-      return was?.kind === "tool" && JSON.stringify(was.call) === JSON.stringify(step.call) ? []
-        : [{ type: "message.tool_call", threadId, runId, messageId: step.messageId, toolCall: step.call }];
+      const { at, partIndex } = tracker.addTool(step.call.id);
+      if (!(was?.kind === "tool" && JSON.stringify(was.call) === JSON.stringify(step.call))) {
+        events.push({ type: "message.tool_call", threadId, runId, messageId: step.messageId, toolCall: step.call, at, partIndex });
+      }
+      continue;
     }
-    const delta = step.text.slice(was?.kind === "text" ? was.text.length : 0);
-    return delta ? [{ type: "message.delta", threadId, runId, messageId: step.messageId, delta }] : [];
-  });
+    const prevLen = was?.kind === "text" ? was.text.length : 0;
+    if (prevLen > 0) tracker.addText(step.text.slice(0, prevLen));
+    const delta = step.text.slice(prevLen);
+    if (delta) {
+      const { offset, partIndex } = tracker.addText(delta);
+      events.push({ type: "message.delta", threadId, runId, messageId: step.messageId, delta, offset, partIndex });
+    }
+  }
+  return events;
 }

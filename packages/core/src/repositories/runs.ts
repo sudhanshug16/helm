@@ -319,6 +319,18 @@ export class RunRepository {
     return this.ctx.db.get<{ due_at: string | null }>("SELECT MAX(due_at) AS due_at FROM agent_runs WHERE trigger_id = ?", triggerId)?.due_at ?? undefined;
   }
 
+  /** Multi-miss lines of this trigger with a due time strictly after `dueAt`. */
+  multiMissesAfter(triggerId: string, dueAt: string): { dueAt: string; count: number }[] {
+    const rows = this.ctx.db.all<{ due_at: string; error: string }>(
+      "SELECT due_at, error FROM agent_runs WHERE trigger_id = ? AND status = 'skipped' AND due_at > ? AND error LIKE 'Missed % times %'",
+      triggerId, dueAt,
+    );
+    return rows.flatMap((row) => {
+      const n = Number(/^Missed (\d+) times\b/.exec(row.error)?.[1]);
+      return Number.isFinite(n) && n > 1 ? [{ dueAt: row.due_at, count: n }] : [];
+    });
+  }
+
   /**
    * The run that acts on a message posted earlier, worked out from the times: with `steer`, one that was active when
    * it was posted, else the first one started since (it read the message from the transcript).

@@ -45,7 +45,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { cutReply, finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, OrderTracker, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
 import { killTrees, OWN_GROUP } from "../continuity/processes";
@@ -373,6 +373,7 @@ interface Turn {
   thread: AcpTurnInput["thread"];
   requester: ToolContext["requester"];
   messageId: MessageId;
+  order: OrderTracker;
   /** This result says that the login of a process it took over is not good any more, before the turn did anything. */
   refused?: (res: Result) => boolean;
   text: string;
@@ -412,8 +413,8 @@ interface Turn {
   thinking: boolean;
 }
 
-/** All the text a turn wrote since its reply was last cut. */
-const writtenText = (turn: Turn): string => (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
+/** All the text a turn wrote since its reply was last cut (untrimmed, aligned with `turn.order`). */
+const rawWrittenText = (turn: Turn): string => (turn.streamed ? turn.text : turn.assistantText || turn.text);
 
 /** Claude Code takes a message up only once the tools it waits for are done. Background commands do not hold it. */
 const waitsForTools = (turn: Turn): boolean => [...turn.toolCalls.values()].some((call) => isToolCallGoing(call) && !call.background);
@@ -640,6 +641,7 @@ export class ClaudeCliRunner {
       thread: input.thread,
       requester: input.requester,
       messageId,
+      order: new OrderTracker(),
       text: "",
       assistantText: "",
       streamed: false,
@@ -660,6 +662,7 @@ export class ClaudeCliRunner {
       lastSummaryAt: 0,
       thinking: false,
     };
+    if (ended.length) turn.order.reset(ended.map((c) => c.id));
     this.turnsByRun.set(input.run.id, turn);
 
     const dir = mkdtempSync(join(tmpdir(), "helm-claude-"));
@@ -675,6 +678,7 @@ export class ClaudeCliRunner {
         turn.streamed = turn.writing = turn.partTaken = turn.partHadTools = turn.stepToCome = turn.idle = false;
         turn.background = 0;
         turn.answer = turn.usage = undefined;
+        turn.order.reset(ended.map((c) => c.id));
         turn.sent.clear();
         turn.steered.clear();
         return run();
@@ -709,13 +713,14 @@ export class ClaudeCliRunner {
       const toolCalls = attempt.passedOn ? ended : [...ended, ...turn.toolCalls.values()];
       if (turn.cancelled) {
         // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
-        const text = turn.answer ?? writtenText(turn);
+        const finalizedCalls = finalizeCancelledToolCalls(toolCalls);
+        const { content, order } = turn.order.finalize(turn.answer ?? rawWrittenText(turn), finalizedCalls.map((c) => c.id));
         const s = this.sessions.get(input.thread.id);
         if (s) {
           s.interrupted = true;
-          if (text || turn.toolCalls.size || turn.messageId !== messageId) markSeen(s, input.history, turn.steered);
+          if (content || turn.toolCalls.size || turn.messageId !== messageId) markSeen(s, input.history, turn.steered);
         }
-        return { text, messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
+        return { text: content, messageId: turn.messageId, toolCalls: finalizedCalls, ...(finalizedCalls.length && order.length ? { order } : {}), stopReason: "cancelled" };
       }
       const failure = attemptError(attempt);
       const res = attempt.result;
@@ -741,7 +746,9 @@ export class ClaudeCliRunner {
         session.interrupted = false;
       }
       // Unless the next run has it, Claude Code is gone, and whatever it still had in the background with it.
-      return { text: turn.answer ?? "", messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: mapStopReason(res.subtype, res.stopReason) };
+      const finalizedCalls = finalizeCancelledToolCalls(toolCalls);
+      const { content, order } = turn.order.finalize(turn.answer ?? "", finalizedCalls.map((c) => c.id));
+      return { text: content, messageId: turn.messageId, toolCalls: finalizedCalls, ...(finalizedCalls.length && order.length ? { order } : {}), stopReason: mapStopReason(res.subtype, res.stopReason) };
     } finally {
       turn.abort.abort();
       // After the run's own end is stored: a message it never took up needs another run then.
@@ -779,7 +786,7 @@ export class ClaudeCliRunner {
   private goOn(live: Live, turn: Turn, input: AcpTurnInput): Promise<Attempt> {
     const session = this.sessions.get(input.thread.id);
     const { text, assistantText, streamed, writing, partHadTools, tasks, background, toolCalls } = live.turn;
-    Object.assign(turn, { text, assistantText, streamed, writing, partHadTools, tasks, background, toolCalls });
+    Object.assign(turn, { text, assistantText, streamed, writing, partHadTools, tasks, background, toolCalls, order: live.turn.order.clone() });
     live.turn = turn;
     live.result = undefined;
     if (session) {
@@ -910,7 +917,7 @@ export class ClaudeCliRunner {
 
   /** `message` comes into the turn here: what it wrote so far stands before it, and the rest of the reply below. */
   private cutReply(turn: Turn, message: SteerMessage): void {
-    this.storePart(turn, writtenText(turn), message.storeBefore);
+    this.storePart(turn, rawWrittenText(turn), message.storeBefore);
   }
 
   private storePart(turn: Turn, text: string, store: AcpTurnInput["store"]): void {
@@ -951,10 +958,12 @@ export class ClaudeCliRunner {
     if (turn.refused?.(res)) return live.settle({ result: res, exit: "", stderr: "", resumeMissing: false });
     // The turn fails with it.
     if (res.isError && !turn.background) return turn.endInput?.();
-    // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"), already streamed
-    // live; keeping it would bury the answer. But what it wrote since it took a message up can answer that message.
-    const answer = res.isError ? [writtenText(turn), res.text.trim() || res.errors.join("; ")].filter(Boolean).join("\n\n")
-      : (!turn.partTaken && turn.partHadTools && res.text.trim()) || writtenText(turn) || res.text.trim();
+    // Keep all streamed text in order with tool calls so the stored message matches the live stream.
+    const rawWritten = rawWrittenText(turn);
+    const errSuffix = res.text.trim() || res.errors.join("; ");
+    const answer = res.isError
+      ? (rawWritten.trim() && errSuffix ? `${rawWritten}\n\n${errSuffix}` : rawWritten || errSuffix)
+      : (rawWritten.trim() ? rawWritten : res.text);
     const [next] = turn.sent.values();
     // Without `live` it is the process of a run that is over, and waits for the next one.
     if (!next && !turn.background && !turn.stepToCome && turn.live) {
@@ -1006,15 +1015,19 @@ export class ClaudeCliRunner {
         turn.streamed = turn.writing = true;
         this.emitText(turn, ev.text);
         return;
-      case "assistant_text":
+      case "assistant_text": {
         turn.writing = false;
-        turn.assistantText += (turn.assistantText && !turn.assistantText.endsWith("\n") ? "\n\n" : "") + ev.text;
+        const sep = turn.assistantText && !turn.assistantText.endsWith("\n") ? "\n\n" : "";
+        const chunk = sep + ev.text;
+        turn.assistantText += chunk;
         // Without --include-partial-messages support, surface the whole block at once.
         if (!turn.streamed) {
           turn.text = turn.assistantText;
-          this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: ev.text });
+          const { offset, partIndex } = turn.order.addText(chunk);
+          this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: chunk, offset, partIndex });
         }
         return;
+      }
       case "thinking":
         if (!turn.thinking) {
           turn.thinking = true;
@@ -1075,12 +1088,13 @@ export class ClaudeCliRunner {
     let call = turn.toolCalls.get(id);
     // For another agent the next message waits for it.
     if (call?.background && !this.sameAgent(turn)) call = { ...call, background: false };
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, call);
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, call, turn.order?.placeOf(id));
   }
 
   private emitText(turn: Turn, text: string): void {
+    const { offset, partIndex } = turn.order.addText(text);
     turn.text += text;
-    this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: text });
+    this.opts.hub.publish({ type: "message.delta", threadId: turn.thread.id, runId: turn.runId as AgentRun["id"], messageId: turn.messageId, delta: text, offset, partIndex });
   }
 
   private telemetry(turn: Turn, summary: string, important = false): void {
@@ -1096,7 +1110,6 @@ export function helmSystemPrompt(system: string): string {
     "",
     "## Helm tools",
     "Helm's tools (tasks, threads, agents, memory, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session (tools named `mcp__helm__*`). Use them for anything that touches the owner's workspace.",
-    "Only the text after your last tool call is kept as your reply. Finish every tool call first, task updates included, then write the complete answer once.",
     "</helm-context>",
   ].join("\n");
 }

@@ -199,8 +199,7 @@ describe("a turn goes on on another computer", () => {
     expect(done).toMatchObject({ id: runId, podId: podId(cloud), epoch: 3, summary: "Ada has the letter." });
     const expected = [
       { by: "owner", pod: podId(laptop), text: "Write to Ada", tools: [] },
-      { by: "agent", pod: podId(laptop), text: "Writing to Ada.", tools: [] },
-      { by: "agent", pod: podId(laptop), text: "", tools: [["call-1", "failed", UNKNOWN_RESULT]] },
+      { by: "agent", pod: podId(laptop), text: "Writing to Ada.", tools: [["call-1", "failed", UNKNOWN_RESULT]] },
       { by: "agent", pod: podId(cloud), text: "Ada has the letter.", tools: [] },
     ];
     expect(plain(cloud, threadId)).toEqual(expected as never);
@@ -396,7 +395,10 @@ describe("a turn goes on on another computer", () => {
     expect(note).toContain("UNKNOWN");
     const waits = { podId: podId(laptop), epoch: 4, status: "queued", stays: true } as const;
     expect(runOn(cloud, runId)).toMatchObject(waits);
-    expect(plain(cloud, threadId).at(-1)).toMatchObject({ pod: podId(cloud), text: "We can go on when laptop is online again." });
+    expect(plain(cloud, threadId).at(-1)).toMatchObject({
+      pod: podId(cloud),
+      text: "The letter may be out already.\n\nWe can go on when laptop is online again.",
+    });
 
     // The chat is not stuck meanwhile, and nobody takes the turn again.
     const other = await cloud.rpc("threads.send", { threadId, content: "And the weather?" });
@@ -413,7 +415,7 @@ describe("a turn goes on on another computer", () => {
     await until(() => inSync(laptop, cloud));
     expect(plain(laptop, threadId)).toEqual(plain(cloud, threadId));
     expect(plain(laptop, threadId).filter((m) => m.by === "agent").map((m) => m.text).filter(Boolean))
-      .toEqual(["Writing to Ada.", "The letter may be out already.", "We can go on when laptop is online again.", "It is sunny.", "Ada has it: I looked."]);
+      .toEqual(["Writing to Ada.", "The letter may be out already.\n\nWe can go on when laptop is online again.", "It is sunny.", "Ada has it: I looked."]);
     expect(letters).toEqual(["Ada"]);
     const back = JSON.stringify(laptop.llm.requests.at(-2)!.messages);
     expect(back).toContain("until it had to wait for what is only here");
@@ -564,8 +566,8 @@ describe("a turn goes on on another computer", () => {
     await cloud.daemon.hubSync.syncOps();
     const next = await pod("laptop", { dataDir, timing });
     await until(() => runOn(next, runId)?.status === "cancelled" && inSync(next, cloud), 8_000);
-    await until(() => plain(cloud, threadId).length === 3);
-    expect(plain(cloud, threadId).slice(1)).toMatchObject([{ text: "Writing to Ada.", tools: [] }, { pod: podId(next), text: "", tools: [["call-1", "stopped", undefined]] }]);
+    await until(() => plain(cloud, threadId).length === 2);
+    expect(plain(cloud, threadId).slice(1)).toMatchObject([{ pod: podId(next), text: "Writing to Ada.", tools: [["call-1", "stopped", undefined]] }]);
   }, 20_000);
 
   test("a computer without a turn beats slowly, also while somebody looks at its chats", async () => {
@@ -937,7 +939,7 @@ describe("a helmd that is started again", () => {
     const next = await pod("laptop", { dataDir, script: [{ text: "Ada has it." }] });
     await until(() => runOn(next, runId)?.status === "completed");
     expect(runOn(next, runId)).toMatchObject({ epoch: 2, podId: podId(next), summary: "Ada has it." });
-    expect(plain(next, threadId).slice(1).map(({ text, tools }) => [text, tools.length])).toEqual([["Writing to Ada.", 0], ["", 1], ["Ada has it.", 0]]);
+    expect(plain(next, threadId).slice(1).map(({ text, tools }) => [text, tools.length])).toEqual([["Writing to Ada.", 1], ["Ada has it.", 0]]);
     expect(JSON.stringify(next.llm.requests.at(-1)!.messages)).toContain("Helm was restarted in the middle of it");
   }, 20_000);
 
@@ -1054,7 +1056,7 @@ describe("computers that only the Hub connects", () => {
     openLid(laptop);
     tool.finish();
     await until(() => runOn(laptop, runId)?.status === "completed");
-    await until(() => plain(laptop, threadId).length === 4);
+    await until(() => plain(laptop, threadId).length === 3);
     expect(plain(laptop, threadId)).toEqual(plain(others[0]!, threadId));
     expect(letters).toEqual(["Ada"]);
   }, 30_000);

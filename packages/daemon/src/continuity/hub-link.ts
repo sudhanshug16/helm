@@ -157,8 +157,11 @@ export class HubLink {
     if (this.ended || !hub || this.parting || (!opts.now && (this.busy || this.now < this.retryAt))) return false;
     this.busy = true;
     try {
+      const body = this.deps.body();
+      const leavingWithCheckpoints = !opts.bare && !!body.leaving && body.checkpoints.length > 0;
       // First a small beat after a failure: the large one may be what does not get through.
-      let answer = opts.bare || !this.got ? await this.send(hub, undefined, opts.timeoutMs) : undefined;
+      // Not when saying goodbye with active turns: telling the Hub we left before sending checkpoints leaves them unclaimable.
+      let answer = opts.bare || (!this.got && !leavingWithCheckpoints) ? await this.send(hub, undefined, opts.timeoutMs) : undefined;
       if (!opts.bare && !this.ended) for (const checkpoints of this.parts(this.deps.body().checkpoints)) answer = await this.send(hub, checkpoints, opts.timeoutMs);
       this.failures = 0;
       this.unsupported = false;

@@ -5,6 +5,7 @@ import {
   DEFAULT_AGENT_SETTING_KEY,
   DEFAULT_MAIN_AGENT_ID,
   DICTATION_HISTORY_SETTING_KEY,
+  dueBetween,
   isIdOf,
   isTerminalRunStatus,
   helmAgentTemplate,
@@ -29,6 +30,7 @@ import {
   type AgentRunStatus,
   type AuthorType,
   type Breadcrumb,
+  type ChatUi,
   type HelmStreamEvent,
   type MessageDelivery,
   type ModelConfig,
@@ -94,6 +96,7 @@ import {
 import { threadChanges, type ThreadChanges } from "./repositories/thread-changes";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
 import { ThreadLinkRepository } from "./repositories/thread-links";
+import { ChatUiRepository, type CreateChatUiInput } from "./repositories/chat-uis";
 import { dueKey, TriggerRepository } from "./repositories/triggers";
 import { canonicalJson, sourceId } from "./util/canonical";
 import { systemClock, type Clock } from "./util/clock";
@@ -162,7 +165,7 @@ const SEEDED_META = "seeded_default_roles";
 const ARCHIVED_LANDED_TASK_THREADS_META = "archived_landed_task_threads_v1";
 export { REPLICATION_EVENT_LIMIT };
 const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "connectors", "projects", "skills", "user_habits", "triggers"]);
-const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "matters"]);
+const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "chat_uis", "matters"]);
 
 /**
  * How connected clients learn about a small synced change to each table: `events` when the events from
@@ -174,6 +177,7 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   thread_messages: "events",
   thread_links: "events",
   task_messages: "events",
+  chat_uis: "events",
   agent_runs: "events",
   projects: "events",
   skills: "events",
@@ -245,6 +249,7 @@ export class HelmCore {
   readonly projects: ProjectRepository;
   readonly threads: ThreadRepository;
   readonly threadLinks: ThreadLinkRepository;
+  readonly chatUis: ChatUiRepository;
   readonly tasks: TaskRepository;
   readonly runs: RunRepository;
   readonly events: EventRepository;
@@ -303,6 +308,7 @@ export class HelmCore {
     this.projects = new ProjectRepository(ctx);
     this.threads = new ThreadRepository(ctx, this.roles);
     this.threadLinks = new ThreadLinkRepository(ctx);
+    this.chatUis = new ChatUiRepository(ctx);
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles);
     this.triggers = new TriggerRepository(ctx);
@@ -663,6 +669,13 @@ export class HelmCore {
     this.emit({ type: "message.created", message });
     this.emit({ type: "thread.updated", thread: this.threads.require(threadId) });
     return message;
+  }
+
+  /** Store an immutable inline UI snapshot (`chat_uis`) and publish `message.ui`. */
+  createChatUi(input: CreateChatUiInput): ChatUi {
+    const ui = this.chatUis.create(input);
+    this.emit({ type: "message.ui", ui });
+    return ui;
   }
 
   /**
@@ -1284,7 +1297,19 @@ export class HelmCore {
   stillWanted(run: AgentRun): boolean {
     if (!startedByItself(run)) return true;
     const trigger = this.triggers.get(run.triggerId!);
-    return !!trigger?.enabled && !trigger.deletedAt && !(run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt));
+    if (!trigger?.enabled || trigger.deletedAt) return false;
+    if (run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt)) return false;
+    if (run.dueAt && !run.startedAt && trigger.when.kind !== "event") {
+      const due = new Date(run.dueAt);
+      for (const miss of this.runs.multiMissesAfter(run.triggerId!, run.dueAt)) {
+        try {
+          if (dueBetween(trigger.when, due, new Date(miss.dueAt), miss.count).length < miss.count) return false;
+        } catch {
+          // Unknown timezone: do not suppress the turn.
+        }
+      }
+    }
+    return true;
   }
 
   /**
@@ -1627,6 +1652,11 @@ export class HelmCore {
             events.push({ type: "message.created", message });
             if (message.authorType === "owner" && TITLED_BY_QUESTION.test(this.threads.get(message.threadId)?.title ?? "")) needsReload = true;
           }
+          break;
+        }
+        case "chat_uis": {
+          const ui = !before && this.chatUis.get(id);
+          if (ui) events.push({ type: "message.ui", ui });
           break;
         }
         case "thread_links": {
