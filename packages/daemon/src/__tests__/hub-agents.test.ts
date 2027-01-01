@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, type AcpPreset, type HubAccountKind, type HubConfigPatch } from "@helm/protocol";
-import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
 import { LlmRouter } from "../llm/router";
 import { cleanupDirs, startDaemon, until } from "./helpers";
-import { makeMember } from "./hub-helper";
+import { fakeVendor, installFakeCli, makeMember } from "./hub-helper";
 
 /**
  * Agents use the Hub's accounts with no login of their own: a real Hub in this process, fake vendors behind it, and
@@ -26,39 +26,13 @@ const PRESET: Record<Cli, Exclude<AcpPreset, "custom">> = { claude: "claude-acp"
 const TYPE = { claude: "claude", codex: "codex", gemini: "antigravity" } as const;
 interface Seen { cli: Cli; what: string; args: string[]; env: Record<string, string>; stdin: string; params?: any }
 
-const sse = (events: { type: string; [more: string]: unknown }[]) =>
-  new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
-
-/** What the vendors answer: which account paid. */
-function vendor(req: Request): Response {
-  const key = `${req.headers.get("x-api-key") ?? ""} ${req.headers.get("authorization") ?? ""}`;
-  const text = `paid by ${key.includes("sk-") ? "API key" : "subscription"}`;
-  const usage = { input_tokens: 1000, output_tokens: 100 };
-  const path = new URL(req.url).pathname;
-  if (path.includes("messages")) {
-    return sse([
-      { type: "message_start", message: { id: "m", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [], usage } },
-      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-      { type: "content_block_stop", index: 0 },
-      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
-      { type: "message_stop" },
-    ]);
-  }
-  if (path.includes("responses")) return sse([{ type: "response.completed", response: { id: "r", model: "gpt-6.3-astra", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage } }]);
-  return Response.json({ response: { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 100 } } });
-}
-
 async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Login>>; connect?: boolean; probeHarnesses?: boolean } = {}) {
   const work = mkdtempSync(join(tmpdir(), "helm-hub-agents-"));
   cleanups.push(() => rmSync(work, { recursive: true, force: true }));
   const [bin, home, log] = [join(work, "bin"), join(work, "home"), join(work, "cli.log")];
   mkdirSync(bin);
   mkdirSync(home);
-  for (const cli of Object.keys(PRESET)) {
-    writeFileSync(join(bin, cli), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures", "fake-hub-clis.ts")}" ${cli} "$@"\n`);
-    chmodSync(join(bin, cli), 0o755);
-  }
+  for (const cli of Object.keys(PRESET)) installFakeCli(bin, cli);
   const login = (cli: Cli, state: Login) => {
     writeFileSync(join(home, `${cli}-login`), state);
     if (cli !== "gemini") return;
@@ -70,7 +44,7 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
   for (const [cli, state] of Object.entries(opts.logins ?? {})) login(cli as Cli, state);
 
   const hub = createHubServer({
-    dataDir: join(work, "hub"), env: {}, log: () => {}, fetch: async (req) => vendor(req),
+    dataDir: join(work, "hub"), env: {}, log: () => {}, fetch: async (req) => fakeVendor(req),
     upstreamBases: { anthropic: "http://anthropic.fake", openai: "http://openai.fake" },
   });
   hub.listen(0);
@@ -194,7 +168,7 @@ describe("agents on the Hub's accounts", () => {
         }
         const key = req.headers.get("x-api-key") ?? req.headers.get("authorization")!.replace("Bearer ", "");
         asked.push(`${new URL(req.url).host} ${key}`);
-        return key === accepted ? vendor(req) : Response.json({ error: { message: "invalid x-api-key" } }, { status: 401 });
+        return key === accepted ? fakeVendor(req) : Response.json({ error: { message: "invalid x-api-key" } }, { status: 401 });
       }) as typeof fetch,
     });
     const ask = async (config: Parameters<LlmRouter["complete"]>[0]["config"]) => {

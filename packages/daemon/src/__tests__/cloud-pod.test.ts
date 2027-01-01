@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { HUB_SETTING_KEY } from "@helm/protocol";
-import { FakeDocker } from "../../../hub/src/__tests__/fake-docker";
-import { createCloudAgentServer, podEnv } from "../../../hub/src/cloud-agent/server";
+import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
 import { setupToolsFromEnv } from "../hub/tool-config";
-import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+import { podImage as stages, podImageEnv as imageEnv, startCloudHost } from "./cloud-host";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
 import { makeMember } from "./hub-helper";
 
 /** What only a Cloud Pod has: its image and the environment the Cloud Pod Agent gives it. */
@@ -32,9 +32,7 @@ const tempDir = () => {
   return dir;
 };
 
-const stages = read("deploy/cloud-pods/Dockerfile.pod").replace(/^#.*$/gm, "").replace(/\\\n/g, " ").split(/^FROM /m);
 const image = stages.at(-1)!;
-const imageEnv = Object.fromEntries([...image.match(/^ENV (.+)$/m)![1]!.matchAll(/(\w+)=(\S+)/g)].map(([, name, value]) => [name!, value!]));
 const env = {
   ...imageEnv,
   ...podEnv({
@@ -173,47 +171,10 @@ test("a pod is on its Hub without changing the Hub settings it shares with the o
   expect(hubClient.getActiveConnection()).toEqual({ url: "http://127.0.0.1:9", apiKey: "hk_first" });
 });
 
-/**
- * A Hub, a Cloud Pod Agent and a laptop. Only Docker is not real: the pod's container is a helmd here, with the image's and the agent's
- * environment, on the folders the agent mounts.
- */
+/** A Hub, a Cloud Pod Agent and a laptop. */
 async function cloud() {
   const root = tempDir();
-  const docker = new FakeDocker();
-  let pod: TestDaemon | undefined;
-  cleanups.push(async () => pod?.stop());
-  const start = async (args: string[], envFile: string) => {
-    const mounts = args.flatMap((arg, i) => (args[i - 1] === "-v" ? [arg.split(":") as [string, string]] : []));
-    const onHost = (value: string) => mounts.reduce((path, [host, inside]) => (path === inside || path.startsWith(`${inside}/`) ? host + path.slice(inside.length) : path), value);
-    const given = envFile.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]);
-    const env: Record<string, string> = Object.fromEntries([...Object.entries(imageEnv), ...given].map(([name, value]) => [name, onHost(value!)]));
-    const dataDir = env.HELM_DATA_DIR!;
-    pod = await startDaemon({ env, config: { dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: env.HELM_TOKEN, meshToken: env.HELM_MESH_TOKEN, podName: env.HELM_POD_NAME } });
-  };
-  const agentToken = "hca_test_secret_token_123456";
-  const agent = createCloudAgentServer({
-    region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {},
-    docker: async (args) => {
-      const isPod = /^helm-pod-(?!.*-(browser|net)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
-      if (isPod && args[0] === "stop") {
-        await pod?.stop();
-        pod = undefined;
-      }
-      const result = await docker.run(args);
-      if (isPod && result.ok && ["run", "start"].includes(args[0]!)) {
-        const { args: options, env } = [...docker.containers].find(([name]) => !name.endsWith("-browser"))![1];
-        await start(options, env);
-      }
-      return result;
-    },
-    fetch: (req, init) => {
-      const url = new URL(req.url);
-      if (!pod) throw new Error("connection refused");
-      return fetch(new Request(`${pod.url}${url.pathname}${url.search}`, req), init);
-    },
-  });
-  const agentUrl = `http://127.0.0.1:${agent.listen(0).port}`;
-  cleanups.push(() => agent.close());
+  const { docker, agent, host, pod } = startCloudHost(root, cleanups);
   const hub = createHubServer({ dataDir: join(root, "hub"), env: {}, log: () => {} });
   const hubUrl = `http://127.0.0.1:${hub.listen(0).port}`;
   cleanups.push(() => hub.close());
@@ -223,7 +184,7 @@ async function cloud() {
     if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
     return res.json();
   };
-  await call(hub.adminKey, "POST", "/api/admin/cloud/hosts", { region: "us-east-1", label: "East", endpointUrl: agentUrl, agentToken });
+  await call(hub.adminKey, "POST", "/api/admin/cloud/hosts", host);
   const userKey = await makeMember(hub, { email: "ada@example.com", name: "Ada" });
   const userDir = hub.store.getUserByEmail("ada@example.com")!.id;
   const laptopFolder = join(root, "laptop");
@@ -240,7 +201,7 @@ async function cloud() {
       if (!ok) throw new Error(error.message);
       return result.files as { uploaded: number; downloaded: number; deleted: number; conflicts: number };
     },
-    podStatus: () => pod!.daemon.hubSync.getStatus(),
+    podStatus: () => pod()!.daemon.hubSync.getStatus(),
   };
 }
 

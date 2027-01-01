@@ -18,7 +18,8 @@ async function ask(url: string, headers: Record<string, string>, body: unknown):
   const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
   const raw = await res.text();
   if (!res.ok) return { error: (JSON.parse(raw) as { error?: { message?: string } }).error?.message ?? raw };
-  return { text: /"text":"([^"]+)"/.exec(raw)?.[1] ?? raw };
+  const text = /"text":"([^"]+)"/.exec(raw)?.[1];
+  return text ? { text } : { error: "API Error: the answer ended before it was complete" };
 }
 const ownReply = (refusal: string) => (login === "ok" || login === "moved" ? { text: `${cli} with its own login` } : { error: refusal });
 
