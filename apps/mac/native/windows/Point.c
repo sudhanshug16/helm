@@ -75,6 +75,7 @@ static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             return 0;
         case WM_CLOSE:
+            if (mk_hwnd && IsWindowVisible(mk_hwnd)) HelmWinPost("point", "cancel", "");
             HelmWinPost("point", "close", "");
             return 0;
         default:

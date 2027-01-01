@@ -1061,11 +1061,15 @@ try {
         return $null
     }
     Write-Host ("PASS: HelmPointOverlay opened (hwnd=0x{0:X})." -f $mkHwnd.ToInt64())
-    [HelmWinProbe]::PostMessageW($ptHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-    Wait-Until -Label "HelmPointComposer and HelmPointOverlay hidden" -TimeoutSec 10 -Check {
-        return (-not [HelmWinProbe]::IsWindowVisible($ptHwnd)) -and (-not [HelmWinProbe]::IsWindowVisible($mkHwnd))
+    [HelmWinProbe]::PostMessageW($mkHwnd, [HelmWinProbe]::WM_KEYDOWN, [IntPtr]::new(0x1B), [IntPtr]::Zero) | Out-Null
+    Wait-Until -Label "HelmPointOverlay hidden on Escape" -TimeoutSec 10 -Check {
+        return -not [HelmWinProbe]::IsWindowVisible($mkHwnd)
     } | Out-Null
-    Write-Host "PASS: Ask Helm composer and overlay closed cleanly."
+    [HelmWinProbe]::PostMessageW($ptHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Wait-Until -Label "HelmPointComposer hidden on WM_CLOSE" -TimeoutSec 10 -Check {
+        return -not [HelmWinProbe]::IsWindowVisible($ptHwnd)
+    } | Out-Null
+    Write-Host "PASS: Ask Helm overlay cancelled on Escape and composer closed cleanly."
 
     # 5.5 Dictation end-to-end (440 Hz WAV fixture -> non-activating HelmDictationPill -> dictation.transcribe -> Clipboard)
     if (-not [HelmWinProbe]::SendSay($hwnd5, "dictation", "sync", "")) { throw "SendSay(dictation sync) failed" }
@@ -1104,9 +1108,9 @@ try {
         return $null
     }
     Write-Host ("PASS: HelmClipsPanel opened (hwnd=0x{0:X})." -f $cpHwnd.ToInt64())
-    # Start recording (countdown 0 so it rolls immediately)
+    # Start recording (countdown 0 so it rolls immediately; wait past GUARD_MS=500ms after panel opens)
     [HelmWinProbe]::SendSay($hwnd5, "clips", "pick", '{"id":"countdown","value":"0"}') | Out-Null
-    Start-Sleep -Milliseconds 150
+    Start-Sleep -Milliseconds 700
     [HelmWinProbe]::SendSay($hwnd5, "clips", "record", "") | Out-Null
     $clpHwnd = Wait-Until -Label "HelmClipsPill visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmClipsPill")
@@ -1120,12 +1124,13 @@ try {
     Write-Host ("PASS: HelmClipsPill visible with WS_EX_NOACTIVATE (exStyle=0x{0:X})." -f $clpEx)
     Start-Sleep -Milliseconds 900
     [HelmWinProbe]::SendSay($hwnd5, "clips", "pill", "stop") | Out-Null
-    Wait-Until -Label "HelmClipsPill hidden and clip spool written" -TimeoutSec 15 -Check {
+    Wait-Until -Label "HelmClipsPill hidden and clip spool (MP4 + PNG) written" -TimeoutSec 15 -Check {
         if ([HelmWinProbe]::IsWindowVisible($clpHwnd)) { return $false }
-        $spool = Join-Path $room5 "app\clips"
+        $spool = Join-Path $room5 "app\clips\spools"
         if (Test-Path $spool) {
             $mp4 = Get-ChildItem -Path $spool -Filter "*.mp4" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($mp4 -and $mp4.Length -gt 0) { return $mp4 }
+            $png = Get-ChildItem -Path $spool -Filter "*.png" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($mp4 -and $mp4.Length -gt 0 -and $png -and $png.Length -gt 0) { return $mp4 }
         }
         return $false
     } | Out-Null
