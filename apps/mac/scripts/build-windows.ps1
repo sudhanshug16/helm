@@ -262,10 +262,15 @@ $appManEsc = $appManifest.Replace('\', '\\')
 $helmRc = Join-Path $OutDir "helm-app.rc"
 $helmRes = Join-Path $OutDir "helm-app.res"
 $helmResDll = Join-Path $OutDir "helm-app-res.dll"
+$modeFile = Join-Path $OutDir "helm-build-mode.txt"
+$modeText = if ($Release) { "release" } else { "test" }
+[System.IO.File]::WriteAllText($modeFile, $modeText, [System.Text.UTF8Encoding]::new($false))
+$modeEsc = $modeFile.Replace('\', '\\')
 Set-Content -Path $helmRc -Encoding Ascii -Value @"
 #include <winver.h>
 1 ICON "$icoEsc"
 1 24 "$appManEsc"
+100 10 "$modeEsc"
 1 VERSIONINFO
 FILEVERSION $verComma
 PRODUCTVERSION $verComma
@@ -297,9 +302,9 @@ END
 Compile-ResourceFile -RcPath $helmRc -ResPath $helmRes
 & link.exe /NOLOGO /DLL /NOENTRY /MACHINE:X64 "/OUT:$helmResDll" $helmRes | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "link.exe resource DLL failed (exit $LASTEXITCODE)" }
-# RT_ICON=3, RT_GROUP_ICON=14, RT_VERSION=16, RT_MANIFEST=24
-[HelmResPatcher]::CopyResources($helmResDll, $stagedExe, @(3, 14, 16, 24))
-Remove-Item -Force -ErrorAction SilentlyContinue $helmRc, $helmRes, $helmResDll, $appManifest
+# RT_ICON=3, RT_RCDATA=10, RT_GROUP_ICON=14, RT_VERSION=16, RT_MANIFEST=24
+[HelmResPatcher]::CopyResources($helmResDll, $stagedExe, @(3, 10, 14, 16, 24))
+Remove-Item -Force -ErrorAction SilentlyContinue $helmRc, $helmRes, $helmResDll, $appManifest, $modeFile
 
 # Switch helm.exe to Windows GUI subsystem so double-clicking never flashes a console window.
 & editbin.exe /NOLOGO /SUBSYSTEM:WINDOWS $stagedExe | Out-Null
@@ -381,14 +386,19 @@ Compile-ResourceFile -RcPath $instRc -ResPath $instRes
 
 $stubExe = Join-Path $OutDir "helm-installer-stub.exe"
 $winNative = Join-Path $here "native\windows"
-& clang --target=x86_64-pc-windows-msvc -Os -Wall -Wextra -Werror `
+& clang --target=x86_64-pc-windows-msvc -Os -Wall -Wextra -Werror -mguard=cf `
     -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS `
     "-I$winNative" `
     (Join-Path $winNative "Installer.c") `
     (Join-Path $winNative "Zip.c") `
     $instRes `
-    -luser32 -lshell32 -lgdi32 -ladvapi32 -lole32 -lcomctl32 -luuid `
+    -luser32 -lshell32 -lgdi32 -ladvapi32 -lbcrypt -lole32 -lcomctl32 -luuid `
     "-Wl,/SUBSYSTEM:WINDOWS" `
+    "-Wl,/GUARD:CF" `
+    "-Wl,/DYNAMICBASE" `
+    "-Wl,/HIGHENTROPYVA" `
+    "-Wl,/NXCOMPAT" `
+    "-Wl,/DEPENDENTLOADFLAG:0x800" `
     -o $stubExe
 if ($LASTEXITCODE -ne 0) { throw "clang failed building Windows installer stub (exit $LASTEXITCODE)" }
 Remove-Item -Force -ErrorAction SilentlyContinue $instRc, $instRes, $instManifest
@@ -475,15 +485,17 @@ if (-not $SkipInstaller) {
         $outStream.Dispose()
     }
     if ($SignFile) { & $SignFile $exePath }
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     $exeHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $sumLines.Add("$exeHash  $exeName")
-    Set-Content -Path "$exePath.sha256" -Encoding Ascii -Value "$exeHash  $exeName"
+    [System.IO.File]::WriteAllText("$exePath.sha256", "$exeHash  $exeName`n", $utf8NoBom)
 }
 
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $sumLines.Add("$zipHash  $zipName")
-Set-Content -Path "$zipPath.sha256" -Encoding Ascii -Value "$zipHash  $zipName"
-Set-Content -Path (Join-Path $OutDir "SHA256SUMS.txt") -Encoding Ascii -Value ($sumLines -join "`n")
+[System.IO.File]::WriteAllText("$zipPath.sha256", "$zipHash  $zipName`n", $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $OutDir "SHA256SUMS.txt"), (($sumLines -join "`n") + "`n"), $utf8NoBom)
 
 Remove-Item -Recurse -Force $stage
 Remove-Item -Force -ErrorAction SilentlyContinue $stubExe

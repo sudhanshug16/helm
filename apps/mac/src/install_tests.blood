@@ -62,7 +62,8 @@ layer Pretend(dir: str, how: str): Tools needs { std.sys.Fs } {
         Got { status: 206, url: ask.url.clone(), range: "bytes 9-9/10", etag: "a", got: 1 }
     }
     fn sha256(path: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(read(path)))) }
-    fn unpack(_zip: str, _dst: str) -> bool { false }
+    fn unpack(_zip: str, _sha256: str, _dst: str) -> bool { false }
+    fn check_sig(_cur: str, _next: str) -> str { "" }
 }
 
 /// A whole update with an old app in place: what went wrong, what is installed then, the steps, and what lies beside the app.
@@ -89,7 +90,7 @@ priv fn update_in(dir: str, how: str) -> (str, str, str, u64) needs { std.sys.Fs
     }
     let why = provide { Pretend(dir, how) } {
         try {
-            download_within(c, want, Limits { retry_ms: 0 })?
+            let _ = download_within(c, want, Limits { retry_ms: 0 })?
             put_in(c, want)?
             ""
         } catch { Failed { why } => why }
@@ -283,21 +284,25 @@ test "the only copy left by a crash between the two renames comes back" {
     }
 }
 
-layer WinPretend(unpack_dir: str): Tools needs { std.sys.Fs } {
+layer WinPretend(unpack_dir: str, pkg_ver: str, sig_err: str): Tools needs { std.sys.Fs } {
     fn run(_program: str, _args: [str], _env: [str], _seconds: u64) -> Ran { Ran {} }
     fn fetch(_ask: Ask) -> Got { Got {} }
     fn sha256(_path: str) -> str { "" }
-    fn unpack(_zip: str, dst: str) -> bool {
+    fn unpack(zip: str, sha256: str, dst: str) -> bool {
+        let raw = std.sys.Fs.read(zip) catch { _ => return false }
+        let got = std.enc.hex_32(std.crypto.sha256(raw))
+        if !sha256.is_empty() && got != std.text.ascii_lower_str(sha256) { return false }
         let out = if dst.is_empty() { unpack_dir.clone() } else { dst }
         let _: Option<()> = try std.sys.Fs.make_dir_all("$out/resources")
-        write("$out/helm.exe", "MZnew-helm-2.0.0")
-        write("$out/resources/VERSION", "2.0.0\n")
+        write("$out/helm.exe", "MZnew-helm-$pkg_ver")
+        write("$out/resources/VERSION", "$pkg_ver\n")
         true
     }
+    fn check_sig(_cur: str, _next: str) -> str { sig_err.clone() }
 }
 
 @target(os: "windows")
-test "Windows update checks ZIP & PE headers, swaps helm.exe and resources, and writes version marker" {
+test "Windows update checks SHA-256, downgrade, archive version, signature, and swaps helm.exe" {
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("helm-win-update-")?
         let dir = t.path().clone()
@@ -312,17 +317,52 @@ test "Windows update checks ZIP & PE headers, swaps helm.exe and resources, and 
         write("$prog/resources/VERSION", "1.0.0\n")
 
         let c = helm.Config {
-            bundle: "dev.helm.windows.test", home: home.clone(), own: "$home/own", arch: "x64"
+            version: "1.0.0", bundle: "dev.helm.windows.test", home: home.clone(), own: "$home/own", arch: "x64"
             env: ["LOCALAPPDATA=$home/Local"]
         }
-        let want = Want { repo: "example/helm", version: "2.0.0", target: target.clone() }
-        std.sys.Fs.make_dir_all("${stage(c)}")?
-        // Write a ZIP magic header; WinPretend's unpack populates unpacked/.
-        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", [80u8, 75, 3, 4, 0, 0])?
+        let zip_bytes = [80u8, 75, 3, 4, 0, 0]
+        let zip_hash = std.enc.hex_32(std.crypto.sha256(zip_bytes))
+        let want = Want { repo: "example/helm", version: "2.0.0", target: target.clone(), sha256: zip_hash.clone() }
 
-        provide { WinPretend("${stage(c)}/unpacked") } {
-            put_in(c, want)?
+        // 1. Swapped file (wrong SHA-256 between download and put_in) MUST be rejected and leave old app intact.
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", [80u8, 75, 3, 4, 9, 9])?
+        let swap_err = provide { WinPretend("${stage(c)}/unpacked", "2.0.0", "") } {
+            try { put_in(c, want)?; "" } catch { Failed { why } => why }
         }
+        assert swap_err.contains("verified")
+        assert read(target) == "MZold-helm"
+
+        // 2. Archive containing mismatched/older version MUST be rejected.
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_bytes)?
+        let ver_err = provide { WinPretend("${stage(c)}/unpacked", "0.9.0", "") } {
+            try { put_in(c, want)?; "" } catch { Failed { why } => why }
+        }
+        assert ver_err.contains("another version")
+        assert read(target) == "MZold-helm"
+
+        // 3. Unsigned or mismatched signature replacing signed app MUST be rejected.
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_bytes)?
+        let sig_fail = provide { WinPretend("${stage(c)}/unpacked", "2.0.0", "The update is unsigned and cannot replace a signed Helm.") } {
+            try { put_in(c, want)?; "" } catch { Failed { why } => why }
+        }
+        assert sig_fail.contains("unsigned")
+        assert read(target) == "MZold-helm"
+
+        // 4. Downgrade attempt (target 0.9.0 when 1.0.0 is installed) MUST not replace old app.
+        let down_want = Want { repo: "example/helm", version: "0.9.0", target: target.clone(), sha256: zip_hash.clone() }
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        std.sys.Fs.write("${stage(c)}/${asset_for("0.9.0", "x64")}", zip_bytes)?
+        provide { WinPretend("${stage(c)}/unpacked", "0.9.0", "") } { put_in(c, down_want)? }
+        assert read(target) == "MZold-helm"
+        assert read("$prog/resources/VERSION").trim() == "1.0.0"
+
+        // 5. Valid verified upgrade 1.0.0 -> 2.0.0 succeeds.
+        std.sys.Fs.make_dir_all("${stage(c)}")?
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_bytes)?
+        provide { WinPretend("${stage(c)}/unpacked", "2.0.0", "") } { put_in(c, want)? }
         assert read(target) == "MZnew-helm-2.0.0"
         assert read("$prog/resources/VERSION").trim() == "2.0.0"
         assert read("$home/.helm/desktop-version").trim() == "2.0.0"

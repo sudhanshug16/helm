@@ -93,7 +93,7 @@ static bool is_front_app(const char *unless_front) {
 }
 
 void helm_notices_show(const uint8_t *json, size_t length) {
-    if (!json || length == 0) return;
+    if (!json || length == 0 || length > 512u * 1024u) return;
     char id[256] = "";
     char body[512] = "";
     char at[512] = "{}";

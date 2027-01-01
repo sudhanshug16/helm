@@ -43,12 +43,15 @@ void helm_ends(void);
 // Logs an unimplemented capability plainly to stderr (once per call site) so nothing fails silently.
 void HelmWinUnimplemented(const char *fn_name, const char *detail, bool *logged_flag);
 
-// Bundle / env helpers (App.c).
+// Bundle / env / security helpers (App.c).
 bool HelmWinIsReleased(void);
 bool HelmWinGetEnvUtf8(const wchar_t *name, char *out, size_t cap);
 bool HelmWinGetExePathWide(wchar_t *out, size_t wcap);
+void HelmWinSetPrivateDacl(const wchar_t *path);
 void HelmWinWriteInstanceHwnd(HWND hwnd);
 void HelmWinClearInstanceHwnd(void);
+bool HelmWinVerifyHandoverToken(const char *token, size_t len);
+void HelmWinHardenDllSearchOrder(void);
 
 // UTF-8 <-> UTF-16 helpers (always NUL-terminate when cap > 0; return characters/bytes written excluding NUL).
 size_t HelmWinUtf8ToWide(const char *utf8, size_t len, wchar_t *out, size_t wcap);
@@ -144,12 +147,15 @@ void    HelmWinPowerStart(HWND hwnd);
 void    HelmWinPowerStop(void);
 LRESULT HelmWinPowerOnBroadcast(WPARAM wParam, LPARAM lParam);
 
-// Links, Ardia launch, and second-instance handover (Links.c).
-bool HelmWinLinksHandleCopyData(const COPYDATASTRUCT *cds);
+// Links, Ardia launch, and authenticated second-instance handover (Links.c).
+bool HelmWinLinksHandleCopyData(WPARAM wParam, const COPYDATASTRUCT *cds);
 
-// Global hotkeys (Hotkeys.c) & mic enumeration (Dictation.c).
+// Global hotkeys (Hotkeys.c), UI cleanup (Ui.c) & mic enumeration/cleanup (Dictation.c).
 void    HelmWinHotkeysHandleReq(LPARAM lParam);
 void    HelmWinHotkeysOnWmHotkey(WPARAM wParam);
+void    HelmWinHotkeysStop(void);
+void    HelmWinDictationStop(void);
+void    HelmWinUiCleanup(void);
 int64_t HelmWinEnumMics(char *out, size_t cap, bool clips_format);
 
 #endif

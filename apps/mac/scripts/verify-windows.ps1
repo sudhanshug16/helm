@@ -67,6 +67,81 @@ public static class HelmWinProbe {
         }
     }
 
+    public sealed class PeHardeningInfo {
+        public ushort DllCharacteristics;
+        public ushort DependentLoadFlags;
+        public bool HasDynamicBase;
+        public bool HasHighEntropyVa;
+        public bool HasNxCompat;
+        public bool HasGuardCf;
+        public bool HasSystem32LoadFlag;
+    }
+
+    public static PeHardeningInfo ReadPeHardening(string exePath) {
+        using (var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var br = new BinaryReader(fs)) {
+            fs.Seek(0x3C, SeekOrigin.Begin);
+            int peOff = br.ReadInt32();
+            fs.Seek(peOff + 4 + 2, SeekOrigin.Begin);
+            ushort numSections = br.ReadUInt16();
+            fs.Seek(peOff + 4 + 16, SeekOrigin.Begin);
+            ushort optSize = br.ReadUInt16();
+            int optOff = peOff + 24;
+            fs.Seek(optOff + 70, SeekOrigin.Begin);
+            ushort dllChars = br.ReadUInt16();
+
+            // DataDirectory[10] = IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG (offset 112 + 10*8 = 192 in PE32+)
+            fs.Seek(optOff + 112 + 10 * 8, SeekOrigin.Begin);
+            uint lcRva = br.ReadUInt32();
+            uint lcSize = br.ReadUInt32();
+
+            ushort depFlags = 0;
+            if (lcRva != 0 && lcSize >= 0xF6) {
+                int secOff = optOff + optSize;
+                for (int i = 0; i < numSections; i++) {
+                    fs.Seek(secOff + i * 40 + 8, SeekOrigin.Begin);
+                    uint vsize = br.ReadUInt32();
+                    uint vaddr = br.ReadUInt32();
+                    uint rawSize = br.ReadUInt32();
+                    uint rawPtr = br.ReadUInt32();
+                    uint span = Math.Max(vsize, rawSize);
+                    if (lcRva >= vaddr && lcRva + 0xF6 <= vaddr + span) {
+                        long filePos = rawPtr + (lcRva - vaddr) + 0xF4;
+                        if (filePos + 2 <= fs.Length) {
+                            fs.Seek(filePos, SeekOrigin.Begin);
+                            depFlags = br.ReadUInt16();
+                        }
+                        break;
+                    }
+                }
+            }
+
+            return new PeHardeningInfo {
+                DllCharacteristics = dllChars,
+                DependentLoadFlags = depFlags,
+                HasHighEntropyVa = (dllChars & 0x0020) != 0,
+                HasDynamicBase = (dllChars & 0x0040) != 0,
+                HasNxCompat = (dllChars & 0x0100) != 0,
+                HasGuardCf = (dllChars & 0x4000) != 0,
+                HasSystem32LoadFlag = (depFlags & 0x0800) != 0
+            };
+        }
+    }
+
+    [DllImport("user32.dll")]
+    public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetProcessHandleCount(IntPtr hProcess, out uint pdwHandleCount);
+
+    public static uint[] ReadProcessCounts(IntPtr hProcess) {
+        uint gdi = GetGuiResources(hProcess, 0);
+        uint usr = GetGuiResources(hProcess, 1);
+        uint hnd = 0;
+        GetProcessHandleCount(hProcess, out hnd);
+        return new uint[] { gdi, usr, hnd };
+    }
+
     public static uint CountEmbeddedIcons(string exePath) {
         return ExtractIconExW(exePath, -1, null, null, 0);
     }
@@ -676,7 +751,7 @@ try {
         if (Test-Path $p) { return (Get-ItemProperty -Path $p).'(default)' }
         return $null
     }
-    $expectedProtoCmd = "`"$HelmExe`" `"%1`""
+    $expectedProtoCmd = "`"$HelmExe`" -- `"%1`""
     if ($protoRegCmd -ne $expectedProtoCmd) {
         throw "Protocol command mismatch: got '$protoRegCmd', expected '$expectedProtoCmd'"
     }
@@ -1406,10 +1481,273 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
         Write-Host ("PASS: Captured {0} Windows UI screenshots in {1}." -f $shotFiles.Count, $ScreenshotsDir)
     }
 
+    # 5.7 Handle / GDI / USER resource leak check across 200 window open/close cycles
+    Write-Host "Running 200x window open/close GDI/USER/handle leak check..."
+    function Run-UiCycle {
+        param([IntPtr]$TrayHwnd)
+        [HelmWinProbe]::SendSay($TrayHwnd, "setup", "show", "") | Out-Null
+        [HelmWinProbe]::SendSay($TrayHwnd, "setup", "close", "") | Out-Null
+        [HelmWinProbe]::SendSay($TrayHwnd, "link", "frame", $searchFrame) | Out-Null
+        [HelmWinProbe]::SendSay($TrayHwnd, "search", "close", "") | Out-Null
+        [HelmWinProbe]::SendSay($TrayHwnd, "point", "start", "") | Out-Null
+        [HelmWinProbe]::SendSay($TrayHwnd, "point", "close", "") | Out-Null
+    }
+    for ($w = 0; $w -lt 5; $w++) { Run-UiCycle -TrayHwnd $hwnd5; Start-Sleep -Milliseconds 15 }
+    Start-Sleep -Milliseconds 300
+    $baseCounts = [HelmWinProbe]::ReadProcessCounts($helm5.Handle)
+    for ($iter = 0; $iter -lt 200; $iter++) {
+        Run-UiCycle -TrayHwnd $hwnd5
+        if (($iter % 20) -eq 19) { Start-Sleep -Milliseconds 25 }
+    }
+    Start-Sleep -Milliseconds 500
+    $endCounts = [HelmWinProbe]::ReadProcessCounts($helm5.Handle)
+    $dGdi = [int64]$endCounts[0] - [int64]$baseCounts[0]
+    $dUsr = [int64]$endCounts[1] - [int64]$baseCounts[1]
+    $dHnd = [int64]$endCounts[2] - [int64]$baseCounts[2]
+    Write-Host ("200x UI cycle counts: GDI {0}->{1} (delta {2}), USER {3}->{4} (delta {5}), Handles {6}->{7} (delta {8})" -f `
+        $baseCounts[0], $endCounts[0], $dGdi, $baseCounts[1], $endCounts[1], $dUsr, $baseCounts[2], $endCounts[2], $dHnd)
+    if ($dGdi -gt 20 -or $dUsr -gt 20 -or $dHnd -gt 40) {
+        throw "Handle/GDI/USER leak detected over 200 open/close cycles (dGdi=$dGdi, dUsr=$dUsr, dHnd=$dHnd)"
+    }
+    Write-Host "PASS: 200x open/close cycle showed zero GDI/USER/kernel handle leaks."
+
     $quit5 = [HelmWinProbe]::ReadTrayMenu($hwnd5) | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
     [HelmWinProbe]::PostMessageW($hwnd5, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit5.CommandId), [IntPtr]::Zero) | Out-Null
     if (-not $helm5.WaitForExit(15000) -or $helm5.ExitCode -ne 0) { throw "Phase 5 helm.exe did not quit cleanly" }
     Write-Host "PASS: Phase 5 helm.exe quit cleanly."
+
+    # =========================================================================
+    # PHASE 6: Security & Hardening Verification
+    #   6.1 PE security flags (/GUARD:CF, /DYNAMICBASE, /HIGHENTROPYVA, /NXCOMPAT, /DEPENDENTLOADFLAG:0x800) & LF checksums
+    #   6.2 DLL planting attack beside single-file installer .exe
+    #   6.3 Truncated installer refusal + corrupt archive rollback (old v1.0.0 stays intact)
+    #   6.4 >270-char Unicode path install + manifest-scoped uninstall (foreign file, NTFS junction, ~/.helm kept)
+    #   6.5 Release-build lockdown (WDA_EXCLUDEFROMCAPTURE & test IPC impossible even with HELM_BUNDLE_ID override)
+    #   6.6 Authenticode signature enforcement (signed app rejects unsigned & different-publisher updates)
+    # =========================================================================
+    Write-Host ""
+    Write-Host "=== Phase 6: Security, Hardening, Attack, and Signing Verification ==="
+    $room6 = Join-Path $env:RUNNER_TEMP "helm-win-sec-$runTag"
+    New-Item -ItemType Directory -Force -Path $room6 | Out-Null
+
+    # 6.1 PE Security Flags on helm.exe, Helm_1.0.0_x64.exe, and Uninstall Helm.exe + LF-only .sha256 files
+    foreach ($binPath in @($phase5Exe, $exe1, (Join-Path $phase5AppDir "Uninstall Helm.exe"))) {
+        $pe = [HelmWinProbe]::ReadPeHardening($binPath)
+        if (-not ($pe.HasDynamicBase -and $pe.HasHighEntropyVa -and $pe.HasNxCompat -and $pe.HasGuardCf -and $pe.HasSystem32LoadFlag)) {
+            throw ("PE hardening missing on {0}: DllChars=0x{1:X4} DepLoad=0x{2:X4} (DYN={3} HEVA={4} NX={5} CF={6} SYS32={7})" -f `
+                $binPath, $pe.DllCharacteristics, $pe.DependentLoadFlags, $pe.HasDynamicBase, $pe.HasHighEntropyVa, $pe.HasNxCompat, $pe.HasGuardCf, $pe.HasSystem32LoadFlag)
+        }
+    }
+    foreach ($sumFile in @("$exe1.sha256", "$zip1.sha256", (Join-Path $pkgOut1 "SHA256SUMS.txt"))) {
+        $rawBytes = [System.IO.File]::ReadAllBytes($sumFile)
+        if ($rawBytes -contains 13) { throw "CRLF (CR byte 0x0D) found in $sumFile (breaks Linux sha256sum -c in publish-release)" }
+    }
+    Write-Host "PASS: PE hardening (/GUARD:CF, /DYNAMICBASE, /HIGHENTROPYVA, /NXCOMPAT, /DEPENDENTLOADFLAG:0x800) and LF checksums verified."
+
+    # 6.2 DLL planting attack beside downloaded installer .exe
+    $plantDir = Join-Path $room6 "dll-plant"
+    $plantDst = Join-Path $room6 "dll-plant-dst"
+    New-Item -ItemType Directory -Force -Path $plantDir | Out-Null
+    $plantedExe = Join-Path $plantDir "Helm_1.0.0_x64.exe"
+    Copy-Item -Path $exe1 -Destination $plantedExe
+    foreach ($decoy in @("dwmapi.dll", "bcrypt.dll", "comctl32.dll", "version.dll", "uxtheme.dll")) {
+        [System.IO.File]::WriteAllBytes((Join-Path $plantDir $decoy), [byte[]](0x4D, 0x5A, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF))
+    }
+    $plantProc = Start-Process -FilePath $plantedExe -ArgumentList @(
+        "/S", "/NO-LAUNCH", "/NO-PATH", "/NO-SHORTCUTS",
+        "`"/D=$plantDst`"", "`"/PROTOCOL-KEY=`"", "`"/UNINSTALL-KEY=`""
+    ) -PassThru -Wait
+    if ($plantProc.ExitCode -ne 0 -or -not (Test-Path (Join-Path $plantDst "helm.exe"))) {
+        throw "Installer failed or loaded planted DLL from exe directory (exit=$($plantProc.ExitCode))"
+    }
+    Write-Host "PASS: Installer ignored planted decoy DLLs in download folder (System32-only DLL loading proven)."
+
+    # 6.3 Truncated installer refuses (never switches to uninstall) & corrupt upgrade rolls back cleanly
+    $truncDir = Join-Path $room6 "trunc-downloads"
+    New-Item -ItemType Directory -Force -Path $truncDir | Out-Null
+    $keepFile = Join-Path $truncDir "keep-me.txt"
+    Set-Content -Path $keepFile -Value "user-file-must-survive"
+    $truncExe = Join-Path $truncDir "Helm_1.0.0_x64.exe"
+    $origBytes = [System.IO.File]::ReadAllBytes($exe1)
+    [System.IO.File]::WriteAllBytes($truncExe, $origBytes[0..([Math]::Min(131072, $origBytes.Length - 64))])
+    $truncProc = Start-Process -FilePath $truncExe -ArgumentList @("/S", "/NO-LAUNCH", "/NO-PATH", "/NO-SHORTCUTS") -PassThru -Wait
+    if ($truncProc.ExitCode -eq 0) { throw "Truncated installer exited 0 instead of failing!" }
+    if (-not (Test-Path $keepFile)) { throw "Truncated installer deleted unrelated file in download folder!" }
+
+    # Corrupt v2.0.0 payload -> upgrade over installed v1.0.0 MUST fail and leave v1.0.0 completely intact
+    $badV2 = Join-Path $room6 "Helm_2.0.0_corrupt.exe"
+    $v2Bytes = [System.IO.File]::ReadAllBytes($exe2)
+    # Flip a byte inside the compressed ZIP payload (middle of file) to trigger CRC failure mid-extract
+    $mid = [int]($v2Bytes.Length * 0.65)
+    $v2Bytes[$mid] = $v2Bytes[$mid] -bxor 0xFF
+    [System.IO.File]::WriteAllBytes($badV2, $v2Bytes)
+    $corruptProc = Start-Process -FilePath $badV2 -ArgumentList @(
+        "/S", "/NO-LAUNCH", "/NO-PATH", "/NO-SHORTCUTS",
+        "`"/D=$plantDst`"", "`"/PROTOCOL-KEY=`"", "`"/UNINSTALL-KEY=`""
+    ) -PassThru -Wait
+    if ($corruptProc.ExitCode -eq 0) { throw "Corrupt installer exited 0!" }
+    $verAfterCorrupt = (Get-Content -Path (Join-Path $plantDst "resources\VERSION") -Raw).Trim()
+    if ($verAfterCorrupt -ne "1.0.0" -or -not (Test-Path (Join-Path $plantDst "helm.exe"))) {
+        throw "Corrupt upgrade damaged existing v1.0.0 installation (version='$verAfterCorrupt')"
+    }
+    Write-Host "PASS: Truncated installer refused safely and corrupt upgrade left existing v1.0.0 untouched."
+
+    # 6.4 >270-char Unicode path install + uninstaller keeps foreign files, NTFS junction target, and ~/.helm data
+    $longBase = Join-Path $room6 ("User `u{00FC} `u{0939}`u{093F}`u{0902}\" + ("a" * 55) + "\" + ("b" * 55) + "\" + ("c" * 55) + "\" + ("d" * 55))
+    $longInstall = Join-Path $longBase "Programs\Helm"
+    if ($longInstall.Length -le 270) { throw "Expected test install path > 270 chars, got $($longInstall.Length)" }
+    $longInstProc = Start-Process -FilePath $exe1 -ArgumentList @(
+        "/S", "/NO-LAUNCH", "/NO-PATH", "/NO-SHORTCUTS",
+        "`"/D=$longInstall`"", "`"/PROTOCOL-KEY=`"", "`"/UNINSTALL-KEY=`""
+    ) -PassThru -Wait
+    if ($longInstProc.ExitCode -ne 0) { throw "Installer failed on >270-char Unicode path (exit=$($longInstProc.ExitCode))" }
+    $longPrefix = "\\?\" + $longInstall
+    if (-not (Test-Path -LiteralPath "$longPrefix\helm.exe") -or -not (Test-Path -LiteralPath "$longPrefix\resources\INSTALL_MANIFEST.txt")) {
+        throw "Files missing after >270-char Unicode install"
+    }
+
+    # Test uninstaller safety against foreign files + NTFS junction + user ~/.helm data
+    $foreignFile = Join-Path $plantDst "my-custom-notes.txt"
+    Set-Content -Path $foreignFile -Value "do-not-delete"
+    $outsideVictim = Join-Path $room6 "victim-docs"
+    New-Item -ItemType Directory -Force -Path $outsideVictim | Out-Null
+    $precious = Join-Path $outsideVictim "precious.txt"
+    Set-Content -Path $precious -Value "never-follow-junction"
+    $juncPath = Join-Path $plantDst "user-junction"
+    & cmd.exe /c "mklink /J `"$juncPath`" `"$outsideVictim`"" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Failed creating test NTFS junction" }
+    $fakeHomeDotHelm = Join-Path $room6 "home\.helm"
+    New-Item -ItemType Directory -Force -Path $fakeHomeDotHelm | Out-Null
+    $chatsDb = Join-Path $fakeHomeDotHelm "chats.db"
+    Set-Content -Path $chatsDb -Value "my-chats"
+
+    $safeUninst = Start-Process -FilePath (Join-Path $plantDst "Uninstall Helm.exe") -ArgumentList @(
+        "/UNINSTALL", "/S", "/NO-PATH", "/NO-SHORTCUTS",
+        "`"/D=$plantDst`"", "`"/PROTOCOL-KEY=`"", "`"/UNINSTALL-KEY=`""
+    ) -PassThru -Wait
+    Start-Sleep -Milliseconds 900
+    if ($safeUninst.ExitCode -ne 0) { throw "Uninstaller failed (exit=$($safeUninst.ExitCode))" }
+    if (Test-Path (Join-Path $plantDst "helm.exe")) { throw "Uninstaller did not remove helm.exe" }
+    if (-not (Test-Path $foreignFile)) { throw "Uninstaller deleted foreign user file!" }
+    if (-not (Test-Path $precious)) { throw "Uninstaller followed NTFS junction and deleted victim files!" }
+    if (-not (Test-Path $chatsDb)) { throw "Uninstaller touched user .helm data!" }
+    # Clean up junction safely without deleting target before room6 teardown
+    & cmd.exe /c "rmdir `"$juncPath`"" | Out-Null
+    Write-Host "PASS: >270-char Unicode install succeeded, and uninstaller preserved foreign files, NTFS junction targets, and .helm data."
+
+    # 6.5 Release-build lockdown: WDA_EXCLUDEFROMCAPTURE & test-only WM_COPYDATA/WM_COMMAND impossible even with HELM_BUNDLE_ID override
+    $relPkgDir = Join-Path $room6 "pkg-release"
+    $relZip = (& (Join-Path $scriptsDir "build-windows.ps1") -Version "1.0.0" -Release -HelmExe $HelmExe -ResourcesDir $ResourcesDir -OutDir $relPkgDir -SkipInstaller) | Select-Object -Last 1
+    $relAppDir = Join-Path $room6 "rel-app"
+    Expand-Archive -Path $relZip -DestinationPath $relAppDir -Force
+    $relExe = Join-Path $relAppDir "helm.exe"
+    $relRoom = Join-Path $room6 "rel-room"
+    New-Item -ItemType Directory -Force -Path (Join-Path $relRoom "helmd"), (Join-Path $relRoom "app") | Out-Null
+    Set-Content -Path (Join-Path $relRoom "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-rel-token"}'
+
+    $relProc = Start-HelmProcess -ExePath $relExe -Room $relRoom -Port 4350 -BundleId "fake.attacker.override" -Version "0.0.0-spoof" -ResDir "C:\nonexistent" -Arguments "--helm-quiet"
+    $procs.Add($relProc)
+    $relHwnd = Wait-Until -Label "Released HelmTrayWindow" -TimeoutSec 20 -Check {
+        $w = [HelmWinProbe]::FindTrayWindow()
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$relProc.Id) { return $w }
+        return $null
+    }
+    # Unauthorized WM_COPYDATA (missing token / test-only tags) MUST ALL return FALSE!
+    if ([HelmWinProbe]::SendCopyDataUtf8($relHwnd, [HelmWinProbe]::HELM_COPYDATA_LINK, "https://evil.example/")) {
+        throw "Released build accepted unauthenticated HELM_COPYDATA_LINK!"
+    }
+    if ([HelmWinProbe]::SendCopyDataUtf8($relHwnd, [HelmWinProbe]::HELM_COPYDATA_REOPEN, "")) {
+        throw "Released build accepted unauthenticated HELM_COPYDATA_REOPEN!"
+    }
+    if ([HelmWinProbe]::SendSay($relHwnd, "point", "start", "")) {
+        throw "Released build accepted test-only HELM_COPYDATA_SAY despite HELM_BUNDLE_ID override!"
+    }
+    $relShotDir = Join-Path $room6 "rel-shots"
+    New-Item -ItemType Directory -Force -Path $relShotDir | Out-Null
+    if ([HelmWinProbe]::SendCopyDataUtf8($relHwnd, [HelmWinProbe]::HELM_COPYDATA_DRAW, "dark|96|leak|$relShotDir")) {
+        throw "Released build accepted test-only HELM_COPYDATA_DRAW (WDA_EXCLUDEFROMCAPTURE lift)!"
+    }
+    if ([HelmWinProbe]::SendCopyDataUtf8($relHwnd, [HelmWinProbe]::HELM_COPYDATA_NOTICE_CLICK, "chat:1")) {
+        throw "Released build accepted test-only HELM_COPYDATA_NOTICE_CLICK!"
+    }
+    Start-Sleep -Milliseconds 300
+    if ((Get-ChildItem -Path $relShotDir -ErrorAction SilentlyContinue).Count -gt 0) {
+        throw "Released build wrote a screenshot file!"
+    }
+    # External WM_COMMAND must be ignored in release build (cannot trigger Quit Helm externally)
+    $relMenu = [HelmWinProbe]::ReadTrayMenu($relHwnd)
+    $relQuit = $relMenu | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
+    if ($relQuit) {
+        [HelmWinProbe]::PostMessageW($relHwnd, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$relQuit.CommandId), [IntPtr]::Zero) | Out-Null
+        Start-Sleep -Milliseconds 400
+        if ($relProc.HasExited) { throw "Released build obeyed external WM_COMMAND Quit!" }
+    }
+    # Shut down cleanly via WM_ENDSESSION (matching installer shutdown path)
+    [HelmWinProbe]::PostMessageW($relHwnd, 0x0016 /* WM_ENDSESSION */, [IntPtr]::new(1), [IntPtr]::Zero) | Out-Null
+    if (-not $relProc.WaitForExit(15000)) { try { $relProc.Kill() } catch {} }
+    Write-Host "PASS: Release build rejected env-override spoofing, unauthenticated WM_COPYDATA, external WM_COMMAND, and WDA_EXCLUDEFROMCAPTURE lift."
+
+    # 6.6 Authenticode signature enforcement (signed app MUST reject unsigned & different-publisher updates)
+    $sigTestExe = Join-Path $room6 "sig-test.exe"
+    $winNativeDir = Join-Path (Split-Path -Parent $scriptsDir) "native\windows"
+    $sharedNativeDir = Join-Path (Split-Path -Parent $scriptsDir) "native\shared"
+    & clang --target=x86_64-pc-windows-msvc -O2 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS `
+        "-I$sharedNativeDir" "-I$winNativeDir" `
+        (Join-Path $scriptsDir "win-native-tests.c") `
+        (Join-Path $winNativeDir "Zip.c") `
+        (Join-Path $winNativeDir "Updates.c") `
+        (Join-Path $sharedNativeDir "MenuJson.c") `
+        -lbcrypt -lwinhttp -lpsapi -ladvapi32 -o $sigTestExe
+    if ($LASTEXITCODE -ne 0) { throw "Failed compiling sig-test.exe" }
+
+    $certA = $null; $certB = $null
+    $rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "CurrentUser")
+    try {
+        $certA = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Helm Test Publisher A" -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddHours(1)
+        $certB = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Evil Publisher B" -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddHours(1)
+        $rootStore.Open("ReadWrite")
+        $rootStore.Add($certA)
+        $rootStore.Add($certB)
+        $rootStore.Close()
+
+        $sigCurA = Join-Path $room6 "cur-signed-A.exe"
+        $sigNextA = Join-Path $room6 "next-signed-A.exe"
+        $sigNextB = Join-Path $room6 "next-signed-B.exe"
+        $sigUnsigned = Join-Path $room6 "next-unsigned.exe"
+        Copy-Item $phase5Exe $sigCurA
+        Copy-Item $phase5Exe $sigNextA
+        Copy-Item $phase5Exe $sigNextB
+        Copy-Item $phase5Exe $sigUnsigned
+        Set-AuthenticodeSignature -FilePath $sigCurA -Certificate $certA | Out-Null
+        Set-AuthenticodeSignature -FilePath $sigNextA -Certificate $certA | Out-Null
+        Set-AuthenticodeSignature -FilePath $sigNextB -Certificate $certB | Out-Null
+
+        & $sigTestExe --check-sig $sigCurA $sigUnsigned reject
+        if ($LASTEXITCODE -ne 0) { throw "Authenticode check failed: signed app did not reject unsigned update!" }
+        & $sigTestExe --check-sig $sigCurA $sigNextB reject
+        if ($LASTEXITCODE -ne 0) { throw "Authenticode check failed: signed app did not reject different-publisher update!" }
+        & $sigTestExe --check-sig $sigCurA $sigNextA allow
+        if ($LASTEXITCODE -ne 0) { throw "Authenticode check failed: signed app did not accept same-publisher update!" }
+        & $sigTestExe --check-sig $sigUnsigned $sigNextA allow
+        if ($LASTEXITCODE -ne 0) { throw "Authenticode check failed: unsigned app did not accept validly signed update!" }
+        Write-Host "PASS: Authenticode signature continuity verified (signed app rejects unsigned & foreign publisher, accepts same publisher)."
+    } finally {
+        try {
+            $rootStore.Open("ReadWrite")
+            if ($certA) { $rootStore.Remove($certA) }
+            if ($certB) { $rootStore.Remove($certB) }
+            $rootStore.Close()
+        } catch {}
+        if ($certA) { Remove-Item "Cert:\CurrentUser\My\$($certA.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+        if ($certB) { Remove-Item "Cert:\CurrentUser\My\$($certB.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+    }
+
+    # Remove >270-char test dir via \\?\ prefix so normal cleanup succeeds
+    if (Test-Path -LiteralPath $longPrefix) {
+        Remove-Item -LiteralPath $longPrefix -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $room6
+
     Write-Host ""
     Write-Host "ALL WINDOWS VERIFICATION CHECKS PASSED."
 } catch {

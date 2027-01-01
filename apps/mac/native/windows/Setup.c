@@ -109,6 +109,8 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_DESTROY:
             setup_hwnd = NULL;
             btn_count = 0;
+            if (bg_brush) { DeleteObject(bg_brush); bg_brush = NULL; }
+            if (card_brush) { DeleteObject(card_brush); card_brush = NULL; }
             if (!programmatic_close) HelmWinPost("setup", "closed", "");
             return 0;
         default:
@@ -174,7 +176,7 @@ static void ensure_setup_window(void) {
         wc.lpfnWndProc = setup_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR | LR_SHARED);
         wc.lpszClassName = SETUP_CLASS;
         RegisterClassExW(&wc);
         setup_class_reg = true;
@@ -395,6 +397,7 @@ void HelmWinSetupRefreshTheme(void) {
 }
 
 void helm_setup_show(const uint8_t *json, size_t length) {
+    if (length > 512u * 1024u) return;
     SetupArg *a = (SetupArg *)malloc(sizeof(SetupArg));
     if (!a) return;
     a->json = (char *)malloc(length + 1);

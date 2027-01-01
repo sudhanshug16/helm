@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 #ifndef AUDCLNT_STREAMFLAGS_LOOPBACK
 #define AUDCLNT_STREAMFLAGS_LOOPBACK 0x00020000
 #endif
@@ -199,8 +202,8 @@ static void wgc_destroy(WgcCtx *w) {
 
 static bool wgc_try_start(WgcCtx *w, HMONITOR mon, HWND win) {
     memset(w, 0, sizeof(*w));
-    w->combase = LoadLibraryW(L"combase.dll");
-    w->d3d11_mod = LoadLibraryW(L"d3d11.dll");
+    w->combase = LoadLibraryExW(L"combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    w->d3d11_mod = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!w->combase || !w->d3d11_mod) { wgc_destroy(w); return false; }
 
     fn_WindowsCreateStringReference p_mkstr = (fn_WindowsCreateStringReference)(void *)GetProcAddress(w->combase, "WindowsCreateStringReference");
@@ -459,21 +462,23 @@ static void enum_mf_webcams(char *out, size_t cap) {
         SUCCEEDED(MFEnumDeviceSources(attrs, &devs, &count)) && count > 0) {
         size_t u = (size_t)snprintf(out, cap, "[");
         UINT32 added = 0;
-        for (UINT32 i = 0; i < count && added < 8; i++) {
-            LPWSTR wname = NULL, wlink = NULL;
-            UINT32 nl = 0, ll = 0;
-            IMFActivate_GetAllocatedString(devs[i], &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &wname, &nl);
-            IMFActivate_GetAllocatedString(devs[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &wlink, &ll);
-            char name[256] = "Camera", id[512] = "", ename[320] = "", eid[640] = "";
-            if (wname) { HelmWinWideToUtf8(wname, name, sizeof(name)); CoTaskMemFree(wname); }
-            if (wlink) { HelmWinWideToUtf8(wlink, id, sizeof(id)); CoTaskMemFree(wlink); }
-            if (!id[0]) snprintf(id, sizeof(id), "cam:%u", i);
-            esc_json(name, ename, sizeof(ename));
-            esc_json(id, eid, sizeof(eid));
-            if (added > 0 && u + 2 < cap) out[u++] = ',';
-            int k = snprintf(out + u, cap - u, "{\"id\":\"%s\",\"name\":\"%s\"}", eid, ename);
-            if (k > 0 && u + (size_t)k < cap) u += (size_t)k;
-            added++;
+        for (UINT32 i = 0; i < count; i++) {
+            if (added < 8) {
+                LPWSTR wname = NULL, wlink = NULL;
+                UINT32 nl = 0, ll = 0;
+                IMFActivate_GetAllocatedString(devs[i], &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &wname, &nl);
+                IMFActivate_GetAllocatedString(devs[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &wlink, &ll);
+                char name[256] = "Camera", id[512] = "", ename[320] = "", eid[640] = "";
+                if (wname) { HelmWinWideToUtf8(wname, name, sizeof(name)); CoTaskMemFree(wname); }
+                if (wlink) { HelmWinWideToUtf8(wlink, id, sizeof(id)); CoTaskMemFree(wlink); }
+                if (!id[0]) snprintf(id, sizeof(id), "cam:%u", i);
+                esc_json(name, ename, sizeof(ename));
+                esc_json(id, eid, sizeof(eid));
+                if (added > 0 && u + 2 < cap) out[u++] = ',';
+                int k = snprintf(out + u, cap - u, "{\"id\":\"%s\",\"name\":\"%s\"}", eid, ename);
+                if (k > 0 && u + (size_t)k < cap) u += (size_t)k;
+                added++;
+            }
             IMFActivate_Release(devs[i]);
         }
         CoTaskMemFree(devs);
@@ -514,8 +519,8 @@ void helm_clips_look(void) {
 
 typedef struct WasapiStream {
     HANDLE        thread;
-    HANDLE        stop_ev;
     volatile LONG stop_flag;
+    volatile LONG refs;
     bool          loopback;
     char          dev_id[512];
     SRWLOCK       mu;
@@ -526,6 +531,15 @@ typedef struct WasapiStream {
     HANDLE        wav_fh;
     uint32_t      wav_bytes;
 } WasapiStream;
+
+static void ws_release(WasapiStream *ws) {
+    if (!ws) return;
+    if (InterlockedDecrement(&ws->refs) == 0) {
+        if (ws->wav_fh != INVALID_HANDLE_VALUE) CloseHandle(ws->wav_fh);
+        free(ws->ring);
+        free(ws);
+    }
+}
 
 static bool ws_is_float(const WAVEFORMATEX *wf) {
     if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
@@ -668,7 +682,27 @@ done:
     if (wf) CoTaskMemFree(wf);
     if (dev) IMMDevice_Release(dev);
     if (en) IMMDeviceEnumerator_Release(en);
+    if (ws->wav_fh != INVALID_HANDLE_VALUE) {
+        // Patch RIFF WAV header (16 kHz mono s16le) on thread exit so owner never races on wav_fh.
+        uint8_t hdr[44];
+        uint32_t data_sz = ws->wav_bytes;
+        uint32_t riff_sz = 36u + data_sz;
+        memcpy(hdr + 0, "RIFF", 4); memcpy(hdr + 4, &riff_sz, 4);
+        memcpy(hdr + 8, "WAVEfmt ", 8);
+        uint32_t fmt_sz = 16, rate = 16000, bps = 32000;
+        uint16_t tag = 1, ch = 1, align = 2, bits = 16;
+        memcpy(hdr + 16, &fmt_sz, 4); memcpy(hdr + 20, &tag, 2); memcpy(hdr + 22, &ch, 2);
+        memcpy(hdr + 24, &rate, 4); memcpy(hdr + 28, &bps, 4); memcpy(hdr + 32, &align, 2);
+        memcpy(hdr + 34, &bits, 2); memcpy(hdr + 36, "data", 4); memcpy(hdr + 40, &data_sz, 4);
+        LARGE_INTEGER zero; zero.QuadPart = 0;
+        SetFilePointerEx(ws->wav_fh, zero, NULL, FILE_BEGIN);
+        DWORD wr = 0;
+        WriteFile(ws->wav_fh, hdr, 44, &wr, NULL);
+        CloseHandle(ws->wav_fh);
+        ws->wav_fh = INVALID_HANDLE_VALUE;
+    }
     if (com_inited) CoUninitialize();
+    ws_release(ws);
     return 0;
 }
 
@@ -678,6 +712,7 @@ static WasapiStream *ws_start(bool loopback, const char *dev_id, const char *wav
     InitializeSRWLock(&ws->mu);
     ws->loopback = loopback;
     ws->wav_fh = INVALID_HANDLE_VALUE;
+    ws->refs = 2; // 1 for owner, 1 for ws_thread_fn
     if (dev_id) snprintf(ws->dev_id, sizeof(ws->dev_id), "%s", dev_id);
     ws->ring = (int16_t *)malloc(AUDIO_RING_SAMPLES * sizeof(int16_t));
     if (!ws->ring) { free(ws); return NULL; }
@@ -709,27 +744,9 @@ static void ws_stop(WasapiStream *ws) {
     if (ws->thread) {
         WaitForSingleObject(ws->thread, 3000);
         CloseHandle(ws->thread);
+        ws->thread = NULL;
     }
-    if (ws->wav_fh != INVALID_HANDLE_VALUE) {
-        // Patch RIFF WAV header (16 kHz mono s16le).
-        uint8_t hdr[44];
-        uint32_t data_sz = ws->wav_bytes;
-        uint32_t riff_sz = 36u + data_sz;
-        memcpy(hdr + 0, "RIFF", 4); memcpy(hdr + 4, &riff_sz, 4);
-        memcpy(hdr + 8, "WAVEfmt ", 8);
-        uint32_t fmt_sz = 16, rate = 16000, bps = 32000;
-        uint16_t tag = 1, ch = 1, align = 2, bits = 16;
-        memcpy(hdr + 16, &fmt_sz, 4); memcpy(hdr + 20, &tag, 2); memcpy(hdr + 22, &ch, 2);
-        memcpy(hdr + 24, &rate, 4); memcpy(hdr + 28, &bps, 4); memcpy(hdr + 32, &align, 2);
-        memcpy(hdr + 34, &bits, 2); memcpy(hdr + 36, "data", 4); memcpy(hdr + 40, &data_sz, 4);
-        LARGE_INTEGER zero; zero.QuadPart = 0;
-        SetFilePointerEx(ws->wav_fh, zero, NULL, FILE_BEGIN);
-        DWORD wr = 0;
-        WriteFile(ws->wav_fh, hdr, 44, &wr, NULL);
-        CloseHandle(ws->wav_fh);
-    }
-    free(ws->ring);
-    free(ws);
+    ws_release(ws);
 }
 
 static size_t ws_pop(WasapiStream *ws, int16_t *out, size_t max_samples) {
@@ -750,6 +767,7 @@ static size_t ws_pop(WasapiStream *ws, int16_t *out, size_t max_samples) {
 typedef struct CamReader {
     HANDLE        thread;
     volatile LONG stop_flag;
+    volatile LONG refs;
     char          cam_id[512];
     SRWLOCK       mu;
     uint8_t      *bgra;
@@ -757,12 +775,20 @@ typedef struct CamReader {
     int           h;
 } CamReader;
 
+static void cam_release(CamReader *cr) {
+    if (!cr) return;
+    if (InterlockedDecrement(&cr->refs) == 0) {
+        free(cr->bgra);
+        free(cr);
+    }
+}
+
 static DWORD WINAPI cam_thread_fn(LPVOID raw) {
     CamReader *cr = (CamReader *)raw;
     HRESULT chr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool com_inited = SUCCEEDED(chr);
     bool mf_up = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
-    if (!mf_up) { if (com_inited) CoUninitialize(); return 0; }
+    if (!mf_up) { if (com_inited) CoUninitialize(); cam_release(cr); return 0; }
 
     IMFAttributes *attrs = NULL;
     IMFActivate **devs = NULL;
@@ -817,16 +843,18 @@ static DWORD WINAPI cam_thread_fn(LPVOID raw) {
                                 IMFMediaBuffer *mb = NULL;
                                 if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(samp, &mb)) && mb) {
                                     BYTE *ptr = NULL; DWORD cur_len = 0;
-                                    if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &ptr, NULL, &cur_len)) && cur_len >= (DWORD)(cw * ch * 4)) {
-                                        AcquireSRWLockExclusive(&cr->mu);
-                                        if (cr->w != cw || cr->h != ch) {
-                                            free(cr->bgra);
-                                            cr->bgra = (uint8_t *)malloc((size_t)cw * (size_t)ch * 4u);
-                                            cr->w = cw; cr->h = ch;
+                                    if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &ptr, NULL, &cur_len))) {
+                                        if (cur_len >= (DWORD)(cw * ch * 4)) {
+                                            AcquireSRWLockExclusive(&cr->mu);
+                                            if (cr->w != cw || cr->h != ch) {
+                                                free(cr->bgra);
+                                                cr->bgra = (uint8_t *)malloc((size_t)cw * (size_t)ch * 4u);
+                                                cr->w = cw; cr->h = ch;
+                                            }
+                                            if (cr->bgra) memcpy(cr->bgra, ptr, (size_t)cw * (size_t)ch * 4u);
+                                            ReleaseSRWLockExclusive(&cr->mu);
+                                            HelmWinClipsBubbleSetFrame(ptr, cw, ch);
                                         }
-                                        if (cr->bgra) memcpy(cr->bgra, ptr, (size_t)cw * (size_t)ch * 4u);
-                                        ReleaseSRWLockExclusive(&cr->mu);
-                                        HelmWinClipsBubbleSetFrame(ptr, cw, ch);
                                         IMFMediaBuffer_Unlock(mb);
                                     }
                                     IMFMediaBuffer_Release(mb);
@@ -852,6 +880,7 @@ done:
     if (attrs) IMFAttributes_Release(attrs);
     MFShutdown();
     if (com_inited) CoUninitialize();
+    cam_release(cr);
     return 0;
 }
 
@@ -859,6 +888,7 @@ static CamReader *cam_start(const char *cam_id) {
     CamReader *cr = (CamReader *)calloc(1, sizeof(CamReader));
     if (!cr) return NULL;
     InitializeSRWLock(&cr->mu);
+    cr->refs = 2; // 1 for owner, 1 for cam_thread_fn
     if (cam_id) snprintf(cr->cam_id, sizeof(cr->cam_id), "%s", cam_id);
     cr->thread = CreateThread(NULL, 0, cam_thread_fn, cr, 0, NULL);
     if (!cr->thread) { free(cr); return NULL; }
@@ -868,9 +898,8 @@ static CamReader *cam_start(const char *cam_id) {
 static void cam_stop(CamReader *cr) {
     if (!cr) return;
     InterlockedExchange(&cr->stop_flag, 1);
-    if (cr->thread) { WaitForSingleObject(cr->thread, 3000); CloseHandle(cr->thread); }
-    free(cr->bgra);
-    free(cr);
+    if (cr->thread) { WaitForSingleObject(cr->thread, 3000); CloseHandle(cr->thread); cr->thread = NULL; }
+    cam_release(cr);
 }
 
 static void composite_circle(uint8_t *dst, int dw, int dh, CamReader *cr, int cx, int cy, int r) {
@@ -956,7 +985,7 @@ static bool gdi_grab_frame(uint8_t *dst_bgra, int x, int y, int w, int h) {
 }
 
 void helm_clips_open(const uint8_t *json, size_t len) {
-    if (!json || len == 0) return;
+    if (!json || len == 0 || len > 512u * 1024u) return;
     char id[128] = "", source[128] = "", cam_id[512] = "", mic_id[512] = "";
     bool camera = false, mic = false, sound = false;
     HelmParseJsonString((const char *)json, len, "id", id, sizeof(id));
@@ -1006,10 +1035,11 @@ void helm_clips_open(const uint8_t *json, size_t len) {
     rec_camera = camera; rec_mic = mic; rec_sound = sound;
     ReleaseSRWLockExclusive(&rec_mu);
 
-    char opened[384];
+    char eid[192], opened[448];
+    esc_json(id, eid, sizeof(eid));
     snprintf(opened, sizeof(opened),
              "{\"id\":\"%s\",\"w\":%d,\"h\":%d,\"area\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d},\"silent\":false}",
-             id, w, h, x, y, w, h);
+             eid, w, h, x, y, w, h);
     HelmWinPost("clips", "opened", opened);
 }
 
@@ -1120,12 +1150,15 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
         }
     }
 
+    char eid[192];
+    esc_json(id, eid, sizeof(eid));
+
     if (!writer_ok) {
         ws_stop(mic_ws);
         ws_stop(sys_ws);
-        char broken[320];
+        char broken[384];
         snprintf(broken, sizeof(broken),
-                 "{\"id\":\"%s\",\"why\":\"Windows Media Foundation H.264 encoder could not be initialized.\"}", id);
+                 "{\"id\":\"%s\",\"why\":\"Windows Media Foundation H.264 encoder could not be initialized.\"}", eid);
         HelmWinPost("clips", "broken", broken);
         if (ain) IMFMediaType_Release(ain);
         if (aout) IMFMediaType_Release(aout);
@@ -1233,15 +1266,15 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
         if (now - last_tick >= 200) {
             last_tick = now;
             LONG lvl = mic_ws ? InterlockedCompareExchange(&mic_ws->level, 0, 0) : 0;
-            char tick[192];
-            snprintf(tick, sizeof(tick), "{\"id\":\"%s\",\"ms\":%llu,\"level\":%ld}", id, (unsigned long long)elapsed, (long)lvl);
+            char tick[256];
+            snprintf(tick, sizeof(tick), "{\"id\":\"%s\",\"ms\":%llu,\"level\":%ld}", eid, (unsigned long long)elapsed, (long)lvl);
             HelmWinPost("clips", "tick", tick);
         }
         if (now - last_piece >= 2000) {
             last_piece = now;
-            char piece[256];
+            char piece[320];
             snprintf(piece, sizeof(piece), "{\"id\":\"%s\",\"ms\":%llu,\"bytes\":%llu}",
-                     id, (unsigned long long)elapsed, (unsigned long long)file_size_utf8(video));
+                     eid, (unsigned long long)elapsed, (unsigned long long)file_size_utf8(video));
             HelmWinPost("clips", "piece", piece);
         }
 
@@ -1267,26 +1300,34 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
 
     ULONGLONG elapsed = GetTickCount64() - started;
     if (elapsed == 0) elapsed = 100;
-    char stopped[256];
+    char stopped[320];
     snprintf(stopped, sizeof(stopped), "{\"id\":\"%s\",\"ms\":%llu,\"bytes\":%llu}",
-             id, (unsigned long long)elapsed, (unsigned long long)file_size_utf8(video));
+             eid, (unsigned long long)elapsed, (unsigned long long)file_size_utf8(video));
     HelmWinPost("clips", "stopped", stopped);
     return 0;
 }
 
+void helm_clips_stop(int32_t save);
+
 void helm_clips_roll(const uint8_t *json, size_t len) {
-    if (!json || len == 0) return;
+    if (!json || len == 0 || len > 512u * 1024u) return;
+    helm_clips_stop(0);
     AcquireSRWLockExclusive(&rec_mu);
     HelmParseJsonString((const char *)json, len, "video", rec_video, sizeof(rec_video));
     HelmParseJsonString((const char *)json, len, "sound", rec_audio_wav, sizeof(rec_audio_wav));
     HelmParseJsonString((const char *)json, len, "picture", rec_thumb, sizeof(rec_thumb));
-    rec_rate = (uint32_t)HelmParseJsonNumber((const char *)json, len, "rate", 2800000);
+    double raw_rate = HelmParseJsonNumber((const char *)json, len, "rate", 2800000);
+    if (raw_rate < 250000.0) raw_rate = 250000.0;
+    if (raw_rate > 20000000.0) raw_rate = 20000000.0;
+    rec_rate = (uint32_t)raw_rate;
     rec_cx = rec_cy = rec_cr = 0;
     const char *cs = NULL; size_t cl = 0;
     if (HelmParseJsonSlice((const char *)json, len, "circle", &cs, &cl)) {
         rec_cx = (int)HelmParseJsonNumber(cs, cl, "x", 0);
         rec_cy = (int)HelmParseJsonNumber(cs, cl, "y", 0);
         rec_cr = (int)HelmParseJsonNumber(cs, cl, "r", 0);
+        if (rec_cr < 0) rec_cr = 0;
+        if (rec_cr > 300) rec_cr = 300;
     }
     InterlockedExchange(&rec_stop_flag, 0);
     InterlockedExchange(&rec_paused_flag, 0);

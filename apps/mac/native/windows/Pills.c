@@ -9,6 +9,7 @@
 #include "MenuJson.h"
 
 #include <commdlg.h>
+#include <objbase.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 typedef struct TextArg { char *buf; size_t len; } TextArg;
 
 static TextArg *make_arg(const uint8_t *p, size_t len) {
+    if (len > 512u * 1024u) return NULL;
     TextArg *a = (TextArg *)malloc(sizeof(TextArg));
     if (!a) return NULL;
     a->buf = (char *)malloc(len + 1);
@@ -267,9 +269,22 @@ static size_t cp_last_len = 0;
 
 static void render_cp_from_json(const char *json, size_t len);
 
+static size_t pill_esc_json(const char *s, char *out, size_t cap) {
+    size_t n = 0;
+    for (size_t i = 0; s && s[i] && n + 6 < cap; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+        else if (c >= 0x20) { out[n++] = (char)c; }
+    }
+    if (cap) out[n] = '\0';
+    return n;
+}
+
 static void post_clip_pick(const char *id, const char *val) {
-    char json[384];
-    snprintf(json, sizeof(json), "{\"id\":\"%s\",\"value\":\"%s\"}", id ? id : "", val ? val : "");
+    char eid[160], eval[320], json[512];
+    pill_esc_json(id ? id : "", eid, sizeof(eid));
+    pill_esc_json(val ? val : "", eval, sizeof(eval));
+    snprintf(json, sizeof(json), "{\"id\":\"%s\",\"value\":\"%s\"}", eid, eval);
     HelmWinPost("clips", "pick", json);
 }
 
@@ -322,6 +337,7 @@ static LRESULT CALLBACK cp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         case WM_DESTROY:
             cp_hwnd = NULL;
             cp_btn_count = 0;
+            if (cp_bg_brush) { DeleteObject(cp_bg_brush); cp_bg_brush = NULL; }
             if (!cp_prog_close) HelmWinPost("clips", "closed", "");
             return 0;
         default:
@@ -361,7 +377,7 @@ static void render_cp_from_json(const char *json, size_t len) {
             wc.lpfnWndProc = cp_wndproc;
             wc.hInstance = inst;
             wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-            wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+            wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR | LR_SHARED);
             wc.lpszClassName = CP_CLASS;
             RegisterClassExW(&wc);
             cp_class_reg = true;
@@ -790,7 +806,7 @@ static void render_cb_ui(void *raw) {
     int r = (int)HelmParseJsonNumber(a->buf, a->len, "r", 64);
     int cx = (int)HelmParseJsonNumber(a->buf, a->len, "x", 96);
     int cy = (int)HelmParseJsonNumber(a->buf, a->len, "y", 500);
-    if (r < 24) r = 64;
+    if (r < 24 || r > 300) r = 64;
     if (!cb_hwnd || !IsWindow(cb_hwnd)) {
         HINSTANCE inst = GetModuleHandleW(NULL);
         if (!cb_class_reg) {
@@ -811,12 +827,12 @@ static void render_cb_ui(void *raw) {
         if (cb_hwnd) {
             HelmWinStyleWindow(cb_hwnd, true, true, false);
             HRGN rgn = CreateEllipticRgn(0, 0, r * 2, r * 2);
-            if (rgn) SetWindowRgn(cb_hwnd, rgn, TRUE);
+            if (rgn && !SetWindowRgn(cb_hwnd, rgn, TRUE)) DeleteObject(rgn);
         }
     } else {
         SetWindowPos(cb_hwnd, HWND_TOPMOST, cx - r, cy - r, r * 2, r * 2, SWP_NOACTIVATE);
         HRGN rgn = CreateEllipticRgn(0, 0, r * 2, r * 2);
-        if (rgn) SetWindowRgn(cb_hwnd, rgn, TRUE);
+        if (rgn && !SetWindowRgn(cb_hwnd, rgn, TRUE)) DeleteObject(rgn);
     }
     if (cb_hwnd) ShowWindow(cb_hwnd, SW_SHOWNOACTIVATE);
     free(a->buf); free(a);
@@ -832,6 +848,8 @@ void helm_clips_bubble(const uint8_t *json, size_t len) {
 static DWORD WINAPI save_dialog_thread(LPVOID raw) {
     TextArg *a = (TextArg *)raw;
     if (!a) return 0;
+    HRESULT chr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool com_inited = SUCCEEDED(chr);
     char name[256] = "clip.mp4";
     HelmParseJsonString(a->buf, a->len, "name", name, sizeof(name));
     free(a->buf); free(a);
@@ -853,6 +871,7 @@ static DWORD WINAPI save_dialog_thread(LPVOID raw) {
     } else {
         HelmWinPost("clips", "place", "");
     }
+    if (com_inited) CoUninitialize();
     return 0;
 }
 

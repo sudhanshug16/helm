@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011u
 #endif
@@ -47,9 +50,9 @@ typedef struct DispatchItem {
 void HelmWinUiDispatch(HelmWinUiFn fn, void *ctx) {
     if (!fn) return;
     HWND hwnd = HelmWinTrayHwnd();
-    if (!hwnd) { fn(ctx); return; }
+    if (!hwnd) return;
     DispatchItem *it = (DispatchItem *)malloc(sizeof(DispatchItem));
-    if (!it) { fn(ctx); return; }
+    if (!it) return;
     it->fn = fn;
     it->ctx = ctx;
     if (!PostMessageW(hwnd, WM_APP_UI_DISPATCH, 0, (LPARAM)it)) free(it);
@@ -139,12 +142,13 @@ int HelmWinScale(int px, int dpi) {
 
 void HelmWinStyleWindow(HWND hwnd, bool dark, bool exclude_capture, bool rounded) {
     if (!hwnd) return;
-    HICON ico = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+    // LR_SHARED reuses one cached HICON handle rather than allocating a new USER handle on every call.
+    HICON ico = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR | LR_SHARED);
     if (ico) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ico);
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ico);
     }
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dwm) {
         fn_DwmSetWindowAttribute p_attr =
             (fn_DwmSetWindowAttribute)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
@@ -205,6 +209,18 @@ HFONT HelmWinUiFontDpi(int style, int dpi) {
 }
 
 HFONT HelmWinUiFont(int style) { return HelmWinUiFontDpi(style, 96); }
+
+void HelmWinUiCleanup(void) {
+    for (int i = 0; i < 4; i++) {
+        for (int k = 0; k < 4; k++) {
+            if (g_fonts[i].f[k]) {
+                DeleteObject(g_fonts[i].f[k]);
+                g_fonts[i].f[k] = NULL;
+            }
+        }
+        g_fonts[i].dpi = 0;
+    }
+}
 
 // --- Windows 11 Fluent GDI drawing helpers ------------------------------------------------------------------------------
 
@@ -389,7 +405,7 @@ static bool write_png_chunk(HANDLE fh, const char type[4], const uint8_t *data, 
 }
 
 bool HelmWinWritePngBgra(const char *path_utf8, const uint8_t *bgra, int width, int height) {
-    if (!path_utf8 || !path_utf8[0] || !bgra || width <= 0 || height <= 0) return false;
+    if (!path_utf8 || !path_utf8[0] || !bgra || width <= 0 || height <= 0 || width > 8192 || height > 8192) return false;
     wchar_t wpath[4096];
     size_t wn = HelmWinUtf8ToWide(path_utf8, strlen(path_utf8), wpath, 4096);
     if (wn == 0) return false;
@@ -469,7 +485,7 @@ static void flush_dwm_and_paint(HWND hwnd) {
     for (int i = 0; i < 64 && PeekMessageW(&m, NULL, WM_PAINT, WM_PAINT, PM_REMOVE); i++) {
         DispatchMessageW(&m);
     }
-    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dwm) {
         fn_DwmFlush p_flush = (fn_DwmFlush)(void *)GetProcAddress(dwm, "DwmFlush");
         if (p_flush) { p_flush(); p_flush(); }
@@ -480,6 +496,8 @@ static void flush_dwm_and_paint(HWND hwnd) {
 typedef BOOL (WINAPI *fn_GetWindowDisplayAffinity)(HWND, DWORD *);
 
 bool HelmWinCaptureHwndPng(HWND hwnd, const char *path_utf8) {
+    // Lifting WDA_EXCLUDEFROMCAPTURE is strictly forbidden in release builds.
+    if (HelmWinIsReleased()) return false;
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
 
     // Windows excludes WDA_EXCLUDEFROMCAPTURE windows from PrintWindow (rendering them solid black).
@@ -633,7 +651,7 @@ void helm_ask(const uint8_t *json, size_t length) {
     if (!a) return;
     snprintf(a->to, sizeof(a->to), "quit");
     snprintf(a->kind, sizeof(a->kind), "answer");
-    if (json && length > 0) {
+    if (json && length > 0 && length <= 65536) {
         HelmParseJsonString((const char *)json, length, "to", a->to, sizeof(a->to));
         HelmParseJsonString((const char *)json, length, "kind", a->kind, sizeof(a->kind));
         HelmParseJsonString((const char *)json, length, "title", a->title, sizeof(a->title));

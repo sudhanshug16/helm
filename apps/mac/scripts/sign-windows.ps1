@@ -60,6 +60,12 @@ if (-not $dlib -or -not (Test-Path $dlib)) {
     $dlib = $existing.FullName
 }
 
+# Verify the downloaded signing library carries a valid Microsoft Authenticode signature before executing it.
+$dlibSig = Get-AuthenticodeSignature -LiteralPath $dlib
+if ($dlibSig.Status -ne "Valid" -or -not ($dlibSig.SignerCertificate.Subject -like "*CN=Microsoft Corporation*")) {
+    throw "Refusing untrusted Azure.CodeSigning.Dlib.dll (status=$($dlibSig.Status), subject=$($dlibSig.SignerCertificate.Subject))"
+}
+
 $metaPath = Join-Path ($env:RUNNER_TEMP ? $env:RUNNER_TEMP : $env:TEMP) "azure-signing-metadata.json"
 $meta = @{
     Endpoint               = $env:AZURE_SIGNING_ENDPOINT

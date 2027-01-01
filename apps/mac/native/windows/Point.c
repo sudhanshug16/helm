@@ -157,6 +157,11 @@ static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (mk_hwnd && IsWindowVisible(mk_hwnd)) HelmWinPost("point", "cancel", "");
             HelmWinPost("point", "close", "");
             return 0;
+        case WM_DESTROY:
+            pt_hwnd = NULL;
+            if (pt_bg_brush) { DeleteObject(pt_bg_brush); pt_bg_brush = NULL; }
+            if (pt_edit_brush) { DeleteObject(pt_edit_brush); pt_edit_brush = NULL; }
+            return 0;
         default:
             break;
     }
@@ -496,10 +501,12 @@ static DWORD WINAPI front_uia_thread(LPVOID raw) {
     return 0;
 }
 
+static volatile LONG active_hit_workers = 0;
+
 typedef struct HitJob { int no; POINT pt; } HitJob;
 static DWORD WINAPI hit_uia_thread(LPVOID raw) {
     HitJob *hj = (HitJob *)raw;
-    if (!hj) return 0;
+    if (!hj) { InterlockedDecrement(&active_hit_workers); return 0; }
     int no = hj->no;
     POINT pt = hj->pt;
     free(hj);
@@ -515,18 +522,21 @@ static DWORD WINAPI hit_uia_thread(LPVOID raw) {
         char resp[96];
         snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"helm\"}", no);
         HelmWinPost("point", "hit", resp);
+        InterlockedDecrement(&active_hit_workers);
         return 0;
     }
     if (r.timed_out) {
         char resp[96];
         snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"slow\"}", no);
         HelmWinPost("point", "hit", resp);
+        InterlockedDecrement(&active_hit_workers);
         return 0;
     }
     if (!r.ok && !r.app[0] && !r.window[0]) {
         char resp[96];
         snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"none\"}", no);
         HelmWinPost("point", "hit", resp);
+        InterlockedDecrement(&active_hit_workers);
         return 0;
     }
 
@@ -553,6 +563,7 @@ static DWORD WINAPI hit_uia_thread(LPVOID raw) {
         HelmWinPost("point", "hit", resp);
         free(resp);
     }
+    InterlockedDecrement(&active_hit_workers);
     return 0;
 }
 
@@ -679,8 +690,8 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
         fy = (int)HelmParseJsonNumber(fs, fl, "y", fy);
         int rw = (int)HelmParseJsonNumber(fs, fl, "width", fw);
         int rh = (int)HelmParseJsonNumber(fs, fl, "height", fh);
-        if (rw >= 460) fw = rw;
-        if (rh >= 98) fh = rh;
+        if (rw >= 460 && rw <= 1600) fw = rw;
+        if (rh >= 98 && rh <= 1000) fh = rh;
     }
     int sw = HelmWinScale(fw, dpi), sh = HelmWinScale(fh, dpi);
     RECT work;
@@ -796,14 +807,24 @@ static void point_do_ui(void *raw) {
             else free(fj);
         }
     } else if (strcmp(a->what, "hit") == 0) {
-        HitJob *hj = (HitJob *)calloc(1, sizeof(HitJob));
-        if (hj) {
-            hj->no = (int)HelmParseJsonNumber(a->data, a->data_len, "no", 0);
-            hj->pt.x = (LONG)HelmParseJsonNumber(a->data, a->data_len, "x", 0);
-            hj->pt.y = (LONG)HelmParseJsonNumber(a->data, a->data_len, "y", 0);
-            HANDLE t = CreateThread(NULL, 0, hit_uia_thread, hj, 0, NULL);
-            if (t) CloseHandle(t);
-            else free(hj);
+        int no = (int)HelmParseJsonNumber(a->data, a->data_len, "no", 0);
+        if (InterlockedIncrement(&active_hit_workers) > 6) {
+            InterlockedDecrement(&active_hit_workers);
+            char resp[96];
+            snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"slow\"}", no);
+            HelmWinPost("point", "hit", resp);
+        } else {
+            HitJob *hj = (HitJob *)calloc(1, sizeof(HitJob));
+            if (hj) {
+                hj->no = no;
+                hj->pt.x = (LONG)HelmParseJsonNumber(a->data, a->data_len, "x", 0);
+                hj->pt.y = (LONG)HelmParseJsonNumber(a->data, a->data_len, "y", 0);
+                HANDLE t = CreateThread(NULL, 0, hit_uia_thread, hj, 0, NULL);
+                if (t) CloseHandle(t);
+                else { free(hj); InterlockedDecrement(&active_hit_workers); }
+            } else {
+                InterlockedDecrement(&active_hit_workers);
+            }
         }
     } else if (strcmp(a->what, "shoot") == 0) {
         ShootArg *s = (ShootArg *)calloc(1, sizeof(ShootArg));
@@ -835,6 +856,7 @@ void HelmWinPointRefreshTheme(void) {
 }
 
 void helm_point_do(const uint8_t *what, size_t what_len, const uint8_t *data, size_t data_len) {
+    if (!what || what_len == 0 || what_len > 64 || data_len > 512u * 1024u) return;
     PointArg *a = (PointArg *)calloc(1, sizeof(PointArg));
     if (!a) return;
     a->what = (char *)malloc(what_len + 1);
