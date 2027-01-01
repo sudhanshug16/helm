@@ -59,6 +59,8 @@ export interface ToolSetupResult {
 }
 
 export interface ToolUnsetupInput extends ToolConfigOptions {
+  /** Claude Code goes on without its first-start questions, which would ask somebody who just signed in to do so again. */
+  keepOnboarding?: boolean;
   dryRun?: boolean;
 }
 
@@ -721,7 +723,7 @@ export function unsetupClaude(input: ToolUnsetupInput = {}): ToolUnsetupResult {
     }
   }
 
-  if (saved && saved.previousOnboarding !== undefined && saved.previousOnboarding !== true && existsSync(claudeJsonFile)) {
+  if (saved && !input.keepOnboarding && saved.previousOnboarding !== undefined && saved.previousOnboarding !== true && existsSync(claudeJsonFile)) {
     const existing = readJsonObject(claudeJsonFile);
     const next = { ...existing.data };
     if (saved.previousOnboarding === null) {
@@ -1301,7 +1303,7 @@ export async function keepToolsOnHub(opts: {
       // Read again: the person may have changed it meanwhile.
       const now = hubSetup(tool, { env });
       if (next === "own") {
-        if (now && unsetupTool(tool, { env }).changed) opts.changed(tool, null);
+        if (now && unsetupTool(tool, { env, keepOnboarding: true }).changed) opts.changed(tool, null);
         return;
       }
       const to = next?.ready ? next : inPod ? next?.at : undefined;

@@ -65,7 +65,7 @@ const LOGIN_TTL_MS = { yes: 10 * 60_000, no: 30_000 };
 /** A login the vendor refused is left alone this long, although the harness still calls itself signed in. */
 const REFUSED_MS = 10 * 60_000;
 /** Before a turn, the Hub's answer may be this old. */
-export const TURN_MAX_AGE_MS = 10_000;
+const TURN_MAX_AGE_MS = 10_000;
 
 const LOGIN_ERROR = /not logged in|please run \/login|run `?codex login|invalid (x-)?api[- ]key|api key not valid|invalid_grant|invalid authentication|authentication_error|failed to authenticate|oauth token|token (has )?expired|could not be refreshed|refresh token|unauthori[sz]ed|\b401\b|sign in first/i;
 /** The vendor refused this computer's login (not a limit, an outage or a bad request). */

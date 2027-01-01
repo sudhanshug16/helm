@@ -575,6 +575,7 @@ describe("the CLIs' own settings", () => {
     await s.look();
     await until(() => !s.settings().claude && !s.settings().codex);
     expect(await s.typeClaude()).toBe("claude with its own login");
+    expect(JSON.parse(readFileSync(join(s.home, ".claude.json"), "utf8")).hasCompletedOnboarding).toBe(true);
 
     await s.configure({ agentMode: "hub_first" });
     await until(() => s.settings().claude === "team-claude");
