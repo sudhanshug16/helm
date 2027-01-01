@@ -1,7 +1,7 @@
 import type { HelmCore } from "@helm/core";
-import type { ConnectorConfig, ConnectorStatus } from "@helm/protocol";
+import { SLACK_MENTIONS_TRIGGER_ID, SLACK_TRIGGER_ID, type ConnectorConfig, type ConnectorStatus } from "@helm/protocol";
 import type { SecretStore } from "../../secrets";
-import { linkedBy, type TriggerEvents } from "../../triggers/events";
+import type { TriggerEvents } from "../../triggers/events";
 import { errorMessage, type Logger } from "../../util/log";
 import { configString, connectorSecret, publishConnectorStatus, seedConnector } from "./config";
 
@@ -42,6 +42,9 @@ interface SocketConfig {
   connector: ConnectorConfig;
   appToken: string;
 }
+
+/** These two only pass what people write in Slack on to Helm's main chat. */
+const TO_HELM = [SLACK_TRIGGER_ID, SLACK_MENTIONS_TRIGGER_ID];
 
 const IGNORED_SUBTYPES = new Set([
   "bot_message",
@@ -150,10 +153,10 @@ export class SlackConnector {
       author: { type: message.isOwner ? "owner" as const : "team_member" as const, id: user, name: actorName },
       text: `[slack ${channel}] ${text}\n\n(Slack ${channel}, thread_ts ${threadTs}; reply with slack_post_message)`,
     };
-    const links = core.threadLinks.findWatchedByKind("slack_thread", `${channel}:${threadTs}`).filter(linkedBy(receivedAt));
-    for (const link of links) events.tell(link, event);
-    // A linked chat answers it. Helm's main chat must not do so as well.
-    events.offer(event, new Set(links.length ? [...links.map((link) => link.threadId), ...events.slackChats()] : []));
+    // Either the linked chats answer it or Helm's main chat, and never both.
+    const told = events.tellLinked([["slack_thread", `${channel}:${threadTs}`]], event, receivedAt, TO_HELM);
+    if (told.size) for (const id of TO_HELM) { const main = core.getTrigger(id)?.threadId; if (main) told.add(main); }
+    events.offer(event, told);
   }
 
   /* ---------------------------- Socket Mode -------------------------------- */

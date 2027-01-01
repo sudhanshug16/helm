@@ -2,8 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import { helmAgentTemplate, newId, NOBODY, SLACK_MENTIONS_TRIGGER_ID, SLACK_TRIGGER_ID, type PodId, type Trigger } from "@helm/protocol";
 import { seedConnector } from "../events/connectors/config";
+import { GithubConnector } from "../events/connectors/github";
 import { SlackConnector } from "../events/connectors/slack";
 import { InternalEvents } from "../events/internal-events";
+import { HubEventRouter } from "../hub/event-router";
+import { GithubPrWatcher } from "../integrations/github-pr-watcher";
 import { SecretStore } from "../secrets";
 import type { Desk } from "../triggers/desk";
 import { TriggerEvents, type TriggerEvent } from "../triggers/events";
@@ -210,6 +213,124 @@ describe("Slack", () => {
     expect(core.threads.transcript(chat.id)).toMatchObject([{ authorType: "owner", authorName: "Kim", content: "[slack C1] it works\n\n(Slack C1, thread_ts 100.000100; reply with slack_post_message)" }]);
     expect([turns(core, { id: SLACK_TRIGGER_ID }).length, turns(core, log).length]).toEqual([0, 1]);
   });
+
+  /** Every turn there is for it, on the computer that gets the event after the first one died. */
+  const started = (core: HelmCore) => core.listRuns({ limit: 200 }).items.map((run) => run.threadId);
+
+  test("S17: who answers stays the one who got it first: Helm's main chat, also when a chat is linked before the event comes again", () => {
+    for (const when of ["after the event", "before it, and heard of late", "again"]) {
+      const { first, others: [second], made } = pods(2);
+      first.core.seedSlackTrigger();
+      const link = { kind: "slack_thread", externalId: "C1:100.000100" };
+      const side = second!.core.createThread({ title: "Side" });
+      if (when === "again") second!.core.removeThreadLink(second!.core.attachThreadLink({ threadId: side.id, ...link }).link.id);
+      sync(made);
+      now += 1_000;
+      if (when.startsWith("before")) second!.core.attachThreadLink({ threadId: side.id, ...link });
+      now += 1_000;
+      const message = post("C1", "@helm is it down?", { thread_ts: "100.000100" }), received = at();
+      slack(first).handleEnvelope(message, received);
+      const main = first.core.ensureRoleMainThread().id;
+      expect(started(first.core)).toEqual([main]);
+      now += 40_000;
+      if (!when.startsWith("before")) second!.core.attachThreadLink({ threadId: side.id, ...link });
+      sync(made);
+      now += 10_000;
+      // From the Hub with the time it came there, and from the socket, which knows none.
+      slack(second!).handleEnvelope(message, received);
+      slack(second!).handleEnvelope(message);
+      sync(made);
+      for (const { core } of made) expect([when, started(core)]).toEqual([when, [main]]);
+      // What comes from now on is for the linked chat.
+      slack(second!).handleEnvelope(post("C1", "and now?", { thread_ts: "100.000100" }));
+      expect(started(second!.core).sort()).toEqual([main, side.id].sort());
+    }
+  });
+
+  test("S17: who answers stays the one who got it first: the linked chat, also when it is put away or unlinked before the event comes again", () => {
+    for (const gone of ["archived", "unlinked", "not watched", "another chat linked"]) {
+      const { first, others: [second], made } = pods(2);
+      const { core } = first;
+      core.seedSlackTrigger();
+      const chat = core.createThread({ title: "Escalation" }), own = on(core, "slack.*", [], { threadId: chat.id }), link = { kind: "slack_thread", externalId: "C1:100.000100" };
+      const { id } = core.attachThreadLink({ threadId: chat.id, ...link }).link;
+      now += 1_000;
+      const message = post("C1", "it is down", { thread_ts: "100.000100" }), received = at();
+      slack(first).handleEnvelope(message, received);
+      expect(started(core)).toEqual([chat.id]);
+      now += 1_000;
+      if (gone === "archived") core.archiveThread(chat.id);
+      else if (gone === "not watched") core.updateThreadLink(id, { watchEnabled: false });
+      else core.removeThreadLink(id);
+      if (gone.startsWith("another")) core.attachThreadLink({ threadId: core.createThread({ title: "Other" }).id, ...link });
+      sync(made);
+      slack(second!).handleEnvelope(message, received);
+      expect([gone, started(second!.core), turns(second!.core, own).length]).toEqual([gone, [chat.id], 0]);
+      expect([gone, second!.core.getThread(chat.id)!.status]).toEqual([gone, gone === "archived" ? "archived" : "active"]);
+    }
+  });
+
+  test("S17: when only the message of a turn came over, the next computer writes its turn, and no other", () => {
+    const { first, others: [second], made } = pods(2);
+    const { core } = first;
+    core.seedSlackTrigger();
+    sync(made);
+    const message = post("C1", "is it down?", { thread_ts: "100.000100" }), received = at();
+    slack(first).handleEnvelope(message, received);
+    const { threadId, id, content } = core.threads.transcript(core.ensureRoleMainThread().id)[0]!;
+    second!.core.replyToThread(threadId, { id, content, authorType: "team_member", authorId: "UTEAM", authorName: "UTEAM" });
+    second!.core.attachThreadLink({ threadId: second!.core.createThread({ title: "Side" }).id, kind: "slack_thread", externalId: "C1:100.000100" });
+    slack(second!).handleEnvelope(message, received);
+    expect(started(second!.core)).toEqual([threadId]);
+  });
+});
+
+describe("S17: a chat with a link and a trigger of its own has an event once, also when it comes again and one of the two is gone or new", () => {
+  const github = (pod: ReturnType<typeof pods>["first"]) => {
+    const prs = new GithubPrWatcher({ core: pod.core, chats: pod.events, secrets: new SecretStore(undefined, {}), leads: () => true, logger: silentLogger });
+    return new GithubConnector({ core: pod.core, events: pod.events, prs, logger: silentLogger });
+  };
+  const none = { handleEvent: () => { throw new Error("not this one"); }, handleEnvelope: () => { throw new Error("not this one"); } };
+  const sources = {
+    "a pull request": {
+      kind: "github_pr", externalId: "acme/app#7", topic: "github.**",
+      hear: (pod: ReturnType<typeof pods>["first"], receivedAt: string) => github(pod).handleEvent({
+        name: "issue_comment", topic: "github.issue_comment.created", delivery: "d1", receivedAt,
+        payload: { action: "created", repository: { full_name: "acme/app" }, sender: { login: "alice" }, issue: { number: 7, pull_request: {} }, comment: { id: 1, body: "Look", user: { login: "alice" } } },
+      }),
+    },
+    "another webhook": {
+      kind: "linear_issue", externalId: "ENG-7", topic: "webhook.**",
+      hear: ({ events }: ReturnType<typeof pods>["first"], receivedAt: string) => new HubEventRouter({ events, github: none, slack: none }).handleEvent({
+        id: "hev_1", webhookId: "hwh_1", topic: "webhook.linear", payload: { summary: "Look" }, receivedAt, dedupeKey: "one",
+        headers: { "x-helm-webhook-kind": "generic", "x-helm-webhook-name": "Linear", "x-helm-link-kind": "linear_issue", "x-helm-external-id": "ENG-7" },
+      } as never),
+    },
+  };
+  for (const [name, { kind, externalId, topic, hear }] of Object.entries(sources)) {
+    for (const first of ["link", "trigger"] as const) test(`${name}: the ${first} was first`, () => {
+      const { first: a, others: [b], made } = pods(2);
+      const chat = a.core.createThread({ title: "Work" }), own = on(a.core, topic, [], { threadId: chat.id }), elsewhere = on(a.core, topic);
+      const link = () => b!.core.attachThreadLink({ threadId: chat.id, kind, externalId }).link;
+      sync(made);
+      const early = link();
+      if (first === "link") sync(made);
+      now += 1_000;
+      const received = at();
+      hear(a, received);
+      sync(made);
+      const before = a.core.listRuns({ threadId: chat.id }).items;
+      expect([before.length, turns(a.core, own).length]).toEqual([1, first === "link" ? 0 : 1]);
+      now += 1_000;
+      if (first === "link") b!.core.removeThreadLink(early.id);
+      hear(b!, received);
+      sync(made);
+      for (const { core } of made) {
+        expect(core.listRuns({ threadId: chat.id }).items.map((run) => run.id)).toEqual([before[0]!.id]);
+        expect(turns(core, elsewhere)).toHaveLength(1);
+      }
+    });
+  }
 });
 
 describe("what happens in Helm itself", () => {

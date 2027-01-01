@@ -100,7 +100,7 @@ export type GithubPrInboundEvent =
 export interface DeliverGithubPrEventsOptions {
   core: HelmCore;
   /** Tells the linked chats. */
-  chats: Pick<TriggerEvents, "tell" | "told">;
+  chats: Pick<TriggerEvents, "tell" | "toldChats">;
   events: readonly GithubPrInboundEvent[];
   config?: GithubIntegrationConfig;
   selfLogin?: string;
@@ -108,6 +108,8 @@ export interface DeliverGithubPrEventsOptions {
   logger?: Logger;
   /** The chat links this is for, when not all of them. */
   only?: (link: ThreadLink) => boolean;
+  /** The chats that have it from a trigger. They are not told again. */
+  said?: ReadonlySet<ThreadId>;
 }
 
 export interface DeliverGithubPrEventsResult {
@@ -412,12 +414,15 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
   let delivered = 0;
   let merged = 0;
 
-  const has = (link: ThreadLink, ev: ChatEvent) => core.threadLinks.hasSeen(link.id, ev.key) || chats.told(link, chatKey(ev.key));
+  /** The chats that have the event at hand from a link, also from one that is gone by now. */
+  let told = new Set<ThreadId>();
+  const has = (link: ThreadLink, ev: ChatEvent) => core.threadLinks.hasSeen(link.id, ev.key) || told.has(link.threadId);
   /** When it throws, the event is not done: it comes again, and the chats that have it are not told twice. */
   const tell = (link: ThreadLink, ev: ChatEvent, wake: boolean) => {
     const runId = chats.tell(link, chatEvent(core, ev), wake);
     core.threadLinks.markSeen(link.id, [ev.key]);
     delivered++;
+    told.add(link.threadId);
     notifiedThreadIds.add(link.threadId);
     if (runId) runIds.push(runId);
   };
@@ -455,6 +460,9 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
       continue;
     }
 
+    told = chats.toldChats("github_pr", externalId, chatKey(ev.key));
+    for (const id of told) notifiedThreadIds.add(id);
+
     if (ev.kind === "pr_merged") {
       const links = filterScope(core.threadLinks.list({ kind: "github_pr", externalId, limit: 200 }));
       // Snapshot pre-ship link + thread state BEFORE `moveTaskStatus(..., "shipped")` can auto-archive side chats.
@@ -471,7 +479,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
       // Before the link says that it is merged, after which nobody tells it, and before the task ships, which puts side chats away.
       for (const { link, wasWatched, wasActiveThread } of snapshots) {
         if (has(link, ev)) notifiedThreadIds.add(link.threadId);
-        else if (wasWatched && wasActiveThread) tell(link, ev, config.wakeOnMerge);
+        else if (wasWatched && wasActiveThread && !opts.said?.has(link.threadId)) tell(link, ev, config.wakeOnMerge);
       }
 
       for (const { link } of snapshots) {
@@ -566,6 +574,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
         notifiedThreadIds.add(link.threadId);
         continue;
       }
+      if (opts.said?.has(link.threadId)) continue;
       if (isSelfOrIgnored) {
         core.threadLinks.markSeen(link.id, [ev.key]);
         continue;
@@ -789,14 +798,14 @@ export class GithubPrWatcher {
     };
   }
 
-  /** `only`: the links it is for. */
-  deliverWebhook(eventName: string, payload: Raw, delivery: string, only: (link: ThreadLink) => boolean): DeliverGithubPrEventsResult {
-    return this.deliver(extractGithubPrEventsFromWebhook(eventName, payload, delivery), this.getConfig(), only);
+  /** `only`: the links it is for. `said`: the chats that have it from a trigger. */
+  deliverWebhook(eventName: string, payload: Raw, delivery: string, only: (link: ThreadLink) => boolean, said: ReadonlySet<ThreadId>): DeliverGithubPrEventsResult {
+    return this.deliver(extractGithubPrEventsFromWebhook(eventName, payload, delivery), this.getConfig(), only, said);
   }
 
-  private deliver(events: readonly GithubPrInboundEvent[], config: GithubIntegrationConfig, only: (link: ThreadLink) => boolean): DeliverGithubPrEventsResult {
+  private deliver(events: readonly GithubPrInboundEvent[], config: GithubIntegrationConfig, only: (link: ThreadLink) => boolean, said?: ReadonlySet<ThreadId>): DeliverGithubPrEventsResult {
     const { core, chats, logger, reviewerLogin } = this.deps;
-    return deliverGithubPrEvents({ core, chats, events, config, selfLogin: this.cachedLogin, reviewerLogin: reviewerLogin?.(), logger, only });
+    return deliverGithubPrEvents({ core, chats, events, config, selfLogin: this.cachedLogin, reviewerLogin: reviewerLogin?.(), logger, only, said });
   }
 
   /** Trigger an immediate poll across all watched `github_pr` links (or a single `linkId`). */

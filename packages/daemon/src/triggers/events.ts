@@ -1,5 +1,5 @@
 import { eventKey, sourceId, type HelmCore } from "@helm/core";
-import { matchesEvent, NOBODY, SLACK_MENTIONS_TRIGGER_ID, SLACK_TRIGGER_ID, type RunId, type ThreadId, type ThreadLink, type Trigger } from "@helm/protocol";
+import { matchesEvent, NOBODY, type RunId, type ThreadId, type ThreadLink, type ThreadMessage, type Trigger, type TriggerId } from "@helm/protocol";
 import { errorMessage, type Logger } from "../util/log";
 import type { Desk } from "./desk";
 
@@ -27,8 +27,8 @@ const fromHelm = (topic: string | undefined): boolean => !!topic?.startsWith("he
 /** An event that is told later than this says when it was: a message only shows when it was written. */
 const SAY_WHEN_MS = 10 * 60_000;
 
-/** A chat gets what came after it was linked, and not what waited at the Hub since before. */
-export const linkedBy = (at: string) => (link: ThreadLink): boolean => Date.parse(link.createdAt) <= Date.parse(at) + 60_000;
+/** A chat gets what came after it was linked, and not what came before, like what waited at the Hub. */
+export const linkedBy = (at: string) => (link: ThreadLink): boolean => Date.parse(link.createdAt) <= Date.parse(at);
 
 /** The one way in for events. */
 export class TriggerEvents {
@@ -61,6 +61,38 @@ export class TriggerEvents {
     return started;
   }
 
+  /**
+   * Tell the chats that are linked to what it is about, and return all that have it from a link. An event can come again, and
+   * until then links come and go and chats are put away. Who got it the first time stays the one who has it: a chat is not
+   * told twice, also when its link is gone or a trigger of its own has said it, and with `either` no chat is told what one
+   * of these triggers has started already.
+   */
+  tellLinked(about: readonly (readonly [kind: string, externalId: string])[], event: TriggerEvent, receivedAt: string, either: readonly TriggerId[] = []): Set<ThreadId> {
+    const { core } = this.deps;
+    const chats = new Set<ThreadId>();
+    for (const [kind, externalId] of about) for (const id of this.toldChats(kind, externalId, event.key)) chats.add(id);
+    if (!chats.size && either.some((id) => this.messageOf(eventKey(id, event.key)))) return chats;
+    const said = this.chatsOfTriggers(event.key);
+    for (const link of about.flatMap(([kind, externalId]) => core.threadLinks.findWatchedByKind(kind, externalId)).filter(linkedBy(receivedAt))) {
+      // Told already: its turn is written too, if only the message has come here so far.
+      if (!this.told(link, event.key) && (chats.has(link.threadId) || said.has(link.threadId))) continue;
+      this.tell(link, event);
+      chats.add(link.threadId);
+    }
+    return chats;
+  }
+
+  /** The chats that have it because they are linked to this, or were. */
+  toldChats(kind: string, externalId: string, key: string): Set<ThreadId> {
+    const links = this.deps.core.threadLinks.list({ kind, externalId, includeRemoved: true, limit: 500 });
+    return new Set(links.filter((link) => this.told(link, key)).map((link) => link.threadId));
+  }
+
+  /** The chats in which a trigger has said it. */
+  chatsOfTriggers(key: string): Set<ThreadId> {
+    return new Set(this.deps.core.listTriggers().flatMap(({ id }) => this.messageOf(eventKey(id, key))?.threadId ?? []));
+  }
+
   /** For a linked chat: the same message and turn, without a trigger. `wake` false, or no Helm here: only the message. */
   tell(link: ThreadLink, event: TriggerEvent, wake = true): RunId | undefined {
     return this.start(link.threadId, linkKey(link, event.key), event, { wake: wake && !!this.deps.core.getDefaultRoleId() });
@@ -68,12 +100,11 @@ export class TriggerEvents {
 
   /** The linked chat has it, from this computer or another one. */
   told(link: ThreadLink, key: string): boolean {
-    return !!this.deps.core.threads.getMessage(sourceId("message", linkKey(link, key)));
+    return !!this.messageOf(linkKey(link, key));
   }
 
-  /** The chats of the two triggers that only pass Slack messages on to Helm: not when a linked chat has the message. */
-  slackChats(): ThreadId[] {
-    return [SLACK_TRIGGER_ID, SLACK_MENTIONS_TRIGGER_ID].flatMap((id) => this.deps.core.getTrigger(id)?.threadId ?? []);
+  private messageOf(key: string): ThreadMessage | undefined {
+    return this.deps.core.threads.getMessage(sourceId("message", key));
   }
 
   private start(threadId: ThreadId, key: string, { author, text, topic, at }: TriggerEvent, more: { triggerId?: Trigger["id"]; wake?: boolean }): RunId | undefined {
