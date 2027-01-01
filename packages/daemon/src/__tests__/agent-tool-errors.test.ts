@@ -1,4 +1,7 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
 import type { ToolContext } from "../agents/tool-registry";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
@@ -53,6 +56,25 @@ describe("tool errors agents can act on", () => {
     expect((await call({}, "record_query")).error).toContain('No tool "record_query" on records. Tools: records_query');
     (t.daemon.mcpClients as unknown as { callTool: unknown }).callTool = async () => { throw new Error("ECONNREFUSED"); };
     expect((await call({ resource: "orders" })).error).toBe("ECONNREFUSED");
+  });
+
+  test("an agent shows a file of this computer in its chat, and is told when it can't", async () => {
+    const { core, tools, attachments } = t.daemon;
+    const thread = core.createThread({ roleId: DEFAULT_MAIN_AGENT_ID, title: "x" });
+    const dir = mkdtempSync(join(tmpdir(), "helm-show-"));
+    const reply = (path: string) => tools.invoke("helm_thread_reply", { threadId: thread.id, content: "The new page", files: [path] }, ctx) as Promise<{ status: string; error?: string }>;
+    try {
+      writeFileSync(join(dir, "phone.png"), "a picture");
+      expect((await reply(join(dir, "phone.png"))).status).toBe("ok");
+      const [message] = core.threads.transcript(thread.id);
+      expect(message).toMatchObject({ authorType: "agent", content: "The new page", attachments: [{ kind: "image", name: "phone.png", mimeType: "image/png" }] });
+      expect(readFileSync(attachments.resolve(message!.attachments[0]!)!.path, "utf8")).toBe("a picture");
+      expect((await reply("phone.png")).error).toContain("not a full path");
+      expect((await reply(join(dir, "gone.png"))).error).toContain("ENOENT");
+      expect(core.threads.transcript(thread.id)).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 
   test("a missing CLI names the installed ones, an unregistered one points to the shell, and the prompt lists the missing ones", async () => {

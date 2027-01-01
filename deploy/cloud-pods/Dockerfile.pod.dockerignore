@@ -8,6 +8,7 @@
 !packages/daemon
 !apps/desktop/ardia-plugin/src/shared
 !deploy/cloud-pods/helm-packages
+!deploy/cloud-pods/start.sh
 **/node_modules
 **/dist
 **/.env

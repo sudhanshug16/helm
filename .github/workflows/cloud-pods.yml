@@ -18,6 +18,7 @@ on:
       - "packages/daemon/src/hub/client.ts"
       - "packages/daemon/src/hub/sync-relay.ts"
       - "packages/daemon/src/hub/tool-config.ts"
+      - "packages/daemon/src/util/child-path.ts"
       - "packages/hub/Dockerfile"
       - "packages/hub/src/cloud-agent/**"
       - "packages/hub/src/routes/cloud.ts"

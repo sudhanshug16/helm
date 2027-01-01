@@ -124,6 +124,35 @@ async function main(): Promise<void> {
   const dom = await inPod(`chromium --headless=new --disable-dev-shm-usage --dump-dom 'data:text/html,<p id=a></p><script>a.textContent="six times seven is "+6*7</script>' 2>&1`);
   check("Chromium opens a data: page, with its sandbox on", dom.includes("six times seven is 42"), dom.slice(-3000));
 
+  // What packages/daemon/src/agents/cloud-pod.ts promises the agents, in the login shell Codex uses.
+  const asAgent = (script: string) => inPod(`bash -lc ${$.escape(script)}`);
+  check("the tools agents are told of are there",
+    (await asAgent("for tool in git gh python3 pip uv uvx npm pnpm make sqlite3 jq rg fd convert pdftotext pdftoppm file less ps zip xz wget rsync tree; do command -v $tool >/dev/null || echo $tool; done; python3 -c 'import openpyxl, venv'")) === "");
+  check("pnpm runs", /^\d+\.\d+/.test(await asAgent("cd /tmp && pnpm --version")));
+  check("programs count the pod's own processors", (await inPod(`tr '\\0' '\\n' < ${process}/environ | grep OMP_NUM_THREADS`)) === "OMP_NUM_THREADS=2");
+  const commit = "cd $(mktemp -d) && git init -q && touch a && git add a && git commit -qm a && git log -1 --format='%an <%ae>'";
+  check("git knows whose pod it is", (await asAgent(commit)) === "Smoke <smoke@example.com>");
+  // Each script's whole everyday range in one font: some fonts have a few letters of a script they don't support.
+  const fonts = (await inPod("for range in 1f600-1f64f 905-939 bae-bb9 995-9a8 627-64a 4e00-9fa5 3041-3093 30a1-30f6 ac00-d7a3; do fc-list :charset=$range family | head -1 | grep -q . || echo $range; done"));
+  check("there are letters for emoji, Hindi, Tamil, Bengali, Arabic, Chinese, Japanese and Korean", fonts === "", fonts);
+  await asAgent("npm install -g --no-fund --no-audit cowsay@1.6.0 && uv tool install -q pycowsay==0.0.0.2");
+  const installed = async (after: string) => check(`what an agent installed runs after ${after}`, (await asAgent("cowsay npm | grep -c npm && pycowsay uv | grep -c uv")) === "1\n1");
+  await installed("installing it");
+  // Node is in the folder helmd starts Claude from, /usr/local/bin, which has a pnpm too.
+  await asAgent("npm install -g --no-fund --no-audit pnpm@9.15.0");
+  const fromHelmd = await tool("cli_run", { cli: "node", args: ["-p", "process.execPath + ' ' + child_process.execSync('pnpm --version', { cwd: '/tmp' })"] });
+  check("an agent's own version comes before the image's, in what helmd starts", fromHelmd.stdout.trim() === "/usr/local/bin/node 9.15.0", fromHelmd);
+  check("and in a login shell", (await asAgent("cd /tmp && pnpm --version")) === "9.15.0");
+  await asAgent("mkdir -p ~/page && cd ~/page && npm init -y >/dev/null && npm install --no-fund --no-audit playwright-core@1.57.0");
+  const page390 = await asAgent(`cd ~/page && node -e '(async () => {
+    const browser = await require("playwright-core").chromium.launch({ channel: "chrome" });
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    page.on("console", (message) => console.log(message.text()));
+    await page.setContent("<script>console.log(innerWidth)</script>");
+    await browser.close();
+  })()'`);
+  check("Playwright finds the installed Chromium, sandbox on", page390 === "390", page390);
+
   const { HostConfig, Config, Mounts, NetworkSettings } = await inspect(browser);
   check("the public browser is unprivileged and alone",
     HostConfig.ReadonlyRootfs && Config.User === "65534:65534" && !Mounts.filter(({ Type }: { Type: string }) => Type !== "tmpfs").length && !Object.keys(HostConfig.PortBindings ?? {}).length && HostConfig.Memory === 1024 ** 3
@@ -208,6 +237,7 @@ async function main(): Promise<void> {
   });
   check("the new container has the new image", (await inspect(pod)).Config.Labels.smoke === "2");
   await kept("a new image");
+  await installed("a new image");
   check("something in /etc doesn't stay", (await inPod("ls /etc/smoke 2>/dev/null || echo gone")) === "gone");
   await until("what was installed with apt is back", async () => !!(await inPod("redis-server --version")));
   console.log(`putting packages back:\n${await inPod("until [ -e /var/lib/helm-packages-restored ]; do sleep 1; done; tail -5 /data/apt/restore.log")}`);

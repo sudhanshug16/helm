@@ -15,8 +15,10 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) is a service of the machine
 
 - **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. When it no longer answers, helmd starts it again. Above 20 tabs in one browser the one that was not used for longest closes, but no pinned one. Only Chromium's own sandbox is between a hostile page in it and what is in `/data`, including the vault.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
-- **Installing.** `sudo apt-get install` works as in any Debian, and agents are told so (`packages/daemon/src/agents/cloud-pod.ts`). `helm-packages` keeps the list of what was installed, and the downloads, in `/data/apt`, and puts it back into a new container in the background. Package sources under `/etc/apt` come back too. Nothing else outside `/data` and `/workspace` does: not `/etc`, `/var`, `sudo npm` or `sudo pip`.
+- **Tools.** The image has what nearly every job needs, and fonts for all scripts. What is large or seldom needed (compilers, Go, PostgreSQL, ffmpeg, pandoc, Bun) agents install. `packages/daemon/src/agents/cloud-pod.ts` is the note that tells them all this: it has to stay true for `Dockerfile.pod`, and `smoke.ts` tries its promises. The list of tools and the idea of such a note come from [t3os](https://github.com/pingdotgg/t3os).
+- **Installing.** `sudo apt-get install` works as in any Debian. `helm-packages` keeps the list of what was installed, and the downloads, in `/data/apt`, and puts it back into a new container in the background. Package sources under `/etc/apt` come back too. Nothing else outside `/data` and `/workspace` does: not `/etc`, `/var`, `sudo npm` or `sudo pip`. Without sudo, npm and uv install in the home folder, which is on `/data` and comes first on the PATH. The image's own CLIs, such as Codex, run with the image's own Node all the same.
 - **Limits.** See [Room](#room). A pod also has 4096 processes at most. Linux counts threads there: helmd with Chromium and one page is about 170, each further tab about 14.
+- **Out of memory.** Linux kills what agents started before helmd, so a runaway build doesn't take the chats with it.
 - **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation, and no upload or other request on its way. A request in which nothing moved for two minutes counts as hung and is cut off. Restart does it at once, also for a pod that hangs. So does a new Hub key, which the pod gets whenever its owner signs out a device: whoever had that device may have something running in it. The files stay. Once no container uses the old image, the agent removes that too. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
 - **Deleted accounts.** When the Hub deletes an account, the agent removes both containers and the person's folders.
@@ -119,6 +121,14 @@ git fetch --tags && git checkout <tag of the release>
 Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo podman exec helm-pod-<user> helmd --version` on the machine says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
 
 Everything is built anew each time, so that it has Debian's security updates of today. It takes some minutes, and the pods go on until it is done.
+
+## A screen for desktop apps (planned, not built)
+
+Chromium without a window did every web job we measured, so a pod has no screen. It would take one only for desktop and Electron apps, or to let the owner sign in to a website or watch. Measured in a pod on ARM:
+
+- Xvnc, openbox, xdotool and ImageMagick's `import`: 158 MB in the image (43 MB to download). Debian has them for ARM and x86_64.
+- The screen alone: 32 MB of memory, up in 0.1 s. Chromium with a window: 485 MB and 140 threads.
+- One screen for each pod, started when it is first used and stopped when idle. Xvnc listens on a Unix socket only (`-rfbport -1 -rfbunixpath`), and helmd passes the picture on behind Helm's own login. Tools for the agent: screenshot, click, drag, type, key, scroll, list windows, start a program. Shells start without `DISPLAY`, or a stray line of Python in Bash (`import os`) starts ImageMagick's `import` and waits for a click.
 
 ## Test
 

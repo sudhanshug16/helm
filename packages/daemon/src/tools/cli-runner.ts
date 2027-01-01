@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { writePrivateJson } from "../config";
 import { buildChildPath, childEnv } from "../util/child-path";
+import { killBeforeHelmd } from "../util/oom";
 
 /** `which` over the enriched PATH, so Homebrew/user-installed CLIs resolve under a GUI/launchd daemon. */
 const which = (name: string): string | undefined => Bun.which(name, { PATH: buildChildPath(process.env.PATH) }) ?? undefined;
@@ -71,7 +72,8 @@ const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export class CliRunner {
   private custom = new Map<string, CustomCli>();
 
-  constructor(private readonly file?: string) {
+  /** `mayInstall`: agents may install programs on this computer, as they may in a Cloud Pod. */
+  constructor(private readonly file?: string, private readonly mayInstall = false) {
     if (file && existsSync(file)) {
       try {
         for (const c of JSON.parse(readFileSync(file, "utf8")) as CustomCli[]) if (NAME.test(c.name)) this.custom.set(c.name, c);
@@ -146,7 +148,7 @@ export class CliRunner {
     if (!info && which(input.cli)) throw new Error(`CLI ${input.cli} is on this pod but not registered with Helm: run it in your shell instead, or ask the owner to register it.`);
     if (!info) {
       const installed = this.discover().map((c) => c.name).join(", ") || "none";
-      throw new Error(`CLI ${input.cli} is not installed on this pod, so it is not in the shell either. Installed: ${installed}. Use a registered MCP server instead, or tell the owner what is missing.`);
+      throw new Error(`CLI ${input.cli} is not installed on this pod, so it is not in the shell either. Installed: ${installed}. ${this.mayInstall ? "Install it if the job needs it, and run it in your shell" : "Use a registered MCP server instead, or tell the owner what is missing"}.`);
     }
     const args = input.args ?? [];
     const started = performance.now();
@@ -158,6 +160,7 @@ export class CliRunner {
       ...(input.signal && { signal: input.signal }),
       env: childEnv({ ...process.env, NO_COLOR: "1", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }, info.path),
     });
+    killBeforeHelmd(proc.pid);
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;

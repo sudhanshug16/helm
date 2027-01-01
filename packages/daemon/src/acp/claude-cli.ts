@@ -51,6 +51,7 @@ import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
+import { killBeforeHelmd } from "../util/oom";
 import type { AcpStopReason } from "./client";
 import { isForeignHistoryError, isLoginError, type HarnessLaunch } from "./access";
 import { findExecutable, type Env } from "./presets";
@@ -767,6 +768,7 @@ export class ClaudeCliRunner {
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const prompt = this.prompt(input, existing, volatile);
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });
+    killBeforeHelmd(child.pid);
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
     const live: Live = { child, turn, settle: () => {} };

@@ -472,7 +472,7 @@ export class HelmDaemon {
       clock: () => this.core.clock(),
       isAnchor: () => this.mesh.isAnchor(),
     });
-    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
+    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined, !!cloudPodSection(env));
     this.android = new AndroidCommandQueue(() => this.core.clock());
 
     this.ardiaHub = new ArdiaHub({
@@ -716,6 +716,7 @@ export class HelmDaemon {
       ardiaHub: this.ardiaHub,
       mcp: this.mcpClients,
       cli: this.cli,
+      attachments: this.attachments,
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
       slackWorkspace: this.slackWorkspace,

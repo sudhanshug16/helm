@@ -43,6 +43,7 @@ import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
+import { killBeforeHelmd } from "../util/oom";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch, StartedWorkError, type HarnessLaunch } from "./access";
 import { sortEfforts, toReasoningEffort } from "./models";
@@ -196,6 +197,7 @@ export class CodexAppServerProcess {
     } catch (e) {
       throw new Error(`failed to start \`${opts.command} ${args.join(" ")}\`: ${(e as Error).message}`);
     }
+    killBeforeHelmd(this.proc.pid);
     void this.readStdout();
     void this.readStderr();
     this.exited = this.proc.exited.then((code) => {

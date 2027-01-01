@@ -151,6 +151,8 @@ export function podEnv(rec: Omit<PodRecord, "number" | "stopped" | "createdAt" |
     return provider ? [`${type}=${provider.slug}`] : [];
   });
   return {
+    HELM_OWNER_NAME: rec.userName || rec.userEmail.split("@")[0]!,
+    HELM_OWNER_EMAIL: rec.userEmail,
     HELM_POD_NAME: `${(rec.userName || rec.userEmail || "cloud").slice(0, 60)}-cloud`,
     HELM_TOKEN: rec.ownerToken,
     HELM_MESH_TOKEN: rec.syncKey,

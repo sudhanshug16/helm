@@ -50,6 +50,9 @@ const NOT_CONNECTED = "Ardia is not connected, so there is no browser signed in 
 
 type TabOpResult = Extract<ArdiaMessage, { type: "open_tab_result" | "close_tab_result" }>;
 
+/** An action that timed out was often only slow to answer. */
+export const MAY_HAVE_WORKED = "It may have worked all the same: look at the page before you do it again.";
+
 export class BrowserError extends Error {
   constructor(
     message: string,
@@ -288,7 +291,7 @@ export class ArdiaHub {
     return new Promise<BrowserActionResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingActions.delete(request.id);
-        reject(new BrowserError("browser action timed out", "timeout"));
+        reject(new BrowserError(`browser action timed out. ${MAY_HAVE_WORKED}`, "timeout"));
       }, request.timeoutMs + 5000);
       this.pendingActions.set(request.id, {
         sessionId: session.id,

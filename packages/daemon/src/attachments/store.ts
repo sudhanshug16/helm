@@ -1,6 +1,6 @@
 import { ulid, type Attachment } from "@helm/protocol";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { basename, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Largest file `POST /api/attachments/upload` accepts. */
@@ -92,6 +92,13 @@ export class AttachmentStore {
       throw e;
     }
     return { id, kind: mimeType.startsWith("image/") ? "image" : "file", name, mimeType, url: `/api/attachments/${id}`, sizeBytes: input.bytes.byteLength };
+  }
+
+  /** Saves a copy of a file on this machine. */
+  saveFile(path: string): Attachment {
+    if (!isAbsolute(path)) throw new Error(`"${path}" is not a full path.`);
+    if (statSync(path).size > this.maxBytes) throw new AttachmentTooLargeError(this.maxBytes);
+    return this.save({ bytes: readFileSync(path), name: basename(path) });
   }
 
   get(id: string): ResolvedAttachment | undefined {

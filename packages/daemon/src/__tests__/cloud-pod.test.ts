@@ -8,6 +8,7 @@ import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
 import { setupToolsFromEnv } from "../hub/tool-config";
+import { childEnv } from "../util/child-path";
 import { podImage as stages, podImageEnv as imageEnv, startCloudHost } from "./cloud-host";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
 import { makeMember } from "./hub-helper";
@@ -43,7 +44,7 @@ const env = {
 
 test("helmd knows every setting a pod is given, and there is no way in without a token", () => {
   const src = join(ROOT, "packages/daemon/src");
-  const code = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts") && !file.includes("__tests__")).map((file) => readFileSync(join(src, file), "utf8")).join("\n");
+  const code = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts") && !file.includes("__tests__")).map((file) => readFileSync(join(src, file), "utf8")).join("\n") + read("deploy/cloud-pods/start.sh");
   const names = Object.keys(env).filter((name) => name.startsWith("HELM_"));
   expect(names).toContain("HELM_PUBLIC_BROWSER_TOKEN");
   expect(names.filter((name) => !new RegExp(`\\b${name}\\b`).test(code))).toEqual([]);
@@ -59,20 +60,39 @@ test("the pod runs as a user, with its home on the data volume, and its agents s
   expect(image).not.toMatch(/no-sandbox|\|\| true/);
 });
 
-test("agents in a pod, and only there, are told that they can install what is missing and what stays", async () => {
-  const told = async (env: Record<string, string>) => {
-    const { daemon, stop } = await startDaemon({ env });
-    cleanups.push(stop);
-    const role = daemon.core.listRoles()[0]!;
-    return daemon.runtime.systemPrompt(role, daemon.core.createThread({ roleId: role.id })).volatile;
-  };
-  const inPod = await told({ HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD! });
+test("what an agent installs at home comes before the image's own, in Claude's shell and in Codex's login shell", () => {
+  const atHome = [".local/bin", ".bun/bin", ".cargo/bin", "go/bin"].map((dir) => `${imageEnv.HOME}/${dir}`);
+  expect(childEnv(imageEnv, "/usr/local/bin/claude", "linux").PATH!.split(":").slice(0, 5)).toEqual([...atHome, "/usr/local/sbin"]);
+  // What Debian's /etc/profile sets, before it reads ours.
+  const profile = image.match(/echo '(.+)' >\/etc\/profile\.d\/helm\.sh/)![1]!;
+  const { stdout } = Bun.spawnSync(["/bin/sh", "-c", `${profile}; echo "$PATH"`], { env: { HOME: imageEnv.HOME!, PATH: "/usr/local/bin:/usr/bin:/bin" } });
+  expect(stdout.toString().trim().split(":")).toEqual([...atHome, "/usr/local/bin", "/usr/bin", "/bin"]);
+});
+
+test("an agent in a pod is told what it has there, and to install what is missing; on another computer it isn't", async () => {
+  const pod = await startDaemon({ env: { HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD } }), laptop = await startDaemon({ env: {} });
+  cleanups.push(() => pod.stop(), () => laptop.stop());
+  const [inPod, elsewhere] = [pod, laptop].map(({ daemon: { core, runtime, cli } }) => {
+    (cli as unknown as { missing: unknown }).missing = { at: Date.now(), names: ["kubectl"] };
+    const role = core.roles.list()[0]!;
+    return runtime.systemPrompt(role, core.createThread({ roleId: role.id, title: "x" })).volatile;
+  });
+  expect(inPod).toContain("## This computer: a Cloud Pod");
   expect(inPod).toContain("sudo apt-get install");
-  expect(inPod).not.toContain("Do not try them");
-  expect(await told({})).not.toMatch(/Cloud Pod$|sudo apt-get/m);
-  // What it promises.
+  expect(inPod).toContain("the shell: kubectl. Where the job needs one and no MCP server does the same, install it.");
+  expect(elsewhere).not.toContain("Cloud Pod\n");
+  expect(elsewhere).toContain("the shell: kubectl. Do not try them");
+  const run = (t: typeof pod) => t.daemon.cli.run({ cli: "definitely-not-a-cli" });
+  await expect(run(pod)).rejects.toThrow("Install it if the job needs it");
+  await expect(run(laptop)).rejects.toThrow("tell the owner what is missing");
+});
+
+test("agents have sudo in a pod, and helmd none of what root may do", () => {
+  const start = read("deploy/cloud-pods/start.sh");
   expect(image).toContain("helm ALL=(ALL:ALL) NOPASSWD: ALL");
-  expect(image).toMatch(/^CMD .*sudo helm-packages start; exec setpriv --inh-caps=-all --ambient-caps=-all helmd/m);
+  expect(image).toMatch(/^CMD \["\/usr\/local\/bin\/helm-pod-start"\]$/m);
+  expect(start).toMatch(/^\/usr\/bin\/sudo \/usr\/local\/bin\/helm-packages start$/m);
+  expect(start).toMatch(/^exec \/usr\/bin\/setpriv --inh-caps=-all --ambient-caps=-all \/usr\/local\/bin\/helmd$/m);
 });
 
 test("the images have every folder they are built from", () => {

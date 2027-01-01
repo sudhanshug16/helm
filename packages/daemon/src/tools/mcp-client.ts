@@ -4,6 +4,7 @@ import { writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
+import { killBeforeHelmd } from "../util/oom";
 import { parseSse } from "../util/sse";
 import { McpOAuthError, type McpOAuthManager } from "./mcp-oauth";
 
@@ -238,6 +239,7 @@ class StdioConnection implements Connection {
       stdout: "pipe",
       stderr: "ignore",
     });
+    killBeforeHelmd(this.proc.pid);
     void this.readLoop();
     void this.proc.exited.then(() => this.fail(new Error("MCP server exited")));
   }

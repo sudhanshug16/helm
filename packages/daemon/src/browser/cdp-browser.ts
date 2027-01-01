@@ -4,7 +4,7 @@ import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from 
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
 import { keyChord } from "../../../../apps/desktop/ardia-plugin/src/shared/cdp-input";
 import { connectCdp, detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport, type RemoteCdp } from "./cdp-transport";
-import { BrowserError } from "./ardia-hub";
+import { BrowserError, MAY_HAVE_WORKED } from "./ardia-hub";
 import { checkInBlood, PAGE_FACTS_SCRIPT, type PageFacts } from "./public-page";
 import type { WebAppsStore } from "./web-apps";
 
@@ -508,7 +508,7 @@ export class CdpBrowserPod {
         ?? this.requireTab((await this.openTab()).tab.tabId);
     const timeoutMs = input.timeoutMs ?? 15_000;
     const check = () => {
-      if (performance.now() - started >= timeoutMs) throw new BrowserError("Browser action timed out", "timeout");
+      if (performance.now() - started >= timeoutMs) throw new BrowserError(`Browser action timed out. ${MAY_HAVE_WORKED}`, "timeout");
     };
     check();
     const send: Command = (method, params) => {
@@ -524,7 +524,7 @@ export class CdpBrowserPod {
         this.performAction(tab, input.action, send, check),
         new Promise<never>((_, reject) => {
           tab.cancel = reject;
-          timer = setTimeout(() => reject(new BrowserError("Browser action timed out", "timeout")), Math.max(0, timeoutMs - (performance.now() - started)));
+          timer = setTimeout(() => reject(new BrowserError(`Browser action timed out. ${MAY_HAVE_WORKED}`, "timeout")), Math.max(0, timeoutMs - (performance.now() - started)));
         }),
       ]);
       check();
