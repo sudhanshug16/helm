@@ -50,6 +50,8 @@ git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol p
 
 Set the same `HELM_CLOUD_*` values as at the first start. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `docker exec helm-pod-<user> helmd --version` on the host says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
 
+Docker keeps parts of each build, several GB, to be faster the next time. `docker builder prune` on the host removes them.
+
 ### A Cloud Pod of v0.2.18 or older
 
 These ran as root and kept some files inside the container. Update the Hub and the agent together, once:
@@ -64,13 +66,13 @@ These ran as root and kept some files inside the container. Update the Hub and t
 
 2. Update the Hub: [deploy/hub/README.md](../hub/README.md), with a backup of its data first.
 3. Run the command above.
-4. Open the Cloud Pod in Helm. Its owner's first use makes the new container on the old files, and gives them to its new user. Look whether your chats, tasks and files are there.
-5. Get what was inside the old container. Files that agents made in chats without a folder are in `/app`, and the CLIs' logins and sessions in `/root`. The new pod doesn't have these, so the agent keeps the old container, stopped, as `helm-pod-<user>-old`. Don't start it: it would use the same `/data` as the new one. On the host:
+4. Open the Cloud Pod in Helm. Until its owner does, it stays stopped and none of its automations run. That first use makes the new container on the old files, and gives them to its new user. Look whether your chats, tasks and files are there.
+5. Get what was inside the old container. Files that agents made in chats without a folder are in `/app`, and the CLIs' logins and sessions in `/root`. The new pod doesn't have these, so the agent keeps the old container, stopped, as `helm-pod-<user>-old`. Don't start it: it would use the same `/data` as the new one. On the host, where `<user>` is in small letters in a container's name, and in a folder's as `<USER>`, as `ls /srv/helm-pods` shows it:
 
    ```bash
    docker diff helm-pod-<user>-old | grep -E '^[AC] /(app|root)'   # what was added or changed in it
-   docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<user>/workspace/
-   sudo chown -R 1000:1000 /mnt/helm-efs/<user>/workspace/<folder>
+   docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<USER>/workspace/
+   sudo chown -R 1000:1000 /mnt/helm-efs/<USER>/workspace/<folder>
    ```
 
 6. When nothing in the old containers and the copies is needed any more, remove them. The images from before this have no label that the agent could know them by:
@@ -78,7 +80,7 @@ These ran as root and kept some files inside the container. Update the Hub and t
    ```bash
    docker rm helm-pod-<user>-old
    sudo rm -r /srv/helm-pods.before /mnt/helm-efs.before
-   docker image ls --filter dangling=true                          # the old images
+   docker image ls --filter dangling=true                          # the old images, unless Docker removed them itself
    docker image rm <id>
    ```
 
