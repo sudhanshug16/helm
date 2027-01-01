@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import {
-  checkpointAfter, holdKey, isTerminalRunStatus, mergeCheckpoint, outranks, POD_SILENT_MS, RUN_HUB_LEFT_PREFIX, sameHold,
+  checkpointAfter, holdKey, isTerminalRunStatus, mergeCheckpoint, NOBODY, outranks, POD_SILENT_MS, RUN_HUB_LEFT_PREFIX, sameHold,
   type AgentRunStatus, type OpLogEntry, type PodId, type PodWord, type RunBeatLate, type RunBeatRequest, type RunBeatResponse, type RunCheckpoint,
   type RunClaimRequest, type RunClaimResponse, type RunHolder, type RunId, type RunStep, type SecretAnswer,
 } from "@helm/protocol";
@@ -207,7 +207,7 @@ export class RunKeeper {
     if (top && !sameHold(top, asked) && !sameHold(top, from) && top.epoch >= from.epoch) return no();
     if (!outranks(asked, from) || (run?.ended && (run.ended === "cancelled" || !outranks(owner, run.holder)))) return no();
     if (from.podId !== asked.podId) {
-      if (!memory.yields(from.podId)) return no(owner, true);
+      if (from.podId !== NOBODY && !memory.yields(from.podId)) return no(owner, true);
       const word = this.pods.get(from.podId);
       // What the database says of a goodbye is only as new as the last write that a crash left in it.
       const left = !!word?.leaving && word.at >= this.deps.since;

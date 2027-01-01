@@ -16,6 +16,8 @@ const Computer = z.object({
   cloudFolder: z.string().optional(),
   /** Folders of agents (`acpCwd`) that exist on this pod. */
   folders: z.array(z.string()),
+  /** A container in the cloud: it does not sleep. */
+  alwaysOn: z.literal(true).optional(),
 });
 type Computer = z.infer<typeof Computer>;
 
@@ -31,6 +33,8 @@ export class Computers {
     canRun: (config: ModelConfig) => boolean;
     /** This pod's Cloud folder, while it is synced. */
     cloudFolder: () => string | undefined;
+    /** This pod is a container in the cloud. */
+    alwaysOn: boolean;
   }) {}
 
   /** Tell the other pods, when something changed. */
@@ -39,6 +43,12 @@ export class Computers {
     const own = this.own();
     const key = COMPUTER_PREFIX + core.podId;
     if (JSON.stringify(core.settings.get(key, null)) !== JSON.stringify(own)) core.settings.set(key, own);
+  }
+
+  /** The pods that do not sleep. */
+  alwaysOn(): string[] {
+    const ids = Object.keys(this.deps.core.settings.list(COMPUTER_PREFIX)).map((key) => key.slice(COMPUTER_PREFIX.length));
+    return ids.filter((podId) => this.computer(podId)?.alwaysOn);
   }
 
   /** The owner lets the pod run agents, and it has the harness of `role` and its folder. */
@@ -82,13 +92,14 @@ export class Computers {
   }
 
   private own(): Computer {
-    const { core, canRun, cloudFolder } = this.deps;
+    const { core, canRun, cloudFolder, alwaysOn } = this.deps;
     const configs = core.listRoles().map((role) => configOn(core.podId, role));
     const cloud = cloudFolder();
     return {
       harnesses: [...new Set([...COMMON_HARNESSES, ...configs].filter(canRun).map(harnessKey))].sort(),
       ...(cloud && { cloudFolder: cloud }),
       folders: [...new Set(configs.flatMap((c) => (c.acpCwd && existsSync(c.acpCwd) ? [c.acpCwd] : [])))].sort(),
+      ...(alwaysOn && { alwaysOn }),
     };
   }
 }

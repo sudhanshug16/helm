@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  GENESIS_HASH, HUB_RUN_BEAT_PATH, HUB_RUN_CLAIM_PATH, newId, POD_SILENT_MS, RUN_BEAT_MAX_BYTES, RUN_HUB_LEFT_PREFIX, RunBeatRequest, RunBeatResponse, RunClaimResponse,
+  GENESIS_HASH, HUB_RUN_BEAT_PATH, HUB_RUN_CLAIM_PATH, newId, NOBODY, POD_SILENT_MS, RUN_BEAT_MAX_BYTES, RUN_HUB_LEFT_PREFIX, RunBeatRequest, RunBeatResponse, RunClaimResponse,
   type OpLogEntry, type PodId, type RunCheckpoint, type RunHolder, type RunId, type ThreadId,
 } from "@helm/protocol";
 import { HubStore } from "../db";
@@ -240,6 +240,61 @@ describe("who gets a run", () => {
     time.now += POD_SILENT_MS;
     expect(beat({ podId: third }).checkpoints).toEqual([]);
     expect(claim(moved.runId, third, { epoch: 3, podId: server }).ok).toBe(false);
+  });
+});
+
+describe("a run that no computer has yet", () => {
+  const free = { epoch: 1, podId: NOBODY };
+
+  test("the first one that asks gets it, and nobody else, over a restart of the Hub too", () => {
+    const { time, beat, claim, restart } = keeper();
+    const runId = newId("run") as RunId;
+    beat({ podId: server });
+    expect(claim(runId, server, free)).toEqual({ ok: true, holder: { runId, epoch: 3, podId: server } });
+    const no = { ok: false, holder: { runId, epoch: 3, podId: server } };
+    expect(claim(runId, laptop, free)).toEqual(no);
+    restart(100);
+    expect(claim(runId, laptop, free)).toEqual(no);
+    time.now += POD_SILENT_MS;
+    expect(claim(runId, laptop, free)).toEqual(no);
+    // Who got it was never heard again: it is gone like any owner.
+    beat({ podId: laptop });
+    expect(claim(runId, laptop, no.holder)).toEqual({ ok: true, holder: { runId, epoch: 5, podId: laptop } });
+  });
+
+  test("a Hub that just started gives none away: it may have been given to somebody in the meantime", () => {
+    const { time, claim, restart } = keeper();
+    const runId = newId("run") as RunId;
+    restart(POD_SILENT_MS - 1);
+    // Not `keeps`: no computer works on it without the Hub.
+    expect(claim(runId, server, free)).toEqual({ ok: false, holder: { runId, ...free } });
+    time.now += 1;
+    expect(claim(runId, server, free).ok).toBe(true);
+  });
+
+  test("a claim that is not used frees it", () => {
+    const { beat, claim } = keeper();
+    const runId = newId("run") as RunId;
+    expect(claim(runId, server, free).ok).toBe(true);
+    beat({ podId: server });
+    expect(claim(runId, laptop, free)).toEqual({ ok: true, holder: { runId, epoch: 3, podId: laptop } });
+  });
+
+  test("one that was missed or called off is given to nobody, and who works on it loses it to no such word that comes late", () => {
+    const { beat, claim, learn, restart } = keeper();
+    const [missed, given] = [newId("run") as RunId, newId("run") as RunId];
+    const skipped = (runId: RunId) => learn([op(laptop, runId, "agent_runs", { status: "skipped", epoch: 1, pod_id: NOBODY })]);
+    skipped(missed);
+    expect(claim(missed, server, free).ok).toBe(false);
+    expect(claim(given, server, free).ok).toBe(true);
+    skipped(given);
+    const working = [{ runId: given, epoch: 3 }];
+    expect(beat({ podId: server, working }).lost).toEqual([]);
+    for (const again of [false, true]) {
+      if (again) restart(POD_SILENT_MS);
+      expect(claim(given, laptop, free).ok).toBe(false);
+      expect(beat({ podId: server, working }).lost).toEqual([]);
+    }
   });
 });
 
