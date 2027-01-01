@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { BROWSER_IMAGE } from "../cloud-agent/server";
-import type { DockerCommand } from "../cloud-agent/containers";
+import type { PodmanCommand } from "../cloud-agent/containers";
 
-/** Keeps containers and networks the way Docker would, and what each was run with. */
-export class FakeDocker {
+/** Keeps containers and networks the way Podman would, and what each was run with. */
+export class FakePodman {
   readonly calls: string[][] = [];
   readonly networks = new Set<string>();
   readonly containers = new Map<string, { running: boolean; label: string; args: string[]; env: string }>();
@@ -17,7 +17,7 @@ export class FakeDocker {
   /** Called before each command, which waits for it. */
   before?: (args: string[]) => Promise<void> | void;
 
-  readonly run: DockerCommand = async (args) => {
+  readonly run: PodmanCommand = async (args) => {
     this.calls.push(args);
     await this.before?.(args);
     const ok = (stdout = "") => ({ ok: true, stdout, stderr: "" });
@@ -57,15 +57,10 @@ export class FakeDocker {
         if (!container || (args[0] === "start" && this.stuck === name)) return no("cannot start it");
         container.running = args[0] !== "stop";
         return ok();
-      case "rename":
-        if (!this.containers.has(args[1]!) || container) return no("cannot rename it");
-        this.containers.set(name, this.containers.get(args[1]!)!);
-        this.containers.delete(args[1]!);
-        return ok();
       case "rm":
         return this.containers.delete(name) ? ok() : no("No such container");
     }
-    return no(`unexpected: docker ${args.join(" ")}`);
+    return no(`unexpected: podman ${args.join(" ")}`);
   };
 
   did(command: string): string[] {

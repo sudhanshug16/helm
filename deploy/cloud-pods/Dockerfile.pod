@@ -2,7 +2,7 @@
 #
 # One person's always-on helmd, with Claude Code, Codex and Chromium (linux/amd64 and linux/arm64).
 #
-#   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=0.2.18 -f deploy/cloud-pods/Dockerfile.pod .
+#   podman build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=0.2.18 -f deploy/cloud-pods/Dockerfile.pod .
 #
 # from the repository root, with the version of what is checked out.
 #
@@ -33,7 +33,7 @@ FROM node:24-trixie-slim
 # The Cloud Pod Agent removes images with this label once a newer one has their name and no container uses them.
 LABEL helm.image=cloud-pod
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client unzip \
+  && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client sudo unzip \
   && rm -rf /var/lib/apt/lists/*
 
 ARG CLAUDE_CODE_VERSION=2.1.358
@@ -48,6 +48,16 @@ COPY --from=build /app/packages/daemon/dist/bin/helmd /usr/local/bin/helmd
 # with the CLIs' logins and sessions, is on the data volume; ssh finds it through the user's entry, not through $HOME.
 RUN usermod -l helm -d /data/home node && groupmod -n helm node \
   && install -d -o helm -g helm -m 700 /data /workspace
+
+# But root for the asking, to install what is missing. Root in a pod is nobody on its host (server.ts). helm-packages puts what was
+# installed back into a new container. After everything else with apt, whose settings and lists are the pod's own from here on.
+COPY deploy/cloud-pods/helm-packages /usr/local/bin/
+RUN echo 'helm ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/helm && chmod 440 /etc/sudoers.d/helm \
+  && rm -f /etc/apt/apt.conf.d/docker-clean \
+  && mkdir -p /etc/apt/keyrings /usr/local/share/helm && apt-mark showmanual | sort > /usr/local/share/helm/packages \
+  && printf '%s\n' 'Dir::Cache::Archives "/data/apt/archives";' 'Dir::State::Lists "/data/apt/lists";' \
+    'APT::Keep-Downloaded-Packages "true";' 'Binary::apt::APT::Keep-Downloaded-Packages "true";' 'APT::Sandbox::User "root";' \
+    'DPkg::Lock::Timeout "600";' 'DPkg::Post-Invoke { "helm-packages save"; };' > /etc/apt/apt.conf.d/90helm
 USER 1000:1000
 
 ENV HOME=/data/home \
@@ -64,9 +74,7 @@ ENV HOME=/data/home \
 
 VOLUME ["/data", "/workspace"]
 EXPOSE 4242
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:4242/health >/dev/null || exit 1
-
 # Where helmd starts is where an agent works when its chat has no other folder.
 WORKDIR /workspace
-CMD ["sh", "-c", "mkdir -p \"$HOME\" && exec helmd"]
+# Podman gives what root may do in a pod to its first process too. Helm's has none of it, and nor has what it starts, but with sudo.
+CMD ["sh", "-c", "mkdir -p \"$HOME\"; sudo helm-packages start; exec setpriv --inh-caps=-all --ambient-caps=-all helmd"]

@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { totalmem } from "node:os";
 import { join } from "node:path";
 import { MAX_CLIP_UPLOAD_BYTES } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
@@ -10,7 +9,9 @@ import { z } from "zod";
 import { constantTimeEquals, sha256Hex } from "../auth";
 import { AS_SENT, type FetchLike } from "../context";
 import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER, containerNameForUser } from "../routes/cloud";
-import { Containers, runDocker, type ContainerSpec, type DockerCommand } from "./containers";
+import SECCOMP from "../../../../deploy/cloud-pods/seccomp.json";
+import { Containers, runPodman, type ContainerSpec, type PodmanCommand } from "./containers";
+import { diskSpaceOf, prepareFolders, unlockProfile } from "./folders";
 
 /**
  * Cloud Pod Agent — runs on each machine that has pods, rented or in an office. deploy/cloud-pods/setup-host.sh sets that up and
@@ -27,11 +28,30 @@ import { Containers, runDocker, type ContainerSpec, type DockerCommand } from ".
 export const BROWSER_IMAGE = "ghcr.io/context-dot-dev/blood-browser@sha256:12343a44e5bd7d149901e3797134084972164f31de98d83e900031ed81216e79";
 
 /**
- * Each person's pod runs as a user number of its own, so that to Linux it is neither somebody who can log in to the machine nor another
- * pod. Ubuntu gives these to nobody: logins end at 60000, and what it reserves for their own containers starts at 100000.
+ * What belongs to one person's pod alone comes from its number, which no other pod on the machine ever gets, also after this one is deleted:
+ * port, network, disk limit, and the user numbers it has on the machine. Root and everybody else in a container is there as `first` and up,
+ * which is no user of the machine and of no other container: the public browser has numbers of its own too.
+ * Nothing else uses these. Logins and what they may give to containers are far below, systemd's containers end at 0x6fffffff, and what it
+ * keeps for images of systems begins at 0x7ffe0000.
  */
-const FIRST_POD_UID = 70_000;
-const LAST_POD_UID = 99_999;
+const USERS_PER_CONTAINER = 0x1_0000;
+const FIRST_USER = 0x7000_0000;
+const MAX_PODS_EVER = 2000;
+const firstUserOf = (number: number) => ({ pod: FIRST_USER + 2 * number * USERS_PER_CONTAINER, browser: FIRST_USER + (2 * number + 1) * USERS_PER_CONTAINER });
+/** The pod whose user this is, on the machine. */
+const podOfUser = (uid: number) => Math.floor((uid - FIRST_USER) / (2 * USERS_PER_CONTAINER));
+/** Who helmd and the agents are in the pod (Dockerfile.pod). */
+const HELM_USER = 1000;
+
+/**
+ * All that root can do in a pod, and only to what is the pod's own. None of it reaches the machine: root there is one of the users above.
+ * Each is here because something failed without it: `apt install` and sudo itself (the first five), a program that runs as another group such
+ * as cron's (FSETID), stopping a service (KILL), and Chromium's sandbox (SYS_CHROOT).
+ */
+const ROOT_MAY = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "FSETID", "KILL", "SYS_CHROOT"];
+
+/** All containers of all pods, which cli.ts holds together to what the machine can spare. */
+export const PODS_SLICE = "helmpods.slice";
 
 /**
  * Linux counts threads here, and Chromium alone has hundreds. At the limit its pages break for good and no command starts any more, so this
@@ -40,7 +60,7 @@ const LAST_POD_UID = 99_999;
 const POD_MAX_PROCESSES = "4096";
 
 /** Docker's default profile, plus the user namespaces Chromium's sandbox is made of. */
-const POD_SECCOMP = join(import.meta.dir, "../../../../deploy/cloud-pods/seccomp.json");
+const POD_SECCOMP = JSON.stringify(SECCOMP);
 
 const EnsureBodySchema = z.object({
   userId: z.string().trim().min(1).max(120),
@@ -56,36 +76,42 @@ const EnsureBodySchema = z.object({
 
 /** All that a pod's containers are made from, so that the agent can make them again by itself. */
 const PodRecordSchema = EnsureBodySchema.extend({
-  port: z.number().int(),
-  /** The user and group number the pod runs as and its files belong to. */
-  uid: z.number().int(),
+  /** See `firstUserOf`. */
+  number: z.number().int(),
+  /** Somebody had it stopped: it stays so until it is used, also when the machine starts again. */
+  stopped: z.boolean().default(false),
   browserToken: z.string().min(32),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 type PodRecord = z.infer<typeof PodRecordSchema>;
+const StateSchema = z.object({ next: z.number().int(), pods: z.array(z.unknown()) });
 
 export interface CloudAgentOptions {
   region: string;
   agentToken: string;
   stateDir: string;
-  /** Local EBS root for fast per-user `/data` (SQLite WAL, home folder, Chromium profile). */
+  /** For each person's `/data` (SQLite WAL, home folder, Chromium profile), on a fast local disk with XFS and its project quotas. */
   podsRootDir: string;
-  /** Optional separate root (e.g. AWS EFS One Zone at `/mnt/helm-efs`) for per-user `/workspace`. Defaults to `podsRootDir`. */
+  /** For each person's `/workspace`, `podsRootDir` by default. Another disk, such as AWS EFS, has no limit per person. */
   workspacesRootDir?: string;
   podImage?: string;
+  /** The most one pod can use. What needs more is killed, in that pod only. */
   memoryLimit?: string;
   cpuLimit?: string;
+  /** The most a person's files can take on the local disk. */
+  diskLimit?: string;
+  /** The same for what is installed or written in the pod outside of those, which lasts until the next update. */
+  systemDiskLimit?: string;
   basePort?: number;
-  /** Otherwise as many as fit in the machine's memory. */
-  maxPods?: number;
-  /** DNS servers for pods. Docker's default is the machine's own, which is often on a private network that pods can't reach. */
+  maxPods: number;
+  /** DNS servers for pods. Podman's default is the machine's own, which is often on a private network that pods can't reach. */
   dns?: string[];
   /** The Hub's private address, when only the machine knows where the Hub's name leads. */
   hubIp?: string;
   /** Bytes on the disk that has this folder. */
   diskSpace?: (dir: string) => { free: number; total: number };
-  docker?: DockerCommand;
+  podman?: PodmanCommand;
   fetch?: FetchLike;
   log?: (msg: string) => void;
   /** How long a started pod may take to answer. */
@@ -117,7 +143,7 @@ const HOP_HEADERS = new Set([
 ]);
 
 /** What differs between people. What every pod has is in Dockerfile.pod. */
-export function podEnv(rec: Omit<PodRecord, "port" | "uid" | "createdAt" | "updatedAt" | "containerName" | "userId">): Record<string, string> {
+export function podEnv(rec: Omit<PodRecord, "number" | "stopped" | "createdAt" | "updatedAt" | "containerName" | "userId">): Record<string, string> {
   const tools = (["claude", "codex"] as const).flatMap((type) => {
     const provider = rec.providers.find((p) => p.type === type);
     return provider ? [`${type}=${provider.slug}`] : [];
@@ -143,28 +169,11 @@ const bytesOf = (size: string): number => {
   return Number(amount) * 1024 ** "bkmg".indexOf(unit!.toLowerCase() || "b");
 };
 
-/** How many pods, each with its public browser, can use all the memory they may at once, next to 1 GB for the system. */
-export const podsThatFit = (machineMemory: number, podMemory: string): number =>
-  Math.max(1, Math.floor((machineMemory - GIB) / (bytesOf(podMemory) + bytesOf(BROWSER_MEMORY))));
+/** What the machine's memory leaves for pods: an eighth, at least 1 GB and at most 4, is for the machine itself. */
+export const memoryForPods = (machine: number): number => Math.floor(machine - Math.min(4 * GIB, Math.max(GIB, machine / 8)));
 
-const diskSpaceOf = (dir: string) => {
-  const { bavail, blocks, bsize } = statfsSync(dir);
-  return { free: bavail * bsize, total: blocks * bsize };
-};
-
-/**
- * Gives a folder to the pod's user. What a pod wrote as another user (once root, then 1000 for everybody) becomes that user's too;
- * links in there are changed themselves, never what they point at.
- */
-async function ownDir(dir: string, uid: number): Promise<void> {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.getuid?.() !== 0 || statSync(dir).uid === uid) return;
-  const inside = readdirSync(dir).map((name) => join(dir, name));
-  if (inside.length && (await Bun.spawn(["chown", "-Rh", `${uid}:${uid}`, "--", ...inside]).exited) !== 0) {
-    throw new Error(`could not give ${dir} to the pod's user`);
-  }
-  chownSync(dir, uid, uid); // Last, because it marks the folder as done.
-}
+/** How many pods get a place when each, with its public browser, counts as `room`. That is less than they may use, because few work at once. */
+export const podsThatFit = (machine: number, room: string): number => Math.max(1, Math.floor(memoryForPods(machine) / bytesOf(room)));
 
 /** Passes a body on, and tells when a part of it went by and when it is over. */
 function watched(body: ReadableStream<Uint8Array>, moved: () => void, ended: () => void): ReadableStream<Uint8Array> {
@@ -207,54 +216,52 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   const stateFile = join(opts.stateDir, "pods.json");
   const fetchImpl: FetchLike = opts.fetch ?? ((req, init) => fetch(req, init));
   const log = opts.log ?? ((m: string) => console.error(`[helm-cloud-agent:${opts.region}] ${m}`));
-  const containers = new Containers(opts.docker ?? runDocker, log);
+  const containers = new Containers(opts.podman ?? runPodman, log);
   const basePort = opts.basePort ?? 45000;
   const podImage = opts.podImage ?? "helm-cloud-pod:latest";
   const memoryLimit = opts.memoryLimit ?? "4g";
-  const maxPods = opts.maxPods ?? podsThatFit(totalmem(), memoryLimit);
   const cpuLimit = opts.cpuLimit ?? "2";
+  const diskLimit = opts.diskLimit ?? "50g";
+  const systemDiskLimit = opts.systemDiskLimit ?? "20g";
   const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const pods = new Map<string, PodRecord>();
 
-  const newUid = (): number => {
-    const taken = [...pods.values()].map(({ uid }) => uid);
-    // Also those of people whose pod was deleted, because their files are still here.
+  let next = 0;
+
+  const newNumber = (): number => {
+    // In case the state file was lost: the files of earlier pods are still here.
     for (const root of [opts.podsRootDir, workspacesRootDir]) {
       for (const dir of readdirSync(root).flatMap((person) => [join(root, person, "data"), join(root, person, "workspace")])) {
-        if (existsSync(dir)) taken.push(statSync(dir).uid);
+        if (existsSync(dir)) next = Math.max(next, podOfUser(statSync(dir).uid) + 1);
       }
     }
-    return Math.max(FIRST_POD_UID - 1, ...taken.filter((uid) => uid <= LAST_POD_UID)) + 1;
+    if (next >= MAX_PODS_EVER) throw new Error(`this machine has had ${MAX_PODS_EVER} pods, and no user numbers for another: set a new one up`);
+    return next++;
   };
 
   const persist = () => {
     const tmp = `${stateFile}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify([...pods.values()], null, 2), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ next, pods: [...pods.values()] }, null, 2), { mode: 0o600 });
     renameSync(tmp, stateFile);
   };
 
   if (existsSync(stateFile)) {
     try {
-      for (const raw of JSON.parse(readFileSync(stateFile, "utf8")) as unknown[]) {
-        // A pod from when all were user 1000 gets a number of its own here, and its folders with its next container.
-        const rec = PodRecordSchema.safeParse({ uid: newUid(), ...(raw as object) });
+      const state = StateSchema.parse(JSON.parse(readFileSync(stateFile, "utf8")));
+      next = state.next;
+      for (const raw of state.pods) {
+        const rec = PodRecordSchema.safeParse(raw);
         if (rec.success) pods.set(rec.data.userId, rec.data);
         else log("skipped a pod in the state file that is not complete; it comes back when its owner uses it");
       }
-      persist();
     } catch (err) {
       log(`could not load state file: ${errorText(err)}`);
     }
   }
-
-  const allocatePort = (): number => {
-    const used = new Set([...pods.values()].map((p) => p.port));
-    for (let p = basePort; p < basePort + Math.max(maxPods * 2, 1000); p++) {
-      if (!used.has(p)) return p;
-    }
-    throw new Error("no free local ports available for cloud pod");
-  };
+  // Written here, because the agent is one file without the repository.
+  const seccompFile = join(opts.stateDir, "seccomp.json");
+  writeFileSync(seccompFile, POD_SECCOMP);
 
   const isAuthorized = (req: Request): boolean => {
     const presented = req.headers.get(CLOUD_AGENT_TOKEN_HEADER)?.trim();
@@ -266,16 +273,31 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   const networkOf = (containerName: string) => `${containerName}-net`;
   const browserOf = (containerName: string) => `${containerName}-browser`;
   const dirNameOf = (userId: string) => userId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const portOf = (rec: PodRecord) => basePort + rec.number;
+  /** Eight addresses each: the network's own, the machine's, the pod's, the browser's. deploy/cloud-pods/setup-host.sh has the whole range. */
+  const addressOf = (rec: PodRecord, nth: number) => `10.231.${rec.number >> 5}.${(rec.number & 31) * 8 + nth}`;
+  const podAddress = (rec: PodRecord) => addressOf(rec, 2);
+  const browserAddress = (rec: PodRecord) => addressOf(rec, 3);
 
   const dns = (opts.dns ?? []).flatMap((server) => ["--dns", server]);
+
+  const everyContainer = (rec: PodRecord, firstUser: number, memory: string) => [
+    "--restart", "on-failure:10", "--cgroup-parent", PODS_SLICE, "--no-healthcheck",
+    "--uidmap", `0:${firstUser}:${USERS_PER_CONTAINER}`, "--gidmap", `0:${firstUser}:${USERS_PER_CONTAINER}`, "--cap-drop", "ALL",
+    // The second is memory and swap together.
+    "--memory", memory, "--memory-swap", memory,
+    // The machine drops a pod's IPv6 too (setup-host.sh). Without it here nothing in the pod tries it first.
+    "--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv6.conf.default.disable_ipv6=1",
+    "--network", networkOf(rec.containerName), ...dns,
+  ];
 
   const browserSpec = (rec: PodRecord, envDir: string): ContainerSpec => ({
     name: browserOf(rec.containerName),
     image: BROWSER_IMAGE,
     options: [
-      "--restart", "unless-stopped", "--network", networkOf(rec.containerName), "--network-alias", "public-browser", ...dns,
-      "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-      "--memory", BROWSER_MEMORY, "--memory-swap", BROWSER_MEMORY, "--cpus", "1", "--pids-limit", "256",
+      ...everyContainer(rec, firstUserOf(rec.number).browser, BROWSER_MEMORY), "--ip", browserAddress(rec),
+      "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--security-opt", "no-new-privileges", "--cpus", "1", "--pids-limit", "256",
+      "--oom-score-adj", "900", // When the machine is full, these go first: helmd opens the page in Chromium instead.
     ],
     env: { BLOOD_BROWSER_TOKEN: rec.browserToken },
     envFile: join(envDir, "browser.env"),
@@ -290,29 +312,25 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     name: rec.containerName,
     image: podImage,
     options: [
-      "--restart", "unless-stopped", "--init", "--network", networkOf(rec.containerName), ...dns, ...hubHost(rec), "--user", `${rec.uid}:${rec.uid}`,
-      "--security-opt", "no-new-privileges", "--security-opt", `seccomp=${POD_SECCOMP}`,
-      "--label", `helm.seccomp=${sha256Hex(readFileSync(POD_SECCOMP, "utf8"))}`, // The path stays the same when the file changes.
-      // The second is memory and swap together: without it Docker allows as much swap again on top.
-      "--memory", memoryLimit, "--memory-swap", memoryLimit, "--cpus", cpuLimit, "--pids-limit", POD_MAX_PROCESSES,
-      "-p", `127.0.0.1:${rec.port}:4242`,
-      "-v", `${dataDir}:/data`, "-v", `${workspaceDir}:/workspace`, "-v", `${join(envDir, "passwd")}:/etc/passwd:ro`,
+      ...everyContainer(rec, firstUserOf(rec.number).pod, memoryLimit), "--ip", podAddress(rec), "--add-host", `public-browser:${browserAddress(rec)}`, ...hubHost(rec),
+      ...ROOT_MAY.flatMap((capability) => ["--cap-add", capability]), "--security-opt", `seccomp=${seccompFile}`,
+      "--label", `helm.seccomp=${sha256Hex(POD_SECCOMP)}`, // The path stays the same when the file changes.
+      "--init", "--cpus", cpuLimit, "--pids-limit", POD_MAX_PROCESSES,
+      "--storage-opt", `size=${systemDiskLimit}`, "--storage-opt", "inodes=2000000",
+      "-p", `127.0.0.1:${portOf(rec)}:4242`, "-v", `${dataDir}:/data`, "-v", `${workspaceDir}:/workspace`,
     ],
     env: podEnv(rec),
     envFile: join(envDir, "pod.env"),
     prepare: async () => {
-      // ssh, git and Node want a name and a home folder for the user they run as.
-      writeFileSync(join(envDir, "passwd"), `root:x:0:0:root:/root:/bin/bash\nhelm:x:${rec.uid}:${rec.uid}::/data/home:/bin/bash\n`, { mode: 0o644 });
-      await ownDir(dataDir, rec.uid);
-      await ownDir(workspaceDir, rec.uid);
-      // A Chromium that was killed leaves its profile locked, in the name of a container that is gone. The next one would
-      // take that for another computer's and never open it.
-      rmSync(join(dataDir, "browser-profile/SingletonLock"), { force: true });
+      await prepareFolders({ dirs: [dataDir, workspaceDir], uid: firstUserOf(rec.number).pod + HELM_USER, disk: opts.podsRootDir, id: rec.number + 1, limit: diskLimit });
+      // On a network disk root in the pod is a stranger, and couldn't start a command from here. Nobody else gets this far: the folder above is closed.
+      chmodSync(workspaceDir, 0o755);
+      unlockProfile(dataDir);
     },
   });
 
   const askHealth = (rec: PodRecord): Promise<Response> =>
-    fetchImpl(new Request(`http://127.0.0.1:${rec.port}/health`, {
+    fetchImpl(new Request(`http://127.0.0.1:${portOf(rec)}/health`, {
       headers: { authorization: `Bearer ${rec.ownerToken}` }, signal: AbortSignal.timeout(5000),
     }));
 
@@ -355,14 +373,14 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   };
 
   /**
-   * What is wrong with the disks that the pods share. Nothing limits what one person puts there, so one can still fill them for everybody:
-   * this only says so in time, and keeps new people off. An elastic disk (EFS) never comes near it.
+   * What is wrong with the disks that the pods share. One person can't fill them, but all together can, when the limits add up to more: this
+   * says so in time, and keeps new people off. Podman's own data is on the same disk as `/data` (setup-host.sh). EFS never comes near it.
    */
   const diskProblem = (): string | undefined => {
     for (const dir of new Set([opts.podsRootDir, workspacesRootDir])) {
       const { free, total } = (opts.diskSpace ?? diskSpaceOf)(dir);
       if (free < Math.min(total / 10, 50 * GIB)) {
-        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods. Who uses it: sudo du -xhd1 ${dir}`;
+        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods. Who uses it: sudo xfs_quota -xc 'report -ph' ${dir}`;
       }
     }
     return undefined;
@@ -390,9 +408,9 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     const userDir = dirNameOf(rec.userId);
     const envDir = join(opts.podsRootDir, userDir);
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
-    // Eight addresses each: Docker's own pools run out after about 30 networks. deploy/cloud-pods/setup-host.sh has the range.
-    const nth = rec.port - basePort;
-    await containers.ensureNetwork(networkOf(rec.containerName), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
+    rec.stopped = false;
+    persist();
+    await containers.ensureNetwork(networkOf(rec.containerName), `${addressOf(rec, 0)}/29`);
     try {
       await containers.ensure(browserSpec(rec, envDir), mayReplace);
     } catch (err) {
@@ -434,8 +452,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       try {
         await inTurn(userId, async () => {
           const rec = pods.get(userId);
-          // A stopped pod stays so. It gets the current image when it is used.
-          if (rec && (await containers.status(rec.containerName)) === "running") await bringUp(rec);
+          // This also starts them again with the machine. A stopped pod stays so, and gets the current image when it is used.
+          if (rec && !rec.stopped) await bringUp(rec);
         });
       } catch (err) {
         log(`could not update the pod of ${userId}: ${errorText(err)}`);
@@ -461,7 +479,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       service: "helm-cloud-agent",
       region: opts.region,
       podCount: pods.size,
-      maxPods,
+      maxPods: opts.maxPods,
       podImage,
       problem: diskProblem(),
     }),
@@ -469,8 +487,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   app.get("/agent/pods", async (c) => {
     const list = await Promise.all(
-      [...pods.values()].map(async ({ userId, containerName, port, createdAt, updatedAt }) => ({
-        userId, containerName, port, createdAt, updatedAt, status: await containers.status(containerName),
+      [...pods.values()].map(async ({ userId, containerName, createdAt, updatedAt }) => ({
+        userId, containerName, createdAt, updatedAt, status: await containers.status(containerName),
       })),
     );
     return c.json({ region: opts.region, pods: list });
@@ -489,7 +507,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     }
     const input = parsed.data;
     if (!pods.has(input.userId)) {
-      const problem = pods.size >= maxPods ? `all ${maxPods} places on this machine are taken` : diskProblem();
+      const problem = pods.size >= opts.maxPods ? `all ${opts.maxPods} places on this machine are taken` : diskProblem();
       if (problem) return c.json({ error: problem }, 507);
     }
     try {
@@ -504,8 +522,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         const now = new Date().toISOString();
         const rec: PodRecord = {
           ...input,
-          port: known?.port ?? allocatePort(),
-          uid: known?.uid ?? newUid(),
+          number: known?.number ?? newNumber(),
+          stopped: false,
           browserToken: known?.browserToken ?? randomBytes(32).toString("hex"),
           createdAt: known?.createdAt ?? now,
           updatedAt: now,
@@ -546,6 +564,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   });
 
   changePod("/agent/pods/:userId/stop", async (rec) => {
+    rec.stopped = true;
+    persist();
     await containers.stop(rec.containerName);
     await containers.stop(browserOf(rec.containerName));
   });
@@ -559,8 +579,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       await inTurn(userId, async () => {
         awake.delete(userId);
         const name = pods.get(userId)?.containerName ?? containerNameForUser(userId);
-        if (withData) await containers.discard(name);
-        else await containers.remove(name);
+        await containers.remove(name);
         await containers.remove(browserOf(name));
         await containers.removeNetwork(networkOf(name));
         if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, dirNameOf(userId)), { recursive: true, force: true });
@@ -586,7 +605,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       : reqUrl.pathname.startsWith(rawPrefix)
         ? reqUrl.pathname.slice(rawPrefix.length) || "/"
         : "/";
-    const targetUrl = `http://127.0.0.1:${rec.port}${suffix}${reqUrl.search}`;
+    const targetUrl = `http://127.0.0.1:${portOf(rec)}${suffix}${reqUrl.search}`;
 
     const headers = new Headers();
     c.req.raw.headers.forEach((value, key) => {
@@ -657,7 +676,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
               return new Response(`container unreachable: ${errorText(err)}`, { status: 502 });
             }
             const suffix = m[2] || "/ws";
-            const upstreamUrl = `ws://127.0.0.1:${rec.port}${suffix}${reqUrl.search}`;
+            const upstreamUrl = `ws://127.0.0.1:${portOf(rec)}${suffix}${reqUrl.search}`;
             const ok = srv.upgrade(req, {
               data: {
                 userId,

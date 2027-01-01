@@ -10,7 +10,7 @@ import { CLOUD_AGENT_TOKEN_HEADER, selectBestCloudHost } from "../routes/cloud";
 import { S3BlobStore } from "../blob-store";
 import { HUB_MIGRATIONS, HubStore } from "../db";
 import { createHubServer, type HubServer } from "../server";
-import { FakeDocker } from "./fake-docker";
+import { FakePodman } from "./fake-podman";
 import { createUser as newUser } from "./helpers";
 
 const dirs: string[] = [];
@@ -454,16 +454,18 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     });
     cleanups.push(async () => { await fakePod.stop(true); });
 
-    // 2. Start regional Cloud Pod Agent on a fake Docker, pointing at fakePod's port.
-    const docker = new FakeDocker();
+    // 2. Start regional Cloud Pod Agent on a fake Podman, pointing at fakePod's port.
+    const podman = new FakePodman();
     const agentToken = "hca_test_secret_token_123456";
     const agent = createCloudAgentServer({
       region: "ap-south-1",
       agentToken,
       stateDir: tempDir("helm-agent-state-"),
       podsRootDir: tempDir("helm-agent-pods-"),
-      basePort: fakePod.port, // first allocated port hits fakePod!
-      docker: docker.run,
+      basePort: fakePod.port, // The first pod's port. The one made anew later has the next, and gets here too:
+      fetch: (req, init) => fetch(new Request(req.url.replace(/:\d+/, `:${fakePod.port}`), req), init),
+      podman: podman.run,
+      maxPods: 9,
       diskSpace: () => ({ free: 900e9, total: 1000e9 }),
     });
     const agentSrv = agent.listen(0, "127.0.0.1");
@@ -510,12 +512,12 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect(ensureJson.pod.proxyUrl).toBe(`${hubUrl}/pods/me`);
 
     // The pod gets a Hub key of its own, and asking again doesn't give it another: that would make a new container.
-    const container = [...docker.containers.values()].at(-1)!;
+    const container = [...podman.containers.values()].at(-1)!;
     expect(container.env).toContain(`HELM_HUB_URL=${hubUrl}\n`);
     const ownerToken = container.env.match(/^HELM_TOKEN=(.+)$/m)![1]!;
     const ensureAgain = () => fetch(`${hubUrl}/api/cloud/pod/ensure`, { method: "POST", headers: { authorization: `Bearer ${apiKey.key}` } });
     expect((await ensureAgain()).status).toBe(200);
-    expect(docker.did("run")).toHaveLength(2);
+    expect(podman.did("run")).toHaveLength(2);
 
     // A provider added on the Hub reaches the pod the next time.
     await fetch(`${hubUrl}/api/admin/providers`, {
@@ -523,19 +525,19 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
       body: JSON.stringify({ slug: "team-codex", type: "codex" }),
     });
     await ensureAgain();
-    expect([...docker.containers.values()].at(-1)!.env).toContain("HELM_HUB_TOOLS=codex=team-codex\n");
+    expect([...podman.containers.values()].at(-1)!.env).toContain("HELM_HUB_TOOLS=codex=team-codex\n");
 
     // Stopped by an admin, it starts again with the next request.
     const me = (await (await fetch(`${hubUrl}/api/me`, { headers: { authorization: `Bearer ${apiKey.key}` } })).json()) as { userId: string };
     await fetch(`${hubUrl}/api/admin/cloud/pods/${me.userId}/stop`, { method: "POST", headers: { authorization: `Bearer ${hub.adminKey}` } });
-    expect([...docker.containers.values()].some(({ running }) => running)).toBe(false);
+    expect([...podman.containers.values()].some(({ running }) => running)).toBe(false);
 
     // 5. Proxy HTTP request through /pods/me/api/health using user's Hub API key.
     const proxied = await fetch(`${hubUrl}/pods/me/api/health`, {
       headers: { authorization: `Bearer ${apiKey.key}` },
     });
     expect(proxied.status).toBe(200);
-    expect([...docker.containers.values()].every(({ running }) => running)).toBe(true);
+    expect([...podman.containers.values()].every(({ running }) => running)).toBe(true);
     const proxiedJson = (await proxied.json()) as { ok: boolean; path: string; authHeader: string };
     expect(proxiedJson.path).toBe("/api/health");
     expect(proxiedJson.authHeader).toBe(`Bearer ${ownerToken}`);

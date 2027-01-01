@@ -11,7 +11,7 @@ import { startCloudPod } from "../cloud-start";
 import type { FetchLike } from "../context";
 import { createDownloads, RELEASES_PAGE, systemOf } from "../downloads";
 import { createHubServer, type HubServer } from "../server";
-import { FakeDocker } from "./fake-docker";
+import { FakePodman } from "./fake-podman";
 import { acceptInvite, call, createUser } from "./helpers";
 
 const UA = {
@@ -198,31 +198,31 @@ describe("the always-on container", () => {
     expect(keys()).toHaveLength(1);
   });
 
-  /** A server with the real agent, on a fake Docker. */
+  /** A server with the real agent, on a fake Podman. */
   function startAgent() {
-    const docker = new FakeDocker(), dir = mkdtempSync(join(tmpdir(), "helm-agent-join-"));
+    const podman = new FakePodman(), dir = mkdtempSync(join(tmpdir(), "helm-agent-join-"));
     const agent = createCloudAgentServer({
-      region: host.region, agentToken: host.agentToken, stateDir: join(dir, "state"), podsRootDir: join(dir, "pods"), log: () => {}, docker: docker.run, startTimeoutMs: 1000, maxPods: 9, diskSpace: () => ({ free: 900e9, total: 1000e9 }),
+      region: host.region, agentToken: host.agentToken, stateDir: join(dir, "state"), podsRootDir: join(dir, "pods"), log: () => {}, podman: podman.run, startTimeoutMs: 1000, maxPods: 9, diskSpace: () => ({ free: 900e9, total: 1000e9 }),
       fetch: async () => Response.json({ activeRuns: 0 }),
     });
     agents.push({ agent, dir });
-    const inside = () => [...docker.containers].filter(([name]) => !name.endsWith("-browser")).map(([, { running, env }]) => ({ running, key: /HELM_HUB_API_KEY=(\S+)/.exec(env)![1]! }));
-    return { agent, docker, inside };
+    const inside = () => [...podman.containers].filter(([name]) => !name.endsWith("-browser")).map(([, { running, env }]) => ({ running, key: /HELM_HUB_API_KEY=(\S+)/.exec(env)![1]! }));
+    return { agent, podman, inside };
   }
   const agents: { agent: ReturnType<typeof createCloudAgentServer>; dir: string }[] = [];
   afterEach(async () => { for (const { agent, dir } of agents.splice(0)) { await agent.close(); rmSync(dir, { recursive: true, force: true }); } });
 
   test("a start that failed is tried again, with a container whose key works", async () => {
-    const { agent, docker, inside } = startAgent();
+    const { agent, podman, inside } = startAgent();
     const hub = startHub(async (req) => agent.fetch(req));
     const sam = await createUser(hub, "sam@acme.test");
-    docker.broken = sam.userId.toLowerCase();
+    podman.broken = sam.userId.toLowerCase();
     await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host });
     const status = () => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status;
     await call(hub, "GET", "/api/me", { key: sam.key });
     await until(() => status() === "error");
 
-    docker.broken = "";
+    podman.broken = "";
     startCloudPod(hub.ctx, hub.store.getUser(sam.userId)!, {}, Date.now() + 11 * 60_000);
     // A phone that joins at the same moment waits for the same start.
     expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} })).status).toBe(200);
@@ -232,7 +232,7 @@ describe("the always-on container", () => {
   });
 
   test("a container that could not be removed stays on the list, and nothing brings it back until someone asks", async () => {
-    const { agent, docker, inside } = startAgent();
+    const { agent, podman, inside } = startAgent();
     let down = false;
     const hub = startHub(async (req) => { if (down) throw new Error("Unable to connect"); return agent.fetch(req); });
     const sam = await createUser(hub, "sam@acme.test");
@@ -248,7 +248,7 @@ describe("the always-on container", () => {
     expect(hub.store.syncCloud.getCloudPodByUser(sam.userId)).toMatchObject({ status: "error", lastError: answer.json.error });
     expect(await works(first)).toBe(true);
     down = false;
-    const runs = docker.did("run").length;
+    const runs = podman.did("run").length;
     startCloudPod(hub.ctx, hub.store.getUser(sam.userId)!, {}, Date.now() + 11 * 60_000);
     expect(hub.ctx.ensuringPods.size).toBe(0);
     expect((await call(hub, "GET", "/pods/me/health", { key: sam.key })).json).toEqual({ error: "An admin removed your always-on container." });
@@ -258,7 +258,7 @@ describe("the always-on container", () => {
     expect([await works(phone), await works(first)]).toEqual([false, false]);
     await sweepAccounts(hub.ctx);
     await until(() => inside()[0]!.running === false);
-    expect(docker.did("run")).toHaveLength(runs);
+    expect(podman.did("run")).toHaveLength(runs);
 
     expect((await ensure()).json.pod.status).toBe("running");
     expect(inside()).toHaveLength(1);

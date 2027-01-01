@@ -1,0 +1,43 @@
+#!/bin/sh
+# Keeps what is installed in a pod with apt. A new image, and so every update of Helm, makes a new container, which has only the image's
+# own packages: this keeps the list of the others in /data/apt, where apt also leaves what it downloaded, and installs them again.
+#
+#   helm-packages start   when a container starts: installs in the background what a new one lacks. See /data/apt/restore.log
+#   helm-packages save    after each run of apt (Dockerfile.pod has the settings)
+set -eu
+STORE=/data/apt
+IMAGE=/usr/local/share/helm/packages # What is in the image itself.
+DONE=/var/lib/helm-packages-restored
+# Where other sources of packages are written, with their keys.
+SOURCES="etc/apt/sources.list.d etc/apt/keyrings etc/apt/trusted.gpg.d usr/share/keyrings"
+export DEBIAN_FRONTEND=noninteractive
+
+install() { apt-get install -y -o Dpkg::Options::=--force-confold "$@"; }
+
+case "${1:-}" in
+  start)
+    mkdir -p $STORE/archives/partial $STORE/lists/partial
+    if [ ! -e $DONE ]; then HELM_RESTORING=1 "$0" restore < /dev/null > $STORE/restore.log 2>&1 & fi
+    ;;
+  save)
+    # Not while this installs them: what it has not got to yet would be forgotten.
+    [ -z "${HELM_RESTORING:-}" ] || exit 0
+    tar -C / -cf $STORE/sources.tar $SOURCES
+    touch $STORE/missing
+    { apt-mark showmanual; cat $STORE/missing; } | sort -u | comm -23 - $IMAGE > $STORE/packages.new
+    mv $STORE/packages.new $STORE/packages
+    ;;
+  restore)
+    if [ -e $STORE/sources.tar ]; then tar -C / --skip-old-files -xf $STORE/sources.tar; fi
+    touch $STORE/packages
+    packages=$(cat $STORE/packages)
+    : > $STORE/missing
+    # With what was downloaded then, or else from the network, or else each that can still be had.
+    if [ -n "$packages" ] && ! install --no-download $packages && ! { apt-get update; install $packages; }; then
+      for package in $packages; do install "$package" || echo "$package" >> $STORE/missing; done
+    fi
+    apt-get autoclean
+    touch $DONE
+    ;;
+  *) echo "usage: helm-packages start|save" >&2; exit 2 ;;
+esac

@@ -1,22 +1,26 @@
 #!/usr/bin/env bash
 # Makes an Ubuntu LTS machine, ARM or x86_64, rented or in an office, a host for Cloud Pods, and updates one that is.
-# Run it as root from a copy of the repository that stays there. It keeps its settings in deploy/cloud-pods/.env.
+# Run it as root from a copy of the repository. The machine should be for this alone. It keeps its settings in /etc/helm-cloud.env.
 #
-#   sudo deploy/cloud-pods/setup-host.sh --region office [--hub 100.101.102.103:443]
+#   sudo deploy/cloud-pods/setup-host.sh --region office [--hub 100.101.102.103:443] [--disk /dev/nvme1n1]
 #
 #   --region NAME      What the Hub calls this place: an AWS region, or any name of letters, digits and hyphens.
+#   --disk DEVICE      An empty disk, partition or LVM volume for everything that is the pods'. Without it, a file takes four
+#                      fifths of what is free on the system's disk now. Only the first time.
 #   --hub IP:PORT      Where pods find the Hub, if that is a private address (office, Tailscale) or this machine: they can
 #                      reach no other private address. "none" takes it back.
 #   --dns "IP IP"      DNS servers for pods, 1.1.1.1 and 9.9.9.9 by default. For a network that only lets its own through.
-#   --workspaces DIR   Where the pods' /workspace folders are, /srv/helm-workspaces by default. Mount a network disk first.
+#   --workspaces DIR   Where the pods' /workspace folders are, on the pods' disk by default. Mount a network disk first.
 #   --domain NAME      Have Caddy answer https://NAME for the Hub. Not needed over Tailscale.
 #   --version X        The version the pods say they are. By default what git says.
 set -euo pipefail
 umask 022
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-SETTINGS=deploy/cloud-pods/.env
-PODS=10.231.0.0/16 # All the pods' networks (packages/hub/src/cloud-agent/server.ts).
+SETTINGS=/etc/helm-cloud.env
+ROOT=/srv/helm       # XFS, which can hold each person to a limit.
+PODS=10.231.0.0/16   # All the pods' networks (packages/hub/src/cloud-agent/server.ts).
+SLICE=helmpods.slice # All the pods' containers (the same file).
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
@@ -31,12 +35,14 @@ REGION=$(saved HELM_CLOUD_REGION)
 HUB=$(saved HELM_CLOUD_HUB)
 DNS=$(saved HELM_CLOUD_POD_DNS)
 WORKSPACES=$(saved HELM_CLOUD_WORKSPACES_ROOT)
+DISK=""
 DOMAIN=""
 VERSION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,14p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
+    -h|--help) sed -n '2,17p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
     --region) REGION="${2:?}" ;;
+    --disk) DISK="${2:?}" ;;
     --hub) HUB="${2:?}" ;;
     --dns) DNS="${2:?}" ;;
     --workspaces) WORKSPACES="${2:?}" ;;
@@ -48,6 +54,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ $HUB == none ]] && HUB=""
 DNS="${DNS:-1.1.1.1 9.9.9.9}"
+WORKSPACES="${WORKSPACES:-$ROOT/workspaces}"
 
 [[ $EUID -eq 0 ]] || fail "Run this as root, with sudo."
 SYSTEM=$(. /etc/os-release && echo "$PRETTY_NAME")
@@ -56,12 +63,8 @@ SYSTEM=$(. /etc/os-release && echo "$PRETTY_NAME")
 IP='([0-9]{1,3}\.){3}[0-9]{1,3}'
 [[ -z $HUB || $HUB =~ ^$IP:[0-9]+$ ]] || fail "--hub is an IPv4 address and a port, for example 100.101.102.103:443."
 [[ $DNS =~ ^$IP(\ $IP)*$ ]] || fail "--dns is one or more IPv4 addresses, for example \"1.1.1.1 9.9.9.9\"."
-if [[ -z $WORKSPACES ]]; then
-  # In the wrong place they would all start with an empty folder.
-  [[ ! -s /var/lib/helm-cloud-agent/pods.json ]] || fail "There are pods on this machine. Say where their /workspace folders are, for example --workspaces /mnt/helm-efs."
-  WORKSPACES=/srv/helm-workspaces
-fi
-[[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && $WORKSPACES != /srv/helm-pods ]] || fail "--workspaces is a full path, and not /srv/helm-pods."
+[[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && $WORKSPACES != "$ROOT" && $WORKSPACES != "$ROOT/pods" ]] || fail "--workspaces is a full path, and not $ROOT or $ROOT/pods."
+# In the wrong place the pods would all start with an empty folder.
 if findmnt --fstab "$WORKSPACES" >/dev/null && ! mountpoint -q "$WORKSPACES"; then fail "$WORKSPACES is not mounted."; fi
 VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || true)}"
 [[ -n $VERSION ]] || fail "Say which version of Helm this is, for example --version 0.2.18."
@@ -69,17 +72,50 @@ VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || t
 step "Installing what this needs"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates curl jq nftables unattended-upgrades
+apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates catatonit curl nftables podman runc unattended-upgrades xfsprogs
+# Ubuntu's own would start every container with the machine, also one that was stopped. The agent does it, and needs no socket.
+systemctl disable -q --now podman.socket podman.service podman-restart.service podman-auto-update.timer podman-auto-update.service
+
+step "The pods' disk, $ROOT"
+mkdir -p "$ROOT"
+if ! findmnt --fstab "$ROOT" >/dev/null; then
+  if [[ -n $DISK ]]; then
+    mkfs.xfs -q "$DISK" # It refuses one that has something on it.
+    WHAT="UUID=$(blkid -s UUID -o value "$DISK")" OPTIONS=pquota,noatime,nofail
+  else
+    WHAT=/srv/helm.xfs OPTIONS=loop,pquota,noatime,nofail
+    # All of it is taken now, so that the system's disk can't be full for it later.
+    [[ -e $WHAT ]] || fallocate -l $(($(df --output=avail -B1M /srv | tail -1) * 4 / 5))M "$WHAT"
+    mkfs.xfs -q "$WHAT"
+  fi
+  echo "$WHAT $ROOT xfs $OPTIONS 0 0" >> /etc/fstab
+  systemctl daemon-reload
+elif [[ -n $DISK ]]; then
+  fail "The pods already have a disk, see /etc/fstab. Leave --disk out."
+fi
+mountpoint -q "$ROOT" || mount "$ROOT"
+findmnt -no FSTYPE,OPTIONS "$ROOT" | grep -q '^xfs.*prjquota' || fail "$ROOT has to be XFS, mounted with pquota: nothing else limits what one person puts there."
+mkdir -p "$ROOT/pods" "$WORKSPACES" /var/lib/helm-cloud-agent
+chmod 700 "$ROOT/pods" "$WORKSPACES" /var/lib/helm-cloud-agent
 
 step "Keeping pods away from this machine and its private networks"
-# Rules of our own, before Docker's and next to ufw's. Docker keeps pods from each other, and their networks have no IPv6.
-# The Hub is told by the address the pod asked for: for a container on this machine Docker has put in another by then.
+# Rules of our own, before Podman's and next to ufw's. Podman keeps the pods' networks from each other.
+# The Hub is told by the address the pod asked for: for a container on this machine Podman has put in another by then.
 TO_HUB=${HUB:+"meta l4proto tcp ct original ip daddr ${HUB%:*} ct original proto-dst ${HUB#*:} accept"}
 cat > /etc/helm-pods.nft <<NFT
 # Written by Helm's setup-host.sh.
 table inet helm_pods
 delete table inet helm_pods
 table inet helm_pods {
+  # All that comes out of a container, before anything else looks at it. Containers are on bridges, whatever those are called.
+  chain early {
+    type filter hook prerouting priority raw - 5; policy accept;
+    meta iifkind != "bridge" accept
+    # The rules below are about IPv4. Pods have no use for more: what it reaches, IPv4 does too.
+    meta nfproto ipv6 drop
+    # With the address of somebody else.
+    fib saddr . iif oif missing drop
+  }
   chain may {
     ct state established,related accept
     ip daddr { ${DNS// /, } } meta l4proto { tcp, udp } th dport 53 accept
@@ -103,49 +139,55 @@ table inet helm_pods {
   }
 }
 NFT
-# Docker requires it: no rules, no pods.
+# The agent requires it, and only the agent starts pods: no rules, no pods.
 cat > /etc/systemd/system/helm-pods-firewall.service <<'UNIT'
 [Unit]
 Description=Keeps Helm's Cloud Pods away from this machine and its private networks
 After=nftables.service ufw.service
-Before=docker.service
+# Ubuntu's own rules throw away all others when they are loaded.
+PartOf=nftables.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/helm-pods.nft
-
-[Install]
-RequiredBy=docker.service
 UNIT
-mkdir -p /srv/helm-pods "$WORKSPACES" /var/lib/helm-cloud-agent /etc/apt/keyrings /etc/systemd/system/docker.service.d
-chmod 700 /srv/helm-pods "$WORKSPACES" /var/lib/helm-cloud-agent
-# Without their disks the pods would start on empty folders.
-printf '[Unit]\nRequiresMountsFor=/srv/helm-pods %s\n' "$WORKSPACES" > /etc/systemd/system/docker.service.d/helm-pods.conf
+# What all pods share whatever their limits are, so that one can't use it up for the others. Their own memory limits what they make of it.
+cat > /etc/sysctl.d/60-helm-pods.conf <<'SYSCTL'
+fs.inotify.max_user_instances = 1048576
+fs.inotify.max_user_watches = 16777216
+fs.aio-max-nr = 16777216
+# The pods' ports on this machine.
+net.ipv4.ip_local_reserved_ports = 45000-46999
+SYSCTL
+sysctl -q -p /etc/sysctl.d/60-helm-pods.conf
 systemctl daemon-reload
 nft -f /etc/helm-pods.nft
-systemctl enable --now helm-pods-firewall.service
+systemctl restart helm-pods-firewall.service
 
-step "Docker"
-# Pods go on while Docker is updated or restarted, and no log grows without end.
-mkdir -p /etc/docker
-[[ -s /etc/docker/daemon.json ]] || echo '{}' > /etc/docker/daemon.json
-WANTED=$(jq '. + {"live-restore": true, "log-driver": "local"}' /etc/docker/daemon.json)
-if [[ $WANTED != "$(jq . /etc/docker/daemon.json)" ]]; then
-  echo "$WANTED" > /etc/docker/daemon.json
-  # First only read again, so that the restart already leaves the pods running.
-  if systemctl is-active -q docker; then systemctl reload docker && sleep 2 && systemctl restart docker; fi
-fi
-if ! docker compose version >/dev/null 2>&1; then
-  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
-  apt-get update -q
-  apt-get install -qy -o DPkg::Lock::Timeout=300 docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-fi
+step "Podman"
+mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d
+cat > /etc/containers/storage.conf <<CONF
+# Written by Helm's setup-host.sh. On the disk that limits what each container writes.
+[storage]
+driver = "overlay"
+graphroot = "$ROOT/containers"
+runroot = "/run/containers/storage"
+CONF
+cat > /etc/containers/containers.conf.d/helm-pods.conf <<'CONF'
+# Written by Helm's setup-host.sh. runc gets Ubuntu's security updates without Ubuntu Pro, and no log grows without end.
+[containers]
+log_driver = "k8s-file"
+log_size_max = 20000000
+[engine]
+runtime = "runc"
+CONF
+echo 'unqualified-search-registries = ["docker.io"]' > /etc/containers/registries.conf.d/helm-pods.conf
 
 if [[ -n $DOMAIN ]]; then
   step "Caddy for https://$DOMAIN"
   if ! command -v caddy >/dev/null; then
+    mkdir -p /etc/apt/keyrings
     curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o /etc/apt/keyrings/caddy.asc
     echo "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" > /etc/apt/sources.list.d/caddy-stable.list
     apt-get update -q
@@ -157,11 +199,11 @@ if [[ -n $DOMAIN ]]; then
   fi
 fi
 
-# Ubuntu's own security updates come by themselves, those of Docker and Caddy only with this.
+# Ubuntu's own security updates come by themselves, those of Caddy only with this.
 cat > /etc/apt/apt.conf.d/52helm-pods <<'APT'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
-Unattended-Upgrade::Origins-Pattern { "origin=Docker"; "origin=cloudsmith/caddy/stable"; };
+Unattended-Upgrade::Origins-Pattern { "origin=cloudsmith/caddy/stable"; };
 APT
 
 step "Building and starting Helm $VERSION"
@@ -169,9 +211,39 @@ save HELM_CLOUD_REGION "$REGION"
 save HELM_CLOUD_HUB "$HUB"
 save HELM_CLOUD_POD_DNS "$DNS"
 save HELM_CLOUD_WORKSPACES_ROOT "$WORKSPACES"
-docker build -t helm-cloud-pod:latest --build-arg "HELM_BUILD_VERSION=$VERSION" -f deploy/cloud-pods/Dockerfile.pod .
-docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build
+# Anew each time, so with today's security updates, and no half-built images stay. Among the pods, so that it can't take the machine's memory.
+build() { podman build --pull=newer --layers=false --cgroup-parent "$SLICE" --ignorefile "$1.dockerignore" -f "$1" "${@:2}" .; }
+build deploy/cloud-pods/Dockerfile.pod -t helm-cloud-pod:latest --build-arg "HELM_BUILD_VERSION=$VERSION"
+BUILT=$(mktemp -d)
+build deploy/cloud-pods/Dockerfile.agent --output "type=local,dest=$BUILT"
+install -m 755 "$BUILT/helm-cloud-agent" /usr/local/bin/
+rm -r "$BUILT"
+cat > /etc/systemd/system/helm-cloud-agent.service <<UNIT
+[Unit]
+Description=Helm's Cloud Pods: their containers, and the Hub's way to them
+Requires=helm-pods-firewall.service
+After=helm-pods-firewall.service network-online.target
+Wants=network-online.target
+# Without their disks the pods would start on empty folders.
+RequiresMountsFor=$ROOT $WORKSPACES
+
+[Service]
+EnvironmentFile=$SETTINGS
+ExecStart=/usr/local/bin/helm-cloud-agent
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable -q helm-cloud-agent.service
+systemctl restart helm-cloud-agent.service
 
 step "Done. Running pods move to this version within five minutes, each when no agent is working in it."
 echo "The Hub asks for this machine's token when you register it under Cloud Pods: sudo cat /var/lib/helm-cloud-agent/agent-token.txt"
+if ! pro status 2>/dev/null | grep -q '^esm-apps .*enabled'; then
+  echo "Podman's security updates come only with Ubuntu Pro: get a token on https://ubuntu.com/pro, then sudo pro attach <token>"
+fi
 if [[ -e /run/reboot-required ]]; then echo "Ubuntu wants a restart, for a new kernel for example."; fi

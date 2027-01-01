@@ -75,8 +75,8 @@ test("the images have every folder they are built from", () => {
 
 test("whoever follows the commands gets a helmd that knows its version", () => {
   for (const [file, command, version] of [
-    ["setup-host.sh", /docker build .*Dockerfile\.pod/g, '--build-arg "HELM_BUILD_VERSION=$VERSION"'],
-    ["Dockerfile.pod", /docker build .*Dockerfile\.pod/g, "--build-arg HELM_BUILD_VERSION="],
+    ["setup-host.sh", /^build .*Dockerfile\.pod.*/gm, '--build-arg "HELM_BUILD_VERSION=$VERSION"'],
+    ["Dockerfile.pod", /podman build .*Dockerfile\.pod/g, "--build-arg HELM_BUILD_VERSION="],
     ["provision-aws.sh", /git archive .*setup-host\.sh.*/g, "--version"],
     ["README.md", /git archive .*setup-host\.sh.*/g, "--version $(git describe --tags)"],
     ["smoke.ts", /sudo .*setup-host\.sh.*/g, "--version ${VERSION}"],
@@ -88,12 +88,16 @@ test("whoever follows the commands gets a helmd that knows its version", () => {
 
 test("a host has the firewall before any pod, and it knows the pods' networks", async () => {
   const setup = read("deploy/cloud-pods/setup-host.sh");
-  const [rules, start] = ["nft -f /etc/helm-pods.nft\n", "docker compose -f deploy/cloud-pods/docker-compose.yml up"].map((command) => setup.indexOf(command));
+  const [rules, start] = ["nft -f /etc/helm-pods.nft\n", "systemctl restart helm-cloud-agent.service"].map((command) => setup.indexOf(command));
   expect(rules).toBeGreaterThan(0);
   expect(start).toBeGreaterThan(rules!);
+  // After a start of the machine only the agent starts pods, and not without the rules or the disks.
+  expect(setup).toMatch(/^systemctl disable .*podman-restart\.service/m);
+  expect(setup).toMatch(/^Requires=helm-pods-firewall\.service$/m);
+  expect(setup).toMatch(/^RequiresMountsFor=\$ROOT \$WORKSPACES$/m);
   const c = await cloud();
   await c.asOwner("POST", "/api/cloud/pod/ensure", {});
-  const create = c.docker.calls.find(([what, how]) => what === "network" && how === "create")!;
+  const create = c.podman.calls.find(([what, how]) => what === "network" && how === "create")!;
   const [, prefix] = setup.match(/^PODS=(\d+\.\d+\.)0\.0\/16 /m)!;
   expect(create[create.indexOf("--subnet") + 1]).toStartWith(prefix!);
 });
@@ -197,7 +201,7 @@ test("a pod is on its Hub without changing the Hub settings it shares with the o
 /** A Hub, a Cloud Pod Agent and a laptop. */
 async function cloud() {
   const root = tempDir();
-  const { docker, agent, host, pod } = startCloudHost(root, cleanups);
+  const { podman, agent, host, pod } = startCloudHost(root, cleanups);
   const hub = createHubServer({ dataDir: join(root, "hub"), env: {}, log: () => {} });
   const hubUrl = `http://127.0.0.1:${hub.listen(0).port}`;
   cleanups.push(() => hub.close());
@@ -215,7 +219,7 @@ async function cloud() {
   const laptop = await startDaemon({ env: { HOME: home, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: userKey, HELM_CLOUD_WORKSPACE_DIR: laptopFolder } });
   cleanups.push(() => laptop.stop());
   return {
-    root, docker, agent, laptop, laptopFolder, hubUrl, userKey,
+    root, podman, agent, laptop, laptopFolder, hubUrl, userKey,
     workspace: join(root, "efs", userDir, "workspace"),
     asOwner: (method: string, path: string, body?: unknown) => call(userKey, method, path, body),
     /** Through the Hub and the agent, as an app does it. */
@@ -254,16 +258,16 @@ test("the pod's /workspace is the owner's Cloud folder, and its files survive a 
   writeFileSync(inPod("late.md"), "late");
   rmSync(onLaptop("plan.md"));
   writeFileSync(onLaptop("report.md"), "edited");
-  c.docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  c.podman.images["helm-cloud-pod:latest"] = "sha256:two";
   await c.agent.reconcile();
-  expect(c.docker.did("run").filter((name) => !name.endsWith("-browser"))).toHaveLength(2);
+  expect(c.podman.did("run").filter((name) => !name.endsWith("-browser"))).toHaveLength(2);
   await syncLaptop();
   expect(await c.syncPod()).toEqual({ uploaded: 1, downloaded: 1, deleted: 1, conflicts: 0 });
   expect([existsSync(inPod("plan.md")), readFileSync(inPod("report.md"), "utf8")]).toEqual([false, "edited"]);
   expect(await syncLaptop()).toEqual({ ...nothing, downloaded: 1 });
 
   // The network disk isn't mounted: the agent makes an empty folder in its place, which says nothing about the owner's files.
-  c.docker.images["helm-cloud-pod:latest"] = "sha256:three";
+  c.podman.images["helm-cloud-pod:latest"] = "sha256:three";
   renameSync(join(c.root, "efs"), join(c.root, "efs-away"));
   await c.agent.reconcile();
   expect(existsSync(c.workspace)).toBe(true);
