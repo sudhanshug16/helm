@@ -166,13 +166,14 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
 
   const buildApiConfig = (modelId: string, effort: ReasoningEffort | undefined = current.effort): ModelConfig => {
     const sameApi = !currentIsAcp && current.provider === apiProvider;
-    const url = baseUrl.trim() || (sameApi ? current.baseUrl : undefined);
+    const url = apiProvider === "openai-compatible" ? baseUrl.trim() : sameApi ? current.baseUrl : undefined;
     return {
       provider: apiProvider,
       model: modelId.trim(),
       effort,
       baseUrl: url || undefined,
-      apiKeyEnvOrRef: sameApi ? current.apiKeyEnvOrRef : undefined,
+      // This view does not show the key, so a new address does not get the old one's.
+      apiKeyEnvOrRef: sameApi && url === current.baseUrl ? current.apiKeyEnvOrRef : undefined,
     };
   };
 

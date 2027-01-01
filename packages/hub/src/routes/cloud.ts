@@ -3,7 +3,7 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { issueApiKey, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
 import { allowCloudPod, isCloudPodOff, keepCloudPodOff } from "../cloud-start";
-import { AS_SENT, parseJsonBody, type HubContext } from "../context";
+import { AS_SENT, parseJsonBody, sameServer, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
 
@@ -531,8 +531,13 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   app.patch("/api/admin/cloud/hosts/:hostId", admin, async (c) => {
     const body = await parseJsonBody(c, PatchHostSchema);
     if (!body.ok) return body.response;
-    const refused = body.data.endpointUrl !== undefined || body.data.agentToken !== undefined ? notOperator(c) : null;
+    const { endpointUrl, agentToken } = body.data;
+    const refused = endpointUrl !== undefined || agentToken !== undefined ? notOperator(c) : null;
     if (refused) return refused;
+    const existing = ctx.store.syncCloud.getCloudHost(c.req.param("hostId"));
+    if (existing && endpointUrl && !agentToken && !sameServer(endpointUrl, existing.endpointUrl)) {
+      return c.json({ error: "Enter the agent token for the new endpointUrl. The saved token belongs to the old one and is not sent there." }, 400);
+    }
     const updated = ctx.store.syncCloud.updateCloudHost(c.req.param("hostId"), body.data);
     if (!updated) return c.json({ error: "cloud host not found" }, 404);
     ctx.auth.audit(c, "Changed a cloud host", { detail: `${updated.label}: ${Object.keys(body.data).join(", ")}` });

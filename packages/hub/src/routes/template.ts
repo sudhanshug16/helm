@@ -15,7 +15,6 @@ export const STARTER_MASTER_TEMPLATE: HubMasterTemplateInput = {
   version: "1.0.0",
   name: "Workspace Template",
   description: "Everything a new teammate's Helm pod should start with: apps, routing rules, tools, shared context, and dictation vocabulary.",
-  proxyLlm: false,
   webApps: [
     { id: "team-chat", name: "Team Chat", url: "https://app.slack.com/client", showInTray: true, silentNotifications: true },
     { id: "issue-tracker", name: "Issue Tracker", url: "https://linear.app" },

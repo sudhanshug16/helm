@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { LogIn } from "lucide-react";
-import type { DaemonSystemOutput, HubMasterTemplate, HubStatus, HubTemplateChecklistItem } from "@helm/protocol";
+import type { DaemonSystemOutput, HubAgentMode, HubMasterTemplate, HubStatus, HubTemplateChecklistItem } from "@helm/protocol";
 import { encode } from "uqr";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -86,16 +86,21 @@ export function QrCode({ value }: { value: string }) {
 
 const count = (n: number, one: string) => n ? `${n} ${one}${n === 1 ? "" : "s"}` : "";
 
+const AGENTS_USED: Record<HubAgentMode, string> = {
+  own_first: "From your company. Agents use them where this computer is not signed in itself",
+  hub_first: "From your company. Agents use them before this computer's own logins",
+  never: "Not used: agents on this computer use only its own logins. You can change that under AI accounts on this page",
+};
+
 /** What the company gives without the person doing anything: AI accounts, habits and skills, and the container. */
 export function companyItems({ agents, template, appliedVersion, status }: {
-  agents: string[]; template: HubMasterTemplate | null; appliedVersion: string | null; status?: HubStatus;
+  agents: DaemonSystemOutput<"hub.template.get">["agents"]; template: HubMasterTemplate | null; appliedVersion: string | null; status?: HubStatus;
 }): HubTemplateChecklistItem[] {
   const items: HubTemplateChecklistItem[] = [];
-  const used = !!status?.config.proxyLlm;
-  if (agents.length) items.push({
-    id: "company:agents", kind: "agents", title: agents.join(", "), done: used,
-    detail: used ? "From your company, through the Hub" : "Turn on “Proxy LLM requests through Hub” on this page to use them",
-  });
+  const mode = status?.config.agentMode ?? "own_first";
+  const ready = agents.filter((account) => account.ready);
+  if (ready.length) items.push({ id: "company:agents", kind: "agents", title: ready.map(({ name }) => name).join(", "), done: mode !== "never", detail: AGENTS_USED[mode] });
+  for (const { name, message } of agents.filter((account) => !account.ready)) items.push({ id: `company:agents:${name}`, kind: "agents", title: name, done: false, detail: message });
   const learned = [count(template?.habits.length ?? 0, "habit"), count(template?.memory.workingBlocks.filter((note) => /^guide:/i.test(note.title)).length ?? 0, "skill")].filter(Boolean);
   if (learned.length) items.push({ id: "company:habits", kind: "habits", title: learned.join(" and "), done: !!appliedVersion, detail: appliedVersion ? "Added to your Helm" : "Apply the template to add them" });
   const pod = status?.identity?.cloudPod;

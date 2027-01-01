@@ -91,6 +91,9 @@ export function hubId(ctx: HubContext): string {
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
 
+/** Two addresses on the same server. A key saved for one of them may go to the other; no other address gets it. */
+export const sameServer = (a: string, b: string): boolean => URL.canParse(a) && URL.canParse(b) && new URL(a).origin === new URL(b).origin;
+
 /** Parse a JSON request body against `schema`, or produce the response: a 400, or a 401 when the key stopped before the body was there. */
 export async function parseJsonBody<S extends z.ZodType>(
   c: Context,

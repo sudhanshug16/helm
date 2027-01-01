@@ -266,7 +266,7 @@ const identity = {
 };
 const hubStatus: HubStatus = {
   configured: true, connected: true, url: "https://hub.team.dev", identity, lastSyncAt: "2026-12-10T10:00:00.000Z", lastEventPollAt: "2026-12-10T10:01:00.000Z",
-  queuedEventsProcessed: 42, error: null, config: HubConfigSchema.parse({ url: "https://hub.team.dev", enabled: true, proxyLlm: true }),
+  queuedEventsProcessed: 42, error: null, config: HubConfigSchema.parse({ url: "https://hub.team.dev", enabled: true, agentMode: "hub_first" }),
 };
 const issue: IssueReport = {
   id: "iss_1", kind: "backend_n_plus_one", severity: "high", title: "N+1 in backend/get_owner", description: "", attachments: [], status: "open",
@@ -290,12 +290,12 @@ describe("HubSettings", () => {
     expect(SETTINGS_TABS.find((tab) => tab.id === "hub")).toMatchObject({ label: "Helm Hub" });
   });
 
-  test("renders proxy toggles, throttling, and issues", () => {
+  test("renders the account choice, dictation proxy, throttling, and issues", () => {
     const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [issue] }} />);
     expect(html).toContain("Connected");
-    expect(html).toContain("Proxy LLM requests through Hub");
     expect(html).toContain("Proxy Dictation requests through Hub");
-    expect(inputTag(html, "proxyLlm")).toContain("checked");
+    expect(html).toContain("Agents on this computer use");
+    expect(html).toMatch(/<option value="hub_first" selected="">/);
     expect(inputTag(html, "proxyDictation")).not.toContain("checked");
     expect(html).toContain("anthropic");
     expect(html).toContain("5,000,000");
@@ -331,11 +331,11 @@ describe("HubSettings", () => {
 
   test("saves the API key to the secret store and passes only its reference to hub.configure", async () => {
     const { calls, callSystem } = fakeCallSystem((method) => method === "secrets.set" ? { ref: "secret:hub_api_key" } : hubStatus);
-    await saveHubSettings(callSystem, hubPatch({ url: "hub.team.dev/", apiKey: "", enabled: true, proxyLlm: true, proxyDictation: false,
+    await saveHubSettings(callSystem, hubPatch({ url: "hub.team.dev/", apiKey: "", enabled: true, agentMode: "hub_first", proxyDictation: false,
       maxEventsPerBatch: "5", maxEventsPerMinute: "20", syncIntervalSec: "15" }), "  hub_live_SECRET  ");
     expect(calls[0]).toEqual({ method: "secrets.set", input: { name: HUB_API_KEY_SECRET, value: "hub_live_SECRET" } });
     expect(calls[1]).toEqual({ method: "hub.configure", input: { config: {
-      url: "https://hub.team.dev", enabled: true, proxyLlm: true, proxyDictation: false, maxEventsPerBatch: 5, maxEventsPerMinute: 20, syncIntervalSec: 15,
+      url: "https://hub.team.dev", enabled: true, agentMode: "hub_first", proxyDictation: false, maxEventsPerBatch: 5, maxEventsPerMinute: 20, syncIntervalSec: 15,
       apiKeyRef: "secret:hub_api_key",
     } } });
     expect(JSON.stringify(calls[1])).not.toContain("hub_live_SECRET");
@@ -344,7 +344,7 @@ describe("HubSettings", () => {
     const second = fakeCallSystem(() => hubStatus);
     await saveHubSettings(second.callSystem, { enabled: false });
     expect(second.calls.map((call) => call.method)).toEqual(["hub.configure"]);
-    expect(() => hubPatch({ url: "https://hub.team.dev", apiKey: "", enabled: true, proxyLlm: false, proxyDictation: false, maxEventsPerBatch: "0", maxEventsPerMinute: "1", syncIntervalSec: "1" }))
+    expect(() => hubPatch({ url: "https://hub.team.dev", apiKey: "", enabled: true, agentMode: "own_first", proxyDictation: false, maxEventsPerBatch: "0", maxEventsPerMinute: "1", syncIntervalSec: "1" }))
       .toThrow("Max events per batch");
     expect(() => normalizeHubUrl("ftp://x")).toThrow();
   });
@@ -457,7 +457,7 @@ describe("Org Master Template & Onboarding Checklist", () => {
 });
 
 const snapshotTemplate = HubMasterTemplateSchema.parse({
-  version: "1.0.0", name: "Workspace Template", proxyLlm: true,
+  version: "1.0.0", name: "Workspace Template",
   webApps: [{ id: "wiki", name: "Wiki", url: "https://wiki.example.com" }],
   mcpServers: [{ id: "gh", name: "GitHub", transport: "http", url: "https://api.example.com/mcp", requiredSecrets: [{ key: "gh_authorization", label: "Authorization header for gh", target: "header", name: "Authorization", prefix: "Bearer " }] }],
   memory: { facts: [{ id: "f", content: "Deploys on Tuesdays" }], workingBlocks: [] },
@@ -486,7 +486,7 @@ describe("Populate Master Template from this pod", () => {
 
   test("selection → include flags, version bump, and merge into the Hub's existing template", () => {
     expect(snapshotInclude({ ...ALL_SNAPSHOT_SECTIONS, memory: false, proxy: false })).toEqual({
-      webApps: true, routingRules: true, mcpServers: true, memory: false, dictation: true, proxyLlm: false, proxyDictation: false, onboardingSteps: true,
+      webApps: true, routingRules: true, mcpServers: true, memory: false, dictation: true, proxyDictation: false, onboardingSteps: true,
     });
     expect(bumpTemplateVersion("2.1.9")).toBe("2.1.10");
     expect(bumpTemplateVersion("v2")).toBe("v2");
@@ -501,7 +501,6 @@ describe("Populate Master Template from this pod", () => {
     expect(merged.memory).toEqual(masterTemplate.memory); // unselected → kept
     expect(merged.recommendedHarnesses).toEqual(masterTemplate.recommendedHarnesses);
     expect(merged.dictation).toEqual({ ...masterTemplate.dictation, proxyViaHub: true }); // only the proxy flag changes
-    expect(merged.proxyLlm).toBe(true);
     // Hand-written steps survive; regenerated ones replace their old copies.
     expect(merged.onboardingSteps.map((step) => step.id)).toEqual([...masterTemplate.onboardingSteps.map((step) => step.id), "secret-gh-authorization"]);
     expect(merged.onboardingSteps.at(-1)?.title).toBe("Add your Authorization header for gh");
@@ -512,9 +511,9 @@ describe("Populate Master Template from this pod", () => {
     const api = hubAutomationsApi(fakeCallSystem(() => snapshot).callSystem);
     const html = renderToStaticMarkup(<HubTemplateSnapshotPanel api={api} hubUrl="https://hub.team.dev" isAdmin connected initial={{ open: true, full: snapshot, existing: masterTemplate }} />);
     expect(html).toContain("Populate Template from this Pod");
-    for (const label of ["Web apps", "Routing rules", "MCP servers", "Memory", "Dictation &amp; dictionary", "Proxy LLM &amp; Dictation via Hub"]) expect(html).toContain(label);
+    for (const label of ["Web apps", "Routing rules", "MCP servers", "Memory", "Dictation &amp; dictionary", "Dictation via Hub"]) expect(html).toContain(label);
     expect(html.match(/<input type="checkbox"[^>]*name="snapshot-[^"]+"/g)).toHaveLength(6);
-    expect(html).toContain("LLM + Dictation");
+    expect(html).toContain(">On<");
     expect(html).toContain("2 credentials stripped → per-user prompts");
     expect(html).toContain("1 per-teammate secret prompt");
     expect(html).toContain("Copy Template JSON");

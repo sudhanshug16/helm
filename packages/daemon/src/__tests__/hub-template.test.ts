@@ -144,7 +144,7 @@ function seedAuthorPod() {
   core.carryOverMemory();
   core.matters.create({ title: "Salary talk", summary: "In March", evidence: { sourceKind: "user_ui", body: "In March" } });
   deps.dictation.setConfig({ provider: "groq", polishProvider: "anthropic", polishModel: "claude-haiku-5-5", dictionary: ["Helm", "Kubernetes"], snippets: [{ trigger: "my standup", replacement: "Yesterday / Today" }] });
-  const hub = { getConfig: () => HubConfigSchema.parse({ proxyLlm: true, proxyDictation: true }) };
+  const hub = { getConfig: () => HubConfigSchema.parse({ proxyDictation: true }) };
   return { core, secrets, deps, exportDeps: { core, webApps: deps.webApps, mcp: { list: () => mcpServers }, dictation: deps.dictation, hub } };
 }
 
@@ -154,7 +154,7 @@ describe("Hub Master Template export (snapshot this pod)", () => {
     const result = exportHubMasterTemplate(exportDeps, { name: "Acme Onboarding", version: "2.0.0" });
     const { template } = result;
     expect(HubMasterTemplateSchema.parse(template)).toEqual(template);
-    expect(template).toMatchObject({ name: "Acme Onboarding", version: "2.0.0", proxyLlm: true, dictation: { proxyViaHub: true } });
+    expect(template).toMatchObject({ name: "Acme Onboarding", version: "2.0.0", dictation: { proxyViaHub: true } });
 
     // Web apps keep their settings; credential query params are dropped.
     expect(template.webApps).toEqual([
@@ -205,10 +205,9 @@ describe("Hub Master Template export (snapshot this pod)", () => {
   test("section flags limit what is exported", () => {
     const { exportDeps } = seedAuthorPod();
     const { template, counts } = exportHubMasterTemplate(exportDeps, {
-      include: { webApps: false, routingRules: false, mcpServers: false, memory: false, proxyLlm: false, onboardingSteps: false },
+      include: { webApps: false, routingRules: false, mcpServers: false, memory: false, onboardingSteps: false },
     });
     expect(template).toMatchObject({ webApps: [], routingRules: [], mcpServers: [], memory: { facts: [], workingBlocks: [] }, onboardingSteps: [] });
-    expect(template).not.toHaveProperty("proxyLlm");
     expect(template.dictation.dictionaryWords).toEqual(["Helm", "Kubernetes"]);
     expect(counts.dictionaryWords).toBe(2);
     const proxyOnly = exportHubMasterTemplate(exportDeps, { include: { dictation: false } }).template.dictation;

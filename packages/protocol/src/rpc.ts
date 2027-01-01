@@ -695,8 +695,8 @@ export const DaemonSystemMethods = {
       template: HubMasterTemplateSchema.nullable(),
       appliedVersion: z.string().nullable(),
       checklist: z.array(HubTemplateChecklistItemSchema),
-      /** Names of the AI accounts this person may use through the Hub. */
-      agents: z.array(z.string()),
+      /** The company's AI accounts that agents can use through the Hub. `message`: why one can't be used right now. */
+      agents: z.array(z.object({ name: z.string(), ready: z.boolean(), message: z.string() })),
       error: z.string().nullable().optional(),
     }),
     "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",

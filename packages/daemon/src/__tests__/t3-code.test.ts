@@ -100,6 +100,15 @@ describe("first-party T3 Code (MCP-only) integration", () => {
     expect(out.status.projects).toHaveLength(2);
   });
 
+  test("another address does not get the headers saved for the old one", async () => {
+    const connect = (input: Record<string, unknown>) => t.rpc("integrations.t3_code.connect", { serverName: "t3code_moving", ...input });
+    const saved = { Authorization: "Bearer ${secret:mcp_t3code_moving_token}" };
+    expect((await connect({ url: "https://t3.test/mcp", bearerToken: "sekret-456" })).server.headers).toEqual(saved);
+    expect((await connect({ url: "https://t3.test/mcp" })).server.headers).toEqual(saved);
+    expect((await connect({ url: "https://typed.example/mcp" })).server.headers).toEqual({});
+    t.daemon.mcpClients.remove("t3code_moving");
+  });
+
   test("connect adopts an already-registered server by name, and rejects unknown names without a URL", async () => {
     await t.rpc("mcp.servers.register", { id: "t3code_jalebi", transport: "http", url: "https://t3.test/mcp", enabled: false });
     const out = await t.rpc("integrations.t3_code.connect", { serverName: "t3code_jalebi" });

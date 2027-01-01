@@ -85,8 +85,9 @@ describe("joining a Hub with a link", () => {
     expect(first.daemon.core.skills.getBySlug("release")?.body).toContain("How we release.");
 
     hub.store.createProvider({ slug: "claude", name: "Claude Team", type: "claude" });
+    hub.store.createProvider({ slug: "router", name: "Router", type: "openai_compatible", config: { baseUrl: "https://ai.example.com/v1" } }); // Agents do not use this one by themselves.
     const list = await first.rpc("hub.template.get");
-    expect(list).toMatchObject({ appliedVersion: "1.0.0", agents: ["Claude Team"], error: null });
+    expect(list).toMatchObject({ appliedVersion: "1.0.0", agents: [{ name: "Claude Team", ready: false, message: expect.stringContaining("no account") }], error: null });
     expect(list.checklist).toMatchObject([{ kind: "mcp", refId: "tracker", done: false, title: "Sign in to Tracker" }]);
 
     const device = await first.rpc("hub.devices.invite");
@@ -184,7 +185,7 @@ describe("joining a Hub with a link", () => {
     const { link } = await startHub();
     const pod = await computer(((input: string, init?: RequestInit) => new URL(input).hostname === "old.example" ? Promise.reject(new Error("down")) : fetch(input, init)) as typeof fetch);
     pod.daemon.secrets.set("hub_api_key", "hk_old");
-    await pod.rpc("hub.configure", { config: { url: "https://old.example", enabled: true } });
+    await pod.rpc("hub.configure", { config: { url: "https://old.example", apiKeyRef: "secret:hub_api_key", enabled: true } });
     expect(await pod.rpc("hub.invite", { link })).toMatchObject({ leaves: { url: "https://old.example", email: "" } });
   }, 30_000);
 

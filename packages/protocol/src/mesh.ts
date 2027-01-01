@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AcpPreset } from "./acp";
 import { JsonObject, Timestamp } from "./common";
 import { BrowserActionId, CommandId, OpId, PodId, RunId } from "./ids";
 
@@ -13,10 +14,19 @@ import { BrowserActionId, CommandId, OpId, PodId, RunId } from "./ids";
 export const BrowserCapability = z.enum(["chrome_extension", "managed_playwright"]);
 export type BrowserCapability = z.infer<typeof BrowserCapability>;
 
+/** A harness a pod can run a turn with now, and what pays for it: the computer's own login or Helm Hub. */
+export const PodHarness = z.object({
+  preset: AcpPreset.exclude(["custom"]),
+  via: z.enum(["own", "hub"]),
+});
+export type PodHarness = z.infer<typeof PodHarness>;
+
 export const PodCapabilities = z.object({
   browsers: z.array(BrowserCapability).default([]),
   hasAndroidControl: z.boolean().default(false),
   hasT3: z.boolean().default(false),
+  /** Installed, and signed in or served by Helm Hub. A harness that is missing here cannot go on with a chat. */
+  harnesses: z.array(PodHarness).default([]),
   os: z.enum(["macos", "linux", "windows", "android", "ios"]),
   arch: z.enum(["x64", "arm64"]),
   labels: z.array(z.string()).default([]),

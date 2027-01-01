@@ -167,9 +167,9 @@ test("a pod is on its Hub without changing the Hub settings it shares with the o
   expect(hubClient.getConfig()).toMatchObject({ url: "http://127.0.0.1:9", enabled: true });
   expect(shared()).toBeUndefined();
   // The owner turned the Hub off on a laptop, and changes something else through the pod.
-  core.settings.set(HUB_SETTING_KEY, { url: "https://hub.example.com", enabled: false, proxyLlm: true });
+  core.settings.set(HUB_SETTING_KEY, { url: "https://hub.example.com", enabled: false, syncIntervalSec: 45 });
   await hubClient.configure({ proxyDictation: true });
-  expect(shared()).toMatchObject({ url: "https://hub.example.com", enabled: false, proxyLlm: true, proxyDictation: true });
+  expect(shared()).toMatchObject({ url: "https://hub.example.com", enabled: false, syncIntervalSec: 45, proxyDictation: true });
   expect(hubClient.getActiveConnection()).toEqual({ url: "http://127.0.0.1:9", apiKey: "hk_first" });
 });
 

@@ -4,7 +4,7 @@ import {
   Server, ShieldCheck, TriangleAlert, Upload, WandSparkles,
 } from "lucide-react";
 import type {
-  DaemonSystemOutput, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
+  DaemonSystemOutput, HubAgentMode, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -23,7 +23,7 @@ export interface HubDraft {
   url: string;
   apiKey: string;
   enabled: boolean;
-  proxyLlm: boolean;
+  agentMode: HubAgentMode;
   proxyDictation: boolean;
   syncData?: boolean;
   cloudFolderEnabled?: boolean;
@@ -39,7 +39,7 @@ export function hubDraft(status?: HubStatus): HubDraft {
     url: config?.url ?? status?.url ?? "",
     apiKey: "",
     enabled: config?.enabled ?? false,
-    proxyLlm: config?.proxyLlm ?? false,
+    agentMode: config?.agentMode ?? "own_first",
     proxyDictation: config?.proxyDictation ?? false,
     syncData: config?.syncData ?? true,
     cloudFolderEnabled: config?.cloudFolderEnabled ?? true,
@@ -56,12 +56,18 @@ const positiveInt = (value: string, label: string) => {
   return n;
 };
 
+const AGENT_MODES: { value: HubAgentMode; label: string; hint: string }[] = [
+  { value: "own_first", label: "Its own logins, then the Hub", hint: "The Hub's accounts are used where this computer is not signed in." },
+  { value: "hub_first", label: "The Hub, then its own logins", hint: "This computer's logins are used when the Hub cannot help." },
+  { value: "never", label: "Only its own logins", hint: "The Hub's accounts are never used here." },
+];
+
 /** Draft → `hub.configure` patch (validated; the raw key is handled separately). */
 export function hubPatch(draft: HubDraft): HubConfigPatch {
   return {
     url: normalizeHubUrl(draft.url),
     enabled: draft.enabled,
-    proxyLlm: draft.proxyLlm,
+    agentMode: draft.agentMode,
     proxyDictation: draft.proxyDictation,
     ...(draft.syncData !== undefined ? { syncData: draft.syncData } : {}),
     ...(draft.cloudFolderEnabled !== undefined ? { cloudFolderEnabled: draft.cloudFolderEnabled } : {}),
@@ -339,8 +345,8 @@ export const SNAPSHOT_SECTIONS: { key: SnapshotSection; label: string; count: (c
   { key: "memory", label: "Memory", count: (c) => formatInt((c.memoryFacts ?? 0) + (c.workingBlocks ?? 0)) },
   { key: "dictation", label: "Dictation & dictionary", count: (c) => formatInt((c.dictionaryWords ?? 0) + (c.snippets ?? 0)) },
   {
-    key: "proxy", label: "Proxy LLM & Dictation via Hub",
-    count: (_c, t) => [t.proxyLlm ? "LLM" : "", t.dictation.proxyViaHub ? "Dictation" : ""].filter(Boolean).join(" + ") || "Off",
+    key: "proxy", label: "Dictation via Hub",
+    count: (_c, t) => t.dictation.proxyViaHub ? "On" : "Off",
   },
 ];
 
@@ -350,7 +356,7 @@ export const ALL_SNAPSHOT_SECTIONS: SnapshotSelection = { webApps: true, routing
 export function snapshotInclude(selection: SnapshotSelection): HubTemplateExportInclude {
   return {
     webApps: selection.webApps, routingRules: selection.routingRules, mcpServers: selection.mcpServers,
-    memory: selection.memory, dictation: selection.dictation, proxyLlm: selection.proxy, proxyDictation: selection.proxy, onboardingSteps: true,
+    memory: selection.memory, dictation: selection.dictation, proxyDictation: selection.proxy, onboardingSteps: true,
   };
 }
 
@@ -378,10 +384,6 @@ export function mergeSnapshotIntoTemplate(existing: HubMasterTemplate | null | u
     const { proxyViaHub: snapshotProxy, ...snapshotDictation } = snapshot.dictation;
     const proxyViaHub = selection.proxy ? snapshotProxy : existingProxy;
     out.dictation = { ...(selection.dictation ? snapshotDictation : existingDictation), ...(proxyViaHub !== undefined ? { proxyViaHub } : {}) };
-  }
-  if (selection.proxy) {
-    if (snapshot.proxyLlm !== undefined) out.proxyLlm = snapshot.proxyLlm;
-    else delete out.proxyLlm;
   }
   const generated = new Set(snapshot.onboardingSteps.map((step) => step.id));
   out.onboardingSteps = [...existing.onboardingSteps.filter((step) => !generated.has(step.id)), ...snapshot.onboardingSteps];
@@ -625,7 +627,8 @@ export function HubSettings({ initial, api: apiOverride }: {
   const badge = hubStatusBadge(status);
   const identity = test?.identity ?? status?.identity ?? null;
   const hubUrl = (() => { try { return normalizeHubUrl(draft.url); } catch { return ""; } })();
-  const keySaved = !!status?.configured;
+  // The saved key belongs to the saved address. Another one needs its own.
+  const keySaved = !!status?.configured && hubUrl === status.url;
 
   async function saveChanges() {
     setError("");
@@ -865,10 +868,14 @@ export function HubSettings({ initial, api: apiOverride }: {
       </div>
     </Panel>
 
-    <Panel title="API Proxy" icon={Route}>
+    <Panel title="AI accounts" icon={Route}>
       <div className="flex flex-col gap-4 p-4">
-        <Toggle name="proxyLlm" checked={draft.proxyLlm} onChange={(proxyLlm) => update({ proxyLlm })} label="Proxy LLM requests through Hub"
-          description="Use the team's central provider keys; usage is accounted per user on the Hub." />
+        <label className="label">Agents on this computer use
+          <select className="field" name="agentMode" value={draft.agentMode} onChange={(e) => update({ agentMode: e.target.value as HubAgentMode })}>
+            {AGENT_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
+          </select>
+          <span className="text-xs font-normal text-fg-3">{AGENT_MODES.find((mode) => mode.value === draft.agentMode)?.hint} Only for this computer.</span>
+        </label>
         <Toggle name="proxyDictation" checked={draft.proxyDictation} onChange={(proxyDictation) => update({ proxyDictation })} label="Proxy Dictation requests through Hub"
           description="Send dictation audio to the Hub's transcription proxy instead of a local key." />
         <div className="flex flex-wrap items-center gap-2 text-xs text-fg-3">

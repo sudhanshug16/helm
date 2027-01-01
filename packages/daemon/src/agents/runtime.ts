@@ -45,7 +45,6 @@ import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
 import {
-  CLOUD_CREDENTIAL_REFS,
   INTERNAL_FALLBACK_ORDER,
   InternalCompleteError,
   parseStructured,
@@ -880,7 +879,7 @@ export class AgentRuntime {
       const model = config.mode === "cloud" && (config.provider ?? "openai") === provider ? config.model : INTERNAL_CLOUD_DEFAULT_MODELS[provider];
       const cloud = config.mode === "cloud";
       const effort = cloud ? config.effort : "none";
-      const baseCfg = {
+      const cfg = {
         provider,
         model,
         ...(effort ? { effort } : {}),
@@ -888,14 +887,11 @@ export class AgentRuntime {
         ...(cloud && config.maxTokens ? { maxTokens: config.maxTokens } : {}),
         ...(cloud && config.temperature !== undefined ? { temperature: config.temperature } : {}),
         ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
+        ...(config.apiKeyEnvOrRef ? { apiKeyEnvOrRef: config.apiKeyEnvOrRef } : {}),
       } as ModelConfig;
       if (provider === "openai-compatible" && !config.baseUrl) continue;
-      const refs = config.apiKeyEnvOrRef ? [config.apiKeyEnvOrRef] : CLOUD_CREDENTIAL_REFS[provider];
-      for (const ref of [undefined, ...refs]) {
-        const cfg = ref ? { ...baseCfg, apiKeyEnvOrRef: ref } : baseCfg;
-        if (llm.canServe(cfg)) return cfg;
-      }
-      if (!requireCredential) return config.apiKeyEnvOrRef ? { ...baseCfg, apiKeyEnvOrRef: config.apiKeyEnvOrRef } : baseCfg;
+      // The router finds the vendor's default key. Naming one here would also send it to an address in the config.
+      if (!requireCredential || llm.canServe(cfg)) return cfg;
     }
     return undefined;
   }

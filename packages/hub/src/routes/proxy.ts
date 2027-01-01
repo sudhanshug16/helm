@@ -3,6 +3,8 @@ import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
+import { accountKindAllowed, budgetMessage } from "../providers/access";
+import { assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
@@ -15,9 +17,11 @@ import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "
  * Clients authenticate with their Hub API key using whatever header their
  * SDK already sends (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`,
  * `api-subscription-key`, or Gemini's `?key=`). The hub swaps in the real
- * upstream vendor secret, enforces `allowedProviders`, rolling USD budgets,
- * and `monthlyTokenLimit`, streams SSE straight through, and logs token usage
- * into `hub_usage_logs`.
+ * upstream vendor secret, enforces `allowedProviders`, the user's kind of
+ * accounts, rolling USD budgets, and `monthlyTokenLimit`, streams SSE straight
+ * through, and logs token usage into `hub_usage_logs`. Dictation serves only
+ * speech to text and polishing (`providers/paths.ts`); speech to text alone is
+ * free of the account kind and USD budget.
  *
  * Built-in OAuth subscription pools and custom OpenAI-compatible providers live
  * under `/p/<slug>/*` (`routes/providers.ts`).
@@ -41,10 +45,20 @@ export const UPSTREAM_KEY_ENV: Record<ProxyProvider, string> = {
   groq: "GROQ_API_KEY",
 };
 
-const ROUTES: Record<"llm" | "dictation", ProxyProvider[]> = {
-  llm: ["anthropic", "openai", "gemini", "openrouter"],
-  dictation: ["sarvam", "gemini", "groq", "openai"],
-};
+const LLM_VENDORS: ProxyProvider[] = ["anthropic", "openai", "gemini", "openrouter"];
+const DICTATION_VENDORS: DictationVendor[] = ["sarvam", "gemini", "groq", "openai"];
+
+/** Whether a user's list of providers has this vendor of `/proxy/<kind>/<vendor>`. */
+function vendorAllowed(user: HubUser, kind: "llm" | "dictation", vendor: ProxyProvider): boolean {
+  return !user.allowedProviders.length || user.allowedProviders.some((p) => p === vendor || p === `${kind}:${vendor}` || p === `${kind}/${vendor}` || p === "*");
+}
+
+/** Every vendor here runs on the Hub's own API key. */
+const mayUseKeys = (user: HubUser): boolean => accountKindAllowed(user.accountAccess, "api_key");
+
+/** LLM vendors with a key on this Hub that the user may use. */
+export const allowedVendors = (ctx: HubContext, user: HubUser): ProxyProvider[] =>
+  mayUseKeys(user) ? LLM_VENDORS.filter((vendor) => ctx.upstreamKeys[vendor] && vendorAllowed(user, "llm", vendor)) : [];
 
 /** Put `key` in the header `provider`'s API expects. */
 function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string): void {
@@ -91,12 +105,12 @@ export function budgetExceededResponse(
   c: Context<HubEnv>,
   check: Extract<RollingBudgetCheckResult, { allowed: false }>,
 ): Response {
-  const windowLabel = check.window === "5h" ? "5-hour" : check.window === "7d" ? "weekly (7-day)" : "monthly";
   c.header("Retry-After", String(check.retryAfterSeconds));
   c.header("x-helm-ratelimit-window", check.window);
   if (check.resetAt) c.header("x-helm-ratelimit-reset", check.resetAt);
   return c.json(
     {
+      type: "error",
       error: {
         type: "hub_rate_limit_exceeded",
         window: check.window,
@@ -104,7 +118,7 @@ export function budgetExceededResponse(
         limitUsd: check.limitUsd,
         resetAt: check.resetAt,
         retryAfterSeconds: check.retryAfterSeconds,
-        message: `USD budget exceeded for ${windowLabel} window ($${check.spentUsd.toFixed(4)} / $${check.limitUsd.toFixed(2)})`,
+        message: budgetMessage(check),
       },
     },
     429,
@@ -394,15 +408,18 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     }
   };
 
-  async function forward(c: Context<HubEnv>, kind: "llm" | "dictation", provider: ProxyProvider): Promise<Response> {
+  async function forward(c: Context<HubEnv>, ...[kind, provider]: ["llm", ProxyProvider] | ["dictation", DictationVendor]): Promise<Response> {
     const user = requireUser(c);
     if (user instanceof Response) return user;
 
-    if (user.allowedProviders.length > 0) {
-      const allowed = user.allowedProviders.some((p) => p === provider || p === `${kind}:${provider}` || p === `${kind}/${provider}` || p === "*");
-      if (!allowed) return c.json({ error: `provider '${provider}' is not allowed for this user` }, 403);
-    }
-    const budgetCheck = kind === "llm" ? ctx.store.checkUserRollingBudget(user) : null;
+    const incoming = new URL(c.req.url);
+    const rest = incoming.pathname.slice(`/proxy/${kind}/${provider}`.length) || "/";
+    // Only speech to text is free of the account and budget rules. Everything else is a model, whatever the address.
+    const speech = kind === "dictation" && dictationUse(provider, c.req.method, rest) === "speech";
+
+    if (!vendorAllowed(user, kind, provider)) return c.json({ error: `provider '${provider}' is not allowed for this user` }, 403);
+    if (!speech && !mayUseKeys(user)) return c.json({ error: "You may not use the Hub's API keys" }, 403);
+    const budgetCheck = speech ? null : ctx.store.checkUserRollingBudget(user);
     if (budgetCheck && !budgetCheck.allowed) {
       return budgetExceededResponse(c, budgetCheck);
     }
@@ -420,9 +437,6 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!upstreamKey) return c.json({ error: `hub has no upstream key configured for '${provider}'` }, 503);
     const base = (ctx.upstreamBases[provider] ?? DEFAULT_UPSTREAM_BASES[provider]).replace(/\/+$/, "");
 
-    const incoming = new URL(c.req.url);
-    const prefix = `/proxy/${kind}/${provider}`;
-    const rest = incoming.pathname.slice(prefix.length) || "/";
     const search = new URLSearchParams(incoming.search);
     search.delete("key"); // Gemini SDKs may pass the (hub) key as ?key=
     const qs = search.toString();
@@ -435,6 +449,12 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const body = hasBody ? await req.arrayBuffer() : null;
+    try {
+      if (kind === "llm") assertMetered(provider, req.method, rest, body);
+      else if (!dictationUse(provider, req.method, rest)) throw new Error(notServed(req.method, rest));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
     const requested = await inspectRequest(provider, rest, req, body);
     const stopped = stoppedMeanwhile(c);
     if (stopped) return stopped;
@@ -520,11 +540,9 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
   }
 
-  for (const kind of ["llm", "dictation"] as const) {
-    for (const provider of ROUTES[kind]) {
-      app.all(`/proxy/${kind}/${provider}/*`, ctx.auth.requireAuth({ queryParam: "key" }), (c) => forward(c, kind, provider));
-    }
-  }
+  const signedIn = ctx.auth.requireAuth({ queryParam: "key" });
+  for (const vendor of LLM_VENDORS) app.all(`/proxy/llm/${vendor}/*`, signedIn, (c) => forward(c, "llm", vendor));
+  for (const vendor of DICTATION_VENDORS) app.all(`/proxy/dictation/${vendor}/*`, signedIn, (c) => forward(c, "dictation", vendor));
 
   /** The user whose rows a caller may see: admins pick (`?userId=`, or everyone), members always see only themselves. */
   const scopedUser = (c: Context<HubEnv>): { userId: string | undefined; scope: string | undefined } => {

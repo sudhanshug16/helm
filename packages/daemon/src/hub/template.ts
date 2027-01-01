@@ -506,30 +506,14 @@ export async function applyHubMasterTemplate(
     counts.addedSnippets = newSnippets.length;
   }
   const wantProxyDictation = Boolean(tpl.proxyViaHub);
-  // Explicit `template.proxyLlm` wins; otherwise `dictation.proxyViaHub` turns on both dictation and LLM proxying.
-  const wantProxyLlm = template.proxyLlm ?? wantProxyDictation;
-  if (deps.hub) {
-    const hubCfg = deps.hub.getConfig();
-    const hubPatch: { proxyDictation?: boolean; proxyLlm?: boolean } = {};
-    const hubKeys: string[] = [];
-    if (wantProxyDictation && !hubCfg.proxyDictation && !applied.has("hub:proxyDictation")) {
-      hubPatch.proxyDictation = true;
-      hubKeys.push("hub:proxyDictation");
-    }
-    if (wantProxyLlm && !hubCfg.proxyLlm && !applied.has("hub:proxyLlm")) {
-      hubPatch.proxyLlm = true;
-      hubKeys.push("hub:proxyLlm");
-    }
-    if (hubKeys.length) {
-      if (dryRun) {
-        for (const key of hubKeys) applied.add(key);
-      } else {
-        try {
-          await deps.hub.configure(hubPatch);
-          for (const key of hubKeys) applied.add(key);
-        } catch (e) {
-          failures.push({ id: "apply-error:hub:proxy", title: "Could not enable Hub proxying", kind: "error", done: false, detail: e instanceof Error ? e.message : String(e) });
-        }
+  if (deps.hub && wantProxyDictation && !deps.hub.getConfig().proxyDictation && !applied.has("hub:proxyDictation")) {
+    if (dryRun) applied.add("hub:proxyDictation");
+    else {
+      try {
+        await deps.hub.configure({ proxyDictation: true });
+        applied.add("hub:proxyDictation");
+      } catch (e) {
+        failures.push({ id: "apply-error:hub:proxy", title: "Could not enable Hub proxying", kind: "error", done: false, detail: e instanceof Error ? e.message : String(e) });
       }
     }
   }
@@ -563,7 +547,7 @@ export interface HubTemplateExportDeps {
   hub?: { getConfig(): HubConfig };
 }
 
-const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyLlm", "proxyDictation", "onboardingSteps"] as const;
+const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyDictation", "onboardingSteps"] as const;
 const MAX_EXPORT_FACTS = 200;
 
 /** Header names whose values are credentials. */
@@ -843,7 +827,6 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
       ...(include.proxyDictation && hubCfg ? { proxyViaHub: hubCfg.proxyDictation } : {}),
     };
   }
-  if (include.proxyLlm && hubCfg) input.proxyLlm = hubCfg.proxyLlm;
 
   /* onboarding steps for what teammates must finish themselves */
   if (include.onboardingSteps) {

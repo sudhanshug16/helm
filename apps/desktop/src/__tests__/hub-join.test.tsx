@@ -1,7 +1,7 @@
 /** Joining a Hub in Settings, what the company set up, and the QR code for a phone. */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { HubConfigSchema, HubMasterTemplateSchema, helmJoinUri, type HubStatus } from "@helm/protocol";
+import { HubConfigSchema, HubMasterTemplateSchema, helmJoinUri, type HubAgentMode, type HubStatus } from "@helm/protocol";
 import { deepLinkFromArgv, normalizeDeepLink } from "../../electron/deep-links";
 import { HubAccountPanel } from "../components/HubAccountPanel";
 import { companyItems, JoinHubPanel } from "../components/HubJoin";
@@ -152,14 +152,18 @@ describe("what the company set up", () => {
   });
   const region = { region: "ap-south-1", label: "Mumbai", availableSlots: 3 };
 
-  test("the AI accounts are done only when Helm uses them", () => {
-    const item = (proxyLlm: boolean) => companyItems({ agents: ["Claude Team"], template: null, appliedVersion: null, status: status({ config: HubConfigSchema.parse({ proxyLlm }) }) })[0];
-    expect(item(true)).toMatchObject({ done: true, detail: "From your company, through the Hub" });
-    expect(item(false)).toMatchObject({ done: false, detail: expect.stringContaining("Turn on") });
+  test("the AI accounts say when agents here use them, and why one can't be used now", () => {
+    const agents = [{ name: "Claude Team", ready: true, message: "" }, { name: "Codex", ready: false, message: "Your budget is used up." }];
+    const items = (agentMode: HubAgentMode) => companyItems({ agents, template: null, appliedVersion: null, status: status({ config: HubConfigSchema.parse({ agentMode }) }) });
+    expect(items("own_first")).toMatchObject([
+      { title: "Claude Team", done: true, detail: expect.stringContaining("where this computer is not signed in itself") }, { title: "Codex", done: false, detail: "Your budget is used up." },
+    ]);
+    expect(items("hub_first")[0]).toMatchObject({ done: true, detail: expect.stringContaining("before this computer's own logins") });
+    expect(items("never")[0]).toMatchObject({ done: false, detail: expect.stringContaining("Not used") });
   });
 
   test("names agents, habits, skills and the container", () => {
-    const items = companyItems({ agents: ["Claude Team", "Codex"], template, appliedVersion: "1.0.0", status: status({ config: HubConfigSchema.parse({ proxyLlm: true }), identity: { ...identity, cloudPod: null, availableRegions: [region] as never } }) });
+    const items = companyItems({ agents: ["Claude Team", "Codex"].map((name) => ({ name, ready: true, message: "" })), template, appliedVersion: "1.0.0", status: status({ identity: { ...identity, cloudPod: null, availableRegions: [region] as never } }) });
     expect(items.map(({ title, done }) => [title, done])).toEqual([["Claude Team, Codex", true], ["2 habits and 1 skill", true], ["Your always-on container", false]]);
     expect(items[2]!.detail).toBe("Starts by itself");
   });

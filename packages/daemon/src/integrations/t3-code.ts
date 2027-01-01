@@ -307,7 +307,8 @@ export class T3CodeIntegration {
       server = existing.enabled ? existing : this.deps.mcp.register({ ...existing, enabled: true });
     } else {
       if (existing && existing.transport !== "http") throw new HelmError("bad_request", `MCP server '${input.serverName}' is a stdio server. Pick another name.`);
-      const headers = { ...(existing?.headers ?? {}) };
+      // Saved headers may hold a key. They stay with the address they were saved for.
+      const headers = existing?.url === input.url ? { ...existing.headers } : {};
       if (input.bearerToken) {
         const secretName = `mcp_${input.serverName.replaceAll("-", "_")}_token`;
         this.deps.secrets.set(secretName, input.bearerToken.replace(/^Bearer\s+/i, ""));

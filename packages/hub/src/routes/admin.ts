@@ -1,4 +1,4 @@
-import { HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
+import { HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -38,6 +38,7 @@ const CreateUserSchema = z.object({
   name: z.string().trim().max(120).optional(),
   role: HubRoleSchema.default("member"),
   allowedProviders: ProvidersSchema.default([]),
+  accountAccess: HubAccountAccessSchema.default("any"),
   monthlyTokenLimit: LimitSchema.default(null),
   limit5hUsd: UsdLimitSchema.default(null),
   limitWeeklyUsd: UsdLimitSchema.default(null),
@@ -48,6 +49,7 @@ const PatchUserSchema = z.strictObject({
   name: z.string().trim().min(1).max(120).optional(),
   role: HubRoleSchema.optional(),
   allowedProviders: ProvidersSchema.optional(),
+  accountAccess: HubAccountAccessSchema.optional(),
   monthlyTokenLimit: LimitSchema.optional(),
   limit5hUsd: UsdLimitSchema.optional(),
   limitWeeklyUsd: UsdLimitSchema.optional(),

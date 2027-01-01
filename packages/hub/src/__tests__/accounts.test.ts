@@ -666,7 +666,7 @@ describe("how far an admin reaches", () => {
     hub.store.raw.query("UPDATE hub_clips SET mime_type = 'text/html'").run();
     const video = await call(hub, "GET", `${watch}/video`);
     expect([video.status, video.headers.get("content-type"), video.headers.get("content-security-policy")]).toEqual([200, "video/webm", "sandbox"]);
-    const answer = await call(hub, "GET", `/proxy/llm/openai/v1/files/x?key=${alice.key}`);
+    const answer = await call(hub, "POST", `/proxy/llm/openai/v1/responses?key=${alice.key}`, { body: { model: "m" } });
     expect([answer.text, answer.headers.get("content-security-policy")]).toEqual([page, "sandbox"]);
     // The Hub's own pages do run.
     for (const path of ["/dashboard", "/join", watch]) expect((await call(hub, "GET", path)).headers.get("content-security-policy")).toContain("script-src 'unsafe-inline'");
@@ -737,4 +737,24 @@ test("a Hub from before: every key and account stays, and who was disabled then 
   expect(hub.store.syncCloud.getCloudPodByUser("usr_a")?.status).toBe("stopped");
   await admin(hub, "POST", "/api/admin/users/usr_a/disable");
   expect(asked).toEqual(["POST /agent/pods/usr_a/stop"]);
+});
+
+test("a Hub that has synced files and Cloud Pods already: a container goes on with the key it has", async () => {
+  const dir = tempDir(), db = new Database(join(dir, "hub.db"), { create: true }), then = "2026-12-30T00:00:00.000Z";
+  for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 15)) db.exec(m.sql);
+  db.exec("PRAGMA user_version = 15");
+  db.query("INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES ('usr_a', 'a@example.com', 'A', 'admin', 'w', ?1, ?1)").run(then);
+  db.query("INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at) VALUES ('key_1', 'usr_a', 'cloud-pod-us-east-1', 'x', ?, ?)").run(sha256Hex("hk_cloud"), then);
+  db.query("INSERT INTO hub_cloud_hosts (id, region, label, endpoint_url, agent_token, created_at, updated_at) VALUES ('h', 'us-east-1', 'East', 'http://h', 'token', ?1, ?1)").run(then);
+  db.query("INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, hub_api_key, status, created_at, updated_at) VALUES ('p', 'usr_a', 'h', 'us-east-1', 'c', 't', 'hk_cloud', 'running', ?1, ?1)").run(then);
+  db.close();
+  const sent: Json[] = [];
+  const hub = makeHub({ dataDir: dir, fetch: async (req) => { if (req.url.endsWith("/ensure")) sent.push(await req.json() as Json); return Response.json({ ok: true }); } });
+  expect(hub.store.getUser("usr_a")?.accountAccess).toBe("any");
+  await sweepAccounts(hub.ctx);
+  expect(hub.store.syncCloud.getCloudPodByUser("usr_a")).toMatchObject({ status: "running", hubApiKey: "hk_cloud" });
+  // The container is no admin from now on, though its person is.
+  expect((await me(hub, "hk_cloud")).json).toMatchObject({ role: "member" });
+  expect((await call(hub, "POST", "/api/admin/cloud/pods/usr_a/provision", { key: hub.adminKey })).status).toBe(200);
+  expect(sent).toMatchObject([{ hubApiKey: "hk_cloud" }]);
 });
