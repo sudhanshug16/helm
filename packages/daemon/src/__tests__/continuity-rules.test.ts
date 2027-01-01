@@ -301,6 +301,23 @@ describe("who goes on, and who does not", () => {
     }
   });
 
+  test("computers that slept and wake together take nothing from the one that worked all the time", async () => {
+    for (const hub of [true, false]) for (let ms = 46; ms < 56; ms++) {
+      const { w, A, B, C } = stage({ hub, linked: pair });
+      const runId = await begin(w, A);
+      await w.play(ms * 100);
+      // Their beats are under way, and answered right after they wake.
+      w.delay = (from) => (from === A.id ? 0 : 400);
+      await w.play(3 * SECOND);
+      for (const pod of [B, C]) pod.sleep();
+      await w.play(ms * SECOND);
+      for (const pod of [B, C]) pod.wake();
+      await w.play(20 * SECOND);
+      expect([at(A, runId), at(B, runId), held(A)]).toEqual(["A1 running", "A1 running", 0]);
+      w.close();
+    }
+  });
+
   test("whoever cannot ask the Hub leaves the turn to those who can; when nobody can, they go on without it", async () => {
     // A, B and C reach each other, D only the Hub.
     const places = { pods: 4, linked: (a: number, b: number) => a !== b && a < 3 && b < 3 };

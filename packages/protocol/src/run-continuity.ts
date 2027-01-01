@@ -29,9 +29,11 @@ import { MessageId, PodId, RunId, ThreadId } from "./ids";
  *    that vanishes before that is gone like any other (rule 3), and the next one claims above it.
  * 7. Every process that was stopped is continued or killed: it stays stopped only while one of its runs waits for rule 2.
  *
- * What is left: a pod that said it leaves and wakes up in a part of the network that hears nothing of the part where its
- * run went on. Both work until they meet, then rule 1 picks one. Nobody could know better without asking a computer that
- * does not answer.
+ * What is left, for nobody could know better without asking a computer that does not answer:
+ * - A pod that said it leaves wakes up in a part of the network that hears nothing of the part where its run went on.
+ *   Both work until they meet, then rule 1 picks one.
+ * - A run ends on a pod that is cut off, before rule 2 stops it. If that pod stays away, its last steps are done again
+ *   elsewhere, and the chat has two endings.
  */
 
 /** How often a pod beats while it has work, and while it has none. */

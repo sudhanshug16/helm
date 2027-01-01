@@ -860,6 +860,8 @@ export class RunContinuity {
   /* -------------------------------- takeover -------------------------------- */
 
   private async takeOver(): Promise<void> {
+    // An answer that was under way while the computer slept comes before the late timer: everybody looks gone then.
+    this.noticeSleep();
     if (this.stopped || this.asleep || !this.timer) return;
     const { core } = this.deps;
     this.announceComputers();
