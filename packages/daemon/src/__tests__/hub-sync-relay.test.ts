@@ -543,6 +543,42 @@ describe("what a message or a turn needs from another machine", () => {
     expect(Date.now() - startedAt).toBeLessThan(5_000);
   }, 40_000);
 
+  test("a chat with many files the Hub doesn't have: they are asked for together, and not again on the next turn", async () => {
+    const asked: string[] = [];
+    let open = 0, most = 0, offline = true;
+    const { source, target } = await twoPods((async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if ((init?.method ?? "GET") !== "GET" || url.pathname !== "/api/sync/files/content") return fetch(input, init);
+      asked.push(url.searchParams.get("path")!);
+      if (offline) throw new Error("no network");
+      most = Math.max(most, ++open);
+      await Bun.sleep(20);
+      return fetch(input, init).finally(() => { open--; });
+    }) as typeof fetch);
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    const files = Array.from({ length: 12 }, (_, i) => attach(source, `report-${i}.pdf`, 1024));
+    say(source, thread, files);
+    const messages = source.core.threads.transcript(thread.id).map((message) => ({ ...message, createdAt: "2026-01-01T00:00:00.000Z" }));
+    const turn = async () => {
+      asked.length = 0;
+      await target.hubSync.fetchAttachments(messages);
+      return asked.length;
+    };
+    expect(await turn()).toBe(12);
+    offline = false;
+    expect(await turn()).toBe(12); // Nothing was known after the first one.
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(4);
+    expect(await turn()).toBe(0);
+
+    // One that arrives on the Hub after all comes with the next sync.
+    await source.hubSync.syncNow();
+    await settled(source);
+    await target.hubSync.syncNow();
+    await settled(target);
+    expect(files.every((file) => target.attachments.resolve(file))).toBe(true);
+  }, 40_000);
+
   test("the agent is told of a large file that is still to be downloaded, until it is here", async () => {
     const download = holding((method, url) => method === "GET" && url.searchParams.get("path") === "data.csv");
     const { source, target } = await twoPods(download.fetch);
