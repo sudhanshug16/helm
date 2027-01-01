@@ -44,6 +44,7 @@ function downgradeToV1(path: string): void {
     ALTER TABLE threads DROP COLUMN handoff_json;
     ALTER TABLE threads DROP COLUMN pinned_pod_id;
     ALTER TABLE agent_runs DROP COLUMN epoch;
+    ALTER TABLE agent_runs DROP COLUMN stays;
     ALTER TABLE tasks DROP COLUMN origin_json;
     ALTER TABLE event_routing_rules DROP COLUMN project_id;
     ALTER TABLE tasks DROP COLUMN project_id;

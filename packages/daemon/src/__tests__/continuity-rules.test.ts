@@ -502,3 +502,32 @@ test("an hour of one busy turn sends what changed, not everything again and agai
   expect(hub.checkpoint(of.runId)?.rev).toBe(record.rev);
   expect(sent - before).toBeLessThan(1_500_000);
 });
+
+test("a goodbye is the last word, also when a beat was under way", async () => {
+  let now = 1_000_000;
+  const clock = { now: () => now, after: () => () => undefined };
+  const hub = new RunWitness(clock.now);
+  const answers: (() => void)[] = [];
+  const podId = "pod_01MB6QTA25T4ZCYSVC00000001";
+  const witnesses = new Witnesses({
+    podId, own: new RunWitness(clock.now), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock,
+    targets: () => [{ id: "hub", sync: async () => undefined, post: async (_what, body) => {
+      const answer = hub.beat(structuredClone(body) as RunBeatRequest);
+      await new Promise<void>((done) => answers.push(done));
+      return answer;
+    } }],
+  });
+  const body = { podName: "A", working: [], ended: [], claims: [], checkpoints: [] };
+  // The Hub is new to it, so a small beat goes first, and the rest after its answer.
+  const before = witnesses.beat(body);
+  now += 100;
+  const goodbye = witnesses.beat({ ...body, leaving: "sleep" }, { now: true });
+  for (let i = 0; i < 20; i++) {
+    now += 100;
+    // The answer that the first beat waits for is the last to come.
+    answers.pop()?.();
+    await Bun.sleep(0);
+  }
+  await Promise.all([before, goodbye]);
+  expect(hub.podList()).toMatchObject([{ podId, leaving: true }]);
+});

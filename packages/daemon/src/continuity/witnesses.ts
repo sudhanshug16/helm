@@ -64,6 +64,8 @@ interface State {
   /** What it has of this pod's runs, by `holdKey`. Unknown: it may have been restarted. */
   got?: Record<string, number>;
   busy: boolean;
+  /** Counts the beats begun. What is left of an older one stays unsaid: it may deny what the newer one said. */
+  beats: number;
   failures: number;
   retryAt: number;
   heard?: Omit<View, "name"> & { at: number };
@@ -167,6 +169,7 @@ export class Witnesses {
     const { podId, own } = this.deps;
     const { checkpoints: all, ended, ...rest } = body;
     const answer: Answer = { witness, lost: [], checkpoints: [] };
+    const beat = ++state.beats;
     const send = async (checkpoints: RunCheckpoint[], bare: boolean) => {
       const list = this.tell(state);
       // A dead connection must be noticed soon, but a slow one needs time for checkpoints.
@@ -195,7 +198,7 @@ export class Witnesses {
     };
     // First a small beat after a failure: the large one may be what does not get through.
     if (opts.bare || !state.got) await send([], true);
-    if (opts.bare) return answer;
+    if (opts.bare || beat !== state.beats) return answer;
     const news = all.flatMap((c) => {
       const rev = state.got![holdKey(c)];
       return c.rev > (rev ?? -1) ? [checkpointAfter(c, rev)] : [];
@@ -211,7 +214,7 @@ export class Witnesses {
       parts.at(-1)!.push(c);
       chars += size;
     }
-    for (const checkpoints of parts) await send(checkpoints, false);
+    for (const checkpoints of parts) if (beat === state.beats) await send(checkpoints, false);
     return answer;
   }
 
@@ -405,7 +408,7 @@ export class Witnesses {
   }
 
   private fresh(): State {
-    return { okAt: 0, alone: false, lists: [], toldAt: 0, busy: false, failures: 0, retryAt: 0 };
+    return { okAt: 0, alone: false, lists: [], toldAt: 0, busy: false, beats: 0, failures: 0, retryAt: 0 };
   }
 
   private state(witness: Witness): State {
