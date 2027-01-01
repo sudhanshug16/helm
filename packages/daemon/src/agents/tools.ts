@@ -45,6 +45,9 @@ import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
 import type { CliRunner } from "../tools/cli-runner";
 import { captureMcpAppUi, isToolVisibleToModel } from "../tools/mcp-apps";
+import { recordChatToolProvenance } from "./chat-ui-tools";
+import { isReadOnlyMcpTool } from "../apps/look";
+import { decodeMcpResult } from "../automations/runner";
 import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
@@ -1193,6 +1196,35 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
           if (!cached && !s.mcp.cachedTools(i.server)) {
             const discovered = await s.mcp.discoverTools(i.server).catch(() => []);
             cached = discovered.find((t) => t.name === i.tool);
+          }
+          // Record read-only tool provenance so `helm_show` + "Keep as app" builds a live app.
+          const isRecordsRead = i.tool === "records_query" || i.tool === "records_get" || i.tool === "records_aggregate";
+          if (isRecordsRead || (cached && isReadOnlyMcpTool(cached))) {
+            let sampleKeys: string[] | undefined;
+            try {
+              const decoded = decodeMcpResult(raw);
+              const rows = Array.isArray(decoded)
+                ? decoded
+                : decoded && typeof decoded === "object" && Array.isArray((decoded as Record<string, unknown>).rows)
+                  ? ((decoded as Record<string, unknown>).rows as unknown[])
+                  : decoded && typeof decoded === "object" && Array.isArray((decoded as Record<string, unknown>).items)
+                    ? ((decoded as Record<string, unknown>).items as unknown[])
+                    : undefined;
+              if (rows && rows.length > 0 && rows[0] && typeof rows[0] === "object") {
+                sampleKeys = Object.keys(rows[0] as Record<string, unknown>).slice(0, 40);
+              } else if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+                sampleKeys = Object.keys(decoded as Record<string, unknown>).slice(0, 40);
+              }
+            } catch { /* ignore */ }
+            recordChatToolProvenance(
+              { threadId: ctx.threadId, runId: ctx.runId },
+              {
+                server: i.server,
+                tool: i.tool,
+                ...(i.arguments && Object.keys(i.arguments).length ? { arguments: i.arguments } : {}),
+                ...(sampleKeys?.length ? { sampleKeys } : {}),
+              },
+            );
           }
           const captured = await captureMcpAppUi({
             server: i.server,

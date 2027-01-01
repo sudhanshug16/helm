@@ -7,6 +7,20 @@ import { UiPart, type MobileUiActionOutcome } from "../chat/UiPart";
 import { Button, Chip, useUi } from "../ui";
 import { actionKeyFor, type MobileAppHost } from "./types";
 
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+function formatSnapshotStamp(iso: string | undefined): string {
+  if (!iso) return "Saved snapshot";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "Saved snapshot";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `From ${d.getDate()} ${MONTH_NAMES[d.getMonth()] ?? ""}, ${hh}:${mm}`;
+}
+
 function composeCodeHtml(component: AppCodeComponent): string {
   const parts: string[] = [];
   if (component.css?.trim()) parts.push(`<style>${component.css}</style>`);
@@ -92,11 +106,31 @@ export const CodePartSlot = memo(function CodePartSlot({
     [cid, declaredActions, host],
   );
 
+  const isStaticSnapshot = Boolean(component.snapshotAt && Object.keys(component.sources ?? {}).length === 0);
+  const snapshotLabel = isStaticSnapshot ? formatSnapshotStamp(component.snapshotAt) : undefined;
+
   if (!host.offline && html.trim().length > 0) {
     return (
       <View style={{ gap: 8 }}>
+        {snapshotLabel ? (
+          <View style={[s.spread, { paddingHorizontal: 2 }]}>
+            <Text style={s.muted}>{snapshotLabel}</Text>
+            <Button
+              size="sm"
+              label="Make it live"
+              onPress={() =>
+                host.fixWithHelm({
+                  componentId: cid,
+                  label: component.title ?? host.doc.name,
+                  detail: `Make this view live by connecting it to a real data tool instead of keeping a snapshot (${snapshotLabel}).`,
+                })
+              }
+            />
+          </View>
+        ) : null}
         <UiPart
           ui={syntheticUi}
+          hideKeepAsApp
           onRunAction={handleUiAction}
         />
         {declaredActions.length > 0 ? (

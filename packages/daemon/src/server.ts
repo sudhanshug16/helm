@@ -479,6 +479,42 @@ export class HelmDaemon {
         clock: () => this.core.clock(),
         sites: () => this.webApps.listApps().map((app) => app.id),
         identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
+        reportIssueToHub: async (entry) => {
+          const app = this.core.apps.get(entry.appId);
+          const appName = app?.name ?? entry.appId;
+          const reporter = this.hubClient.identity?.name;
+          const detailParts = [
+            `App: ${appName}`,
+            ...(reporter ? [`Reported by: ${reporter}`] : []),
+            ...(entry.detail ? [entry.detail] : []),
+          ];
+          const saved = await this.hubClient.createIssue({
+            kind: "automation_bug",
+            severity: "medium",
+            title: entry.title,
+            description: detailParts.join("\n"),
+            automationId: app?.origin?.hubAppId ?? entry.appId,
+            attachments: entry.componentId || entry.sourceId
+              ? [{
+                  name: "app-context.json",
+                  contentType: "application/json",
+                  content: JSON.stringify({
+                    appId: entry.appId,
+                    ...(app?.origin?.hubAppId ? { hubAppId: app.origin.hubAppId, release: app.origin.release } : {}),
+                    ...(entry.componentId ? { componentId: entry.componentId } : {}),
+                    ...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
+                  }),
+                }]
+              : [],
+          });
+          if (!this.hubClient.isConfigured()) {
+            return { issueId: saved.id, hubStatus: "no_hub" as const };
+          }
+          return {
+            issueId: saved.id,
+            hubStatus: saved.syncedToHub ? ("sent" as const) : ("waiting" as const),
+          };
+        },
       },
     });
     this.appLook = new AppLookService({

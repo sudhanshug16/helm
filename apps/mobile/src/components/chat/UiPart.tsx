@@ -59,6 +59,8 @@ export interface MobileUiPartProps {
     confirmed: boolean;
   }) => Promise<MobileUiActionOutcome>;
   onKeepAsApp?: (ui: ChatUi) => Promise<DaemonSystemOutput<"apps.keep">>;
+  onOpenApp?: (appId: string) => void;
+  hideKeepAsApp?: boolean;
   /** Optional WebView component injection (e.g. `react-native-webview` or test stub). */
   WebViewComponent?: ComponentType<SandboxWebViewProps>;
 }
@@ -540,6 +542,8 @@ export function UiPart({
   onSendMessage,
   onRunAction,
   onKeepAsApp,
+  onOpenApp,
+  hideKeepAsApp,
   WebViewComponent,
 }: MobileUiPartProps) {
   const s = useUi();
@@ -550,6 +554,7 @@ export function UiPart({
   const [showText, setShowText] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; error?: boolean }>();
+  const [keptAppId, setKeptAppId] = useState<string>();
   const [pendingConfirm, setPendingConfirm] = useState<MobilePendingConfirm>();
   const [webHeight, setWebHeight] = useState(() =>
     Math.max(CHAT_UI_MIN_HEIGHT, Math.min(CHAT_UI_MAX_HEIGHT, ui.payload.height ?? 240)),
@@ -611,12 +616,14 @@ export function UiPart({
 
   const keepAsApp = useCallback(async () => {
     setBusy(true);
+    setStatus(undefined);
     try {
       const res = onKeepAsApp
         ? await onKeepAsApp(ui)
         : await pod.callSystem("apps.keep", { chatUiId: ui.id, name: ui.title });
-      const savedName = res.summary?.name ?? res.doc?.name ?? ui.title;
-      setStatus({ text: `Kept as “${savedName}”.` });
+      const savedId = res.summary?.id ?? res.doc?.id;
+      if (savedId) setKeptAppId(savedId);
+      else setStatus({ text: `Kept as “${res.summary?.name ?? res.doc?.name ?? ui.title}”.` });
     } catch (err) {
       setStatus({ text: errorText(err), error: true });
     } finally {
@@ -768,7 +775,21 @@ export function UiPart({
         </View>
         <View style={s.actions}>
           <Button size="sm" tone="ghost" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
-          <Button size="sm" tone="ghost" label="Keep as app" disabled={busy} onPress={() => void keepAsApp()} />
+          {!hideKeepAsApp ? (
+            keptAppId ? (
+              <Button
+                size="sm"
+                tone="primary"
+                label="Open app"
+                onPress={() => {
+                  if (onOpenApp) onOpenApp(keptAppId);
+                  else void Linking.openURL(`helm://app/${keptAppId}`).catch(() => undefined);
+                }}
+              />
+            ) : (
+              <Button size="sm" tone="ghost" label={busy ? "Keeping…" : "Keep as app"} disabled={busy} onPress={() => void keepAsApp()} />
+            )
+          ) : null}
         </View>
       </View>
 

@@ -700,6 +700,16 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       const n = toNumber(raw);
       const ink = toneColor(c, widget.tone);
       if (widget.kind === "stat") {
+        const formattedVal =
+          n !== undefined
+            ? widget.decimals !== undefined
+              ? `${widget.prefix ?? ""}${n.toLocaleString(undefined, { minimumFractionDigits: widget.decimals, maximumFractionDigits: widget.decimals })}`
+              : `${widget.prefix ?? ""}${formatNumber(n)}`
+            : raw !== undefined && raw !== null && raw !== ""
+              ? `${widget.prefix ?? ""}${displayValue(raw)}`
+              : widget.text
+                ? widget.text
+                : "—";
         return (
           <View style={[s.panel, { padding: 14, gap: 4 }]}>
             <View style={s.row}>
@@ -707,7 +717,7 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
               <Text style={s.muted}>{widget.label}</Text>
             </View>
             <Text style={{ fontSize: 30, fontWeight: "800", letterSpacing: -0.8, color: ink }}>
-              {n === undefined ? displayValue(raw) : formatNumber(n)}
+              {formattedVal}
               {widget.unit ? <Text style={{ fontSize: 15, color: c.muted }}> {widget.unit}</Text> : null}
             </Text>
           </View>

@@ -2,10 +2,12 @@ import { useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   Building2,
+  Check,
   ChevronRight,
   CloudOff,
   Download,
   Ellipsis,
+  Flag,
   History,
   Pencil,
   Plus,
@@ -16,14 +18,16 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppId, AppSummary, HubAppId, HubCatalogueApp } from "@helm/protocol";
+import type { AppId, AppSummary, HubAppId, HubCatalogueApp, IssueReport } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { MenuButton, MenuItem } from "./MenuButton";
-import { appHasAttentionDot, formatRelativeTime } from "./app-helpers";
+import { formatRelativeTime } from "./app-helpers";
 
 export interface AppsHomeProps {
   apps: readonly AppSummary[] | undefined;
   catalogue: readonly HubCatalogueApp[] | undefined;
+  /** Open teammate reports from Hub for apps this person owns or administers. */
+  reportedIssues?: readonly IssueReport[];
   catalogueLoading?: boolean;
   catalogueError?: string;
   listError?: string;
@@ -33,6 +37,7 @@ export interface AppsHomeProps {
   onRetryList(): void;
   onRetryCatalogue?(): void;
   onCheckUpdates?(): Promise<void>;
+  onResolveIssue?(issueId: string): Promise<void>;
   onOpen(appId: AppId, opts?: { edit?: boolean; openHistory?: boolean; openShare?: boolean }): void;
   onBuildFromPrompt(prompt: string): Promise<void>;
   onCreateBlank(name: string): Promise<void>;
@@ -123,13 +128,16 @@ export function AppsHome(props: AppsHomeProps) {
   const totalVisible = yours.length + fromCompany.length + moreFromCompany.length;
 
   const renderAppRow = (app: AppSummary, idx: number, total: number, isCompany: boolean) => {
-    const hasDot = appHasAttentionDot(app);
+    const rawNewsWords = app.news?.words?.trim() ?? "";
+    const hasMeaningfulNews = Boolean(app.hasNews && rawNewsWords && rawNewsWords !== "Everything is up to date.");
+    const hasDot = app.conflictCount > 0 || hasMeaningfulNews;
     const isRenaming = renaming?.id === app.id;
-    const statusLine = app.conflictCount > 0
+    const aboutLine = app.about || `Updated ${formatRelativeTime(app.updatedAt, now)}`;
+    const updateLine = app.conflictCount > 0
       ? "Needs your choice"
-      : app.hasNews
-        ? app.news?.words || "Updated"
-        : app.about || `Updated ${formatRelativeTime(app.updatedAt, now)}`;
+      : hasMeaningfulNews
+        ? rawNewsWords
+        : undefined;
 
     return (
       <li
@@ -197,11 +205,16 @@ export function AppsHome(props: AppsHomeProps) {
               {app.conflictCount > 0 && (
                 <span className="pill pill-warn shrink-0">Question</span>
               )}
-              {app.conflictCount === 0 && app.hasNews && (
+              {app.conflictCount === 0 && hasMeaningfulNews && (
                 <span className="pill pill-info shrink-0">New</span>
               )}
             </span>
-            <span className="max-w-full truncate text-xs text-fg-3">{statusLine}</span>
+            <span className="max-w-full truncate text-xs text-fg-3">{aboutLine}</span>
+            {updateLine && (
+              <span className={cx("mt-0.5 max-w-full truncate text-2xs", app.conflictCount > 0 ? "text-warn" : "text-info")}>
+                {updateLine}
+              </span>
+            )}
           </button>
         )}
 
@@ -353,6 +366,59 @@ export function AppsHome(props: AppsHomeProps) {
             </p>
           )}
         </div>
+
+        {/* Teammate reports for apps this person owns */}
+        {props.reportedIssues && props.reportedIssues.length > 0 && (
+          <div className="flex flex-col gap-2" data-reported-issues>
+            <div className="flex items-center gap-2 px-1">
+              <h2 className="section-title">Reported issues</h2>
+              <span className="pill pill-warn">{props.reportedIssues.length}</span>
+            </div>
+            <ul className="card divide-y divide-line overflow-hidden">
+              {props.reportedIssues.map((issue) => {
+                const matchedApp = (apps ?? []).find(
+                  (a) => a.origin?.hubAppId === issue.automationId || a.id === issue.automationId,
+                );
+                const resolving = busy === `resolve:${issue.id}`;
+                return (
+                  <li key={issue.id} className="flex flex-wrap items-center gap-3 px-4 py-3 text-xs">
+                    <Flag size={14} className="shrink-0 text-warn" aria-hidden />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate font-medium text-fg">{issue.title}</p>
+                      <p className="mt-0.5 truncate text-fg-3">
+                        {issue.userName ? `From ${issue.userName} · ` : ""}
+                        {formatRelativeTime(issue.createdAt, now)}
+                        {issue.description ? ` · ${issue.description.split("\n").slice(-1)[0]}` : ""}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {matchedApp && (
+                        <button
+                          type="button"
+                          className="btn h-7 px-2.5 text-xs"
+                          onClick={() => props.onOpen(matchedApp.id)}
+                        >
+                          Open app
+                        </button>
+                      )}
+                      {props.onResolveIssue && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost h-7 px-2 text-xs"
+                          disabled={resolving}
+                          onClick={() => void run(`resolve:${issue.id}`, () => props.onResolveIssue!(issue.id))}
+                        >
+                          {resolving ? <Spinner size={11} /> : <Check size={12} />}
+                          Resolve
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
 
         {/* Search + quiet refresh */}
         <div className="flex items-center gap-2">

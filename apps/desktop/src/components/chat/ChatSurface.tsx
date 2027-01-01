@@ -306,6 +306,7 @@ export function ChatSurface({
         activeCitationEdit={activeCitationEdit}
         onActiveCitationEditChange={setActiveCitationEdit}
         welcomeHalo={isCenteredWelcome}
+        compact={compact}
         inputRef={composerInput}
         canDictate={live}
         uploadFile={uploadWhenLive}

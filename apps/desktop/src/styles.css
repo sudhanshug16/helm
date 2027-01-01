@@ -336,6 +336,7 @@
   .pill-info { @apply border-transparent bg-info-soft text-info; }
   .dot { @apply inline-block size-1.5 shrink-0 rounded-full bg-fg-3; }
   .card { @apply rounded-xl border border-line bg-surface shadow-card; }
+  .popover { @apply rounded-xl border border-line-2 bg-raised shadow-pop; }
   .section-title { @apply text-2xs font-semibold tracking-[0.06em] text-fg-3 uppercase; }
 
   /* Markdown — editorial prose for agent replies, notes, and docs. */

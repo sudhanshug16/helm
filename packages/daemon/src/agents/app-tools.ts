@@ -6,20 +6,31 @@ import {
   ChatUiId,
   PageIdSchema,
   StudioConnectionIdSchema,
+  StudioFieldPathSchema,
+  StudioFilterOpSchema,
+  StudioNameSchema,
   StudioOpSchema,
+  StudioQuerySchema,
+  StudioScalarSchema,
   type ActionId,
   type AppAction,
   type AppConnectionSlot,
   type AppDoc,
   type AppId,
   type ChatUi,
+  type ChatUiSourceRef,
   type ComponentId,
   type ItemId,
   type PageId,
+  type QueryId,
   type StudioComponent,
+  type StudioFormat,
   type StudioIssue,
   type StudioOp,
+  type StudioQuery,
+  type StudioQueryFilter,
   type StudioResourceMeta,
+  type StudioScalar,
   canonicalAppDoc,
   createBlankApp,
   newStudioId,
@@ -340,11 +351,14 @@ function renderBlocksSnapshotHtml(blocks: readonly Record<string, unknown>[]): s
 }
 
 const SNAPSHOT_CSS = [
+  "body{margin:0;padding:8px 12px;font-family:system-ui,-apple-system,sans-serif}",
   ".snap-card{margin-bottom:12px}",
-  ".snap-card h3{margin:0 0 8px;font-size:14px}",
+  ".snap-card:last-child{margin-bottom:0}",
+  ".snap-card h3{margin:0 0 8px;font-size:14px;font-weight:600}",
   ".snap-scroll{overflow-x:auto}",
   "table{width:100%;border-collapse:collapse;font-size:13px}",
-  "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid rgba(128,128,128,0.22)}",
+  "th,td{text-align:left;padding:7px 8px;border-bottom:1px solid rgba(128,128,128,0.22)}",
+  "tr:last-child td{border-bottom:none}",
   ".snap-dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:0}",
   ".snap-dl dt{font-size:11px;opacity:.7}",
   ".snap-dl dd{margin:2px 0 0;font-weight:500}",
@@ -354,15 +368,306 @@ const SNAPSHOT_CSS = [
   ".snap-fill{height:100%;background:#2563eb;border-radius:999px}",
 ].join("");
 
+/** Parse a formatted chat metric value (e.g. "$218.50", "98.4%", "5", "All clear") without losing currency or decimals. */
+export function parseMetricDisplay(
+  rawValue: unknown,
+  delta?: string,
+): { value?: number; prefix?: string; decimals?: number; unit?: string; text?: string } {
+  const cleanDelta = delta?.trim() ? delta.trim().slice(0, 20) : undefined;
+  if (typeof rawValue === "number" && Number.isFinite(rawValue)) {
+    return { value: rawValue, ...(cleanDelta ? { unit: cleanDelta } : {}) };
+  }
+  const str = String(rawValue ?? "").trim();
+  if (!str) return {};
+  const m = /^([$€£¥₹+])?\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?)\s*([%a-zA-Z/]{1,12})?$/.exec(str);
+  if (m) {
+    const prefix = m[1];
+    const numStr = m[2]!.replace(/,/g, "");
+    const decStr = m[3];
+    const suffix = m[4];
+    const num = Number(numStr);
+    if (Number.isFinite(num)) {
+      const decimals = decStr ? Math.min(6, decStr.length) : undefined;
+      const unit = suffix ? suffix.slice(0, 20) : cleanDelta;
+      return {
+        value: num,
+        ...(prefix ? { prefix } : {}),
+        ...(decimals !== undefined ? { decimals } : {}),
+        ...(unit ? { unit } : {}),
+      };
+    }
+  }
+  return {
+    text: str.slice(0, 80),
+    ...(cleanDelta ? { unit: cleanDelta } : {}),
+  };
+}
+
+function deriveKeptDescription(ui: ChatUi, appName: string, explicit?: string): string {
+  if (explicit !== undefined) return explicit.trim().slice(0, 500);
+  if (ui.kind === "blocks" && ui.payload.blocks?.length) {
+    for (const b of ui.payload.blocks) {
+      if (b.type === "header" && b.subtitle?.trim()) {
+        return b.subtitle.trim().slice(0, 500);
+      }
+    }
+  }
+  const firstLine = ui.fallback
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>*\-\s]+/, "").replace(/[*_`]/g, "").trim())
+    .find((line) => line.length > 0 && line.toLowerCase() !== appName.toLowerCase());
+  return (firstLine ?? "").slice(0, 200);
+}
+
+function toStudioScalar(v: unknown): StudioScalar | StudioScalar[] | undefined {
+  if (StudioScalarSchema.safeParse(v).success) return v as StudioScalar;
+  if (Array.isArray(v) && v.length <= 50 && v.every((item) => StudioScalarSchema.safeParse(item).success)) {
+    return v as StudioScalar[];
+  }
+  return undefined;
+}
+
+function buildLiveQueryFromSource(
+  src: ChatUiSourceRef,
+  homePageId: PageId,
+  slot: string,
+  mcpClients?: McpClientManager,
+): StudioQuery | null {
+  const args = src.arguments && typeof src.arguments === "object" && !Array.isArray(src.arguments) ? src.arguments : {};
+  const isRecordsRead = src.tool === "records_query" || src.tool === "records_get";
+
+  // Enforce strict read-only safety: never auto-run a non-read-only tool on page load!
+  if (!isRecordsRead && mcpClients) {
+    const cached = mcpClients.cachedTools(src.server);
+    if (cached) {
+      const def = cached.find((t) => t.name === src.tool);
+      if (!def || def.annotations?.readOnlyHint !== true) return null;
+    }
+  }
+
+  if (src.tool === "records_query" && typeof args.resource === "string" && args.resource.trim()) {
+    const filters: StudioQueryFilter[] = [];
+    if (Array.isArray(args.filters)) {
+      for (const f of args.filters) {
+        if (!f || typeof f !== "object") return null;
+        const rec = f as Record<string, unknown>;
+        const fieldOk = StudioFieldPathSchema.safeParse(rec.field);
+        const opOk = StudioFilterOpSchema.safeParse(rec.op);
+        const val = toStudioScalar(rec.value);
+        if (!fieldOk.success || !opOk.success || val === undefined) return null;
+        filters.push({
+          id: newStudioId("item") as ItemId,
+          field: fieldOk.data,
+          op: opOk.data,
+          value: { const: val },
+        });
+      }
+    }
+    const candidate: Record<string, unknown> = {
+      kind: "list",
+      pageId: homePageId,
+      connection: slot,
+      resource: args.resource.trim(),
+    };
+    if (filters.length) candidate.filters = filters;
+    if (Array.isArray(args.scopes) && args.scopes.every((s) => typeof s === "string")) candidate.scopes = args.scopes;
+    if (Array.isArray(args.fields) && args.fields.every((s) => typeof s === "string") && args.fields.length > 0) candidate.fields = args.fields;
+    if (Array.isArray(args.includes) && args.includes.every((s) => typeof s === "string")) candidate.includes = args.includes;
+    if (args.sort && typeof args.sort === "object" && !Array.isArray(args.sort)) {
+      const s = args.sort as Record<string, unknown>;
+      if (typeof s.field === "string" && (s.dir === "asc" || s.dir === "desc")) {
+        candidate.sort = { field: s.field, dir: s.dir };
+      }
+    }
+    if (typeof args.pageSize === "number" && Number.isInteger(args.pageSize) && args.pageSize >= 1 && args.pageSize <= 200) {
+      candidate.pageSize = args.pageSize;
+    }
+    const parsed = StudioQuerySchema.safeParse(candidate);
+    return parsed.success ? parsed.data : null;
+  }
+
+  if (src.tool === "records_get" && typeof args.resource === "string" && args.resource.trim() && args.id !== undefined) {
+    const idScalar = toStudioScalar(args.id);
+    if (idScalar === undefined || Array.isArray(idScalar)) return null;
+    const candidate: Record<string, unknown> = {
+      kind: "get",
+      pageId: homePageId,
+      connection: slot,
+      resource: args.resource.trim(),
+      id: { const: idScalar },
+    };
+    if (Array.isArray(args.includes) && args.includes.every((s) => typeof s === "string")) candidate.includes = args.includes;
+    const parsed = StudioQuerySchema.safeParse(candidate);
+    return parsed.success ? parsed.data : null;
+  }
+
+  // Generic read-only MCP tool: all arguments must be representable as scalar/scalar-list constants so nothing is dropped.
+  const constArgs: Record<string, { const: StudioScalar | StudioScalar[] }> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (v === undefined) continue;
+    if (!StudioNameSchema.safeParse(k).success) return null;
+    const scalar = toStudioScalar(v);
+    if (scalar === undefined) return null;
+    constArgs[k] = { const: scalar };
+  }
+  const candidate: Record<string, unknown> = {
+    kind: "tool",
+    pageId: homePageId,
+    connection: slot,
+    tool: src.tool,
+    ...(Object.keys(constArgs).length ? { args: constArgs } : {}),
+    ...(src.resultPath ? { resultPath: src.resultPath } : {}),
+  };
+  const parsed = StudioQuerySchema.safeParse(candidate);
+  return parsed.success ? parsed.data : null;
+}
+
+function inferColumnFormat(
+  col: { key: string; kind?: string },
+  _rows: readonly Record<string, unknown>[],
+): StudioFormat | undefined {
+  if (col.kind === "badge") return "badge";
+  if (col.kind === "date") return "date";
+  if (col.kind === "mono") return "mono";
+  if (col.kind === "number") return "number";
+  return undefined;
+}
+
+function normalizeFieldToken(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+}
+
+function matchMetricField(label: string, sampleKeys?: readonly string[]): string | undefined {
+  if (!sampleKeys?.length) return undefined;
+  const target = normalizeFieldToken(label);
+  if (!target) return undefined;
+  for (const k of sampleKeys) {
+    if (normalizeFieldToken(k) === target && StudioFieldPathSchema.safeParse(k).success) return k;
+  }
+  return undefined;
+}
+
+function estimateSnapshotHeight(blocks: readonly Record<string, unknown>[]): number {
+  let total = 24;
+  for (const b of blocks) {
+    if (b.type === "table" && Array.isArray(b.rows)) {
+      const rowCount = Math.min(b.rows.length, 20);
+      total += (b.title ? 28 : 0) + 38 + rowCount * 35;
+    } else if (b.type === "detail" && Array.isArray(b.fields)) {
+      total += (b.title ? 28 : 0) + Math.ceil(b.fields.length / 2) * 44;
+    } else if (b.type === "chart" && Array.isArray(b.data)) {
+      total += (b.title ? 28 : 0) + Math.min(b.data.length, 12) * 26 + 16;
+    } else {
+      total += 120;
+    }
+  }
+  return Math.min(520, Math.max(100, total));
+}
+
+function collectSourcesFromThread(core: HelmCore, ui: ChatUi): ChatUiSourceRef[] {
+  const found: ChatUiSourceRef[] = [];
+  const seen = new Set<string>();
+  const add = (src: ChatUiSourceRef) => {
+    const sig = `${src.server}:${src.tool}:${JSON.stringify(src.arguments ?? {})}`;
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    found.push(src);
+  };
+
+  for (const s of ui.payload.sources ?? []) add(s);
+
+  if (ui.kind === "mcp_app" && ui.payload.mcpServer && ui.payload.data && typeof ui.payload.data === "object") {
+    const d = ui.payload.data as Record<string, unknown>;
+    if (typeof d.tool === "string" && d.tool.trim()) {
+      add({
+        server: ui.payload.mcpServer,
+        tool: d.tool.trim(),
+        ...(d.arguments && typeof d.arguments === "object" && !Array.isArray(d.arguments)
+          ? { arguments: d.arguments as Record<string, unknown> }
+          : {}),
+      });
+    }
+  }
+
+  // Also scan the thread message / run for mcp_call or mcp__<server>__<tool> calls preceding helm_show.
+  try {
+    const { items: messages } = core.threads.listMessages(ui.threadId, { limit: 40, order: "desc" });
+    const relevant = messages.filter(
+      (m) =>
+        (ui.runId && m.runId === ui.runId) ||
+        (m.toolCalls ?? []).some(
+          (tc) =>
+            (ui.toolCallId && tc.id === ui.toolCallId) ||
+            (typeof tc.output === "string" && tc.output.includes(ui.id)),
+        ),
+    );
+    for (const msg of relevant) {
+      for (const tc of msg.toolCalls ?? []) {
+        if (tc.status !== "succeeded") continue;
+        const input = tc.input && typeof tc.input === "object" && !Array.isArray(tc.input)
+          ? (tc.input as Record<string, unknown>)
+          : undefined;
+        let server: string | undefined;
+        let tool: string | undefined;
+        let args: Record<string, unknown> | undefined;
+        if ((tc.tool === "mcp_call" || tc.tool === "mcp__helm__mcp_call") && input && typeof input.server === "string" && typeof input.tool === "string") {
+          server = input.server;
+          tool = input.tool;
+          args = input.arguments && typeof input.arguments === "object" && !Array.isArray(input.arguments)
+            ? (input.arguments as Record<string, unknown>)
+            : undefined;
+        } else {
+          const m = /^mcp__([^_]+)__(.+)$/.exec(tc.tool);
+          if (m && m[1] !== "helm") {
+            server = m[1];
+            tool = m[2];
+            args = input;
+          }
+        }
+        if (server && tool) {
+          let sampleKeys: string[] | undefined;
+          if (tc.output && typeof tc.output === "object") {
+            const out = tc.output as Record<string, unknown>;
+            const rawRes = out.result ?? out;
+            const rows = Array.isArray(rawRes)
+              ? rawRes
+              : rawRes && typeof rawRes === "object" && Array.isArray((rawRes as Record<string, unknown>).rows)
+                ? ((rawRes as Record<string, unknown>).rows as unknown[])
+                : rawRes && typeof rawRes === "object" && Array.isArray((rawRes as Record<string, unknown>).items)
+                  ? ((rawRes as Record<string, unknown>).items as unknown[])
+                  : undefined;
+            if (rows?.length && rows[0] && typeof rows[0] === "object") {
+              sampleKeys = Object.keys(rows[0] as Record<string, unknown>).slice(0, 40);
+            } else if (rawRes && typeof rawRes === "object" && !Array.isArray(rawRes)) {
+              sampleKeys = Object.keys(rawRes as Record<string, unknown>).slice(0, 40);
+            }
+          }
+          add({ server, tool, ...(args ? { arguments: args } : {}), ...(sampleKeys?.length ? { sampleKeys } : {}) });
+        }
+      }
+    }
+  } catch { /* ignore */ }
+
+  return found;
+}
+
 /**
  * Convert an inline chat view (`ChatUi`) into a canonical, editable `AppDoc` ("Keep as app").
+ * Keeps the app LIVE whenever the view came from a read-only tool call (same tool & arguments),
+ * and stamps `snapshotAt` honestly where a live source cannot be inferred.
  */
 export function chatUiToAppDoc(
   ui: ChatUi,
-  opts: { name?: string; description?: string; existingApp?: AppDoc; mcpClients?: McpClientManager } = {},
+  opts: {
+    name?: string;
+    description?: string;
+    existingApp?: AppDoc;
+    mcpClients?: McpClientManager;
+    sources?: readonly ChatUiSourceRef[];
+  } = {},
 ): { doc: AppDoc; isSnapshot: boolean } {
   const appName = (opts.name ?? ui.title).trim().slice(0, 120) || "Saved App";
-  const description = (opts.description ?? `Kept from chat view "${ui.title}".`).trim().slice(0, 500);
+  const description = deriveKeptDescription(ui, appName, opts.description);
 
   // 1. If the chat view already points at a live Helm App, clone it cleanly with a fresh app id.
   if (ui.kind === "app" && opts.existingApp) {
@@ -380,6 +685,7 @@ export function chatUiToAppDoc(
   const homePageId = newStudioId("page") as PageId;
   const components: Record<ComponentId, StudioComponent> = {};
   const pageComponents: ComponentId[] = [];
+  const queries: Record<QueryId, StudioQuery> = {};
   const actions: Record<ActionId, AppAction> = {};
   const actionIdByName = new Map<string, ActionId>();
   const connections: Record<string, AppConnectionSlot> = {};
@@ -391,10 +697,30 @@ export function chatUiToAppDoc(
       connections[slot] = {
         name: srv?.name ?? humanizeSlot(slot),
         ...(srv?.url ? { url: srv.url } : { template: slot }),
-        why: `Runs actions kept from "${appName}".`,
+        why: `Loads live data and runs actions for "${appName}".`,
       };
     }
     return slot;
+  };
+
+  // Build candidate live queries from provenance sources (only attached to doc.queries if actually referenced).
+  const provenanceSources = opts.sources ?? ui.payload.sources ?? [];
+  const candidateQueries: { qid: QueryId; query: StudioQuery; src: ChatUiSourceRef }[] = [];
+  const usedQueries = new Set<QueryId>();
+  for (const src of provenanceSources) {
+    const slot = normalizeConnectionSlot(src.server);
+    const built = buildLiveQueryFromSource(src, homePageId, slot, opts.mcpClients);
+    if (built) {
+      candidateQueries.push({ qid: newStudioId("query") as QueryId, query: built, src });
+    }
+  }
+  const useCandidateQuery = (cand: { qid: QueryId; query: StudioQuery; src: ChatUiSourceRef }): QueryId => {
+    if (!usedQueries.has(cand.qid)) {
+      ensureSlot(cand.src.server);
+      queries[cand.qid] = cand.query;
+      usedQueries.add(cand.qid);
+    }
+    return cand.qid;
   };
 
   for (const act of ui.payload.actions ?? []) {
@@ -424,18 +750,33 @@ export function chatUiToAppDoc(
 
   let isSnapshot = false;
 
-  if (ui.kind === "html") {
-    isSnapshot = true;
-    const dataPrefix = ui.payload.data !== undefined ? `window.__keptChatData=${escapeJsScript(ui.payload.data)};` : "";
-    addComp({
-      type: "code",
-      title: appName,
-      html: ui.payload.html ?? "",
-      ...(dataPrefix ? { js: dataPrefix } : {}),
-      ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
-      ...(ui.payload.height ? { height: ui.payload.height } : {}),
-      fallback: ui.fallback.slice(0, 2000),
-    });
+  if (ui.kind === "html" || ui.kind === "mcp_app") {
+    const liveCand = candidateQueries[0];
+    if (liveCand) {
+      const qid = useCandidateQuery(liveCand);
+      addComp({
+        type: "code",
+        title: appName,
+        html: ui.payload.html ?? "",
+        sources: { data: qid },
+        ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+        ...(ui.payload.height ? { height: ui.payload.height } : {}),
+        fallback: ui.fallback.slice(0, 2000),
+      });
+    } else {
+      isSnapshot = true;
+      const dataPrefix = ui.payload.data !== undefined ? `window.__keptChatData=${escapeJsScript(ui.payload.data)};` : "";
+      addComp({
+        type: "code",
+        title: appName,
+        html: ui.payload.html ?? "",
+        ...(dataPrefix ? { js: dataPrefix } : {}),
+        ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
+        ...(ui.payload.height ? { height: ui.payload.height } : {}),
+        snapshotAt: ui.createdAt,
+        fallback: ui.fallback.slice(0, 2000),
+      });
+    }
   } else if (ui.kind === "blocks" && ui.payload.blocks?.length) {
     const snapshotBlocks: Record<string, unknown>[] = [];
     for (const block of ui.payload.blocks) {
@@ -448,13 +789,26 @@ export function chatUiToAppDoc(
         const colPanels: { id: ItemId; children: ComponentId[] }[] = [];
         for (const m of block.items.slice(0, 6)) {
           const statId = newStudioId("component") as ComponentId;
-          const num = Number(String(m.value).replace(/[^0-9.-]/g, ""));
+          const parsedVal = parseMetricDisplay(m.value, m.delta);
+          let liveBinding: { query: QueryId; valueField: string } | undefined;
+          for (const cand of candidateQueries) {
+            if (cand.query.kind === "list") continue;
+            const matched = matchMetricField(m.label, cand.src.sampleKeys);
+            if (matched) {
+              liveBinding = { query: useCandidateQuery(cand), valueField: matched };
+              break;
+            }
+          }
           components[statId] = {
             type: "widget",
             kind: "stat",
             label: m.label.slice(0, 80),
-            ...(Number.isFinite(num) && String(m.value).trim() !== "" ? { value: num } : {}),
-            ...(m.delta ? { unit: m.delta.slice(0, 20) } : {}),
+            ...(liveBinding ?? {}),
+            ...(parsedVal.value !== undefined ? { value: parsedVal.value } : {}),
+            ...(parsedVal.prefix ? { prefix: parsedVal.prefix } : {}),
+            ...(parsedVal.decimals !== undefined ? { decimals: parsedVal.decimals } : {}),
+            ...(parsedVal.unit ? { unit: parsedVal.unit } : {}),
+            ...(parsedVal.text ? { text: parsedVal.text } : {}),
           };
           colPanels.push({ id: newStudioId("item") as ItemId, children: [statId] });
         }
@@ -498,19 +852,52 @@ export function chatUiToAppDoc(
         } else {
           snapshotBlocks.push(block as unknown as Record<string, unknown>);
         }
-      } else if (block.type === "table" || block.type === "chart" || block.type === "detail") {
+      } else if (block.type === "table") {
+        const validCols = block.columns.filter((c) => StudioFieldPathSchema.safeParse(c.key).success);
+        // Prefer a list query or a tool query whose sample keys overlap the table's column keys.
+        const bestCand =
+          candidateQueries.find((c) => c.src.sampleKeys?.some((k) => validCols.some((col) => col.key === k || col.key.startsWith(`${k}.`))))
+          ?? candidateQueries.find((c) => c.query.kind === "list")
+          ?? candidateQueries.find((c) => c.query.kind === "tool");
+
+        if (bestCand && validCols.length > 0 && validCols.length === block.columns.length) {
+          const qid = useCandidateQuery(bestCand);
+          addComp({
+            type: "table",
+            ...(block.title ? { title: block.title.slice(0, 120) } : {}),
+            query: qid,
+            columns: validCols.map((col) => {
+              const fmt = inferColumnFormat(col, block.rows);
+              return {
+                id: newStudioId("item") as ItemId,
+                field: col.key,
+                label: col.label.slice(0, 80),
+                ...(fmt ? { format: fmt } : {}),
+              };
+            }),
+            emptyText: block.emptyMessage?.slice(0, 200) || "Nothing to show here yet.",
+            errorText: "Couldn't load these rows right now. Try again in a moment.",
+          });
+        } else {
+          snapshotBlocks.push(block as unknown as Record<string, unknown>);
+        }
+      } else if (block.type === "chart" || block.type === "detail") {
         snapshotBlocks.push(block as unknown as Record<string, unknown>);
       }
     }
     if (snapshotBlocks.length > 0) {
       isSnapshot = true;
+      const singleTitle = snapshotBlocks.length === 1 && typeof snapshotBlocks[0]?.title === "string"
+        ? String(snapshotBlocks[0].title).trim().slice(0, 120)
+        : undefined;
       addComp({
         type: "code",
-        title: "Kept view",
+        ...(singleTitle ? { title: singleTitle } : {}),
         html: renderBlocksSnapshotHtml(snapshotBlocks),
         css: SNAPSHOT_CSS,
         ...(Object.keys(actions).length ? { actions: Object.keys(actions) as ActionId[] } : {}),
-        height: Math.min(560, Math.max(220, snapshotBlocks.length * 240)),
+        height: estimateSnapshotHeight(snapshotBlocks),
+        snapshotAt: ui.createdAt,
         fallback: ui.fallback.slice(0, 2000),
       });
     }
@@ -541,7 +928,7 @@ export function chatUiToAppDoc(
       },
     },
     components,
-    queries: {},
+    queries,
     ...(Object.keys(actions).length ? { actions } : {}),
   };
 
@@ -566,17 +953,31 @@ export function keepChatUiAsApp(
       existingApp = undefined;
     }
   }
+  const sources = collectSourcesFromThread(deps.core, ui);
   const { doc, isSnapshot } = chatUiToAppDoc(ui, {
     name: input.name,
     description: input.description,
     existingApp,
     mcpClients: deps.mcpClients,
+    sources,
   });
   const kept = deps.apps.store.keep({
     name: doc.name,
     description: doc.description,
     doc,
   });
+  // Bind local MCP slots for the newly kept personal app so live queries load right away.
+  if (deps.mcpClients) {
+    for (const [slot] of Object.entries(kept.doc.connections ?? {})) {
+      const srv = deps.mcpClients.get(slot)
+        ?? deps.mcpClients.list().find((s) => s.enabled && normalizeConnectionSlot(s.id) === slot);
+      if (srv?.enabled) {
+        deps.apps.store.bindSlot(kept.summary.id, slot, srv.id);
+      }
+    }
+    const refreshed = deps.apps.store.get(kept.summary.id);
+    return { summary: refreshed.summary, doc: refreshed.doc, version: kept.version, isSnapshot };
+  }
   return { ...kept, isSnapshot };
 }
 

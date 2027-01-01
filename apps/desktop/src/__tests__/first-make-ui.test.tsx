@@ -1,0 +1,496 @@
+import { describe, expect, test } from "bun:test";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
+import { Window } from "happy-dom";
+import {
+  APP_SCHEMA_VERSION,
+  canonicalAppDoc,
+  type AppDoc,
+  type AppId,
+  type AppSummary,
+  type ChatUi,
+  type ChatUiId,
+  type ComponentId,
+  type ItemId,
+  type PageId,
+  type ThreadId,
+} from "@helm/protocol";
+import { AppsHome } from "../views/apps/AppsHome";
+import { AppEditor } from "../views/apps/AppEditor";
+import { AppShell } from "../views/apps/AppShell";
+import { ShareSheet } from "../views/apps/ShareSheet";
+import { AppPageView, type AppPageApi } from "../views/apps/AppPageView";
+import { formatSnapshotStamp } from "../views/apps/parts/format";
+import { UiPart } from "../components/chat/UiPart";
+import { Composer } from "../components/ui";
+import { AppUiRenderer } from "../components/AppUiRenderer";
+
+function withDom<T>(fn: (win: Window) => Promise<T> | T): Promise<T> {
+  const win = new Window({ url: "http://localhost:4242/" });
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: globalThis.navigator,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    MouseEvent: globalThis.MouseEvent,
+    KeyboardEvent: globalThis.KeyboardEvent,
+    Event: globalThis.Event,
+    localStorage: globalThis.localStorage,
+    getComputedStyle: globalThis.getComputedStyle,
+  };
+  Object.assign(globalThis, {
+    IS_REACT_ACT_ENVIRONMENT: true,
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    MouseEvent: win.MouseEvent,
+    KeyboardEvent: win.KeyboardEvent,
+    Event: win.Event,
+    localStorage: win.localStorage,
+    getComputedStyle: win.getComputedStyle.bind(win),
+  });
+  return Promise.resolve(fn(win)).finally(() => {
+    Object.assign(globalThis, prev);
+    win.close();
+  });
+}
+
+function makeSnapshotDoc(snapshotAt: string): AppDoc {
+  const appId = "app_snap0001" as AppId;
+  const home = "pg_home0001" as PageId;
+  const statId = "cmp_stat0001" as ComponentId;
+  const codeId = "cmp_code0001" as ComponentId;
+  return canonicalAppDoc({
+    schemaVersion: APP_SCHEMA_VERSION,
+    id: appId,
+    name: "Today's Late Rush Orders",
+    description: "Orders flagged rush or past pickup target",
+    revision: 0,
+    connections: {},
+    homePageId: home,
+    pages: {
+      [home]: { name: "Home", components: [statId, codeId] },
+    },
+    components: {
+      [statId]: {
+        type: "widget",
+        kind: "stat",
+        label: "Total value",
+        value: 218.5,
+        prefix: "$",
+        decimals: 2,
+      },
+      [codeId]: {
+        type: "code",
+        html: "<table><tr><td>ORD-1002</td></tr></table>",
+        snapshotAt,
+        fallback: "5 rush orders totaling $218.50.",
+      },
+    },
+    queries: {},
+  });
+}
+
+function makeSummary(doc: AppDoc, overrides: Partial<AppSummary> = {}): AppSummary {
+  return {
+    id: doc.id,
+    name: doc.name,
+    icon: "",
+    about: doc.description ?? "",
+    headVersionId: "ver_01" as any,
+    origin: null,
+    conflicts: [],
+    slotBindings: {},
+    news: null,
+    createdAt: "2027-01-02T03:10:00.000Z",
+    updatedAt: "2027-01-02T03:10:00.000Z",
+    hasNews: false,
+    conflictCount: 0,
+    pageCount: 1,
+    ...overrides,
+  };
+}
+
+describe("xd/first-make UI regressions", () => {
+  test("Finding #16: Stat formats $218.50 cleanly; non-live snapshot shows 'From <date>' and 'Make it live'; UiPart switches Keep as app -> Open app", async () => {
+    const iso = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+    expect(formatSnapshotStamp(iso)).toBe("From 2 January, 03:10");
+
+    const doc = makeSnapshotDoc(iso);
+    const html = renderToStaticMarkup(
+      createElement(AppPageView, {
+        doc,
+        pageId: doc.homePageId,
+        mode: "use",
+        onAskHelmToFix: () => {},
+      }),
+    );
+    expect(html).toContain("$218.50");
+    expect(html).toContain("From 2 January, 03:10");
+    expect(html).toContain("Make it live");
+
+    // UiPart switches "Keep as app" directly to "Open app" without a duplicate bar
+    await withDom(async (win) => {
+      const container = win.document.createElement("div") as unknown as HTMLElement;
+      win.document.body.appendChild(container as any);
+      const root = createRoot(container);
+      const ui: ChatUi = {
+        id: "ui_01TEST000000000000000001" as ChatUiId,
+        threadId: "thr_01TEST000000000000000001" as ThreadId,
+        title: "Today's Late Rush Orders",
+        fallback: "5 rush orders ($218.50).",
+        kind: "blocks",
+        payload: {
+          blocks: [{ type: "metrics", items: [{ label: "Total value", value: "$218.50" }] }],
+        },
+        createdAt: iso,
+      };
+      await act(async () => {
+        root.render(
+          createElement(UiPart, {
+            ui,
+            onKeepAsApp: async () => ({
+              summary: makeSummary(doc),
+              doc,
+              version: {
+                id: "ver_01" as any,
+                appId: doc.id,
+                parentId: null,
+                parent2Id: null,
+                at: iso,
+                by: "me" as const,
+                words: "Kept",
+                origin: null,
+                docHash: "abc",
+                isBase: false,
+              },
+            }),
+          }),
+        );
+      });
+      const keepBtn = container.querySelector<HTMLButtonElement>("[data-ui-keep-as-app]");
+      expect(keepBtn?.textContent).toContain("Keep as app");
+      await act(async () => {
+        keepBtn!.click();
+      });
+      expect(container.querySelector("[data-ui-keep-as-app]")).toBeNull();
+      expect(container.querySelector("[data-ui-keep-status]")).toBeNull();
+      expect(container.querySelector("[data-ui-open-app]")?.textContent).toContain("Open app");
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  test("Finding #3: Tell the owner shows single honest state for waiting vs sent, and AppsHome surfaces reported issues to owner", async () => {
+    const doc = makeSnapshotDoc("2027-01-02T03:10:00.000Z");
+    const home = doc.homePageId;
+    const qid = "qry_broken01" as any;
+    const tblId = "cmp_tbl0001" as ComponentId;
+    const brokenDoc = canonicalAppDoc({
+      ...doc,
+      connections: { laundry: { name: "FreshFold Laundry", url: "http://localhost:9999/mcp", why: "Orders" } },
+      pages: { [home]: { name: "Orders", components: [tblId] } },
+      components: {
+        [tblId]: {
+          type: "table",
+          title: "Orders",
+          query: qid,
+          columns: [{ id: "itm_c1" as ItemId, field: "id", label: "Order" }],
+        },
+      },
+      queries: { [qid]: { kind: "list", pageId: home, connection: "laundry", resource: "orders" } },
+    });
+
+    await withDom(async (win) => {
+      const container = win.document.createElement("div") as unknown as HTMLElement;
+      win.document.body.appendChild(container as any);
+      const root = createRoot(container);
+      const api: AppPageApi = {
+        page: async () => ({
+          appId: brokenDoc.id,
+          pageId: home,
+          docHash: "h1",
+          fetchedAt: "2027-01-02T03:10:00.000Z",
+          offline: false,
+          connections: [],
+          warnings: [],
+          sources: {
+            [qid]: {
+              queryId: qid,
+              status: "error",
+              errorKind: "server_away",
+              errorMessage: "Server down",
+              canRetry: true,
+              canFixWithHelm: false,
+              canTellOwner: true,
+            },
+          },
+        }),
+        action: async () => ({ ok: true, status: "done", requestId: "req_1" }),
+        autoPage: async () => { throw new Error("unused"); },
+        promoteAutoPage: async () => { throw new Error("unused"); },
+        recordHistory: async () => ({ items: [] }),
+        recordComments: async () => ({ items: [] }),
+        flagIssue: async () => ({ issueId: "iss_wait_1", queuedForHub: true, hubStatus: "waiting" }),
+        bindSlot: async () => ({ slotBindings: {} }),
+      };
+
+      await act(async () => {
+        root.render(
+          createElement(AppPageView, {
+            doc: brokenDoc,
+            pageId: home,
+            mode: "use",
+            origin: { hubAppId: "freshfold-orders" as any, release: 1, baseHash: "h" },
+            api,
+          }),
+        );
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      const tellBtn = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("Tell the owner"));
+      expect(tellBtn).toBeTruthy();
+      await act(async () => {
+        tellBtn!.click();
+      });
+      expect(container.textContent).toContain("Waiting for Hub");
+      expect(container.textContent).not.toContain("Sent to owner");
+      await act(async () => {
+        root.unmount();
+      });
+    });
+
+    // Owner sees reported issues on AppsHome AND app description is never overwritten by "Everything is up to date."
+    const summary = makeSummary(brokenDoc, {
+      about: "Daily intake and delivery queue.",
+      origin: { hubAppId: "freshfold-orders" as any, release: 1, baseHash: "h" },
+      hasNews: true,
+      news: { release: 1, words: "Everything is up to date.", at: "2027-01-02T03:10:00.000Z" },
+    });
+    const homeHtml = renderToStaticMarkup(
+      createElement(AppsHome, {
+        apps: [summary],
+        catalogue: [],
+        reportedIssues: [
+          {
+            id: "iss_1",
+            kind: "automation_bug",
+            severity: "medium",
+            title: "Orders: FreshFold Laundry isn't answering",
+            description: "App: FreshFold Orders Desk\nColumn renamed",
+            automationId: "freshfold-orders",
+            userName: "Sam Rivera",
+            attachments: [],
+            status: "open",
+            syncedToHub: true,
+            createdAt: "2027-01-02T03:10:00.000Z",
+            updatedAt: "2027-01-02T03:10:00.000Z",
+          },
+        ],
+        onRetryList: () => {},
+        onOpen: () => {},
+        onBuildFromPrompt: async () => {},
+        onCreateBlank: async () => {},
+        onInstall: async () => {},
+        onRename: async () => {},
+        onDelete: async () => {},
+        onResolveIssue: async () => {},
+      }),
+    );
+    expect(homeHtml).toContain("Reported issues");
+    expect(homeHtml).toContain("From Sam Rivera");
+    expect(homeHtml).toContain("Daily intake and delivery queue.");
+    expect(homeHtml).not.toContain("Everything is up to date.");
+    expect(homeHtml).not.toContain(">New<");
+  });
+
+  test("ShareSheet keeps Name distinct from One line, shows upfront approval hint for person role", () => {
+    const doc = makeSnapshotDoc("2027-01-02T03:10:00.000Z");
+    const html = renderToStaticMarkup(
+      createElement(ShareSheet, {
+        summary: makeSummary(doc),
+        doc,
+        userRole: "person",
+        onShare: async () => ({ state: "waiting" as const, release: 1, message: "Sent" }),
+        onClose: () => {},
+      }),
+    );
+    expect(html).toContain('data-share-name');
+    expect(html).toContain('data-share-about');
+    expect(html).toContain("An admin will review this before it goes live for your company.");
+    expect(html).toContain("Send for approval");
+  });
+
+  test("Finding #25: compact Composer hides keyboard send hint, and AppUiRenderer humanizes status badges", () => {
+    const compactHtml = renderToStaticMarkup(
+      createElement(Composer, {
+        placeholder: "Say what should change…",
+        compact: true,
+        send: async () => {},
+      }),
+    );
+    expect(compactHtml).not.toContain("newline");
+
+    const tableHtml = renderToStaticMarkup(
+      createElement(AppUiRenderer, {
+        spec: {
+          title: "Orders",
+          blocks: [
+            {
+              type: "table",
+              rowIdKey: "order",
+              columns: [
+                { key: "order", label: "Order" },
+                { key: "status", label: "Status", kind: "badge" },
+              ],
+              rows: [
+                { order: "ORD-1", status: "picked_up" },
+                { order: "ORD-2", status: "washing" },
+              ],
+            },
+          ],
+        },
+        onAction: () => {},
+        onParamsChange: () => {},
+      }),
+    );
+    expect(tableHtml).toContain("Picked up");
+    expect(tableHtml).toContain("Washing");
+  });
+
+  test("Finding #4 & hand editing: + Add popover has opaque bg-raised styling and supports nested move, duplicate, delete, undo", async () => {
+    const home = "pg_home0001" as PageId;
+    const h1 = "cmp_h0001" as ComponentId;
+    const h2 = "cmp_h0002" as ComponentId;
+    let currentDoc = canonicalAppDoc({
+      schemaVersion: APP_SCHEMA_VERSION,
+      id: "app_edit0001" as AppId,
+      name: "Hand Edit App",
+      description: "",
+      revision: 0,
+      connections: {},
+      homePageId: home,
+      pages: { [home]: { name: "Home", components: [h1, h2] } },
+      components: {
+        [h1]: { type: "widget", kind: "heading", label: "First", text: "First heading" },
+        [h2]: { type: "widget", kind: "heading", label: "Second", text: "Second heading" },
+      },
+      queries: {},
+    });
+
+    await withDom(async (win) => {
+      const container = win.document.createElement("div") as unknown as HTMLElement;
+      win.document.body.appendChild(container as any);
+      const root = createRoot(container);
+      const fakeApi: any = {
+        edit: async ({ ops }: any) => {
+          const { applyStudioEdit } = await import("@helm/protocol");
+          const applied = applyStudioEdit(currentDoc, { baseRevision: currentDoc.revision, ops });
+          if (!applied.ok) return applied;
+          currentDoc = applied.doc;
+          return { ok: true, summary: makeSummary(currentDoc), doc: currentDoc, version: { id: "ver_2" } };
+        },
+        saveDoc: async ({ doc }: any) => {
+          currentDoc = { ...doc, revision: currentDoc.revision + 1 };
+          return { ok: true, summary: makeSummary(currentDoc), doc: currentDoc, version: { id: "ver_3" } };
+        },
+        page: async () => ({
+          appId: currentDoc.id,
+          pageId: home,
+          docHash: "h",
+          fetchedAt: "2027-01-02T03:10:00.000Z",
+          offline: false,
+          connections: [],
+          warnings: [],
+          sources: {},
+        }),
+      };
+
+      await act(async () => {
+        root.render(
+          createElement(AppEditor, {
+            api: fakeApi,
+            summary: makeSummary(currentDoc),
+            doc: currentDoc,
+            pageId: home,
+            onSelectPage: () => {},
+            onDocUpdated: () => {},
+            onRefreshPage: () => {},
+            onOpenShare: () => {},
+            onOpenHistory: () => {},
+            onDone: () => {},
+            onBack: () => {},
+          }),
+        );
+      });
+
+      // Open + Add popover and verify opaque surface classes
+      const addBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Add part at position 1"]');
+      expect(addBtn).toBeTruthy();
+      await act(async () => {
+        addBtn!.click();
+      });
+      const dialog = container.querySelector<HTMLElement>('[role="dialog"][aria-label="Add a part"]');
+      expect(dialog).toBeTruthy();
+      expect(dialog!.className).toContain("bg-raised");
+      expect(dialog!.className).toContain("border-line-2");
+      expect(dialog!.className).toContain("shadow-pop");
+
+      // Move first heading down
+      const part1 = container.querySelector<HTMLElement>(`[data-app-part="${h1}"]`);
+      const moveDown = part1?.querySelector<HTMLButtonElement>('button[aria-label="Move down"]');
+      await act(async () => {
+        moveDown!.click();
+      });
+      expect(currentDoc.pages[home]!.components).toEqual([h2, h1]);
+
+      // Duplicate heading -> 3 parts
+      const dupBtn = container.querySelector<HTMLElement>(`[data-app-part="${h1}"]`)?.querySelector<HTMLButtonElement>('button[aria-label="Duplicate part"]');
+      await act(async () => {
+        dupBtn!.click();
+      });
+      expect(currentDoc.pages[home]!.components).toHaveLength(3);
+
+      // Undo -> back to 2 parts
+      const undoBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Undo"]');
+      await act(async () => {
+        undoBtn!.click();
+      });
+      expect(currentDoc.pages[home]!.components).toHaveLength(2);
+
+      // Delete a part -> 1 part
+      const delBtn = container.querySelector<HTMLElement>(`[data-app-part="${h1}"]`)?.querySelector<HTMLButtonElement>('button[aria-label="Remove part"]');
+      await act(async () => {
+        delBtn!.click();
+      });
+      expect(currentDoc.pages[home]!.components).toHaveLength(1);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+
+    // AppShell header shows snapshot stamp + Make it live instead of "Updated just now"
+    const snapDoc = makeSnapshotDoc(new Date(2027, 0, 2, 3, 10, 0).toISOString());
+    const shellHtml = renderToStaticMarkup(
+      createElement(AppShell, {
+        api: {} as any,
+        initialSummary: makeSummary(snapDoc),
+        initialDoc: snapDoc,
+        initialVersionId: "ver_01" as any,
+        onBack: () => {},
+        onDeleted: () => {},
+        onChanged: () => {},
+      }),
+    );
+    expect(shellHtml).toContain("From 2 January, 03:10");
+    expect(shellHtml).toContain("Make it live");
+    expect(shellHtml).not.toContain("Updated just now");
+  });
+});

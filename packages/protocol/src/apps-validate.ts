@@ -908,8 +908,8 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
           case "stat":
           case "progress":
             if (bound && !component.valueField) needs("valueField", "Choose a value field.");
-            if (!bound && "text" in component && !component.text.trim()) needs("text", "Enter text or bind a query.");
-            if (!bound && (component.kind === "stat" || component.kind === "progress") && component.value === undefined) needs("value", "Enter a value or bind a query.");
+            if (!bound && component.kind !== "stat" && component.kind !== "progress" && !component.text?.trim()) needs("text", "Enter text or bind a query.");
+            if (!bound && (component.kind === "stat" || component.kind === "progress") && component.value === undefined && !component.text?.trim()) needs("value", "Enter a value or bind a query.");
             break;
         }
         if (studioInputKeys(component).length && !inputsRead.has(componentId)) add("warning", "unused_filters", "No query reads this control.", base, ids);

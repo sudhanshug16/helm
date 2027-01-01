@@ -100,6 +100,8 @@ export interface AppPageViewProps {
   hideHeader?: boolean;
   /** Embed directly inside a parent scroll shell (omits outer scroll `<main>`, duplicate offline/changing banners). */
   embedded?: boolean;
+  /** True when the surrounding AppShell header already shows the page-level snapshot stamp + "Make it live". */
+  shellShowsSnapshotBanner?: boolean;
   /** Optional extra controls placed on the right side of the header (used by A6). */
   headerExtra?: ReactNode;
   /** Optional wrapper around each rendered part (used by A6's Changing mode). */
@@ -145,6 +147,7 @@ export function AppPageView(props: AppPageViewProps) {
     siteNames,
     hideHeader = false,
     embedded = false,
+    shellShowsSnapshotBanner = false,
     headerExtra,
     wrapPart,
     emptyPage,
@@ -843,21 +846,28 @@ export function AppPageView(props: AppPageViewProps) {
   }, [activeConfirm, finalizeActionResult, sendRawAction]);
 
   const handleFlagIssue = useCallback(
-    async (input: { title: string; detail?: string; sourceId?: string; componentId?: ComponentId }) => {
+    async (input: { title: string; detail?: string; sourceId?: string; componentId?: ComponentId }): Promise<false | "sent" | "waiting" | "no_hub"> => {
       if (!api) {
         notify("Sent to the owner.", "ok");
-        return true;
+        return "sent";
       }
       try {
-        await api.flagIssue({
+        const res = await api.flagIssue({
           appId: rootDoc.id,
           title: input.title,
           ...(input.detail ? { detail: input.detail } : {}),
           ...(input.sourceId ? { sourceId: input.sourceId } : {}),
           ...(input.componentId ? { componentId: input.componentId } : {}),
         });
-        notify("Sent to the owner.", "ok");
-        return true;
+        const status = res.hubStatus ?? (res.queuedForHub ? "sent" : "no_hub");
+        if (status === "sent") {
+          notify("Sent to the owner.", "ok");
+        } else if (status === "waiting") {
+          notify("Saved — will send to the owner when your company Hub is back.", "warn");
+        } else {
+          notify("Saved on this computer. Connect to a company Hub to reach the owner.", "info");
+        }
+        return status;
       } catch {
         notify("Couldn’t send that report right now.", "bad");
         return false;
@@ -979,6 +989,7 @@ export function AppPageView(props: AppPageViewProps) {
     offline: isOffline,
     loading,
     isCompanyApp,
+    shellShowsSnapshotBanner,
     origin,
     params: currentEntry.params,
     filters,

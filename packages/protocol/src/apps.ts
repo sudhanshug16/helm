@@ -638,6 +638,8 @@ export const AppCodeComponentSchema = z.strictObject({
   /** Only declared app actions (`doc.actions`) may be called by this code part. */
   actions: z.array(ActionIdSchema).max(STUDIO_LIMITS.maxActions).optional(),
   height: z.number().int().min(80).max(1200).optional(),
+  /** ISO timestamp when kept as a non-live snapshot from chat (shown honestly with "Make it live"). */
+  snapshotAt: z.string().max(64).optional(),
   /** Plain-text fallback shown offline, in search, or if the sandbox throws. */
   fallback: z.string().trim().min(1).max(2000),
 });
@@ -774,6 +776,9 @@ export const StudioWidgetComponentSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     ...widget, kind: z.enum(["progress", "stat"]), query, valueField, tone,
     value: z.number().finite().optional(), max: z.number().positive().optional(), unit: z.string().max(20).optional(),
+    prefix: z.string().max(12).optional(),
+    decimals: z.number().int().min(0).max(6).optional(),
+    text: z.string().max(80).optional(),
   }),
   z.strictObject({
     ...widget, kind: z.enum(["list", "cards", "kanban"]), query, labelField, valueField, categoryField, link,

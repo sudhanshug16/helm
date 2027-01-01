@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { AlertCircle, Check, Eye, Globe, ShieldAlert, Users } from "lucide-react";
-import { staticCheckApp, type AppDoc, type AppSummary } from "@helm/protocol";
+import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, Users } from "lucide-react";
+import { staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { summarizeAppAccess } from "./app-helpers";
 
@@ -9,6 +9,8 @@ export interface ShareSheetProps {
   doc: AppDoc;
   /** Pre-computed plain-English description of what changed since the last shared version. */
   defaultChangeWords?: string;
+  /** Current person's role in the company Hub (used to explain approval upfront for non-editors). */
+  userRole?: HubUserRole | null;
   onShare(input: {
     name: string;
     about: string;
@@ -19,10 +21,12 @@ export interface ShareSheetProps {
   onClose(): void;
 }
 
-export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
+export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
+  const needsApprovalHint = userRole === "person";
+  const initialAbout = summary.about || doc.description || "";
   const [name, setName] = useState(doc.name);
-  const [about, setAbout] = useState(summary.about || doc.description || "");
+  const [about, setAbout] = useState(initialAbout);
   const [audience, setAudience] = useState<"everybody" | "opt_in">("everybody");
   const [changeWords, setChangeWords] = useState(defaultChangeWords || "");
   const [busy, setBusy] = useState(false);
@@ -97,20 +101,28 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
         >
           {/* Name & one-line summary */}
           <div className="flex flex-col gap-3">
-            <label className="flex flex-col gap-1 text-xs font-medium text-fg-2">
+            <label htmlFor="share-app-name" className="flex flex-col gap-1 text-xs font-medium text-fg-2">
               <span>Name</span>
               <input
+                id="share-app-name"
+                name="appName"
+                data-share-name
                 type="text"
                 required
                 maxLength={120}
+                placeholder="e.g. Late Rush Orders"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 className="field h-9 text-sm"
               />
             </label>
-            <label className="flex flex-col gap-1 text-xs font-medium text-fg-2">
+            <label htmlFor="share-app-about" className="flex flex-col gap-1 text-xs font-medium text-fg-2">
               <span>One line about what it does</span>
               <input
+                id="share-app-about"
+                name="appAbout"
+                data-share-about
+                autoFocus={Boolean(doc.name.trim())}
                 type="text"
                 maxLength={500}
                 placeholder="e.g. Today's late orders with one-click driver messages"
@@ -220,6 +232,13 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
             </div>
           )}
 
+          {needsApprovalHint && (
+            <div className="flex items-start gap-2 rounded-xl border border-line bg-field px-3 py-2.5 text-xs text-fg-2" data-share-approval-hint>
+              <Info size={14} className="mt-0.5 shrink-0 text-fg-3" />
+              <span>An admin will review this before it goes live for your company.</span>
+            </div>
+          )}
+
           {error && (
             <p role="alert" className="text-xs text-bad">
               {error}
@@ -236,7 +255,13 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
               disabled={busy || !name.trim() || blockers.length > 0}
             >
               {busy && <Spinner size={12} className="text-primary-ink" />}
-              {isUpdate ? "Share the new version" : "Share"}
+              {needsApprovalHint
+                ? isUpdate
+                  ? "Send update for approval"
+                  : "Send for approval"
+                : isUpdate
+                  ? "Share the new version"
+                  : "Share"}
             </button>
           </div>
         </form>

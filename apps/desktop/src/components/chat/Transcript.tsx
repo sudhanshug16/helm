@@ -1130,7 +1130,7 @@ export function Transcript({
       data-transcript-list
       className={cx(
         "@container mx-auto flex w-full flex-col",
-        compact ? "gap-2.5 px-3 pb-3" : "max-w-[740px] gap-3 px-4 pb-4",
+        compact ? "gap-2.5 px-3 pb-12" : "max-w-[740px] gap-3 px-4 pb-12",
         docked ? "pt-6" : compact ? "pt-3" : "pt-4",
       )}
     >
@@ -1222,7 +1222,7 @@ export function Transcript({
           type="button"
           onClick={jumpToLatest}
           aria-label="Jump to latest message"
-          className="absolute bottom-3 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised/80 pr-3.5 pl-3 text-xs font-medium text-fg-2 shadow-pop backdrop-blur-md transition-colors animate-rise-in hover:text-fg"
+          className="absolute bottom-2 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised pr-3.5 pl-3 text-xs font-medium text-fg shadow-pop transition-colors animate-rise-in hover:bg-hover"
         >
           <ArrowDown size={13} /> Jump to latest
         </button>

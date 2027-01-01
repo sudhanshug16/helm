@@ -9,6 +9,7 @@ import {
   type AppVersionId,
   type HubAppId,
   type HubCatalogueApp,
+  type IssueReport,
   type PageId,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -64,6 +65,7 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
   const api = useMemo(() => apiProp ?? appsApi(callSystem), [apiProp, callSystem]);
   const [apps, setApps] = useState<AppSummary[] | undefined>(initial?.apps);
   const [catalogue, setCatalogue] = useState<HubCatalogueApp[] | undefined>(initial?.catalogue);
+  const [reportedIssues, setReportedIssues] = useState<IssueReport[]>([]);
   const [catalogueLoading, setCatalogueLoading] = useState(false);
   const [catalogueError, setCatalogueError] = useState<string>();
   const [listError, setListError] = useState<string>();
@@ -128,6 +130,24 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
       refreshCatalogue();
     }
   }, [refreshCatalogue]);
+
+  const refreshIssues = useCallback(() => {
+    callSystem("issues.list", { status: ["open"], includeHub: true, limit: 20 })
+      .then(({ items }) => setReportedIssues(items.filter((i) => i.kind === "automation_bug")))
+      .catch(() => { /* offline or not connected */ });
+  }, [callSystem]);
+
+  useEffect(() => {
+    if (!initial?.apps) refreshIssues();
+  }, [initial?.apps, refreshIssues]);
+
+  const handleResolveIssue = useCallback(
+    async (issueId: string) => {
+      await callSystem("issues.updateStatus", { id: issueId, status: "resolved" });
+      setReportedIssues((prev) => prev.filter((i) => i.id !== issueId));
+    },
+    [callSystem],
+  );
 
   const focused = Boolean(open);
   useEffect(() => { focusRef.current?.(focused); }, [focused]);
@@ -304,6 +324,7 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
       <AppsHome
         apps={apps}
         catalogue={catalogue}
+        reportedIssues={reportedIssues}
         catalogueLoading={catalogueLoading}
         catalogueError={catalogueError}
         listError={listError}
@@ -313,6 +334,7 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
         onRetryList={refreshList}
         onRetryCatalogue={refreshCatalogue}
         onCheckUpdates={handleCheckUpdates}
+        onResolveIssue={handleResolveIssue}
         onOpen={(id, opts) => void openApp(id, opts)}
         onBuildFromPrompt={handleBuildFromPrompt}
         onCreateBlank={handleCreateBlank}

@@ -9,6 +9,7 @@ import {
   type ChatUi,
   type ChatUiAction,
   type ChatUiId,
+  type ChatUiSourceRef,
   type PageId,
 } from "@helm/protocol";
 import { createHash } from "node:crypto";
@@ -26,6 +27,44 @@ export const HELM_SHOW_PROMPT_RULE =
   "Use `helm_show` when seeing beats reading: tables, charts, metrics, forms, small interactive HTML views, or a live piece of a Helm app. Keep the words of your answer in the chat message itself, and always supply a clear plain-text or Markdown `fallback` with the key takeaways.";
 
 const UI_BLOB_PREFIX = "att_ui_";
+
+/** Recent successful read-only MCP tool calls keyed by runId or threadId so `helm_show` records provenance. */
+const recentToolProvenance = new Map<string, ChatUiSourceRef[]>();
+const MAX_PROVENANCE_KEYS = 200;
+
+export function recordChatToolProvenance(
+  ctx: { threadId?: string; runId?: string },
+  source: ChatUiSourceRef,
+): void {
+  const keys = [ctx.runId ? `run:${ctx.runId}` : undefined, ctx.threadId ? `thread:${ctx.threadId}` : undefined].filter(
+    (k): k is string => Boolean(k),
+  );
+  for (const key of keys) {
+    const list = recentToolProvenance.get(key) ?? [];
+    const sig = `${source.server}:${source.tool}:${JSON.stringify(source.arguments ?? {})}`;
+    const filtered = list.filter((s) => `${s.server}:${s.tool}:${JSON.stringify(s.arguments ?? {})}` !== sig);
+    filtered.push(source);
+    if (filtered.length > 8) filtered.splice(0, filtered.length - 8);
+    recentToolProvenance.delete(key);
+    recentToolProvenance.set(key, filtered);
+    if (recentToolProvenance.size > MAX_PROVENANCE_KEYS) {
+      const oldest = recentToolProvenance.keys().next().value;
+      if (oldest) recentToolProvenance.delete(oldest);
+    }
+  }
+}
+
+export function readChatToolProvenance(ctx: { threadId?: string; runId?: string }): ChatUiSourceRef[] {
+  if (ctx.runId) {
+    const fromRun = recentToolProvenance.get(`run:${ctx.runId}`);
+    if (fromRun?.length) return fromRun.map((s) => structuredClone(s));
+  }
+  if (ctx.threadId) {
+    const fromThread = recentToolProvenance.get(`thread:${ctx.threadId}`);
+    if (fromThread?.length) return fromThread.map((s) => structuredClone(s));
+  }
+  return [];
+}
 
 /**
  * Store payloads larger than 64 KB in the attachment store keyed by their SHA-256 hash so
@@ -109,6 +148,12 @@ export function registerChatUiTools(tools: ToolRegistry, deps: ChatUiToolDeps): 
       const { title, fallback, kind } = checked.value;
       const warnings = [...checked.value.warnings];
       const payload: ChatUiPayload = { ...checked.value.payload };
+
+      // Attach recent read-only MCP tool provenance from this turn so "Keep as app" stays live.
+      if ((kind === "blocks" || kind === "html") && (!payload.sources || payload.sources.length === 0)) {
+        const prov = readChatToolProvenance({ threadId: ctx.threadId, runId: ctx.runId });
+        if (prov.length > 0) payload.sources = prov;
+      }
 
       // Check declared actions against registered tools / MCP servers so the agent hears if a button would fail.
       for (const action of payload.actions ?? []) {

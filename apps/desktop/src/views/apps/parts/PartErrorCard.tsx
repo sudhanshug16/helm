@@ -254,7 +254,7 @@ export function PartErrorCard({
   title?: string;
   fallbackMessage?: string;
 }) {
-  const [flagged, setFlagged] = useState(false);
+  const [flagState, setFlagState] = useState<false | "sent" | "waiting" | "no_hub">(false);
   const [flagging, setFlagging] = useState(false);
   const [retrying, setRetrying] = useState(false);
 
@@ -277,16 +277,17 @@ export function PartErrorCard({
   };
 
   const handleTellOwner = async () => {
-    if (flagged || flagging) return;
+    if (flagState || flagging) return;
     setFlagging(true);
     try {
-      const ok = await ctx.onFlagIssue({
+      const res = await ctx.onFlagIssue({
         title: `${title ?? "App part"}: ${meta.title}`,
         detail: err.schemaDiff ? `${detail}\n\nWhat changed: ${err.schemaDiff}` : detail,
         sourceId: source.queryId,
         componentId,
       });
-      if (ok) setFlagged(true);
+      if (res === true) setFlagState("sent");
+      else if (res) setFlagState(res);
     } finally {
       setFlagging(false);
     }
@@ -366,11 +367,25 @@ export function PartErrorCard({
           <button
             type="button"
             className="btn btn-ghost h-7 px-2.5 text-xs"
-            disabled={flagging || flagged}
+            disabled={flagging || Boolean(flagState)}
             onClick={() => void handleTellOwner()}
           >
-            {flagged ? <Check size={12} className="text-ok" aria-hidden /> : <Flag size={12} aria-hidden />}
-            {flagged ? "Sent to owner" : "Tell the owner"}
+            {flagState === "sent" ? (
+              <Check size={12} className="text-ok" aria-hidden />
+            ) : flagState === "waiting" ? (
+              <Clock size={12} className="text-warn" aria-hidden />
+            ) : flagState === "no_hub" ? (
+              <Check size={12} className="text-fg-3" aria-hidden />
+            ) : (
+              <Flag size={12} aria-hidden />
+            )}
+            {flagState === "sent"
+              ? "Sent to owner"
+              : flagState === "waiting"
+                ? "Waiting for Hub"
+                : flagState === "no_hub"
+                  ? "Saved locally"
+                  : "Tell the owner"}
           </button>
         )}
       </div>
@@ -395,7 +410,7 @@ export function StaleDataStrip({
   connectionSlot?: string;
   title?: string;
 }) {
-  const [flagged, setFlagged] = useState(false);
+  const [flagState, setFlagState] = useState<false | "sent" | "waiting" | "no_hub">(false);
   const [retrying, setRetrying] = useState(false);
   const err = source.error;
   if (!err) return null;
@@ -464,18 +479,25 @@ export function StaleDataStrip({
           <button
             type="button"
             className="btn btn-ghost h-6 px-2 text-2xs"
-            disabled={flagged}
+            disabled={Boolean(flagState)}
             onClick={async () => {
-              const ok = await ctx.onFlagIssue({
+              const res = await ctx.onFlagIssue({
                 title: `${title ?? "App part"}: refresh failed`,
                 detail: label,
                 sourceId: source.queryId,
                 componentId,
               });
-              if (ok) setFlagged(true);
+              if (res === true) setFlagState("sent");
+              else if (res) setFlagState(res);
             }}
           >
-            {flagged ? "Sent" : "Tell the owner"}
+            {flagState === "sent"
+              ? "Sent to owner"
+              : flagState === "waiting"
+                ? "Waiting for Hub"
+                : flagState === "no_hub"
+                  ? "Saved locally"
+                  : "Tell the owner"}
           </button>
         )}
       </div>
@@ -496,7 +518,7 @@ export function InlineActionErrorBar({
   error: InlineActionError;
   onDismiss: () => void;
 }) {
-  const [flagged, setFlagged] = useState(false);
+  const [flagState, setFlagState] = useState<false | "sent" | "waiting" | "no_hub">(false);
 
   return (
     <div
@@ -572,18 +594,25 @@ export function InlineActionErrorBar({
           <button
             type="button"
             className="btn btn-ghost h-6 px-2 text-2xs"
-            disabled={flagged}
+            disabled={Boolean(flagState)}
             onClick={async () => {
-              const ok = await ctx.onFlagIssue({
+              const res = await ctx.onFlagIssue({
                 title: "Action failed",
                 detail: error.message,
                 ...(error.componentId ? { componentId: error.componentId } : {}),
                 ...(error.sourceId ? { sourceId: error.sourceId } : {}),
               });
-              if (ok) setFlagged(true);
+              if (res === true) setFlagState("sent");
+              else if (res) setFlagState(res);
             }}
           >
-            {flagged ? "Sent to owner" : "Tell the owner"}
+            {flagState === "sent"
+              ? "Sent to owner"
+              : flagState === "waiting"
+                ? "Waiting for Hub"
+                : flagState === "no_hub"
+                  ? "Saved locally"
+                  : "Tell the owner"}
           </button>
         )}
         <button type="button" className="icon-btn size-5" aria-label="Dismiss error" onClick={onDismiss}>

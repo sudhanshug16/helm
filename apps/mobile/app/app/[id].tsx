@@ -516,7 +516,17 @@ export default function AppInUseScreen() {
         void pod
           .appsApi()
           .flagIssue({ appId, title, detail, sourceId, componentId })
-          .then(() => setFeedback({ text: "Sent to the app's owner." }))
+          .then((res) => {
+            const st = res.hubStatus ?? (res.queuedForHub ? "sent" : "no_hub");
+            setFeedback({
+              text:
+                st === "sent"
+                  ? "Sent to the app's owner."
+                  : st === "waiting"
+                    ? "Saved — will send to the owner when your company Hub is back."
+                    : "Saved on this computer. Connect to a company Hub to reach the owner.",
+            });
+          })
           .catch((cause: unknown) => setFeedback({ text: errorText(cause), error: true }));
       },
       bindSlot: async (slot, connectionId) => {

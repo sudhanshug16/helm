@@ -511,6 +511,16 @@ export class AppsRepository {
     return this.require(appId);
   }
 
+  /** Update an app's upstream origin without creating a history entry or news banner (used for no-op syncs). */
+  setOrigin(appId: AppId, origin: AppOrigin | null): AppRecord {
+    this.require(appId);
+    this.ctx.oplog.commit("apps", appId, "patch", {
+      origin_json: origin ? JSON.stringify(origin) : null,
+      updated_at: nowOf(this.ctx),
+    });
+    return this.require(appId);
+  }
+
   /** Undo the most recent change by committing its parent snapshot as a new forward version. */
   undo(appId: AppId): { app: AppRecord; version: AppVersionRecord; doc: AppDoc } {
     const app = this.require(appId);

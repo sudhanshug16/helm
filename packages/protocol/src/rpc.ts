@@ -803,10 +803,11 @@ export const DaemonSystemMethods = {
       status: z.array(IssueStatusSchema).optional(),
       kind: IssueKindSchema.optional(),
       automationId: z.string().optional(),
+      includeHub: z.boolean().optional(),
       limit: z.number().int().min(1).max(500).default(100),
     }).default({ limit: 100 }),
     z.object({ items: z.array(IssueReportSchema) }),
-    "List issue reports filed from this pod, newest first.",
+    "List issue reports filed from this pod (and optionally open reports from Helm Hub), newest first.",
   ),
   "issues.create": method(
     IssueReportInputSchema,
@@ -993,7 +994,7 @@ export const DaemonSystemMethods = {
   ),
   "apps.flagIssue": method(
     z.object({ appId: AppIdSchema, title: z.string().trim().min(1).max(200), detail: z.string().max(4000).optional(), sourceId: z.string().optional(), componentId: ComponentIdSchema.optional() }),
-    z.object({ issueId: z.string(), queuedForHub: z.boolean() }),
+    z.object({ issueId: z.string(), queuedForHub: z.boolean(), hubStatus: z.enum(["sent", "waiting", "no_hub"]).optional() }),
     "Report a broken source or page problem ('Tell the owner' / issue report).",
   ),
   "apps.catalogue": method(

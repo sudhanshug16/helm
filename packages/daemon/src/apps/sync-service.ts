@@ -10,6 +10,7 @@ import {
   isContainerComponent,
   merge,
   pageAllComponentIds,
+  semanticHashAppDoc,
   sha256Hex,
   staticCheckApp,
   words as deterministicChangeWords,
@@ -814,10 +815,15 @@ export class AppSyncService {
       baseHash: hashAppDoc(theirsDoc),
     };
 
-    const docChanged = hashAppDoc(mineDoc) !== hashAppDoc(parsedFinal.data);
+    const docChanged = semanticHashAppDoc(mineDoc) !== semanticHashAppDoc(parsedFinal.data);
+    const conflictsChanged = canonicalJson(app.conflicts) !== canonicalJson(candidateConflicts);
     const originChanged = !app.origin || app.origin.release !== newOrigin.release || app.origin.baseHash !== newOrigin.baseHash;
-    if (!docChanged && !originChanged && candidateConflicts.length === 0 && recallNotes.length === 0) {
-      return { updated: false, hasConflicts: false };
+    if (!docChanged && !conflictsChanged && recallNotes.length === 0) {
+      if (originChanged) {
+        deps.core.apps.putBaseSnapshot(app.id, newOrigin, theirsDoc, release.words);
+        deps.core.apps.setOrigin(app.id, newOrigin);
+      }
+      return { updated: false, hasConflicts: candidateConflicts.length > 0 };
     }
 
     const narrated = await narrateUpdate({
@@ -991,10 +997,11 @@ export class AppSyncService {
     const rel = await loadRelease();
 
     const allRecalls = this.rememberRecalls(hubAppId, rel.recalls);
-    const alreadyAtRelease =
+    const sameRelease =
       current.origin?.hubAppId === hubAppId &&
-      current.origin.release === rel.number &&
-      current.origin.baseHash === rel.hash &&
+      current.origin.release === rel.number;
+    const alreadyAtRelease =
+      sameRelease &&
       spec.locked.length === 0 &&
       allRecalls.length === 0;
 
@@ -1010,12 +1017,7 @@ export class AppSyncService {
       return { updated: false, conflict: current.conflicts.length > 0 };
     }
 
-    if (
-      current.origin?.hubAppId === hubAppId &&
-      current.origin.release === rel.number &&
-      current.origin.baseHash === rel.hash &&
-      spec.locked.length === 0
-    ) {
+    if (sameRelease && spec.locked.length === 0) {
       const enforced = this.enforceActiveRecallsOnApp(current, hubAppId, allRecalls, rel.number);
       const after = deps.core.apps.get(current.id);
       deps.core.setupItems.upsert({

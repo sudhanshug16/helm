@@ -292,6 +292,7 @@ export type IssueReportInput = z.infer<typeof IssueReportInputSchema>;
 export const IssueReportSchema = IssueReportInputSchema.extend({
   id: z.string().min(1),
   userId: z.string().optional(),
+  userName: z.string().optional(),
   deviceId: z.string().optional(),
   status: IssueStatusSchema,
   syncedToHub: z.boolean(),

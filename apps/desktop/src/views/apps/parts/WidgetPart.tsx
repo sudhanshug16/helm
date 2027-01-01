@@ -403,6 +403,20 @@ function MetricWidget({
     const compact = ctx.containerWidth > 0 && ctx.containerWidth < 560;
     // Tile colours only when they carry semantic status meaning (warning, danger, success).
     const meaningfulTone = tone === "warning" || tone === "danger" || tone === "success" ? tone : "neutral";
+    const formattedNum =
+      num !== undefined
+        ? c.decimals !== undefined
+          ? num.toLocaleString(undefined, { minimumFractionDigits: c.decimals, maximumFractionDigits: c.decimals })
+          : compactStat(num)
+        : undefined;
+    const displayValue =
+      formattedNum !== undefined
+        ? `${c.prefix ?? ""}${formattedNum}`
+        : raw !== undefined && raw !== null && raw !== ""
+          ? `${c.prefix ?? ""}${String(raw)}`
+          : c.text
+            ? c.text
+            : "—";
     return (
       <div
         role="group"
@@ -428,7 +442,7 @@ function MetricWidget({
             meaningfulTone === "neutral" ? "text-fg" : TONE_TEXT[meaningfulTone],
           )}
         >
-          {num !== undefined ? compactStat(num) : raw !== undefined && raw !== null ? String(raw) : "—"}
+          {displayValue}
           {c.unit && <span className="ml-0.5 text-[0.55em] font-medium text-fg-3">{c.unit}</span>}
         </span>
       </div>
