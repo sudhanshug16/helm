@@ -6,7 +6,9 @@ import {
   DictationPolishProvider,
   DictationProvider,
   enforceLocks,
+  formatSetupCommand,
   merge,
+  setupCommandsFromItems,
   sha256Hex,
   staticCheckApp,
   ulid,
@@ -148,6 +150,7 @@ export interface CompanySetupDeps {
   };
   automations?: {
     has(id: string): boolean;
+    get?(id: string): { manifest: { id: string; name?: string; description?: string; kind?: string; entryFile?: string }; code: string } | undefined;
   };
   runtime?: () => TextCompletionRunner | undefined;
   which?: (command: string) => string | null | undefined;
@@ -700,14 +703,37 @@ export class CompanySetupEngine {
         ...(spec.role ? { role: spec.role } : {}),
       };
 
-      // Check stdio command consent BEFORE registering/updating a stdio connection.
+      // Check local command & script consent BEFORE registering/updating a stdio connection or script automation.
       if (spec.kind === "connection" && isObj(spec.data) && spec.data.transport === "stdio") {
-        const cmd = typeof spec.data.command === "string" ? spec.data.command.trim() : "";
-        if (cmd && !agreedSet.has(cmd)) {
-          const existingLocal = this.readLocalItem("connection", spec.itemId, pod);
-          const alreadySameCmd = isObj(existingLocal) && existingLocal.command === cmd;
-          if (!alreadySameCmd) {
-            needsAgreement.push(`${label} (${cmd})`);
+        const rawCmd = typeof spec.data.command === "string" ? spec.data.command.trim() : "";
+        const rawArgs = Array.isArray(spec.data.args) ? spec.data.args : [];
+        if (rawCmd) {
+          const formatted = formatSetupCommand(label, rawCmd, rawArgs);
+          if (!agreedSet.has(formatted.command)) {
+            const existingLocal = this.readLocalItem("connection", spec.itemId, pod);
+            const existingFormatted =
+              isObj(existingLocal) && typeof existingLocal.command === "string" && existingLocal.command.trim()
+                ? formatSetupCommand(
+                    label,
+                    existingLocal.command,
+                    Array.isArray(existingLocal.args) ? existingLocal.args : [],
+                  ).command
+                : null;
+            if (existingFormatted !== formatted.command) {
+              needsAgreement.push(`${formatted.name} (${formatted.command})`);
+              continue;
+            }
+          }
+        }
+      }
+      if (spec.kind === "automation" && isObj(spec.data)) {
+        const scriptCmds = setupCommandsFromItems([{ kind: "automation", id: spec.itemId, label, data: spec.data }]);
+        const scriptCmd = scriptCmds[0];
+        if (scriptCmd && !agreedSet.has(scriptCmd.command)) {
+          const existingLocal = this.readLocalItem("automation", spec.itemId, pod);
+          const alreadySame = existingLocal !== undefined && eq(existingLocal, this.normalizeSpecData("automation", spec.itemId, spec.data));
+          if (!alreadySame) {
+            needsAgreement.push(`${scriptCmd.name} (${scriptCmd.command})`);
             continue;
           }
         }
@@ -1443,6 +1469,27 @@ export class CompanySetupEngine {
         const habit = core.habits.get(itemId);
         if (!habit) throw new HelmError("not_found", `Habit ${itemId} was not found.`);
         return { itemId: habit.id, label: habit.contextSummary.slice(0, 60), data: { text: habit.contextSummary }, localId: habit.id };
+      }
+      case "automation": {
+        const source = this.deps.automations?.get?.(itemId);
+        if (source) {
+          return {
+            itemId: source.manifest.id,
+            label: source.manifest.name || source.manifest.id,
+            data: {
+              id: source.manifest.id,
+              name: source.manifest.name || source.manifest.id,
+              description: source.manifest.description ?? "",
+              kind: source.manifest.kind ?? "headless",
+              entryFile: source.manifest.entryFile ?? "index.ts",
+              code: source.code,
+            },
+            localId: source.manifest.id,
+          };
+        }
+        const rec = core.setupItems.get(kind, itemId);
+        if (!rec) throw new HelmError("not_found", `Automation ${itemId} was not found.`);
+        return { itemId, label: inferItemLabel(kind, itemId, rec.base), data: rec.base };
       }
       default: {
         const rec = core.setupItems.get(kind, itemId);

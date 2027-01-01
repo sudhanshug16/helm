@@ -1,4 +1,4 @@
-import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, type HubInvite, type HubPerson, type HubTemplateCommand } from "@helm/protocol";
+import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, setupCommandsFromItems, type HubInvite, type HubPerson, type HubTemplateCommand } from "@helm/protocol";
 import { Hono } from "hono";
 import { acceptInvite, openInvite } from "../accounts";
 import type { HubEnv } from "../auth";
@@ -8,22 +8,9 @@ import { JOIN_PAGE_CSP, renderJoinPage } from "../join-page";
 import { getCurrentSetupDoc } from "../setup-git";
 import { publicKey } from "./admin";
 
-/** Extract local stdio commands from the current Company Setup so invites show what will run on a new computer. */
+/** Extract local stdio commands and scripts from the current Company Setup so invites show what will run on a new computer. */
 function setupCommands(ctx: HubContext): HubTemplateCommand[] {
-  const state = getCurrentSetupDoc(ctx);
-  const out: HubTemplateCommand[] = [];
-  for (const item of state.doc.items) {
-    if (item.kind !== "connection") continue;
-    const data = item.data as { transport?: unknown; command?: unknown; args?: unknown };
-    if (data.transport === "stdio" && typeof data.command === "string" && data.command.trim()) {
-      const args = Array.isArray(data.args) ? data.args.map((a) => String(a)) : [];
-      out.push({
-        name: item.label,
-        command: [data.command.trim(), ...args].join(" "),
-      });
-    }
-  }
-  return out;
+  return setupCommandsFromItems(getCurrentSetupDoc(ctx).doc.items);
 }
 
 /** What an invite link opens, before anybody is signed in, and who has joined. The links are made in `accounts.ts`. */
