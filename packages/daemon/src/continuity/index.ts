@@ -211,7 +211,7 @@ export class RunContinuity {
     this.link = new HubLink({
       podId: deps.core.podId, hub: deps.runHub, silentMs: deps.timing.silentMs, beatMs: deps.timing.beatMs, logger: deps.logger,
       clock: this.clock, wall: () => clock.now(), memory: deps.store,
-      leaves: () => void deps.core.settings.set(RUN_HUB_LEFT_PREFIX + deps.core.podId, new Date(clock.now()).toISOString()),
+      leaves: () => { if (!this.stopped) deps.core.settings.set(RUN_HUB_LEFT_PREFIX + deps.core.podId, new Date(clock.now()).toISOString()); },
       moving: () => this.claimed.length > 0 || this.lost.size > 0,
       body: () => this.beatBody(), heard: (answer, sentAt) => this.onAnswer(answer, sentAt),
     });
@@ -385,8 +385,9 @@ export class RunContinuity {
 
   /** The row has not changed hands since `run` was read. */
   private hasStill(run: AgentRun): boolean {
+    if (this.stopped) return false;
     const now = this.deps.core.runs.get(run.id);
-    return !this.stopped && now?.epoch === run.epoch && now.podId === run.podId && !isTerminalRunStatus(now.status);
+    return now?.epoch === run.epoch && now.podId === run.podId && !isTerminalRunStatus(now.status);
   }
 
   private startNow(run: AgentRun, epoch = run.epoch + 1): void {
@@ -850,7 +851,7 @@ export class RunContinuity {
   /** A timer that comes much too late: nothing ran here meanwhile. */
   private noticeSleep(): void {
     const late = this.now - this.lastTick - this.tickMs;
-    if (!this.timer || late <= this.deps.timing.gapMs) return;
+    if (this.stopped || !this.timer || late <= this.deps.timing.gapMs) return;
     this.lastTick = this.now;
     // Awake for a moment while it sleeps (macOS does that) is no reason to go on; a minute without a word is.
     if (this.asleep) {
@@ -1147,6 +1148,7 @@ export class RunContinuity {
   /* -------------------------------- takeover -------------------------------- */
 
   private async takeOver(): Promise<void> {
+    if (this.stopped) return;
     // An answer that was under way while the computer slept comes before the late timer: everybody looks gone then.
     this.noticeSleep();
     if (this.stopped || this.asleep || !this.timer) return;
