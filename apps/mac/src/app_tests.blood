@@ -53,11 +53,7 @@ test "long text is cut at a letter" {
 test "the menu, from top to bottom" {
     let app = some_app()
     let labels = helm.tray.lines(app, 0).map { i => i.label.clone() }
-    if std.os.target() is .Windows {
-        assert labels == ["Helm is starting…", "", "Screen recording isn’t on Windows yet", "Open Ardia", "Set Up…", "Open at Login", "", "Quit Helm"]
-    } else {
-        assert labels == ["Helm is starting…", "", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "", "Quit Helm"]
-    }
+    assert labels == ["Helm is starting…", "", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "", "Quit Helm"]
     app.engine.facts = helm.engine.Facts { phase: .Ready }
     assert helm.tray.status(app) == "Helm isn't set up yet"
     app.link.browser = true

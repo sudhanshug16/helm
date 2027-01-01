@@ -22,11 +22,16 @@
 #define WM_APP_NOTICE_SHOW  (WM_APP + 4)
 #define WM_APP_NOTICE_CLICK (WM_APP + 5)
 #define WM_APP_UI_DISPATCH  (WM_APP + 6)
+#define WM_APP_HOTKEY_REQ   (WM_APP + 7)
 
 // WM_COPYDATA payload tags for second-instance handover & test click routing.
 #define HELM_COPYDATA_LINK         0x484C4E4Bu // "HLNK"
 #define HELM_COPYDATA_REOPEN       0x4852454Fu // "HREO"
 #define HELM_COPYDATA_NOTICE_CLICK 0x484E5443u // "HNTC"
+#define HELM_COPYDATA_SAY          0x48534159u // "HSAY" (non-released test builds only)
+
+// Posts raw packed message bytes to the Blood core queue (App.c).
+void helm_post(const uint8_t *message, size_t length);
 
 // Posts a NUL-delimited message (to\0kind\0data) to the Blood core queue.
 void HelmWinPost(const char *to, const char *kind, const char *data);
@@ -83,5 +88,10 @@ LRESULT HelmWinPowerOnBroadcast(WPARAM wParam, LPARAM lParam);
 
 // Links, Ardia launch, and second-instance handover (Links.c).
 bool HelmWinLinksHandleCopyData(const COPYDATASTRUCT *cds);
+
+// Global hotkeys (Hotkeys.c) & mic enumeration (Dictation.c).
+void    HelmWinHotkeysHandleReq(LPARAM lParam);
+void    HelmWinHotkeysOnWmHotkey(WPARAM wParam);
+int64_t HelmWinEnumMics(char *out, size_t cap, bool clips_format);
 
 #endif

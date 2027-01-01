@@ -314,7 +314,6 @@ priv fn want_key(mut app: helm.App) needs { helm.Quick } {
 }
 
 pub fn menu(app: helm.App) -> Vec<helm.Item> {
-    if std.os.target() is .Windows { return [] }
     let k = helm.hotkeys.state_of(app, "dictation")
     let why = problem(k.shortcut, k.state)
     if why.is_empty() { [] } else { [helm.Item.press("dictation", "fix", why)] }

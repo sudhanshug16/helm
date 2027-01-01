@@ -235,7 +235,7 @@ priv fn settle(mut app: helm.App) needs { helm.Quick } {
         let id = app.hotkeys.count
         let said = Native.on(id, c.code, c.mods)
         if said == 0 { app.hotkeys.all[i].id = id; set(mut app, i, .On, "", "") }
-        else if said == -2 { set(mut app, i, .Unusable, "unsupported", if std.os.target() is .Windows { "Global shortcuts are not available on Windows yet." } else { "Global shortcuts need the desktop portal (xdg-desktop-portal), Hyprland, or X11." }) }
+        else if said == -2 { set(mut app, i, .Unusable, "unsupported", if std.os.target() is .Windows { "This shortcut isn't supported on Windows." } else { "Global shortcuts need the desktop portal (xdg-desktop-portal), Hyprland, or X11." }) }
         else { set(mut app, i, .Failed, "taken", "${label(shortcut)} is already claimed by another app.") }
     }
 }
@@ -280,7 +280,7 @@ priv fn listen(mut app: helm.App, i: u64, code: u32) needs { helm.Quick } {
     match Native.listen(code) {
         0 => { app.hotkeys.since = app.now; set(mut app, i, .On, "", "") }
         1 => { set(mut app, i, .Permission, "permission_denied", DENIED); app.after(PERMISSION_MS, "hotkeys", "again", "") }
-        3 => { set(mut app, i, .Unusable, "unsupported", if std.os.target() is .Windows { "Global shortcuts are not available on Windows yet." } else { "Lone modifier keys are not supported on Linux Wayland. Pick a key combination." }) }
+        3 => { set(mut app, i, .Unusable, "unsupported", if std.os.target() is .Windows { "Fn isn't exposed to apps on Windows. Pick another key." } else { "Lone modifier keys are not supported on Linux Wayland. Pick a key combination." }) }
         _ => { set(mut app, i, .Restart, "restart_needed", "macOS lets Helm hear this key only after Helm was opened again."); let _ = later(mut app) }
     }
 }

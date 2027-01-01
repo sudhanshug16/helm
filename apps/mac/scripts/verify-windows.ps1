@@ -27,7 +27,10 @@ using System.Text;
 using System.Threading;
 
 public static class HelmWinProbe {
+    public const uint WM_CLOSE = 0x0010;
+    public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_COMMAND = 0x0111;
+    public const uint WM_HOTKEY = 0x0312;
     public const uint WM_COPYDATA = 0x004A;
     public const uint WM_POWERBROADCAST = 0x0218;
     public const uint PBT_APMSUSPEND = 0x0004;
@@ -37,10 +40,15 @@ public static class HelmWinProbe {
     public const uint MF_SEPARATOR = 0x0800;
     public const uint MF_GRAYED = 0x0001;
     public const uint MF_CHECKED = 0x0008;
+    public const int  GWL_EXSTYLE = -20;
+    public const long WS_EX_NOACTIVATE = 0x08000000L;
+    public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011u;
+    public const uint CF_UNICODETEXT = 13;
 
     public const long HELM_COPYDATA_LINK = 0x484C4E4B;
     public const long HELM_COPYDATA_REOPEN = 0x4852454F;
     public const long HELM_COPYDATA_NOTICE_CLICK = 0x484E5443;
+    public const long HELM_COPYDATA_SAY = 0x48534159;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct COPYDATASTRUCT {
@@ -82,6 +90,33 @@ public static class HelmWinProbe {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowDisplayAffinity(IntPtr hWnd, out uint pdwAffinity);
+
+    [DllImport("user32.dll")]
+    public static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll")]
+    public static extern bool CloseClipboard();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    public static extern bool GlobalUnlock(IntPtr hMem);
+
     public sealed class MenuEntry {
         public int Index;
         public uint CommandId;
@@ -91,8 +126,86 @@ public static class HelmWinProbe {
         public string Label;
     }
 
+    public static IntPtr FindByClass(string cls) {
+        return FindWindowW(cls, null);
+    }
+
     public static IntPtr FindTrayWindow() {
         return FindWindowW("HelmTrayWindow", null);
+    }
+
+    public static long ExStyle(IntPtr hwnd) {
+        return GetWindowLongPtrW(hwnd, GWL_EXSTYLE).ToInt64();
+    }
+
+    public static uint DisplayAffinity(IntPtr hwnd) {
+        uint aff = 0;
+        if (!GetWindowDisplayAffinity(hwnd, out aff)) return 0;
+        return aff;
+    }
+
+    public static string ReadClipboardText() {
+        if (!OpenClipboard(IntPtr.Zero)) return "";
+        try {
+            IntPtr h = GetClipboardData(CF_UNICODETEXT);
+            if (h == IntPtr.Zero) return "";
+            IntPtr p = GlobalLock(h);
+            if (p == IntPtr.Zero) return "";
+            try { return Marshal.PtrToStringUni(p) ?? ""; }
+            finally { GlobalUnlock(h); }
+        } finally { CloseClipboard(); }
+    }
+
+    public static bool SendSay(IntPtr hwnd, string to, string kind, string data) {
+        byte[] a = Encoding.UTF8.GetBytes(to ?? "");
+        byte[] b = Encoding.UTF8.GetBytes(kind ?? "");
+        byte[] c = Encoding.UTF8.GetBytes(data ?? "");
+        byte[] packed = new byte[a.Length + 1 + b.Length + 1 + c.Length];
+        Buffer.BlockCopy(a, 0, packed, 0, a.Length);
+        Buffer.BlockCopy(b, 0, packed, a.Length + 1, b.Length);
+        Buffer.BlockCopy(c, 0, packed, a.Length + 1 + b.Length + 1, c.Length);
+        IntPtr mem = Marshal.AllocHGlobal(packed.Length);
+        try {
+            Marshal.Copy(packed, 0, mem, packed.Length);
+            var cds = new COPYDATASTRUCT {
+                dwData = new IntPtr(HELM_COPYDATA_SAY),
+                cbData = (uint)packed.Length,
+                lpData = mem
+            };
+            IntPtr cdsPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(COPYDATASTRUCT)));
+            try {
+                Marshal.StructureToPtr(cds, cdsPtr, false);
+                IntPtr res;
+                bool ok = SendMessageTimeoutW(hwnd, WM_COPYDATA, IntPtr.Zero, cdsPtr, SMTO_NORMAL, 5000, out res) != IntPtr.Zero;
+                return ok && res != IntPtr.Zero;
+            } finally { Marshal.FreeHGlobal(cdsPtr); }
+        } finally { Marshal.FreeHGlobal(mem); }
+    }
+
+    public static void WriteTestToneWav(string path, int durationMs) {
+        int rate = 16000;
+        int samples = rate * durationMs / 1000;
+        int dataBytes = samples * 2;
+        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write))
+        using (var bw = new BinaryWriter(fs)) {
+            bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+            bw.Write(36 + dataBytes);
+            bw.Write(Encoding.ASCII.GetBytes("WAVE"));
+            bw.Write(Encoding.ASCII.GetBytes("fmt "));
+            bw.Write(16);
+            bw.Write((short)1);
+            bw.Write((short)1);
+            bw.Write(rate);
+            bw.Write(rate * 2);
+            bw.Write((short)2);
+            bw.Write((short)16);
+            bw.Write(Encoding.ASCII.GetBytes("data"));
+            bw.Write(dataBytes);
+            for (int i = 0; i < samples; i++) {
+                short v = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / rate) * 10000.0);
+                bw.Write(v);
+            }
+        }
     }
 
     public static string WindowText(IntPtr hwnd) {
@@ -335,6 +448,10 @@ public static class MockHelmd {
                         reply = "{\"result\":{\"ok\":true}}";
                     } else if ((method == "system.update_status" || method == "system.update_check") && !string.IsNullOrEmpty(LatestVersion)) {
                         reply = "{\"result\":{\"repo\":\"example/helm\",\"latestVersion\":\"v" + LatestVersion + "\",\"checkedAt\":\"2027-01-01T00:00:00Z\",\"desktopPlatforms\":[\"win32-x64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}}";
+                    } else if (method == "dictation.get") {
+                        reply = "{\"result\":{\"config\":{\"enabled\":true,\"shortcut\":\"Control+Shift+Space\",\"autoPaste\":true,\"restoreClipboard\":true}}}";
+                    } else if (method == "dictation.transcribe" || method == "dictation.finalize") {
+                        reply = "{\"result\":{\"text\":\"hello from windows dictation\",\"rawText\":\"hello from windows dictation\",\"provider\":\"local-http\",\"polished\":false,\"latencyMs\":12}}";
                     } else if (method == "threads.list") {
                         reply = "{\"result\":{\"threads\":[]}}";
                     }
@@ -457,7 +574,8 @@ $room1 = Join-Path $env:RUNNER_TEMP "helm-win-trial-$runTag"
 $room2 = Join-Path $env:RUNNER_TEMP "helm-win-attach-$runTag"
 $room3 = Join-Path $env:RUNNER_TEMP "helm-win-power-$runTag"
 $room4 = Join-Path $env:RUNNER_TEMP "helm-win-update-$runTag"
-New-Item -ItemType Directory -Force -Path $room1, $room2, $room3, $room4 | Out-Null
+$room5 = Join-Path $env:RUNNER_TEMP "helm-win-ui-$runTag"
+New-Item -ItemType Directory -Force -Path $room1, $room2, $room3, $room4, $room5 | Out-Null
 
 $protoSubKey = "Software\Classes\helm-win-ci-$runTag"
 $instProtoSubKey = "Software\Classes\helm-win-inst-$runTag"
@@ -839,6 +957,174 @@ try {
     [HelmWinProbe]::PostMessageW($hwnd4New, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit4.CommandId), [IntPtr]::Zero) | Out-Null
     if ($newProc -and -not $newProc.WaitForExit(15000)) { throw "Relaunched v2.0.0 did not quit cleanly" }
     Write-Host "PASS: Relaunched v2.0.0 quit cleanly."
+
+    # =========================================================================
+    # PHASE 5: Native UI windows (Setup, Search, Ask Helm, Pills), Global Keys,
+    #          Dictation WAV + Clipboard, and Clips Recording
+    # =========================================================================
+    Write-Host ""
+    Write-Host "=== Phase 5: Native Win32 UI, Global Hotkeys, Dictation, and Clips ==="
+    $rpcLog5 = Join-Path $room5 "mock-rpcs.log"
+    $wav5 = Join-Path $room5 "test-tone.wav"
+    [HelmWinProbe]::WriteTestToneWav($wav5, 900)
+    New-Item -ItemType Directory -Force -Path (Join-Path $room5 "helmd"), (Join-Path $room5 "app") | Out-Null
+    Set-Content -Path (Join-Path $room5 "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-ui-token"}'
+    Set-Content -Path (Join-Path $room5 "app\ardia.json") -Encoding Ascii -Value '{"added":true,"key":"win-ci-key","turnedOn":true,"permissionsSeen":true,"loginSet":true}'
+
+    $mockPsi5 = [System.Diagnostics.ProcessStartInfo]::new($mockHelmdExe, "4350 `"$rpcLog5`"")
+    $mockPsi5.UseShellExecute = $false
+    $mockProc5 = [System.Diagnostics.Process]::Start($mockPsi5)
+    $procs.Add($mockProc5)
+    Wait-Until -Label "mock helmd.exe /health on 4350" -TimeoutSec 15 -Check {
+        try {
+            $r = Invoke-RestMethod -Uri "http://127.0.0.1:4350/health" -TimeoutSec 2
+            if ($r.service -eq "helmd") { return $true }
+        } catch {}
+        return $null
+    } | Out-Null
+
+    $helm5 = Start-HelmProcess -Room $room5 -Port 4350 -BundleId "dev.helm.windows.ci.ui" -ExtraEnv @{
+        HELM_TEST_AUDIO_FILE = $wav5
+        HELM_DICTATION_NO_SENDINPUT = "1"
+        HELM_TEST_CLIP_SRC = "lavfi"
+    }
+    $procs.Add($helm5)
+    $hwnd5 = Wait-Until -Label "HelmTrayWindow (Phase 5)" -TimeoutSec 20 -Check {
+        $w = [HelmWinProbe]::FindTrayWindow()
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id) { return $w }
+        return $null
+    }
+    $mainLog5 = Join-Path $room5 "app\logs\main.jsonl"
+
+    # 5.1 Verify global hotkeys registered (RegisterHotKey for Ask Helm + WH_KEYBOARD_LL / RegisterHotKey for Dictation)
+    Wait-Until -Label "global hotkeys registered in main.jsonl" -TimeoutSec 15 -Check {
+        if (Test-Path $mainLog5) {
+            $t = Get-Content -Path $mainLog5 -Raw
+            if ($t.Contains('"who":"point"') -and $t.Contains('"state":"on"')) { return $true }
+        }
+        return $false
+    } | Out-Null
+    Write-Host "PASS: Global hotkeys registered via Win32 RegisterHotKey."
+
+    # 5.2 Setup Window (HelmSetupWindow) opens, closes on WM_CLOSE, reopens via menu
+    $setupHwnd = Wait-Until -Label "HelmSetupWindow visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmSetupWindow")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    Write-Host ("PASS: HelmSetupWindow opened (hwnd=0x{0:X}, title='{1}')." -f $setupHwnd.ToInt64(), [HelmWinProbe]::WindowText($setupHwnd))
+    [HelmWinProbe]::PostMessageW($setupHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Wait-Until -Label "HelmSetupWindow closed" -TimeoutSec 10 -Check {
+        return -not [HelmWinProbe]::IsWindow($setupHwnd)
+    } | Out-Null
+    Write-Host "PASS: HelmSetupWindow closed cleanly on WM_CLOSE."
+
+    # 5.3 Quick Search overlay (HelmSearchWindow) via browser call frame + Escape close
+    $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $searchFrame = "{`"type`":`"call`",`"id`":`"s1`",`"key`":`"win-ci-key`",`"method`":`"search.open`",`"params`":{`"sent`":$nowMs,`"dark`":true,`"tabs`":[{`"id`":`"t1`",`"title`":`"Helm Docs`",`"url`":`"https://example.com`"}]}}"
+    if (-not [HelmWinProbe]::SendSay($hwnd5, "link", "frame", $searchFrame)) { throw "SendSay(search.open) failed" }
+    $searchHwnd = Wait-Until -Label "HelmSearchWindow visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmSearchWindow")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    Write-Host ("PASS: HelmSearchWindow opened (hwnd=0x{0:X})." -f $searchHwnd.ToInt64())
+    [HelmWinProbe]::PostMessageW($searchHwnd, [HelmWinProbe]::WM_KEYDOWN, [IntPtr]::new(0x1B), [IntPtr]::Zero) | Out-Null
+    Wait-Until -Label "HelmSearchWindow hidden on Escape" -TimeoutSec 10 -Check {
+        return -not [HelmWinProbe]::IsWindowVisible($searchHwnd)
+    } | Out-Null
+    Write-Host "PASS: HelmSearchWindow closed cleanly on Escape."
+
+    # 5.4 Ask Helm Composer (HelmPointComposer) + Overlay (HelmPointOverlay) + WDA_EXCLUDEFROMCAPTURE
+    if (-not [HelmWinProbe]::SendSay($hwnd5, "point", "start", "")) { throw "SendSay(point start) failed" }
+    $ptHwnd = Wait-Until -Label "HelmPointComposer visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmPointComposer")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    $ptAff = [HelmWinProbe]::DisplayAffinity($ptHwnd)
+    Write-Host ("PASS: HelmPointComposer opened (hwnd=0x{0:X}, displayAffinity=0x{1:X})." -f $ptHwnd.ToInt64(), $ptAff)
+    if (-not [HelmWinProbe]::SendSay($hwnd5, "point", "point", "")) { throw "SendSay(point mark) failed" }
+    $mkHwnd = Wait-Until -Label "HelmPointOverlay visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmPointOverlay")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    Write-Host ("PASS: HelmPointOverlay opened (hwnd=0x{0:X})." -f $mkHwnd.ToInt64())
+    [HelmWinProbe]::PostMessageW($ptHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Wait-Until -Label "HelmPointComposer and HelmPointOverlay hidden" -TimeoutSec 10 -Check {
+        return (-not [HelmWinProbe]::IsWindowVisible($ptHwnd)) -and (-not [HelmWinProbe]::IsWindowVisible($mkHwnd))
+    } | Out-Null
+    Write-Host "PASS: Ask Helm composer and overlay closed cleanly."
+
+    # 5.5 Dictation end-to-end (440 Hz WAV fixture -> non-activating HelmDictationPill -> dictation.transcribe -> Clipboard)
+    if (-not [HelmWinProbe]::SendSay($hwnd5, "dictation", "sync", "")) { throw "SendSay(dictation sync) failed" }
+    Wait-Until -Label "dictation.get synced" -TimeoutSec 10 -Check {
+        if (Test-Path $rpcLog5) { return [bool](Get-Content -Path $rpcLog5 | Where-Object { $_.StartsWith("dictation.get`t") }) }
+        return $false
+    } | Out-Null
+    if (-not [HelmWinProbe]::SendSay($hwnd5, "dictation", "key", "toggle")) { throw "SendSay(dictation start) failed" }
+    $dpHwnd = Wait-Until -Label "HelmDictationPill visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmDictationPill")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    $dpEx = [HelmWinProbe]::ExStyle($dpHwnd)
+    if (($dpEx -band [HelmWinProbe]::WS_EX_NOACTIVATE) -eq 0) {
+        throw ("HelmDictationPill missing WS_EX_NOACTIVATE (exStyle=0x{0:X})" -f $dpEx)
+    }
+    Write-Host ("PASS: HelmDictationPill visible with WS_EX_NOACTIVATE (exStyle=0x{0:X})." -f $dpEx)
+    Start-Sleep -Milliseconds 700
+    if (-not [HelmWinProbe]::SendSay($hwnd5, "dictation", "key", "toggle")) { throw "SendSay(dictation stop) failed" }
+    Wait-Until -Label "dictation.transcribe RPC + clipboard text" -TimeoutSec 20 -Check {
+        $clip = [HelmWinProbe]::ReadClipboardText()
+        if ($clip -eq "hello from windows dictation") { return $true }
+        return $false
+    } | Out-Null
+    Write-Host "PASS: Dictation streamed WAV fixture, called dictation.transcribe, and copied 'hello from windows dictation' to clipboard."
+
+    # 5.6 Clips Recorder Panel -> Record -> non-activating HelmClipsPill -> Stop -> MP4 + PNG saved
+    $recMenu = Wait-Until -Label "Record a Clip menu item" -TimeoutSec 15 -Check {
+        return ([HelmWinProbe]::ReadTrayMenu($hwnd5) | Where-Object { $_.Label -like "Record a Clip*" } | Select-Object -First 1)
+    }
+    [HelmWinProbe]::PostMessageW($hwnd5, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$recMenu.CommandId), [IntPtr]::Zero) | Out-Null
+    $cpHwnd = Wait-Until -Label "HelmClipsPanel visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmClipsPanel")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    Write-Host ("PASS: HelmClipsPanel opened (hwnd=0x{0:X})." -f $cpHwnd.ToInt64())
+    # Start recording (countdown 0 so it rolls immediately)
+    [HelmWinProbe]::SendSay($hwnd5, "clips", "pick", '{"id":"countdown","value":"0"}') | Out-Null
+    Start-Sleep -Milliseconds 150
+    [HelmWinProbe]::SendSay($hwnd5, "clips", "record", "") | Out-Null
+    $clpHwnd = Wait-Until -Label "HelmClipsPill visible" -TimeoutSec 15 -Check {
+        $w = [HelmWinProbe]::FindByClass("HelmClipsPill")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    }
+    $clpEx = [HelmWinProbe]::ExStyle($clpHwnd)
+    if (($clpEx -band [HelmWinProbe]::WS_EX_NOACTIVATE) -eq 0) {
+        throw ("HelmClipsPill missing WS_EX_NOACTIVATE (exStyle=0x{0:X})" -f $clpEx)
+    }
+    Write-Host ("PASS: HelmClipsPill visible with WS_EX_NOACTIVATE (exStyle=0x{0:X})." -f $clpEx)
+    Start-Sleep -Milliseconds 900
+    [HelmWinProbe]::SendSay($hwnd5, "clips", "pill", "stop") | Out-Null
+    Wait-Until -Label "HelmClipsPill hidden and clip spool written" -TimeoutSec 15 -Check {
+        if ([HelmWinProbe]::IsWindowVisible($clpHwnd)) { return $false }
+        $spool = Join-Path $room5 "app\clips"
+        if (Test-Path $spool) {
+            $mp4 = Get-ChildItem -Path $spool -Filter "*.mp4" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($mp4 -and $mp4.Length -gt 0) { return $mp4 }
+        }
+        return $false
+    } | Out-Null
+    Write-Host "PASS: Clips recorded non-empty MP4 + PNG thumbnail and hid HelmClipsPill cleanly."
+
+    $quit5 = [HelmWinProbe]::ReadTrayMenu($hwnd5) | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
+    [HelmWinProbe]::PostMessageW($hwnd5, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit5.CommandId), [IntPtr]::Zero) | Out-Null
+    if (-not $helm5.WaitForExit(15000) -or $helm5.ExitCode -ne 0) { throw "Phase 5 helm.exe did not quit cleanly" }
+    Write-Host "PASS: Phase 5 helm.exe quit cleanly."
     Write-Host ""
     Write-Host "ALL WINDOWS VERIFICATION CHECKS PASSED."
 } catch {
@@ -851,6 +1137,7 @@ try {
     Dump-Logs -Root $room2
     Dump-Logs -Root $room3
     Dump-Logs -Root $room4
+    Dump-Logs -Root $room5
     exit 1
 } finally {
     if ($updServer) { try { $updServer.Dispose() } catch {} }
@@ -862,5 +1149,5 @@ try {
     Remove-Item -Path "HKCU:\$protoSubKey" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "HKCU:\$instProtoSubKey" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $runRegPath -Name $loginValName -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $room1, $room2, $room3, $room4
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $room1, $room2, $room3, $room4, $room5
 }

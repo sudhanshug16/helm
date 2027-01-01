@@ -47,16 +47,14 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
 
 /// Whose call it is. `helm.link` has checked the key, the limit and the list before.
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
-    let win = std.os.target() is .Windows
     match call.method {
         "app.status" => .Now("{\"version\":${helm.quote(app.config.version)},\"platform\":${helm.quote(helm.platform_name())},\"installed\":${app.setup.ardia_found},\"connected\":${app.link.browser}}")
         "browserSettings.open" => helm.links.call(mut app, call)
         "permissions.get" | "permissions.request" | "permissions.openSettings" => helm.permissions.call(mut app, call)
-        "hotkeys.pause" => if win { .No("Global shortcuts are not available on Windows yet.") } else { helm.hotkeys.call(mut app, call) }
-        "dictation.sync" | "dictation.hotkey" | "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget" => if win { .No("Dictation is not available on Windows yet.") } else { helm.dictation.call(mut app, call) }
-        "recordings.list" | "recordings.retry" | "recordings.delete" => helm.dictation.call(mut app, call)
+        "hotkeys.pause" => helm.hotkeys.call(mut app, call)
+        "dictation.sync" | "dictation.hotkey" | "recordings.list" | "recordings.retry" | "recordings.delete" | "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget" => helm.dictation.call(mut app, call)
         "pointAsk.get" | "pointAsk.start" | "pointAsk.set" => helm.point.call(mut app, call)
-        "recorder.open" | "clips.export" => if win { .No("Screen recording is not available on Windows yet.") } else { helm.clips.call(mut app, call) }
+        "recorder.open" | "clips.export" => helm.clips.call(mut app, call)
         "search.open" | "search.more" => helm.search.call(mut app, call)
         "chat.onScreen" => helm.feed.call(mut app, call)
         "cli.status" | "cli.install" => helm.cli.call(mut app, call)

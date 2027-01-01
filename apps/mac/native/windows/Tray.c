@@ -266,6 +266,14 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             HelmWinUiHandleDispatch(lParam);
             return 0;
 
+        case WM_APP_HOTKEY_REQ:
+            HelmWinHotkeysHandleReq(lParam);
+            return 0;
+
+        case WM_HOTKEY:
+            HelmWinHotkeysOnWmHotkey(wParam);
+            return 0;
+
         case WM_COPYDATA:
             return HelmWinLinksHandleCopyData((const COPYDATASTRUCT *)lParam) ? TRUE : FALSE;
 

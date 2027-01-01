@@ -261,5 +261,9 @@ bool HelmWinLinksHandleCopyData(const COPYDATASTRUCT *cds) {
         }
         return HelmWinNoticesOnClickById(id);
     }
+    if (cds->dwData == HELM_COPYDATA_SAY && !HelmWinIsReleased() && cds->lpData && cds->cbData > 0 && cds->cbData < 16384) {
+        helm_post((const uint8_t *)cds->lpData, cds->cbData);
+        return true;
+    }
     return false;
 }
