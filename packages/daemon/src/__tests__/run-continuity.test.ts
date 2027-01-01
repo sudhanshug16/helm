@@ -1306,4 +1306,53 @@ describe("computers that only the Hub connects", () => {
     await until(() => beats > before && t.daemon.continuity.hubSilent, 5_000);
     expect(t.daemon.continuity.hubSilent).toBe(true);
   }, 30_000);
+
+  test("a new message joins the last queued run of a chat, never an earlier one", async () => {
+    const laptop = await pod("laptop", { script: [{ text: "first" }, { text: "second" }] });
+    const { core, runtime } = laptop.daemon;
+    runtime.stop();
+    const thread = core.createThread({ title: "Order" });
+    const agentId = core.getDefaultRoleId()!;
+    const msg = (text: string) => core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: text, wake: false }).message;
+    const m1 = msg("first"), m2 = msg("second"), m3 = msg("third");
+    const r1 = core.startRun({ agentId, threadId: thread.id, targetPodId: core.podId, messageId: m1.id });
+    const r2 = core.startRun({ agentId, threadId: thread.id, targetPodId: core.podId, messageId: m2.id });
+    // steer with two queued runs attaches m3 to the newest queued run (r2), not r1.
+    const steered = runtime.steer(thread.id, m3);
+    expect(steered?.runId).toBe(r2.id);
+    expect(core.runs.require(r1.id).waiting).toEqual([m1.id]);
+    expect(core.runs.require(r2.id).waiting).toEqual([m2.id, m3.id]);
+
+    // When the tail queued run belongs to another pod, queueFor starts a new run after it instead of joining an earlier local run.
+    const other = newId("pod") as PodId;
+    const m4 = msg("fourth"), m5 = msg("fifth");
+    const r3 = core.startRun({ agentId, threadId: thread.id, targetPodId: other, messageId: m4.id });
+    core.registerPod({ id: other, name: "other", baseUrl: "http://127.0.0.1:1", capabilities: { os: "linux", arch: "x64" }, status: "online" });
+    const r4 = (runtime as unknown as { queueFor: (m: ThreadMessage, a?: string) => AgentRun | undefined }).queueFor(m5, agentId);
+    expect(r4?.id).not.toBe(r1.id);
+    expect(r4?.id).not.toBe(r2.id);
+    expect(r4?.id).not.toBe(r3.id);
+    expect(core.runs.require(r2.id).waiting).toEqual([m2.id, m3.id]);
+    expect(core.runs.require(r4!.id).waiting).toEqual([m5.id]);
+  });
+
+  test("a message typed right after learning a turn moved does not cancel the turn on the other computer", async () => {
+    const laptop = await pod("laptop", { script: [{ text: "never" }] });
+    const { core, continuity, runtime } = laptop.daemon;
+    runtime.stop();
+    const cloud = newId("pod") as PodId;
+    core.registerPod({ id: cloud, name: "cloud", baseUrl: "http://127.0.0.1:1", capabilities: { os: "linux", arch: "x64" }, status: "online" });
+    const thread = core.createThread({ title: "Fast type" });
+    const m1 = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Start", wake: false }).message;
+    const run = core.startRun({ agentId: core.getDefaultRoleId()!, threadId: thread.id, targetPodId: core.podId, status: "running", messageId: m1.id });
+    // Simulate Hub telling laptop that cloud took the run, before ops arrive to update laptop's local row.
+    (continuity as unknown as { lost: Map<string, { runId: string; epoch: number; podId: PodId }> }).lost.set(run.id, { runId: run.id, epoch: 3, podId: cloud });
+    const m2 = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Quick follow-up", wake: false }).message;
+    expect(runtime.steer(thread.id, m2)).toBeUndefined();
+    expect(core.runs.require(run.id).status).toBe("running");
+    // A new message sent right then routes to cloud (the known new holder), not laptop.
+    const sent = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Another" });
+    expect(core.runs.require(sent.runId!).podId).toBe(cloud);
+    expect(core.runs.require(run.id).status).toBe("running");
+  });
 });

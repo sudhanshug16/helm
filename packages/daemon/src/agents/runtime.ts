@@ -720,9 +720,10 @@ export class AgentRuntime {
   steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId; waitsFor?: RunWork[] } | undefined {
     const { core } = this.deps;
     const runs = this.deps.continuity().inChat(threadId, activeRuns);
-    if (!runs.length || runs.some((r) => r.podId !== core.podId || this.deps.continuity().holds(r.id))) return undefined;
+    if (!runs.length || runs.some((r) => r.podId !== core.podId || this.deps.continuity().holds(r.id) || this.deps.continuity().hasLost(r))) return undefined;
     const running = runs.find((r) => r.status === "running");
-    const queued = runs.find((r) => r.status === "queued");
+    const last = runs.at(-1);
+    const queued = last?.status === "queued" ? last : undefined;
     if (!running) return queued && this.leaveFor(queued, message);
     this.deps.continuity().stayHere(running.id);
     if (!this.sameAgent(running.id)) return this.interruptForSteer(message, running.id);
@@ -798,8 +799,9 @@ export class AgentRuntime {
   private queueFor(message: ThreadMessage, agent: string | undefined): AgentRun | undefined {
     const { core } = this.deps;
     const { threadId } = message;
-    // Another pod may have begun with its own already.
-    const queued = this.deps.continuity().inChat(threadId).find((r) => r.status === "queued" && r.podId === core.podId);
+    // Join only a queued run at the tail of this chat on this pod, so newer messages never jump ahead of earlier queued runs.
+    const last = this.deps.continuity().inChat(threadId).at(-1);
+    const queued = last?.status === "queued" && last.podId === core.podId && !this.deps.continuity().hasLost(last) ? last : undefined;
     if (queued) {
       this.leaveFor(queued, message);
       return queued;

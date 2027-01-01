@@ -755,6 +755,49 @@ describe("who goes on, and who does not", () => {
     // Even though `runId` stays on A (no checkpoint), `next` moves to B instead of being held up behind it.
     expect([at(B, runId), at(B, next)]).toEqual(["A1 running", "B3 running"]);
   });
+
+  test("a waking computer fetches the newest checkpoint before claiming a turn it saw earlier", async () => {
+    const { w, A, B } = stage({ pods: 2, work: { steps: 12, stepMs: 4 * SECOND } });
+    await w.play(MINUTE);
+    const runId = A.say();
+    // B sees step 1 of A's turn, then falls asleep.
+    await w.play(12 * SECOND, () => (inside(B).theirs.get(runId)?.steps.length ?? 0) >= 1);
+    const beforeSleep = inside(B).theirs.get(runId)!.steps.length;
+    B.sleep();
+    // While B sleeps, A finishes several more steps, sends them to the Hub, says goodbye and sleeps.
+    await w.play(26 * SECOND);
+    const stepsOnA = A.helmd!.continuity["records"].get(runId)!.snapshot().steps.filter((s) => s.kind === "tool" && s.call.status === "succeeded").length;
+    expect(stepsOnA).toBeGreaterThan(beforeSleep);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    // B wakes up (bare beat first) and takes over immediately: it must bring all finished steps from the Hub.
+    openLid(w, B, true);
+    await w.play(10 * SECOND, () => B.core.runs.get(runId)?.podId === B.id);
+    expect(B.core.runs.get(runId)?.podId).toBe(B.id);
+    const recorded = B.core.threads.transcript(B.core.runs.get(runId)!.threadId).flatMap((m) => m.toolCalls).filter((c) => c.status === "succeeded");
+    expect(recorded.length).toBeGreaterThanOrEqual(stepsOnA);
+  });
+
+  test("\"go on here\" after a short sleep while the Hub is down is not undone when the old permit expires", async () => {
+    const { w, A, own } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    // Hub goes down, A sleeps briefly (< OWNER_STOPS_MS = 30 s) and wakes up.
+    w.hub.asleep = true;
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(15 * SECOND);
+    A.wake();
+    await w.play(5 * SECOND);
+    expect(held(A)).toBe(1);
+    own.add(runId);
+    expect(A.helmd!.continuity.continueHere(runId)).toBe(true);
+    // Well past the 30 s window from the pre-sleep answer: the turn must stay running without being re-held.
+    for (let i = 0; i < 6; i++) {
+      await w.play(20 * SECOND);
+      expect([held(A), works(w, runId)]).toEqual([0, "A"]);
+    }
+  });
 });
 
 describe("who waits for nobody", () => {

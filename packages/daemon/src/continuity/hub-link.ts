@@ -245,6 +245,17 @@ export class HubLink {
     this.retryAt = 0;
   }
 
+  /** The computer slept: nothing the Hub said before permits work now, and late answers from before are ignored. */
+  slept(): void {
+    this.okAt = Number.NEGATIVE_INFINITY;
+    this.answeredAt = this.stamp();
+  }
+
+  /** The Hub answered a beat that was sent after `at`. */
+  answeredSince(at: number): boolean {
+    return this.okAt > at;
+  }
+
   /** Rule 2. */
   get permits(): boolean {
     return this.free || this.now - this.okAt < this.scaled(OWNER_STOPS_MS);

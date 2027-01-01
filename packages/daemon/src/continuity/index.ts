@@ -171,8 +171,9 @@ export class RunContinuity {
   private readonly behind = new Map<string, { files: UnsentFile[]; until: number }>();
   /** Runs that their agent cannot finish here, and the pod that can. */
   private readonly waits = new Map<string, PodId>();
-  /** Runs the owner let go on without an answer. */
+  /** Runs the owner let go on without an answer, and when that was last asked. */
   private readonly freed = new Set<string>();
+  private freedAt = 0;
   /** Runs that were stopped here or while helmd was started again, until somebody has written down what they did. */
   private readonly cancelled = new Map<string, { run: AgentRun; checkpoint: RunCheckpoint; at: number }>();
   /** When each run that was held went on. */
@@ -336,6 +337,12 @@ export class RunContinuity {
     return this.held.has(runId);
   }
 
+  /** The Hub already gave this run to another computer, while our local row still shows the old hold. */
+  hasLost(run: Pick<AgentRun, "id" | "epoch" | "podId">): boolean {
+    const lost = this.lost.get(run.id);
+    return !!lost && outranks(lost, run);
+  }
+
   /** The Hub did not answer the last time it was asked: nothing should wait for it that can do without. */
   get hubSilent(): boolean {
     return this.link.silent;
@@ -447,7 +454,8 @@ export class RunContinuity {
 
   /** The pod for a new run of `thread`: where it is worked on, its own computer, or the first in the owner's order that can. */
   private podFor(thread: Thread): PodId {
-    const atWork = this.runBefore({ threadId: thread.id })?.podId;
+    const before = this.runBefore({ threadId: thread.id });
+    const atWork = before && (this.lost.get(before.id)?.podId ?? before.podId);
     if (atWork && (!thread.pinnedPodId || thread.pinnedPodId === atWork)) return atWork;
     return thread.pinnedPodId ?? this.first(thread);
   }
@@ -624,6 +632,7 @@ export class RunContinuity {
     if (!held) return false;
     this.deps.logger.info("the owner goes on with a turn here", { area: "continuity", runId });
     const all = this.sharing(held);
+    this.freedAt = this.now;
     for (const h of all) this.freed.add(h.run.id);
     this.release(all, { anyway: true });
     return true;
@@ -641,6 +650,7 @@ export class RunContinuity {
 
   private afterSleep(): void {
     this.sleptAt = this.now;
+    this.link.slept();
     this.link.retry();
     this.deps.dropRequests?.();
     this.holdAll();
@@ -654,7 +664,7 @@ export class RunContinuity {
   private noticeCut(): void {
     this.link.look();
     if (!this.timer || this.asleep) return;
-    if (this.link.permits) return this.freed.clear();
+    if (this.link.permits) return void (this.link.answeredSince(this.freedAt) && this.freed.clear());
     const runs = this.own().filter((run) => !this.held.has(run.id) && !this.freed.has(run.id));
     if (!runs.length) return;
     this.deps.logger.info("the Hub does not answer: turns wait", { area: "continuity", runs: runs.length });
@@ -1196,12 +1206,13 @@ export class RunContinuity {
     const rank = thread.pinnedPodId ? 0 : this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
     if (this.now - since < rank * 5 * timing.beatMs) return false;
     return this.claim(run, from, (epoch) => {
+      const latest = this.checkpointOf(run);
       this.goneSince.delete(run.id);
       const word = this.link.word(from.podId);
       // Silent for long, it sends nothing any more.
       this.behind.set(run.id, { files: word?.unsent ?? [], until: word?.leaving ? this.now + FILES_WAIT_MS : 0 });
-      logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch, steps: checkpoint?.steps.length ?? 0 });
-      core.moveRun(run.id, { podId: core.podId, epoch, progressed: madeProgress(checkpoint) }, () => postEarlierPart(core, run, checkpoint));
+      logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch, steps: latest?.steps.length ?? 0 });
+      core.moveRun(run.id, { podId: core.podId, epoch, progressed: madeProgress(latest) }, () => postEarlierPart(core, run, latest));
     });
   }
 
@@ -1210,8 +1221,8 @@ export class RunContinuity {
     const asked = this.now;
     // Whoever slept since may have said goodbye, and then the run was free again.
     const may = () => !this.asleep && !this.sleptSince(asked) && this.hasStill(run) && still();
-    // The log knows runs that ended or moved, also when the Hub was started again and has forgotten them.
-    if (!may() || !(await this.syncOps()) || !may()) return false;
+    // The log knows runs that ended or moved, also when the Hub was started again and has forgotten them; a full beat brings the newest checkpoint.
+    if (!may() || !(await this.syncOps()) || !(await this.link.beat({ now: true })) || !may()) return false;
     this.claims.add(run.id);
     try {
       const answer = await this.link.claim({ ...run, runId: run.id }, { epoch, podId });
