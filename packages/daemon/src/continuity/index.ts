@@ -207,7 +207,8 @@ export class RunContinuity {
     this.link = new HubLink({
       podId: deps.core.podId, hub: deps.runHub, silentMs: deps.timing.silentMs, beatMs: deps.timing.beatMs, logger: deps.logger,
       clock: this.clock, wall: () => clock.now(), memory: deps.store,
-      leaves: () => void deps.core.settings.set(RUN_HUB_LEFT_PREFIX + deps.core.podId, new Date(clock.now()).toISOString()), heard: (answer, sentAt) => this.onAnswer(answer, sentAt),
+      leaves: () => void deps.core.settings.set(RUN_HUB_LEFT_PREFIX + deps.core.podId, new Date(clock.now()).toISOString()),
+      body: () => this.beatBody(), heard: (answer, sentAt) => this.onAnswer(answer, sentAt),
     });
   }
 
@@ -261,7 +262,7 @@ export class RunContinuity {
     if (looped && !opts.restarting && this.link.answers) {
       // Whoever goes on needs them, and nothing writes here any more.
       await within(this.clock, Promise.all([this.sendFiles(true), within(this.clock, this.syncOps(), LAST_WORDS_MS)]), LAST_FILES_MS);
-      await within(this.clock, this.link.beat(() => this.beatBody("shutdown"), { now: true, timeoutMs: LAST_WORDS_MS }), LAST_WORDS_MS);
+      await within(this.clock, this.link.beat({ now: true, timeoutMs: LAST_WORDS_MS }), LAST_WORDS_MS);
     }
     for (const held of this.held.values()) held.decide();
     this.held.clear();
@@ -512,10 +513,10 @@ export class RunContinuity {
     const word = async () => {
       await within(this.clock, this.look(), LOOK_MS);
       const files = this.sendFiles(true);
-      await this.link.beat(() => this.beatBody(), { now: true, timeoutMs: LAST_WORDS_MS });
+      await this.link.beat({ now: true, timeoutMs: LAST_WORDS_MS });
       // For as long as the computer is still awake. Then the others need not look for them.
       const told = this.unsent.length;
-      void files.then(async () => { if (told !== this.unsent.length && this.asleep === asleep) await this.link.beat(() => this.beatBody(), { now: true, bare: true }); });
+      void files.then(async () => { if (told !== this.unsent.length && this.asleep === asleep) await this.link.beat({ now: true, bare: true }); });
     };
     await within(this.clock, Promise.all([word(), this.syncOps()]), LAST_WORDS_MS);
   }
@@ -601,7 +602,7 @@ export class RunContinuity {
     this.holdAll();
     this.deps.runtime().dropStreams();
     // At once, for the Hub may think that this pod is gone.
-    if (!this.settling) void this.link.beat(() => this.beatBody(), { now: true, bare: true });
+    if (!this.settling) void this.link.beat({ now: true, bare: true });
     this.nudge();
   }
 
@@ -642,17 +643,17 @@ export class RunContinuity {
   /** Ask the Hub until it has answered and its ops are here; then every held run goes on, or is let go. */
   private settle(): void {
     if (this.asleep || this.settling || !this.held.size) return;
-    if (this.link.free) return this.release([...this.held.values()]);
+    if (this.link.free) return this.release([...this.held.values()], { anyway: true });
     this.settling = true;
     const waits = () => this.held.size > 0 && !this.stopped && !this.asleep;
     void (async () => {
       while (waits()) {
         // In this order: an op may say what the Hub knew only before it was started again.
         const named = new Map([...this.held.values()].map(({ run }) => [run.id, run.epoch]));
-        const heard = await this.link.beat(() => this.beatBody(), { now: true, bare: true }) && await this.syncOps();
+        const heard = await this.link.beat({ now: true, bare: true }) && await this.syncOps();
         if (!waits()) return;
         // The Hub was turned off meanwhile, or nobody else is there.
-        if (this.link.free) return this.release([...this.held.values()]);
+        if (this.link.free) return this.release([...this.held.values()], { anyway: true });
         if (heard && this.link.permits) this.release([...this.held.values()].filter((h) => this.sharing(h).every(({ run }) => named.get(run.id) === run.epoch)));
         const silent = [...this.held.values()].filter((h) => !h.said);
         for (const h of silent) h.said = true;
@@ -767,6 +768,8 @@ export class RunContinuity {
     this.noticeSleep();
     this.noticeNetwork();
     this.noticeCut();
+    // For one that the last round left over.
+    this.settle();
     // A harness that was just being started for a turn that is held by now, or one that ended meanwhile.
     this.freeze();
     if (this.frozen.size) this.thaw();
@@ -832,11 +835,12 @@ export class RunContinuity {
     if (this.stopped) return;
     this.lastBeat = this.now;
     this.save();
-    void this.link.beat(() => this.beatBody());
+    void this.link.beat();
     void this.takeOver();
   }
 
-  private beatBody(leaving: RunBeatRequest["leaving"] = this.asleep && "sleep"): BeatBody {
+  private beatBody(): BeatBody {
+    const leaving = this.stopped ? "shutdown" : this.asleep && "sleep";
     return {
       podName: this.deps.podName.slice(0, 200),
       ...(leaving && { leaving }),
@@ -1130,8 +1134,6 @@ export class RunContinuity {
     // The first in the owner's order goes at once, the next ones only if it does not.
     const rank = thread.pinnedPodId ? 0 : this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
     if (this.now - since < rank * 5 * timing.beatMs) return false;
-    // The log knows runs that ended or moved, also when the Hub was started again and has forgotten them.
-    if (!(await this.syncOps())) return false;
     return this.claim(run, from, (epoch) => {
       this.goneSince.delete(run.id);
       const word = this.link.word(from.podId);
@@ -1144,11 +1146,13 @@ export class RunContinuity {
 
   /** Ask the Hub for a run that `from` has, and `use` it when it says yes. A claim that was not used is given back with the next beat. */
   private async claim(run: AgentRun, { epoch, podId }: RunClaimRequest["from"], use: (epoch: number) => void, still: () => boolean = () => true): Promise<boolean> {
-    if (this.asleep || !this.hasStill(run) || !still()) return false;
+    const may = () => !this.asleep && this.hasStill(run) && still();
+    // The log knows runs that ended or moved, also when the Hub was started again and has forgotten them.
+    if (!may() || !(await this.syncOps()) || !may()) return false;
     this.claims.add(run.id);
     try {
       const answer = await this.link.claim({ ...run, runId: run.id }, { epoch, podId });
-      const ok = !!answer?.ok && !this.asleep && this.hasStill(run) && still();
+      const ok = !!answer?.ok && may();
       if (ok) use(epoch + CLAIM_EPOCHS);
       else this.refused.set(run.id, { until: this.now + 2 * this.deps.timing.beatMs, ...(answer && !answer.ok && { holder: answer.holder }) });
       if (answer?.keeps) this.kept.set(run.id, podId);
