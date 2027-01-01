@@ -153,7 +153,7 @@ priv fn turn(which: Which, config: helm.Config, token: str, out: std.sync.Receiv
             for e in news {
                 match e {
                     .Opened { .. } => if which == .Link {
-                        let hello = "{\"type\":\"hello\",\"token\":${helm.quote(token)},\"version\":${helm.quote(config.version)},\"platform\":\"darwin\"}"
+                        let hello = "{\"type\":\"hello\",\"token\":${helm.quote(token)},\"version\":${helm.quote(config.version)},\"platform\":${helm.quote(helm.platform_name())}}"
                         let _: Option<()> = try ws.send_text(hello, mask())
                     }
                     .Message(.Text(text)) => match which {

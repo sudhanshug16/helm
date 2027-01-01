@@ -39,5 +39,16 @@ Package {
             // All the parts together need these. A framework nobody calls costs a line in the app, not memory.
             frameworks: ["AppKit", "ApplicationServices", "Foundation", "IOKit", "ServiceManagement", "AVFoundation", "Carbon", "CoreImage", "CoreMedia", "CoreVideo", "ImageIO", "QuartzCore", "ScreenCaptureKit", "UniformTypeIdentifiers", "UserNotifications", "VideoToolbox", "WebKit"]
         }
+        linux: Link {
+            c_sources: [
+                "native/linux/App.c"
+                "native/linux/Helmd.c"
+                "native/linux/Tray.c"
+                "native/linux/Stubs.c"
+            ]
+            include_dirs: ["native/linux"]
+            c_flags: ["-Os", "-Wall", "-Wextra", "-Werror", "-I/usr/include/dbus-1.0", "-I/usr/lib/aarch64-linux-gnu/dbus-1.0/include", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include"]
+            libs: ["dbus-1"]
+        }
     }
 }

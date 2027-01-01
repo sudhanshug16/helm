@@ -127,7 +127,10 @@ pub fn chat_of(found: str) -> str {
 /// A shell that outlives the app waits for its end, then opens it again without bringing Ardia up.
 priv fn relaunch(config: helm.Config) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let c = std.sys.command("/bin/sh")
-    let script = "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec /usr/bin/open -n \"$$2\" --args --helm-quiet"
+    let script = match std.os.target() {
+        .Linux => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec \"$$2\" --helm-quiet"
+        _ => "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec /usr/bin/open -n \"$$2\" --args --helm-quiet"
+    }
     for a in ["-c", script, "helm-restart", "${std.sys.Process.pid()}", config.path.clone()] { c.args.push(a.clone()) }
     let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
     match try std.sys.spawn_io(c, how) {

@@ -48,7 +48,7 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
 /// Whose call it is. `helm.link` has checked the key, the limit and the list before.
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
     match call.method {
-        "app.status" => .Now("{\"version\":${helm.quote(app.config.version)},\"platform\":\"darwin\",\"installed\":${app.setup.ardia_found},\"connected\":${app.link.browser}}")
+        "app.status" => .Now("{\"version\":${helm.quote(app.config.version)},\"platform\":${helm.quote(helm.platform_name())},\"installed\":${app.setup.ardia_found},\"connected\":${app.link.browser}}")
         "browserSettings.open" => helm.links.call(mut app, call)
         "permissions.get" | "permissions.request" | "permissions.openSettings" => helm.permissions.call(mut app, call)
         "hotkeys.pause" => helm.hotkeys.call(mut app, call)
