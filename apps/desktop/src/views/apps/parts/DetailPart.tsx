@@ -1,0 +1,348 @@
+import { useMemo, useState } from "react";
+import { Check, Copy, FileText } from "lucide-react";
+import {
+  readField,
+  renderConfirmText,
+  type AppAction,
+  type ComponentId,
+  type StudioDetailComponent,
+  type StudioDetailField,
+  type StudioRow,
+} from "@helm/protocol";
+import { cx } from "../../../components/ui";
+import {
+  EMPTY_MARK,
+  formatCellText,
+  resolveActionArgs,
+} from "./format";
+import { InlineActionErrorBar, PartErrorCard, RefreshHairline, SkeletonBar, StaleDataStrip } from "./PartErrorCard";
+import { CellLink, CellValueDisplay } from "./TablePart";
+import type { AppPageContext } from "./types";
+
+/**
+ * Record detail page part:
+ * - Prominent record name + quiet status badge + record actions right at the top (sticky bottom bar on narrow screens)
+ * - Never leaks raw internal DB `id` pill beside an already human-readable `titleField` (fixes UX fault #16)
+ * - Fields organized into clean visual groups (2-column responsive layout, hairline borders, copyable mono fields)
+ * - Skeleton only on first load; kept data stays visible and slightly dimmed during refresh
+ */
+
+export function DetailPart({
+  ctx,
+  componentId,
+  component: detail,
+}: {
+  ctx: AppPageContext;
+  componentId: ComponentId;
+  component: StudioDetailComponent;
+}) {
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const queryId = detail.query;
+  const query = queryId ? ctx.doc.queries[queryId] : undefined;
+  const connSlot = query && query.kind !== "script" ? query.connection : undefined;
+  const source = queryId ? ctx.getSource(queryId) : undefined;
+  const narrow = ctx.containerWidth > 0 && ctx.containerWidth < 560;
+
+  const record: StudioRow | undefined = source?.rows[0];
+  const actions = detail.actions ?? [];
+  const actionError = ctx.getAnchorError(`detail:${componentId}`);
+
+  // Group fields cleanly into primary summary vs secondary details when there are many fields.
+  const fieldGroups = useMemo(() => {
+    const fields = detail.fields;
+    if (fields.length <= 6) return [{ title: undefined as string | undefined, fields }];
+    const longFields: StudioDetailField[] = [];
+    const regularFields: StudioDetailField[] = [];
+    for (const f of fields) {
+      const val = record ? readField(record, f.field) : undefined;
+      const isLong = typeof val === "string" && val.length > 90;
+      if (isLong) longFields.push(f);
+      else regularFields.push(f);
+    }
+    if (longFields.length > 0 && regularFields.length > 0) {
+      return [
+        { title: "Details", fields: regularFields },
+        { title: "Notes & long text", fields: longFields },
+      ];
+    }
+    const mid = Math.ceil(fields.length / 2);
+    return [
+      { title: "Overview", fields: fields.slice(0, mid) },
+      { title: "More details", fields: fields.slice(mid) },
+    ];
+  }, [detail.fields, record]);
+
+  if (!queryId || !source) {
+    return (
+      <div className="flex items-center gap-2 rounded-xl border border-dashed border-line-2 px-4 py-6 text-sm text-fg-3">
+        <FileText size={15} aria-hidden />
+        <span>This record view isn’t connected to data yet.</span>
+      </div>
+    );
+  }
+
+  if (source.firstLoading) {
+    return <DetailFirstSkeleton />;
+  }
+
+  if (source.error && !record) {
+    return (
+      <PartErrorCard
+        ctx={ctx}
+        source={source}
+        componentId={componentId}
+        {...(connSlot ? { connectionSlot: connSlot } : {})}
+        {...(detail.errorText ? { fallbackMessage: detail.errorText } : {})}
+      />
+    );
+  }
+
+  if (!record) {
+    return (
+      <div
+        role="status"
+        data-app-part="detail"
+        data-part-id={componentId}
+        className="rounded-xl border border-line bg-surface px-4 py-8 text-center text-sm text-fg-2"
+      >
+        {detail.emptyText ?? "This record wasn’t found, or you don’t have access to it."}
+      </div>
+    );
+  }
+
+  const rawTitle = detail.titleField ? readField(record, detail.titleField) : undefined;
+  const titleText =
+    rawTitle !== undefined && rawTitle !== null && rawTitle !== ""
+      ? formatCellText(rawTitle, undefined, ctx.now)
+      : (() => {
+          const fallbackId = readField(record, "id");
+          return fallbackId !== undefined && fallbackId !== null ? `Record #${fallbackId}` : "Record";
+        })();
+
+  // Show first badge field right beside the record name so status is scannable at a glance.
+  const statusField = detail.fields.find((f) => f.format === "badge");
+  const statusValue = statusField ? readField(record, statusField.field) : undefined;
+
+  const triggerAction = (act: AppAction, triggerEl: HTMLElement | null) => {
+    const args = resolveActionArgs(act.input, {
+      params: ctx.params,
+      filters: ctx.filters,
+      row: record,
+    });
+    const confirmTitle = act.confirm?.title
+      ? renderConfirmText(act.confirm.title, { count: 1, record })
+      : `${act.label} — ${titleText}?`;
+    const confirmMessage = act.confirm?.message
+      ? renderConfirmText(act.confirm.message, { count: 1, record })
+      : `This will run “${act.label}” on ${titleText}.`;
+    void ctx.runAction({
+      actionKey: `detail:${componentId}:${act.id ?? act.tool}`,
+      label: act.label,
+      anchor: `detail:${componentId}`,
+      componentId,
+      actionDef: act,
+      args,
+      row: record,
+      confirmHint: {
+        title: confirmTitle,
+        message: confirmMessage,
+        ...(act.confirm?.confirmLabel ? { confirmLabel: act.confirm.confirmLabel } : {}),
+        ...(act.tone ? { tone: act.tone } : {}),
+      },
+      triggerEl,
+    });
+  };
+
+  const handleCopy = (fieldKey: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedField(fieldKey);
+      setTimeout(() => setCopiedField((cur) => (cur === fieldKey ? null : cur)), 1500);
+    });
+  };
+
+  const renderActionButtons = (fullWidth?: boolean) =>
+    actions.map((act, i) => (
+      <button
+        key={act.id ?? `${act.tool}-${i}`}
+        type="button"
+        data-detail-action={act.tool}
+        className={cx(
+          "btn h-8 px-3 text-xs",
+          act.tone === "accent"
+            ? "btn-primary"
+            : act.tone === "danger"
+              ? "btn-danger"
+              : "",
+          fullWidth && "flex-1",
+        )}
+        onClick={(e) => triggerAction(act, e.currentTarget)}
+      >
+        {act.label}
+      </button>
+    ));
+
+  return (
+    <section
+      aria-label={titleText}
+      data-app-part="detail"
+      data-part-id={componentId}
+      className="relative flex min-w-0 flex-col gap-3.5"
+    >
+      <RefreshHairline active={source.refreshing} />
+
+      {source.error && (
+        <StaleDataStrip
+          ctx={ctx}
+          source={source}
+          componentId={componentId}
+          {...(connSlot ? { connectionSlot: connSlot } : {})}
+          title={titleText}
+        />
+      )}
+
+      {/* Record header: Name + status badge + actions beside the name on desktop */}
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+          <h2 className="min-w-0 truncate text-[20px] leading-[26px] font-semibold tracking-[-0.02em] text-fg selectable">
+            {titleText}
+          </h2>
+          {statusValue !== undefined && statusValue !== null && statusValue !== "" && (
+            <CellValueDisplay value={statusValue} format="badge" now={ctx.now} />
+          )}
+        </div>
+        {!narrow && actions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2" data-detail-actions="top">
+            {renderActionButtons()}
+          </div>
+        )}
+      </header>
+
+      {/* Inline action error right where the user clicked */}
+      {actionError && !narrow && (
+        <InlineActionErrorBar
+          ctx={ctx}
+          error={actionError}
+          onDismiss={() => ctx.clearAnchorError(actionError.anchor)}
+        />
+      )}
+
+      {/* Grouped fields */}
+      <div
+        className={cx(
+          "flex flex-col gap-3 transition-opacity duration-150",
+          source.refreshing && "opacity-60",
+        )}
+      >
+        {fieldGroups.map((group, gIdx) => (
+          <div key={group.title ?? gIdx} className="overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+            {group.title && (
+              <div className="border-b border-line bg-field px-3.5 py-2 text-[11px] font-semibold tracking-[0.04em] text-fg-3 uppercase">
+                {group.title}
+              </div>
+            )}
+            <dl
+              className={cx(
+                "grid text-[13px]",
+                narrow || group.title === "Notes & long text"
+                  ? "grid-cols-1"
+                  : "grid-cols-1 md:grid-cols-2",
+              )}
+            >
+              {group.fields.map((field, fIdx) => {
+                const value = readField(record, field.field);
+                const fieldKey = field.id ?? `${field.field}-${fIdx}`;
+                const formatted = formatCellText(value, field.format, ctx.now);
+                const copyable = field.format === "mono" && formatted !== EMPTY_MARK;
+                const isNumeric = field.format === "number" || typeof value === "number";
+
+                return (
+                  <div
+                    key={fieldKey}
+                    className="flex min-w-0 flex-col gap-0.5 border-b border-line px-3.5 py-2.5 last:border-b-0 md:odd:border-r md:odd:border-line"
+                  >
+                    <dt className="text-[11px] font-medium text-fg-3">{field.label}</dt>
+                    <dd className="flex min-w-0 items-center gap-1.5 text-fg selectable">
+                      <div className="min-w-0 flex-1 break-words">
+                        {field.link && value !== undefined && value !== null && value !== "" ? (
+                          <CellLink
+                            ctx={ctx}
+                            link={field.link}
+                            value={value}
+                            {...(field.format ? { format: field.format } : {})}
+                            row={record}
+                          />
+                        ) : (
+                          <CellValueDisplay
+                            value={value}
+                            {...(field.format ? { format: field.format } : {})}
+                            now={ctx.now}
+                            compact
+                            numeric={isNumeric}
+                            multiline
+                          />
+                        )}
+                      </div>
+                      {copyable && (
+                        <button
+                          type="button"
+                          className="icon-btn size-6 shrink-0"
+                          aria-label={`Copy ${field.label}`}
+                          title="Copy"
+                          onClick={() => handleCopy(fieldKey, formatted)}
+                        >
+                          {copiedField === fieldKey ? (
+                            <Check size={12} className="text-ok" />
+                          ) : (
+                            <Copy size={12} />
+                          )}
+                        </button>
+                      )}
+                    </dd>
+                  </div>
+                );
+              })}
+            </dl>
+          </div>
+        ))}
+      </div>
+
+      {/* Narrow (420px): actions pinned cleanly at the foot of the screen */}
+      {narrow && actions.length > 0 && (
+        <div
+          data-detail-actions="foot"
+          className="sticky bottom-2 z-20 flex flex-col gap-2"
+        >
+          {actionError && (
+            <InlineActionErrorBar
+              ctx={ctx}
+              error={actionError}
+              onDismiss={() => ctx.clearAnchorError(actionError.anchor)}
+            />
+          )}
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line-2 bg-raised/95 p-2.5 shadow-pop backdrop-blur-md">
+            {renderActionButtons(actions.length <= 2)}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DetailFirstSkeleton() {
+  return (
+    <div className="flex flex-col gap-3.5" aria-busy="true" aria-label="Loading record" data-detail-skeleton>
+      <div className="flex items-center gap-3">
+        <SkeletonBar w={200} h={20} />
+        <SkeletonBar w={76} h={20} className="rounded-full" />
+      </div>
+      <div className="grid grid-cols-1 gap-3 rounded-xl border border-line bg-surface p-4 md:grid-cols-2">
+        {[120, 150, 96, 170, 110, 140].map((w, i) => (
+          <div key={i} className="flex flex-col gap-1.5">
+            <SkeletonBar w={64} h={7} />
+            <SkeletonBar w={w} h={10} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
