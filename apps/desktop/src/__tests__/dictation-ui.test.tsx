@@ -217,19 +217,19 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
   test("DictationSettings offers a one-click Right Option (⌥) preset and tap prompt on macOS", () => {
     const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: { platform: "MacIntel", userAgent: "Macintosh" },
-    });
+    const renderOn = (navigator: { platform: string; userAgent: string }) => {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: navigator });
+      return renderToStaticMarkup(<DictationSettings />);
+    };
     try {
-      const html = renderToStaticMarkup(<DictationSettings />);
+      const html = renderOn({ platform: "MacIntel", userAgent: "Macintosh" });
       expect(html).toContain("Right Option (⌥)");
       expect(html).toContain("tap to toggle, hold to talk");
+      const linuxHtml = renderOn({ platform: "Linux x86_64", userAgent: "X11; Linux x86_64" });
+      expect(linuxHtml).not.toContain("Right Option (⌥)");
     } finally {
       if (original) Object.defineProperty(globalThis, "navigator", original);
     }
-    const linuxHtml = renderToStaticMarkup(<DictationSettings />);
-    expect(linuxHtml).not.toContain("Right Option (⌥)");
 
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain("Press any shortcut or tap Right Option (⌥) — Esc to cancel");
