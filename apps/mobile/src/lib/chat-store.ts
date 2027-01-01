@@ -73,7 +73,10 @@ export class ChatStore {
       const runCols = file.all<{ name: string }>("PRAGMA table_info(runs)");
       if (runCols.length && !runCols.some((col) => col.name === "id")) file.exec("DROP TABLE runs");
       file.exec(SCHEMA);
-      file.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
+      const oldest = new Date(now - KEEP_DAYS * 86_400_000).toISOString();
+      file.run("DELETE FROM messages WHERE created_at < ?", [oldest]);
+      // A chat keeps its newest run, whatever its age.
+      file.run("DELETE FROM runs WHERE COALESCE(json_extract(json, '$.finishedAt'), json_extract(json, '$.startedAt'), '') < ? AND id NOT IN (SELECT MAX(id) FROM runs GROUP BY thread_id)", [oldest]);
       file.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
     } catch (error) {
       // Damaged, or the phone is full.

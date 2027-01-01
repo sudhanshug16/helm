@@ -80,6 +80,18 @@ test("the last run of a chat: a newer one wins, and an older one that ended neve
   expect(store.threadRuns(threadId).map((run) => run.id)).toEqual([second.id, first.id]);
 });
 
+test("old runs leave the phone with the old messages, but not the newest one of a chat", () => {
+  const sql = openSql();
+  const old = new Date(NOW - 61 * 86_400_000).toISOString();
+  const [a, b] = [newId("thread"), newId("thread")];
+  const past = (threadId: typeof a) => runFixture({ threadId, startedAt: old });
+  const runs = [past(a), past(a), past(b), runFixture({ threadId: b })];
+  new ChatStore(sql, NOW).save({ runs });
+  const store = new ChatStore(sql, NOW);
+  expect(store.threadRuns(a).map((run) => run.id)).toEqual([runs[1]!.id]);
+  expect(store.threadRuns(b).map((run) => run.id)).toEqual([runs[3]!.id]);
+});
+
 test("a database with the old single-run table is rebuilt without losing chats or unsent messages", () => {
   const sql = openSql();
   sql.exec("CREATE TABLE runs (thread_id TEXT PRIMARY KEY, json TEXT NOT NULL)");
