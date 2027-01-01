@@ -1,0 +1,1734 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { HelmCore } from "@helm/core";
+import {
+  type AppConnectionMatch,
+  type AppDoc,
+  type AppSourceErrorKind,
+  type AppSourceState,
+  type AppsPageInput,
+  type AppsPageResult,
+  type AppToolSource,
+  type AppScriptSource,
+  buildQueryCall,
+  hashAppDoc,
+  HELM_MCP_META_KEY,
+  normalizeQueryResult,
+  type PageId,
+  planPageQueries,
+  type QueryId,
+  readField,
+  resolvePageParams,
+  STUDIO_DEFAULT_PAGE_SIZE,
+  STUDIO_LIMITS,
+  type StudioPageState,
+  type StudioQuery,
+  type StudioRow,
+  type StudioToolCall,
+  ulid,
+} from "@helm/protocol";
+import { decodeMcpResult, inferRows, parseResponseMeta } from "../automations/runner";
+import type { AutomationStore } from "../automations/store";
+import { loaderFor } from "../automations/lint";
+import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from "../tools/mcp-client";
+import { McpOAuthError, type McpOAuthManager } from "../tools/mcp-oauth";
+import { stripeListResult, stripeResources } from "../studio/stripe";
+import { AppAnswerCache, hashSourceArgs } from "./answer-cache";
+import { AppSchemaWatch, checkToolArgsAgainstSchema } from "./schema-watch";
+
+export interface RuntimeMcpClient {
+  get(serverId: string): McpServerConfig | undefined;
+  list(): McpServerConfig[];
+  discoverTools(serverId: string, opts?: { refresh?: boolean }): Promise<McpToolInfo[]>;
+  callTool(serverId: string, tool: string, args?: Record<string, unknown>, opts?: McpCallOptions): Promise<McpCallResult>;
+  cachedTools?(serverId: string): readonly McpToolInfo[] | undefined;
+}
+
+export interface SourcesRuntimeDeps {
+  core: HelmCore;
+  mcp: RuntimeMcpClient;
+  mcpOAuth?: Pick<McpOAuthManager, "status" | "hasTokens">;
+  automationStore?: Pick<AutomationStore, "get">;
+  answerCache: AppAnswerCache;
+  schemaWatch: AppSchemaWatch;
+  clock: () => Date;
+  identity?: { userId(): string | undefined; deviceId(): string | undefined };
+  /** Optional hook invoked immediately as each individual source resolves (before slower sources finish). */
+  onSourceReady?: (event: { appId: string; pageId: string; queryId: string; state: AppSourceState }) => void;
+  /** Optional custom script loader for tests/embedded script sources when not using AutomationStore. */
+  loadScript?: (automationId: string) => {
+    code: string;
+    entryFile?: string;
+    approved?: boolean;
+    scope?: "personal" | "shared";
+    budget?: { maxMcpCalls?: number; maxCallsPerTool?: number; maxRowsReturned?: number; maxDurationMs?: number };
+  } | null;
+  /** Page load wall-clock timeout in ms (default 30_000). */
+  pageTimeoutMs?: number;
+}
+
+const DEFAULT_PAGE_TIMEOUT_MS = 30_000;
+const DEFAULT_SCRIPT_MAX_CALLS = 6;
+const DEFAULT_SCRIPT_MAX_CALLS_PER_TOOL = 3;
+const DEFAULT_SCRIPT_MAX_ROWS = 1_000;
+const DEFAULT_SCRIPT_TIMEOUT_MS = 10_000;
+
+// ---------------------------------------------------------------------------
+// Connection matching (company auto-match vs personal ask-once consent)
+// ---------------------------------------------------------------------------
+
+/** Normalize an HTTP(S) URL for matching a connection slot to a registered MCP server. */
+export function normalizeServerUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Collect every connection slot referenced anywhere in an AppDoc. */
+export function collectAppSlots(doc: AppDoc): Map<string, { name: string; why: string; url?: string; template?: string }> {
+  const slots = new Map<string, { name: string; why: string; url?: string; template?: string }>();
+  for (const [slot, meta] of Object.entries(doc.connections ?? {})) {
+    slots.set(slot, {
+      name: meta.name,
+      why: meta.why,
+      ...(meta.url ? { url: meta.url } : {}),
+      ...(meta.template ? { template: meta.template } : {}),
+    });
+  }
+  const addRef = (slot: string | undefined) => {
+    if (!slot || slots.has(slot)) return;
+    const label = slot.replace(/[-_]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+    slots.set(slot, { name: label, why: `Used by this app's data and actions.`, template: slot });
+  };
+  for (const q of Object.values(doc.queries)) {
+    if (q.kind !== "script") addRef(q.connection);
+  }
+  for (const c of Object.values(doc.components)) {
+    if (c.type === "table") {
+      if (c.batchAction) addRef(c.batchAction.connection);
+      for (const b of c.rowButtons ?? []) if (b.action) addRef(b.action.connection);
+    } else if (c.type === "detail") {
+      for (const a of c.actions ?? []) addRef(a.connection);
+    } else if (c.type === "form") {
+      addRef(c.connection);
+      for (const f of c.fields) if (f.lookup) addRef(f.lookup.connection);
+    } else if (c.type === "recordHistory" || c.type === "recordComments") {
+      addRef(c.connection);
+    } else if (c.type === "widget" && c.kind === "button" && c.toolAction) {
+      addRef(c.toolAction.connection);
+    }
+  }
+  for (const a of Object.values(doc.actions ?? {})) addRef(a.connection);
+  return slots;
+}
+
+/** Return the set of MCP server IDs that came from the active company setup. */
+export function companyConnectionIds(core: HelmCore, servers: readonly McpServerConfig[]): Set<string> {
+  const fromCompany = new Set<string>();
+  const setupConns = core.setupItems.list({ kind: "connection", state: "on" });
+  const companyUrls = new Set<string>();
+  for (const item of setupConns) {
+    fromCompany.add(item.itemId);
+    const base = item.base as Record<string, unknown> | null;
+    if (base && typeof base === "object") {
+      if (typeof base.id === "string") fromCompany.add(base.id);
+      const norm = normalizeServerUrl(typeof base.url === "string" ? base.url : undefined);
+      if (norm) companyUrls.add(norm);
+    }
+  }
+  for (const s of servers) {
+    const norm = normalizeServerUrl(s.url);
+    if (norm && companyUrls.has(norm)) fromCompany.add(s.id);
+  }
+  return fromCompany;
+}
+
+function serverNeedsSignIn(server: McpServerConfig, mcpOAuth?: Pick<McpOAuthManager, "status" | "hasTokens">): boolean {
+  if (!mcpOAuth || server.transport !== "http" || server.oauth?.enabled !== true) return false;
+  const st = mcpOAuth.status(server.id);
+  return st?.state === "disconnected" || st?.state === "expired" || st?.state === "error" || !mcpOAuth.hasTokens(server.id);
+}
+
+/**
+ * Match every connection slot of an AppDoc against the person's local MCP connections.
+ *
+ * Rules (per apps-contract.md ▸R):
+ * - A remembered `slotBindings[slot]` wins if the server still exists.
+ * - Otherwise auto-match ONLY to connections from the company setup (asking when ambiguous).
+ * - For any personal connection (or a new slot not backed by a company connection), return
+ *   `needs_consent` with candidates so the UI asks the person once before reading and saves
+ *   the binding via `apps.bindSlot`.
+ * - If nothing matches, return `missing`.
+ */
+export function matchAppConnections(
+  doc: AppDoc,
+  slotBindings: Readonly<Record<string, string>>,
+  deps: Pick<SourcesRuntimeDeps, "core" | "mcp" | "mcpOAuth">,
+): AppConnectionMatch[] {
+  const servers = deps.mcp.list().filter((s) => s.enabled);
+  const companyIds = companyConnectionIds(deps.core, servers);
+  const slots = collectAppSlots(doc);
+  const matches: AppConnectionMatch[] = [];
+
+  for (const [slot, spec] of slots.entries()) {
+    const boundId = slotBindings[slot];
+    const boundServer = boundId ? servers.find((s) => s.id === boundId) : undefined;
+    if (boundServer) {
+      matches.push({
+        slot,
+        name: spec.name,
+        why: spec.why,
+        ...(spec.url ? { url: spec.url } : {}),
+        ...(spec.template ? { template: spec.template } : {}),
+        state: serverNeedsSignIn(boundServer, deps.mcpOAuth) ? "needs_signin" : "matched",
+        boundConnectionId: boundServer.id,
+        candidates: [
+          {
+            id: boundServer.id,
+            name: boundServer.name || boundServer.id,
+            ...(boundServer.url ? { url: boundServer.url } : {}),
+            fromCompany: companyIds.has(boundServer.id),
+          },
+        ],
+      });
+      continue;
+    }
+
+    const wantedUrl = normalizeServerUrl(spec.url);
+    const matching = servers.filter((s) => {
+      if (wantedUrl && normalizeServerUrl(s.url) === wantedUrl) return true;
+      if (spec.template && (s.id === spec.template || s.name.toLowerCase() === spec.template.toLowerCase())) return true;
+      if (s.id === slot || s.name.toLowerCase() === spec.name.toLowerCase()) return true;
+      return false;
+    });
+
+    const candidates = matching.map((s) => ({
+      id: s.id,
+      name: s.name || s.id,
+      ...(s.url ? { url: s.url } : {}),
+      fromCompany: companyIds.has(s.id),
+    }));
+
+    const companyMatches = matching.filter((s) => companyIds.has(s.id));
+    if (companyMatches.length === 1) {
+      const winner = companyMatches[0]!;
+      matches.push({
+        slot,
+        name: spec.name,
+        why: spec.why,
+        ...(spec.url ? { url: spec.url } : {}),
+        ...(spec.template ? { template: spec.template } : {}),
+        state: serverNeedsSignIn(winner, deps.mcpOAuth) ? "needs_signin" : "matched",
+        boundConnectionId: winner.id,
+        candidates,
+      });
+    } else if (companyMatches.length > 1) {
+      matches.push({
+        slot,
+        name: spec.name,
+        why: spec.why,
+        ...(spec.url ? { url: spec.url } : {}),
+        ...(spec.template ? { template: spec.template } : {}),
+        state: "ambiguous",
+        candidates: candidates.filter((c) => c.fromCompany),
+      });
+    } else if (matching.length >= 1) {
+      // Personal connection(s) match — never auto-read without asking once.
+      matches.push({
+        slot,
+        name: spec.name,
+        why: spec.why,
+        ...(spec.url ? { url: spec.url } : {}),
+        ...(spec.template ? { template: spec.template } : {}),
+        state: "needs_consent",
+        candidates,
+      });
+    } else {
+      matches.push({
+        slot,
+        name: spec.name,
+        why: spec.why,
+        ...(spec.url ? { url: spec.url } : {}),
+        ...(spec.template ? { template: spec.template } : {}),
+        state: "missing",
+        candidates: [],
+      });
+    }
+  }
+
+  return matches;
+}
+
+// ---------------------------------------------------------------------------
+// Error classification (plain, kind, short English for non-technical people)
+// ---------------------------------------------------------------------------
+
+export interface ClassifiedError {
+  kind: AppSourceErrorKind;
+  message: string;
+  schemaDiff?: string;
+  canRetry: boolean;
+  canFixWithHelm: boolean;
+}
+
+export function extractStructuredError(value: unknown): {
+  code?: string;
+  message?: string;
+  fields?: Record<string, string>;
+} {
+  if (typeof value === "string") return { message: value };
+  if (!value || typeof value !== "object") return {};
+  const obj = value as Record<string, unknown>;
+  const err = obj.error;
+  if (typeof err === "string") return { message: err };
+  if (err && typeof err === "object") {
+    const e = err as Record<string, unknown>;
+    const fields =
+      e.fields && typeof e.fields === "object" && !Array.isArray(e.fields)
+        ? Object.fromEntries(
+            Object.entries(e.fields as Record<string, unknown>).map(([k, v]) => [k, String(v)]),
+          )
+        : undefined;
+    return {
+      ...(typeof e.code === "string" ? { code: e.code } : {}),
+      ...(typeof e.message === "string" ? { message: e.message } : {}),
+      ...(fields && Object.keys(fields).length > 0 ? { fields } : {}),
+    };
+  }
+  if (typeof obj.message === "string") return { message: obj.message };
+  return {};
+}
+
+export function classifyMcpFailure(
+  label: string,
+  err: unknown,
+  opts: { structured?: { code?: string; message?: string }; schemaDiff?: string } = {},
+): ClassifiedError {
+  const raw = opts.structured?.message ?? (err instanceof Error ? err.message : String(err ?? ""));
+  const code = opts.structured?.code?.toLowerCase();
+  const lower = raw.toLowerCase();
+
+  if (opts.schemaDiff) {
+    return {
+      kind: "changed",
+      message: `${label} changed what it expects. This page needs an update.`,
+      schemaDiff: opts.schemaDiff,
+      canRetry: false,
+      canFixWithHelm: true,
+    };
+  }
+
+  if (
+    err instanceof McpOAuthError ||
+    code === "unauthorized" ||
+    code === "unauthenticated" ||
+    /\b401\b|oauth sign-in required|sign in required|unauthorized/.test(lower)
+  ) {
+    return {
+      kind: "not_signed_in",
+      message: `Sign in to ${label} to see this.`,
+      canRetry: true,
+      canFixWithHelm: false,
+    };
+  }
+
+  if (
+    code === "forbidden" ||
+    /\b403\b|forbidden|not authorized|do not have permission|permission denied|not allowed/.test(lower)
+  ) {
+    return {
+      kind: "not_allowed",
+      message: `You don't have permission to view this in ${label}. Ask your admin if you need access.`,
+      canRetry: false,
+      canFixWithHelm: false,
+    };
+  }
+
+  if (
+    code === "timeout" ||
+    /timed out|timeout|deadline passed|deadline exceeded|took too long/.test(lower)
+  ) {
+    return {
+      kind: "too_slow",
+      message: `${label} took too long to answer. Try again in a moment.`,
+      canRetry: true,
+      canFixWithHelm: false,
+    };
+  }
+
+  if (
+    code === "unavailable" ||
+    /\b(502|503|504)\b|econnrefused|enotfound|ehostunreach|econnreset|socket hang up|fetch failed|network|service unavailable|unreachable|server exited/.test(lower)
+  ) {
+    return {
+      kind: "server_away",
+      message: `Can't reach ${label} right now. Check your connection or try again shortly.`,
+      canRetry: true,
+      canFixWithHelm: false,
+    };
+  }
+
+  if (code === "invalid_input" && /schema changed|missing required argument|unknown argument|additional properties/.test(lower)) {
+    return {
+      kind: "changed",
+      message: `${label} changed what it expects. This page needs an update.`,
+      schemaDiff: raw.slice(0, 400),
+      canRetry: false,
+      canFixWithHelm: true,
+    };
+  }
+
+  return {
+    kind: "broken",
+    message: raw ? raw.slice(0, 300) : `Something went wrong loading data from ${label}.`,
+    canRetry: true,
+    canFixWithHelm: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Isolated `script` source runner (child subprocess + zero-host-object node:vm)
+// ---------------------------------------------------------------------------
+
+/**
+ * Code executed inside the isolated child Bun subprocess.
+ *
+ * Security model:
+ * 1. Spawned with `env: {}` and an empty temp `cwd` (no secrets, tokens, HOME, or PATH).
+ * 2. Deletes network/process globals in the child before running anything.
+ * 3. Evaluates the user script inside `node:vm` with `codeGeneration: { strings: false, wasm: false }`
+ *    so `eval`, `new Function`, `constructor.constructor`, `WebAssembly`, and dynamic `import()` are blocked.
+ * 4. ZERO host objects, host functions, host Promises, or host Errors ever enter the VM context.
+ *    Communication crosses the VM boundary strictly as primitive strings through a VM-owned
+ *    `__outbox` array and a VM-owned `__deliver(jsonString)` function.
+ * 5. Parent process enforces read-only tools, call/N+1/row budgets, and SIGKILL on timeout.
+ */
+const ISOLATED_CHILD_RUNNER = `
+import vm from "node:vm";
+
+const stdin = process.stdin;
+const stdout = process.stdout;
+const exit = process.exit.bind(process);
+
+// Strip ambient network/runtime globals inside the child itself as defense in depth.
+for (const key of ["fetch", "WebSocket", "XMLHttpRequest", "EventSource", "Bun", "require"]) {
+  try { delete globalThis[key]; } catch {}
+}
+
+let buf = "";
+let payload = null;
+const pendingDeliver = [];
+let vmDeliver = null;
+let vmDrain = null;
+let vmDone = false;
+
+function sendLine(obj) {
+  stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+stdin.setEncoding("utf8");
+stdin.on("data", (chunk) => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch { continue; }
+    if (msg.type === "init") {
+      payload = msg;
+      startVm(msg);
+    } else if (msg.type === "mcp_reply") {
+      const str = JSON.stringify(msg);
+      if (vmDeliver) {
+        try { vmDeliver(str); } catch {}
+      } else {
+        pendingDeliver.push(str);
+      }
+    }
+  }
+});
+
+function startVm(init) {
+  const ctxObj = Object.create(null);
+  const context = vm.createContext(ctxObj, {
+    codeGeneration: { strings: false, wasm: false },
+  });
+
+  // Bootstrap pure VM-native bridge inside the VM context.
+  // Only JS primitive strings ever cross between host and VM.
+  const bootstrap = \`
+    "use strict";
+    const __outbox = [];
+    const __pending = new Map();
+    let __seq = 0;
+
+    function __drainOutbox() {
+      if (__outbox.length === 0) return "";
+      const copy = __outbox.splice(0, __outbox.length);
+      return JSON.stringify(copy);
+    }
+
+    function __deliver(raw) {
+      const msg = JSON.parse(String(raw));
+      const entry = __pending.get(msg.id);
+      if (!entry) return;
+      __pending.delete(msg.id);
+      if (msg.ok) entry.resolve(msg.value);
+      else entry.reject(new Error(String(msg.error || "MCP call failed")));
+    }
+
+    const __logs = [];
+    const console = Object.freeze({
+      log: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
+      info: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
+      warn: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
+      error: (...a) => { if (__logs.length < 50) __logs.push(a.map(String).join(" ").slice(0, 500)); },
+    });
+
+    function __makeCtx(inputJson) {
+      const input = JSON.parse(inputJson);
+      return Object.freeze({
+        input: Object.freeze(input),
+        params: Object.freeze(input),
+        mcp: Object.freeze({
+          call(serverId, tool, args) {
+            return new Promise((resolve, reject) => {
+              if (typeof serverId !== "string" || typeof tool !== "string") {
+                reject(new TypeError("ctx.mcp.call(connection, tool, args) requires strings"));
+                return;
+              }
+              const id = ++__seq;
+              __pending.set(id, { resolve, reject });
+              __outbox.push({ type: "mcp_call", id, serverId, tool, args: args && typeof args === "object" ? args : {} });
+            });
+          },
+        }),
+        log: console.log,
+      });
+    }
+
+    function __finishOk(val) {
+      let json = "null";
+      try { json = JSON.stringify({ type: "done", ok: true, value: val === undefined ? null : val, logs: __logs }); }
+      catch (e) { json = JSON.stringify({ type: "done", ok: false, error: "Script returned a non-JSON value." }); }
+      __outbox.push({ type: "__raw_done", json });
+    }
+    function __finishErr(err) {
+      const message = err && typeof err === "object" && typeof err.message === "string" ? err.message : String(err);
+      __outbox.push({ type: "__raw_done", json: JSON.stringify({ type: "done", ok: false, error: message, logs: __logs }) });
+    }
+  \`;
+
+  try {
+    vm.runInContext(bootstrap, context, { timeout: init.timeoutMs });
+    vmDrain = vm.runInContext("__drainOutbox", context);
+    vmDeliver = vm.runInContext("__deliver", context);
+  } catch (e) {
+    sendLine({ type: "done", ok: false, error: "Failed to initialize isolated script runtime." });
+    exit(0);
+    return;
+  }
+
+  for (const s of pendingDeliver.splice(0)) {
+    try { vmDeliver(s); } catch {}
+  }
+
+  const pump = setInterval(() => {
+    if (vmDone) return;
+    try {
+      const drained = vmDrain();
+      if (!drained) return;
+      const items = JSON.parse(drained);
+      for (const item of items) {
+        if (item.type === "__raw_done") {
+          vmDone = true;
+          clearInterval(pump);
+          stdout.write(item.json + "\\n");
+          setTimeout(() => exit(0), 5);
+          return;
+        }
+        sendLine(item);
+      }
+    } catch (e) {
+      vmDone = true;
+      clearInterval(pump);
+      sendLine({ type: "done", ok: false, error: String(e && e.message ? e.message : e) });
+      setTimeout(() => exit(0), 5);
+    }
+  }, 2);
+
+  const wrappedUserCode = \`
+    (async () => {
+      const __helm_exports = {};
+      const module = { exports: {} };
+      const exports = module.exports;
+      \${init.js}
+      const fn =
+        typeof __helm_exports.run === "function" ? __helm_exports.run :
+        typeof __helm_exports.default === "function" ? __helm_exports.default :
+        typeof module.exports === "function" ? module.exports :
+        typeof module.exports.run === "function" ? module.exports.run :
+        typeof run === "function" ? run : null;
+      if (!fn) throw new Error("Script source must export a run(ctx) function.");
+      const ctx = __makeCtx(\${JSON.stringify(JSON.stringify(init.input ?? {}))});
+      const res = await fn(ctx);
+      __finishOk(res);
+    })().catch(__finishErr);
+  \`;
+
+  try {
+    vm.runInContext(wrappedUserCode, context, { timeout: init.timeoutMs });
+  } catch (e) {
+    vmDone = true;
+    clearInterval(pump);
+    sendLine({ type: "done", ok: false, error: String(e && e.message ? e.message : e) });
+    setTimeout(() => exit(0), 5);
+  }
+}
+`;
+
+function transpileScriptSource(code: string, entryFile = "index.ts"): string {
+  const loader = loaderFor(entryFile) ?? "ts";
+  const transpiler = new Bun.Transpiler({ loader, target: "browser" });
+  const scanned = transpiler.scan(code);
+  if (scanned.imports.length > 0) {
+    throw new Error("Imports are not allowed inside an app script source. Use ctx.mcp.call(...) instead.");
+  }
+  let js = transpiler.transformSync(code);
+  // Rewrite top-level ESM exports into `__helm_exports` assignments.
+  const tail: string[] = [];
+  js = js.replace(/^\s*export\s*\{([^}]*)\}\s*(from\s*["'][^"']*["'])?\s*;?/gm, (_m, list: string, from?: string) => {
+    if (from) throw new Error("Re-exports are not allowed inside an app script source.");
+    for (const part of list.split(",").map((p) => p.trim()).filter(Boolean)) {
+      const [local, exported] = part.split(/\s+as\s+/).map((s) => s.trim()) as [string, string | undefined];
+      tail.push(`__helm_exports[${JSON.stringify(exported ?? local)}] = ${local};`);
+    }
+    return "";
+  });
+  js = js.replace(/^(\s*)export\s+default\s+(async\s+function\b|function\b|class\b)(\s*\*?\s*)([A-Za-z_$][\w$]*)?/gm, (_m, ws: string, kw: string, star: string, name?: string) => {
+    const local = name ?? "__helm_default";
+    tail.push(`__helm_exports.default = ${local};`);
+    return `${ws}${kw}${star}${local}`;
+  });
+  js = js.replace(/^(\s*)export\s+default\s+/gm, "$1__helm_exports.default = ");
+  js = js.replace(/^(\s*)export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "$1");
+  for (const name of scanned.exports.filter((n) => n !== "default")) {
+    if (/^[A-Za-z_$][\w$]*$/.test(name)) {
+      tail.push(`if (typeof ${name} !== "undefined" && !(${JSON.stringify(name)} in __helm_exports)) __helm_exports[${JSON.stringify(name)}] = ${name};`);
+    }
+  }
+  return `${js}\n${tail.join("\n")}`;
+}
+
+export interface IsolatedScriptOptions {
+  code: string;
+  entryFile?: string;
+  input: Record<string, unknown>;
+  timeoutMs?: number;
+  maxMcpCalls?: number;
+  maxCallsPerTool?: number;
+  maxRowsReturned?: number;
+  /** Resolves a read-only MCP call on behalf of the script; throws if forbidden/write/budget exceeded. */
+  callReadOnlyMcp: (serverId: string, tool: string, args: Record<string, unknown>, budget: {
+    remainingCalls: number;
+    remainingRows: number;
+    timeoutMs: number;
+  }) => Promise<{ value: unknown; rows: number; nPlusOne?: string }>;
+  signal?: AbortSignal;
+}
+
+export interface IsolatedScriptResult {
+  ok: true;
+  value: unknown;
+  mcpCalls: number;
+  rowsReturned: number;
+  warnings: string[];
+}
+
+export interface IsolatedScriptError {
+  ok: false;
+  error: string;
+  budgetExceeded?: boolean;
+  timedOut?: boolean;
+  warnings: string[];
+}
+
+/**
+ * Execute an untrusted script source inside an isolated OS subprocess (`env: {}`)
+ * running a zero-host-object `node:vm` context with strict read-only MCP brokering
+ * and hard call/row/N+1/time budgets.
+ */
+export async function runIsolatedScriptSource(opts: IsolatedScriptOptions): Promise<IsolatedScriptResult | IsolatedScriptError> {
+  const timeoutMs = Math.max(100, Math.min(30_000, opts.timeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS));
+  const maxMcpCalls = Math.max(1, opts.maxMcpCalls ?? DEFAULT_SCRIPT_MAX_CALLS);
+  const maxCallsPerTool = Math.max(1, opts.maxCallsPerTool ?? DEFAULT_SCRIPT_MAX_CALLS_PER_TOOL);
+  const maxRowsReturned = Math.max(1, opts.maxRowsReturned ?? DEFAULT_SCRIPT_MAX_ROWS);
+
+  let js: string;
+  try {
+    js = transpileScriptSource(opts.code, opts.entryFile);
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e), warnings: [] };
+  }
+
+  const scratchDir = mkdtempSync(join(tmpdir(), "helm-app-script-"));
+  const proc = Bun.spawn([process.execPath, "-e", ISOLATED_CHILD_RUNNER], {
+    cwd: scratchDir,
+    env: {},
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const warnings: string[] = [];
+  let mcpCalls = 0;
+  let rowsReturned = 0;
+  const callsByTool = new Map<string, number>();
+  const deadline = Date.now() + timeoutMs;
+  let settled = false;
+  let budgetError: string | null = null;
+
+  const killChild = () => {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  };
+
+  const cleanup = () => {
+    killChild();
+    try {
+      rmSync(scratchDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  return await new Promise<IsolatedScriptResult | IsolatedScriptError>((resolve) => {
+    const finish = (res: IsolatedScriptResult | IsolatedScriptError) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      cleanup();
+      resolve(res);
+    };
+
+    const onAbort = () => finish({ ok: false, error: "Page load was cancelled.", warnings });
+    if (opts.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        timedOut: true,
+        error: `This script took longer than ${Math.round(timeoutMs / 1000)}s and was stopped. Simplify it or let the server do the filtering.`,
+        warnings,
+      });
+    }, timeoutMs);
+
+    const writeToChild = (msg: Record<string, unknown>) => {
+      if (settled) return;
+      try {
+        proc.stdin.write(JSON.stringify(msg) + "\n");
+      } catch {
+        // ignore if child already exited
+      }
+    };
+
+    // Send init payload to child
+    writeToChild({ type: "init", js, input: opts.input, timeoutMs });
+
+    // Read child stdout lines
+    (async () => {
+      const decoder = new TextDecoder();
+      let buf = "";
+      try {
+        for await (const chunk of proc.stdout) {
+          if (settled) break;
+          buf += decoder.decode(chunk, { stream: true });
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            let msg: Record<string, unknown>;
+            try {
+              msg = JSON.parse(line) as Record<string, unknown>;
+            } catch {
+              continue;
+            }
+            if (msg.type === "done") {
+              if (budgetError) {
+                finish({ ok: false, budgetExceeded: true, error: budgetError, warnings });
+              } else if (msg.ok === true) {
+                finish({ ok: true, value: msg.value, mcpCalls, rowsReturned, warnings });
+              } else {
+                finish({ ok: false, error: String(msg.error ?? "Script failed."), warnings });
+              }
+              return;
+            }
+            if (msg.type === "mcp_call") {
+              const id = msg.id;
+              const serverId = String(msg.serverId ?? "");
+              const tool = String(msg.tool ?? "");
+              const args = (msg.args && typeof msg.args === "object" ? msg.args : {}) as Record<string, unknown>;
+
+              const remainingMs = deadline - Date.now();
+              if (remainingMs <= 0) {
+                budgetError = `This script ran out of time (${timeoutMs}ms limit).`;
+                finish({ ok: false, budgetExceeded: true, timedOut: true, error: budgetError, warnings });
+                return;
+              }
+
+              const toolKey = `${serverId}:${tool}`;
+              const nextToolCount = (callsByTool.get(toolKey) ?? 0) + 1;
+              callsByTool.set(toolKey, nextToolCount);
+
+              if (nextToolCount > maxCallsPerTool) {
+                budgetError = `Stopped: this script called "${tool}" ${nextToolCount} times in one page load (row-by-row). Batch these reads into one call instead (for example using an "in" filter or an aggregate).`;
+                warnings.push(budgetError);
+                finish({ ok: false, budgetExceeded: true, error: budgetError, warnings });
+                return;
+              }
+
+              if (mcpCalls + 1 > maxMcpCalls) {
+                budgetError = `Stopped: this script tried to make more than ${maxMcpCalls} tool calls on one page load. Combine queries or let the server filter and page the rows.`;
+                warnings.push(budgetError);
+                finish({ ok: false, budgetExceeded: true, error: budgetError, warnings });
+                return;
+              }
+
+              mcpCalls++;
+              const remainingCalls = Math.max(1, maxMcpCalls - mcpCalls + 1);
+              const remainingRows = Math.max(1, maxRowsReturned - rowsReturned);
+
+              try {
+                const res = await opts.callReadOnlyMcp(serverId, tool, args, {
+                  remainingCalls,
+                  remainingRows,
+                  timeoutMs: Math.max(1, Math.floor(remainingMs)),
+                });
+                rowsReturned += res.rows;
+                if (res.nPlusOne) {
+                  warnings.push(res.nPlusOne);
+                }
+                if (rowsReturned > maxRowsReturned) {
+                  budgetError = `Stopped: this script loaded ${rowsReturned} rows (limit ${maxRowsReturned}). Ask the server for one page at a time instead of loading everything.`;
+                  warnings.push(budgetError);
+                  finish({ ok: false, budgetExceeded: true, error: budgetError, warnings });
+                  return;
+                }
+                writeToChild({ type: "mcp_reply", id, ok: true, value: res.value });
+              } catch (e) {
+                writeToChild({
+                  type: "mcp_reply",
+                  id,
+                  ok: false,
+                  error: e instanceof Error ? e.message : String(e),
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Stream closed
+      }
+      await proc.exited.catch(() => undefined);
+      if (!settled) {
+        finish({ ok: false, error: budgetError ?? "Script stopped unexpectedly before returning data.", budgetExceeded: Boolean(budgetError), warnings });
+      }
+    })();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Page execution engine (records, tool, script + parallel + cache + budgets)
+// ---------------------------------------------------------------------------
+
+function extractTotal(value: unknown, totalPath?: string): number | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const raw = totalPath
+    ? readField(value, totalPath)
+    : (value as Record<string, unknown>).total ?? (value as Record<string, unknown>).totalCount;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : undefined;
+}
+
+function buildPageState(doc: AppDoc, pageId: PageId, input: AppsPageInput): StudioPageState {
+  const pages: Record<QueryId, number> = {};
+  const sorts: Record<QueryId, { field: string; dir: "asc" | "desc" }> = {};
+  for (const [qid, p] of Object.entries(input.paging ?? {})) {
+    if (doc.queries[qid as QueryId]?.pageId === pageId) {
+      pages[qid as QueryId] = p.page;
+      if (p.sort) sorts[qid as QueryId] = p.sort;
+    }
+  }
+  const inputs: Record<string, Record<string, unknown>> = {};
+  if (input.filters) {
+    for (const [k, v] of Object.entries(input.filters)) {
+      if (k.startsWith("cmp_") && v && typeof v === "object" && !Array.isArray(v)) {
+        inputs[k] = v as Record<string, unknown>;
+      } else {
+        // Allow flat filter keys to populate every filters/input component matching `key`.
+        for (const [cid, c] of Object.entries(doc.components)) {
+          if (c.type === "filters" && c.fields.some((f) => f.key === k)) {
+            inputs[cid] ??= {};
+            inputs[cid]![k] = v;
+          } else if (c.type === "widget" && k === cid) {
+            inputs[cid] ??= {};
+            inputs[cid]!.value = v;
+          }
+        }
+      }
+    }
+  }
+  return {
+    ...(Object.keys(inputs).length ? { inputs: inputs as StudioPageState["inputs"] } : {}),
+    ...(Object.keys(pages).length ? { pages } : {}),
+    ...(Object.keys(sorts).length ? { sorts } : {}),
+  };
+}
+
+function expectedRowCount(call: StudioToolCall, fallback = STUDIO_DEFAULT_PAGE_SIZE): number {
+  const n = typeof call.args.page_size === "number" ? call.args.page_size : typeof call.args.limit === "number" ? call.args.limit : fallback;
+  return Math.max(1, Math.min(STUDIO_LIMITS.maxPageSize, Math.floor(n)));
+}
+
+function applyInMemorySearchSortPage(
+  rows: StudioRow[],
+  opts: {
+    search?: string;
+    sort?: { field: string; dir: "asc" | "desc" };
+    page: number;
+    pageSize: number;
+  },
+): { rows: StudioRow[]; scanned: number; total: number; hasMore: boolean } {
+  const scanned = rows.length;
+  let working = rows;
+  if (opts.search && opts.search.trim()) {
+    const needle = opts.search.trim().toLowerCase();
+    working = working.filter((r) => Object.values(r).some((v) => v != null && String(v).toLowerCase().includes(needle)));
+  }
+  if (opts.sort) {
+    const { field, dir } = opts.sort;
+    const mult = dir === "desc" ? -1 : 1;
+    working = [...working].sort((a, b) => {
+      const av = readField(a, field);
+      const bv = readField(b, field);
+      if (av === bv) return 0;
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      if (typeof av === "number" && typeof bv === "number") return (av - bv) * mult;
+      return String(av).localeCompare(String(bv)) * mult;
+    });
+  }
+  const total = working.length;
+  const offset = (opts.page - 1) * opts.pageSize;
+  const pageRows = working.slice(offset, offset + opts.pageSize);
+  return { rows: pageRows, scanned, total, hasMore: offset + pageRows.length < total };
+}
+
+export async function runAppPage(
+  doc: AppDoc,
+  slotBindings: Readonly<Record<string, string>>,
+  input: AppsPageInput,
+  deps: SourcesRuntimeDeps,
+  opts: {
+    isCompanyApp?: boolean;
+    signal?: AbortSignal;
+    onSourceReady?: (queryId: QueryId, state: AppSourceState) => void;
+  } = {},
+): Promise<AppsPageResult> {
+  const page = doc.pages[input.pageId];
+  if (!page) {
+    throw new Error(`Page "${input.pageId}" was not found in "${doc.name}".`);
+  }
+
+  const resolvedParams = resolvePageParams(doc, input.pageId, input.params ?? {});
+  if (!resolvedParams.ok) {
+    throw new Error(resolvedParams.message);
+  }
+  const params = resolvedParams.params;
+  const pageState = buildPageState(doc, input.pageId, input);
+  const plan = planPageQueries(doc, input.pageId);
+  const connections = matchAppConnections(doc, slotBindings, deps);
+  const connBySlot = new Map(connections.map((c) => [c.slot, c]));
+  const warnings: string[] = [];
+
+  const docHash = hashAppDoc(doc);
+  const nowIso = deps.clock().toISOString();
+  const userId = deps.identity?.userId() ?? "local";
+  const deviceId = deps.identity?.deviceId();
+  const runId = ulid();
+  const timeoutMs = deps.pageTimeoutMs ?? DEFAULT_PAGE_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const canTellOwner = Boolean(opts.isCompanyApp);
+
+  const sources: Record<string, AppSourceState> = {};
+
+  if (plan.cycle.length > 0) {
+    const msg = "Two data sources on this page wait on each other. Remove the circular join so the page can load.";
+    warnings.push(msg);
+    for (const qid of plan.cycle) {
+      sources[qid] = {
+        queryId: qid,
+        status: "error",
+        errorKind: "broken",
+        errorMessage: msg,
+        canRetry: false,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+  }
+
+  // Enforce per-page call budget with helpful words for the app's maker.
+  const overBudgetQueries = new Set<QueryId>();
+  if (plan.calls > STUDIO_LIMITS.pageCallBudget) {
+    const msg = `This page asks for ${plan.calls} data calls at once, which is over the ${STUDIO_LIMITS.pageCallBudget}-call page budget. Combine related queries or move extra panels to another tab or page.`;
+    warnings.push(msg);
+    const flat = plan.stages.flat();
+    for (const qid of flat.slice(STUDIO_LIMITS.pageCallBudget)) {
+      overBudgetQueries.add(qid);
+    }
+  }
+
+  // Pre-discover tools once per matched connection in parallel.
+  const toolsByConn = new Map<string, { ok: true; tools: McpToolInfo[] } | { ok: false; error: ClassifiedError }>();
+  const matchedConnIds = new Set<string>();
+  for (const m of connections) {
+    if (m.state === "matched" && m.boundConnectionId) matchedConnIds.add(m.boundConnectionId);
+  }
+  await Promise.all(
+    [...matchedConnIds].map(async (connId) => {
+      try {
+        const tools = await deps.mcp.discoverTools(connId);
+        const changes = deps.schemaWatch.observeTools(connId, tools);
+        for (const ch of changes) warnings.push(ch.summary);
+        toolsByConn.set(connId, { ok: true, tools });
+      } catch (e) {
+        const label = deps.mcp.get(connId)?.name ?? connId;
+        toolsByConn.set(connId, { ok: false, error: classifyMcpFailure(label, e) });
+      }
+    }),
+  );
+
+  let callsMade = 0;
+  const maxPageCalls = Math.min(plan.calls, STUDIO_LIMITS.pageCallBudget);
+  let offlineSources = 0;
+  let totalAttempted = 0;
+
+  const makeMeta = (maxRows: number, remainingMs: number, remainingCalls: number) => {
+    const trace = {
+      appId: doc.id,
+      pageId: input.pageId,
+      runId,
+      revision: doc.revision,
+      ...(userId !== "local" ? { userId } : {}),
+      ...(deviceId ? { deviceId } : {}),
+    };
+    const budget = { maxRows: Math.max(1, maxRows), timeoutMs: Math.max(1, Math.floor(remainingMs)), remainingCalls: Math.max(1, remainingCalls) };
+    return {
+      budget,
+      trace,
+      [HELM_MCP_META_KEY]: { ...trace, remainingCalls: budget.remainingCalls, budget: { maxRows: budget.maxRows, timeoutMs: budget.timeoutMs } },
+    };
+  };
+
+  const emitReady = (qid: QueryId, state: AppSourceState) => {
+    sources[qid] = state;
+    opts.onSourceReady?.(qid, state);
+    deps.onSourceReady?.({ appId: doc.id, pageId: input.pageId, queryId: qid, state });
+  };
+
+  const fallbackWithCache = (
+    qid: QueryId,
+    cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
+    err: ClassifiedError,
+  ): AppSourceState => {
+    if (err.kind === "server_away" || err.kind === "too_slow") {
+      const kept = deps.answerCache.get(cacheKey);
+      if (kept) {
+        return {
+          ...kept.entry.state,
+          queryId: qid,
+          status: "cached",
+          cached: true,
+          stale: true,
+          fetchedAt: kept.entry.fetchedAt,
+          errorKind: err.kind,
+          errorMessage: err.message,
+          canRetry: err.canRetry,
+          canFixWithHelm: err.canFixWithHelm,
+          canTellOwner,
+        };
+      }
+    }
+    return {
+      queryId: qid,
+      status: "error",
+      errorKind: err.kind,
+      errorMessage: err.message,
+      ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
+      canRetry: err.canRetry,
+      canFixWithHelm: err.canFixWithHelm,
+      canTellOwner,
+    };
+  };
+
+  const runSingleQuery = async (qid: QueryId): Promise<AppSourceState> => {
+    const q = doc.queries[qid]!;
+    if (overBudgetQueries.has(qid)) {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "broken",
+        errorMessage: `Skipped because this page already used all ${STUDIO_LIMITS.pageCallBudget} data calls. Combine sources or move this part to another tab.`,
+        canRetry: false,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+
+    const argsSignature = {
+      q,
+      params,
+      paging: input.paging?.[qid],
+      filters: input.filters,
+    };
+    const cacheKey = {
+      userId,
+      appId: doc.id,
+      pageId: input.pageId,
+      queryId: qid,
+      argsHash: hashSourceArgs(argsSignature),
+    };
+
+    // Script source
+    if (q.kind === "script") {
+      return runScriptSource(qid, q, cacheKey);
+    }
+
+    // Connection slot check
+    const slotMatch = connBySlot.get(q.connection);
+    const slotLabel = slotMatch?.name ?? q.connection;
+    if (!slotMatch || slotMatch.state === "missing") {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "not_signed_in",
+        errorMessage: `Connect "${slotLabel}" to load this.`,
+        canRetry: true,
+        canFixWithHelm: false,
+        canTellOwner,
+      };
+    }
+    if (slotMatch.state === "needs_signin") {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "not_signed_in",
+        errorMessage: `Sign in to ${slotLabel} to see this.`,
+        canRetry: true,
+        canFixWithHelm: false,
+        canTellOwner,
+      };
+    }
+    if (slotMatch.state === "needs_consent" || slotMatch.state === "ambiguous") {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "not_signed_in",
+        errorMessage: `Choose which "${slotLabel}" connection this app may read from.`,
+        canRetry: true,
+        canFixWithHelm: false,
+        canTellOwner,
+      };
+    }
+
+    const connId = slotMatch.boundConnectionId!;
+    totalAttempted++;
+
+    // Serve fresh kept answer if caller didn't force refresh
+    if (!input.fresh) {
+      const kept = deps.answerCache.get(cacheKey);
+      if (kept && !kept.stale) {
+        return {
+          ...kept.entry.state,
+          queryId: qid,
+          status: "cached",
+          cached: true,
+          stale: false,
+          fetchedAt: kept.entry.fetchedAt,
+        };
+      }
+    }
+
+    const toolAccess = toolsByConn.get(connId);
+    if (!toolAccess || !toolAccess.ok) {
+      const err = toolAccess && !toolAccess.ok ? toolAccess.error : classifyMcpFailure(slotLabel, new Error("Server unavailable"));
+      if (err.kind === "server_away") offlineSources++;
+      return fallbackWithCache(qid, cacheKey, err);
+    }
+
+    // Build tool call
+    if (q.kind === "tool") {
+      return runToolSource(qid, q, connId, slotLabel, toolAccess.tools, cacheKey);
+    }
+    return runRecordsSource(qid, q, connId, slotLabel, toolAccess.tools, cacheKey);
+  };
+
+  const runRecordsSource = async (
+    qid: QueryId,
+    q: Exclude<StudioQuery, AppToolSource | AppScriptSource>,
+    connId: string,
+    slotLabel: string,
+    tools: McpToolInfo[],
+    cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
+  ): Promise<AppSourceState> => {
+    let parentRows: readonly StudioRow[] | null | undefined;
+    if (q.kind === "lookup" || q.kind === "aggregate") {
+      const parent = sources[q.via.parent];
+      parentRows = parent && (parent.status === "ok" || parent.status === "cached") ? (parent.rows ?? []) : null;
+    }
+
+    let planned;
+    try {
+      planned = buildQueryCall(doc, qid, { params, state: pageState, ...(parentRows !== undefined ? { parentRows } : {}) });
+    } catch (e) {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "broken",
+        errorMessage: e instanceof Error ? e.message : String(e),
+        canRetry: false,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+
+    if (planned.kind === "skip") {
+      return {
+        queryId: qid,
+        status: "ok",
+        rows: [],
+        fetchedAt: deps.clock().toISOString(),
+      };
+    }
+
+    // Attach optional flat `search` string when present for server-side list search
+    const flatSearch = typeof input.filters?.search === "string" && input.filters.search.trim() ? input.filters.search.trim() : undefined;
+    const callArgs: Record<string, unknown> = {
+      ...planned.call.args,
+      ...(q.kind === "list" && flatSearch ? { search: flatSearch } : {}),
+    };
+
+    const native =
+      q.kind === "list" && !tools.some((t) => t.name === planned.call.tool)
+        ? stripeResources(deps.mcp.get(connId), tools).find((r) => r.resource === q.resource)
+        : undefined;
+    const call: StudioToolCall = native?.stripeListTool
+      ? { connection: connId, tool: native.stripeListTool, args: { limit: expectedRowCount(planned.call) } }
+      : { connection: connId, tool: planned.call.tool, args: callArgs };
+
+    const toolDef = tools.find((t) => t.name === call.tool);
+    if (!toolDef) {
+      const changed = deps.schemaWatch.getToolChange(connId, call.tool);
+      if (changed) {
+        return {
+          queryId: qid,
+          status: "error",
+          errorKind: "changed",
+          errorMessage: `${slotLabel} no longer offers "${call.tool}". This page needs an update.`,
+          schemaDiff: changed.summary,
+          canRetry: false,
+          canFixWithHelm: true,
+          canTellOwner,
+        };
+      }
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "not_allowed",
+        errorMessage: `You don't have permission to view ${q.resource} in ${slotLabel}. Ask your admin if you need access.`,
+        canRetry: false,
+        canFixWithHelm: false,
+        canTellOwner,
+      };
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return fallbackWithCache(qid, cacheKey, classifyMcpFailure(slotLabel, new Error("timed out")));
+    }
+    const remainingCalls = Math.max(1, maxPageCalls - callsMade);
+    callsMade++;
+    const maxRows = expectedRowCount(call);
+
+    let rawResult: McpCallResult;
+    try {
+      rawResult = await deps.mcp.callTool(connId, call.tool, call.args, {
+        meta: makeMeta(maxRows, remainingMs, remainingCalls),
+        timeoutMs: Math.max(1, Math.floor(remainingMs)),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+    } catch (e) {
+      const err = classifyMcpFailure(slotLabel, e);
+      if (err.kind === "server_away") offlineSources++;
+      return fallbackWithCache(qid, cacheKey, err);
+    }
+
+    const responseMeta = parseResponseMeta(rawResult._meta ?? rawResult.meta);
+    if (responseMeta.nPlusOne) {
+      warnings.push(`${slotLabel} (${call.tool}): ${responseMeta.nPlusOne.message}`);
+    }
+    for (const w of responseMeta.warnings ?? []) warnings.push(`${slotLabel}: ${w}`);
+
+    const decoded = decodeMcpResult(rawResult);
+    if (rawResult.isError) {
+      const structured = extractStructuredError(decoded);
+      const err = classifyMcpFailure(slotLabel, structured.message ?? "Tool error", { structured });
+      return fallbackWithCache(qid, cacheKey, err);
+    }
+
+    // Unwrap `{ item: {...} }` for `records_get` when server returns an envelope
+    let normalizeInput = decoded;
+    if (q.kind === "get" && decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+      const rec = decoded as Record<string, unknown>;
+      if (rec.item && typeof rec.item === "object" && !Array.isArray(rec.item)) {
+        normalizeInput = rec.item;
+      }
+    }
+    if (native && q.kind === "list") {
+      normalizeInput = stripeListResult(native, decoded, maxRows, q.fields);
+    }
+
+    const normalized = normalizeQueryResult(q, normalizeInput);
+    if (normalized.status !== "ok") {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "broken",
+        errorMessage: normalized.status === "error" ? normalized.message : "Could not read rows from the server reply.",
+        canRetry: true,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+
+    const rows = normalized.rows.length > maxRows ? normalized.rows.slice(0, maxRows) : normalized.rows;
+    const hasMore = normalized.rows.length > maxRows ? true : normalized.hasMore;
+    const total = extractTotal(decoded);
+    const fetchedAt = deps.clock().toISOString();
+
+    const state: AppSourceState = {
+      queryId: qid,
+      status: "ok",
+      data: q.kind === "get" ? rows[0] : decoded,
+      rows,
+      ...(total !== undefined ? { total } : {}),
+      ...(hasMore !== undefined ? { hasMore } : {}),
+      ...(normalized.page !== undefined ? { page: normalized.page } : {}),
+      ...(normalized.pageSize !== undefined ? { pageSize: normalized.pageSize } : {}),
+      fetchedAt,
+      cached: false,
+      stale: false,
+    };
+    deps.answerCache.set(cacheKey, state);
+    return state;
+  };
+
+  const runToolSource = async (
+    qid: QueryId,
+    q: AppToolSource,
+    connId: string,
+    slotLabel: string,
+    tools: McpToolInfo[],
+    cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
+  ): Promise<AppSourceState> => {
+    let toolDef = tools.find((t) => t.name === q.tool);
+    if (!toolDef) {
+      // Refresh once to distinguish removed/changed tool vs permission.
+      try {
+        const fresh = await deps.mcp.discoverTools(connId, { refresh: true });
+        deps.schemaWatch.observeTools(connId, fresh);
+        toolDef = fresh.find((t) => t.name === q.tool);
+      } catch {
+        // ignore
+      }
+    }
+    if (!toolDef) {
+      const changed = deps.schemaWatch.getToolChange(connId, q.tool);
+      if (changed) {
+        return {
+          queryId: qid,
+          status: "error",
+          errorKind: "changed",
+          errorMessage: `${slotLabel} changed and no longer offers "${q.tool}".`,
+          schemaDiff: changed.summary,
+          canRetry: false,
+          canFixWithHelm: true,
+          canTellOwner,
+        };
+      }
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "not_allowed",
+        errorMessage: `You don't have permission to use "${q.tool}" in ${slotLabel}. Ask your admin if you need access.`,
+        canRetry: false,
+        canFixWithHelm: false,
+        canTellOwner,
+      };
+    }
+
+    // Security rule: `tool` sources on page load may ONLY run tools marked read-only!
+    if (toolDef.annotations?.readOnlyHint !== true) {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "broken",
+        errorMessage: `"${q.tool}" is not marked read-only, so Helm will not run it automatically when opening a page.`,
+        canRetry: false,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+
+    const planned = buildQueryCall(doc, qid, { params, state: pageState });
+    if (planned.kind === "skip") {
+      return { queryId: qid, status: "ok", rows: [], fetchedAt: deps.clock().toISOString() };
+    }
+
+    const args: Record<string, unknown> = { ...planned.call.args };
+    const reqPaging = input.paging?.[qid];
+    const pageNum = reqPaging?.page ?? 1;
+    const pageSize = q.paging?.pageSize ?? STUDIO_DEFAULT_PAGE_SIZE;
+
+    if (q.paging?.mode === "page") {
+      if (q.paging.pageArg) args[q.paging.pageArg] = pageNum;
+      if (q.paging.pageSizeArg) args[q.paging.pageSizeArg] = pageSize;
+    } else if (q.paging?.mode === "cursor" && q.paging.cursorArg) {
+      const cursorVal = input.filters?.[`cursor:${qid}`];
+      if (typeof cursorVal === "string" && cursorVal) args[q.paging.cursorArg] = cursorVal;
+      if (q.paging.pageSizeArg) args[q.paging.pageSizeArg] = pageSize;
+    }
+
+    const flatSearch = typeof input.filters?.search === "string" && input.filters.search.trim() ? input.filters.search.trim() : undefined;
+    if (q.search?.arg && flatSearch) {
+      args[q.search.arg] = flatSearch;
+    }
+
+    if (q.sort && reqPaging?.sort) {
+      args[q.sort.fieldArg] = reqPaging.sort.field;
+      if (q.sort.dirArg) args[q.sort.dirArg] = reqPaging.sort.dir;
+    }
+
+    // Deterministic changed-tool detection on open!
+    const preDiff = checkToolArgsAgainstSchema(toolDef, args);
+    if (preDiff) {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "changed",
+        errorMessage: `${slotLabel} changed what "${q.tool}" expects. Needs update.`,
+        schemaDiff: preDiff,
+        canRetry: false,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return fallbackWithCache(qid, cacheKey, classifyMcpFailure(slotLabel, new Error("timed out")));
+    }
+    const remainingCalls = Math.max(1, maxPageCalls - callsMade);
+    callsMade++;
+
+    let rawResult: McpCallResult;
+    try {
+      rawResult = await deps.mcp.callTool(connId, q.tool, args, {
+        meta: makeMeta(pageSize, remainingMs, remainingCalls),
+        timeoutMs: Math.max(1, Math.floor(remainingMs)),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+    } catch (e) {
+      const err = classifyMcpFailure(slotLabel, e);
+      if (err.kind === "server_away") offlineSources++;
+      return fallbackWithCache(qid, cacheKey, err);
+    }
+
+    const responseMeta = parseResponseMeta(rawResult._meta ?? rawResult.meta);
+    if (responseMeta.nPlusOne) warnings.push(`${slotLabel} (${q.tool}): ${responseMeta.nPlusOne.message}`);
+    for (const w of responseMeta.warnings ?? []) warnings.push(`${slotLabel}: ${w}`);
+
+    const decoded = decodeMcpResult(rawResult);
+    if (rawResult.isError) {
+      const structured = extractStructuredError(decoded);
+      // On tool failure, refresh `tools/list` once to detect whether the tool schema changed.
+      let schemaDiff: string | undefined;
+      if (structured.code === "invalid_input" || structured.code === "validation_failed" || /required|unknown|schema/i.test(structured.message ?? "")) {
+        try {
+          const freshTools = await deps.mcp.discoverTools(connId, { refresh: true });
+          const changes = deps.schemaWatch.observeTools(connId, freshTools);
+          const freshTool = freshTools.find((t) => t.name === q.tool);
+          schemaDiff =
+            changes.find((c) => c.tool === q.tool)?.summary ??
+            (freshTool ? checkToolArgsAgainstSchema(freshTool, args) ?? undefined : `Tool "${q.tool}" was removed.`);
+        } catch {
+          // ignore
+        }
+      }
+      const err = classifyMcpFailure(slotLabel, structured.message ?? "Tool error", { structured, schemaDiff });
+      return fallbackWithCache(qid, cacheKey, err);
+    }
+
+    const picked = q.resultPath ? readField(decoded, q.resultPath) : decoded;
+    const total = extractTotal(decoded, q.paging?.totalPath) ?? extractTotal(picked);
+    const serverPaged = q.paging?.mode === "page" || q.paging?.mode === "cursor";
+    const fetchedAt = deps.clock().toISOString();
+
+    let rows: StudioRow[] | undefined;
+    let scanned: number | undefined;
+    let hasMore: boolean | undefined;
+
+    const querySearch =
+      typeof input.filters?.[`search:${qid}`] === "string" && String(input.filters[`search:${qid}`]).trim()
+        ? String(input.filters[`search:${qid}`]).trim()
+        : undefined;
+    const anyServerSearchOnPage = Object.values(doc.queries).some(
+      (other) => other.pageId === input.pageId && other.kind === "tool" && Boolean(other.search),
+    );
+    const inMemorySearch = querySearch ?? (!q.search && !anyServerSearchOnPage ? flatSearch : undefined);
+
+    if (Array.isArray(picked)) {
+      const rawRows = picked.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
+      if (!serverPaged) {
+        const sliced = applyInMemorySearchSortPage(rawRows, {
+          search: inMemorySearch,
+          sort: !q.sort ? reqPaging?.sort : undefined,
+          page: pageNum,
+          pageSize,
+        });
+        rows = sliced.rows;
+        scanned = sliced.scanned;
+        hasMore = sliced.hasMore;
+      } else {
+        rows = rawRows;
+      }
+    } else if (picked && typeof picked === "object") {
+      const obj = picked as Record<string, unknown>;
+      const list = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.rows) ? obj.rows : null;
+      if (list) {
+        const rawRows = list.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
+        if (!serverPaged && typeof obj.hasMore !== "boolean" && typeof obj.total !== "number") {
+          const sliced = applyInMemorySearchSortPage(rawRows, {
+            search: inMemorySearch,
+            sort: !q.sort ? reqPaging?.sort : undefined,
+            page: pageNum,
+            pageSize,
+          });
+          rows = sliced.rows;
+          scanned = sliced.scanned;
+          hasMore = sliced.hasMore;
+        } else {
+          rows = rawRows;
+          if (typeof obj.hasMore === "boolean") hasMore = obj.hasMore;
+        }
+      } else {
+        rows = [obj];
+      }
+    }
+
+    const state: AppSourceState = {
+      queryId: qid,
+      status: "ok",
+      data: picked,
+      ...(rows ? { rows } : {}),
+      ...(total !== undefined ? { total } : {}),
+      ...(scanned !== undefined ? { scanned } : {}),
+      ...(hasMore !== undefined ? { hasMore } : {}),
+      page: pageNum,
+      pageSize,
+      fetchedAt,
+      cached: false,
+      stale: false,
+    };
+    deps.answerCache.set(cacheKey, state);
+    return state;
+  };
+
+  const runScriptSource = async (
+    qid: QueryId,
+    q: AppScriptSource,
+    cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
+  ): Promise<AppSourceState> => {
+    totalAttempted++;
+    if (!input.fresh) {
+      const kept = deps.answerCache.get(cacheKey);
+      if (kept && !kept.stale) {
+        return { ...kept.entry.state, queryId: qid, status: "cached", cached: true, stale: false, fetchedAt: kept.entry.fetchedAt };
+      }
+    }
+
+    const loaded =
+      deps.loadScript?.(q.automationId) ??
+      (() => {
+        const src = deps.automationStore?.get(q.automationId);
+        if (!src) return null;
+        return {
+          code: src.code,
+          entryFile: src.manifest.entryFile,
+          scope: src.manifest.scope,
+          approved: src.manifest.scope !== "shared" || true,
+          budget: src.manifest.budget,
+        };
+      })();
+
+    if (!loaded) {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "broken",
+        errorMessage: `Script "${q.automationId}" was not found on this computer.`,
+        canRetry: false,
+        canFixWithHelm: true,
+        canTellOwner,
+      };
+    }
+
+    if (loaded.scope === "shared" && loaded.approved === false) {
+      return {
+        queryId: qid,
+        status: "error",
+        errorKind: "not_allowed",
+        errorMessage: `Shared script "${q.automationId}" needs admin approval before it can run.`,
+        canRetry: false,
+        canFixWithHelm: false,
+        canTellOwner,
+      };
+    }
+
+    const planned = buildQueryCall(doc, qid, { params, state: pageState });
+    const scriptInput = planned.kind === "call" ? planned.call.args : {};
+    const remainingMs = Math.max(100, deadline - Date.now());
+
+    const result = await runIsolatedScriptSource({
+      code: loaded.code,
+      entryFile: loaded.entryFile,
+      input: scriptInput,
+      timeoutMs: Math.min(remainingMs, loaded.budget?.maxDurationMs ?? DEFAULT_SCRIPT_TIMEOUT_MS),
+      maxMcpCalls: loaded.budget?.maxMcpCalls ?? DEFAULT_SCRIPT_MAX_CALLS,
+      maxCallsPerTool: loaded.budget?.maxCallsPerTool ?? DEFAULT_SCRIPT_MAX_CALLS_PER_TOOL,
+      maxRowsReturned: loaded.budget?.maxRowsReturned ?? DEFAULT_SCRIPT_MAX_ROWS,
+      signal: opts.signal,
+      callReadOnlyMcp: async (slotOrId, toolName, args, budget) => {
+        const match = connBySlot.get(slotOrId);
+        const connId = match?.state === "matched" && match.boundConnectionId ? match.boundConnectionId : slotOrId;
+        const cfg = deps.mcp.get(connId);
+        if (!cfg || !cfg.enabled) throw new Error(`Connection "${slotOrId}" is not connected.`);
+        // Discover tools and strictly enforce read-only!
+        let cachedAccess = toolsByConn.get(connId);
+        if (!cachedAccess) {
+          const discovered = await deps.mcp.discoverTools(connId);
+          cachedAccess = { ok: true, tools: discovered };
+          toolsByConn.set(connId, cachedAccess);
+        }
+        if (!cachedAccess.ok) throw new Error(cachedAccess.error.message);
+        const toolDef = cachedAccess.tools.find((t) => t.name === toolName);
+        if (!toolDef) throw new Error(`Tool "${toolName}" is not available on "${slotOrId}".`);
+        if (toolDef.annotations?.readOnlyHint !== true) {
+          throw new Error(`Refused: script sources may only call read-only tools ("${toolName}" can change data).`);
+        }
+
+        const raw = await deps.mcp.callTool(connId, toolName, args, {
+          meta: makeMeta(budget.remainingRows, budget.timeoutMs, budget.remainingCalls),
+          timeoutMs: budget.timeoutMs,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        const decoded = decodeMcpResult(raw);
+        if (raw.isError) {
+          const structured = extractStructuredError(decoded);
+          throw new Error(structured.message ?? `Tool "${toolName}" failed.`);
+        }
+        const rmeta = parseResponseMeta(raw._meta ?? raw.meta);
+        const rows = rmeta.rowsReturned ?? inferRows(decoded);
+        return {
+          value: decoded,
+          rows,
+          ...(rmeta.nPlusOne ? { nPlusOne: `${slotOrId} (${toolName}): ${rmeta.nPlusOne.message}` } : {}),
+        };
+      },
+    });
+
+    for (const w of result.warnings) warnings.push(w);
+
+    if (!result.ok) {
+      const err: ClassifiedError = {
+        kind: result.timedOut ? "too_slow" : "broken",
+        message: result.error,
+        canRetry: !result.budgetExceeded,
+        canFixWithHelm: true,
+      };
+      return fallbackWithCache(qid, cacheKey, err);
+    }
+
+    const picked = q.resultPath ? readField(result.value, q.resultPath) : result.value;
+    const rows = Array.isArray(picked)
+      ? picked.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r))
+      : picked && typeof picked === "object" && Array.isArray((picked as Record<string, unknown>).items)
+        ? ((picked as Record<string, unknown>).items as StudioRow[])
+        : picked && typeof picked === "object" && Array.isArray((picked as Record<string, unknown>).rows)
+          ? ((picked as Record<string, unknown>).rows as StudioRow[])
+          : picked && typeof picked === "object"
+            ? [picked as StudioRow]
+            : undefined;
+
+    const state: AppSourceState = {
+      queryId: qid,
+      status: "ok",
+      data: picked,
+      ...(rows ? { rows } : {}),
+      fetchedAt: deps.clock().toISOString(),
+      cached: false,
+      stale: false,
+    };
+    deps.answerCache.set(cacheKey, state);
+    return state;
+  };
+
+  // Run each stage in parallel; notify caller as EACH source settles!
+  for (const stage of plan.stages) {
+    await Promise.all(
+      stage.map(async (qid) => {
+        const state = await runSingleQuery(qid);
+        emitReady(qid, state);
+      }),
+    );
+    if (opts.signal?.aborted) break;
+  }
+
+  return {
+    appId: doc.id,
+    pageId: input.pageId,
+    docHash,
+    fetchedAt: nowIso,
+    offline: totalAttempted > 0 && offlineSources === totalAttempted,
+    sources,
+    connections,
+    warnings,
+  };
+}

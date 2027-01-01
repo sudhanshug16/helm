@@ -1,0 +1,820 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HelmCore } from "@helm/core";
+import {
+  type ActionId,
+  type AppAction,
+  type AppActionAfter,
+  type AppActionConfirm,
+  type AppActionValue,
+  type AppDoc,
+  type AppFormComponent,
+  type AppsActionInput,
+  type AppsActionResult,
+  HELM_MCP_META_KEY,
+  readField,
+  renderConfirmText,
+  STUDIO_LIMITS,
+  STUDIO_RESERVED_TOOLS,
+  type StudioBatchAction,
+  type StudioRow,
+  ulid,
+} from "@helm/protocol";
+import { decodeMcpResult } from "../automations/runner";
+import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
+import type { McpOAuthManager } from "../tools/mcp-oauth";
+import { AppAnswerCache, ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
+import { AppSchemaWatch, checkToolArgsAgainstSchema, toolUiMeta, toolUndoableHint } from "./schema-watch";
+import { classifyMcpFailure, extractStructuredError, matchAppConnections, type RuntimeMcpClient } from "./sources";
+
+const ACTION_TIMEOUT_MS = 60_000;
+const MAX_LEDGER_ENTRIES = 500;
+const MAX_RESULT_JSON_BYTES = 64_000;
+
+export interface ActionLedgerEntry {
+  requestId: string;
+  appId: string;
+  actionKey: string;
+  connection: string;
+  tool: string;
+  args: Record<string, unknown>;
+  status: "in_flight" | "done" | "uncertain" | "error";
+  startedAt: string;
+  finishedAt?: string;
+  message?: string;
+  result?: unknown;
+  fieldErrors?: Record<string, string>;
+  undoable?: boolean;
+}
+
+/**
+ * Pod-local persistent ledger for once-per-press action execution (`0600`).
+ *
+ * Guarantees:
+ * - Written to disk as `in_flight` BEFORE the external MCP tool call is sent.
+ * - Any `in_flight` entry still present on disk after a daemon restart becomes `uncertain`
+ *   and is NEVER silently re-sent.
+ * - Completed (`done`) and `uncertain` entries can be looked up by `requestId` or appId.
+ */
+export class ActionRequestLedger {
+  private readonly filePath?: string;
+  private readonly entries = new Map<string, ActionLedgerEntry>();
+  private readonly inFlightPromises = new Map<string, Promise<AppsActionResult>>();
+  private readonly clock: () => Date;
+
+  constructor(opts: { dataDir?: string; clock?: () => Date } = {}) {
+    this.clock = opts.clock ?? (() => new Date());
+    if (opts.dataDir) {
+      const dir = join(opts.dataDir, "apps-cache");
+      ensurePrivateDir0700(dir);
+      this.filePath = join(dir, "action-ledger.json");
+      this.loadAndRecover();
+    }
+  }
+
+  private loadAndRecover(): void {
+    if (!this.filePath || !existsSync(this.filePath)) return;
+    let mutated = false;
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as ActionLedgerEntry[];
+      if (Array.isArray(parsed)) {
+        for (const entry of parsed) {
+          if (!entry || typeof entry.requestId !== "string") continue;
+          if (entry.status === "in_flight") {
+            // Daemon restarted while this call was in flight -> uncertain, never silently re-send!
+            entry.status = "uncertain";
+            entry.finishedAt = this.clock().toISOString();
+            entry.message =
+              "We don't know whether this worked because Helm restarted while it was running. Check the record before trying again.";
+            mutated = true;
+          }
+          this.entries.set(entry.requestId, entry);
+        }
+      }
+    } catch {
+      // Ignore corrupt ledger file
+    }
+    if (mutated) this.persist();
+  }
+
+  private persist(): void {
+    if (!this.filePath) return;
+    const list = [...this.entries.values()];
+    if (list.length > MAX_LEDGER_ENTRIES) {
+      list.splice(0, list.length - MAX_LEDGER_ENTRIES);
+      this.entries.clear();
+      for (const e of list) this.entries.set(e.requestId, e);
+    }
+    writePrivateFile0600(this.filePath, JSON.stringify(list));
+  }
+
+  get(requestId: string): ActionLedgerEntry | undefined {
+    return this.entries.get(requestId);
+  }
+
+  list(appId?: string): ActionLedgerEntry[] {
+    const all = [...this.entries.values()];
+    return (appId ? all.filter((e) => e.appId === appId) : all).reverse();
+  }
+
+  getInFlightPromise(requestId: string): Promise<AppsActionResult> | undefined {
+    return this.inFlightPromises.get(requestId);
+  }
+
+  setInFlightPromise(requestId: string, promise: Promise<AppsActionResult>): void {
+    this.inFlightPromises.set(requestId, promise);
+    void promise.finally(() => {
+      if (this.inFlightPromises.get(requestId) === promise) {
+        this.inFlightPromises.delete(requestId);
+      }
+    });
+  }
+
+  markInFlight(entry: Omit<ActionLedgerEntry, "status" | "startedAt">): ActionLedgerEntry {
+    const full: ActionLedgerEntry = {
+      ...entry,
+      status: "in_flight",
+      startedAt: this.clock().toISOString(),
+    };
+    this.entries.set(full.requestId, full);
+    this.persist();
+    return full;
+  }
+
+  update(requestId: string, patch: Partial<ActionLedgerEntry>): ActionLedgerEntry | undefined {
+    const cur = this.entries.get(requestId);
+    if (!cur) return undefined;
+    const next: ActionLedgerEntry = { ...cur, ...patch, finishedAt: this.clock().toISOString() };
+    this.entries.set(requestId, next);
+    this.persist();
+    return next;
+  }
+
+  purgeAll(): void {
+    this.entries.clear();
+    if (this.filePath && existsSync(this.filePath)) {
+      writePrivateFile0600(this.filePath, "[]");
+    }
+  }
+}
+
+export interface ActionsRuntimeDeps {
+  core: HelmCore;
+  mcp: RuntimeMcpClient;
+  mcpOAuth?: Pick<McpOAuthManager, "status" | "hasTokens">;
+  answerCache: AppAnswerCache;
+  schemaWatch: AppSchemaWatch;
+  ledger: ActionRequestLedger;
+  clock: () => Date;
+  identity?: { userId(): string | undefined; deviceId(): string | undefined };
+}
+
+interface ResolvedActionSpec {
+  label: string;
+  connectionSlot: string;
+  tool: string;
+  args: Record<string, unknown>;
+  confirm?: AppActionConfirm;
+  after?: AppActionAfter;
+  fromCodePart: boolean;
+  selectionCount: number;
+  form?: AppFormComponent;
+  batchAction?: StudioBatchAction;
+}
+
+function resolveActionValue(
+  val: AppActionValue,
+  ctx: {
+    params: Record<string, unknown>;
+    args: Record<string, unknown>;
+    row?: StudioRow;
+    rowIds?: string[];
+  },
+): unknown {
+  if ("const" in val) return val.const;
+  if ("param" in val) return ctx.params[val.param];
+  if ("form" in val) return ctx.args[val.form];
+  if ("row" in val) return ctx.row ? readField(ctx.row, val.row) : undefined;
+  if ("selection" in val) return ctx.rowIds ?? [];
+  if ("input" in val) {
+    const compInputs = ctx.args[val.input];
+    if (compInputs && typeof compInputs === "object" && !Array.isArray(compInputs)) {
+      return (compInputs as Record<string, unknown>)[val.key];
+    }
+    return ctx.args[val.key];
+  }
+  return undefined;
+}
+
+function resolveAppActionArgs(
+  action: AppAction,
+  ctx: {
+    params: Record<string, unknown>;
+    args: Record<string, unknown>;
+    row?: StudioRow;
+    rowIds?: string[];
+  },
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(action.input)) {
+    const resolved = resolveActionValue(v, ctx);
+    if (resolved !== undefined) out[k] = resolved;
+  }
+  return out;
+}
+
+function validateFormArgs(
+  form: AppFormComponent,
+  resolvedArgs: Record<string, unknown>,
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  for (const field of form.fields) {
+    const val = resolvedArgs[field.name];
+    const empty = val === undefined || val === null || val === "" || (Array.isArray(val) && val.length === 0);
+    if (field.required && empty) {
+      errors[field.name] = `${field.label} is required.`;
+      continue;
+    }
+    if (empty) continue;
+    if (field.input === "number") {
+      const n = typeof val === "number" ? val : Number(val);
+      if (!Number.isFinite(n)) {
+        errors[field.name] = `${field.label} must be a number.`;
+      } else {
+        resolvedArgs[field.name] = n;
+      }
+    } else if (field.input === "boolean") {
+      if (typeof val !== "boolean") {
+        errors[field.name] = `${field.label} must be yes or no.`;
+      }
+    } else if (field.input === "select" && field.options?.length) {
+      const valid = field.options.some((o) => String(o.value) === String(val));
+      if (!valid) errors[field.name] = `Choose a valid option for ${field.label}.`;
+    }
+  }
+  return errors;
+}
+
+function resolveActionTarget(
+  doc: AppDoc,
+  input: AppsActionInput,
+): { ok: true; spec: ResolvedActionSpec } | { ok: false; message: string; fieldErrors?: Record<string, string> } {
+  const params = input.params ?? {};
+  const args = input.args ?? {};
+  const row = input.row;
+  const rowIds = input.rowIds ? [...new Set(input.rowIds)] : undefined;
+
+  const comp = input.componentId ? doc.components[input.componentId] : undefined;
+
+  // 1. Code part: ONLY declared actions listed in `component.actions` are permitted!
+  if (comp?.type === "code") {
+    const requestedId = (input.actionId ?? input.actionKey) as ActionId;
+    const allowedIds = comp.actions ?? [];
+    if (!allowedIds.includes(requestedId)) {
+      return {
+        ok: false,
+        message: `This custom part is not allowed to run "${requestedId}". Only declared actions attached to this part can run.`,
+      };
+    }
+    const action = doc.actions?.[requestedId];
+    if (!action) {
+      return { ok: false, message: `Action "${requestedId}" does not exist in this app.` };
+    }
+    return {
+      ok: true,
+      spec: {
+        label: action.label,
+        connectionSlot: action.connection,
+        tool: action.tool,
+        args: resolveAppActionArgs(action, { params, args, row, rowIds }),
+        confirm: action.confirm,
+        after: action.after,
+        fromCodePart: true,
+        selectionCount: rowIds?.length ?? 1,
+      },
+    };
+  }
+
+  // 2. Form submission
+  if (comp?.type === "form") {
+    const resolved: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(comp.fixedInput ?? {})) {
+      const val = resolveActionValue(v, { params, args, row, rowIds });
+      if (val !== undefined) resolved[k] = val;
+    }
+    for (const field of comp.fields) {
+      if (args[field.name] !== undefined) {
+        resolved[field.name] = args[field.name];
+      } else if (field.defaultValue !== undefined) {
+        resolved[field.name] = field.defaultValue;
+      }
+    }
+    const fieldErrors = validateFormArgs(comp, resolved);
+    if (Object.keys(fieldErrors).length > 0) {
+      return {
+        ok: false,
+        message: "Please fix the highlighted fields.",
+        fieldErrors,
+      };
+    }
+    return {
+      ok: true,
+      spec: {
+        label: comp.submitLabel ?? comp.title ?? "Submit form",
+        connectionSlot: comp.connection,
+        tool: comp.tool,
+        args: resolved,
+        confirm: comp.confirm,
+        after: comp.after,
+        fromCodePart: false,
+        selectionCount: 1,
+        form: comp,
+      },
+    };
+  }
+
+  // 3. Table component: batchAction or rowButton action
+  if (comp?.type === "table") {
+    if (input.actionKey === "batch" || (comp.batchAction && rowIds && rowIds.length > 0 && !comp.rowButtons?.some((b) => b.id === input.actionKey || b.label === input.actionKey))) {
+      const batch = comp.batchAction;
+      if (!batch) return { ok: false, message: "This table does not have a batch action." };
+      const ids = rowIds ?? [];
+      if (ids.length === 0) return { ok: false, message: "Select at least one row first." };
+      const max = batch.maxSelected ?? STUDIO_LIMITS.maxSelection;
+      if (ids.length > max) return { ok: false, message: `Select at most ${max} rows at once.` };
+      const resolved: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(batch.input)) {
+        if ("selection" in v) resolved[k] = ids;
+        else if ("const" in v) resolved[k] = v.const;
+        else if ("param" in v) {
+          if (params[v.param] === undefined) return { ok: false, message: `Missing required value "${v.param}".` };
+          resolved[k] = params[v.param];
+        }
+      }
+      return {
+        ok: true,
+        spec: {
+          label: batch.label,
+          connectionSlot: batch.connection,
+          tool: batch.tool,
+          args: resolved,
+          confirm: batch.confirm,
+          after: { refresh: true },
+          fromCodePart: false,
+          selectionCount: ids.length,
+          batchAction: batch,
+        },
+      };
+    }
+    const btn = (comp.rowButtons ?? []).find(
+      (b, idx) =>
+        b.action &&
+        (b.id === input.actionKey ||
+          b.action.id === input.actionKey ||
+          b.label === input.actionKey ||
+          input.actionKey === `rowButton:${idx}`),
+    );
+    if (btn?.action) {
+      return {
+        ok: true,
+        spec: {
+          label: btn.action.label,
+          connectionSlot: btn.action.connection,
+          tool: btn.action.tool,
+          args: resolveAppActionArgs(btn.action, { params, args, row, rowIds }),
+          confirm: btn.action.confirm,
+          after: btn.action.after,
+          fromCodePart: false,
+          selectionCount: 1,
+        },
+      };
+    }
+  }
+
+  // 4. Detail component action
+  if (comp?.type === "detail") {
+    const act = (comp.actions ?? []).find(
+      (a, idx) => a.id === input.actionKey || a.label === input.actionKey || input.actionKey === `detailAction:${idx}`,
+    );
+    if (act) {
+      return {
+        ok: true,
+        spec: {
+          label: act.label,
+          connectionSlot: act.connection,
+          tool: act.tool,
+          args: resolveAppActionArgs(act, { params, args, row, rowIds }),
+          confirm: act.confirm,
+          after: act.after,
+          fromCodePart: false,
+          selectionCount: 1,
+        },
+      };
+    }
+  }
+
+  // 5. Widget button action
+  if (comp?.type === "widget" && comp.kind === "button" && comp.action === "tool") {
+    const act = comp.toolAction ?? (comp.actionId ? doc.actions?.[comp.actionId] : undefined);
+    if (act) {
+      return {
+        ok: true,
+        spec: {
+          label: act.label,
+          connectionSlot: act.connection,
+          tool: act.tool,
+          args: resolveAppActionArgs(act, { params, args, row, rowIds }),
+          confirm: act.confirm,
+          after: act.after,
+          fromCodePart: false,
+          selectionCount: 1,
+        },
+      };
+    }
+  }
+
+  // 6. Top-level declared action (`doc.actions[actionId]`)
+  const topId = (input.actionId ?? input.actionKey) as ActionId;
+  const declared = doc.actions?.[topId];
+  if (declared) {
+    return {
+      ok: true,
+      spec: {
+        label: declared.label,
+        connectionSlot: declared.connection,
+        tool: declared.tool,
+        args: resolveAppActionArgs(declared, { params, args, row, rowIds }),
+        confirm: declared.confirm,
+        after: declared.after,
+        fromCodePart: false,
+        selectionCount: rowIds?.length ?? 1,
+      },
+    };
+  }
+
+  return { ok: false, message: `Action "${input.actionKey}" was not found in this app.` };
+}
+
+function boundedJson(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  try {
+    const s = JSON.stringify(value);
+    if (s.length <= MAX_RESULT_JSON_BYTES) return JSON.parse(s);
+    return { truncated: true };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Build confirmation copy that NEVER lets a dangerous tool hide behind friendly words.
+ * Always pairs Helm's unforgeable `summary` (server, real tool name, resolved args)
+ * with explicit danger wording when the server marks the tool destructive.
+ */
+function buildConfirmationCopy(
+  spec: ResolvedActionSpec,
+  toolDef: McpToolInfo,
+  connLabel: string,
+  row?: StudioRow,
+): { title: string; message: string; confirmLabel: string } {
+  const isDestructive = toolDef.annotations?.destructiveHint === true;
+  const serverUi = toolUiMeta(toolDef);
+  const ctx = { count: spec.selectionCount, ...(row ? { record: row } : {}) };
+
+  const appTitle = spec.confirm?.title ? renderConfirmText(spec.confirm.title, ctx) : `${spec.label}?`;
+  const appMessage = spec.confirm?.message ? renderConfirmText(spec.confirm.message, ctx) : undefined;
+  const serverConfirm = serverUi.confirm;
+
+  const argsPreview = Object.entries(spec.args)
+    .filter(([k]) => k !== "idempotency_key" && k !== "idempotencyKey")
+    .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join(", ");
+
+  if (isDestructive) {
+    const warning = `Permanent action — runs "${toolDef.name}" on ${connLabel}${argsPreview ? ` (${argsPreview})` : ""}.`;
+    const parts = [warning, serverConfirm, appMessage].filter((p, i, arr) => p && arr.indexOf(p) === i);
+    return {
+      title: `Confirm permanent action: ${toolDef.name}`,
+      message: parts.join(" "),
+      confirmLabel: spec.confirm?.confirmLabel ?? `Run ${toolDef.name}`,
+    };
+  }
+
+  const helmLine = `Runs "${toolDef.name}" on ${connLabel}${argsPreview ? ` (${argsPreview})` : ""}.`;
+  const parts = [appMessage, serverConfirm, helmLine].filter((p, i, arr) => p && arr.indexOf(p) === i);
+  return {
+    title: appTitle,
+    message: parts.join(" "),
+    confirmLabel: spec.confirm?.confirmLabel ?? spec.label,
+  };
+}
+
+export async function runAppAction(
+  doc: AppDoc,
+  slotBindings: Readonly<Record<string, string>>,
+  input: AppsActionInput,
+  deps: ActionsRuntimeDeps,
+  signal?: AbortSignal,
+): Promise<AppsActionResult> {
+  // 0. Check ledger & in-flight deduplication SYNCHRONOUSLY before any `await` (unless dryRun)
+  // so two concurrent double-clicks on the same tick NEVER send an action twice!
+  if (!input.dryRun) {
+    const inFlight = deps.ledger.getInFlightPromise(input.requestId);
+    if (inFlight) {
+      return await inFlight;
+    }
+    const existing = deps.ledger.get(input.requestId);
+    if (existing) {
+      const summary = {
+        connection: existing.connection,
+        tool: existing.tool,
+        args: existing.args,
+        ...(existing.undoable !== undefined ? { undoable: existing.undoable } : {}),
+      };
+      if (existing.status === "done") {
+        return {
+          ok: true,
+          status: "done",
+          requestId: input.requestId,
+          summary,
+          message: existing.message ?? "Already completed.",
+          ...(existing.result !== undefined ? { result: existing.result } : {}),
+        };
+      }
+      if (existing.status === "uncertain" || existing.status === "in_flight") {
+        return {
+          ok: false,
+          status: "uncertain",
+          requestId: input.requestId,
+          summary,
+          message:
+            existing.message ??
+            "We don't know whether this worked. Check the record before trying again.",
+        };
+      }
+      // Prior explicit application error -> return stored error for this requestId
+      return {
+        ok: false,
+        status: "error",
+        requestId: input.requestId,
+        summary,
+        message: existing.message ?? "This action could not be completed.",
+        ...(existing.fieldErrors ? { fieldErrors: existing.fieldErrors } : {}),
+      };
+    }
+  }
+
+  const runPromise = runAppActionInner(doc, slotBindings, input, deps, signal);
+  if (!input.dryRun) {
+    deps.ledger.setInFlightPromise(input.requestId, runPromise);
+  }
+  return await runPromise;
+}
+
+async function runAppActionInner(
+  doc: AppDoc,
+  slotBindings: Readonly<Record<string, string>>,
+  input: AppsActionInput,
+  deps: ActionsRuntimeDeps,
+  signal?: AbortSignal,
+): Promise<AppsActionResult> {
+
+  // 1. Resolve the action from the AppDoc (never trust client-supplied tool names)
+  const resolved = resolveActionTarget(doc, input);
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      message: resolved.message,
+      ...(resolved.fieldErrors ? { fieldErrors: resolved.fieldErrors } : {}),
+    };
+  }
+  const spec = resolved.spec;
+
+  if (STUDIO_RESERVED_TOOLS.includes(spec.tool)) {
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      message: `"${spec.tool}" is a read tool and cannot be run as an action.`,
+    };
+  }
+
+  // 2. Match connection slot
+  const matches = matchAppConnections(doc, slotBindings, deps);
+  const slotMatch = matches.find((m) => m.slot === spec.connectionSlot);
+  const connLabel = slotMatch?.name ?? spec.connectionSlot;
+  if (!slotMatch || slotMatch.state !== "matched" || !slotMatch.boundConnectionId) {
+    const msg =
+      slotMatch?.state === "needs_signin"
+        ? `Sign in to ${connLabel} before running this.`
+        : slotMatch?.state === "needs_consent" || slotMatch?.state === "ambiguous"
+          ? `Choose which "${connLabel}" connection this app may use before running this.`
+          : `Connect "${connLabel}" before running this.`;
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      message: msg,
+    };
+  }
+
+  const connId = slotMatch.boundConnectionId;
+
+  // 3. Discover tools & verify caller has access + schema compatibility
+  let tools: McpToolInfo[];
+  try {
+    tools = await deps.mcp.discoverTools(connId);
+    deps.schemaWatch.observeTools(connId, tools);
+  } catch (e) {
+    const classified = classifyMcpFailure(connLabel, e);
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      message: classified.message,
+    };
+  }
+
+  const toolDef = tools.find((t) => t.name === spec.tool);
+  if (!toolDef) {
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      message: `You don't have permission to run "${spec.label}" in ${connLabel}. Ask your admin if you need access.`,
+    };
+  }
+
+  // Check schema compatibility before confirming or sending
+  const schemaDiff = checkToolArgsAgainstSchema(toolDef, spec.args);
+  if (schemaDiff) {
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      message: `${connLabel} changed what "${spec.tool}" expects (${schemaDiff}). Needs update.`,
+    };
+  }
+
+  const isReadOnly = toolDef.annotations?.readOnlyHint === true;
+  const isDestructive = toolDef.annotations?.destructiveHint === true;
+  const isUndoable = !isDestructive && toolUndoableHint(toolDef);
+  const summary = {
+    connection: connLabel,
+    tool: toolDef.name,
+    args: { ...spec.args },
+    undoable: isUndoable,
+  };
+
+  // 4. Dry run (Changing mode preview: resolve & validate without touching external server)
+  if (input.dryRun) {
+    return {
+      ok: true,
+      status: "dry_run",
+      requestId: input.requestId,
+      summary,
+      confirm: buildConfirmationCopy(spec, toolDef, connLabel, input.row),
+      message: "Trying out: nothing was sent.",
+      ...(spec.after?.refresh !== undefined ? { refresh: spec.after.refresh } : {}),
+      ...(spec.after?.goTo ? { goTo: spec.after.goTo } : {}),
+    };
+  }
+
+  // 5. Confirmation gate:
+  // - Non-read-only tools ALWAYS ask unless undoable + opted in + NOT from a code part + NOT destructive.
+  const canSkipConfirm =
+    isReadOnly ||
+    (isUndoable && !isDestructive && !spec.fromCodePart && spec.confirm?.skipIfUndoable === true);
+
+  if (!canSkipConfirm && input.confirmed !== true) {
+    const confirm = buildConfirmationCopy(spec, toolDef, connLabel, input.row);
+    return {
+      ok: true,
+      status: "needs_confirm",
+      requestId: input.requestId,
+      summary,
+      confirm,
+      message: confirm.message,
+    };
+  }
+
+  // 6. Execute ONCE, guarded by persistent ledger.
+  const sendArgs: Record<string, unknown> = { ...spec.args };
+  const schemaProps =
+    toolDef.inputSchema && typeof toolDef.inputSchema.properties === "object" && toolDef.inputSchema.properties
+      ? (toolDef.inputSchema.properties as Record<string, unknown>)
+      : {};
+  if ("idempotency_key" in schemaProps && sendArgs.idempotency_key === undefined) {
+    sendArgs.idempotency_key = input.requestId;
+  } else if ("idempotencyKey" in schemaProps && sendArgs.idempotencyKey === undefined) {
+    sendArgs.idempotencyKey = input.requestId;
+  }
+
+  // Persist `in_flight` BEFORE sending to the server!
+  deps.ledger.markInFlight({
+    requestId: input.requestId,
+    appId: doc.id,
+    actionKey: input.actionKey,
+    connection: connLabel,
+    tool: toolDef.name,
+    args: spec.args,
+    undoable: isUndoable,
+  });
+
+  const userId = deps.identity?.userId();
+  const deviceId = deps.identity?.deviceId();
+  const runId = ulid();
+  const trace = {
+    appId: doc.id,
+    actionKey: input.actionKey,
+    requestId: input.requestId,
+    runId,
+    revision: doc.revision,
+    ...(userId ? { userId } : {}),
+    ...(deviceId ? { deviceId } : {}),
+  };
+
+  let rawResult: McpCallResult;
+  try {
+    rawResult = await deps.mcp.callTool(connId, toolDef.name, sendArgs, {
+      meta: {
+        idempotencyKey: input.requestId,
+        budget: { maxRows: Math.max(1, spec.selectionCount), timeoutMs: ACTION_TIMEOUT_MS, remainingCalls: 1 },
+        trace,
+        [HELM_MCP_META_KEY]: { ...trace, remainingCalls: 1 },
+      },
+      timeoutMs: ACTION_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
+    });
+  } catch {
+    // Reply lost / connection dropped / timed out AFTER sending -> UNCERTAIN! Never silently repeat!
+    const uncertainMsg =
+      `We don't know whether "${spec.label}" worked because the connection dropped before ${connLabel} replied. Check the record before trying again.`;
+    deps.ledger.update(input.requestId, {
+      status: "uncertain",
+      message: uncertainMsg,
+    });
+    return {
+      ok: false,
+      status: "uncertain",
+      requestId: input.requestId,
+      summary,
+      message: uncertainMsg,
+      ...(spec.after?.goTo ? { goTo: spec.after.goTo } : {}),
+    };
+  }
+
+  const decoded = decodeMcpResult(rawResult);
+  if (rawResult.isError) {
+    const structured = extractStructuredError(decoded);
+    const classified = classifyMcpFailure(connLabel, structured.message ?? "Action failed", { structured });
+    const msg =
+      classified.kind === "not_allowed"
+        ? `You don't have permission to do this in ${connLabel}. Ask your admin if you need access.`
+        : structured.message ?? classified.message;
+    deps.ledger.update(input.requestId, {
+      status: "error",
+      message: msg,
+      ...(structured.fields ? { fieldErrors: structured.fields } : {}),
+    });
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      summary,
+      message: msg,
+      ...(structured.fields ? { fieldErrors: structured.fields } : {}),
+    };
+  }
+
+  const body = decoded && typeof decoded === "object" && !Array.isArray(decoded) ? (decoded as Record<string, unknown>) : undefined;
+  const serverMessage = typeof body?.message === "string" ? body.message.slice(0, 400) : undefined;
+  const doneMessage = spec.after?.say ?? serverMessage ?? `${spec.label} done.`;
+  const safeResult = boundedJson(decoded);
+
+  deps.ledger.update(input.requestId, {
+    status: "done",
+    message: doneMessage,
+    ...(safeResult !== undefined ? { result: safeResult } : {}),
+  });
+
+  // Invalidate kept answers so refreshed views reflect the write.
+  if (Array.isArray(spec.after?.refresh)) {
+    deps.answerCache.invalidateApp(doc.id, spec.after.refresh);
+  } else if (spec.after?.refresh !== false) {
+    deps.answerCache.invalidateApp(doc.id);
+  }
+
+  return {
+    ok: true,
+    status: "done",
+    requestId: input.requestId,
+    summary,
+    message: doneMessage,
+    ...(spec.after?.refresh !== undefined ? { refresh: spec.after.refresh } : { refresh: true }),
+    ...(spec.after?.goTo ? { goTo: spec.after.goTo } : {}),
+    ...(safeResult !== undefined ? { result: safeResult } : {}),
+  };
+}

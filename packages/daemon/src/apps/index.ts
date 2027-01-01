@@ -1,11 +1,20 @@
 import type { HelmCore } from "@helm/core";
-import { AppRuntimeService } from "./runtime-service";
+import { AppRuntimeService, type AppRuntimeServiceDeps } from "./runtime-service";
 import { AppStoreService } from "./store-service";
 import { AppSyncService } from "./sync-service";
 
 export { AppStoreService, toAppSummary, toVersionSummary } from "./store-service";
-export { AppRuntimeService } from "./runtime-service";
+export { AppRuntimeService, type AppRuntimeServiceDeps, type FlaggedAppIssue } from "./runtime-service";
 export { AppSyncService } from "./sync-service";
+export { ActionRequestLedger, type ActionLedgerEntry } from "./actions";
+export { AppAnswerCache, hashSourceArgs } from "./answer-cache";
+export { AppSchemaWatch, type ToolSchemaChange } from "./schema-watch";
+export { runIsolatedScriptSource, matchAppConnections } from "./sources";
+export { buildAutoPageDoc, buildFormFieldsFromTool } from "./auto-pages";
+
+export interface AppsServiceDeps {
+  runtime?: AppRuntimeServiceDeps;
+}
 
 /**
  * Facade mounted on `HelmDaemon` (`daemon.apps`) separating:
@@ -18,9 +27,9 @@ export class AppsService {
   readonly runtime: AppRuntimeService;
   readonly sync: AppSyncService;
 
-  constructor(core: HelmCore) {
+  constructor(core: HelmCore, deps: AppsServiceDeps = {}) {
     this.store = new AppStoreService(core);
-    this.runtime = new AppRuntimeService(core);
+    this.runtime = new AppRuntimeService(core, deps.runtime);
     this.sync = new AppSyncService();
   }
 }

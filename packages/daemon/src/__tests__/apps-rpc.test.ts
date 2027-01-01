@@ -112,23 +112,29 @@ describe("Unified apps.* and company.* RPCs", () => {
     if (del.ok) expect((del.result as { deleted: boolean }).deleted).toBe(true);
   });
 
-  test("unimplemented A3/A4 RPCs validate input and answer with plain unavailable errors", async () => {
+  test("A4 runtime RPCs execute live and unimplemented A3 RPCs answer with plain unavailable errors", async () => {
     const d = makeDaemon();
-    const created = await rpc(d, "apps.create", { name: "Stub Check" });
+    const created = await rpc(d, "apps.create", { name: "Runtime Check" });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
     const { doc } = created.result as { doc: { id: AppId; homePageId: PageId } };
 
+    // A4 runtime RPCs are implemented and return real results
+    const pageRes = await rpc(d, "apps.page", { appId: doc.id, pageId: doc.homePageId });
+    expect(pageRes.ok).toBe(true);
+    const liveCheckRes = await rpc(d, "apps.check", { appId: doc.id, live: true });
+    expect(liveCheckRes.ok).toBe(true);
+    const connsRes = await rpc(d, "apps.connections", { appId: doc.id });
+    expect(connsRes.ok).toBe(true);
+    const histRes = await rpc(d, "apps.recordHistory", { connection: "erp", resource: "order", recordId: "42" });
+    expect(histRes.ok).toBe(true);
+    const cmtsRes = await rpc(d, "apps.recordComments", { connection: "erp", resource: "order", recordId: "42" });
+    expect(cmtsRes.ok).toBe(true);
+    const flagRes = await rpc(d, "apps.flagIssue", { appId: doc.id, title: "Slow table" });
+    expect(flagRes.ok).toBe(true);
+
+    // A3 Hub/sync RPCs remain stubbed until A3 lands
     const stubCalls: [string, unknown][] = [
-      ["apps.page", { appId: doc.id, pageId: doc.homePageId }],
-      ["apps.action", { appId: doc.id, actionKey: "run", requestId: "req_once_1" }],
-      ["apps.autoPage", { connection: "erp", resource: "order", kind: "list" }],
-      ["apps.promoteAutoPage", { appId: doc.id, connection: "erp", resource: "order", kind: "list" }],
-      ["apps.check", { appId: doc.id, live: true }],
-      ["apps.connections", { appId: doc.id }],
-      ["apps.recordHistory", { connection: "erp", resource: "order", recordId: "42" }],
-      ["apps.recordComments", { connection: "erp", resource: "order", recordId: "42" }],
-      ["apps.flagIssue", { appId: doc.id, title: "Slow table" }],
       ["apps.catalogue", {}],
       ["apps.install", { hubAppId: "hub_orders1" as HubAppId }],
       ["apps.share", { appId: doc.id, audience: "everybody" }],
