@@ -112,7 +112,8 @@ describe("downloads", () => {
   const asset = (version: string, name: string) => ({ name, browser_download_url: `https://github.com/sudhanshug16/helm/releases/download/v${version}/${name}` });
   const releases = [
     { draft: true, assets: [asset("0.3.0", "Helm_0.3.0_aarch64.dmg")] },
-    { assets: [asset("0.2.1", "Helm_0.2.1_amd64.AppImage"), asset("0.2.1", "Helm_0.2.1_amd64.AppImage.sha256"), asset("0.2.1", "helm-android-0.2.1-sideload.apk")] },
+    // The small Mac app is to try, and never what the page gives.
+    { assets: [asset("0.2.1", "Helm-Small_0.2.1_aarch64.dmg"), asset("0.2.1", "Helm_0.2.1_amd64.AppImage"), asset("0.2.1", "Helm_0.2.1_amd64.AppImage.sha256"), asset("0.2.1", "helm-android-0.2.1-sideload.apk")] },
     { assets: [asset("0.2.0", "Helm_0.2.0_aarch64.dmg"), asset("0.2.0", "Helm_0.2.0_amd64.AppImage"), { name: "Helm_0.2.0_amd64.deb", browser_download_url: "https://evil.example/x.deb" }] },
   ];
 

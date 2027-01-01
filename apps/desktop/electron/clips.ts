@@ -223,6 +223,11 @@ export class ClipsManager {
     return join(this.spoolDir(id), "meta.json");
   }
 
+  /** The small Mac app (apps/mac) has the same folder and records MP4. What it could not send is sent from here, too. */
+  private videoOf(meta: Pick<DesktopClipSpool, "id" | "mimeType">): string {
+    return join(this.spoolDir(meta.id), /^video\/mp4\b/.test(meta.mimeType) && existsSync(join(this.spoolDir(meta.id), "raw.mp4")) ? "raw.mp4" : "raw.webm");
+  }
+
   private writeSpoolMeta(meta: DesktopClipSpool): void {
     const dir = this.spoolDir(meta.id);
     mkdirSync(dir, { recursive: true });
@@ -349,8 +354,9 @@ export class ClipsManager {
     for (const entry of readdirSync(this.spoolsDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const meta = this.readSpoolMeta(entry.name);
-      if (!meta) continue;
-      const videoPath = join(this.spoolsDir, entry.name, "raw.webm");
+      // Discarded in the small app, which hadn't deleted it yet.
+      if (!meta || (meta.status as string) === "discarded") continue;
+      const videoPath = this.videoOf({ id: entry.name, mimeType: meta.mimeType });
       if (!existsSync(videoPath) || statSync(videoPath).size === 0) continue;
       list.push(meta);
     }
@@ -372,7 +378,7 @@ export class ClipsManager {
     const meta = this.readSpoolMeta(id);
     if (!meta) throw new Error(`Clip spool not found: ${id}`);
     const dir = this.spoolDir(id);
-    const videoPath = join(dir, "raw.webm");
+    const videoPath = this.videoOf(meta);
     if (!existsSync(videoPath) || statSync(videoPath).size === 0) {
       throw new Error("Recorded video file is empty");
     }
@@ -389,7 +395,7 @@ export class ClipsManager {
       return size > emptyBytes ? [{ name, filename, type, path, size }] : [];
     };
     const files = [
-      ...file("video", "video.webm", meta.mimeType, videoPath),
+      ...file("video", videoPath.endsWith(".mp4") ? "video.mp4" : "video.webm", meta.mimeType, videoPath),
       ...file("audio", "audio.wav", "audio/wav", wavPath, 44),
       ...file("thumb", "thumb.png", "image/png", join(dir, "thumb.png")),
     ];

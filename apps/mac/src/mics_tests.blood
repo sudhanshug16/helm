@@ -1,0 +1,77 @@
+namespace helm.mics
+
+priv fn mic(id: str, label: str) -> Mic { Mic { id: id.clone(), label: label.clone() } }
+priv fn desk() -> Vec<Mic> { [mic("built", "MacBook Air Microphone"), mic("usb", "Studio Mic")] }
+priv fn id_of(m: Option<Mic>) -> str { match m { .Some(x) => x.id.clone(), .None => "" } }
+
+test "what macOS makes up for itself is not a microphone, and each counts once" {
+    let all = real([mic("", "x"), mic("a", "CADefaultDeviceAggregate-1-0"), mic("b", " Studio Mic "), mic("b", "Studio Mic"), mic("c", "")])
+    assert all == [mic("b", "Studio Mic"), mic("c", "Microphone")]
+}
+
+test "without a choice it is the microphone macOS uses, wherever that is in the list" {
+    let camo = "{\"deviceId\":\"CamoAudioDevice_UID\",\"label\":\"Camo Microphone\"}"
+    let built = "{\"deviceId\":\"BuiltInMicrophoneDevice\",\"label\":\"MacBook Pro Microphone\"}"
+    let mics = read("{\"usual\":$built,\"all\":[$camo,$built]}")
+    assert mics == [mic("BuiltInMicrophoneDevice", "MacBook Pro Microphone"), mic("CamoAudioDevice_UID", "Camo Microphone")]
+    assert id_of(pick(mics, Saved {}, .None).mic) == "BuiltInMicrophoneDevice"
+    assert id_of(pick(mics, Saved {}, .None).usual) == "BuiltInMicrophoneDevice"
+    // macOS has none of its own.
+    assert id_of(pick(read("{\"all\":[$camo]}"), Saved {}, .None).mic) == "CamoAudioDevice_UID"
+    assert read("{\"all\":[]}").is_empty()
+}
+
+test "the same devices are the same setup in any order" {
+    assert setup(desk()).key == "macbook air microphone|studio mic"
+    assert setup([mic("usb", "Studio Mic"), mic("built", "MacBook Air Microphone")]).label == "MacBook Air Microphone + Studio Mic"
+    assert setup([]).label == "This Computer"
+    assert setup([mic("1", "A"), mic("2", "A"), mic("3", "B"), mic("4", "C"), mic("5", "D")]).label == "A × 2 + B + C +1"
+}
+
+test "a choice counts for the devices it was made with" {
+    let saved = Saved {}
+    assert id_of(pick(desk(), saved, .None).mic) == "built"
+    assert change(mut saved, desk(), "microphone.set", "{\"deviceId\":\"usb\"}", "n1").is_none()
+    assert id_of(pick(desk(), saved, .None).mic) == "usb"
+    // Away from the desk nothing was chosen.
+    assert id_of(pick([mic("built", "MacBook Air Microphone")], saved, .None).mic) == "built"
+    // At another port it has another id.
+    assert id_of(pick([mic("built", "MacBook Air Microphone"), mic("usb2", "studio mic")], saved, .None).mic) == "usb2"
+    assert change(mut saved, desk(), "microphone.set", "{\"deviceId\":null}", "n2").is_none()
+    assert saved == Saved {}
+}
+
+test "a named one stays chosen, and is missed when it isn't there" {
+    let saved = Saved {}
+    assert change(mut saved, desk(), "microphone.name", "{\"name\":\"Home\",\"deviceId\":\"usb\"}", "n1").is_none()
+    assert id_of(pick(desk(), saved, .None).mic) == "usb"
+    let away = pick([mic("built", "MacBook Air Microphone")], saved, .None)
+    assert away.mic.is_none()
+    let .Some(m) = away.missing else { assert false; return }
+    assert m.name == "Home"
+    // The same name again is one name.
+    assert change(mut saved, desk(), "microphone.name", "{\"name\":\"home\",\"deviceId\":\"built\"}", "n2").is_none()
+    assert saved.named.len() == 1
+    assert saved.chosen == "n2"
+    assert change(mut saved, desk(), "microphone.forget", "{\"setup\":\"n2\"}", "").is_none()
+    assert saved == Saved {}
+    assert change(mut saved, desk(), "microphone.set", "{\"setup\":\"n2\"}", "") == .Some("That name is no longer here.")
+    assert change(mut saved, desk(), "microphone.set", "{\"deviceId\":\"gone\"}", "") == .Some("That microphone is no longer connected.")
+}
+
+test "one picked in the pill wins while it is connected" {
+    let p = pick(desk(), Saved {}, .Some(mic("usb", "Studio Mic")))
+    assert p.for_now
+    assert id_of(p.mic) == "usb"
+    assert id_of(p.usual) == "built"
+    // The usual one picked is no exception.
+    assert !pick(desk(), Saved {}, .Some(mic("built", "MacBook Air Microphone"))).for_now
+    assert id_of(pick([mic("built", "MacBook Air Microphone")], Saved {}, .Some(mic("usb", "Studio Mic"))).mic) == "built"
+}
+
+test "what Settings shows" {
+    let saved = Saved {}
+    assert answer(desk(), saved) == "{\"devices\":[{\"deviceId\":\"built\",\"label\":\"MacBook Air Microphone\"},{\"deviceId\":\"usb\",\"label\":\"Studio Mic\"}],\"setups\":[]}"
+    let _ = change(mut saved, desk(), "microphone.name", "{\"name\":\"Home\",\"deviceId\":\"usb\"}", "n1")
+    assert answer(desk(), saved).ends_with("\"setups\":[{\"id\":\"n1\",\"name\":\"Home\",\"label\":\"Studio Mic\"}],\"chosen\":{\"label\":\"Studio Mic\",\"deviceId\":\"usb\",\"setup\":\"n1\"}}")
+}

@@ -1,0 +1,58 @@
+name: Small Mac app
+
+# The Mac app without Electron (apps/mac). Not a part of CI: Release waits for all of CI, and GitHub can take long to find an
+# Apple silicon runner, the only kind the language it is written in has a compiler for. A failure here is red on the commit
+# and holds nothing up; release.yml tests and builds the app again and signs it.
+on:
+  push:
+    branches: [master]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: mac-app-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.3"
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+jobs:
+  mac-app:
+    name: Test and build, unsigned
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      HELM_BUILD_VERSION: 0.0.0-ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          blood test
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
+
+      - name: Compile helmd and build its pages
+        run: apps/mac/scripts/prepare.sh
+
+      # Signed ad hoc: pull requests don't get the certificate.
+      - name: Build
+        run: apps/mac/scripts/build.sh --release --version "$HELM_BUILD_VERSION" --dmg
+
+      - name: Look at what came out
+        run: apps/mac/scripts/verify.sh "apps/mac/build/Helm-Small_${HELM_BUILD_VERSION}_aarch64.dmg" "$HELM_BUILD_VERSION"

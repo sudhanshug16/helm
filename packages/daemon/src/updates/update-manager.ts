@@ -4,7 +4,7 @@ import {
   type PeerUpdateRequest, type PodUpdateState, type UpdateApplyInput, type UpdateApplyResult,
   type UpdateComponent, type UpdateConfig, type UpdatePhase, type UpdateReason,
 } from "@helm/protocol";
-import { CHECKSUM_NAME, daemonAsset, desktopAssets, desktopCommandAssets, type Release, type ReleaseClient } from "./release-client";
+import { CHECKSUM_NAME, daemonAsset, desktopAsset, desktopCommandAssets, type Release, type ReleaseClient } from "./release-client";
 import { isNewerVersion } from "./semver";
 import type { DesktopInstallation, UpdateInstaller } from "./installer";
 import { errorMessage } from "../util/log";
@@ -368,17 +368,17 @@ export class UpdateManager {
   ): UpdateComponent[] {
     const result: UpdateComponent[] = [];
     const { pod, platform, desktopKind } = state;
-    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app.
-    if (local && daemon && this.opts.installer.bundledDesktopApp?.()) desktop = true;
-    const supportedDaemon = platform ? !!daemonAsset(release, platform) : pod.availableComponents?.includes("daemon");
+    let supportedDesktop = pod.availableComponents?.includes("desktop") ?? false;
+    if (platform && desktopKind) supportedDesktop = !!desktopAsset(release, platform, desktopKind);
+    let supportedDaemon = platform ? !!daemonAsset(release, platform) : pod.availableComponents?.includes("daemon") ?? false;
+    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app. A release can lack the small one.
+    if (local && daemon && this.opts.installer.bundledDesktopApp?.()) {
+      desktop = true;
+      supportedDaemon &&= supportedDesktop || !pod.desktopInstalled;
+    }
     if (daemon && supportedDaemon && isNewerVersion(release.version, pod.daemonVersion) &&
         (!local || this.canRetry(release, "daemon", reason))) result.push("daemon");
 
-    let supportedDesktop = pod.availableComponents?.includes("desktop") ?? false;
-    if (platform && desktopKind) {
-      const suffixes = desktopKind === "app" ? [".dmg"] : desktopKind === "appimage" ? [".AppImage"] : [];
-      supportedDesktop = desktopAssets(release, platform).some(({ name }) => suffixes.some((suffix) => name.endsWith(suffix)));
-    }
     if (desktop && supportedDesktop && pod.desktopInstalled && (!pod.desktopVersion || isNewerVersion(release.version, pod.desktopVersion)) &&
         (!local || this.canRetry(release, "desktop", reason))) result.push("desktop");
     return result;

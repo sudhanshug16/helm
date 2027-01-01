@@ -1,0 +1,101 @@
+/// The pill that shows a dictation: where it goes, and what is in it (`electron/dictation-hud-html.ts`). `native/Dictation.m`
+/// draws it, moves it while it is dragged, and never lets it take the keyboard.
+///
+/// Its window is one row with the pill in the middle. The list of microphones makes it grow down, or up near the lower end of
+/// the screen, so the pill itself never moves. All places are points from the top left of the first screen.
+namespace helm.pill
+
+pub const WIDTH: i64 = 360
+pub const ROW: i64 = 56
+
+/// Without the menu bar and the Dock.
+@derive(std.Json, Copy, Eq)
+pub struct Screen { pub id: i64 = 0, pub x: i64 = 0, pub y: i64 = 0, pub width: i64 = 0, pub height: i64 = 0 }
+@derive(std.Json)
+pub struct Screens {
+    pub all: Vec<Screen> = []
+    /// Where the person is working.
+    pub here: u64 = 0
+}
+
+/// Where it was dragged to, `.hud-position` beside the recordings.
+@derive(std.Json, Copy, Eq)
+pub struct Place {
+    @std.Json(rename: "displayId") pub screen: i64 = 0
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+}
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: i64, pub y: i64 }
+
+/// One microphone in the list. No id: the usual one, which picking again brings back.
+@derive(std.Json, Eq)
+pub struct Row { pub id: str = "", pub label: str = "", pub on: bool = false, pub tag: str = "" }
+
+/// All that is to be seen.
+@derive(std.Json)
+pub struct View {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    /// How much the list adds, or 0, and whether above the pill.
+    pub list: i64 = 0
+    pub up: bool = false
+    /// `listening`, `busy`, `done` or `error`.
+    pub phase: str = ""
+    pub label: str = ""
+    pub time: str = ""
+    /// 0 to 1.
+    pub level: f64 = 0.0
+    /// What the microphone's button says when somebody points at it. Empty: no button.
+    pub mic: str = ""
+    pub for_now: bool = false
+    pub switching: bool = false
+    pub rows: Vec<Row> = []
+    pub note: str = ""
+}
+
+/// On the screen the person works on: where it was left there, else at the middle of its lower edge.
+pub fn place(screens: Screens, left: Option<Place>) -> Point {
+    let s = here(screens)
+    let (x, y) = ((s.width - WIDTH) / 2, s.height - ROW - 22)
+    if left is .Some(p) { if p.screen == s.id { x = std.f64.round(p.left).to_i64(); y = std.f64.round(p.top).to_i64() } }
+    Point { x: s.x + within(x, s.width - WIDTH), y: s.y + within(y, s.height - ROW) }
+}
+priv fn here(screens: Screens) -> Screen {
+    if screens.here < screens.all.len() { screens.all[screens.here] } else { Screen { width: 1440, height: 900 } }
+}
+priv fn within(v: i64, most: i64) -> i64 { std.num.max(0, std.num.min(most, v)) }
+
+/// The screen it is on, by its middle.
+pub fn under(screens: Screens, at: Point) -> Screen {
+    let (mx, my) = (at.x + WIDTH / 2, at.y + ROW / 2)
+    let best = here(screens)
+    let least = std.i64.MAX
+    for s in screens.all {
+        let dx = std.num.max(0, std.num.max(s.x - mx, mx - (s.x + s.width)))
+        let dy = std.num.max(0, std.num.max(s.y - my, my - (s.y + s.height)))
+        if dx + dy < least { least = dx + dy; best = s }
+    }
+    best
+}
+pub fn remember(screens: Screens, at: Point) -> Place {
+    let s = under(screens, at)
+    Place { screen: s.id, left: (at.x - s.x).to_f64(), top: (at.y - s.y).to_f64() }
+}
+
+/// How much the list adds: at most 6 rows are seen, and `foot` is the line below them.
+pub fn list_height(rows: u64, foot: bool) -> i64 {
+    4 + 10 + std.num.max(1, std.num.min(6, rows.to_i64())) * 30 + (if foot { 31 } else { 0 }) + 10
+}
+/// Down where it fits, else up, else to where there is more room.
+pub fn goes_up(screens: Screens, at: Point, height: i64) -> bool {
+    let s = under(screens, at)
+    let below = s.y + s.height - (at.y + ROW)
+    let above = at.y - s.y
+    !(below >= height || (above < height && below >= above))
+}
+
+pub fn clock(ms: u64) -> str {
+    let s = ms / 1000
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}

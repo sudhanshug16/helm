@@ -1,0 +1,256 @@
+/// Takes out of a text what must not get into a log, a diagnostics copy or a crash report: keys, tokens, the part of an
+/// address after `?`, the person's name in a path, mail addresses. The same rules as `redactDiagText` in
+/// packages/protocol/src/diag-log.ts, whose pages show both logs side by side.
+namespace helm.clean
+
+priv const GONE: str = "[redacted]"
+/// Names whose text never gets into a log.
+priv const SECRET: [str; 19] = [
+    "token", "secret", "password", "passwd", "passphrase", "authorization", "api_key", "api-key", "apikey", "cookie"
+    "transcript", "prompt", "clipboard", "signature", "credential", "privatekey", "private_key", "private-key", "bearer"
+]
+
+pub fn text(raw: str) -> str { mails(homes(pairs(addresses(keys(raw))))) }
+
+/// The same for every text in a JSON value, which also becomes smaller when it is large. Not JSON: null.
+pub fn json(raw: str) -> str { value(std.json.Cursor.new(raw), 0) catch { std.json.Bad { .. } => "null" } }
+
+priv fn value(c: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => {
+            let clean = text(c.as_str()?)
+            helm.quote(if clean.len() > 2000 { helm.cut(clean, 2000) } else { clean })
+        }
+        .Object | .Array if depth >= 6 => "\"[truncated]\""
+        .Object => {
+            let (parts, n, walk): (Vec<str>, u64, std.json.Cursor) = ([], 0, c)
+            while walk.next_field()? is .Some(f) {
+                n += 1
+                if n > 60 { continue }
+                // As it was written, so no quote in it can end it.
+                let name = std.text.from_utf8_lossy(f.key_raw)
+                parts.push("\"$name\":${if is_secret(name) { hidden(f.value)? } else { value(f.value, depth + 1)? }}")
+            }
+            if n > 60 { parts.push("\"…\":\"${n - 60} more keys\"") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        .Array => {
+            let (parts, n, walk): (Vec<str>, u64, std.json.Cursor) = ([], 0, c)
+            while walk.next_elem()? is .Some(e) {
+                n += 1
+                if n <= 50 { parts.push(value(e, depth + 1)?) }
+            }
+            if n > 50 { parts.push("\"[${n - 50} more]\"") }
+            "[${std.text.join(parts, ",")}]"
+        }
+        _ => helm.helmd.raw(c)
+    }
+}
+
+/// Under a secret name only what gives nothing away stays: a number, yes or no, how long a text was.
+priv fn hidden(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => {
+            let s = c.as_str()?
+            helm.quote(if s.is_empty() || s.starts_with("[redacted") { s } else { "[redacted ${s.len()} chars]" })
+        }
+        .Object | .Array => helm.quote(GONE)
+        _ => helm.helmd.raw(c)
+    }
+}
+
+pub fn is_secret(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for word in SECRET { if low.contains(word) { return true } }
+    false
+}
+
+// --- One rule after the other -------------------------------------------------------------------------------------------
+
+priv fn is_word(b: u8) -> bool { is_letter(b) || is_digit(b) || b == '_' }
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_name(b: u8) -> bool { is_word(b) || b == '-' }
+/// Ends an address or a value.
+priv fn is_end(b: u8) -> bool { b <= ' ' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' }
+priv fn in_key(b: u8, more: str) -> bool {
+    if is_name(b) { return true }
+    for i in 0..more.len() { if more.byte(i) == b { return true } }
+    false
+}
+/// Where the letters of a key end, from `at`.
+priv fn run(s: str, at: u64, more: str) -> u64 {
+    let i = at
+    while i < s.len() && in_key(s.byte(i), more) { i += 1 }
+    i
+}
+priv fn done(move out: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(out) }
+
+/// Keys and tokens that are known by how they begin.
+priv fn keys(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let starts = i == 0 || !is_word(s.byte(i - 1))
+        if starts && is_letter(s.byte(i)) {
+            let (from, to) = key_at(s, i)
+            if to > from {
+                out.push_str(s[i..from])
+                out.push_str(GONE)
+                i = to
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    done(move out)
+}
+
+priv fn begins(s: str, at: u64, p: str) -> bool {
+    if at + p.len() > s.len() { return false }
+    for i in 0..p.len() { if s.byte(at + i) != p.byte(i) { return false } }
+    true
+}
+
+/// The key that begins at `at`, as what stays until where, and where it ends. Two equal places: none.
+priv fn key_at(s: str, at: u64) -> (u64, u64) {
+    for scheme in ["bearer", "basic"] {
+        let end = at + scheme.len()
+        if end < s.len() && s.is_char_boundary(end) && std.text.eq_ignore_ascii_case(s[at..end], scheme) {
+            let from = end
+            while from < s.len() && s.byte(from) == ' ' { from += 1 }
+            let to = run(s, from, ".~+/=")
+            if from > end && to >= from + 6 { return (from, to) }
+        }
+    }
+    let end = run(s, at, "")
+    if begins(s, at, "eyJ") {
+        let whole = run(s, at, ".")
+        if whole > end && s[at..whole].clone().split(".").len() >= 3 { return (at, whole) }
+    }
+    for p in [("sk-", 8u64), ("AIza", 16), ("ghp_", 12), ("gho_", 12), ("ghu_", 12), ("ghs_", 12), ("ghr_", 12), ("github_pat_", 12), ("xapp-", 1)] {
+        if begins(s, at, p.0) && end >= at + p.0.len() + p.1 { return (at, end) }
+    }
+    // Slack's own cookie is often written with %.
+    if begins(s, at, "xoxd-") { return (at, run(s, at, "%+/=")) }
+    if begins(s, at, "xox") && end > at + 5 && s.byte(at + 4) == '-' { return (at, end) }
+    for p in ["helm_", "hka_", "hk_", "gsk_"] {
+        if begins(s, at, p) && end >= at + p.len() + 8 && is_random(s[at + p.len()..end]) { return (at, end) }
+    }
+    (at, at)
+}
+
+/// Names of tools and settings are small words with `_` between them. Keys have capitals, long parts, or digits among letters.
+priv fn is_random(body: str) -> bool {
+    let (long, digits, letters) = (0u64, 0u64, 0u64)
+    for i in 0..body.len() + 1 {
+        let b: u8 = if i < body.len() { body.byte(i) } else { '_' }
+        if b >= 'A' && b <= 'Z' { return true }
+        if b == '_' || b == '-' {
+            if long >= 24 || (long >= 6 && digits > 0 && letters > 0) || (long >= 8 && digits == long) { return true }
+            long = 0
+            digits = 0
+            letters = 0
+        } else {
+            long += 1
+            if is_digit(b) { digits += 1 } else { letters += 1 }
+        }
+    }
+    false
+}
+
+/// An address keeps its host and path. Who signs in, what is asked and what comes after `#` go.
+priv fn addresses(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    loop {
+        let at = s.find_from("://", i) catch { NotFound {} => s.len() }
+        if at >= s.len() || at == 0 || !(is_letter(s.byte(at - 1)) || is_digit(s.byte(at - 1))) {
+            let to = std.num.min(at + 3, s.len())
+            out.push_str(s[i..to])
+            i = to
+            if i >= s.len() { break }
+            continue
+        }
+        out.push_str(s[i..at + 3])
+        i = at + 3
+        let to = i
+        while to < s.len() && !is_end(s.byte(to)) && s.byte(to) != '?' && s.byte(to) != '#' {
+            // Up to the first slash an @ ends a name and a password.
+            if s.byte(to) == '@' && !s[i..to].contains("/") { i = to + 1 }
+            to += 1
+        }
+        out.push_str(s[i..to])
+        for mark in ["?", "#"] {
+            if to < s.len() && s.byte(to) == mark.byte(0) {
+                while to < s.len() && !is_end(s.byte(to)) && !(mark == "?" && s.byte(to) == '#') { to += 1 }
+                out.push_str("$mark$GONE")
+            }
+        }
+        i = to
+    }
+    done(move out)
+}
+
+/// `token=…`, as in a list of settings.
+priv fn pairs(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(b)
+        i += 1
+        if b != '=' || i >= s.len() || is_end(s.byte(i)) || s.byte(i) == '&' { continue }
+        let from = i - 1
+        while from > 0 && is_name(s.byte(from - 1)) { from -= 1 }
+        let name = std.text.ascii_lower_str(s[from..i - 1].clone())
+        let secret = false
+        for word in ["token", "secret", "password", "apikey", "api_key", "api-key", "signature"] { if name.contains(word) { secret = true } }
+        if !secret { continue }
+        while i < s.len() && !is_end(s.byte(i)) && s.byte(i) != '&' { i += 1 }
+        out.push_str(GONE)
+    }
+    done(move out)
+}
+
+/// Paths stay, whose they are doesn't.
+priv fn homes(s: str) -> str {
+    let out = s.clone()
+    for root in ["/Users/", "/home/"] {
+        let parts = out.split(root)
+        let next = parts[0].clone()
+        for i in 1..parts.len() {
+            let p = parts[i].clone()
+            let end = 0u64
+            while end < p.len() && !is_end(p.byte(end)) && p.byte(end) != '/' { end += 1 }
+            next.push(root)
+            if end == 0 || p[0..end] == "Shared" { next.push(p) } else { next.push("<user>"); next.push(p[end..p.len()]) }
+        }
+        out = next
+    }
+    out
+}
+
+priv fn mails(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    loop {
+        let at = s.find_from("@", i) catch { NotFound {} => break }
+        let (from, to) = (at, at + 1)
+        while from > i && (is_name(s.byte(from - 1)) || s.byte(from - 1) == '.' || s.byte(from - 1) == '%' || s.byte(from - 1) == '+') { from -= 1 }
+        while to < s.len() && (is_letter(s.byte(to)) || is_digit(s.byte(to)) || s.byte(to) == '.' || s.byte(to) == '-') { to += 1 }
+        let host = s[at + 1..to].clone().split(".")
+        let last = host[host.len() - 1].clone()
+        // A dot at the end of a sentence is no part of it.
+        let real = from < at && host.len() > 1 && (last.is_empty() || last.len() >= 2) && !host[0].is_empty()
+        if real {
+            out.push(s[i..from])
+            out.push("<email>")
+            if last.is_empty() { out.push(".") }
+        } else { out.push(s[i..to]) }
+        i = to
+    }
+    out.push(s[i..s.len()])
+    out
+}

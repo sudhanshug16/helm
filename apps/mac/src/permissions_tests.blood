@@ -1,0 +1,13 @@
+namespace helm.permissions
+
+test "every permission has its place in System Settings, and nothing else has" {
+    for kind in ["microphone", "camera", "screen", "accessibility", "notifications"] {
+        assert known(kind)
+        assert settings_url(kind).starts_with("x-apple.systempreferences:com.apple.preference.")
+    }
+    assert !known("") && !known("contacts")
+}
+
+test "the pages know these words" {
+    assert word(0) == "not-determined" && word(1) == "restricted" && word(2) == "denied" && word(3) == "granted" && word(9) == "unknown"
+}

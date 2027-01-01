@@ -1,0 +1,38 @@
+namespace helm.clean
+
+test "keys and tokens go" {
+    assert text("Authorization: Bearer abcdef123456") == "Authorization: Bearer [redacted]"
+    assert text("sk-ant-REDACTED ok") == "[redacted] ok"
+    assert text("ghp_0123456789abcdef and xoxb-1-2") == "[redacted] and [redacted]"
+    assert text("(eyJhbGciOi.eyJzdWIi.c2ln)") == "([redacted])"
+    assert text("helm_Ab12cdEFgh34") == "[redacted]"
+    assert text("a task-list, a bearer of news") == "a task-list, a bearer of news"
+    // Names of Helm's tools are no keys.
+    assert text("helm_thread_send helm_point_context") == "helm_thread_send helm_point_context"
+}
+
+test "an address keeps where it leads, not what it carries" {
+    assert text("open https://me:pw@example.com/a/b?token=1&x=2#top now") == "open https://example.com/a/b?[redacted]#[redacted] now"
+    assert text("http://127.0.0.1:4242/app/") == "http://127.0.0.1:4242/app/"
+    assert text("a://") == "a://"
+    assert text("://x") == "://x"
+}
+
+test "pairs, homes and mail addresses" {
+    assert text("HELM_TOKEN=abc PORT=4242") == "HELM_TOKEN=[redacted] PORT=4242"
+    assert text("/Users/ann/Library and /Users/Shared/x") == "/Users/<user>/Library and /Users/Shared/x"
+    assert text(text("/home/ann")) == "/home/<user>"
+    assert text("ask ann@example.com.") == "ask <email>."
+    assert text("ask ann@example.com, or @bob") == "ask <email>, or @bob"
+    assert text("äöü @ ü") == "äöü @ ü"
+    assert text("") == ""
+}
+
+test "in JSON, by name and by content" {
+    assert json("{\"n\":1,\"ok\":true,\"error\":\"no /Users/ann/x\"}") == "{\"n\":1,\"ok\":true,\"error\":\"no /Users/<user>/x\"}"
+    assert json("{\"ownerToken\":\"abcd\",\"prompt\":\"\",\"tokens\":12}") == "{\"ownerToken\":\"[redacted 4 chars]\",\"prompt\":\"\",\"tokens\":12}"
+    assert json("[\"a\",[null]]") == "[\"a\",[null]]"
+    assert json("broken") == "null"
+    let once = json("{\"password\":\"abcd\"}")
+    assert json(once) == once
+}

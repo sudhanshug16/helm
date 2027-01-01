@@ -1,0 +1,30 @@
+namespace helm.helmd
+
+test "only a program called helmd counts as one" {
+    assert is_helmd("/Applications/Helm.app/Contents/Resources/bin/helmd")
+    assert is_helmd("helmd\n")
+    assert !is_helmd("helmd-other")
+    assert !is_helmd("/opt/helmd/node")
+    assert !is_helmd("")
+}
+
+test "the program that has the port" {
+    assert read_holders("").is_none()
+    assert read_holders("nonsense\n").is_none()
+    assert read_holders("7 no /Applications/Some App/helmd\n") == .Some(Holder { pid: 7, command: "/Applications/Some App/helmd", trusted: true })
+    assert read_holders("7 yes /usr/bin/bun\n") == .Some(Holder { pid: 7, command: "/usr/bin/bun", trusted: true })
+    // Beside helmd, on the same port: what is sent there may not reach helmd.
+    assert read_holders("7 no /a/helmd\n8 no /a/node\n") == .Some(Holder { pid: 8, command: "/a/node" })
+}
+
+test "only helmd gets the owner's token" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/credentials.json", "{\"ownerToken\":\"made-up\"}")?
+        let c = helm.Config { data: "/h", port: 4342 }
+        assert token_for(c, read_holders("7 no /a/helmd\n")) == .Some("made-up")
+        for other in ["7 no /a/node\n", "7 no /a/helmd\n8 no /a/node\n"] { assert token_for(c, read_holders(other)).is_none() }
+        // Another person's program, which macOS doesn't show.
+        assert token_for(c, .None).is_none()
+    }
+}

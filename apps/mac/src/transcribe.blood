@@ -1,0 +1,152 @@
+/// Sound to words, by helmd, on a slow thread. The quickest way that works: pieces that were written down while the person still
+/// talked; else the sound without its silence; else the whole recording.
+namespace helm.transcribe
+
+/// A piece between two pauses, in samples of the recording.
+@derive(std.Json)
+pub struct Piece {
+    pub id: str = ""
+    pub n: u64 = 0
+    pub from: u64 = 0
+    pub to: u64 = 0
+    /// Less speech than this isn't worth asking.
+    pub least: u64 = 0
+    /// All pieces are polished together at the end.
+    pub raw_only: bool = false
+    pub app: str = ""
+}
+
+@derive(std.Json)
+pub struct Heard {
+    pub id: str = ""
+    pub n: u64 = 0
+    pub ok: bool = false
+    pub said: Said = Said {}
+}
+
+/// What helmd made of it.
+@derive(std.Json, Eq)
+pub struct Said {
+    pub text: str = ""
+    @std.Json(rename: "rawText") pub raw: str = ""
+    pub provider: str = ""
+    pub polished: bool = false
+    @std.Json(rename: "latencyMs") pub latency: u64 = 0
+}
+
+/// A whole recording.
+@derive(std.Json)
+pub struct Task {
+    pub id: str = ""
+    pub app: str = ""
+    pub ms: u64 = 0
+    /// Its file, and what the disk didn't take, as base64.
+    pub path: str = ""
+    pub mime: str = "audio/wav"
+    pub samples: u64 = 0
+    pub rest: str = ""
+    /// The words of its pieces, when all of them were understood.
+    pub words: str = ""
+    pub provider: str = ""
+    pub polished: bool = false
+    /// Only the recording as it is: it is long, or its pieces went wrong.
+    pub whole: bool = false
+}
+
+@derive(std.Json)
+pub struct Done {
+    pub id: str = ""
+    pub ok: bool = false
+    pub error: str = ""
+    pub said: Said = Said {}
+    /// `chunks`, `wav` or `recording`.
+    pub route: str = ""
+    pub bytes: u64 = 0
+    pub took: u64 = 0
+    /// Where the recording is now: it was made smaller.
+    pub path: str = ""
+    pub mime: str = ""
+}
+
+/// Some engines take minutes.
+priv const LONGEST_MS: u64 = 300_000
+priv const LEAST_MS: u64 = 150
+priv const SMALL: u64 = 716_800
+
+const ENGINES: [str; 6] = ["sarvam", "groq", "openai", "gemini", "local-http", "local-cli"]
+pub fn is_engine(name: str) -> bool { for e in ENGINES { if e == name { return true } }; false }
+
+pub fn piece(config: helm.Config, data: str) -> str needs { helm.Quick, http.Client } {
+    let p = std.json.decode<Piece>(data) catch { std.json.Bad { .. } => return "" }
+    let c = helm.sound.compact(helm.recordings.piece(helm.recordings.sound(config, p.id), p.from, p.to))
+    let out = Heard { id: p.id.clone(), n: p.n, ok: true }
+    if c.speech_ms >= p.least && c.pcm.len() > 0 {
+        let params = "{${sound_of(helm.sound.wav(c.pcm), "audio/wav", helm.sound.ms(c.pcm.len()))}${named(p.app)},\"skipHistory\":true${if p.raw_only { ",\"rawOnly\":true" } else { "" }}}"
+        match ask(config, "dictation.transcribe", params) { .Ok(said) => out.said = said, .Err(_) => out.ok = false }
+    }
+    std.json.encode(out)
+}
+
+pub fn whole(config: helm.Config, data: str) -> str needs { helm.Quick, http.Client } {
+    let t = std.json.decode<Task>(data) catch { std.json.Bad { .. } => return "" }
+    let from = std.sys.Clock.now()
+    let out = Done { id: t.id.clone(), path: t.path.clone(), mime: t.mime.clone() }
+    if t.mime == "audio/wav" && !t.path.is_empty() && t.rest.is_empty() {
+        // Sixteen times as large as it needs to be, and helmd takes 19 MB at most.
+        let small = helm.recordings.packed(config, t.id)
+        if helm.dictation.Native.pack(t.path, small, helm.sound.HEAD) == 1 { out.path = small; out.mime = "audio/mp4" }
+    }
+    let common = "\"entryId\":${helm.quote(t.id)}${named(t.app)}${if out.path.is_empty() || out.path.len() > 500 { "" } else { ",\"audioPath\":${helm.quote(out.path)}" }}"
+    let said = send(config, t, common, mut out)
+    out.took = (std.sys.Clock.now() - from) / 1_000_000
+    match said { .Ok(s) => { out.ok = true; out.said = s }, .Err(why) => out.error = why }
+    std.json.encode(out)
+}
+
+priv fn send(config: helm.Config, t: Task, common: str, mut out: Done) -> Result<Said, str> needs { helm.Quick, http.Client } {
+    if !t.words.is_empty() {
+        out.route = "chunks"
+        let params = "{$common,\"rawText\":${helm.quote(t.words)},\"provider\":${helm.quote(t.provider)},\"durationMs\":${t.ms},\"alreadyPolished\":${t.polished},\"mimeType\":${helm.quote(out.mime)}}"
+        if ask(config, "dictation.finalize", params) is .Ok(said) { return .Ok(said) }
+        helm.log.warn(config, "dictation", "chunk finalize failed; transcribing full recording", "")
+    } else if !t.whole {
+        let pcm = helm.recordings.piece(t.path, 0, t.samples - rest_of(t).len() / 2)
+        for v in helm.sound.samples(rest_of(t)) { pcm.push(v) }
+        let c = helm.sound.compact(pcm)
+        let size = helm.sound.HEAD + c.pcm.len() * 2
+        if c.speech_ms >= LEAST_MS && (c.pcm.len() * 10 < pcm.len() * 9 || size < SMALL) {
+            out.route = "wav"
+            out.bytes = size
+            // How long what is sent is, as helmd picks an engine's slower way for more than half a minute.
+            return ask(config, "dictation.transcribe", "{${sound_of(helm.sound.wav(c.pcm), "audio/wav", helm.sound.ms(c.pcm.len()))},$common}")
+        }
+    }
+    out.route = "recording"
+    let bytes = file(out.path)
+    if !t.rest.is_empty() {
+        let more = rest_of(t)
+        let all = helm.sound.head(t.samples)
+        if bytes.len() > helm.sound.HEAD { add(mut all, bytes[helm.sound.HEAD..bytes.len()]) }
+        add(mut all, more)
+        bytes = all
+        out.mime = "audio/wav"
+    }
+    out.bytes = bytes.len()
+    if bytes.is_empty() { return .Err("The recording is missing.") }
+    ask(config, "dictation.transcribe", "{${sound_of(bytes, out.mime, t.ms)},$common}")
+}
+
+priv fn file(path: str) -> Vec<u8> needs { std.sys.Fs } { if path.is_empty() { [] } else { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] } } }
+priv fn rest_of(t: Task) -> Vec<u8> { std.enc.base64_decode_vec(t.rest, .Standard) catch { std.Malformed { .. } => [] } }
+priv fn add(mut out: Vec<u8>, more: [u8]) { for b in more { out.push(b) } }
+
+/// Base64 needs no escaping, and there can be megabytes of it.
+priv fn sound_of(bytes: [u8], mime: str, ms: u64) -> str { "\"audioBase64\":\"${std.enc.base64_str(bytes, .Standard)}\",\"mimeType\":${helm.quote(mime)},\"durationMs\":$ms" }
+priv fn named(app: str) -> str { if app.trim().is_empty() { "" } else { ",\"appName\":${helm.quote(helm.cut(app.trim(), 120))}" } }
+
+priv fn ask(config: helm.Config, method: str, params: str) -> Result<Said, str> needs { helm.Quick, http.Client } {
+    match helm.helmd.rpc(config, method, params, LONGEST_MS) {
+        .Ok(json) => match try std.json.decode<Said>(json) { .Ok(said) => .Ok(said), .Err(_) => .Err("Helm's engine gave an answer nobody understands.") }
+        .Err(why) => .Err(why)
+    }
+}

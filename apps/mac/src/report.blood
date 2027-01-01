@@ -1,0 +1,325 @@
+/// Crash reports, whether they are sent, and what Copy Diagnostics copies (`electron/sentry.ts`, `telemetry.ts`, `diagnostics.ts`).
+///
+/// Nothing runs inside a crash. A trap in Blood prints where it was, into a file of the app's (`watch`); for any other crash
+/// macOS writes a report. The next start looks for both, keeps a line in the log, and sends what happened when that is on.
+namespace helm.report
+
+pub shareable extern service Native {
+    fn watch(path: [u8]) = "helm_report_watch"
+    fn facts(mut out: [u8]) -> i64 = "helm_report_facts"
+    fn send(url: [u8], auth: [u8], body: [u8]) -> i32 = "helm_report_send"
+}
+
+pub struct State {
+    /// The person's choice. On until they turn it off.
+    priv enabled: bool = true
+}
+pub fn State.new() -> State { State {} }
+
+/// macOS takes a few seconds to write its report of a crash, and a start has better things to do.
+priv const LOOK_MS: u64 = 10_000
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "started" => { app.report.enabled = is_enabled(app.config); app.after(LOOK_MS, "report", "look", "") }
+        "look" => app.work_long("report", "crash", "")
+        // The data is the call's id, a line, and the answer.
+        "diagnostics" => {
+            let at = msg.data.find("\n") catch { NotFound {} => return }
+            helm.link.answer(mut app, msg.data[0..at], msg.data[at + 1..msg.data.len()])
+        }
+        _ if msg.kind.starts_with("opened ") => helm.link.answer(mut app, msg.kind[7..msg.kind.len()], if msg.data == "yes" { "true" } else { "false" })
+        _ => {}
+    }
+}
+
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    match job.kind {
+        "crash" => { look(config); "" }
+        "diagnostics" => "${job.data}\n${diagnostics(config, std.json.encode(helm.permissions.status()))}"
+        _ => ""
+    }
+}
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    match call.method {
+        "telemetry.get" => .Now(status(app.config, app.report.enabled))
+        "telemetry.set" => {
+            let .Ok(on) = (try { std.json.Cursor.new(call.params).field("enabled")?.as_bool()? }) else { return .No("Helm didn't understand that.") }
+            app.report.enabled = on
+            // Kept for this run even when the disk is full.
+            if !save(app.config, on) { helm.log.warn(app.config, "app", "could not keep the choice about crash reports", "") }
+            .Now(status(app.config, on))
+        }
+        "diagnostics.get" => { app.work("report", "diagnostics", call.id); .Later }
+        "logs.open" => {
+            let folder = std.text.join("${app.config.own}/logs".split(" "), "%20")
+            helm.Mac.open_in("com.apple.finder", "file://$folder", "report", "opened ${call.id}")
+            .Later
+        }
+        _ => .No("Unknown call.")
+    }
+}
+
+// --- Whether anything is sent -------------------------------------------------------------------------------------------
+
+priv fn choice(config: helm.Config) -> str { "${config.own}/telemetry.json" }
+
+/// Read each time something would be sent, so turning it off counts at once.
+pub fn is_enabled(config: helm.Config) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(choice(config)) catch { _ => return true }
+    std.json.Cursor.new(text).bool_or("enabled", true) ?? true
+}
+
+priv fn save(config: helm.Config, on: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let text = "{\"enabled\":$on,\"updatedAt\":${helm.quote(std.time.format_rfc3339(std.sys.Clock.wall()))}}\n"
+    let done: Option<()> = try std.sys.Fs.write_atomic(choice(config), text)
+    done.is_some()
+}
+
+/// Where reports go: the environment before what the build brought along. Empty: this build sends none.
+pub fn dsn(config: helm.Config) -> str {
+    if is_off(config.env) { return "" }
+    for name in ["HELM_SENTRY_DSN", "SENTRY_DSN"] {
+        let v = helm.engine.env_value(config.env, name)
+        if !v.trim().is_empty() { return v.trim().clone() }
+    }
+    config.sentry.trim().clone()
+}
+
+/// `HELM_TELEMETRY=0` or `DO_NOT_TRACK=1`.
+priv fn is_off(env: [str]) -> bool {
+    let flag = std.text.ascii_lower_str(helm.engine.env_value(env, "HELM_TELEMETRY").trim())
+    for word in ["0", "false", "off", "no", "disabled"] { if flag == word { return true } }
+    let track = std.text.ascii_lower_str(helm.engine.env_value(env, "DO_NOT_TRACK").trim())
+    !track.is_empty() && track != "0" && track != "false"
+}
+
+pub fn status(config: helm.Config, enabled: bool) -> str {
+    let configured = !dsn(config).is_empty()
+    "{\"configured\":$configured,\"enabled\":$enabled,\"active\":${configured && enabled},\"environment\":\"${environment(config)}\",\"release\":${helm.quote("helm@${config.version}")}}"
+}
+priv fn environment(config: helm.Config) -> str { if config.bundle == helm.RELEASED { "production" } else { "development" } }
+
+/// What helmd has to know about crash reports, as names and values. It asks at each start of helmd.
+pub fn helmd_env(config: helm.Config) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let own = dsn(config)
+    if own.is_empty() || !is_enabled(config) { return [("HELM_TELEMETRY", "0")] }
+    let given = helm.engine.env_value(config.env, "HELM_BACKEND_SENTRY_DSN").trim().clone()
+    let its = if !given.is_empty() { given } else if !config.sentry_helmd.is_empty() { config.sentry_helmd.clone() } else { own }
+    [("HELM_SENTRY_DSN", its), ("HELM_TELEMETRY", "1")]
+}
+
+// --- What the last run left behind --------------------------------------------------------------------------------------
+
+/// Once, when the app starts and is the only one. The first line says which version it was.
+pub fn watch(config: helm.Config) needs { Native, std.sys.Fs, std.sys.Stdio } {
+    let now = "${config.own}/logs/errors.log"
+    let _: Option<()> = try std.sys.Fs.rename(now, "${config.own}/logs/errors.prev.log")
+    Native.watch(now)
+    std.sys.Stdio.eprintln("Helm ${config.version}")
+}
+
+/// What is known of one crash. Nothing in it is about the person.
+pub struct Crash {
+    /// 32 hex digits. The same crash has the same, so sending it twice makes one.
+    pub id: str = ""
+    pub version: str = ""
+    /// `bounds_check`, or `EXC_BAD_ACCESS`.
+    pub kind: str = ""
+    pub detail: str = ""
+    /// JSON lists, the first call first.
+    pub frames: Vec<str> = []
+    pub images: Vec<str> = []
+}
+
+/// A trap's own words: `blood trap: bounds_check in helm:helm.x.y at x.blood:2: index 5 out of bounds for len 2`. What comes
+/// after the place may show values, and stays here.
+pub fn trap(text: str) -> Option<Crash> {
+    let mark = "blood trap: "
+    let at = text.find(mark) catch { NotFound {} => return .None }
+    let words = text[at + mark.len()..text.len()].clone().split("\n")[0].split(" ")
+    let c = Crash { id: std.enc.hex_32(std.crypto.sha256(text))[0..32].clone(), kind: words[0].clone() }
+    let first = text.split("\n")[0].clone()
+    if first.starts_with("Helm ") { c.version = first[5..first.len()].clone() }
+    if words.len() >= 5 && words[1] == "in" && words[3] == "at" {
+        let place = words[4].split(":")
+        c.detail = "in ${words[2]} at ${place[0]}${if place.len() > 1 { ":${place[1]}" } else { "" }}"
+        let line_no = if place.len() > 1 { std.num.parse_u64(place[1]) ?? 0 } else { 0 }
+        c.frames.push("{\"function\":${helm.quote(words[2])},\"filename\":${helm.quote(place[0])},\"lineno\":$line_no,\"in_app\":true}")
+    }
+    .Some(c)
+}
+
+/// One of macOS's reports (`Helm-….ips`): a line of JSON, then more JSON. None when it is about another app.
+pub fn from_ips(text: str, bundle: str) -> Option<Crash> {
+    try {
+        let cut = text.find("\n")?
+        let head = std.json.Cursor.new(text[0..cut])
+        if head.str_or("bundleID", "")? != bundle { return .None }
+        let body = std.json.Cursor.new(text[cut + 1..text.len()])
+        let what = body.field("exception")?
+        let id = std.text.join(head.str_or("incident_id", "")?.split("-"), "")
+        let c = Crash {
+            id: std.text.ascii_lower_str(id), version: head.str_or("app_version", "")?
+            kind: what.str_or("type", "crash")?, detail: what.str_or("signal", "")?
+        }
+        let bases: Vec<u64> = []
+        let names: Vec<str> = []
+        let walk = body.field("usedImages")?
+        while walk.next_elem()? is .Some(image) {
+            let (base, size) = (image.u64_or("base", 0)?, image.u64_or("size", 0)?)
+            bases.push(base)
+            names.push(image.str_or("name", "")?)
+            // Only what the app itself brought: macOS's own parts are known by their names.
+            if names.len() == 1 || image.str_or("CFBundleIdentifier", "")? == bundle {
+                c.images.push("{\"type\":\"macho\",\"code_file\":${helm.quote(names[names.len() - 1])},\"debug_id\":${helm.quote(image.str_or("uuid", "")?)},\"image_addr\":\"0x${hex(base)}\",\"image_size\":$size}")
+            }
+        }
+        let frames = body.field("threads")?.index(body.u64_or("faultingThread", 0)?)?.field("frames")?
+        while frames.next_elem()? is .Some(f) {
+            if c.frames.len() >= 50 { break }
+            let i = f.u64_or("imageIndex", 0)?
+            if i >= bases.len() { continue }
+            let symbol = f.str_or("symbol", "")?
+            let name = if symbol.is_empty() { "" } else { "\"function\":${helm.quote(symbol)}," }
+            c.frames.push("{${name}\"package\":${helm.quote(names[i])},\"instruction_addr\":\"0x${hex(std.u64.saturating_add(bases[i], f.u64_or("imageOffset", 0)?))}\",\"in_app\":${names[i] == "Helm"}}")
+        }
+        .Some(c)
+    } catch {
+        std.json.Bad { .. } => .None
+        NotFound {} => .None
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    let out = ""
+    let on = false
+    for i in 0..16 {
+        let d = (n >> (60 - i * 4)) & 15
+        if d > 0 || i == 15 { on = true }
+        if on { out.push("0123456789abcdef"[d..d + 1]) }
+    }
+    out
+}
+
+/// `https://<key>@<host>/<project>`, as where to send and what to sign in with.
+pub fn target(dsn: str) -> Option<(str, str)> {
+    let scheme = if dsn.starts_with("https://") { "https://" } else if dsn.starts_with("http://") { "http://" } else { return .None }
+    let rest = dsn[scheme.len()..dsn.len()].clone()
+    let at = rest.find("@") catch { NotFound {} => return .None }
+    let key = rest[0..at].clone().split(":")[0].clone()
+    let parts = rest[at + 1..rest.len()].clone().split("/")
+    let project = parts[parts.len() - 1].clone()
+    if key.is_empty() || project.is_empty() || parts.len() < 2 || parts[0].is_empty() { return .None }
+    let base = std.text.join(parts.slice(0, parts.len() - 1), "/")
+    .Some(("$scheme$base/api/$project/envelope/", "Sentry sentry_version=7, sentry_key=$key, sentry_client=helm.mac/1.0.0"))
+}
+
+/// Sentry's envelope: three lines of JSON.
+pub fn envelope(c: Crash, config: helm.Config, system: str, at: std.time.Timestamp) -> str {
+    let frames: Vec<str> = []
+    // Sentry wants the oldest call first.
+    for i in 0..c.frames.len() { frames.push(c.frames[c.frames.len() - 1 - i].clone()) }
+    let version = if c.version.is_empty() { config.version } else { c.version }
+    let trace = if frames.is_empty() { "" } else { ",\"stacktrace\":{\"frames\":[${std.text.join(frames, ",")}]}" }
+    let event = std.text.join([
+        "{\"event_id\":\"${c.id}\",\"timestamp\":${at.ns / 1_000_000_000},\"platform\":\"native\",\"level\":\"fatal\""
+        "\"release\":${helm.quote("helm@$version")},\"environment\":\"${environment(config)}\""
+        "\"sdk\":{\"name\":\"helm.mac\",\"version\":\"1.0.0\",\"settings\":{\"infer_ip\":\"never\"}}"
+        "\"contexts\":{\"os\":{\"name\":\"macOS\",\"version\":${helm.quote(system)}},\"device\":{\"arch\":\"arm64\"}}"
+        "\"exception\":{\"values\":[{\"type\":${helm.quote(c.kind)},\"value\":${helm.quote(helm.clean.text(c.detail))},\"mechanism\":{\"type\":\"crash\",\"handled\":false}$trace}]}"
+        "\"debug_meta\":{\"images\":[${std.text.join(c.images, ",")}]}}"
+    ], ",")
+    "{\"event_id\":\"${c.id}\"}\n{\"type\":\"event\",\"content_type\":\"application/json\"}\n$event\n"
+}
+
+priv fn look(config: helm.Config) needs { helm.Quick } {
+    let left = "${config.own}/logs/errors.prev.log"
+    // Up to which moment macOS's reports were looked at, in seconds.
+    let seen = "${config.own}/crashes.seen"
+    let found: Vec<(Crash, std.time.Timestamp)> = []
+    let now = std.sys.Clock.wall()
+    let text = std.sys.Fs.read_text(left) ?? ""
+    if !text.is_empty() {
+        let at = try { std.sys.Fs.stat(left)?.modified } catch { std.sys.IoError { .. } => now }
+        if trap(text) is .Some(c) { found.push((c, at)) }
+    }
+    let before = std.num.parse_i64((std.sys.Fs.read_text(seen) ?? "").trim()) ?? -1
+    // The first time ever, older reports are none of this app's: the app before it had the same name.
+    if before >= 0 {
+        let dir = "${config.home}/Library/Logs/DiagnosticReports"
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if !e.name.starts_with("Helm") || !e.name.ends_with(".ips") { continue }
+            let at = try { std.sys.Fs.stat("$dir/${e.name}")?.modified } catch { std.sys.IoError { .. } => continue }
+            if at.ns / 1_000_000_000 <= before { continue }
+            let text = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded("$dir/${e.name}", 8_388_608)?) } catch { std.sys.IoError { .. } => continue }
+            if from_ips(text, config.bundle) is .Some(c) { found.push((c, at)) }
+        }
+    }
+    let gone = true
+    for i in 0..found.len() {
+        let c = found[i].0.clone()
+        let at = found[i].1
+        helm.log.error(config, "app", "Helm had crashed", "{\"version\":${helm.quote(c.version)},\"what\":${helm.quote(c.kind)},\"where\":${helm.quote(c.detail)},\"at\":${helm.quote(std.time.format_rfc3339(at))}}")
+        // An app that crashes at each start must not send for ever.
+        if i < 3 && is_enabled(config) && target(dsn(config)) is .Some(to) {
+            let status = Native.send(to.0, to.1, envelope(c, config, fact("system"), at))
+            helm.log.info(config, "app", "crash report", "{\"status\":$status}")
+            if status == 0 { gone = false }
+        }
+    }
+    // Not reached: the next start tries again. The same crash is never counted twice there.
+    if !gone { return }
+    let _: Option<()> = try std.sys.Fs.remove(left)
+    let _: Option<()> = try std.sys.Fs.write_atomic(seen, "${now.ns / 1_000_000_000}\n")
+}
+
+// --- Copy Diagnostics ---------------------------------------------------------------------------------------------------
+
+priv fn facts() -> str needs { Native } {
+    let room: Vec<u8> = Vec.filled(1024, 0)
+    let n = Native.facts(mut room)
+    if n <= 0 || n > 1024 { return "{}" }
+    std.text.from_utf8_lossy(room[0..n.to_u64()])
+}
+priv fn fact(name: str) -> str needs { Native } { std.json.Cursor.new(facts()).str_or(name, "") ?? "" }
+
+/// The last `most` lines of the log, cleaned once more. Lines that broke off are left out.
+pub fn log_lines(prev: str, now: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in [prev.clone(), now.clone()] {
+        for line in text.lines() {
+            if !line.starts_with("{") || !line.ends_with("}") { continue }
+            let c = std.json.Cursor.new(line)
+            if (c.str_or("level", "") ?? "").is_empty() || (c.str_or("msg", "") ?? "").is_empty() { continue }
+            let clean = helm.clean.json(line)
+            if clean != "null" { out.push(clean) }
+        }
+    }
+    if out.len() > most { out.slice(out.len() - most, out.len()) } else { out }
+}
+
+priv fn tail(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let from = if size > 1_200_000 { size - 1_200_000 } else { 0 }
+        let out = std.bytes.Bytes.new()
+        while out.len() < size - from { if std.sys.Fs.read_at(fd, from + out.len(), size - from - out.len(), mut out)? == 0 { break } }
+        std.text.from_utf8_lossy(out)
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn diagnostics(config: helm.Config, os: str) -> str needs { Native, std.sys.Fs, std.sys.Clock } {
+    let f = facts()
+    let c = std.json.Cursor.new(f)
+    let dir = "${config.own}/logs"
+    let lines = log_lines(tail("$dir/main.prev.jsonl"), tail("$dir/main.jsonl"), 300)
+    let now = helm.quote(std.time.format_rfc3339(std.sys.Clock.wall()))
+    let tenths = (c.u64_or("bytes", 0) ?? 0) * 10 / 1_048_576
+    let mb = "${tenths / 10}.${tenths % 10}"
+    let memory = "{\"capturedAt\":$now,\"totalMB\":$mb,\"mainMB\":$mb,\"gpuMB\":0,\"rendererMB\":0,\"processCount\":1,\"rendererCount\":0,\"processes\":[{\"pid\":${c.u64_or("pid", 0) ?? 0},\"kind\":\"main\",\"type\":\"App\",\"label\":\"Helm\",\"redactedLabel\":\"Helm\",\"memoryMB\":$mb}]}"
+    "{\"generatedAt\":$now,\"appVersion\":${helm.quote(config.version)},\"platform\":\"darwin\",\"arch\":\"arm64\",\"osRelease\":${helm.quote(c.str_or("kernel", "") ?? "")},\"osPermissions\":$os,\"memory\":$memory,\"logDir\":${helm.quote(helm.clean.text(dir))},\"mainEntries\":[${std.text.join(lines, ",")}]}"
+}
