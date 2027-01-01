@@ -11,7 +11,7 @@ import {
   resetAccount,
   signOutDevice,
 } from "../accounts";
-import { isAdmin, issueApiKey, requireKeyId, requireOwnDevice, requireUser, type HubEnv } from "../auth";
+import { effectiveAppRole, isAdmin, isEditor, issueApiKey, requireKeyId, requireOwnDevice, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubApiKey, type HubUser } from "../db";
 import {
   gitOrgRepoUrl,
@@ -55,6 +55,7 @@ const PatchUserSchema = z.strictObject({
   limitWeeklyUsd: UsdLimitSchema.optional(),
   limitMonthlyUsd: UsdLimitSchema.optional(),
   storageQuotaBytes: z.number().int().positive().nullable().optional(),
+  trustedAppAuthor: z.boolean().optional(),
 });
 
 /** Every key is one device's, and says which. */
@@ -91,12 +92,21 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const regions = ctx.store.syncCloud.listAvailableRegions();
     const cloudPod = storedPod ? ctx.store.syncCloud.sanitizeCloudPod(storedPod, ctx.publicUrl) : null;
     const preferredRegion = ctx.store.syncCloud.getUserPreferredRegion(user.id);
+    const principal = c.get("principal");
+    const appRole = effectiveAppRole(principal);
+    const effectiveRole = isAdmin(principal)
+      ? "admin"
+      : isEditor(principal)
+        ? "editor"
+        : user.role === "person"
+          ? "person"
+          : "member";
     const identity = HubIdentitySchema.parse({
       hubId: hubId(ctx),
       userId: user.id,
       email: user.email,
       name: user.name,
-      role: isAdmin(c.get("principal")) ? "admin" : "member",
+      role: effectiveRole,
       gitUserRepoUrl: gitUserRepoUrl(ctx, user.id),
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
       allowedProviders: user.allowedProviders,
@@ -112,6 +122,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     });
     return c.json({
       ...identity,
+      appRole,
       user: userView(user),
       limits: budget,
     });
@@ -182,11 +193,14 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   /** Who is this key? Works for the bootstrap admin key too (dashboard uses it). */
   app.get("/api/session", ctx.auth.requireAuth(), (c) => {
     const p = c.get("principal");
+    const appRole = effectiveAppRole(p);
     return c.json({
       kind: p.kind,
       authKind: p.kind,
-      role: p.kind === "admin" ? "admin" : p.user.role,
+      role: p.kind === "admin" ? "admin" : (p.cloud ? "person" : p.user.role),
+      appRole,
       isAdmin: isAdmin(p),
+      isEditor: isEditor(p),
       user: p.kind === "user" ? userView(p.user) : null,
       hubVersion: HUB_VERSION,
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
@@ -288,6 +302,13 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ ok: true });
   });
 
+  /** Shared catalogue apps owned by a user (for admin offboarding takeover; never private personal apps). */
+  app.get("/api/admin/users/:id/apps", admin, (c) => {
+    const id = c.req.param("id");
+    const apps = ctx.store.listHubAppsByOwner(id);
+    return c.json({ userId: id, apps });
+  });
+
   app.get("/api/admin/audit", admin, (c) =>
     c.json({ entries: ctx.store.listAudit(Math.max(1, intParam(c.req.query("limit"), 100, 1000)), c.req.query("userId") || undefined) }));
 
@@ -321,6 +342,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         total: users.length,
         active: users.filter((u) => !u.disabled).length,
         admins: users.filter((u) => u.role === "admin").length,
+        editors: users.filter((u) => u.role === "editor").length,
         disabled: users.filter((u) => u.disabled).length,
       },
       automations: {

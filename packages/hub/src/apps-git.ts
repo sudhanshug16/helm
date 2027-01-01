@@ -1,0 +1,1423 @@
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  type AppDoc,
+  AppDocSchema,
+  AppIdSchema,
+  type ComponentId,
+  HubAppIdSchema,
+  canonicalAppDoc,
+  canonicalAppJson,
+  canonicalJson,
+  changes,
+  hashAppDoc,
+  prettyCanonicalJson,
+  sha256Hex,
+  staticCheckApp,
+} from "@helm/protocol";
+import { isEditor, type Principal } from "./auth";
+import { withRepoLock, type HubContext } from "./context";
+import {
+  newHubId,
+  nowIso,
+  type HubAppApprovalRecord,
+  type HubAppAudience,
+  type HubAppRecord,
+  type HubAppReleaseRecord,
+  type HubUser,
+} from "./db";
+
+/**
+ * Per-app Git repository engine (`/git/apps/<id>.git`), `pre-receive` validation hook,
+ * capability/risk analyzer, and crash-safe Git -> SQLite reconciler.
+ *
+ * Truth model:
+ * - Bare Git repo holds immutable release snapshots (`refs/heads/main` fast-forward only,
+ *   protected tags `r<N>`, unapproved submissions on `refs/pending/<approvalId>`).
+ * - SQLite (`hub_apps`, `hub_releases`, `hub_release_docs`, `hub_app_approvals`) is the
+ *   fast query index keyed by `(commit_sha, canonicalDocHash)`.
+ * - Every mutation acquires `withRepoLock(ctx, "app:" + appId)`.
+ */
+
+export const ZERO_OID = "0000000000000000000000000000000000000000";
+
+export const APP_REPO_LIMITS = {
+  maxFiles: 200,
+  maxFileBytes: 1 * 1024 * 1024,
+  maxTotalBytes: 5 * 1024 * 1024,
+  maxPushBodyBytes: 10 * 1024 * 1024,
+  maxScreenshots: 6,
+  maxScreenshotChars: 512 * 1024,
+} as const;
+
+export const appRepoPath = (ctx: HubContext, appId: string): string => join(ctx.reposDir, "apps", `${appId}.git`);
+
+export function gitBaseEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    HOME: "/nonexistent",
+  };
+}
+
+export function gitRun(
+  repoPath: string,
+  args: string[],
+  opts: { input?: string | Uint8Array; allowFail?: boolean } = {},
+): { exitCode: number; stdout: string; stderr: string } {
+  const proc = Bun.spawnSync(["git", "-C", repoPath, ...args], {
+    stdin: opts.input !== undefined ? (typeof opts.input === "string" ? Buffer.from(opts.input, "utf8") : opts.input) : undefined,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: gitBaseEnv(),
+  });
+  const stdout = proc.stdout.toString("utf8");
+  const stderr = proc.stderr.toString("utf8");
+  if (proc.exitCode !== 0 && !opts.allowFail) {
+    throw new Error(`git ${args.join(" ")} failed (${proc.exitCode}): ${stderr.trim() || stdout.trim()}`);
+  }
+  return { exitCode: proc.exitCode, stdout, stderr };
+}
+
+/**
+ * Fast ref OID lookup without spawning git (reads loose ref or `packed-refs`).
+ * Returns null if the ref does not exist.
+ */
+export function readRefOidFast(repoPath: string, refName: string): string | null {
+  const loosePath = join(repoPath, refName);
+  if (existsSync(loosePath)) {
+    const raw = readFileSync(loosePath, "utf8").trim();
+    if (/^[0-9a-f]{40,64}$/.test(raw)) return raw;
+    if (raw.startsWith("ref: ")) return readRefOidFast(repoPath, raw.slice(5).trim());
+  }
+  const packedPath = join(repoPath, "packed-refs");
+  if (existsSync(packedPath)) {
+    const content = readFileSync(packedPath, "utf8");
+    for (const line of content.split("\n")) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const space = line.indexOf(" ");
+      if (space <= 0) continue;
+      if (line.slice(space + 1).trim() === refName) {
+        const oid = line.slice(0, space).trim();
+        if (/^[0-9a-f]{40,64}$/.test(oid)) return oid;
+      }
+    }
+  }
+  return null;
+}
+
+/** Initialize a bare git repo and install our `pre-receive` validation hook. */
+export function ensureHookedBareRepo(repoPath: string): void {
+  if (!existsSync(join(repoPath, "HEAD"))) {
+    mkdirSync(dirname(repoPath), { recursive: true });
+    const init = Bun.spawnSync(["git", "init", "--bare", "--quiet", "--initial-branch=main", repoPath], {
+      stdout: "ignore",
+      stderr: "pipe",
+      env: gitBaseEnv(),
+    });
+    if (init.exitCode !== 0) {
+      throw new Error(`git init --bare failed: ${init.stderr.toString("utf8").trim()}`);
+    }
+    gitRun(repoPath, ["config", "http.receivepack", "true"]);
+    gitRun(repoPath, ["config", "receive.denyDeletes", "false"]);
+    gitRun(repoPath, ["config", "receive.denyNonFastForwards", "false"]);
+  }
+  const hookDir = join(repoPath, "hooks");
+  mkdirSync(hookDir, { recursive: true });
+  const hookPath = join(hookDir, "pre-receive");
+  const script = `#!/bin/sh\nexec "\${HELM_GIT_HOOK_BUN}" "\${HELM_GIT_HOOK_SCRIPT}"\n`;
+  if (!existsSync(hookPath) || readFileSync(hookPath, "utf8") !== script) {
+    writeFileSync(hookPath, script, { mode: 0o755 });
+    chmodSync(hookPath, 0o755);
+  }
+}
+
+export const gitHookScriptPath = (): string => join(import.meta.dir, "apps-git.ts");
+
+// ---------------------------------------------------------------------------
+// Secret scanning for raw text files (`README.md`, `CHANGES.md`, `code/*`, `setup.json`)
+// ---------------------------------------------------------------------------
+
+const RAW_SECRET_PATTERNS: readonly { name: string; re: RegExp }[] = [
+  { name: "private key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { name: "API key", re: /\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}|pk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,})\b/ },
+  { name: "GitHub token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/ },
+  { name: "Slack token", re: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/ },
+  { name: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { name: "AWS access key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { name: "Helm Hub key", re: /\bhka?_[A-Za-z0-9_-]{16,}\b/ },
+  { name: "Bearer token", re: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/ },
+  { name: "URL credentials", re: /https?:\/\/[^/\s:@]+:[^/\s@]+@/i },
+  { name: "secret URL query parameter", re: /https?:\/\/[^\s]*[?&](?:api_?key|token|access_token|secret|password|passwd|auth|bearer|client_secret)=[^&\s]+/i },
+];
+
+export function scanRawTextForSecrets(text: string, path: string): string[] {
+  const found: string[] = [];
+  for (const pat of RAW_SECRET_PATTERNS) {
+    if (pat.re.test(text)) {
+      found.push(`Remove embedded ${pat.name} in ${path}.`);
+    }
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// Fast-import commit writer (atomic, zero working tree)
+// ---------------------------------------------------------------------------
+
+export interface FastImportCommitInput {
+  ref: string;
+  parentOid?: string | null;
+  files: ReadonlyMap<string, string>;
+  authorName: string;
+  authorEmail: string;
+  message: string;
+  tag?: string;
+  timestampSec?: number;
+}
+
+const sanitizeGitIdent = (s: string, fallback: string): string => {
+  const cleaned = s.replace(/[\r\n<>]/g, "").trim();
+  return cleaned || fallback;
+};
+
+/**
+ * Write a complete commit (and optional lightweight tag) directly to a bare repository
+ * via a single `git fast-import --quiet` invocation. Returns the new commit SHA.
+ */
+export function commitFilesFastImport(repoPath: string, input: FastImportCommitInput): string {
+  const ts = input.timestampSec ?? Math.floor(Date.now() / 1000);
+  const name = sanitizeGitIdent(input.authorName, "Helm Hub");
+  const email = sanitizeGitIdent(input.authorEmail, "hub@helm.local");
+  const msgBytes = Buffer.from(input.message.endsWith("\n") ? input.message : `${input.message}\n`, "utf8");
+
+  const chunks: Buffer[] = [];
+  chunks.push(Buffer.from(`commit ${input.ref}\n`, "utf8"));
+  chunks.push(Buffer.from("mark :1\n", "utf8"));
+  chunks.push(Buffer.from(`author ${name} <${email}> ${ts} +0000\n`, "utf8"));
+  chunks.push(Buffer.from(`committer ${name} <${email}> ${ts} +0000\n`, "utf8"));
+  chunks.push(Buffer.from(`data ${msgBytes.byteLength}\n`, "utf8"));
+  chunks.push(msgBytes);
+  chunks.push(Buffer.from("\n", "utf8"));
+  if (input.parentOid && input.parentOid !== ZERO_OID) {
+    chunks.push(Buffer.from(`from ${input.parentOid}\n`, "utf8"));
+    chunks.push(Buffer.from("deleteall\n", "utf8"));
+  }
+
+  const sortedPaths = [...input.files.keys()].sort();
+  for (const path of sortedPaths) {
+    const content = Buffer.from(input.files.get(path)!, "utf8");
+    chunks.push(Buffer.from(`M 100644 inline ${path}\ndata ${content.byteLength}\n`, "utf8"));
+    chunks.push(content);
+    chunks.push(Buffer.from("\n", "utf8"));
+  }
+  if (input.tag) {
+    chunks.push(Buffer.from(`reset refs/tags/${input.tag}\nfrom :1\n`, "utf8"));
+  }
+  chunks.push(Buffer.from("done\n", "utf8"));
+
+  const payload = Buffer.concat(chunks);
+  gitRun(repoPath, ["fast-import", "--quiet", "--done"], { input: payload });
+  const oid = readRefOidFast(repoPath, input.ref);
+  if (!oid) throw new Error(`fast-import did not update ${input.ref}`);
+  return oid;
+}
+
+// ---------------------------------------------------------------------------
+// Tree inspection & batch blob reader
+// ---------------------------------------------------------------------------
+
+export interface GitTreeEntry {
+  mode: string;
+  type: string;
+  oid: string;
+  size: number;
+  path: string;
+}
+
+export function listCommitTree(repoPath: string, commitOid: string): GitTreeEntry[] {
+  const res = gitRun(repoPath, ["ls-tree", "-r", "-l", commitOid]);
+  const entries: GitTreeEntry[] = [];
+  for (const line of res.stdout.split("\n")) {
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = line.slice(0, tab).trim().split(/\s+/);
+    const path = unquoteGitPath(line.slice(tab + 1));
+    const mode = meta[0] ?? "";
+    const type = meta[1] ?? "";
+    const oid = meta[2] ?? "";
+    const size = meta[3] === "-" ? 0 : Number.parseInt(meta[3] ?? "0", 10);
+    entries.push({ mode, type, oid, size: Number.isFinite(size) ? size : 0, path });
+  }
+  return entries;
+}
+
+function unquoteGitPath(raw: string): string {
+  if (!raw.startsWith('"') || !raw.endsWith('"')) return raw;
+  try {
+    return JSON.parse(raw) as string;
+  } catch {
+    return raw.slice(1, -1);
+  }
+}
+
+/** Read multiple git blobs in a single `git cat-file --batch` call. */
+export function readBlobsBatch(repoPath: string, oids: readonly string[]): Map<string, string> {
+  const out = new Map<string, string>();
+  if (oids.length === 0) return out;
+  const unique = [...new Set(oids)];
+  const proc = Bun.spawnSync(["git", "-C", repoPath, "cat-file", "--batch"], {
+    stdin: Buffer.from(`${unique.join("\n")}\n`, "utf8"),
+    stdout: "pipe",
+    stderr: "pipe",
+    env: gitBaseEnv(),
+  });
+  if (proc.exitCode !== 0) {
+    throw new Error(`git cat-file --batch failed: ${proc.stderr.toString("utf8").trim()}`);
+  }
+  const buf = proc.stdout;
+  let offset = 0;
+  for (const oid of unique) {
+    const nl = buf.indexOf(10, offset);
+    if (nl < 0) break;
+    const header = buf.subarray(offset, nl).toString("utf8");
+    offset = nl + 1;
+    if (header.endsWith(" missing")) continue;
+    const parts = header.split(" ");
+    const size = Number.parseInt(parts[2] ?? "0", 10);
+    const body = buf.subarray(offset, offset + size).toString("utf8");
+    out.set(oid, body);
+    offset += size + 1; // trailing LF after each object
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// AppDoc <-> Git tree serialization & validation
+// ---------------------------------------------------------------------------
+
+const CODE_FILE_RE = /^code\/(cmp_[A-Za-z0-9]{4,40})\.(html|js|css)$/;
+
+export function renderAppReadme(doc: AppDoc, meta: { about?: string }): string {
+  const lines: string[] = [`# ${doc.name}`, ""];
+  if (meta.about?.trim()) lines.push(meta.about.trim(), "");
+  else if (doc.description?.trim()) lines.push(doc.description.trim(), "");
+  const pageNames = Object.values(doc.pages).map((p) => `- ${p.name}`);
+  if (pageNames.length > 0) lines.push("## Pages", "", ...pageNames, "");
+  const conns = Object.entries(doc.connections ?? {}).map(([slot, c]) => `- **${c.name}** (\`${slot}\`): ${c.why}`);
+  if (conns.length > 0) lines.push("## Connections", "", ...conns, "");
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function prependChangesMd(previous: string | null, releaseNumber: number, words: string, atIso: string): string {
+  const header = "# Changes\n\n";
+  const date = atIso.slice(0, 10);
+  const entry = `## Release ${releaseNumber} (${date})\n\n${words.trim() || "Updated app."}\n`;
+  if (!previous || !previous.trim()) return `${header}${entry}`;
+  const stripped = previous.startsWith(header) ? previous.slice(header.length) : previous;
+  return `${header}${entry}\n${stripped.trimStart()}`;
+}
+
+/**
+ * Serialize a canonical `AppDoc` into `/git/apps/<id>.git` files:
+ * `app.json` (pretty, stable order), `code/<cmpId>.{html,js,css}` for code parts, `README.md`, `CHANGES.md`.
+ */
+export function serializeAppRepoFiles(
+  rawDoc: AppDoc,
+  meta: { about: string; release: number; words: string; at: string; previousChangesMd?: string | null },
+): { files: Map<string, string>; canonicalDoc: AppDoc; docJson: string; hash: string } {
+  const canonicalDoc = canonicalAppDoc(rawDoc);
+  const docJson = canonicalAppJson(canonicalDoc);
+  const hash = hashAppDoc(canonicalDoc);
+
+  const files = new Map<string, string>();
+  const appJsonDoc = structuredClone(canonicalDoc);
+
+  for (const [cid, comp] of Object.entries(appJsonDoc.components)) {
+    if (comp.type !== "code") continue;
+    if (comp.html !== undefined && comp.html.length > 0) {
+      files.set(`code/${cid}.html`, comp.html.endsWith("\n") ? comp.html : `${comp.html}\n`);
+      delete comp.html;
+    }
+    if (comp.js !== undefined && comp.js.length > 0) {
+      files.set(`code/${cid}.js`, comp.js.endsWith("\n") ? comp.js : `${comp.js}\n`);
+      delete comp.js;
+    }
+    if (comp.css !== undefined && comp.css.length > 0) {
+      files.set(`code/${cid}.css`, comp.css.endsWith("\n") ? comp.css : `${comp.css}\n`);
+      delete comp.css;
+    }
+  }
+
+  files.set("app.json", prettyCanonicalJson(appJsonDoc));
+  files.set("README.md", renderAppReadme(canonicalDoc, { about: meta.about }));
+  files.set("CHANGES.md", prependChangesMd(meta.previousChangesMd ?? null, meta.release, meta.words, meta.at));
+
+  return { files, canonicalDoc, docJson, hash };
+}
+
+export type AppCommitInspection =
+  | {
+      ok: true;
+      doc: AppDoc;
+      docJson: string;
+      hash: string;
+      changesMd: string | null;
+    }
+  | {
+      ok: false;
+      errors: string[];
+    };
+
+/**
+ * Validate a git commit tree in `/git/apps/<id>.git` without checking it out to disk:
+ * checks symlinks, submodules, file count, file/total size, allowed layout, secrets,
+ * schema validity, and `staticCheckApp`.
+ */
+export function inspectAndAssembleAppCommit(repoPath: string, commitOid: string): AppCommitInspection {
+  let entries: GitTreeEntry[];
+  try {
+    entries = listCommitTree(repoPath, commitOid);
+  } catch (err) {
+    return { ok: false, errors: [`Could not read repository tree: ${err instanceof Error ? err.message : String(err)}`] };
+  }
+
+  const errors: string[] = [];
+
+  if (entries.length === 0) {
+    return { ok: false, errors: ["Repository is empty: app.json is required."] };
+  }
+  if (entries.length > APP_REPO_LIMITS.maxFiles) {
+    return { ok: false, errors: [`Repository has too many files (${entries.length}; maximum is ${APP_REPO_LIMITS.maxFiles}).`] };
+  }
+
+  let totalBytes = 0;
+  let appJsonEntry: GitTreeEntry | null = null;
+  let changesEntry: GitTreeEntry | null = null;
+  const codeEntries: { entry: GitTreeEntry; cid: ComponentId; ext: "html" | "js" | "css" }[] = [];
+  const textEntriesToRead: GitTreeEntry[] = [];
+
+  for (const e of entries) {
+    if (e.mode === "120000") {
+      errors.push(`Symlinks are not allowed in app repositories: ${e.path}`);
+      continue;
+    }
+    if (e.mode === "160000" || e.type === "commit") {
+      errors.push(`Git submodules are not allowed in app repositories: ${e.path}`);
+      continue;
+    }
+    if (e.path.startsWith("/") || e.path.split("/").includes("..")) {
+      errors.push(`Invalid file path: ${e.path}`);
+      continue;
+    }
+    if (e.size > APP_REPO_LIMITS.maxFileBytes) {
+      errors.push(`File ${e.path} is too large (${e.size} bytes; maximum is ${APP_REPO_LIMITS.maxFileBytes} bytes).`);
+      continue;
+    }
+    totalBytes += e.size;
+    if (totalBytes > APP_REPO_LIMITS.maxTotalBytes) {
+      errors.push(`Repository exceeds the ${Math.round(APP_REPO_LIMITS.maxTotalBytes / (1024 * 1024))} MB size limit.`);
+      break;
+    }
+
+    if (e.path === "app.json") {
+      appJsonEntry = e;
+      textEntriesToRead.push(e);
+    } else if (e.path === "README.md") {
+      textEntriesToRead.push(e);
+    } else if (e.path === "CHANGES.md") {
+      changesEntry = e;
+      textEntriesToRead.push(e);
+    } else {
+      const m = CODE_FILE_RE.exec(e.path);
+      if (!m) {
+        errors.push(`Unsupported file in app repository: ${e.path}. Only app.json, README.md, CHANGES.md, and code/<componentId>.{html,js,css} are allowed.`);
+      } else {
+        codeEntries.push({ entry: e, cid: m[1] as ComponentId, ext: m[2] as "html" | "js" | "css" });
+        textEntriesToRead.push(e);
+      }
+    }
+  }
+
+  if (!appJsonEntry) errors.push("app.json is required at the repository root.");
+  if (errors.length > 0) return { ok: false, errors };
+
+  const blobs = readBlobsBatch(repoPath, textEntriesToRead.map((e) => e.oid));
+
+  // Scan all files for leaked secrets before parsing.
+  for (const e of textEntriesToRead) {
+    const content = blobs.get(e.oid) ?? "";
+    if (content.includes("\0")) {
+      errors.push(`Binary file is not allowed: ${e.path}`);
+      continue;
+    }
+    for (const secretErr of scanRawTextForSecrets(content, e.path)) {
+      errors.push(secretErr);
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+
+  const rawAppJson = blobs.get(appJsonEntry!.oid) ?? "";
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(rawAppJson);
+  } catch (err) {
+    return { ok: false, errors: [`app.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`] };
+  }
+
+  if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+    return { ok: false, errors: ["app.json must contain a JSON object."] };
+  }
+
+  const docObj = structuredClone(parsedRaw) as Record<string, unknown>;
+  const components = (docObj.components && typeof docObj.components === "object" && !Array.isArray(docObj.components)
+    ? docObj.components
+    : {}) as Record<string, Record<string, unknown>>;
+
+  for (const { entry, cid, ext } of codeEntries) {
+    const comp = components[cid];
+    if (!comp || comp.type !== "code") {
+      errors.push(`${entry.path} does not match any code component "${cid}" in app.json.`);
+      continue;
+    }
+    const content = blobs.get(entry.oid) ?? "";
+    // Preserve exact content (strip the single trailing newline we add only if needed? Keep trimmed end-newline consistent).
+    comp[ext] = content.endsWith("\n") ? content.slice(0, -1) : content;
+  }
+  if (errors.length > 0) return { ok: false, errors };
+
+  const schemaRes = AppDocSchema.safeParse(docObj);
+  if (!schemaRes.success) {
+    return {
+      ok: false,
+      errors: schemaRes.error.issues.map((i) => (i.path.length ? `app.json (${i.path.join(".")}): ${i.message}` : `app.json: ${i.message}`)),
+    };
+  }
+
+  const check = staticCheckApp(schemaRes.data);
+  if (!check.ok) {
+    return { ok: false, errors: check.oneLineIssues.length > 0 ? check.oneLineIssues : ["App failed static validation."] };
+  }
+
+  const doc = canonicalAppDoc(schemaRes.data);
+  const docJson = canonicalAppJson(doc);
+  const hash = hashAppDoc(doc);
+  const changesMd = changesEntry ? (blobs.get(changesEntry.oid) ?? null) : null;
+  return { ok: true, doc, docJson, hash, changesMd };
+}
+
+// ---------------------------------------------------------------------------
+// Capability & risk analysis for sharing / approvals
+// ---------------------------------------------------------------------------
+
+export interface AppCapabilitiesSummary {
+  reads: string[];
+  writes: string[];
+  writeConnections: Set<string>;
+  scriptQueries: Map<string, string>;
+  stdioConnections: Set<string>;
+}
+
+export function summarizeAppCapabilities(doc: AppDoc): AppCapabilitiesSummary {
+  const reads = new Set<string>();
+  const writes = new Set<string>();
+  const writeConnections = new Set<string>();
+  const scriptQueries = new Map<string, string>();
+  const stdioConnections = new Set<string>();
+
+  for (const [slot, conn] of Object.entries(doc.connections ?? {})) {
+    const templateOrUrl = `${conn.template ?? ""} ${conn.url ?? ""}`.toLowerCase();
+    if (templateOrUrl.includes("stdio:") || templateOrUrl.startsWith("stdio ")) {
+      stdioConnections.add(slot);
+    }
+  }
+
+  for (const [qid, q] of Object.entries(doc.queries)) {
+    if (q.kind === "script") {
+      reads.add(`Runs script "${q.automationId}"`);
+      scriptQueries.set(qid, canonicalJson(q));
+    } else if (q.kind === "tool") {
+      reads.add(`Reads ${q.connection}.${q.tool}`);
+    } else {
+      reads.add(`Reads ${q.resource} from ${q.connection}`);
+    }
+  }
+
+  const recordWrite = (connection: string, tool: string) => {
+    writeConnections.add(connection);
+    writes.add(`Can run ${connection}.${tool}`);
+  };
+
+  for (const act of Object.values(doc.actions ?? {})) {
+    recordWrite(act.connection, act.tool);
+  }
+  for (const comp of Object.values(doc.components)) {
+    if (comp.type === "table") {
+      if (comp.batchAction) recordWrite(comp.batchAction.connection, comp.batchAction.tool);
+      for (const btn of comp.rowButtons ?? []) {
+        if (btn.action) recordWrite(btn.action.connection, btn.action.tool);
+      }
+    } else if (comp.type === "detail") {
+      for (const act of comp.actions ?? []) recordWrite(act.connection, act.tool);
+    } else if (comp.type === "form") {
+      recordWrite(comp.connection, comp.tool);
+    } else if (comp.type === "widget" && comp.kind === "button" && comp.toolAction) {
+      recordWrite(comp.toolAction.connection, comp.toolAction.tool);
+    } else if (comp.type === "recordComments" && (comp.allowAdd || comp.allowDelete)) {
+      recordWrite(comp.connection, `comments(${comp.resource})`);
+    }
+  }
+
+  return {
+    reads: [...reads].sort(),
+    writes: [...writes].sort(),
+    writeConnections,
+    scriptQueries,
+    stdioConnections,
+  };
+}
+
+/**
+ * Determine whether a share requires admin approval.
+ * - Editors & admins (on own device, never cloud container) publish live immediately.
+ * - Non-editors require admin approval UNLESS `authorUser.trustedAppAuthor` is true
+ *   AND the release does NOT add or change a `script` source, a `stdio` command,
+ *   or a new write connection/action.
+ */
+export function detectApprovalRequirement(
+  principal: Principal,
+  authorUser: HubUser | null,
+  previousDoc: AppDoc | null,
+  nextDoc: AppDoc,
+): string | null {
+  if (isEditor(principal)) return null;
+
+  const prev = previousDoc ? summarizeAppCapabilities(previousDoc) : null;
+  const next = summarizeAppCapabilities(nextDoc);
+
+  // Risk 1: adds or changes any script source
+  for (const [qid, sig] of next.scriptQueries) {
+    if (!prev || prev.scriptQueries.get(qid) !== sig) {
+      return "Adds or changes a script source (requires admin approval even for trusted authors).";
+    }
+  }
+  // Risk 2: adds or changes a stdio command connection
+  for (const slot of next.stdioConnections) {
+    if (!prev || !prev.stdioConnections.has(slot)) {
+      return "Adds a local stdio command connection (requires admin approval even for trusted authors).";
+    }
+  }
+  // Risk 3: adds a new write connection or new write action
+  for (const conn of next.writeConnections) {
+    if (!prev || !prev.writeConnections.has(conn)) {
+      return `Adds a new write connection "${conn}" (requires admin approval even for trusted authors).`;
+    }
+  }
+  if (prev) {
+    const prevWrites = new Set(prev.writes);
+    for (const w of next.writes) {
+      if (!prevWrites.has(w)) {
+        return `Adds a new write action (${w}) (requires admin approval even for trusted authors).`;
+      }
+    }
+  }
+
+  if (authorUser?.trustedAppAuthor) return null;
+  return "Shared by a team member; an admin must approve before everyone can use it.";
+}
+
+export function summarizeAppChanges(previousDoc: AppDoc | null, nextDoc: AppDoc): string[] {
+  if (!previousDoc) return [`First release of "${nextDoc.name}".`];
+  const diff = changes(previousDoc, nextDoc);
+  if (diff.length === 0) return ["No document changes."];
+  return diff.slice(0, 25).map((ch) => {
+    const target = ch.label ? `"${ch.label}"` : ch.path;
+    const where = ch.where ? ` on ${ch.where}` : "";
+    if (ch.kind === "added") return `Added ${target}${where}.`;
+    if (ch.kind === "removed") return `Removed ${target}${where}.`;
+    if (ch.kind === "moved") return `Moved ${target}${where}.`;
+    return `Changed ${target}${where}.`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Commit message trailer encoding / parsing (for crash-safe Git -> DB recovery)
+// ---------------------------------------------------------------------------
+
+interface AppCommitTrailers {
+  subject: string;
+  release?: number;
+  words?: string;
+  authorId?: string;
+  authorName?: string;
+  approvedBy?: string;
+  audience?: HubAppAudience;
+  about?: string;
+  icon?: string;
+  approvalId?: string;
+}
+
+const cleanTrailer = (v: string | undefined): string => (v ?? "").replace(/[\r\n]+/g, " ").trim();
+
+export function buildAppCommitMessage(t: AppCommitTrailers): string {
+  const lines = [cleanTrailer(t.subject) || "Release app", ""];
+  if (t.release !== undefined) lines.push(`Helm-Release: ${t.release}`);
+  if (t.words) lines.push(`Helm-Words: ${cleanTrailer(t.words)}`);
+  if (t.authorId) lines.push(`Helm-Author-Id: ${cleanTrailer(t.authorId)}`);
+  if (t.authorName) lines.push(`Helm-Author-Name: ${cleanTrailer(t.authorName)}`);
+  if (t.approvedBy) lines.push(`Helm-Approved-By: ${cleanTrailer(t.approvedBy)}`);
+  if (t.audience) lines.push(`Helm-Audience: ${t.audience}`);
+  if (t.about) lines.push(`Helm-About: ${cleanTrailer(t.about)}`);
+  if (t.icon) lines.push(`Helm-Icon: ${cleanTrailer(t.icon)}`);
+  if (t.approvalId) lines.push(`Helm-Approval-Id: ${cleanTrailer(t.approvalId)}`);
+  return `${lines.join("\n")}\n`;
+}
+
+export function parseCommitMetadata(repoPath: string, commitOid: string): {
+  subject: string;
+  body: string;
+  authorName: string;
+  authorEmail: string;
+  at: string;
+  trailers: AppCommitTrailers;
+} {
+  const sep = "\x1f";
+  const res = gitRun(repoPath, ["show", "-s", `--format=%s${sep}%b${sep}%an${sep}%ae${sep}%aI`, commitOid]);
+  const [subject = "", body = "", authorName = "", authorEmail = "", at = nowIso()] = res.stdout.trimEnd().split(sep);
+  const trailers: AppCommitTrailers = { subject: subject.trim() };
+  for (const line of body.split(/\r?\n/)) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (key === "Helm-Release") {
+      const n = Number.parseInt(val, 10);
+      if (Number.isFinite(n) && n > 0) trailers.release = n;
+    } else if (key === "Helm-Words") trailers.words = val;
+    else if (key === "Helm-Author-Id") trailers.authorId = val;
+    else if (key === "Helm-Author-Name") trailers.authorName = val;
+    else if (key === "Helm-Approved-By") trailers.approvedBy = val;
+    else if (key === "Helm-Audience" && (val === "everybody" || val === "opt_in")) trailers.audience = val;
+    else if (key === "Helm-About") trailers.about = val;
+    else if (key === "Helm-Icon") trailers.icon = val;
+    else if (key === "Helm-Approval-Id") trailers.approvalId = val;
+  }
+  return { subject: subject.trim(), body, authorName, authorEmail, at: at || nowIso(), trailers };
+}
+
+// ---------------------------------------------------------------------------
+// Locked Hub operations: share (live or pending), approve, reject, reconcile
+// ---------------------------------------------------------------------------
+
+export function slugifyAppId(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+  if (base.length >= 2) return base;
+  return `app-${sha256Hex(name + Date.now()).slice(0, 8)}`;
+}
+
+export function allocateUniqueHubAppId(ctx: HubContext, requested: string | undefined, name: string): string {
+  if (requested) {
+    const parsed = HubAppIdSchema.safeParse(requested);
+    if (!parsed.success) throw new Error(`Invalid app id "${requested}".`);
+    return parsed.data;
+  }
+  const base = slugifyAppId(name);
+  if (!ctx.store.getHubApp(base) && !existsSync(appRepoPath(ctx, base))) return base;
+  for (let i = 2; i < 1000; i++) {
+    const candidate = `${base.slice(0, 72)}-${i}`;
+    if (!ctx.store.getHubApp(candidate) && !existsSync(appRepoPath(ctx, candidate))) return candidate;
+  }
+  return `${base.slice(0, 64)}-${newHubId("a").slice(2, 10).toLowerCase()}`;
+}
+
+function readPreviousChangesMd(repoPath: string, commitOid: string | null): string | null {
+  if (!commitOid) return null;
+  const r = gitRun(repoPath, ["show", `${commitOid}:CHANGES.md`], { allowFail: true });
+  return r.exitCode === 0 ? r.stdout : null;
+}
+
+export interface ShareAppInput {
+  hubAppId?: string;
+  name: string;
+  about: string;
+  icon: string;
+  audience: HubAppAudience;
+  words: string;
+  doc: AppDoc;
+  screenshots?: string[];
+  principal: Principal;
+  authorUser: HubUser | null;
+}
+
+export type ShareAppResult =
+  | {
+      state: "live";
+      hubAppId: string;
+      release: number;
+      commit: string;
+      hash: string;
+      message: string;
+    }
+  | {
+      state: "waiting";
+      hubAppId: string;
+      approvalId: string;
+      release: number;
+      commit: string;
+      hash: string;
+      reason: string;
+      message: string;
+    };
+
+/**
+ * Commit a shared app through the per-repo locked path.
+ * Editors/admins (and trusted authors without risky changes) land directly on `refs/heads/main` + tag `r<N>`.
+ * All others land on `refs/pending/<approvalId>` and wait for admin approval.
+ */
+export async function shareAppLocked(ctx: HubContext, input: ShareAppInput): Promise<ShareAppResult> {
+  const check = staticCheckApp(input.doc);
+  if (!check.ok) {
+    throw new AppValidationError(check.oneLineIssues);
+  }
+  const hubAppId = allocateUniqueHubAppId(ctx, input.hubAppId, input.name);
+
+  return withRepoLock(ctx, `app:${hubAppId}`, async () => {
+    const repoPath = appRepoPath(ctx, hubAppId);
+    ensureHookedBareRepo(repoPath);
+    reconcileAppRepoUnlocked(ctx, hubAppId);
+
+    const existing = ctx.store.getHubApp(hubAppId);
+    if (existing?.recalled) {
+      throw new AppConflictError("This app was recalled by an admin and cannot be updated.");
+    }
+    if (existing && !isEditor(input.principal)) {
+      if (!input.authorUser || existing.ownerId !== input.authorUser.id) {
+        throw new AppForbiddenError("Only the app's owner or an editor can share a new version of this app.");
+      }
+    }
+
+    let previousDoc: AppDoc | null = null;
+    if (existing && existing.release > 0) {
+      const prevRel = ctx.store.getHubAppReleaseWithDoc(hubAppId, existing.release);
+      if (prevRel) {
+        try {
+          previousDoc = JSON.parse(prevRel.docJson) as AppDoc;
+        } catch {
+          previousDoc = null;
+        }
+      }
+    }
+
+    const approvalReason = detectApprovalRequirement(input.principal, input.authorUser, previousDoc, input.doc);
+    const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+    const nextRelease = Math.max(existing?.release ?? 0, ctx.store.getMaxHubAppReleaseNumber(hubAppId)) + 1;
+    const at = nowIso();
+    const authorId = input.authorUser?.id ?? null;
+    const authorName = input.authorUser?.name ?? "Admin";
+    const authorEmail = input.authorUser?.email ?? "admin@helm.local";
+    const prevChanges = readPreviousChangesMd(repoPath, parentOid);
+    const words = input.words.trim() || (nextRelease === 1 ? `Shared ${input.name}` : `Updated ${input.name}`);
+
+    const { files, canonicalDoc, docJson, hash } = serializeAppRepoFiles(input.doc, {
+      about: input.about,
+      release: nextRelease,
+      words,
+      at,
+      previousChangesMd: prevChanges,
+    });
+
+    if (!approvalReason) {
+      const approvedBy = input.authorUser?.email ?? "The server's admin key";
+      const message = buildAppCommitMessage({
+        subject: `Release ${nextRelease}: ${words}`,
+        release: nextRelease,
+        words,
+        authorId: authorId ?? undefined,
+        authorName,
+        approvedBy,
+        audience: input.audience,
+        about: input.about,
+        icon: input.icon,
+      });
+      const commitSha = commitFilesFastImport(repoPath, {
+        ref: "refs/heads/main",
+        parentOid,
+        files,
+        authorName,
+        authorEmail,
+        message,
+        tag: `r${nextRelease}`,
+      });
+
+      ctx.store.raw.transaction(() => {
+        ctx.store.upsertHubApp({
+          id: hubAppId,
+          name: input.name,
+          about: input.about,
+          icon: input.icon,
+          ownerId: existing?.ownerId ?? authorId,
+          ownerName: existing?.ownerName || authorName,
+          audience: input.audience,
+          state: "live",
+          recalled: false,
+          stateReason: "",
+          release: nextRelease,
+          latestCommit: commitSha,
+          latestHash: hash,
+          at,
+        });
+        ctx.store.insertHubAppRelease({
+          appId: hubAppId,
+          number: nextRelease,
+          commitSha,
+          hash,
+          words,
+          authorId,
+          authorName,
+          approvedBy,
+          docJson,
+          at,
+        });
+      })();
+
+      return {
+        state: "live",
+        hubAppId,
+        release: nextRelease,
+        commit: commitSha,
+        hash,
+        message: nextRelease === 1 ? "Shared with the company." : `Released version ${nextRelease} to the company.`,
+      };
+    }
+
+    // Needs admin approval -> commit on `refs/pending/<approvalId>`, never touching `refs/heads/main`.
+    const approvalId = newHubId("apr");
+    const pendingRef = `refs/pending/${approvalId}`;
+    const caps = summarizeAppCapabilities(canonicalDoc);
+    const diffLines = summarizeAppChanges(previousDoc, canonicalDoc);
+    const message = buildAppCommitMessage({
+      subject: `Pending release ${nextRelease}: ${words}`,
+      release: nextRelease,
+      words,
+      authorId: authorId ?? undefined,
+      authorName,
+      audience: input.audience,
+      about: input.about,
+      icon: input.icon,
+      approvalId,
+    });
+    const commitSha = commitFilesFastImport(repoPath, {
+      ref: pendingRef,
+      parentOid,
+      files,
+      authorName,
+      authorEmail,
+      message,
+    });
+
+    ctx.store.raw.transaction(() => {
+      if (!existing) {
+        ctx.store.upsertHubApp({
+          id: hubAppId,
+          name: input.name,
+          about: input.about,
+          icon: input.icon,
+          ownerId: authorId,
+          ownerName: authorName,
+          audience: input.audience,
+          state: "waiting",
+          recalled: false,
+          stateReason: "",
+          release: 0,
+          latestCommit: null,
+          latestHash: null,
+          at,
+        });
+      }
+      ctx.store.insertHubAppApproval({
+        id: approvalId,
+        appId: hubAppId,
+        releaseNumber: nextRelease,
+        pendingRef,
+        commitSha,
+        hash,
+        name: input.name,
+        about: input.about,
+        icon: input.icon,
+        audience: input.audience,
+        authorId,
+        authorName,
+        words,
+        reads: caps.reads,
+        writes: caps.writes,
+        changes: diffLines,
+        screenshots: (input.screenshots ?? []).slice(0, APP_REPO_LIMITS.maxScreenshots),
+        requiresApprovalReason: approvalReason,
+        docJson,
+        createdAt: at,
+      });
+    })();
+
+    return {
+      state: "waiting",
+      hubAppId,
+      approvalId,
+      release: nextRelease,
+      commit: commitSha,
+      hash,
+      reason: approvalReason,
+      message: "Sent to an admin for approval.",
+    };
+  });
+}
+
+/** Approve or reject a waiting app release under the app's per-repo lock. */
+export async function decideApprovalLocked(
+  ctx: HubContext,
+  input: {
+    approvalId: string;
+    approve: boolean;
+    word: string;
+    trustAuthor?: boolean;
+    decidedBy: string;
+  },
+): Promise<{ state: "live" | "rejected"; hubAppId: string; release?: number; approval: HubAppApprovalRecord }> {
+  const initial = ctx.store.getHubAppApproval(input.approvalId);
+  if (!initial) throw new AppNotFoundError("Approval request not found.");
+
+  return withRepoLock(ctx, `app:${initial.appId}`, async () => {
+    const repoPath = appRepoPath(ctx, initial.appId);
+    ensureHookedBareRepo(repoPath);
+    reconcileAppRepoUnlocked(ctx, initial.appId);
+
+    const approval = ctx.store.getHubAppApproval(input.approvalId);
+    if (!approval) throw new AppNotFoundError("Approval request not found.");
+    if (approval.status !== "waiting") {
+      throw new AppConflictError(`This approval was already ${approval.status}.`);
+    }
+
+    if (!input.approve) {
+      gitRun(repoPath, ["update-ref", "-d", approval.pendingRef], { allowFail: true });
+      const updated = ctx.store.raw.transaction(() => {
+        const app = ctx.store.getHubApp(approval.appId);
+        const otherWaiting = ctx.store.listHubAppApprovals({ status: "waiting", appId: approval.appId }).filter((a) => a.id !== approval.id);
+        if (app && app.release === 0 && otherWaiting.length === 0) {
+          ctx.store.updateHubAppState(app.id, "withdrawn", { recalled: true, reason: input.word || "Rejected by admin." });
+        }
+        return ctx.store.decideHubAppApproval(approval.id, "rejected", input.decidedBy, input.word)!;
+      })();
+      return { state: "rejected", hubAppId: approval.appId, approval: updated };
+    }
+
+    // Approve: inspect pending commit (or stored doc) and advance refs/heads/main fast-forward + tag r<N>.
+    let doc: AppDoc;
+    try {
+      doc = AppDocSchema.parse(JSON.parse(approval.docJson));
+    } catch {
+      throw new AppValidationError(["Pending app document is no longer valid."]);
+    }
+    const check = staticCheckApp(doc);
+    if (!check.ok) throw new AppValidationError(check.oneLineIssues);
+
+    const existing = ctx.store.getHubApp(approval.appId);
+    const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+    const nextRelease = Math.max(existing?.release ?? 0, ctx.store.getMaxHubAppReleaseNumber(approval.appId)) + 1;
+    const at = nowIso();
+    const prevChanges = readPreviousChangesMd(repoPath, parentOid);
+    const { files, docJson, hash } = serializeAppRepoFiles(doc, {
+      about: approval.about,
+      release: nextRelease,
+      words: approval.words,
+      at,
+      previousChangesMd: prevChanges,
+    });
+
+    const authorUser = approval.authorId ? ctx.store.getUser(approval.authorId) : null;
+    const message = buildAppCommitMessage({
+      subject: `Release ${nextRelease}: ${approval.words}`,
+      release: nextRelease,
+      words: approval.words,
+      authorId: approval.authorId ?? undefined,
+      authorName: approval.authorName,
+      approvedBy: input.decidedBy,
+      audience: approval.audience,
+      about: approval.about,
+      icon: approval.icon,
+    });
+
+    // Always fast-forward on top of current main so parallel releases never conflict.
+    const commitSha = commitFilesFastImport(repoPath, {
+      ref: "refs/heads/main",
+      parentOid,
+      files,
+      authorName: approval.authorName || "Team member",
+      authorEmail: authorUser?.email ?? "member@helm.local",
+      message,
+      tag: `r${nextRelease}`,
+    });
+    gitRun(repoPath, ["update-ref", "-d", approval.pendingRef], { allowFail: true });
+
+    const updated = ctx.store.raw.transaction(() => {
+      ctx.store.upsertHubApp({
+        id: approval.appId,
+        name: approval.name,
+        about: approval.about,
+        icon: approval.icon,
+        ownerId: existing?.ownerId ?? approval.authorId,
+        ownerName: existing?.ownerName || approval.authorName,
+        audience: approval.audience,
+        state: "live",
+        recalled: false,
+        stateReason: "",
+        release: nextRelease,
+        latestCommit: commitSha,
+        latestHash: hash,
+        at,
+      });
+      ctx.store.insertHubAppRelease({
+        appId: approval.appId,
+        number: nextRelease,
+        commitSha,
+        hash,
+        words: approval.words,
+        authorId: approval.authorId,
+        authorName: approval.authorName,
+        approvedBy: input.decidedBy,
+        docJson,
+        at,
+      });
+      if (input.trustAuthor && approval.authorId) {
+        ctx.store.setUserTrustedAppAuthor(approval.authorId, true);
+      }
+      return ctx.store.decideHubAppApproval(approval.id, "approved", input.decidedBy, input.word)!;
+    })();
+
+    return { state: "live", hubAppId: approval.appId, release: nextRelease, approval: updated };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Crash-safe Git -> SQLite reconciliation
+// ---------------------------------------------------------------------------
+
+function readTagReleaseMap(repoPath: string): Map<string, number> {
+  const byCommit = new Map<string, number>();
+  const res = gitRun(repoPath, ["for-each-ref", "--format=%(objectname) %(refname:short)", "refs/tags"], { allowFail: true });
+  if (res.exitCode !== 0) return byCommit;
+  for (const line of res.stdout.split("\n")) {
+    if (!line.trim()) continue;
+    const space = line.indexOf(" ");
+    if (space <= 0) continue;
+    const oid = line.slice(0, space).trim();
+    const tag = line.slice(space + 1).trim();
+    const m = /^r(\d+)$/.exec(tag);
+    if (m?.[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > 0) byCommit.set(oid, n);
+    }
+  }
+  return byCommit;
+}
+
+/**
+ * Reconcile a single app repo's `refs/heads/main` (and tags) into SQLite.
+ * Called automatically after `git push` AND on Hub startup whenever a repo's HEAD
+ * differs from SQLite (for example if the Hub was killed between committing and writing the DB row).
+ * Caller must hold `withRepoLock(ctx, "app:" + appId)` (or be in single-threaded startup).
+ */
+export function reconcileAppRepoUnlocked(
+  ctx: HubContext,
+  appId: string,
+  fallbackActor?: { authorId: string | null; authorName: string; approvedBy: string | null },
+): { indexedReleases: HubAppReleaseRecord[]; app: HubAppRecord | null } {
+  const repoPath = appRepoPath(ctx, appId);
+  if (!existsSync(join(repoPath, "HEAD"))) return { indexedReleases: [], app: ctx.store.getHubApp(appId) };
+
+  const mainOid = readRefOidFast(repoPath, "refs/heads/main");
+  const existing = ctx.store.getHubApp(appId);
+  const indexedReleases: HubAppReleaseRecord[] = [];
+
+  if (mainOid && (!existing || existing.latestCommit !== mainOid)) {
+    const revArgs =
+      existing?.latestCommit &&
+      gitRun(repoPath, ["merge-base", "--is-ancestor", existing.latestCommit, mainOid], { allowFail: true }).exitCode === 0
+        ? ["rev-list", "--reverse", `${existing.latestCommit}..${mainOid}`]
+        : ["rev-list", "--reverse", mainOid];
+    const commits = gitRun(repoPath, revArgs)
+      .stdout.split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const tagMap = readTagReleaseMap(repoPath);
+    let nextNum = ctx.store.getMaxHubAppReleaseNumber(appId);
+
+    for (const commitSha of commits) {
+      const already = ctx.store.getHubAppReleaseByCommit(appId, commitSha);
+      if (already) {
+        nextNum = Math.max(nextNum, already.number);
+        continue;
+      }
+      const inspected = inspectAndAssembleAppCommit(repoPath, commitSha);
+      if (!inspected.ok) {
+        ctx.log(`reconcile skipped invalid commit ${commitSha} in app ${appId}: ${inspected.errors.join("; ")}`);
+        continue;
+      }
+      const meta = parseCommitMetadata(repoPath, commitSha);
+      const taggedNum = tagMap.get(commitSha);
+      const number = taggedNum ?? Math.max(nextNum + 1, meta.trailers.release ?? 0);
+      nextNum = Math.max(nextNum, number);
+
+      if (!taggedNum) {
+        gitRun(repoPath, ["update-ref", `refs/tags/r${number}`, commitSha], { allowFail: true });
+        tagMap.set(commitSha, number);
+      }
+
+      const authorId = meta.trailers.authorId ?? fallbackActor?.authorId ?? existing?.ownerId ?? null;
+      const authorName = meta.trailers.authorName ?? fallbackActor?.authorName ?? meta.authorName ?? existing?.ownerName ?? "Editor";
+      const approvedBy = meta.trailers.approvedBy ?? fallbackActor?.approvedBy ?? meta.authorEmail ?? null;
+      const words = meta.trailers.words ?? meta.subject ?? `Release ${number}`;
+      const about = meta.trailers.about ?? inspected.doc.description ?? existing?.about ?? "";
+      const icon = meta.trailers.icon ?? inspected.doc.icon ?? existing?.icon ?? "";
+      const audience = meta.trailers.audience ?? existing?.audience ?? "opt_in";
+
+      const rel = ctx.store.raw.transaction(() => {
+        ctx.store.upsertHubApp({
+          id: appId,
+          name: inspected.doc.name,
+          about,
+          icon,
+          ownerId: existing?.ownerId ?? authorId,
+          ownerName: existing?.ownerName || authorName,
+          audience,
+          state: existing?.recalled ? "withdrawn" : "live",
+          recalled: existing?.recalled ?? false,
+          stateReason: existing?.stateReason ?? "",
+          release: number,
+          latestCommit: commitSha,
+          latestHash: inspected.hash,
+          at: meta.at,
+        });
+        return ctx.store.insertHubAppRelease({
+          appId,
+          number,
+          commitSha,
+          hash: inspected.hash,
+          words,
+          authorId,
+          authorName,
+          approvedBy,
+          docJson: inspected.docJson,
+          at: meta.at,
+        });
+      })();
+      indexedReleases.push(rel);
+    }
+  }
+
+  // Reconcile any orphaned `refs/pending/<id>` commits created right before a crash.
+  const pendingRes = gitRun(repoPath, ["for-each-ref", "--format=%(objectname) %(refname)", "refs/pending"], { allowFail: true });
+  if (pendingRes.exitCode === 0) {
+    for (const line of pendingRes.stdout.split("\n")) {
+      if (!line.trim()) continue;
+      const space = line.indexOf(" ");
+      if (space <= 0) continue;
+      const oid = line.slice(0, space).trim();
+      const pendingRef = line.slice(space + 1).trim();
+      const existingApproval = ctx.store.getHubAppApprovalByPendingRef(appId, pendingRef);
+      if (existingApproval) {
+        if (existingApproval.status !== "waiting") {
+          gitRun(repoPath, ["update-ref", "-d", pendingRef], { allowFail: true });
+        }
+        continue;
+      }
+      const inspected = inspectAndAssembleAppCommit(repoPath, oid);
+      if (!inspected.ok) continue;
+      const meta = parseCommitMetadata(repoPath, oid);
+      const approvalId = meta.trailers.approvalId ?? pendingRef.slice("refs/pending/".length);
+      const caps = summarizeAppCapabilities(inspected.doc);
+      const curApp = ctx.store.getHubApp(appId);
+      const nextRelease = Math.max(curApp?.release ?? 0, ctx.store.getMaxHubAppReleaseNumber(appId)) + 1;
+      ctx.store.raw.transaction(() => {
+        if (!curApp) {
+          ctx.store.upsertHubApp({
+            id: appId,
+            name: inspected.doc.name,
+            about: meta.trailers.about ?? inspected.doc.description ?? "",
+            icon: meta.trailers.icon ?? inspected.doc.icon ?? "",
+            ownerId: meta.trailers.authorId ?? null,
+            ownerName: meta.trailers.authorName ?? meta.authorName ?? "Team member",
+            audience: meta.trailers.audience ?? "opt_in",
+            state: "waiting",
+            recalled: false,
+            stateReason: "",
+            release: 0,
+            latestCommit: null,
+            latestHash: null,
+            at: meta.at,
+          });
+        }
+        ctx.store.insertHubAppApproval({
+          id: approvalId,
+          appId,
+          releaseNumber: meta.trailers.release ?? nextRelease,
+          pendingRef,
+          commitSha: oid,
+          hash: inspected.hash,
+          name: inspected.doc.name,
+          about: meta.trailers.about ?? inspected.doc.description ?? "",
+          icon: meta.trailers.icon ?? inspected.doc.icon ?? "",
+          audience: meta.trailers.audience ?? "opt_in",
+          authorId: meta.trailers.authorId ?? null,
+          authorName: meta.trailers.authorName ?? meta.authorName ?? "Team member",
+          words: meta.trailers.words ?? meta.subject ?? "Pending release",
+          reads: caps.reads,
+          writes: caps.writes,
+          changes: ["Recovered pending submission after restart."],
+          screenshots: [],
+          requiresApprovalReason: "Requires admin approval before the company can see it.",
+          docJson: inspected.docJson,
+          createdAt: meta.at,
+        });
+      })();
+    }
+  }
+
+  return { indexedReleases, app: ctx.store.getHubApp(appId) };
+}
+
+/**
+ * Startup reconciliation across all `/git/apps/*.git` repositories.
+ * Fast path: reads 41-byte `refs/heads/main` and compares with SQLite (zero git spawns when in sync).
+ */
+export function reconcileAllAppRepos(ctx: HubContext): number {
+  const appsDir = join(ctx.reposDir, "apps");
+  if (!existsSync(appsDir)) return 0;
+  let reconciled = 0;
+  for (const entry of readdirSync(appsDir)) {
+    if (!entry.endsWith(".git")) continue;
+    const appId = entry.slice(0, -4);
+    if (!HubAppIdSchema.safeParse(appId).success) continue;
+    const repoPath = join(appsDir, entry);
+    const mainOid = readRefOidFast(repoPath, "refs/heads/main");
+    const existing = ctx.store.getHubApp(appId);
+    const pendingDir = join(repoPath, "refs", "pending");
+    const hasPending = existsSync(pendingDir) && readdirSync(pendingDir).length > 0;
+    if ((mainOid && (!existing || existing.latestCommit !== mainOid)) || hasPending) {
+      const res = reconcileAppRepoUnlocked(ctx, appId);
+      if (res.indexedReleases.length > 0 || hasPending) reconciled++;
+    }
+  }
+  return reconciled;
+}
+
+// ---------------------------------------------------------------------------
+// Typed domain errors for clean HTTP status mapping
+// ---------------------------------------------------------------------------
+
+export class AppValidationError extends Error {
+  constructor(readonly issues: string[]) {
+    super(issues[0] ?? "App validation failed.");
+  }
+}
+
+export class AppForbiddenError extends Error {}
+export class AppConflictError extends Error {}
+export class AppNotFoundError extends Error {}
+
+// ---------------------------------------------------------------------------
+// `pre-receive` hook validation for `/git/apps/<id>.git`
+// ---------------------------------------------------------------------------
+
+export function validateAppPreReceive(
+  repoPath: string,
+  updates: readonly { oldOid: string; newOid: string; refName: string }[],
+): { ok: true } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+
+  for (const u of updates) {
+    if (u.refName.startsWith("refs/tags/")) {
+      errors.push(`Release tags are managed by Helm Hub and cannot be pushed, changed, or deleted (${u.refName}).`);
+      continue;
+    }
+    if (u.refName.startsWith("refs/pending/")) {
+      errors.push(`Pending approval refs cannot be pushed directly (${u.refName}).`);
+      continue;
+    }
+    if (u.refName !== "refs/heads/main") {
+      errors.push(`Only the main branch can be pushed (refused ${u.refName}).`);
+      continue;
+    }
+    if (u.newOid === ZERO_OID) {
+      errors.push("Cannot delete the main branch.");
+      continue;
+    }
+    if (u.oldOid !== ZERO_OID) {
+      const anc = gitRun(repoPath, ["merge-base", "--is-ancestor", u.oldOid, u.newOid], { allowFail: true });
+      if (anc.exitCode !== 0) {
+        errors.push("History cannot be rewritten on main. Pull the latest release and push a fast-forward commit.");
+        continue;
+      }
+    }
+
+    const inspected = inspectAndAssembleAppCommit(repoPath, u.newOid);
+    if (!inspected.ok) {
+      for (const e of inspected.errors) errors.push(e);
+    }
+  }
+
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Hook CLI entrypoint (invoked directly by `<repo>/hooks/pre-receive`)
+// ---------------------------------------------------------------------------
+
+if (import.meta.main) {
+  const stdin = readFileSync(0, "utf8");
+  const updates = stdin
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [oldOid = "", newOid = "", refName = ""] = line.split(/\s+/);
+      return { oldOid, newOid, refName };
+    });
+
+  const kind = process.env.HELM_GIT_HOOK_KIND ?? "app";
+  const repoPath = process.cwd();
+
+  const runHook = async () => {
+    let result: { ok: true } | { ok: false; errors: string[] };
+    if (kind === "setup") {
+      const { validateSetupPreReceive } = await import("./setup-git");
+      result = validateSetupPreReceive(repoPath, updates, {
+        role: (process.env.HELM_GIT_HOOK_ROLE as "person" | "editor" | "admin") || "editor",
+      });
+    } else {
+      result = validateAppPreReceive(repoPath, updates);
+    }
+
+    if (!result.ok) {
+      process.stderr.write("Helm Hub refused this push:\n");
+      for (const err of result.errors) {
+        process.stderr.write(`  - ${err}\n`);
+      }
+      process.exit(1);
+    }
+    process.exit(0);
+  };
+
+  void runHook().catch((err: unknown) => {
+    process.stderr.write(`Helm Hub hook error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}
+
+// Keep unused import check happy if AppIdSchema is useful to callers
+export { AppIdSchema };

@@ -1,0 +1,1241 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import {
+  type AppDoc,
+  type ComponentId,
+  HubMasterTemplateSchema,
+  type HubUserRole,
+  type PageId,
+  type QueryId,
+  SetupItemKindSchema,
+  type SetupItemKind,
+  canonicalAppDoc,
+  canonicalJson,
+  createBlankApp,
+  newStudioId,
+  prettyCanonicalJson,
+  sha256Hex,
+  staticCheckApp,
+} from "@helm/protocol";
+import { z } from "zod";
+import {
+  APP_REPO_LIMITS,
+  AppConflictError,
+  AppForbiddenError,
+  AppNotFoundError,
+  AppValidationError,
+  ZERO_OID,
+  appRepoPath,
+  buildAppCommitMessage,
+  commitFilesFastImport,
+  ensureHookedBareRepo,
+  gitRun,
+  listCommitTree,
+  parseCommitMetadata,
+  prependChangesMd,
+  readBlobsBatch,
+  readRefOidFast,
+  scanRawTextForSecrets,
+  serializeAppRepoFiles,
+  slugifyAppId,
+} from "./apps-git";
+import { isAdmin, type Principal } from "./auth";
+import { withRepoLock, type HubContext } from "./context";
+import { nowIso, type HubSetupReleaseRecord, type HubUser } from "./db";
+import { orgRepoPath } from "./routes/git";
+import { MASTER_TEMPLATE_SETTING_KEY } from "./routes/template";
+
+/**
+ * Company Setup Git repository engine (`/git/setup.git`), secret stripping for
+ * "Give this to everybody", accidental bulk-wipe guard, one-click rollback,
+ * crash-safe Git -> SQLite reconciliation, and one-time migration from legacy
+ * `master_template` + `org/shared.git`.
+ */
+
+export const SETUP_MIGRATION_SETTING_KEY = "apps_legacy_migrated_v1";
+
+export const SetupItemWhoSchema = z.union([
+  z.literal("everybody"),
+  z.strictObject({ role: z.enum(["person", "editor", "admin"]) }),
+]);
+export type SetupItemWho = z.infer<typeof SetupItemWhoSchema>;
+
+export const SetupItemSchema = z.strictObject({
+  kind: SetupItemKindSchema,
+  id: z.string().trim().min(1).max(160),
+  label: z.string().trim().min(1).max(200),
+  who: SetupItemWhoSchema.default("everybody"),
+  must: z.boolean().default(false),
+  locked: z.array(z.string().trim().min(1).max(160)).max(50).default([]),
+  data: z.record(z.string(), z.unknown()),
+});
+export type SetupItem = z.infer<typeof SetupItemSchema>;
+
+export const SetupDocSchema = z.strictObject({
+  schemaVersion: z.literal(1).default(1),
+  name: z.string().trim().min(1).max(120).default("Company Setup"),
+  description: z.string().max(2000).default(""),
+  items: z.array(SetupItemSchema).max(500).default([]),
+});
+export type SetupDoc = z.infer<typeof SetupDocSchema>;
+
+export const setupRepoPath = (ctx: HubContext): string => join(ctx.reposDir, "setup.git");
+
+export const setupItemKey = (item: Pick<SetupItem, "kind" | "id">): string => `${item.kind}:${item.id}`;
+
+export function emptySetupDoc(): SetupDoc {
+  return {
+    schemaVersion: 1,
+    name: "Company Setup",
+    description: "",
+    items: [],
+  };
+}
+
+export function canonicalSetupDoc(doc: SetupDoc): SetupDoc {
+  const items = [...doc.items]
+    .map((item) => ({
+      kind: item.kind,
+      id: item.id,
+      label: item.label,
+      who: item.who,
+      must: Boolean(item.must),
+      locked: [...new Set(item.locked ?? [])].sort(),
+      data: item.data,
+    }))
+    .sort((a, b) => (a.kind === b.kind ? a.id.localeCompare(b.id) : a.kind.localeCompare(b.kind)));
+  return JSON.parse(
+    canonicalJson({
+      schemaVersion: 1,
+      name: doc.name,
+      description: doc.description ?? "",
+      items,
+    }),
+  ) as SetupDoc;
+}
+
+export function hashSetupDoc(doc: SetupDoc): string {
+  return sha256Hex(canonicalJson(canonicalSetupDoc(doc)));
+}
+
+export function setupItemAppliesToRole(item: SetupItem, role: HubUserRole): boolean {
+  if (item.who === "everybody") return true;
+  return item.who.role === role;
+}
+
+export function filterSetupForRole(doc: SetupDoc, role: HubUserRole): SetupItem[] {
+  return doc.items.filter((i) => setupItemAppliesToRole(i, role));
+}
+
+// ---------------------------------------------------------------------------
+// Secret stripping (for "Give this to everybody") & validation
+// ---------------------------------------------------------------------------
+
+const SECRET_REF_RE = /^\$\{secret:[\w./-]+\}$|^secret:[\w./-]+$/i;
+const SECRET_FIELD_KEY_RE = /^(?:api_?key|access_?token|refresh_?token|id_?token|password|passwd|secret|client_?secret|private_?key|bearer_?token|auth_?token|token)$/i;
+
+function isSecretReferenceString(v: string): boolean {
+  const trimmed = v.trim();
+  if (SECRET_REF_RE.test(trimmed)) return true;
+  // Allow `"Bearer ${secret:my_token}"`
+  if (/^Bearer\s+\$\{secret:[\w./-]+\}$/i.test(trimmed)) return true;
+  return false;
+}
+
+function stripUrlSecrets(urlStr: string, stripped: string[], path: string): string {
+  try {
+    const u = new URL(urlStr);
+    let changed = false;
+    if (u.username || u.password) {
+      u.username = "";
+      u.password = "";
+      changed = true;
+      stripped.push(`${path} (URL credentials)`);
+    }
+    for (const key of [...u.searchParams.keys()]) {
+      if (/^(?:api_?key|token|access_token|secret|password|passwd|auth|bearer|client_secret)$/i.test(key)) {
+        u.searchParams.delete(key);
+        changed = true;
+        stripped.push(`${path}?${key}`);
+      }
+    }
+    return changed ? u.toString() : urlStr;
+  } catch {
+    return urlStr;
+  }
+}
+
+function stripSecretsDeep(value: unknown, path: string, stripped: string[]): unknown {
+  if (typeof value === "string") {
+    if (isSecretReferenceString(value)) return value;
+    if (/^https?:\/\//i.test(value)) {
+      const cleaned = stripUrlSecrets(value, stripped, path);
+      if (scanRawTextForSecrets(cleaned, path).length > 0) {
+        stripped.push(path);
+        return "";
+      }
+      return cleaned;
+    }
+    if (scanRawTextForSecrets(value, path).length > 0) {
+      stripped.push(path);
+      return "";
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((v, i) => stripSecretsDeep(v, `${path}[${i}]`, stripped));
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const nextPath = path ? `${path}.${k}` : k;
+      // Strip raw HTTP headers or env vars unless they use `${secret:...}` references.
+      if ((k === "headers" || k === "env") && v && typeof v === "object" && !Array.isArray(v)) {
+        const cleanMap: Record<string, string> = {};
+        for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) {
+          if (typeof hv === "string" && isSecretReferenceString(hv)) {
+            cleanMap[hk] = hv;
+          } else if (typeof hv === "string" && hv.trim() !== "") {
+            // Strip literal header/env secrets completely (only `${secret:key}` prompts are allowed).
+            stripped.push(`${nextPath}.${hk}`);
+          }
+        }
+        if (Object.keys(cleanMap).length > 0) out[k] = cleanMap;
+        continue;
+      }
+      if (SECRET_FIELD_KEY_RE.test(k)) {
+        if (typeof v === "string" && isSecretReferenceString(v)) {
+          out[k] = v;
+        } else if (v !== undefined && v !== null && v !== "") {
+          stripped.push(nextPath);
+        }
+        continue;
+      }
+      out[k] = stripSecretsDeep(v, nextPath, stripped);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Strip all literal secrets/tokens from a setup item (used by "Give this to everybody").
+ * Keeps OAuth config and named `${secret:key}` prompts intact.
+ */
+export function stripSetupItemSecrets(item: SetupItem): { item: SetupItem; stripped: string[] } {
+  const stripped: string[] = [];
+  const cleanData = stripSecretsDeep(item.data, "data", stripped) as Record<string, unknown>;
+  return {
+    item: { ...item, data: cleanData },
+    stripped,
+  };
+}
+
+export function validateSetupDoc(raw: unknown): { ok: true; doc: SetupDoc } | { ok: false; errors: string[] } {
+  const parsed = SetupDocSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      errors: parsed.error.issues.map((i) => (i.path.length ? `setup.json (${i.path.join(".")}): ${i.message}` : `setup.json: ${i.message}`)),
+    };
+  }
+  const errors: string[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed.data.items) {
+    const key = setupItemKey(item);
+    if (seen.has(key)) errors.push(`Duplicate setup item "${key}".`);
+    seen.add(key);
+
+    // Reject literal secrets inside item.data (while allowing `${secret:...}` references).
+    const checkObj = (val: unknown, path: string) => {
+      if (typeof val === "string") {
+        if (isSecretReferenceString(val)) return;
+        for (const err of scanRawTextForSecrets(val, path)) errors.push(err);
+        return;
+      }
+      if (Array.isArray(val)) {
+        val.forEach((v, i) => checkObj(v, `${path}[${i}]`));
+        return;
+      }
+      if (val && typeof val === "object") {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          const nextPath = `${path}.${k}`;
+          if (SECRET_FIELD_KEY_RE.test(k) && typeof v === "string" && v.trim() !== "" && !isSecretReferenceString(v)) {
+            errors.push(`Remove literal secret in ${nextPath} (use OAuth or a \${secret:key} prompt instead).`);
+            continue;
+          }
+          checkObj(v, nextPath);
+        }
+      }
+    };
+    checkObj(item.data, `setup.json items[${key}].data`);
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, doc: canonicalSetupDoc(parsed.data) };
+}
+
+// ---------------------------------------------------------------------------
+// Diffing, per-role preview & accidental bulk-wipe guard
+// ---------------------------------------------------------------------------
+
+export interface SetupDiff {
+  added: { key: string; kind: SetupItemKind; id: string; label: string }[];
+  changed: { key: string; kind: SetupItemKind; id: string; label: string }[];
+  removed: { key: string; kind: SetupItemKind; id: string; label: string }[];
+  removedCount: number;
+  lockedChanged: boolean;
+  perRole: Record<HubUserRole, { count: number; items: { key: string; label: string; must: boolean }[] }>;
+}
+
+export function diffSetupDocs(previous: SetupDoc, next: SetupDoc): SetupDiff {
+  const prevMap = new Map(previous.items.map((i) => [setupItemKey(i), i]));
+  const nextMap = new Map(next.items.map((i) => [setupItemKey(i), i]));
+
+  const added: SetupDiff["added"] = [];
+  const changed: SetupDiff["changed"] = [];
+  const removed: SetupDiff["removed"] = [];
+  let lockedChanged = false;
+
+  for (const [key, item] of nextMap) {
+    const prev = prevMap.get(key);
+    if (!prev) {
+      added.push({ key, kind: item.kind, id: item.id, label: item.label });
+      if (item.locked.length > 0) lockedChanged = true;
+    } else {
+      if (canonicalJson(prev) !== canonicalJson(item)) {
+        changed.push({ key, kind: item.kind, id: item.id, label: item.label });
+      }
+      if (canonicalJson([...prev.locked].sort()) !== canonicalJson([...item.locked].sort())) {
+        lockedChanged = true;
+      }
+    }
+  }
+  for (const [key, prev] of prevMap) {
+    if (!nextMap.has(key)) {
+      removed.push({ key, kind: prev.kind, id: prev.id, label: prev.label });
+      if (prev.locked.length > 0) lockedChanged = true;
+    }
+  }
+
+  const perRole = {
+    person: {
+      count: 0,
+      items: [] as { key: string; label: string; must: boolean }[],
+    },
+    editor: {
+      count: 0,
+      items: [] as { key: string; label: string; must: boolean }[],
+    },
+    admin: {
+      count: 0,
+      items: [] as { key: string; label: string; must: boolean }[],
+    },
+  };
+  for (const role of ["person", "editor", "admin"] as const) {
+    const list = filterSetupForRole(next, role).map((i) => ({ key: setupItemKey(i), label: i.label, must: i.must }));
+    perRole[role] = { count: list.length, items: list };
+  }
+
+  return { added, changed, removed, removedCount: removed.length, lockedChanged, perRole };
+}
+
+export function isAccidentalBulkWipe(previous: SetupDoc, next: SetupDoc): boolean {
+  const prevCount = previous.items.length;
+  if (prevCount === 0) return false;
+  if (next.items.length === 0) return true;
+  const diff = diffSetupDocs(previous, next);
+  return prevCount >= 4 && diff.removedCount >= Math.ceil(prevCount * 0.6);
+}
+
+// ---------------------------------------------------------------------------
+// Git serialization & `pre-receive` validation for `/git/setup.git`
+// ---------------------------------------------------------------------------
+
+function renderSetupReadme(doc: SetupDoc): string {
+  const lines = [`# ${doc.name}`, ""];
+  if (doc.description.trim()) lines.push(doc.description.trim(), "");
+  lines.push(`Items: ${doc.items.length}`, "");
+  for (const item of doc.items) {
+    const who = item.who === "everybody" ? "everybody" : item.who.role;
+    lines.push(`- \`${item.kind}:${item.id}\` — ${item.label} (${who}${item.must ? ", required" : ""})`);
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function serializeSetupRepoFiles(
+  doc: SetupDoc,
+  meta: { release: number; words: string; at: string; previousChangesMd?: string | null },
+): { files: Map<string, string>; canonical: SetupDoc; setupJson: string; hash: string } {
+  const canonical = canonicalSetupDoc(doc);
+  const setupJson = canonicalJson(canonical);
+  const hash = sha256Hex(setupJson);
+  const files = new Map<string, string>();
+  files.set("setup.json", prettyCanonicalJson(canonical));
+  files.set("README.md", renderSetupReadme(canonical));
+  files.set("CHANGES.md", prependChangesMd(meta.previousChangesMd ?? null, meta.release, meta.words, meta.at));
+  return { files, canonical, setupJson, hash };
+}
+
+export function inspectSetupCommit(
+  repoPath: string,
+  commitOid: string,
+): { ok: true; doc: SetupDoc; setupJson: string; hash: string } | { ok: false; errors: string[] } {
+  const entries = listCommitTree(repoPath, commitOid);
+  const errors: string[] = [];
+  if (entries.length === 0) return { ok: false, errors: ["Repository is empty: setup.json is required."] };
+  if (entries.length > 20) return { ok: false, errors: [`Setup repository has too many files (${entries.length}; maximum is 20).`] };
+
+  let totalBytes = 0;
+  let setupEntry = null as (typeof entries)[number] | null;
+  for (const e of entries) {
+    if (e.mode === "120000") errors.push(`Symlinks are not allowed in the setup repository: ${e.path}`);
+    else if (e.mode === "160000" || e.type === "commit") errors.push(`Submodules are not allowed in the setup repository: ${e.path}`);
+    else if (e.size > APP_REPO_LIMITS.maxFileBytes) errors.push(`File ${e.path} exceeds the 1 MB size limit.`);
+    else if (e.path !== "setup.json" && e.path !== "README.md" && e.path !== "CHANGES.md") {
+      errors.push(`Unsupported file in setup repository: ${e.path}. Only setup.json, README.md, and CHANGES.md are allowed.`);
+    }
+    totalBytes += e.size;
+    if (totalBytes > APP_REPO_LIMITS.maxTotalBytes) {
+      errors.push("Setup repository exceeds the 5 MB total size limit.");
+      break;
+    }
+    if (e.path === "setup.json") setupEntry = e;
+  }
+  if (!setupEntry) errors.push("setup.json is required at the repository root.");
+  if (errors.length > 0) return { ok: false, errors };
+
+  const blobs = readBlobsBatch(repoPath, entries.map((e) => e.oid));
+  for (const e of entries) {
+    const text = blobs.get(e.oid) ?? "";
+    if (text.includes("\0")) errors.push(`Binary file is not allowed: ${e.path}`);
+    if (e.path !== "setup.json") {
+      for (const err of scanRawTextForSecrets(text, e.path)) errors.push(err);
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(blobs.get(setupEntry!.oid) ?? "");
+  } catch (err) {
+    return { ok: false, errors: [`setup.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`] };
+  }
+  const validated = validateSetupDoc(parsedRaw);
+  if (!validated.ok) return validated;
+  const setupJson = canonicalJson(validated.doc);
+  return { ok: true, doc: validated.doc, setupJson, hash: sha256Hex(setupJson) };
+}
+
+export function validateSetupPreReceive(
+  repoPath: string,
+  updates: readonly { oldOid: string; newOid: string; refName: string }[],
+  opts: { role: HubUserRole },
+): { ok: true } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  for (const u of updates) {
+    if (u.refName.startsWith("refs/tags/")) {
+      errors.push(`Release tags are managed by Helm Hub and cannot be pushed, changed, or deleted (${u.refName}).`);
+      continue;
+    }
+    if (u.refName !== "refs/heads/main") {
+      errors.push(`Only the main branch can be pushed (refused ${u.refName}).`);
+      continue;
+    }
+    if (u.newOid === ZERO_OID) {
+      errors.push("Cannot delete the main branch.");
+      continue;
+    }
+    if (u.oldOid !== ZERO_OID) {
+      const anc = gitRun(repoPath, ["merge-base", "--is-ancestor", u.oldOid, u.newOid], { allowFail: true });
+      if (anc.exitCode !== 0) {
+        errors.push("History cannot be rewritten on main. Pull the latest release and push a fast-forward commit.");
+        continue;
+      }
+    }
+
+    const nextInspected = inspectSetupCommit(repoPath, u.newOid);
+    if (!nextInspected.ok) {
+      errors.push(...nextInspected.errors);
+      continue;
+    }
+
+    const prevDoc =
+      u.oldOid !== ZERO_OID
+        ? (() => {
+            const p = inspectSetupCommit(repoPath, u.oldOid);
+            return p.ok ? p.doc : emptySetupDoc();
+          })()
+        : emptySetupDoc();
+
+    const diff = diffSetupDocs(prevDoc, nextInspected.doc);
+    if (opts.role !== "admin" && diff.lockedChanged) {
+      errors.push("Only admins can add, remove, or change locked fields in the company setup.");
+    }
+
+    if (isAccidentalBulkWipe(prevDoc, nextInspected.doc)) {
+      const msg = gitRun(repoPath, ["show", "-s", "--format=%B", u.newOid]).stdout;
+      if (!/Allow-Bulk-Remove:\s*true/i.test(msg)) {
+        errors.push(
+          `Refused: this push removes ${diff.removedCount} of ${prevDoc.items.length} company setup items (looks like an accidental wipe). Include "Allow-Bulk-Remove: true" in the commit message if intentional, or use the Hub dashboard.`,
+        );
+      }
+    }
+  }
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+// ---------------------------------------------------------------------------
+// Locked Setup operations: get current, release, give, rollback, reconcile
+// ---------------------------------------------------------------------------
+
+export class SetupRemovalConfirmError extends Error {
+  constructor(
+    readonly diff: SetupDiff,
+    message = `This release removes ${diff.removedCount} item${diff.removedCount === 1 ? "" : "s"} from the company setup. Confirm removals to continue.`,
+  ) {
+    super(message);
+  }
+}
+
+export function getCurrentSetupDoc(ctx: HubContext): { release: HubSetupReleaseRecord | null; doc: SetupDoc } {
+  const latest = ctx.store.getLatestHubSetupReleaseMeta();
+  if (!latest) return { release: null, doc: emptySetupDoc() };
+  const full = ctx.store.getHubSetupReleaseWithDoc(latest.number);
+  if (!full) return { release: latest, doc: emptySetupDoc() };
+  try {
+    return { release: latest, doc: canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(full.setupJson))) };
+  } catch {
+    return { release: latest, doc: emptySetupDoc() };
+  }
+}
+
+function buildSetupCommitMessage(meta: {
+  subject: string;
+  release: number;
+  words: string;
+  authorId: string | null;
+  authorName: string;
+  rolledBackFrom?: number | null;
+}): string {
+  const clean = (s: string) => s.replace(/[\r\n]+/g, " ").trim();
+  const lines = [clean(meta.subject), ""];
+  lines.push(`Helm-Release: ${meta.release}`);
+  lines.push(`Helm-Words: ${clean(meta.words)}`);
+  if (meta.authorId) lines.push(`Helm-Author-Id: ${clean(meta.authorId)}`);
+  lines.push(`Helm-Author-Name: ${clean(meta.authorName)}`);
+  if (meta.rolledBackFrom) lines.push(`Helm-Rolled-Back-From: ${meta.rolledBackFrom}`);
+  return `${lines.join("\n")}\n`;
+}
+
+export async function releaseSetupLocked(
+  ctx: HubContext,
+  input: {
+    doc: unknown;
+    words?: string;
+    confirmRemovals?: boolean;
+    principal: Principal;
+    authorUser: HubUser | null;
+    rolledBackFrom?: number | null;
+  },
+): Promise<{ release: HubSetupReleaseRecord; doc: SetupDoc; diff: SetupDiff }> {
+  const validated = validateSetupDoc(input.doc);
+  if (!validated.ok) throw new AppValidationError(validated.errors);
+
+  return withRepoLock(ctx, "setup", async () => {
+    const repoPath = setupRepoPath(ctx);
+    ensureHookedBareRepo(repoPath);
+    reconcileSetupRepoUnlocked(ctx);
+
+    const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
+    const diff = diffSetupDocs(prevDoc, validated.doc);
+
+    if (!isAdmin(input.principal) && diff.lockedChanged) {
+      throw new AppForbiddenError("Only admins can add, remove, or change locked fields in the company setup.");
+    }
+    if (diff.removedCount > 0 && !input.confirmRemovals && !input.rolledBackFrom) {
+      throw new SetupRemovalConfirmError(diff);
+    }
+
+    const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+    const nextNumber = (prevMeta?.number ?? 0) + 1;
+    const at = nowIso();
+    const authorId = input.authorUser?.id ?? null;
+    const authorName = input.authorUser?.name ?? "Admin";
+    const authorEmail = input.authorUser?.email ?? "admin@helm.local";
+    const words =
+      input.words?.trim() ||
+      (input.rolledBackFrom
+        ? `Rolled back company setup to release ${input.rolledBackFrom}`
+        : summarizeSetupDiffWords(diff, nextNumber));
+
+    const prevChanges = parentOid
+      ? (() => {
+          const r = gitRun(repoPath, ["show", `${parentOid}:CHANGES.md`], { allowFail: true });
+          return r.exitCode === 0 ? r.stdout : null;
+        })()
+      : null;
+
+    const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(validated.doc, {
+      release: nextNumber,
+      words,
+      at,
+      previousChangesMd: prevChanges,
+    });
+
+    const commitSha = commitFilesFastImport(repoPath, {
+      ref: "refs/heads/main",
+      parentOid,
+      files,
+      authorName,
+      authorEmail,
+      message: buildSetupCommitMessage({
+        subject: `Setup release ${nextNumber}: ${words}`,
+        release: nextNumber,
+        words,
+        authorId,
+        authorName,
+        rolledBackFrom: input.rolledBackFrom,
+      }),
+      tag: `r${nextNumber}`,
+    });
+
+    const record = ctx.store.insertHubSetupRelease({
+      number: nextNumber,
+      commitSha,
+      hash,
+      words,
+      authorId,
+      authorName,
+      itemCount: canonical.items.length,
+      rolledBackFrom: input.rolledBackFrom ?? null,
+      setupJson,
+      at,
+    });
+
+    return { release: record, doc: canonical, diff };
+  });
+}
+
+function summarizeSetupDiffWords(diff: SetupDiff, releaseNumber: number): string {
+  const parts: string[] = [];
+  if (diff.added.length > 0) parts.push(`added ${diff.added.length}`);
+  if (diff.changed.length > 0) parts.push(`updated ${diff.changed.length}`);
+  if (diff.removed.length > 0) parts.push(`removed ${diff.removed.length}`);
+  return parts.length > 0 ? `Company setup release ${releaseNumber}: ${parts.join(", ")}.` : `Company setup release ${releaseNumber}.`;
+}
+
+/** "Give this to everybody" — strips all literal secrets and releases the added/updated setup item. */
+export async function giveSetupItemLocked(
+  ctx: HubContext,
+  input: {
+    item: SetupItem;
+    words?: string;
+    principal: Principal;
+    authorUser: HubUser | null;
+  },
+): Promise<{ release: HubSetupReleaseRecord; item: SetupItem; strippedSecrets: string[]; doc: SetupDoc }> {
+  const { item: sanitized, stripped } = stripSetupItemSecrets(input.item);
+  const parsed = SetupItemSchema.safeParse(sanitized);
+  if (!parsed.success) {
+    throw new AppValidationError(parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`));
+  }
+
+  return withRepoLock(ctx, "setup", async () => {
+    const repoPath = setupRepoPath(ctx);
+    ensureHookedBareRepo(repoPath);
+    reconcileSetupRepoUnlocked(ctx);
+
+    const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
+    const key = setupItemKey(parsed.data);
+    const nextItems = prevDoc.items.filter((i) => setupItemKey(i) !== key);
+    nextItems.push(parsed.data);
+    const nextDoc = canonicalSetupDoc({ ...prevDoc, items: nextItems });
+    const diff = diffSetupDocs(prevDoc, nextDoc);
+
+    if (!isAdmin(input.principal) && diff.lockedChanged) {
+      throw new AppForbiddenError("Only admins can set or change locked fields in the company setup.");
+    }
+
+    const validated = validateSetupDoc(nextDoc);
+    if (!validated.ok) throw new AppValidationError(validated.errors);
+
+    const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+    const nextNumber = (prevMeta?.number ?? 0) + 1;
+    const at = nowIso();
+    const authorId = input.authorUser?.id ?? null;
+    const authorName = input.authorUser?.name ?? "Admin";
+    const authorEmail = input.authorUser?.email ?? "admin@helm.local";
+    const words = input.words?.trim() || `Added "${parsed.data.label}" to company setup.`;
+    const prevChanges = parentOid
+      ? (() => {
+          const r = gitRun(repoPath, ["show", `${parentOid}:CHANGES.md`], { allowFail: true });
+          return r.exitCode === 0 ? r.stdout : null;
+        })()
+      : null;
+
+    const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(validated.doc, {
+      release: nextNumber,
+      words,
+      at,
+      previousChangesMd: prevChanges,
+    });
+
+    const commitSha = commitFilesFastImport(repoPath, {
+      ref: "refs/heads/main",
+      parentOid,
+      files,
+      authorName,
+      authorEmail,
+      message: buildSetupCommitMessage({
+        subject: `Setup release ${nextNumber}: ${words}`,
+        release: nextNumber,
+        words,
+        authorId,
+        authorName,
+      }),
+      tag: `r${nextNumber}`,
+    });
+
+    const record = ctx.store.insertHubSetupRelease({
+      number: nextNumber,
+      commitSha,
+      hash,
+      words,
+      authorId,
+      authorName,
+      itemCount: canonical.items.length,
+      setupJson,
+      at,
+    });
+
+    return { release: record, item: parsed.data, strippedSecrets: stripped, doc: canonical };
+  });
+}
+
+/** One-click rollback to any prior release (commits a new fast-forward release restoring that snapshot). */
+export async function rollbackSetupLocked(
+  ctx: HubContext,
+  input: {
+    targetRelease: number;
+    words?: string;
+    principal: Principal;
+    authorUser: HubUser | null;
+  },
+): Promise<{ release: HubSetupReleaseRecord; rolledBackTo: number; doc: SetupDoc; diff: SetupDiff }> {
+  const target = ctx.store.getHubSetupReleaseWithDoc(input.targetRelease);
+  if (!target) throw new AppNotFoundError(`Company setup release ${input.targetRelease} was not found.`);
+  const targetDoc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(target.setupJson)));
+  const res = await releaseSetupLocked(ctx, {
+    doc: targetDoc,
+    words: input.words?.trim() || `Rolled back company setup to release ${input.targetRelease}.`,
+    confirmRemovals: true,
+    principal: input.principal,
+    authorUser: input.authorUser,
+    rolledBackFrom: input.targetRelease,
+  });
+  return { ...res, rolledBackTo: input.targetRelease };
+}
+
+// ---------------------------------------------------------------------------
+// Crash-safe Git -> SQLite reconciliation for `/git/setup.git`
+// ---------------------------------------------------------------------------
+
+export function reconcileSetupRepoUnlocked(
+  ctx: HubContext,
+  fallbackActor?: { authorId: string | null; authorName: string },
+): HubSetupReleaseRecord[] {
+  const repoPath = setupRepoPath(ctx);
+  if (!existsSync(join(repoPath, "HEAD"))) return [];
+  const mainOid = readRefOidFast(repoPath, "refs/heads/main");
+  if (!mainOid) return [];
+
+  const latest = ctx.store.getLatestHubSetupReleaseMeta();
+  if (latest && latest.commitSha === mainOid) return [];
+
+  const revArgs =
+    latest?.commitSha &&
+    gitRun(repoPath, ["merge-base", "--is-ancestor", latest.commitSha, mainOid], { allowFail: true }).exitCode === 0
+      ? ["rev-list", "--reverse", `${latest.commitSha}..${mainOid}`]
+      : ["rev-list", "--reverse", mainOid];
+  const commits = gitRun(repoPath, revArgs)
+    .stdout.split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const tagRes = gitRun(repoPath, ["for-each-ref", "--format=%(objectname) %(refname:short)", "refs/tags"], { allowFail: true });
+  const tagMap = new Map<string, number>();
+  if (tagRes.exitCode === 0) {
+    for (const line of tagRes.stdout.split("\n")) {
+      const sp = line.indexOf(" ");
+      if (sp <= 0) continue;
+      const m = /^r(\d+)$/.exec(line.slice(sp + 1).trim());
+      if (m?.[1]) tagMap.set(line.slice(0, sp).trim(), Number.parseInt(m[1], 10));
+    }
+  }
+
+  let nextNum = latest?.number ?? 0;
+  const indexed: HubSetupReleaseRecord[] = [];
+
+  for (const commitSha of commits) {
+    const already = ctx.store.getHubSetupReleaseByCommit(commitSha);
+    if (already) {
+      nextNum = Math.max(nextNum, already.number);
+      continue;
+    }
+    const inspected = inspectSetupCommit(repoPath, commitSha);
+    if (!inspected.ok) {
+      ctx.log(`reconcile skipped invalid setup commit ${commitSha}: ${inspected.errors.join("; ")}`);
+      continue;
+    }
+    const meta = parseCommitMetadata(repoPath, commitSha);
+    const taggedNum = tagMap.get(commitSha);
+    const number = taggedNum ?? Math.max(nextNum + 1, meta.trailers.release ?? 0);
+    nextNum = Math.max(nextNum, number);
+    if (!taggedNum) {
+      gitRun(repoPath, ["update-ref", `refs/tags/r${number}`, commitSha], { allowFail: true });
+      tagMap.set(commitSha, number);
+    }
+
+    let rolledBackFrom: number | null = null;
+    const rbMatch = /^Helm-Rolled-Back-From:\s*(\d+)$/m.exec(meta.body);
+    if (rbMatch?.[1]) rolledBackFrom = Number.parseInt(rbMatch[1], 10);
+
+    const record = ctx.store.insertHubSetupRelease({
+      number,
+      commitSha,
+      hash: inspected.hash,
+      words: meta.trailers.words ?? meta.subject ?? `Setup release ${number}`,
+      authorId: meta.trailers.authorId ?? fallbackActor?.authorId ?? null,
+      authorName: meta.trailers.authorName ?? fallbackActor?.authorName ?? meta.authorName ?? "Editor",
+      itemCount: inspected.doc.items.length,
+      rolledBackFrom,
+      setupJson: inspected.setupJson,
+      at: meta.at,
+    });
+    indexed.push(record);
+  }
+  return indexed;
+}
+
+// ---------------------------------------------------------------------------
+// One-time migration of legacy `master_template` + `org/shared.git`
+// ---------------------------------------------------------------------------
+
+interface LegacyAutomationManifest {
+  id: string;
+  name: string;
+  description?: string;
+  kind?: "headless" | "ui";
+  uiMode?: "structured" | "sandbox";
+  entryFile?: string;
+  uiEntryFile?: string;
+  mcpServers?: string[];
+}
+
+function buildMigratedUiAppDoc(
+  manifest: LegacyAutomationManifest,
+  files: Record<string, string>,
+): AppDoc {
+  const doc = createBlankApp({
+    name: manifest.name || manifest.id,
+    description: manifest.description || `Migrated from shared app "${manifest.id}".`,
+  });
+  const homePageId = doc.homePageId as PageId;
+  const page = doc.pages[homePageId]!;
+
+  // Declare connection slots for any MCP servers referenced in the legacy manifest.
+  doc.connections ??= {};
+  for (const rawSlot of manifest.mcpServers ?? []) {
+    const slot = rawSlot.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+/, "").slice(0, 48);
+    if (/^[a-z0-9][a-z0-9_-]{0,47}$/.test(slot)) {
+      doc.connections[slot] = {
+        name: rawSlot,
+        template: slot,
+        why: `Used by ${manifest.name || manifest.id}.`,
+      };
+    }
+  }
+
+  const uiHtml = manifest.uiEntryFile ? files[manifest.uiEntryFile] : files["ui.html"];
+  const scriptSrc = files[manifest.entryFile ?? "index.ts"] ?? "";
+  const scrubbedHtml = uiHtml && scanRawTextForSecrets(uiHtml, "ui.html").length === 0 ? uiHtml : undefined;
+
+  if (scrubbedHtml) {
+    const qid = newStudioId("query") as QueryId;
+    doc.queries[qid] = {
+      kind: "script",
+      pageId: homePageId,
+      automationId: manifest.id,
+    };
+    const cid = newStudioId("component") as ComponentId;
+    doc.components[cid] = {
+      type: "code",
+      title: manifest.name || manifest.id,
+      html: scrubbedHtml.slice(0, 190_000),
+      sources: { initialData: qid },
+      fallback: manifest.description || `Migrated view for ${manifest.name || manifest.id}.`,
+    };
+    page.components.push(cid);
+  } else {
+    const cid = newStudioId("component") as ComponentId;
+    const summary = [
+      `## ${manifest.name || manifest.id}`,
+      manifest.description || "Migrated from the company's shared apps repository.",
+      scriptSrc ? `Legacy entry file: \`${manifest.entryFile ?? "index.ts"}\` (${scriptSrc.split("\n").length} lines).` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    doc.components[cid] = {
+      type: "widget",
+      kind: "markdown",
+      label: manifest.name || manifest.id,
+      text: summary.slice(0, 3900),
+    };
+    page.components.push(cid);
+  }
+
+  const canonical = canonicalAppDoc(doc);
+  if (!staticCheckApp(canonical).ok) {
+    return canonicalAppDoc(createBlankApp({ name: manifest.name || manifest.id, description: manifest.description }));
+  }
+  return canonical;
+}
+
+/**
+ * One-time migration of today's `master_template` (in `hub_settings`) and
+ * `<reposDir>/org/shared.git` into `/git/setup.git` and `/git/apps/<id>.git`.
+ *
+ * Non-destructive: leaves `master_template` and `org/shared.git` intact until A9 removes
+ * legacy routes. Guarded by `hub_settings[apps_legacy_migrated_v1]`.
+ */
+export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
+  migrated: boolean;
+  templateItems: number;
+  sharedApps: string[];
+  sharedAutomations: string[];
+} {
+  if (ctx.store.getSetting(SETUP_MIGRATION_SETTING_KEY)) {
+    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [] };
+  }
+  // If setup releases already exist (created directly via new API), mark done and don't clobber.
+  if (ctx.store.getLatestHubSetupReleaseMeta()) {
+    ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, { at: nowIso(), skipped: "already_initialized" });
+    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [] };
+  }
+
+  const items: SetupItem[] = [];
+  const seenKeys = new Set<string>();
+  const addItem = (item: SetupItem) => {
+    const { item: clean } = stripSetupItemSecrets(item);
+    const key = setupItemKey(clean);
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    items.push(clean);
+  };
+
+  let setupName = "Company Setup";
+  let setupDescription = "";
+  const pinnedIds = new Set<string>();
+
+  // 1. Convert `master_template` if present.
+  const rawTemplate = ctx.store.getSetting<unknown>(MASTER_TEMPLATE_SETTING_KEY)?.value;
+  if (rawTemplate) {
+    const parsed = HubMasterTemplateSchema.safeParse(rawTemplate);
+    if (parsed.success) {
+      const tpl = parsed.data;
+      setupName = tpl.name || setupName;
+      setupDescription = tpl.description ?? "";
+      for (const id of tpl.pinnedSharedAutomations ?? []) pinnedIds.add(id);
+
+      for (const w of tpl.webApps) {
+        addItem({ kind: "site", id: w.id, label: w.name, who: "everybody", must: false, locked: [], data: w as Record<string, unknown> });
+      }
+      for (const m of tpl.mcpServers) {
+        addItem({ kind: "connection", id: m.id, label: m.name, who: "everybody", must: false, locked: [], data: m as Record<string, unknown> });
+      }
+      for (const h of tpl.recommendedHarnesses) {
+        addItem({ kind: "harness", id: h.id, label: h.name, who: "everybody", must: Boolean(h.required), locked: [], data: h as Record<string, unknown> });
+      }
+      for (const f of tpl.memory.facts) {
+        addItem({ kind: "fact", id: f.id, label: f.content.slice(0, 80), who: "everybody", must: false, locked: [], data: f as Record<string, unknown> });
+      }
+      for (const b of tpl.memory.workingBlocks) {
+        if (b.title.startsWith("guide:")) {
+          const slug = b.title.slice("guide:".length).trim() || b.id;
+          addItem({
+            kind: "skill",
+            id: b.id,
+            label: slug,
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { id: b.id, slug, title: b.title, content: b.content },
+          });
+        } else {
+          addItem({
+            kind: "fact",
+            id: `note:${b.id}`,
+            label: b.title,
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { id: b.id, title: b.title, content: b.content, isNote: true },
+          });
+        }
+      }
+      for (const hb of tpl.habits) {
+        addItem({ kind: "habit", id: hb.id, label: hb.text.slice(0, 80), who: "everybody", must: false, locked: [], data: hb as Record<string, unknown> });
+      }
+      if (
+        tpl.dictation.defaultProvider ||
+        tpl.dictation.defaultPolishProvider ||
+        tpl.dictation.defaultPolishModel ||
+        tpl.dictation.proxyViaHub !== undefined
+      ) {
+        addItem({
+          kind: "dictation_config",
+          id: "default",
+          label: "Dictation settings",
+          who: "everybody",
+          must: false,
+          locked: [],
+          data: {
+            ...(tpl.dictation.defaultProvider ? { defaultProvider: tpl.dictation.defaultProvider } : {}),
+            ...(tpl.dictation.defaultPolishProvider ? { defaultPolishProvider: tpl.dictation.defaultPolishProvider } : {}),
+            ...(tpl.dictation.defaultPolishModel ? { defaultPolishModel: tpl.dictation.defaultPolishModel } : {}),
+            ...(tpl.dictation.proxyViaHub !== undefined ? { proxyViaHub: tpl.dictation.proxyViaHub } : {}),
+          },
+        });
+      }
+      for (const word of tpl.dictation.dictionaryWords) {
+        const wid = word.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || sha256Hex(word).slice(0, 12);
+        addItem({ kind: "dictation_word", id: wid, label: word, who: "everybody", must: false, locked: [], data: { word } });
+      }
+      for (const sn of tpl.dictation.snippets) {
+        const sid = sn.trigger.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || sha256Hex(sn.trigger).slice(0, 12);
+        addItem({ kind: "dictation_snippet", id: sid, label: sn.trigger, who: "everybody", must: false, locked: [], data: sn as Record<string, unknown> });
+      }
+      for (const step of tpl.onboardingSteps) {
+        addItem({ kind: "first_step", id: step.id, label: step.title, who: "everybody", must: false, locked: [], data: step as Record<string, unknown> });
+      }
+    } else {
+      ctx.log(`legacy master_template could not be parsed during migration: ${parsed.error.message}`);
+    }
+  }
+
+  const templateItemCount = items.length;
+  const sharedApps: string[] = [];
+  const sharedAutomations: string[] = [];
+
+  // 2. Inspect `<reposDir>/org/shared.git` if it has commits.
+  const sharedRepo = orgRepoPath(ctx);
+  if (existsSync(join(sharedRepo, "HEAD"))) {
+    const headOid = readRefOidFast(sharedRepo, "refs/heads/main") ?? readRefOidFast(sharedRepo, "HEAD");
+    if (headOid) {
+      const entries = listCommitTree(sharedRepo, headOid);
+      const manifestEntries = entries.filter((e) => e.path === "automation.json" || e.path.endsWith("/automation.json"));
+      const blobs = readBlobsBatch(sharedRepo, entries.map((e) => e.oid));
+
+      for (const me of manifestEntries) {
+        const dirPrefix = me.path === "automation.json" ? "" : me.path.slice(0, me.path.length - "automation.json".length);
+        let manifest: LegacyAutomationManifest;
+        try {
+          manifest = JSON.parse(blobs.get(me.oid) ?? "") as LegacyAutomationManifest;
+        } catch {
+          continue;
+        }
+        if (!manifest || typeof manifest.id !== "string" || !manifest.id.trim()) continue;
+
+        const dirFiles: Record<string, string> = {};
+        for (const e of entries) {
+          if (!e.path.startsWith(dirPrefix)) continue;
+          const rel = e.path.slice(dirPrefix.length);
+          if (!rel || rel.includes("/")) continue;
+          const content = blobs.get(e.oid);
+          if (content !== undefined) dirFiles[rel] = content;
+        }
+
+        if (manifest.kind === "ui") {
+          const hubAppId = slugifyAppId(manifest.id);
+          if (!ctx.store.getHubApp(hubAppId)) {
+            const appDoc = buildMigratedUiAppDoc(manifest, dirFiles);
+            const repoPath = appRepoPath(ctx, hubAppId);
+            ensureHookedBareRepo(repoPath);
+            const at = nowIso();
+            const audience = pinnedIds.has(manifest.id) ? "everybody" : "opt_in";
+            const about = manifest.description || `Migrated from shared repository (${manifest.id}).`;
+            const words = "Migrated from legacy shared repository.";
+            const { files, docJson, hash } = serializeAppRepoFiles(appDoc, {
+              about,
+              release: 1,
+              words,
+              at,
+            });
+            const commitSha = commitFilesFastImport(repoPath, {
+              ref: "refs/heads/main",
+              files,
+              authorName: "Helm Hub",
+              authorEmail: "hub@helm.local",
+              message: buildAppCommitMessage({
+                subject: `Release 1: ${words}`,
+                release: 1,
+                words,
+                authorName: "Helm Hub",
+                approvedBy: "Helm Hub migration",
+                audience,
+                about,
+              }),
+              tag: "r1",
+            });
+            ctx.store.raw.transaction(() => {
+              ctx.store.upsertHubApp({
+                id: hubAppId,
+                name: manifest.name || manifest.id,
+                about,
+                icon: "",
+                ownerId: null,
+                ownerName: "Company",
+                audience,
+                state: "live",
+                recalled: false,
+                stateReason: "",
+                release: 1,
+                latestCommit: commitSha,
+                latestHash: hash,
+                at,
+              });
+              ctx.store.insertHubAppRelease({
+                appId: hubAppId,
+                number: 1,
+                commitSha,
+                hash,
+                words,
+                authorId: null,
+                authorName: "Helm Hub",
+                approvedBy: "Helm Hub migration",
+                docJson,
+                at,
+              });
+            })();
+          }
+          sharedApps.push(hubAppId);
+          addItem({
+            kind: "app",
+            id: hubAppId,
+            label: manifest.name || manifest.id,
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { hubAppId, pinned: pinnedIds.has(manifest.id), migratedFrom: "org/shared.git" },
+          });
+        } else {
+          // Headless automation -> setup item of kind `automation`
+          const safeFiles: Record<string, string> = {};
+          for (const [fname, ftext] of Object.entries(dirFiles)) {
+            if (scanRawTextForSecrets(ftext, fname).length === 0) safeFiles[fname] = ftext;
+          }
+          sharedAutomations.push(manifest.id);
+          addItem({
+            kind: "automation",
+            id: manifest.id,
+            label: manifest.name || manifest.id,
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: {
+              id: manifest.id,
+              name: manifest.name || manifest.id,
+              description: manifest.description ?? "",
+              kind: "headless",
+              entryFile: manifest.entryFile ?? "index.ts",
+              pinned: pinnedIds.has(manifest.id),
+              files: safeFiles,
+              migratedFrom: "org/shared.git",
+            },
+          });
+        }
+      }
+    }
+  }
+
+  // Add any remaining pinnedSharedAutomations that were not found in org/shared.git
+  for (const pid of pinnedIds) {
+    if (!seenKeys.has(`app:${slugifyAppId(pid)}`) && !seenKeys.has(`automation:${pid}`)) {
+      addItem({
+        kind: "automation",
+        id: pid,
+        label: pid,
+        who: "everybody",
+        must: false,
+        locked: [],
+        data: { id: pid, pinned: true, migratedFrom: "master_template" },
+      });
+    }
+  }
+
+  if (items.length === 0 && sharedApps.length === 0 && sharedAutomations.length === 0) {
+    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [] };
+  }
+
+  const migratedDoc: SetupDoc = canonicalSetupDoc({
+    schemaVersion: 1,
+    name: setupName,
+    description: setupDescription,
+    items,
+  });
+  const sRepoPath = setupRepoPath(ctx);
+  ensureHookedBareRepo(sRepoPath);
+  const at = nowIso();
+  const words = "Migrated from Master Template and shared repository.";
+  const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(migratedDoc, {
+    release: 1,
+    words,
+    at,
+  });
+  const commitSha = commitFilesFastImport(sRepoPath, {
+    ref: "refs/heads/main",
+    files,
+    authorName: "Helm Hub",
+    authorEmail: "hub@helm.local",
+    message: buildSetupCommitMessage({
+      subject: `Setup release 1: ${words}`,
+      release: 1,
+      words,
+      authorId: null,
+      authorName: "Helm Hub",
+    }),
+    tag: "r1",
+  });
+  ctx.store.insertHubSetupRelease({
+    number: 1,
+    commitSha,
+    hash,
+    words,
+    authorId: null,
+    authorName: "Helm Hub",
+    itemCount: canonical.items.length,
+    setupJson,
+    at,
+  });
+
+  ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, {
+    at: nowIso(),
+    templateItems: templateItemCount,
+    sharedApps,
+    sharedAutomations,
+  });
+  ctx.store.addAudit({
+    actorId: null,
+    actor: "Helm Hub",
+    action: "Migrated legacy Master Template and org/shared.git into Company Setup and Apps",
+    userId: null,
+    user: null,
+    detail: `${items.length} setup item(s), ${sharedApps.length} shared app(s), ${sharedAutomations.length} automation(s)`,
+  });
+
+  return { migrated: true, templateItems: templateItemCount, sharedApps, sharedAutomations };
+}
+
+// Re-export error types for route handlers
+export { AppConflictError, AppForbiddenError, AppNotFoundError, AppValidationError };

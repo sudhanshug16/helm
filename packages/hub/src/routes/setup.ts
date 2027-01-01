@@ -1,0 +1,307 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import { effectiveAppRole, isEditor, principalUser, type HubEnv } from "../auth";
+import { gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
+import {
+  AppForbiddenError,
+  AppNotFoundError,
+  AppValidationError,
+  SetupDocSchema,
+  SetupItemSchema,
+  SetupRemovalConfirmError,
+  canonicalSetupDoc,
+  diffSetupDocs,
+  filterSetupForRole,
+  getCurrentSetupDoc,
+  giveSetupItemLocked,
+  isAccidentalBulkWipe,
+  releaseSetupLocked,
+  rollbackSetupLocked,
+  setupItemKey,
+  stripSetupItemSecrets,
+  validateSetupDoc,
+} from "../setup-git";
+import { matchesIfNoneMatch } from "./apps";
+
+/**
+ * Company Setup API (`/api/setup/*`): immutable versioned setup releases backed by `/git/setup.git`,
+ * "Give this to everybody" with automatic secret stripping, removal confirmation & per-role preview,
+ * and one-click rollback to any prior release.
+ */
+
+const PreviewBodySchema = z.union([
+  z.object({ doc: z.unknown() }),
+  z.object({ item: SetupItemSchema }),
+]);
+
+const ReleaseBodySchema = z.object({
+  doc: z.unknown(),
+  words: z.string().trim().max(500).optional(),
+  confirmRemovals: z.boolean().optional(),
+});
+
+const GiveBodySchema = z.object({
+  kind: SetupItemSchema.shape.kind,
+  id: SetupItemSchema.shape.id,
+  label: SetupItemSchema.shape.label,
+  who: SetupItemSchema.shape.who.optional(),
+  must: z.boolean().optional(),
+  locked: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
+  data: z.record(z.string(), z.unknown()),
+  words: z.string().trim().max(500).optional(),
+});
+
+const RollbackBodySchema = z.object({
+  release: z.number().int().positive(),
+  words: z.string().trim().max(500).optional(),
+});
+
+export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
+  const app = new Hono<HubEnv>();
+
+  // -- current company setup (ETag + 304) ------------------------------------
+
+  app.get("/api/setup", ctx.auth.requireAuth(), (c) => {
+    const principal = c.get("principal");
+    const role = effectiveAppRole(principal);
+    const latest = ctx.store.getLatestHubSetupReleaseMeta();
+    const etag = `"setup:${role}:r${latest?.number ?? 0}:${latest?.hash ?? "empty"}"`;
+    c.header("ETag", etag);
+    c.header("Cache-Control", "private, no-cache");
+    if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
+
+    const { doc } = getCurrentSetupDoc(ctx);
+    const applicable = filterSetupForRole(doc, role);
+    const visibleDoc = isEditor(principal) ? doc : { ...doc, items: applicable };
+
+    return c.json({
+      release: latest?.number ?? 0,
+      latestRelease: latest?.number ?? 0,
+      commit: latest?.commitSha ?? null,
+      hash: latest?.hash ?? null,
+      words: latest?.words ?? "",
+      at: latest?.at ?? null,
+      role,
+      items: applicable,
+      doc: visibleDoc,
+      gitUrl: gitSetupRepoUrl(ctx),
+    });
+  });
+
+  // -- list releases (metadata only) -----------------------------------------
+
+  app.get("/api/setup/releases", ctx.auth.requireAuth(), (c) => {
+    const limit = Math.max(1, intParam(c.req.query("limit"), 50, 200));
+    const offset = intParam(c.req.query("offset"), 0);
+    const latest = ctx.store.getLatestHubSetupReleaseMeta();
+    const etag = `"setup-rels:r${latest?.number ?? 0}:${latest?.hash ?? "empty"}:${limit}:${offset}"`;
+    c.header("ETag", etag);
+    c.header("Cache-Control", "private, no-cache");
+    if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
+
+    const releases = ctx.store.listHubSetupReleases({ limit, offset });
+    return c.json({ latestRelease: latest?.number ?? 0, releases });
+  });
+
+  // -- download immutable setup release (ETag + 304 without touching JSON) ---
+
+  app.get("/api/setup/releases/:number", ctx.auth.requireAuth(), (c) => {
+    const principal = c.get("principal");
+    const role = effectiveAppRole(principal);
+    const num = Number.parseInt(c.req.param("number"), 10);
+    if (!Number.isFinite(num) || num <= 0) return c.json({ error: "Setup release not found." }, 404);
+
+    const meta = ctx.store.getHubSetupReleaseMeta(num);
+    if (!meta) return c.json({ error: "Setup release not found." }, 404);
+
+    const etag = `"setup-rel:${role}:r${meta.number}:${meta.hash}"`;
+    c.header("ETag", etag);
+    c.header("Cache-Control", "private, max-age=31536000, immutable");
+    if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
+
+    const full = ctx.store.getHubSetupReleaseWithDoc(num);
+    if (!full) return c.json({ error: "Setup release document not found." }, 404);
+    const doc = canonicalSetupDoc(SetupDocSchema.parse(JSON.parse(full.setupJson)));
+    const applicable = filterSetupForRole(doc, role);
+    const visibleDoc = isEditor(principal) ? doc : { ...doc, items: applicable };
+
+    return c.json({
+      release: full.number,
+      commit: full.commitSha,
+      hash: full.hash,
+      words: full.words,
+      authorId: full.authorId,
+      authorName: full.authorName,
+      itemCount: full.itemCount,
+      rolledBackFrom: full.rolledBackFrom,
+      at: full.at,
+      role,
+      items: applicable,
+      doc: visibleDoc,
+    });
+  });
+
+  // -- preview before releasing (editor/admin) -------------------------------
+
+  app.post("/api/setup/preview", ctx.auth.requireEditor({ changes: false }), async (c) => {
+    const body = await parseJsonBody(c, PreviewBodySchema);
+    if (!body.ok) return body.response;
+    const { doc: currentDoc } = getCurrentSetupDoc(ctx);
+
+    let candidateRaw: unknown;
+    let strippedSecrets: string[] = [];
+    if ("item" in body.data) {
+      const { item: sanitized, stripped } = stripSetupItemSecrets(body.data.item);
+      strippedSecrets = stripped;
+      const key = setupItemKey(sanitized);
+      const nextItems = currentDoc.items.filter((i) => setupItemKey(i) !== key);
+      nextItems.push(sanitized);
+      candidateRaw = { ...currentDoc, items: nextItems };
+    } else {
+      candidateRaw = body.data.doc;
+    }
+
+    const validated = validateSetupDoc(candidateRaw);
+    if (!validated.ok) {
+      return c.json({ valid: false, issues: validated.errors, strippedSecrets }, 400);
+    }
+    const diff = diffSetupDocs(currentDoc, validated.doc);
+    return c.json({
+      valid: true,
+      issues: [],
+      strippedSecrets,
+      diff,
+      perRole: diff.perRole,
+      requiresConfirmation: diff.removedCount > 0,
+      isBulkWipe: isAccidentalBulkWipe(currentDoc, validated.doc),
+    });
+  });
+
+  // -- release company setup (editor/admin) ----------------------------------
+
+  app.post("/api/setup/release", ctx.auth.requireEditor(), async (c) => {
+    const body = await parseJsonBody(c, ReleaseBodySchema);
+    if (!body.ok) return body.response;
+    const principal = c.get("principal");
+    const authorUser = principalUser(principal);
+
+    try {
+      const res = await releaseSetupLocked(ctx, {
+        doc: body.data.doc,
+        words: body.data.words,
+        confirmRemovals: body.data.confirmRemovals,
+        principal,
+        authorUser,
+      });
+      ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
+        user: authorUser,
+        detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
+      });
+      return c.json(
+        {
+          ok: true,
+          release: res.release.number,
+          commit: res.release.commitSha,
+          hash: res.release.hash,
+          words: res.release.words,
+          itemCount: res.release.itemCount,
+          diff: res.diff,
+          doc: res.doc,
+        },
+        201,
+      );
+    } catch (err) {
+      if (err instanceof SetupRemovalConfirmError) {
+        return c.json({ error: err.message, requiresConfirmation: true, diff: err.diff }, 409);
+      }
+      if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
+      if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
+      throw err;
+    }
+  });
+
+  // -- "Give this to everybody" (editor/admin, strips literal secrets) -------
+
+  app.post("/api/setup/give", ctx.auth.requireEditor(), async (c) => {
+    const body = await parseJsonBody(c, GiveBodySchema);
+    if (!body.ok) return body.response;
+    const principal = c.get("principal");
+    const authorUser = principalUser(principal);
+
+    try {
+      const res = await giveSetupItemLocked(ctx, {
+        item: {
+          kind: body.data.kind,
+          id: body.data.id,
+          label: body.data.label,
+          who: body.data.who ?? "everybody",
+          must: body.data.must ?? false,
+          locked: body.data.locked ?? [],
+          data: body.data.data,
+        },
+        words: body.data.words,
+        principal,
+        authorUser,
+      });
+      ctx.auth.audit(c, `Added ${res.item.kind}:${res.item.id} to company setup (r${res.release.number})`, {
+        user: authorUser,
+        detail: res.item.label,
+      });
+      return c.json(
+        {
+          ok: true,
+          release: res.release.number,
+          commit: res.release.commitSha,
+          hash: res.release.hash,
+          words: res.release.words,
+          item: res.item,
+          strippedSecrets: res.strippedSecrets,
+        },
+        201,
+      );
+    } catch (err) {
+      if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
+      if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
+      throw err;
+    }
+  });
+
+  // -- one-click rollback to any prior release (editor/admin) ----------------
+
+  app.post("/api/setup/rollback", ctx.auth.requireEditor(), async (c) => {
+    const body = await parseJsonBody(c, RollbackBodySchema);
+    if (!body.ok) return body.response;
+    const principal = c.get("principal");
+    const authorUser = principalUser(principal);
+
+    try {
+      const res = await rollbackSetupLocked(ctx, {
+        targetRelease: body.data.release,
+        words: body.data.words,
+        principal,
+        authorUser,
+      });
+      ctx.auth.audit(c, `Rolled back company setup to r${res.rolledBackTo} (as r${res.release.number})`, {
+        user: authorUser,
+        detail: `${res.release.itemCount} item(s)`,
+      });
+      return c.json({
+        ok: true,
+        release: res.release.number,
+        rolledBackTo: res.rolledBackTo,
+        commit: res.release.commitSha,
+        hash: res.release.hash,
+        words: res.release.words,
+        itemCount: res.release.itemCount,
+        doc: res.doc,
+      });
+    } catch (err) {
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
+      if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
+      throw err;
+    }
+  });
+
+  return app;
+}

@@ -83,7 +83,7 @@ export function mergeHubConfig(current: HubConfig, patch: HubConfigPatch): HubCo
   });
 }
 
-export const HubRoleSchema = z.enum(["member", "admin"]);
+export const HubRoleSchema = z.enum(["member", "person", "editor", "admin"]);
 export type HubRole = z.infer<typeof HubRoleSchema>;
 
 /** Who this pod is on the hub, returned by the hub's `whoami`. */
