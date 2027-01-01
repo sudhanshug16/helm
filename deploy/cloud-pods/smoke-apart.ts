@@ -85,12 +85,31 @@ export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hu
       check(`${who}: the network can't be changed`, (await fails("echo 0 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6")) && (await run("cat /proc/net/if_inet6 2>/dev/null || true")) === "");
     }
 
+    await checkOthersRules(`http://${address}:4242/health`, async (url) => settle(async () => !!(await pod.run(`curl -s -o /dev/null -m 6 '${url}' && echo yes`))));
     await checkWithoutPodSettings();
     await checkUsers();
   } finally {
     service.stop(true);
     await inside.stop();
     await other.run(`rm -f /data/${mark} /workspace/${mark}; pkill -f ${mark}`).catch(() => undefined);
+  }
+
+  /** What others do to the machine's firewall neither opens the way to another pod, nor closes the one out. */
+  async function checkOthersRules(otherPod: string, reaches: (url: string) => Promise<boolean>): Promise<void> {
+    const out = async () => (await reaches("https://example.com/")) && (await reaches(`${hub}/healthz`));
+    const before = await $`sudo iptables-save`.quiet().text();
+    try {
+      await $`sudo sh -c "iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT; iptables -F"`;
+      check("without the rules of Podman and ufw the internet and the Hub answer, and the other pod does not", (await out()) && !(await reaches(otherPod)));
+    } finally {
+      await $`sudo iptables-restore < ${new Response(before)}`;
+    }
+    await $`sudo ufw --force enable`.quiet();
+    try {
+      check("with ufw on they do too, and the other pod does not", (await out()) && !(await reaches(otherPod)));
+    } finally {
+      await $`sudo ufw disable`.quiet();
+    }
   }
 
   /** The machine's own wall has to hold also when a container has IPv6, and whatever its bridge is called. */

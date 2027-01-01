@@ -72,9 +72,12 @@ VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || t
 step "Installing what this needs"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates catatonit curl nftables podman runc unattended-upgrades xfsprogs
-# Ubuntu's own would start every container with the machine, also one that was stopped. The agent does it, and needs no socket.
-systemctl disable -q --now podman.socket podman.service podman-restart.service podman-auto-update.timer podman-auto-update.service
+# Without fuse-overlayfs: where that is, Podman uses it for good after one start of the machine with a full disk. The folders of all
+# containers would then end with the agent, whenever that restarts.
+apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates catatonit curl fuse-overlayfs- nftables podman runc unattended-upgrades xfsprogs
+# Ubuntu's own would start every container with the machine, also one that was stopped, and use Podman before the agent has made sure
+# that there is room for it. The agent does all that is needed, and needs no socket.
+systemctl disable -q --now podman.socket podman.service podman-restart.service podman-auto-update.timer podman-auto-update.service podman-clean-transient.service
 
 # This one throws away everybody's rules when it starts or stops, so also those that keep pods away from this machine.
 if systemctl is-enabled -q nftables.service 2>/dev/null; then fail "Turn off nftables.service and have your own rules in ufw: it would remove the pods' firewall."; fi
@@ -103,7 +106,7 @@ mkdir -p "$ROOT/pods" "$WORKSPACES" /var/lib/helm-cloud-agent
 chmod 700 "$ROOT/pods" "$WORKSPACES" /var/lib/helm-cloud-agent
 
 step "Keeping pods away from this machine and its private networks"
-# Rules of our own, before Podman's and next to ufw's. Podman keeps the pods' networks from each other.
+# Rules of our own, before Podman's and next to ufw's. Podman keeps the pods' networks from each other too, until somebody clears its rules.
 # The Hub is told by the address the pod asked for: for a container on this machine Podman has put in another by then.
 TO_HUB=${HUB:+"meta l4proto tcp ct original ip daddr ${HUB%:*} ct original proto-dst ${HUB#*:} accept"}
 cat > /etc/helm-pods.nft <<NFT
@@ -134,7 +137,8 @@ table inet helm_pods {
   chain forward {
     type filter hook forward priority filter - 5; policy accept;
     ip saddr $PODS jump may
-    ip saddr $PODS ip daddr $PODS accept
+    # Its own network, which is the one it came in from.
+    ip saddr $PODS ip daddr $PODS fib daddr . iif oif exists accept
     ip saddr $PODS ip daddr {
       0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
       192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3
@@ -167,6 +171,13 @@ sysctl -q -p /etc/sysctl.d/60-helm-pods.conf
 systemctl daemon-reload
 nft -f /etc/helm-pods.nft
 systemctl restart helm-pods-firewall.service
+
+# ufw refuses what it has no rule for, so the pods would have no internet. What they may not reach is refused above all the same. These also
+# count when somebody turns ufw on later. The second network is the one that Podman builds images in.
+if command -v ufw >/dev/null; then
+  for network in "$PODS" 10.88.0.0/16; do ufw route allow from "$network" comment "Helm Cloud Pods" >/dev/null; done
+  if [[ -n $HUB ]]; then ufw allow proto tcp from "$PODS" to "${HUB%:*}" port "${HUB#*:}" comment "Helm Cloud Pods" >/dev/null; fi
+fi
 
 step "Podman"
 mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d
@@ -235,6 +246,8 @@ EnvironmentFile=$SETTINGS
 ExecStart=/usr/local/bin/helm-cloud-agent
 Restart=always
 RestartSec=5
+# Only the agent is told to stop, and it waits for what Podman is doing: cut off in the middle, a pod can run with no way to it.
+KillMode=mixed
 OOMScoreAdjust=-900
 
 [Install]

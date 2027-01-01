@@ -14,6 +14,8 @@ export class FakePodman {
   broken = "";
   /** Containers that can't be started again. */
   stuck = "";
+  /** Containers whose start was cut off in the middle: Podman says that they run, and they have no address. */
+  readonly cutOff = new Set<string>();
   /** Called before each command, which waits for it. */
   before?: (args: string[]) => Promise<void> | void;
 
@@ -42,7 +44,7 @@ export class FakePodman {
         else this.networks.delete(name);
         return ok();
       case "inspect":
-        return container ? ok(`${container.running} ${container.label}`) : no("No such object");
+        return container ? ok(`${container.running} ${container.label} ${this.cutOff.has(name) ? "" : "10.231.0.2"}`) : no("No such object");
       case "run": {
         const value = (flag: string) => args[args.indexOf(flag) + 1]!;
         if (value("--pull") !== "never") return no("would download");
@@ -52,12 +54,12 @@ export class FakePodman {
         return ok();
       }
       case "start":
-      case "restart":
       case "stop":
         if (!container || (args[0] === "start" && this.stuck === name)) return no("cannot start it");
         container.running = args[0] !== "stop";
         return ok();
       case "rm":
+        this.cutOff.delete(name);
         return this.containers.delete(name) ? ok() : no("No such container");
     }
     return no(`unexpected: podman ${args.join(" ")}`);

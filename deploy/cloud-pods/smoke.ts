@@ -51,6 +51,9 @@ async function api(token: string, method: string, path: string, body?: unknown):
 /** The pod's image as built, with telemetry off and something to tell two versions apart. */
 const tagPodImage = (version: number) => $`sudo podman build -q -t ${IMAGE} - < ${new Response(`FROM helm-cloud-pod:built\nENV HELM_TELEMETRY=0 DO_NOT_TRACK=1\nLABEL smoke=${version}\n`)}`.quiet();
 
+/** Somebody with a device on the Hub, and their pod. */
+type Member = Pod & { key: string };
+
 const inspect = async (name: string) => JSON.parse(await $`sudo podman inspect ${name}`.text())[0];
 const settingsFile = "/etc/helm-cloud.env";
 
@@ -72,7 +75,7 @@ async function main(): Promise<void> {
 
   await api(adminKey, "POST", "/api/admin/cloud/hosts", { region: "smoke", label: "Smoke", endpointUrl: "http://127.0.0.1:4444", agentToken });
   for (const type of ["claude", "codex"]) await api(adminKey, "POST", "/api/admin/providers", { slug: `smoke-${type}`, type });
-  const join = async (email: string, name: string): Promise<Pod & { key: string }> => {
+  const join = async (email: string, name: string): Promise<Member> => {
     const { invite } = await api(adminKey, "POST", "/api/admin/users", { email, name });
     const { apiKey: { key } } = await api("", "POST", "/api/invites/accept", { token: invite.url.split("#")[1], deviceName: "Smoke" });
     const { userId } = await api(key, "GET", "/api/me");
@@ -99,6 +102,7 @@ async function main(): Promise<void> {
 
   await checkApart(me, colleague, { hub, own, check });
   await checkLimits(me, colleague, health);
+  await checkFull(me, colleague, health);
   await checkInstalling(me);
 
   const { podId, version } = await health();
@@ -197,13 +201,31 @@ async function main(): Promise<void> {
   await until("what was installed with apt is back", async () => !!(await inPod("redis-server --version")));
   console.log(`putting packages back:\n${await inPod("until [ -e /var/lib/helm-packages-restored ]; do sleep 1; done; tail -5 /data/apt/restore.log")}`);
   check("and it is known to be there by choice", (await inPod("cat /data/apt/packages")).split("\n").includes("redis-server"));
-  // The other pod is still made from the old image.
+  // The other pod is still made from the old image. Its person comes back later, to files that Linux can't count for anybody.
+  await colleague.run("echo kept > /data/kept && ln -s /nowhere /data/link && ln -s /nowhere /workspace/link && mkfifo /workspace/pipe && sudo chown root /workspace");
+  const userOf = async () => (await $`sudo cat /proc/${(await inspect(colleague.name)).State.Pid}/uid_map`.text()).trim();
+  const colleagueWas = await userOf();
   await api(adminKey, "DELETE", `/api/admin/cloud/pods/${colleague.userId}`);
   // The agent does this after it has looked at every pod: every five minutes, and when it starts.
   await $`sudo systemctl restart helm-cloud-agent`;
   await agentAnswers();
   await until("the old image is removed", async () => (await $`sudo podman image inspect ${oldImage}`.nothrow().quiet()).exitCode !== 0);
   check("the old image is removed, and no other", (await $`sudo podman image inspect ${IMAGE} helm-cloud-pod:built ${BROWSER_IMAGE}`.nothrow().quiet()).exitCode === 0);
+  await api(colleague.key, "POST", "/api/cloud/pod/ensure", {});
+  check("a pod that was deleted is made again for the same files, as the same user",
+    (await colleague.run("cat /data/kept; stat -c %U /data/kept /workspace /workspace/link")) === "kept\nhelm\nhelm\nhelm" && (await userOf()) === colleagueWas);
+  for (let i = 0; i < 6; i++) {
+    await api(adminKey, "DELETE", `/api/admin/cloud/pods/${colleague.userId}`);
+    const asked = api(colleague.key, "POST", "/api/cloud/pod/ensure", {}).catch(() => undefined);
+    await until("Podman makes the pod", async () => (await $`pgrep -f ${`podman run .*--name ${colleague.name} `}`.nothrow().quiet()).exitCode === 0);
+    await Bun.sleep(i * 70);
+    await $`sudo systemctl reset-failed helm-cloud-agent`.nothrow().quiet();
+    await $`sudo systemctl restart helm-cloud-agent`;
+    await asked;
+    await agentAnswers();
+    await api(colleague.key, "POST", "/api/cloud/pod/ensure", {});
+  }
+  check("a pod can be used whenever the agent was restarted while it was made", (await api(colleague.key, "GET", "/pods/me/health")).podId);
   const synced = await syncPod();
   check("syncing goes on in the new container, and nothing is deleted or doubled", !synced.deleted && !synced.conflicts && (await inPod("ls /workspace")) === "agent.txt\nlaptop.sh\nsmoke", synced);
   const reopened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });
@@ -231,6 +253,30 @@ async function checkLimits(me: Pod, colleague: Pod, health: () => Promise<{ podI
   // The files on the pods' disk count for the folder they are in, unless somebody could change that.
   check("and not leave the count either", /not permitted|Invalid argument/.test(await me.run(`echo x > /data/mine; sudo perl -e ${"'"}open my $f, "<", "/data/mine" or die; my $b = "\\0" x 28; ioctl($f, 0x801c581f, $b) // die $!; substr($b, 12, 4) = pack "L", 9; ioctl($f, 0x401c5820, $b) // print $!${"'"}; rm /data/mine`)));
   check("the other pods still have the same room", Math.abs((await free()) - room) < 1024, room);
+}
+
+/** What is full can be emptied again, by whoever it belongs to. */
+async function checkFull(me: Member, colleague: Member, health: () => Promise<{ podId: string }>): Promise<void> {
+  const restart = () => api(me.key, "POST", "/api/cloud/pod/restart", {});
+  const { podId } = await health();
+  await me.run("cat /dev/zero > /data/big 2>/dev/null; cat /dev/zero > /data/big2 2>/dev/null; true");
+  await restart();
+  check("somebody who has used up their own disk can start their pod, and make room", (await health()).podId === podId && (await me.run("rm /data/big /data/big2; echo ok")) === "ok");
+  await restart();
+
+  await $`sudo sh -c ${"cd /srv/helm && fallocate -l $(($(df -B1 --output=avail . | tail -1) - 100000000)) filler; cat /dev/zero > filler2; true"}`.quiet();
+  const free = async () => Number((await $`df -B1 --output=avail /srv/helm`.text()).split("\n")[1]);
+  check("the disk of all pods is full", (await free()) < 2 ** 20, await free());
+  await restart();
+  await api(adminKey, "POST", `/api/admin/cloud/pods/${colleague.userId}/stop`, {});
+  check("pods still stop and start when it is", (await health()).podId === podId && !(await inspect(colleague.name)).State.Running);
+  const room = await free();
+  check("with room that nobody in a pod can take", room > 2 ** 28 && (await me.run("sudo fallocate -l 200M /data/big 2>&1; sudo fallocate -l 200M /opt/big 2>&1; rm -f /data/big; sudo rm -f /opt/big")).split("No space left").length === 3, room);
+  await $`sudo rm /srv/helm/filler /srv/helm/filler2`;
+  await $`sudo systemctl restart helm-cloud-agent`;
+  await until("everybody has their own limit again", async () => (await me.run(`fallocate -l ${DISK / 2}G /data/big && rm /data/big && echo ok`)) === "ok");
+  check("and the room is kept again", (await $`sudo test -e /srv/helm/pods/.reserve`.nothrow().quiet()).exitCode === 0);
+  await api(colleague.key, "POST", "/api/cloud/pod/ensure", {});
 }
 
 /** Root for the asking: what people and agents install from Debian works, as in any Debian. */

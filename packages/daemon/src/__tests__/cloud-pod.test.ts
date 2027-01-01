@@ -118,6 +118,62 @@ test("a host has the firewall before any pod, and it knows the pods' networks", 
   expect(create[create.indexOf("--subnet") + 1]).toStartWith(prefix!);
 });
 
+test("nothing but the pods' own table is needed to keep them from each other, and ufw lets them out", () => {
+  const setup = read("deploy/cloud-pods/setup-host.sh");
+  // Podman's rules against it are gone after `iptables -F`. smoke-apart.ts tries that.
+  expect(setup.match(/^ *ip saddr \$PODS ip daddr \$PODS .*$/gm)?.map((rule) => rule.trim())).toEqual(["ip saddr $PODS ip daddr $PODS fib daddr . iif oif exists accept"]);
+  const ufw = setup.indexOf("ufw route allow from");
+  expect(ufw).toBeGreaterThan(0);
+  expect(setup.indexOf("\nbuild deploy/")).toBeGreaterThan(ufw); // Building needs the internet too.
+});
+
+test("a machine on AWS from before is no machine for these pods, and one that was stopped starts again", async () => {
+  const bin = tempDir(), home = tempDir(), log = join(home, "calls"), account = join(home, "account");
+  mkdirSync(join(home, ".ssh"));
+  writeFileSync(join(home, ".ssh/id_ed25519.pub"), "ssh-ed25519 AAAA test");
+  writeFileSync(join(bin, "curl"), "#!/bin/sh\necho 192.0.2.1\n");
+  // `account` has a line for each machine: name, id, state and the volume at /dev/sdf.
+  writeFileSync(join(bin, "aws"), `#!/bin/bash
+echo "$*" >> ${log}
+find() { while read -r name id state volume; do if [[ " $* " == *"$name"* || " $* " == *"$id"* ]]; then echo "\${!FIELD}"; return; fi; done < ${account}; echo None; }
+case "$*" in
+  *"describe-instances"*Values=pending*) [[ "$*" =~ tag:Name,Values=([^\ ]+) ]]; while read -r name id _; do [[ $name == "\${BASH_REMATCH[1]}" ]] && echo "$id" && exit; done < ${account}; echo None ;;
+  *"describe-instances"*State.Name*) FIELD=state find "$@" ;;
+  *"describe-instances"*VolumeId*) FIELD=volume find "$@" ;;
+  *"describe-instances"*) echo an-answer ;;
+  *"run-instances"*) echo "helm-pods-us-east-1 i-new running vol-0new" >> ${account}; echo i-new ;;
+  *) echo an-answer ;;
+esac
+`);
+  for (const tool of ["aws", "curl"]) chmodSync(join(bin, tool), 0o755);
+  const provision = async (machines: string) => {
+    writeFileSync(account, machines);
+    writeFileSync(log, "");
+    const script = Bun.spawn(["bash", join(ROOT, "deploy/cloud-pods/provision-aws.sh"), "--region", "us-east-1", "--no-efs"], {
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: home }, stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(script.stdout).text(), new Response(script.stderr).text(), script.exited]);
+    return { out, err, code, calls: readFileSync(log, "utf8") };
+  };
+  const old = "helm-cloud-host-us-east-1 i-old stopped None\n";
+
+  const first = await provision(old);
+  expect([first.err, first.code]).toEqual(["", 0]);
+  expect(first.calls).toContain("run-instances");
+  expect(first.calls).not.toContain("i-old");
+  expect(first.out).toContain("--disk /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0new");
+
+  const again = await provision(`${old}helm-pods-us-east-1 i-ours stopped vol-0ours\n`);
+  expect(again.calls).not.toContain("run-instances");
+  expect(again.calls).toContain("start-instances --region us-east-1 --instance-ids i-ours");
+  expect(again.out).toContain("nvme-Amazon_Elastic_Block_Store_vol0ours");
+
+  const other = await provision("helm-pods-us-east-1 i-other running None\n");
+  expect(other.code).toBe(1);
+  expect(other.err).toContain("i-other is called helm-pods-us-east-1 and has no disk for the pods");
+  expect(other.out).not.toContain("setup-host.sh");
+});
+
 test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
   const home = tempDir();
   mkdirSync(join(home, ".claude"));

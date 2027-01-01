@@ -20,7 +20,7 @@ export interface ContainerSpec {
   env: Record<string, string>;
   /** Where the environment is written for Podman to read, so that no secret is in an argument. */
   envFile: string;
-  /** Runs right before a new container does, when no old one is using its folders any more. */
+  /** Runs right before the container starts, when no old one is using its folders any more. */
   prepare?: () => Promise<void>;
 }
 
@@ -43,11 +43,15 @@ export class Containers {
     return image.ok ? sha256Hex(JSON.stringify([image.stdout, spec.options, spec.env])) : undefined;
   }
 
-  private async state(name: string): Promise<{ running: boolean; fingerprint: string } | undefined> {
-    const res = await this.podman(["inspect", "-f", `{{.State.Running}} {{index .Config.Labels "${LABEL}"}}`, name]);
+  /**
+   * `cutOff`: it runs, and has no address. So it is when Podman was killed while it started it, for example with the agent. Podman goes on
+   * saying that it is up, but nobody reaches it, and starting it again changes nothing.
+   */
+  private async state(name: string): Promise<{ running: boolean; cutOff: boolean; fingerprint: string } | undefined> {
+    const res = await this.podman(["inspect", "-f", `{{.State.Running}} {{index .Config.Labels "${LABEL}"}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}`, name]);
     if (!res.ok) return undefined;
-    const [running, fingerprint = ""] = res.stdout.split(" ");
-    return { running: running === "true", fingerprint };
+    const [state, fingerprint = "", address] = res.stdout.split(" ");
+    return { running: state === "true", cutOff: state === "true" && !address, fingerprint };
   }
 
   async status(name: string): Promise<"running" | "stopped" | "missing"> {
@@ -60,12 +64,13 @@ export class Containers {
     const fingerprint = await this.fingerprint(spec);
     const state = await this.state(spec.name);
     // One whose image is gone still works, and there is nothing to replace it with.
-    if (state && (!fingerprint || state.fingerprint === fingerprint)) {
+    if (state && !state.cutOff && (!fingerprint || state.fingerprint === fingerprint)) {
       if (state.running) return false;
+      await spec.prepare?.();
       if ((await this.podman(["start", spec.name])).ok) return true;
     }
     if (!fingerprint) throw new Error(`the image ${spec.image} is not on this host`);
-    if (state?.running && !(await mayReplace())) return false;
+    if (state?.running && !state.cutOff && !(await mayReplace())) return false;
     if (state) await this.remove(spec.name);
     await spec.prepare?.();
     writeFileSync(spec.envFile, Object.entries(spec.env).map(([name, value]) => `${name}=${value.replace(/[\r\n]+/g, " ")}\n`).join(""), { mode: 0o600 });
@@ -91,10 +96,6 @@ export class Containers {
     for (const id of new Set(old.split("\n").filter(Boolean))) {
       if ((await this.podman(["image", "rm", id])).ok) this.log(`removed the old image ${id}`);
     }
-  }
-
-  async restart(name: string): Promise<void> {
-    await this.must(["restart", name]);
   }
 
   async stop(name: string): Promise<void> {

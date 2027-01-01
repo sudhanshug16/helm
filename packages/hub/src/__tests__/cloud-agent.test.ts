@@ -152,7 +152,7 @@ test("a machine takes as many pods as it has room for, which is more than could 
   // What an 8, 16, 32 and 64 GB machine says it has.
   expect([7.6, 15.3, 30.8, 61.8].map((n) => podsThatFit(n * gib, "2560m"))).toEqual([2, 5, 10, 23]);
   expect([4, 16, 64, 128].map((n) => n - memoryForPods(n * gib) / gib)).toEqual([1, 2, 4, 4]);
-  expect(() => podsThatFit(gib, "lots")).toThrow("not an amount of memory");
+  expect(() => podsThatFit(gib, "lots")).toThrow("not a size");
   const { call } = setup({ maxPods: 1 });
   expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
   expect(await call("POST", "/agent/pods/ensure", { ...ENSURE, userId: "u2" })).toMatchObject({ status: 507, body: { error: expect.stringContaining("all 1 places") } });
@@ -358,9 +358,46 @@ test("a pod that is slow to answer may be at work and is not replaced, one that 
 test("restart helps a pod that hangs", async () => {
   const { podman, state, call } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);
-  state.health = async () => { if (!podman.did("restart").length) throw new DOMException("The operation timed out.", "TimeoutError"); };
+  state.health = async () => { if (!podman.did("start").length) throw new DOMException("The operation timed out.", "TimeoutError"); };
   expect((await call("POST", "/agent/pods/u1/restart", {})).status).toBe(200);
-  expect(podman.did("restart")).toEqual([POD]);
+  expect([podman.did("stop"), podman.did("start")]).toEqual([[POD], [POD]]);
+});
+
+test("an agent that is stopped while it starts a pod lets Podman finish, and the next one goes on from there", async () => {
+  const { podman, agent, call, make } = setup();
+  const reached = Promise.withResolvers<() => void>();
+  podman.before = (args) => {
+    if (args[0] !== "run" || !args.includes(POD)) return;
+    podman.before = undefined;
+    return new Promise<void>((go) => reached.resolve(go));
+  };
+  const ensured = call("POST", "/agent/pods/ensure", ENSURE);
+  const go = await reached.promise;
+  let closed = false;
+  const closing = agent.close().then(() => { closed = true; });
+  await Bun.sleep(20);
+  expect(closed).toBe(false);
+  go();
+  await closing;
+  expect(podman.containers.get(POD)?.running).toBe(true);
+  await ensured;
+  const calls = podman.calls.length;
+  // It begins nothing new, and doesn't take what it can't ask any more for a pod that is gone.
+  expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(500);
+  expect(podman.calls.length).toBe(calls);
+  await make().agent.reconcile();
+  expect(podman.did("run")).toEqual([BROWSER, POD]);
+});
+
+test("a container whose start was cut off runs, but nobody reaches it: the agent makes it anew", async () => {
+  const { podman, state, call, make } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  for (const name of [POD, BROWSER]) podman.cutOff.add(name);
+  // The machine holds its port, and nothing answers there.
+  state.health = async () => { if (podman.cutOff.has(POD)) throw new DOMException("The operation timed out.", "TimeoutError"); };
+  await make().agent.reconcile();
+  expect(podman.did("run")).toEqual([BROWSER, POD, BROWSER, POD]);
+  expect((await call("GET", "/agent/proxy/u1/api/a")).status).toBe(200);
 });
 
 test("a container that Podman can't start again is made anew", async () => {
@@ -456,7 +493,7 @@ test("restart restarts, and delete removes both containers and the network but n
   await call("POST", "/agent/pods/ensure", ENSURE);
   writeFileSync(join(root, "pods/u1/data/kept"), "");
   expect((await call("POST", "/agent/pods/u1/restart", {})).status).toBe(200);
-  expect(podman.did("restart")).toEqual([POD]);
+  expect([podman.did("stop"), podman.did("start")]).toEqual([[POD], [POD]]);
   expect((await call("DELETE", "/agent/pods/u1")).status).toBe(200);
   expect(podman.containers.size + podman.networks.size).toBe(0);
   expect(existsSync(join(root, "pods/u1/data/kept"))).toBe(true);

@@ -41,7 +41,7 @@ echo "==> Checking AWS identity (region=$REGION, type=$INSTANCE_TYPE, efs=$WITH_
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 echo "    AWS Account: $ACCOUNT_ID"
 
-NAME="helm-cloud-host-${REGION}"
+NAME="helm-pods-${REGION}" # Machines for Helm v0.2.18 and older are called helm-cloud-host-<region>. They don't become one of these.
 SG_NAME="helm-cloud-host-${REGION}-sg"
 EFS_SG_NAME="helm-cloud-efs-${REGION}-sg"
 KEY_NAME="${KEY_NAME:-helm-cloud-${REGION}}"
@@ -200,8 +200,17 @@ CLOUDINIT
     --user-data "$USER_DATA" \
     --query 'Instances[0].InstanceId' --output text)
   echo "    Launched instance: $INSTANCE_ID — waiting for running state..."
-  aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
+else
+  STATE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)
+  echo "    Found instance: $INSTANCE_ID ($STATE)"
+  if [[ "$STATE" == "stopping" ]]; then aws ec2 wait instance-stopped --region "$REGION" --instance-ids "$INSTANCE_ID"; fi
+  if [[ "$STATE" == stop* ]]; then
+    echo "==> Starting it..."
+    aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null
+  fi
+  INSTANCE_TYPE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].InstanceType' --output text)
 fi
+aws ec2 wait instance-running --region "$REGION" --instance-ids "$INSTANCE_ID"
 
 # One hop: the host can read its instance's credentials, a pod's container can't.
 aws ec2 modify-instance-metadata-options --region "$REGION" --instance-id "$INSTANCE_ID" \
@@ -210,6 +219,10 @@ aws ec2 modify-instance-metadata-options --region "$REGION" --instance-id "$INST
 # Ubuntu names it by its id. Without the hyphen.
 PODS_VOLUME=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
   --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='/dev/sdf'].Ebs.VolumeId | [0]" --output text)
+if [[ -z "$PODS_VOLUME" || "$PODS_VOLUME" == "None" ]]; then
+  echo "ERROR: ${INSTANCE_ID} is called ${NAME} and has no disk for the pods at /dev/sdf, so it was not made by this script. Give it another name in AWS and run this again: that makes a new machine." >&2
+  exit 1
+fi
 PODS_DISK="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${PODS_VOLUME/-/}"
 
 PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \

@@ -11,7 +11,7 @@ import { AS_SENT, type FetchLike } from "../context";
 import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER, containerNameForUser } from "../routes/cloud";
 import SECCOMP from "../../../../deploy/cloud-pods/seccomp.json";
 import { Containers, runPodman, type ContainerSpec, type PodmanCommand } from "./containers";
-import { diskSpaceOf, prepareFolders, unlockProfile } from "./folders";
+import { bytesOf, diskSpaceOf, PodsDisk, runOnMachine, unlockProfile, type MachineCommand } from "./folders";
 
 /**
  * Cloud Pod Agent — runs on each machine that has pods, rented or in an office. deploy/cloud-pods/setup-host.sh sets that up and
@@ -28,7 +28,7 @@ import { diskSpaceOf, prepareFolders, unlockProfile } from "./folders";
 export const BROWSER_IMAGE = "ghcr.io/context-dot-dev/blood-browser@sha256:12343a44e5bd7d149901e3797134084972164f31de98d83e900031ed81216e79";
 
 /**
- * What belongs to one person's pod alone comes from its number, which no other pod on the machine ever gets, also after this one is deleted:
+ * What belongs to one person's pod alone comes from its number, which nobody else on the machine ever gets, also after this pod is deleted:
  * port, network, disk limit, and the user numbers it has on the machine. Root and everybody else in a container is there as `first` and up,
  * which is no user of the machine and of no other container: the public browser has numbers of its own too.
  * Nothing else uses these. Logins and what they may give to containers are far below, systemd's containers end at 0x6fffffff, and what it
@@ -112,6 +112,8 @@ export interface CloudAgentOptions {
   /** Bytes on the disk that has this folder. */
   diskSpace?: (dir: string) => { free: number; total: number };
   podman?: PodmanCommand;
+  /** Runs the programs that hold people to their limits on the disk. Only root can. */
+  machine?: MachineCommand;
   fetch?: FetchLike;
   log?: (msg: string) => void;
   /** How long a started pod may take to answer. */
@@ -163,12 +165,6 @@ export function podEnv(rec: Omit<PodRecord, "number" | "stopped" | "createdAt" |
 const GIB = 1024 ** 3;
 const BROWSER_MEMORY = "1g";
 
-const bytesOf = (size: string): number => {
-  const [, amount, unit] = /^(\d+)([bkmg]?)$/i.exec(size) ?? [];
-  if (!amount) throw new Error(`"${size}" is not an amount of memory, such as 4g`);
-  return Number(amount) * 1024 ** "bkmg".indexOf(unit!.toLowerCase() || "b");
-};
-
 /** What the machine's memory leaves for pods: an eighth, at least 1 GB and at most 4, is for the machine itself. */
 export const memoryForPods = (machine: number): number => Math.floor(machine - Math.min(4 * GIB, Math.max(GIB, machine / 8)));
 
@@ -216,24 +212,47 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   const stateFile = join(opts.stateDir, "pods.json");
   const fetchImpl: FetchLike = opts.fetch ?? ((req, init) => fetch(req, init));
   const log = opts.log ?? ((m: string) => console.error(`[helm-cloud-agent:${opts.region}] ${m}`));
-  const containers = new Containers(opts.podman ?? runPodman, log);
   const basePort = opts.basePort ?? 45000;
   const podImage = opts.podImage ?? "helm-cloud-pod:latest";
   const memoryLimit = opts.memoryLimit ?? "4g";
   const cpuLimit = opts.cpuLimit ?? "2";
   const diskLimit = opts.diskLimit ?? "50g";
   const systemDiskLimit = opts.systemDiskLimit ?? "20g";
+  const disk = new PodsDisk({
+    root: opts.podsRootDir, limits: { person: diskLimit, system: systemDiskLimit }, space: opts.diskSpace ?? diskSpaceOf, log,
+    machine: opts.machine ?? (process.getuid?.() === 0 ? runOnMachine : undefined),
+  });
+
+  let closing = false;
+  /** What Podman is changing. */
+  const underWay = new Set<Promise<unknown>>();
+  const containers = new Containers(async (args) => {
+    await disk.makeRoom();
+    // Not an answer: that could be taken for a container that isn't there.
+    if (closing) throw new Error("the agent is stopping");
+    const command = (opts.podman ?? runPodman)(args);
+    if (args[0] === "pull") return command; // Can take minutes, and begins again the next time.
+    underWay.add(command);
+    return command.finally(() => underWay.delete(command));
+  }, log);
   const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const pods = new Map<string, PodRecord>();
 
   let next = 0;
 
-  const newNumber = (): number => {
-    // In case the state file was lost: the files of earlier pods are still here.
+  /** The number of somebody's new pod: the one that their files here are from, so that these are theirs as they are, or a new one. */
+  const numberFor = (userId: string): number => {
+    const taken = new Set([...pods.values()].map(({ number }) => number));
+    // Of everybody, in case the state file was lost.
     for (const root of [opts.podsRootDir, workspacesRootDir]) {
-      for (const dir of readdirSync(root).flatMap((person) => [join(root, person, "data"), join(root, person, "workspace")])) {
-        if (existsSync(dir)) next = Math.max(next, podOfUser(statSync(dir).uid) + 1);
+      for (const person of readdirSync(root)) {
+        for (const dir of [join(root, person, "data"), join(root, person, "workspace")]) {
+          const number = existsSync(dir) ? podOfUser(statSync(dir).uid) : -1;
+          if (number < 0) continue;
+          if (person === dirNameOf(userId) && number < MAX_PODS_EVER && !taken.has(number)) return number;
+          next = Math.max(next, number + 1);
+        }
       }
     }
     if (next >= MAX_PODS_EVER) throw new Error(`this machine has had ${MAX_PODS_EVER} pods, and no user numbers for another: set a new one up`);
@@ -322,7 +341,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     env: podEnv(rec),
     envFile: join(envDir, "pod.env"),
     prepare: async () => {
-      await prepareFolders({ dirs: [dataDir, workspaceDir], uid: firstUserOf(rec.number).pod + HELM_USER, disk: opts.podsRootDir, id: rec.number + 1, limit: diskLimit });
+      await disk.prepareFolders({ dirs: [dataDir, workspaceDir], uid: firstUserOf(rec.number).pod + HELM_USER, id: rec.number + 1 });
       // On a network disk root in the pod is a stranger, and couldn't start a command from here. Nobody else gets this far: the folder above is closed.
       chmodSync(workspaceDir, 0o755);
       unlockProfile(dataDir);
@@ -380,7 +399,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     for (const dir of new Set([opts.podsRootDir, workspacesRootDir])) {
       const { free, total } = (opts.diskSpace ?? diskSpaceOf)(dir);
       if (free < Math.min(total / 10, 50 * GIB)) {
-        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods. Who uses it: sudo xfs_quota -xc 'report -ph' ${dir}`;
+        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods${disk.full ? ", and nobody in a pod can write more there" : ""}. Who uses it: sudo xfs_quota -xc 'report -ph' ${dir}`;
       }
     }
     return undefined;
@@ -444,11 +463,13 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   };
 
   const reconcile = async (): Promise<void> => {
+    await disk.keepReserve().catch((err) => log(`could not keep room on the pods' disk: ${errorText(err)}`));
     const problem = diskProblem();
     if (problem) log(problem);
     // Here and not when a pod starts, which must not wait for a download.
     await containers.pull(BROWSER_IMAGE).catch((err) => log(`could not get the public browser: ${errorText(err)}`));
     for (const userId of [...pods.keys()]) {
+      if (closing) return;
       try {
         await inTurn(userId, async () => {
           const rec = pods.get(userId);
@@ -522,7 +543,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         const now = new Date().toISOString();
         const rec: PodRecord = {
           ...input,
-          number: known?.number ?? newNumber(),
+          number: known?.number ?? numberFor(input.userId),
           stopped: false,
           browserToken: known?.browserToken ?? randomBytes(32).toString("hex"),
           createdAt: known?.createdAt ?? now,
@@ -558,7 +579,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   // Also for a pod that hangs, so nothing is asked of it first.
   changePod("/agent/pods/:userId/restart", async (rec) => {
-    if (!(await update(rec, async () => true))) await containers.restart(rec.containerName);
+    await containers.stop(rec.containerName);
+    await update(rec, async () => true);
     await waitHealthy(rec);
     awake.add(rec.userId);
   });
@@ -752,9 +774,12 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       return server;
     },
     async close() {
+      closing = true;
       clearInterval(reconcileTimer);
       if (server) await server.stop(true);
       server = null;
+      // One that is cut off in the middle can leave a container that runs and that nobody reaches. The next agent does what is left to do.
+      await Promise.allSettled(underWay);
     },
   };
 }
