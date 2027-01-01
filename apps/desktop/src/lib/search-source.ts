@@ -1,9 +1,9 @@
 /** Helm's things for the search panel, from the lists the hidden page keeps up to date anyway. */
 import {
-  projectThreadId, type AutomationSummary, type ClipRecord, type Matter, type Project, type StudioAppSummary, type Task, type Thread, type ThreadSearchHit,
+  chatPreview, projectThreadId, searchSnippet, withoutTaskKey,
+  type AutomationSummary, type ClipRecord, type Matter, type Project, type StudioAppSummary, type Task, type Thread, type ThreadSearchHit,
 } from "@helm/protocol";
 import type { useHelmStore } from "../store/useHelmStore";
-import { chatLabel, withoutTaskKey } from "./chat-list";
 import { activeProjects } from "./presentation";
 import type { HelmPlace } from "./places-url";
 import { placeKey, type SearchItem } from "./search-list";
@@ -51,8 +51,8 @@ export function helmItems({ threads, tasks, projects, matters }: Lists, { apps, 
     ...COMMANDS,
     ...threads.filter((thread) => !thread.handoff && thread.kind !== "system_internal" && !taken.has(thread.id)).map((thread): SearchItem => {
       const task = thread.taskId ? taskById.get(thread.taskId) : undefined, archived = thread.status === "archived";
-      const { title, key } = withoutTaskKey(chatLabel(thread, undefined, task).title, thread, task), number = task?.key ?? key;
-      return { key: `chat:${thread.id}`, group: "Chats", title, detail: [number, archived && "Archived"].filter(Boolean).join(" · ") || undefined, ...(task && { words: [task.title] }),
+      const preview = chatPreview({ thread, task }), number = task?.key ?? preview.taskKey;
+      return { key: `chat:${thread.id}`, group: "Chats", title: preview.shortTitle, detail: [number, archived && "Archived"].filter(Boolean).join(" · ") || undefined, ...(task && { words: [task.title] }),
         at: ms(thread.updatedAt), ...(archived && { lift: -6 }), target: { place: { place: "chat", id: thread.id } } };
     }),
     ...tasks.map((task) => taskItem(task, own.get(task.id))),
@@ -67,7 +67,8 @@ export function helmItems({ threads, tasks, projects, matters }: Lists, { apps, 
 
 const hitItem = (hit: ThreadSearchHit, typed: string, task?: Task): SearchItem => {
   const { title, key } = withoutTaskKey(hit.title, hit, task);
-  return { key: `chat:${hit.threadId}`, group: "Chats", title: title || "Untitled chat", detail: [task?.key ?? key, line(hit.snippet)].filter(Boolean).join(" · ") || undefined, ...(key && { words: [key] }), at: ms(hit.updatedAt), found: typed,
+  const snippet = hit.snippet ? searchSnippet(hit.snippet, typed.split(/\s+/).filter(Boolean), 120) : undefined;
+  return { key: `chat:${hit.threadId}`, group: "Chats", title: title || "Untitled chat", detail: [task?.key ?? key, snippet].filter(Boolean).join(" · ") || undefined, ...(key && { words: [key] }), at: ms(hit.updatedAt), found: typed,
     target: { place: { place: "chat", id: hit.threadId, ...(hit.messageId && { messageId: hit.messageId }) } } };
 };
 

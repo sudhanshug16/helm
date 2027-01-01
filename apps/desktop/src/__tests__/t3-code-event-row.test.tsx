@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
-import { isHandoffResult, isT3CodeEvent, parseHandoffResult, parseT3CodeEvent, T3CodeEventRow, ThreadMessages } from "../components/ThreadMessages";
+import { isHandoffEventMessage, isT3EventMessage, parseHandoffEvent, parseT3Event, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { EventRow, Transcript } from "../components/chat";
 import { useDeveloperMode } from "../lib/dev-mode";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
@@ -34,42 +34,46 @@ function renderThread(messages: ThreadMessage[]) {
   const patch = { messages: { [threadId]: messages } } as Partial<HelmState>;
   Object.assign(serverState, patch);
   useHelmStore.setState(patch);
-  return renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+  return renderToStaticMarkup(<Transcript threadId={threadId} />);
 }
 
 describe("T3 Code event row", () => {
   test("detects watcher notes and parses a crisp one-line status", () => {
-    expect(isT3CodeEvent(message(1))).toBe(true);
-    expect(isT3CodeEvent(message(1, { authorId: "other", authorName: "T3 Code" }))).toBe(true);
-    expect(isT3CodeEvent(message(1, { authorId: "watcher", authorName: "Watcher" }))).toBe(false);
-    expect(isT3CodeEvent(message(1, { authorType: "agent" }))).toBe(false);
+    expect(isT3EventMessage(message(1))).toBe(true);
+    expect(isT3EventMessage(message(1, { authorId: "other", authorName: "T3 Code" }))).toBe(true);
+    expect(isT3EventMessage(message(1, { authorId: "watcher", authorName: "Watcher" }))).toBe(false);
+    expect(isT3EventMessage(message(1, { authorType: "agent" }))).toBe(false);
 
-    expect(parseT3CodeEvent(CONTENT)).toEqual({ summary: "T3 Code completed", tone: "ok", url: "https://t3.test/t/42" });
-    expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **idle**.").summary).toBe("T3 Code completed");
-    expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **waiting_input**.")).toMatchObject({ summary: "T3 Code waiting for input", url: undefined });
-    expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **failed**.").summary).toBe("T3 Code failed");
-    expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **unknown**.").summary).toBe("T3 Code failed");
-    expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **cancelled**.").summary).toBe("T3 Code cancelled");
-    expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **still running**.").summary).toBe("T3 Code timed out");
+    expect(parseT3Event(CONTENT)).toMatchObject({ summary: "T3 Code completed", tone: "ok", url: "https://t3.test/t/42" });
+    expect(parseT3Event("T3 Code thread t3-thr (t3code) settled: **idle**.").summary).toBe("T3 Code completed");
+    const waiting = parseT3Event("T3 Code thread t3-thr (t3code) settled: **waiting_input**.");
+    expect(waiting.summary).toBe("T3 Code waiting for input");
+    expect(waiting.url).toBeUndefined();
+    expect(parseT3Event("T3 Code thread t3-thr (t3code) settled: **failed**.").summary).toBe("T3 Code failed");
+    expect(parseT3Event("T3 Code thread t3-thr (t3code) settled: **unknown**.").summary).toBe("T3 Code failed");
+    expect(parseT3Event("T3 Code thread t3-thr (t3code) settled: **cancelled**.").summary).toBe("T3 Code cancelled");
+    expect(parseT3Event("T3 Code thread t3-thr (t3code) settled: **still running**.").summary).toBe("T3 Code timed out");
   });
 
   test("a background chat's report gets the same collapsed row, titled by the chat", () => {
     const report = message(1, { authorId: "helm-handoff", authorName: "Background chat", content: 'Background chat "Read the \\"alert\\" code" (thr_01ABC) finished. The owner sees…\n\nRAW_REPORT_MARKER' });
-    expect(isHandoffResult(report)).toBe(true);
-    expect(isT3CodeEvent(report)).toBe(false);
-    expect(parseHandoffResult(report.content)).toEqual({ summary: 'Read the \\"alert\\" code finished', tone: "ok" });
-    expect(parseHandoffResult('Background chat "X" (thr_1) failed. …')).toEqual({ summary: "X failed", tone: "bad" });
+    expect(isHandoffEventMessage(report)).toBe(true);
+    expect(isT3EventMessage(report)).toBe(false);
+    expect(parseHandoffEvent(report.content)).toMatchObject({ summary: 'Read the \\"alert\\" code finished', tone: "ok" });
+    expect(parseHandoffEvent('Background chat "X" (thr_1) failed. …')).toMatchObject({ summary: "X failed", tone: "bad" });
     const html = renderThread([report]);
     expect(html).toContain('data-t3-code-event="collapsed"');
     expect(html).not.toContain("RAW_REPORT_MARKER");
   });
 
   test("is collapsed by default: status + thread link, no details, no avatar", () => {
+    const msg = message(1);
+    const ev = parseT3Event(msg.content);
     // Hidden when Developer Mode is off (handoff rows stay visible).
-    expect(renderToStaticMarkup(<T3CodeEventRow message={message(1)} />)).toBe("");
+    expect(renderToStaticMarkup(<EventRow id={msg.id} event={ev} createdAt={msg.createdAt} />)).toBe("");
 
     useDeveloperMode.getState().setDeveloperMode(true);
-    const html = renderToStaticMarkup(<T3CodeEventRow message={message(1)} />);
+    const html = renderToStaticMarkup(<EventRow id={msg.id} event={ev} createdAt={msg.createdAt} />);
     expect(html).toContain('data-t3-code-event="collapsed"');
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("T3 Code completed");
@@ -80,7 +84,8 @@ describe("T3 Code event row", () => {
 
   test("expanded shows the full Markdown details in a scroll-capped box with Copy", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
-    const html = renderToStaticMarkup(<T3CodeEventRow message={message(1)} defaultExpanded />);
+    const msg = message(1);
+    const html = renderToStaticMarkup(<EventRow id={msg.id} event={parseT3Event(msg.content)} createdAt={msg.createdAt} defaultExpanded />);
     expect(html).toContain('data-t3-code-event="expanded"');
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain("data-t3-code-details");

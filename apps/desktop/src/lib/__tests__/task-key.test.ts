@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
-import type { SecretRequest, Task, Thread } from "@helm/protocol";
+import { chatPreview, withoutTaskKey, type SecretRequest, type Task, type Thread } from "@helm/protocol";
 import { chatIcon } from "../../../ardia-plugin/src/icons";
 import { Model } from "../../../ardia-plugin/src/model";
 import { news } from "../attention";
 import { preferredChatIcon } from "../chat-icons";
-import { chatLabel, withoutTaskKey } from "../chat-list";
 import { searchSections } from "../search-list";
 import { helmItems, searchHelmd } from "../search-source";
 
@@ -30,7 +29,7 @@ const CASES: [what: string, thread: Thread, task: Task | undefined, name: string
 test("a tab has the chat's name without the key Helm put before it, the same asleep and loaded", () => {
   for (const [what, chat, own, name] of CASES) {
     const model = new Model(); model.load([chat] as never, [], [], own ? [own] as never : []);
-    expect([what, withoutTaskKey(chatLabel(chat, undefined, own).title, chat, own).title, model.title(chat as never)]).toEqual([what, name, name]);
+    expect([what, chatPreview({ thread: chat, task: own }).shortTitle, model.title(chat as never)]).toEqual([what, name, name]);
   }
 });
 

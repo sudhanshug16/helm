@@ -1,10 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { ChatPane, composerDraftKey } from "../components/ChatPane";
-import { extractTranscriptSelection, ThreadMessages } from "../components/ThreadMessages";
+import { helmAgentTemplate, messageParts, newId, nowIso, stripChatContext, type AgentId, type AgentRole, type MessageId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { ChatSurface, composerDraftKey, extractTranscriptSelection, Transcript } from "../components/chat";
 import { Composer, composerFormatShortcut } from "../components/ui";
-import { stripHelmContext } from "../lib/chat-list";
 import { resolveCitationRange } from "../lib/citation-highlight";
 import {
   addQuoteDraft,
@@ -13,7 +11,6 @@ import {
   formatQuotesForMessage,
   getQuoteDrafts,
   moveQuoteDrafts,
-  parseMessageCitations,
   QUOTE_STORAGE_PREFIX,
   removeQuoteDraft,
 } from "../lib/composer-quotes";
@@ -70,7 +67,7 @@ afterAll(() => dom.restore());
 
 const KEY = composerDraftKey(thread.id)!;
 const sent = () => calls.filter((c) => c.method === "threads.send").map((c) => c.params.content as string);
-const pane = (extra: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={thread.id} role={role}
+const pane = (extra: Partial<Parameters<typeof ChatSurface>[0]> = {}) => <ChatSurface threadId={thread.id} role={role}
   send={(content, opts) => sendChatMessage(useHelmStore.getState().call, thread.id, content, opts)} {...extra} />;
 const input = (root: ParentNode) => field(root, "Message Helm…") as HTMLTextAreaElement;
 const popover = () => document.body.querySelector<HTMLElement>("[data-quote-popover]");
@@ -210,7 +207,7 @@ describe("quoting selected chat text (T3 Code Cite UX)", () => {
   });
 
   test("knows who wrote the text, and leaves mixed selections unattributed", async () => {
-    const { container } = await dom.mount(<ThreadMessages threadId={thread.id} onQuote={() => {}} />);
+    const { container } = await dom.mount(<Transcript threadId={thread.id} onQuote={() => {}} />);
     const scroller = container.querySelector<HTMLElement>("[data-thread-transcript]")!;
     const extract = async (from: Node, start: number, to: Node, end: number) => {
       await select(from, start, to, end);
@@ -233,7 +230,7 @@ describe("quoting selected chat text (T3 Code Cite UX)", () => {
     await select(outside, 0, outside, 4);
     expect(popover()).toBeNull();
     await dom.cleanup();
-    for (const node of [<ThreadMessages threadId={thread.id} />, pane({ archived: true })]) {
+    for (const node of [<Transcript threadId={thread.id} />, pane({ archived: true })]) {
       const plain = await dom.mount(node);
       const target = text(plain.container, "msg_agent");
       await select(target, 0, target, 5);
@@ -288,10 +285,10 @@ describe("sent CitationResponseCard rendering, jump-pulse, and context stripping
     expect(scrolled).toBe(1);
     expect(agentEl.dataset.citationHighlighted).toBe("true");
 
-    // stripHelmContext cleanly removes raw JSON block (and falls back to comment when body is empty).
-    expect(stripHelmContext(sentContent)).toBe("Sounds like a plan");
+    // stripChatContext cleanly removes raw JSON block (and falls back to comment when body is empty).
+    expect(stripChatContext(sentContent)).toBe("Sounds like a plan");
     const commentOnly = formatQuotesForMessage([{ text: "staging", comment: "Use staging-us-east" }], "");
-    expect(stripHelmContext(commentOnly)).toBe("Use staging-us-east");
+    expect(stripChatContext(commentOnly)).toBe("Use staging-us-east");
   });
 });
 
@@ -322,13 +319,11 @@ describe("quotes in the composer", () => {
     await type(input(container), "Done, looks good");
     await press(input(container), "Enter");
     expect(sent()).toHaveLength(1);
-    expect(parseMessageCitations(sent()[0]!)).toEqual({
-      body: "Done, looks good",
-      citations: [
-        { id: "quote-1", text: "Check staging first", messageId: "msg_agent", author: "Helm" },
-        { id: "quote-2", text: "one\n\n\ntwo" },
-      ],
-    });
+    expect(messageParts({ id: "msg_s" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: sent()[0]!, attachments: [], toolCalls: [] })).toMatchObject([
+      { kind: "text", markdown: "Done, looks good" },
+      { kind: "citation", id: "quote-1", quote: "Check staging first", messageId: "msg_agent", author: "Helm" },
+      { kind: "citation", id: "quote-2", quote: "one\n\n\ntwo" },
+    ]);
     expect(cards(container)).toEqual([]);
     expect(input(container).value).toBe("");
   });
@@ -340,10 +335,9 @@ describe("quotes in the composer", () => {
     expect(button(container, "Send").disabled).toBe(false);
     await click(button(container, "Send"));
     expect(sent()).toHaveLength(1);
-    expect(parseMessageCitations(sent()[0]!)).toEqual({
-      body: "",
-      citations: [{ id: "quote-1", text: "this" }],
-    });
+    expect(messageParts({ id: "msg_s" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: sent()[0]!, attachments: [], toolCalls: [] })).toMatchObject([
+      { kind: "citation", id: "quote-1", quote: "this" },
+    ]);
   });
 
   test("stay when sending fails; ones added during a slow send stay too", async () => {
@@ -361,7 +355,10 @@ describe("quotes in the composer", () => {
     await act(async () => { addQuoteDraft(KEY, { text: "late" }); });
     await act(async () => finish());
     expect(sent()).toHaveLength(2);
-    expect(parseMessageCitations(sent()[0]!)).toEqual({ body: "hello", citations: [{ id: "quote-1", text: "keep me" }] });
+    expect(messageParts({ id: "msg_s" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: sent()[0]!, attachments: [], toolCalls: [] })).toMatchObject([
+      { kind: "text", markdown: "hello" },
+      { kind: "citation", id: "quote-1", quote: "keep me" },
+    ]);
     expect(sent()[1]).toBe(sent()[0]);
     expect(cards(container)).toEqual(["late"]);
   });
@@ -369,7 +366,7 @@ describe("quotes in the composer", () => {
   test("follow the text to the thread when a chat's first message fails", async () => {
     addQuoteDraft(composerDraftKey(undefined, "new")!, { text: "quoted" });
     let threadId: ThreadId | undefined;
-    const draft = () => <ChatPane threadId={threadId} composerKey="new" send={async () => {
+    const draft = () => <ChatSurface threadId={threadId} composerKey="new" send={async () => {
       threadId = thread.id;
       await view.rerender(draft());
       throw new Error("offline");

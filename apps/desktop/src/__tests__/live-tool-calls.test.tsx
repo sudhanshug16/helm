@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
-import { applyEvent, type HelmState, type StreamingMessage } from "../store/useHelmStore";
+import { groupMessageParts, liveParts, newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
+import { applyEvent, toLiveMessage, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import {
-  formatToolDuration, LiveToolFeed, selectStreamSignal, streamBlocks, ThreadMessages, ToolCallRow, toolCallUnsettled,
-} from "../components/ThreadMessages";
+  formatToolDuration, selectStreamSignal, ToolCallRow, ToolGroup, toolCallUnsettled, Transcript,
+} from "../components/chat";
 import { buildPointChatSnapshot } from "../lib/point-ask";
 import { storeHarness } from "./helpers/store";
 
@@ -69,8 +69,8 @@ describe("useHelmStore: live tool calls", () => {
       { kind: "text", text: " Found it. Opening." },
       { kind: "tool", toolCallId: "c3" },
     ]);
-    expect(streamBlocks(stream).map((block) => block.kind === "text" ? block.text : block.calls.map((c) => `${c.id}:${c.status}`).join(","))).toEqual([
-      "Let me check.", "c1:succeeded,c2:running", " Found it. Opening.", "c3:running",
+    expect(groupMessageParts(messageId, liveParts(toLiveMessage(messageId, stream)), { live: true }).map((block) => block.kind === "part" && block.part.kind === "text" ? block.part.markdown : block.kind === "tools" ? block.group.calls.map((c) => `${c.id}:${c.status}`).join(",") : "")).toEqual([
+      "Let me check.", "c1:succeeded,c2:running", "Found it. Opening.", "c3:running",
     ]);
   });
 
@@ -130,9 +130,9 @@ describe("useHelmStore: live tool calls", () => {
     expect(receive(state, { type: "message.created", message: salvaged }).messages[threadId]).toHaveLength(1);
 
     renderState({ roles: [orchestrator], threads: [mainThread], runs: [run("cancelled")], messageCursors: {}, streaming: {}, messages: state.messages });
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const html = renderToStaticMarkup(<Transcript threadId={threadId} />);
     expect(html).toContain('data-tool-calls-group="2"');
-    expect(html).toContain("2 tool calls · 1 failed");
+    expect(html).toContain("2 steps · 1 failed");
     expect(html).not.toContain("data-live-tool-feed");
   });
 
@@ -154,7 +154,7 @@ describe("useHelmStore: live tool calls", () => {
 describe("ThreadMessages: live tool feed while streaming", () => {
   const renderStream = (stream: StreamingMessage) => {
     renderState({ roles: [orchestrator], threads: [mainThread], runs: [run("running")], messageCursors: {}, messages: { [threadId]: [] }, streaming: { [messageId]: stream } });
-    return renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    return renderToStaticMarkup(<Transcript threadId={threadId} />);
   };
   const streamOf = (events: HelmStreamEvent[]) => events.reduce(receive, initial).streaming[messageId]!;
 
@@ -224,8 +224,8 @@ describe("ThreadMessages: live tool feed while streaming", () => {
     expect(failed).toContain("selector not found");
   });
 
-  test("LiveToolFeed, toolCallUnsettled and formatToolDuration", () => {
-    expect(renderToStaticMarkup(<LiveToolFeed calls={[]} />)).toBe("");
+  test("ToolGroup, toolCallUnsettled and formatToolDuration", () => {
+    expect(renderToStaticMarkup(<ToolGroup group={{ key: "empty", calls: [], steps: [], messageIds: [], anchorIds: [], summary: "", verbSummary: "", routine: true, live: true }} />)).toBe("");
     expect(toolCallUnsettled(call("a"))).toBe(true);
     expect(toolCallUnsettled(call("a", { status: "pending" }))).toBe(true);
     expect(toolCallUnsettled(call("a", { status: "blocked", error: "owner-only", finishedAt: nowIso() }))).toBe(false);

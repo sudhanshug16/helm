@@ -4,8 +4,8 @@
  * store's existing connection, and streams the reply back to the popover by watching the store
  * (messages, streaming deltas, runs) — no second SSE / WebSocket connection.
  */
-import { dictationShortcut, PendingId, type Attachment, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { dictationShortcut, liveParts, messageParts, PendingId, plainText, type Attachment, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { applyEvent, defaultRoleOf, errorText, toLiveMessage, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   getDesktopBridge,
   type DesktopPointAskRegistration,
@@ -15,7 +15,6 @@ import {
 import { getCachedDictationConfig, toggleDictation } from "./dictation-recorder";
 import {
   formatPointMessage,
-  parsePointContext,
   pointContextLabel,
   pointToolStatus,
   readPointAskConfig,
@@ -68,17 +67,17 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
 
 const ACTIVE_RUN = new Set(["queued", "running"]);
 
-/** Owner-visible text of a message: the question without its `<helm_point_context>` block. */
-function visibleText(message: ThreadMessage): string {
-  return message.authorType === "agent" ? message.content.trim() : parsePointContext(message.content).body.trim();
+/** Owner-visible text of a message (including inline UI fallbacks, without context XML blocks). */
+function visibleText(message: ThreadMessage, uis?: HelmState["chatUis"][string]): string {
+  return plainText(messageParts(message, { uis }), { mode: "copy" }).trim();
 }
 
 /**
- * The mini-chat state for one Point & Ask thread, from the store. `optimistic` are questions the
+ * The mini-chat state for one Point & Ask chat, from the store. `optimistic` are questions the
  * popover already shows that the pod has not echoed yet.
  */
 export function buildPointChatSnapshot(input: {
-  state: Pick<HelmState, "messages" | "streaming" | "runs">;
+  state: Pick<HelmState, "messages" | "streaming" | "runs"> & Partial<Pick<HelmState, "chatUis">>;
   sessionId: string;
   threadId?: string;
   agentName?: string;
@@ -88,18 +87,20 @@ export function buildPointChatSnapshot(input: {
 }): PointChatSnapshot {
   const { state, sessionId, threadId, agentName } = input;
   const base = { sessionId, ...(threadId && { threadId }), ...(agentName && { agentName }) };
+  const uis = threadId ? state.chatUis?.[threadId] : undefined;
   const thread = threadId ? [...(state.messages[threadId] ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
   const messages: PointChatMessage[] = [];
   for (const message of thread) {
     if (message.authorType === "system") continue;
-    const text = visibleText(message);
+    const text = visibleText(message, uis);
     if (!text) continue;
     messages.push({ id: message.id, role: message.authorType === "agent" ? "agent" : "owner", text });
   }
   for (const pending of input.optimistic ?? []) messages.push({ id: `pending_${messages.length}`, role: "owner", text: pending });
   const streams = threadId ? Object.entries(state.streaming).filter(([, item]) => item.threadId === threadId) : [];
   for (const [id, item] of streams) {
-    if (item.text.trim()) messages.push({ id, role: "agent", text: item.text, streaming: true });
+    const streamedText = plainText(liveParts(toLiveMessage(id as MessageId, item, uis), { uis }), { mode: "copy" }).trim();
+    if (streamedText) messages.push({ id, role: "agent", text: streamedText, streaming: true });
   }
 
   if (input.error) return { ...base, phase: "error", error: input.error, messages };
@@ -107,12 +108,12 @@ export function buildPointChatSnapshot(input: {
 
   const runs = threadId ? state.runs.filter((run) => run.threadId === threadId) : [];
   const latest = [...runs].sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? "")).at(-1);
-  // Live tool calls of the streaming reply first (newest wins), then any persisted running call.
+  // Live steps of the streaming reply first (newest wins), then any persisted running step.
   const liveTools = streams.flatMap(([, item]) => Object.values(item.toolCalls ?? {}));
   const runningTool = [...liveTools].reverse().find((call) => call.status === "running")
     ?? [...thread].reverse().flatMap((message) => message.toolCalls).find((call) => call.status === "running");
   const lastIsOwner = messages.at(-1)?.role === "owner";
-  if (latest?.status === "failed") return { ...base, phase: "error", error: latest.error ?? "The agent run failed.", messages };
+  if (latest?.status === "failed") return { ...base, phase: "error", error: latest.error ?? "The turn failed.", messages };
   if (latest && ACTIVE_RUN.has(latest.status)) {
     const status = runningTool ? pointToolStatus(runningTool.tool) : streams.some(([, item]) => item.text.trim()) ? undefined : "Thinking…";
     return { ...base, phase: "working", ...(status && { status }), messages };

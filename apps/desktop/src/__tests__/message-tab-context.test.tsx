@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { formatMessageWithTabContext, parseMessageTabContext } from "../lib/browser";
-import { MessageRow } from "../components/ThreadMessages";
+import { newId, nowIso, parseTabContextPrefix, PodBrowserTab, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { formatMessageWithTabContext } from "../lib/browser";
+import { MessageRow } from "../components/chat";
 import { storeHarness } from "./helpers/store";
 
 storeHarness();
@@ -15,25 +15,25 @@ const message = (content: string): ThreadMessage => ({
 });
 
 describe("message tab context", () => {
-  test("parseMessageTabContext round-trips formatMessageWithTabContext with an app name", () => {
+  test("parseTabContextPrefix round-trips formatMessageWithTabContext with an app name", () => {
     const slack = tab({ tabId: 7, title: "Slack | #ops — weekly", url: "https://app.slack.com/client/T1/C2", appId: "app_1" });
-    const parsed = parseMessageTabContext(formatMessageWithTabContext("Summarize this channel\n\nand list owners", slack, { name: "Slack" }));
-    expect(parsed).toEqual({
-      tabRef: { tabId: 7, label: "Slack", url: "https://app.slack.com/client/T1/C2", appName: "Slack" },
-      body: "Summarize this channel\n\nand list owners",
+    const parsed = parseTabContextPrefix(formatMessageWithTabContext("Summarize this channel\n\nand list owners", slack, { name: "Slack" }));
+    expect(parsed).toMatchObject({
+      part: { kind: "context", source: "tab", tabId: 7, label: "Slack", url: "https://app.slack.com/client/T1/C2", appName: "Slack" },
+      rest: "Summarize this channel\n\nand list owners",
     });
   });
 
-  test("parseMessageTabContext round-trips without an app name, labelling with the title", () => {
-    const parsed = parseMessageTabContext(formatMessageWithTabContext("Check it", tab({ tabId: 3, title: "Admin — Users", url: "https://admin.example.com/u" })));
-    expect(parsed).toEqual({ tabRef: { tabId: 3, label: "Admin — Users", url: "https://admin.example.com/u" }, body: "Check it" });
+  test("parseTabContextPrefix round-trips without an app name, labelling with the title", () => {
+    const parsed = parseTabContextPrefix(formatMessageWithTabContext("Check it", tab({ tabId: 3, title: "Admin — Users", url: "https://admin.example.com/u" })));
+    expect(parsed).toMatchObject({ part: { kind: "context", source: "tab", tabId: 3, label: "Admin — Users", url: "https://admin.example.com/u" }, rest: "Check it" });
   });
 
   test("plain messages (and look-alikes not at the start) are untouched", () => {
-    expect(parseMessageTabContext("hello")).toEqual({ body: "hello" });
+    expect(parseTabContextPrefix("hello")).toEqual({ rest: "hello" });
     const quoted = "See [Browser Tab #3: x — https://a.com/]\n\nbody";
-    expect(parseMessageTabContext(quoted)).toEqual({ body: quoted });
-    expect(parseMessageTabContext("[Browser Tab #3: x — https://a.com/] no blank line")).toEqual({ body: "[Browser Tab #3: x — https://a.com/] no blank line" });
+    expect(parseTabContextPrefix(quoted)).toEqual({ rest: quoted });
+    expect(parseTabContextPrefix("[Browser Tab #3: x — https://a.com/] no blank line")).toEqual({ rest: "[Browser Tab #3: x — https://a.com/] no blank line" });
   });
 
   test("MessageRow renders a tab pill and the clean body, never the raw bracketed prefix", () => {

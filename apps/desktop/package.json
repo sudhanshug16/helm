@@ -14,6 +14,7 @@
     "electron:dev": "bun scripts/electron-dev.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json && tsc --noEmit -p ardia-tests/tsconfig.json",
     "build:ardia-icons": "bun scripts/build-ardia-icons.ts",
+    "build:ardia-preview": "bun scripts/build-ardia-preview.ts",
     "prepare:sidecar": "bun scripts/prepare-sidecar.ts",
     "package": "electron-builder",
     "test": "bun test --isolate",

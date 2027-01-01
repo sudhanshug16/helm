@@ -49,13 +49,13 @@ export function ReadOnlyComposerBar(props: ReadOnlyComposerBarProps) {
   if (props.kind === "archived") {
     const busy = Boolean(props.busy) || action.busy;
     const forkLabel = props.forkLabel ?? "Fork to new chat";
-    return <div data-readonly-composer-bar="archived" role="region" aria-label="Archived thread"
+    return <div data-readonly-composer-bar="archived" role="region" aria-label="Archived chat"
       className={cx("flex min-w-0 flex-wrap items-center gap-3 rounded-2xl border border-line bg-surface px-3.5 py-3 shadow-card", props.className)}>
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-lg border border-line bg-field text-fg-3">
           <Archive size={14} />
         </span>
-        <span className="min-w-0 truncate text-sm text-fg-2">This thread is archived — read only</span>
+        <span className="min-w-0 truncate text-sm text-fg-2">This chat is archived — read only</span>
       </div>
       {/* DOM order keeps Fork adjacent to Unarchive for existing tests; row-reverse places the primary CTA on the right. */}
       <div className="ml-auto flex shrink-0 flex-row-reverse items-center gap-1.5">

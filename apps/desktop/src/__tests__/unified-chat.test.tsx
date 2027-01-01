@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type PodBrowserTab, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
-import { ChatPane } from "../components/ChatPane";
+import { ChatSurface } from "../components/chat";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { useHelmStore } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
@@ -67,19 +67,19 @@ describe("one chat UI across Helm", () => {
     expect(html).toContain("fade-top");
   });
 
-  test("ChatPane without a thread shows its empty state above the composer", () => {
+  test("ChatSurface without a thread shows its empty state above the composer", () => {
     seed();
-    const html = renderToStaticMarkup(<ChatPane role={role} emptyState={<p>EMPTY-STATE</p>} send={async () => {}} />);
+    const html = renderToStaticMarkup(<ChatSurface role={role} emptyState={<p>EMPTY-STATE</p>} send={async () => {}} />);
     expect(html).toContain("EMPTY-STATE");
     expect(html).not.toContain("data-transcript");
     expect(html).toContain("data-model-switcher");
   });
 
-  test("every chat surface renders through ChatPane", () => {
+  test("every chat surface renders through ChatSurface", () => {
     for (const file of ["views/AgentsView.tsx", "components/TaskDetailDrawer.tsx"]) {
       const view = src(file);
-      expect(view).toContain("<ChatPane");
-      expect(view).not.toContain("<ThreadMessages");
+      expect(view).toContain("<ChatSurface");
+      expect(view).not.toContain("<Transcript");
       expect(view).not.toMatch(/<Composer[\s/>]/);
     }
   });

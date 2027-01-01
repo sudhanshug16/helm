@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { installMockElectron, mockGlobalShortcuts } from "./mock-electron";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { AgentRun, ThreadMessage } from "@helm/protocol";
+import { messageParts, type AgentRun, type MessageId, type ThreadMessage } from "@helm/protocol";
 import {
-  formatPointMessage, friendlyRole, parsePointAskConfig, parsePointContext, pointIconKind, pointSummary, pointToolStatus,
+  formatPointMessage, friendlyRole, parsePointAskConfig, pointIconKind, pointSummary, pointToolStatus,
   POINT_ASK_DEFAULT_SHORTCUT, POINT_CONTEXT_MAX, type PointTarget,
 } from "../lib/point-context";
 import {
@@ -11,7 +11,7 @@ import {
   POINT_COMPOSE_CARD, POINT_COMPOSE_CARD_MAX_HEIGHT, POINT_POPOVER_GAP, POINT_POPOVER_PAD,
 } from "../lib/point-geometry";
 import { buildPointChatSnapshot, fileUrl, reservedHotkeys } from "../lib/point-ask";
-import { MessageRow } from "../components/ThreadMessages";
+import { MessageRow } from "../components/chat";
 import { POINT_MARKDOWN_JS, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
 
 installMockElectron();
@@ -131,18 +131,23 @@ describe("<helm_point_context>", () => {
     const content = formatPointMessage({ question: "hi", target: evil });
     expect(content.match(/<\/helm_point_context>/g)).toHaveLength(1);
     expect(content).not.toContain("<helm_view_context>");
-    const parsed = parsePointContext(content);
-    expect(parsed.body).toBe("hi");
-    const ctx = parsed.context!.join("\n");
+    const parts = messageParts({ id: "msg_p" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content, attachments: [], toolCalls: [] });
+    expect(parts[0]).toEqual({ kind: "text", markdown: "hi" });
+    const ctx = (parts[1] as Extract<(typeof parts)[number], { kind: "context" }>).detail;
     expect(ctx.length).toBeLessThan(POINT_CONTEXT_MAX + 600);
   });
 
   test("parse is the inverse of format and leaves plain messages alone", () => {
-    const parsed = parsePointContext(formatPointMessage({ question: "Refund this order", target: adminRow }));
-    expect(parsed.body).toBe("Refund this order");
-    expect(parsed.summary).toBe(`Admin · "Order #4821 · Refund requested"`);
-    expect(parsed.context?.[0]).toStartWith("Pointed at: ");
-    expect(parsePointContext("plain")).toEqual({ body: "plain" });
+    const parts = messageParts({
+      id: "msg_p" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner",
+      content: formatPointMessage({ question: "Refund this order", target: adminRow }), attachments: [], toolCalls: [],
+    });
+    expect(parts).toMatchObject([
+      { kind: "text", markdown: "Refund this order" },
+      { kind: "context", source: "point", label: `Admin · "Order #4821 · Refund requested"` },
+    ]);
+    expect((parts[1] as Extract<(typeof parts)[number], { kind: "context" }>).detail).toStartWith("Pointed at: ");
+    expect(messageParts({ id: "msg_p" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner", content: "plain", attachments: [], toolCalls: [] })).toEqual([{ kind: "text", markdown: "plain" }]);
     expect(friendlyRole("AXStaticText")).toBe("static text");
     expect(friendlyRole(undefined)).toBeUndefined();
   });

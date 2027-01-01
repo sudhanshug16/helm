@@ -1,4 +1,4 @@
-import type { Task, Thread } from "@helm/protocol";
+import { chatPreview, type Task, type Thread } from "@helm/protocol";
 import {
   Agreement01Icon, Airplane01Icon, AnchorIcon, ApiIcon, Apple01Icon, Atom02Icon,
   Baby01Icon, BankIcon, Basketball01Icon, BeachIcon, Bicycle01Icon, BirthdayCakeIcon,
@@ -28,7 +28,6 @@ import {
   YoutubeIcon,
 
 } from "@hugeicons/core-free-icons";
-import { chatLabel } from "./chat-list";
 
 // Named imports let Rollup discard the rest of the pack. Match whole words so "api" never matches "capital".
 const topics: [typeof Bug02Icon, string][] = [
@@ -250,7 +249,7 @@ export function createChatIconResolver() {
     for (const thread of threads) {
       if (thread.handoff || thread.kind === "system_internal") continue;
       const task = thread.taskId ? taskById.get(thread.taskId) : undefined;
-      const { title } = chatLabel(thread, undefined, task);
+      const { title } = chatPreview({ thread, task });
       const old = previous.get(thread.id);
       if (old && old.title === title) {
         choices.set(thread.id, old);

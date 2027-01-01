@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest,
+  Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitCommitHorizontal, GitPullRequest,
   Copy, Maximize2, MessageSquare, PanelRight, PanelTop, Pencil, Plus, Replace, Rocket, ShieldCheck, Unlink, X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -13,7 +13,7 @@ import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../li
 import type { TaskPanelPlacement } from "../lib/task-panel-layout";
 import { primaryT3Watch, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
 import { applyEvent, defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
-import { ChatPane } from "./ChatPane";
+import { ChatPreview, ChatSurface, ChatWelcome, useThreadRead } from "./chat";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ProjectSelect } from "./ProjectPicker";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
@@ -23,7 +23,6 @@ import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
 import { TaskStatusMenu } from "./TaskStatusMenu";
 import { ThreadLinksBar } from "./ThreadLinksBar";
-import { ChatWelcome, useThreadRead } from "./ThreadMessages";
 import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
@@ -376,9 +375,9 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const developerMode = useIsDeveloperMode();
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, editing, cancelEdit, crumbs } = editor;
-  const { sendTaskMessage, openThread, thread, role } = useHelmStore(useShallow((state) => ({
+  const { sendTaskMessage, openThread, thread, role, runs, secretRequests } = useHelmStore(useShallow((state) => ({
     sendTaskMessage: state.sendTaskMessage, openThread: state.openThread, role: defaultRoleOf(state),
-    thread: taskPrimaryThread(task, state.threads, id),
+    thread: taskPrimaryThread(task, state.threads, id), runs: state.runs, secretRequests: state.secretRequests,
   })));
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
   const [pane, setPane] = useState<"thread" | "activity">("thread");
@@ -465,7 +464,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
               </div>}
               <div className="flex items-center gap-3">
                 <Segmented label="Task pane" size="sm" value={pane} onChange={setPane} options={[
-                  { value: "thread", label: <><MessageSquare size={12} /> Thread</>, count: messageCount },
+                  { value: "thread", label: <><MessageSquare size={12} /> Chat</>, count: messageCount },
                   { value: "activity", label: <><Activity size={12} /> Activity</>, count: crumbs.length },
                 ]} />
                 <button type="button" data-task-description-toggle aria-expanded={showDescription} onClick={() => setShowDescription(!showDescription)}
@@ -479,16 +478,16 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
           {/* Helm's shared chat body: the transcript opens at the latest reply and follows new ones; Activity
               swaps in above the same composer so a reply can be typed from either pane. */}
           <div data-task-sheet-pane={pane} className="flex min-h-0 flex-1 flex-col">
-            <ChatPane threadId={threadId} taskId={id} role={role} running={running} archived={archived} docked
-              placeholder={archived ? "Thread archived" : "Reply to Helm…"}
+            <ChatSurface size="full" threadId={threadId} taskId={id} role={role} running={running} archived={archived} docked
+              placeholder={archived ? "Chat archived" : "Reply to Helm…"}
               transcriptKey={`${threadId ?? "none"}:${followNonce}`} composerKey={id}
               emptyState={<ChatWelcome compact slug={role?.slug} title="Brief Helm on this task">
-                Your first reply opens the task’s thread and wakes Helm.</ChatWelcome>}
+                Your first reply opens the task’s chat and wakes Helm.</ChatWelcome>}
               body={pane === "activity" ? <div className="min-h-0 flex-1 overflow-y-auto">
                 <div className="mx-auto max-w-[740px] px-4 py-6"><TaskActivity crumbs={crumbs} roles={roles} /></div>
               </div> : undefined}
               send={async (content, opts) => {
-                // Replies land in the thread: show it, pinned to the bottom, following the streaming answer.
+                // Replies land in the chat: show it, pinned to the bottom, following the streaming answer.
                 setPane("thread");
                 setFollowNonce((value) => value + 1);
                 await sendTaskMessage(task, content, opts);
@@ -513,14 +512,17 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
 
           {sideChats.length > 0 && <section className="flex flex-col">
             <h2 className="section-title mb-2">Side chats</h2>
-            {[...sideChats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((chat) => <button key={chat.id} type="button" onClick={() => openThread(chat.id)}
-              className="group flex items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover">
-              {chat.parentThreadId ? <GitBranch size={13} className="shrink-0 text-fg-3" /> : <MessageSquare size={13} className="shrink-0 text-fg-3" />}
-              <span className="min-w-0 flex-1"><span className="block truncate text-sm text-fg">{chat.title || "Untitled side chat"}</span>
-                <span className="block text-2xs text-fg-3 tnum">{roles.find((role) => role.id === chat.roleId)?.name ?? "Agent"} · {age(chat.updatedAt)}{chat.status === "archived" ? " · archived" : ""}</span></span>
-              {chat.unreadCount > 0 && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread" />}
-              <ArrowUpRight size={12} className="shrink-0 text-fg-3 opacity-0 group-hover:opacity-100" />
-            </button>)}
+            {[...sideChats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((chat) => (
+              <ChatPreview
+                key={chat.id}
+                thread={chat}
+                runs={runs}
+                secretRequests={secretRequests}
+                subtitle={[roles.find((r) => r.id === chat.roleId)?.name ?? "Helm", age(chat.updatedAt), chat.status === "archived" && "archived"].filter(Boolean).join(" · ")}
+                compact
+                onOpen={() => openThread(chat.id)}
+              />
+            ))}
           </section>}
 
           {(threadId ?? sideChats[0]?.id) && <section data-task-links-section className="flex flex-col">

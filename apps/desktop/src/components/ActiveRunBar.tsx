@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { callsInTheWay, isTerminalRunStatus, runningCallsText, runningCommands, toolCallName, toolCallText, WAITS_WORDS, whoWaits, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
+import { callsInTheWay, isTerminalRunStatus, runningCallsText, runningCommands, runStatusLabel, toolCallName, toolCallText, WAITS_WORDS, whoWaits, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
 import { runPause } from "../lib/run-place";
-import { dateTime, runDuration, shortTime, textLabel } from "../lib/presentation";
+import { dateTime, runDuration, shortTime } from "../lib/presentation";
 import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
@@ -139,7 +139,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
       {goOn.busy && <Spinner size={10} />} Go on here</button>}
   </> : <>
     <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
-    {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
+    {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{runStatusLabel(run)}</span>}
     <RunNow doing={doing} />
     {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
       className="hidden max-w-[140px] shrink-0 truncate text-2xs text-fg-3 @min-[460px]:inline">{machine.label}</span>}
@@ -160,7 +160,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
       {run && <div role="status" aria-live="polite" data-run-bar={run.status}
         className="@container flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-info-soft/45 pr-2 pl-3.5 animate-fade-in">
         {summary}
-        <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
+        <button type="button" disabled={stop.busy} title="Stop" aria-label="Stop"
           className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
           onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
       </div>}
@@ -183,7 +183,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
     {run && <div role="status" aria-live="polite" data-run-bar={run.status}
       className="@container flex h-9 min-w-0 items-center gap-2.5 mx-2 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
       {summary}
-      <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
+      <button type="button" disabled={stop.busy} title="Stop" aria-label="Stop"
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
         onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
     </div>}

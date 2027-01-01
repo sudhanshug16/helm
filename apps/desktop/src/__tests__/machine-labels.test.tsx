@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { NOBODY, nowIso, type AgentRun, type MessageId, type PodId, type PodNode, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
-import { FailedRunBanner, ThreadMessages } from "../components/ThreadMessages";
+import { FailedRunBanner, Transcript } from "../components/chat";
 import { podMachineLabel } from "../lib/pod-config";
 import { storeHarness } from "./helpers/store";
 
@@ -115,7 +115,7 @@ describe("Machine labels across chat UI", () => {
       messageCursors: {},
     });
 
-    const html = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const html = renderToStaticMarkup(<Transcript threadId={threadId} />);
     // Every message renders its label inside the MessageActions timestamp/copy line.
     expect(html.match(/data-message-machine="/g)).toHaveLength(4);
     expect(html).toContain('data-message-machine="local"');

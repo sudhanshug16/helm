@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ThreadMessage, UserActivityInput, UserViewContext } from "@helm/protocol";
+import { messageParts, type ThreadMessage, type UserActivityInput, type UserViewContext } from "@helm/protocol";
 import { ActivityTracker, deriveActivityView, type ActivitySnapshot, type ActivityView } from "../lib/activity-tracker";
-import { parseTalkToAgentContext } from "../lib/talk-context";
-import { MessageRow } from "../components/ThreadMessages";
+import { MessageRow } from "../components/chat";
 
 /* --------------------------------- fixtures -------------------------------- */
 
@@ -229,7 +228,7 @@ describe("ActivityTracker", () => {
 
 /* ----------------------- old Talk to Agent messages ----------------------- */
 
-describe("parseTalkToAgentContext", () => {
+describe("view context parsing via messageParts", () => {
   test("an old message renders a compact chip instead of a wall of text", () => {
     const content = [
       "Refund this order",
@@ -241,16 +240,17 @@ describe("parseTalkToAgentContext", () => {
       "(Captured when I started talking. Fuller history: helm_user_activity.)",
       "</helm_view_context>",
     ].join("\n");
-    const parsed = parseTalkToAgentContext(content);
-    expect(parsed.body).toBe("Refund this order");
-    expect(parsed.summary).toBe('Admin — "Order #4821"');
-    expect(parsed.context?.[0]).toStartWith("Viewing in Helm:");
-    expect(parseTalkToAgentContext("plain message")).toEqual({ body: "plain message" });
-
     const message = {
       id: "msg_1", threadId: "thr_main", authorType: "owner", authorId: "owner", authorName: "Owner", content,
       attachments: [], toolCalls: [], createdAt: new Date(T0).toISOString(),
     } as unknown as ThreadMessage;
+    const parts = messageParts(message);
+    expect(parts).toMatchObject([
+      { kind: "text", markdown: "Refund this order" },
+      { kind: "context", source: "view", label: 'Admin — "Order #4821"' },
+    ]);
+    expect(messageParts({ ...message, content: "plain message" })).toEqual([{ kind: "text", markdown: "plain message" }]);
+
     const html = renderToStaticMarkup(<MessageRow message={message} focused={false} />);
     expect(html).toContain("Refund this order");
     expect(html).toContain("data-view-context");

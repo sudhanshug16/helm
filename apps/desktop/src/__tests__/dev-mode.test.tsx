@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type T3CodeWatch, type Task, type Thread, type ThreadId,
 } from "@helm/protocol";
-import { ChatPane } from "../components/ChatPane";
+import { ChatSurface } from "../components/chat";
 import { T3RunBar, T3StatusPill, T3ThreadList } from "../components/T3Status";
 import { PRPills } from "../components/TaskGlyphs";
 import {
@@ -195,7 +195,7 @@ describe("Developer Mode UI gating", () => {
     } as Thread;
     renderState({ roles: [role], defaultRoleId: role.id, threads: [thread], runs: [], secretRequests: [], t3Watches: [sampleWatch] });
 
-    const paneOff = renderToStaticMarkup(<ChatPane threadId={thread.id} role={role} send={async () => {}} />);
+    const paneOff = renderToStaticMarkup(<ChatSurface threadId={thread.id} role={role} send={async () => {}} />);
     expect(paneOff).not.toContain("data-active-run-stack");
     expect(paneOff).not.toContain("data-t3-run-bar");
 
@@ -209,7 +209,7 @@ describe("Developer Mode UI gating", () => {
     expect(renderToStaticMarkup(<T3RunBar watch={sampleWatch} />)).toContain('data-t3-run-bar="running"');
     expect(renderToStaticMarkup(<T3ThreadList watches={[sampleWatch]} />)).toContain("Wire dev mode");
 
-    const paneOn = renderToStaticMarkup(<ChatPane threadId={thread.id} role={role} send={async () => {}} />);
+    const paneOn = renderToStaticMarkup(<ChatSurface threadId={thread.id} role={role} send={async () => {}} />);
     expect(paneOn).toContain('data-active-run-stack="docked"');
     expect(paneOn).toContain('data-t3-run-bar="running"');
   });

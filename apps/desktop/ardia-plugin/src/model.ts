@@ -1,4 +1,5 @@
 // What Helm knows and which chats belong in the sidebar. No Ardia imports, so it runs under plain tests.
+import { chatPreview, isListedChat, waitingChatIds } from "./chat-preview";
 
 export type Thread = {
   id: string; title: string; kind: string; status: string; unreadCount: number; updatedAt: string; createdAt: string;
@@ -46,42 +47,28 @@ export class Model {
   }
 
   listed(thread: Thread): boolean {
-    return thread.status === "active" && !thread.handoff && thread.kind !== "system_internal";
+    return isListedChat(thread as any);
   }
 
-  /** The name of a chat's tab: `label` without the task key Helm put before it. Helm's `withoutTaskKey`. */
+  /** The name of a chat's tab: `label` without the task key Helm put before it (from `@helm/protocol`'s `chatPreview`). */
   title(thread: Thread): string {
-    const label = this.label(thread), [, lead = "", key, rest = ""] = /^((?:Branch · )*)(T-[1-9]\d*): (.+)$/s.exec(label) ?? [];
-    if (!key || !thread.taskId) return label;
-    const task = this.tasks.get(thread.taskId), branch = !!lead || rest.endsWith(" (branch)");
-    return !task || (key === task.key && (rest === task.title || branch)) ? lead + rest : label;
+    const task = thread.taskId ? this.tasks.get(thread.taskId) : undefined;
+    return chatPreview({ thread: thread as any, task: task as any }).shortTitle;
   }
 
-  /** Helm's `chatLabel` (apps/desktop/src/lib/chat-list.ts). The chat's icon goes by it too. */
+  /** Canonical chat title from `@helm/protocol`'s `chatPreview`. The chat's icon goes by it too. */
   label(thread: Thread): string {
     const task = thread.taskId ? this.tasks.get(thread.taskId) : undefined;
-    const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
-    const generic = !!source || !thread.title || thread.title === "Main";
-    if (task?.title && (thread.kind === "task_thread" || task.threadId === thread.id || generic || thread.title === "New chat")) {
-      return `${task.key}: ${task.title}`;
-    }
-    return (generic && thread.firstQuestion) || source || thread.title || "Untitled chat";
+    return chatPreview({ thread: thread as any, task: task as any }).title;
   }
 
-  /** The chats that wait for the person: Helm's `questions` (apps/desktop/src/lib/attention.ts), so menu, number and marks agree. */
+  /** The chats that wait for the person: canonical `waitingChatIds` from `@helm/protocol`. */
   waitingChats(): Set<string> {
-    const asks = [...this.asks.values()], here = new Set(asks.map((ask) => ask.runId)), chats = new Set<string>();
-    for (const { threadId, taskId } of [...asks, ...[...this.runs.values()].filter((run) => run.status === "waiting_input" && !here.has(run.id) && !(run.startedAt && Date.now() - Date.parse(run.startedAt) > 86_400_000))]) {
-      let chat = threadId ? this.threads.get(threadId) : undefined;
-      // A tab can show the work a chat handed out. It has a mark too.
-      for (let up = 0; chat?.handoff && chat.parentThreadId && up < 10; up++) { chats.add(chat.id); chat = this.threads.get(chat.parentThreadId); }
-      if ((!chat || !this.listed(chat)) && taskId) {
-        const own = (thread: Thread) => thread.kind === "task_thread" ? 0 : 1;
-        chat = [...this.threads.values()].filter((thread) => thread.taskId === taskId && this.listed(thread)).sort((a, b) => own(a) - own(b) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0];
-      }
-      if (chat && this.listed(chat)) chats.add(chat.id);
-    }
-    return chats;
+    return waitingChatIds({
+      threads: [...this.threads.values()] as any,
+      runs: [...this.runs.values()] as any,
+      secretRequests: [...this.asks.values()] as any,
+    }) as Set<string>;
   }
   waiting(thread: Thread): boolean { return this.waitingChats().has(thread.id); }
 

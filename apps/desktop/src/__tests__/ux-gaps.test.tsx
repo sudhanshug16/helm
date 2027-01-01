@@ -12,7 +12,7 @@ import { applyEvent, failedRunNotice, MESSAGE_PAGE, useHelmStore, type HelmState
 import { latestRun, recentRuns, runDuration, taskSearch } from "../lib/presentation";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { Markdown, safeImageSource } from "../components/ui";
-import { selectStreamSignal, selectThreadView } from "../components/ThreadMessages";
+import { selectStreamSignal, selectThreadView } from "../components/chat";
 import { selectLiveRun } from "../components/ActiveRunBar";
 import { AgentForm, effortLabel } from "../components/AgentForm";
 import { buildConnectorConfig, sanitizeSecretSlug } from "../components/ConnectorForm";
@@ -42,7 +42,7 @@ describe("failed agent runs", () => {
     const failed = run({ status: "failed", error: "Provider returned 529: overloaded", finishedAt: "2026-12-08T10:01:00.000Z" });
     let state = receive(useHelmStore.getInitialState(), { type: "run.started", run: { ...failed, status: "running", error: undefined, finishedAt: undefined } });
     state = receive(state, { type: "run.finished", run: failed });
-    expect(state.notices.map((item) => item.text)).toEqual(["Agent run failed: Provider returned 529: overloaded"]);
+    expect(state.notices.map((item) => item.text)).toEqual(["Turn failed: Provider returned 529: overloaded"]);
     expect(state.runs.find((item) => item.id === failed.id)).toMatchObject({ status: "failed", error: failed.error });
 
     // A replayed frame (e.g. after reconnect) does not toast again.
@@ -57,15 +57,15 @@ describe("failed agent runs", () => {
     globalThis.window = { ...before, location: { search: "?popout=section:agents&bare=1", hash: "" } } as unknown as typeof globalThis.window;
     try {
       expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no" }) }).notices).toEqual([]);
-      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices.map((item) => item.text)).toEqual(["Agent run failed: no"]);
+      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices.map((item) => item.text)).toEqual(["Turn failed: no"]);
     } finally { globalThis.window = before; }
   });
 
   test("completed runs stay quiet and long errors are trimmed in the toast", () => {
     const state = receive(useHelmStore.getInitialState(), { type: "run.finished", run: run({ status: "completed" }) });
     expect(state.notices ?? []).toEqual([]);
-    expect(failedRunNotice({ error: "x".repeat(400) })).toHaveLength("Agent run failed: ".length + 201);
-    expect(failedRunNotice({})).toBe("Agent run failed: unknown error");
+    expect(failedRunNotice({ error: "x".repeat(400) })).toHaveLength("Turn failed: ".length + 201);
+    expect(failedRunNotice({})).toBe("Turn failed: unknown error");
   });
 
   test("the thread view surfaces only a failed latest run", () => {
@@ -278,7 +278,7 @@ describe("selector stability (useShallow regressions)", () => {
 
   test("high-traffic views never subscribe to the whole store", () => {
     const files = [
-      "components/ThreadMessages.tsx", "components/TaskDetailDrawer.tsx", "components/ActiveRunBar.tsx",
+      "components/chat/Transcript.tsx", "components/TaskDetailDrawer.tsx", "components/ActiveRunBar.tsx",
       "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/QuietTimeSettings.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx",
       "views/HabitsSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx", "components/T3CodeIntegrationPanel.tsx",
       "views/BoardView.tsx", "components/PopoutShell.tsx", "components/WaitingPill.tsx",

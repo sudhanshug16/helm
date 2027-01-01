@@ -1203,6 +1203,7 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
     | { kind: "settled_t3"; watch: T3CodeWatch; createdAt: string; order: number };
 
   const raw: RawItem[] = [];
+  let toolGroupBroken = false;
   const podsOfRun = new Map<string, PodId[]>();
   const mentionedHandoffs = new Set<string>();
   const t3EventContents: string[] = [];
@@ -1210,7 +1211,8 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
   const pushLeadingTools = (key: string, calls: ToolCall[], msg: ThreadMessage, anchorId?: MessageId) => {
     if (!calls.length) return;
     const msgIds = calls.map(() => msg.id);
-    const prev = raw.at(-1);
+    const prev = toolGroupBroken ? undefined : raw.at(-1);
+    toolGroupBroken = false;
     if (prev?.kind === "tools") {
       prev.calls.push(...calls);
       prev.messageIds.push(...msgIds);
@@ -1235,6 +1237,7 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
       const to = msg.podId;
       if (from && from !== to) {
         raw.push({ kind: "moved", key: `moved:${msg.id}`, from, to, back: pods.includes(to), createdAt: msg.createdAt, order: raw.length });
+        toolGroupBroken = false;
       }
       if (from !== to) podsOfRun.set(msg.runId, [...pods, to]);
     }
@@ -1247,12 +1250,17 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
       if (ev.source === "handoff" && ev.threadId) mentionedHandoffs.add(ev.threadId);
       if (ev.source === "t3") {
         t3EventContents.push(msg.content);
-        if (!developerMode) continue;
+        if (!developerMode) {
+          toolGroupBroken = true;
+          continue;
+        }
       }
       if (hideRoutineTools && (ev.source === "t3" || ev.source === "handoff") && (ev.tone === "ok" || ev.tone === "quiet")) {
+        toolGroupBroken = true;
         continue;
       }
       raw.push({ kind: "event", messageId: msg.id, event: ev, createdAt: msg.createdAt, order: raw.length });
+      toolGroupBroken = false;
       continue;
     }
 

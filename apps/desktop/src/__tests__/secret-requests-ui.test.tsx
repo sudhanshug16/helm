@@ -311,7 +311,7 @@ describe("waiting-on-you visibility", () => {
     renderState({ roles: [builder, otherRole], threads: [main, side], chatHistoryOpen: true, secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
     const html = renderToStaticMarkup(<AgentsView />);
     expect(html).toContain("border-warn/50");
-    expect(html).toMatch(/Main thread.*?>Secret</);
+    expect(html).toMatch(/Main chat.*?>Secret</);
     expect(html).toContain("Deploy notes");
     expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);

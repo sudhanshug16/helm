@@ -2,8 +2,8 @@ import { backgroundOrigin } from "../lib/background-page";
 import { isBrowserTab, openPlaceTab, tabIsNewChat, tabThread } from "../lib/browser-tab-flag";
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
-  type ClientUpdateRegistration, type ConnectorConfig, type HelmStreamEvent, type LiveMessage,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, normalizeMessageOrder, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
+  type ChatUi, type ClientUpdateRegistration, type ConnectorConfig, type HelmStreamEvent, type LiveMessage, type MessageOrder, type MessageOrderEntry,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type RunComputer, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadLink, type ThreadLinkAttachInput, type ThreadLinkId, type ThreadLinkUpdateInput, type ThreadMessage, type MessageDelivery, type MessageId, type TriggerView, type UserHabit,
@@ -123,7 +123,7 @@ const emptySnapshot = (): Snapshot => ({
 });
 
 const clearedView = () => ({
-  taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {}, replyNotified: {},
+  taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, chatUis: {}, streaming: {}, replyNotified: {},
   messageCursors: {}, runCursors: {}, toolDetails: {}, history: { shipped: undefined, archived: undefined }, counts: {},
   movedRuns: {}, checkingRuns: [],
 });
@@ -169,11 +169,61 @@ export interface StreamingMessage {
   segments: StreamSegment[];
   /** Latest live state of every tool call in `segments`. */
   toolCalls: Record<string, ToolCall>;
+  /** Canonical interleaved order matching `ThreadMessage.order`. */
+  order?: MessageOrder;
+  /** Inline UIs attached to this live reply (also cached in `chatUis[threadId]`). */
+  uis?: ChatUi[];
   /** The connection dropped: text is missing here unless the pod sends `message.live` (pods before it do not). */
   cut?: boolean;
 }
 
 const emptyStream = (threadId: ThreadId, runId: AgentRun["id"]): StreamingMessage => ({ threadId, runId, text: "", segments: [], toolCalls: {} });
+
+/** Convert a store `StreamingMessage` into the canonical protocol `LiveMessage` consumed by `liveParts` and `timeline`. */
+export function toLiveMessage(
+  messageId: MessageId,
+  stream: Pick<StreamingMessage, "threadId" | "runId" | "text"> & Partial<Pick<StreamingMessage, "segments" | "toolCalls" | "order" | "uis">>,
+  threadUis?: readonly ChatUi[],
+): LiveMessage {
+  const segments = stream.segments ?? (stream.text ? [{ kind: "text" as const, text: stream.text }] : []);
+  const text = stream.text || segments.filter((seg): seg is Extract<StreamSegment, { kind: "text" }> => seg.kind === "text").map((seg) => seg.text).join("");
+  const callMap = stream.toolCalls ?? {};
+  const tools: { at: number; call: ToolCall }[] = [];
+  let pos = 0;
+  const seen = new Set<string>();
+  for (const seg of segments) {
+    if (seg.kind === "text") {
+      pos += seg.text.length;
+    } else {
+      const call = callMap[seg.toolCallId];
+      if (call && !seen.has(call.id)) {
+        seen.add(call.id);
+        tools.push({ at: pos, call });
+      }
+    }
+  }
+  for (const call of Object.values(callMap)) {
+    if (!seen.has(call.id)) {
+      seen.add(call.id);
+      tools.push({ at: pos, call });
+    }
+  }
+  const order = stream.order?.length
+    ? stream.order
+    : normalizeMessageOrder(
+        segments.flatMap((seg): MessageOrderEntry[] => seg.kind === "text" ? (seg.text.length ? [{ text: seg.text.length }] : []) : [{ tool: seg.toolCallId }]),
+      );
+  const uis = stream.uis?.length ? stream.uis : threadUis?.length ? [...threadUis] : undefined;
+  return {
+    threadId: stream.threadId,
+    runId: stream.runId,
+    messageId,
+    text,
+    tools,
+    ...(order.length > 0 && { order }),
+    ...(uis && { uis }),
+  };
+}
 
 /** Append a text delta: extends the last text segment, or opens a new one after a tool call. */
 export function appendStreamText(stream: StreamingMessage, delta: string): StreamingMessage {
@@ -197,7 +247,7 @@ export function upsertStreamTool(stream: StreamingMessage, call: ToolCall): Stre
 }
 
 /** A reply as the pod has it, with its text and tool calls back in order. */
-function liveStream(state: HelmState, { threadId, runId, messageId, text, tools }: LiveMessage): StreamingMessage {
+function liveStream(state: HelmState, { threadId, runId, messageId, text, tools, order, uis }: LiveMessage): StreamingMessage {
   const stored = state.messages[threadId];
   const known = state.streaming[messageId]?.toolCalls;
   let stream = emptyStream(threadId, runId);
@@ -215,7 +265,11 @@ function liveStream(state: HelmState, { threadId, runId, messageId, text, tools 
     stream = upsertStreamTool(stream, full ? had : call.omitted?.includes("input") ? { ...call, input: undefined } : call);
   }
   showText(text.length);
-  return stream;
+  return {
+    ...stream,
+    ...(order?.length && !stored?.some((item) => item.id === messageId) && { order }),
+    ...(uis?.length && { uis }),
+  };
 }
 
 /** Drop live tool calls a persisted message now carries; drops an entry left with nothing to show. */
@@ -344,6 +398,8 @@ interface HelmStore extends Snapshot {
   replyNotified: Record<string, MessageId>;
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
+  /** Immutable inline UI snapshots per thread (`chats.uis` + `message.ui` + `message.live`). */
+  chatUis: Record<string, ChatUi[]>;
   /**
    * `nextCursor` for each thread's next older page. A key that is present with
    * `undefined` means the full history is loaded; a missing key means not loaded yet.
@@ -804,8 +860,10 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         messages: withCachedMessages(state.messages, threadId, upsert(state.messages[threadId] ?? [], event.message), state.threadId),
       };
     }
-    case "message.ui":
-      return {};
+    case "message.ui": {
+      const { ui } = event;
+      return { chatUis: { ...state.chatUis, [ui.threadId]: upsert(state.chatUis[ui.threadId] ?? [], ui) } };
+    }
     case "message.delta": {
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
       const { cut, ...current } = state.streaming[event.messageId] ?? emptyStream(event.threadId, event.runId);
@@ -813,7 +871,15 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     }
     case "message.live": {
       const streaming = event.messages.map((item) => [item.messageId, liveStream(state, item)] as const).filter(([, item]) => item.segments.length);
-      return streaming.length || Object.keys(state.streaming).length ? { streaming: Object.fromEntries(streaming) } : {};
+      let chatUis: Record<string, ChatUi[]> | undefined;
+      for (const item of event.messages) {
+        if (!item.uis?.length) continue;
+        chatUis ??= { ...state.chatUis };
+        chatUis[item.threadId] = item.uis.reduce(upsert, chatUis[item.threadId] ?? []);
+      }
+      return streaming.length || Object.keys(state.streaming).length || chatUis
+        ? { ...(streaming.length || Object.keys(state.streaming).length ? { streaming: Object.fromEntries(streaming) } : {}), ...(chatUis && { chatUis }) }
+        : {};
     }
     case "message.tool_call": {
       // A direct-API run posts an iteration's text before its tools run, so tool frames may follow that
@@ -1037,7 +1103,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     ...emptySnapshot(),
     podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, replyNotified: {}, movedRuns: {}, checkingRuns: [], history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    breadcrumbs: {}, messages: {}, chatUis: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, replyNotified: {}, movedRuns: {}, checkingRuns: [], history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatDraft: popoutTarget?.section === "agents" && tabIsNewChat(),
     openChatTabs: readOpenChatTabs(),
     overlayModalCount: 0,
@@ -1559,10 +1625,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     loadMessages: async (threadId) => {
       const session = get().session;
-      const { items, nextCursor } = await get().call("threads.messages", { threadId, ...messagePage(get().origin) });
+      const [{ items, nextCursor }, uisRes] = await Promise.all([
+        get().call("threads.messages", { threadId, ...messagePage(get().origin) }),
+        get().callSystem("chats.uis", { threadId, includePayloads: true }).catch(() => undefined),
+      ]);
       if (session !== get().session) return;
       set((state) => ({
         messages: withCachedMessages(state.messages, threadId, (state.messages[threadId] ?? []).reduce(upsert, items), state.threadId),
+        ...(uisRes?.items.length && { chatUis: { ...state.chatUis, [threadId]: uisRes.items.reduce(upsert, state.chatUis[threadId] ?? []) } }),
         // Only the first load sets the cursor: a refresh of the newest page must not rewind paging already done.
         ...(!Object.hasOwn(state.messageCursors, threadId) && { messageCursors: { ...state.messageCursors, [threadId]: nextCursor } }),
       }));
@@ -1620,7 +1690,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     retryThread: async (threadId) => {
       const timezone = localTimezone();
       const { runId } = await get().callSystem("run.dispatch", { threadId, ...(timezone && { timezone }) });
-      get().notify("Retrying the agent run…");
+      get().notify("Retrying…");
       void get().call("runs.list", { threadId, limit: 5 }).then(({ items }) => {
         const run = items.find((item) => item.id === runId);
         if (run) set((state) => ({ runs: upsert(state.runs, run) }));
@@ -1736,7 +1806,7 @@ export function defaultRoleOf(state: Pick<Snapshot, "roles" | "defaultRoleId">):
 
 export function failedRunNotice(run: Pick<AgentRun, "error">) {
   const detail = run.error?.trim();
-  return `Agent run failed: ${detail ? (detail.length > 200 ? `${detail.slice(0, 200)}…` : detail) : "unknown error"}`;
+  return `Turn failed: ${detail ? (detail.length > 200 ? `${detail.slice(0, 200)}…` : detail) : "unknown error"}`;
 }
 
 export function errorText(error: unknown) {

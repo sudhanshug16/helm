@@ -241,29 +241,6 @@ export function formatPointMessage({ question, target, screenshot }: FormatPoint
   return `${text}\n\n${POINT_CONTEXT_OPEN}\n${block}\n${POINT_CONTEXT_CLOSE}`;
 }
 
-export interface ParsedPointContext {
-  body: string;
-  /** Lines inside the block (undefined when the message has none). */
-  context?: string[];
-  /** One-line summary for the chip: `Slack · "Launch review"`. */
-  summary?: string;
-  /** The block describes the whole screen the owner was on, not something they picked. */
-  viewing?: true;
-}
-
-const BLOCK = /\n*<helm_point_context>\n([\s\S]*?)\n<\/helm_point_context>\s*$/;
-
-/** Inverse of {@link formatPointMessage}: split the trailing point block from the question. */
-export function parsePointContext(content: string): ParsedPointContext {
-  const match = BLOCK.exec(content);
-  if (!match) return { body: content };
-  const context = match[1]!.split("\n").map((line) => line.trimEnd()).filter(Boolean);
-  const head = context.find((line) => line.startsWith(POINTED_AT) || line.startsWith(VIEWING));
-  const viewing = head?.startsWith(VIEWING);
-  const summary = head?.slice((viewing ? VIEWING : POINTED_AT).length).trim();
-  return { body: content.slice(0, match.index).trimEnd(), context, summary: summary || undefined, ...(viewing && { viewing }) };
-}
-
 /* ------------------------- hotkey settings (local) ------------------------ */
 
 export const POINT_ASK_DEFAULT_SHORTCUT = "CommandOrControl+J";

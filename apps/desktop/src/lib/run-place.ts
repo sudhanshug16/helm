@@ -39,7 +39,9 @@ export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" |
 export function freshMove(run: AgentRun, messages: readonly ThreadMessage[], movedRuns: Record<string, string>): { from: string; to: string; back: boolean } | undefined {
   // One that waits for its computer did not go on yet.
   if (run.epoch === 1 || run.podId === NOBODY || isTerminalRunStatus(run.status) || (run.stays && run.status === "queued")) return undefined;
-  const parts = messages.filter((message) => message.runId === run.id && message.authorType === "agent" && message.podId && message.podId !== NOBODY);
+  const parts = messages
+    .filter((message) => message.runId === run.id && message.authorType === "agent" && message.podId && message.podId !== NOBODY)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
   const from = parts.length ? parts.at(-1)!.podId : movedRuns[run.id];
   return from && from !== NOBODY && from !== run.podId ? { from, to: run.podId, back: parts.some((message) => message.podId === run.podId) } : undefined;
 }

@@ -1,15 +1,14 @@
 import { useEffect, useState } from "react";
 import { Activity, ArrowUpRight, Bot, Check, ExternalLink, Sparkles, Terminal } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type Thread, type ThreadId } from "@helm/protocol";
+import { chatPreview, isTerminalRunStatus, liveParts, plainText, runStatusLabel, type AgentRun, type MessageId, type T3CodeWatch, type Thread, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { chatLabel, earliestOwnerMessage } from "../lib/chat-list";
 import { useDeveloperMode, useIsDeveloperMode } from "../lib/dev-mode";
 import { latestRun, runDuration, shortTime } from "../lib/presentation";
 import { runPause } from "../lib/run-place";
 import {
   compareT3Watches, isT3WatchLive, t3WatchName, t3WatchPhase, t3WatchShortLabel, t3WatchSummary, t3WatchTone,
 } from "../lib/t3-watches";
-import { useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
+import { toLiveMessage, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { openT3Link, t3WatchTitle } from "./T3Status";
 import { Dot, Pill } from "./ui";
 
@@ -77,7 +76,7 @@ export function countLiveSessionItems(
   return liveHandoffs + activeT3 + otherLiveRuns;
 }
 
-/** Compact 1-line live activity summary (`SessionNow`) for a thread from its active run or streaming tail. */
+/** Compact 1-line live activity summary (`SessionNow`) for a chat from its active turn or streaming tail. */
 export function sessionNowSummary(
   threadId: ThreadId,
   run: AgentRun | undefined,
@@ -85,24 +84,23 @@ export function sessionNowSummary(
 ): string {
   if (run?.summary?.trim()) return run.summary.trim();
   if (streaming) {
-    for (const item of Object.values(streaming)) {
+    for (const [id, item] of Object.entries(streaming)) {
       if (item.threadId !== threadId) continue;
-      const tail = item.text
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .at(-1);
-      if (tail) return tail.length > 64 ? `…${tail.slice(-63)}` : tail;
+      const lines = plainText(liveParts(toLiveMessage(id as MessageId, item)), { mode: "copy" })
+        .split("\n")
+        .map((line) => plainText([{ kind: "text", markdown: line }], { mode: "plain" }))
+        .filter(Boolean);
+      const clean = lines.at(-1) ?? "";
+      if (clean) return clean.length > 64 ? `…${clean.slice(-63)}` : clean;
     }
   }
-  if (!run) return "Completed";
+  if (!run) return "Done";
   if (run.status === "running") return "Thinking…";
   if (run.status === "queued") return "Queued…";
   if (run.status === "waiting_input") return "Waiting for input";
-  if (run.status === "failed") return run.error?.trim() || "Run failed";
-  if (run.status === "skipped") return run.error?.trim() || run.summary?.trim() || "Skipped";
-  if (run.status === "cancelled") return "Stopped";
-  return "Finished";
+  if (run.status === "failed") return run.error?.trim() || "Turn failed";
+  if (run.status === "skipped") return run.error?.trim() || run.summary?.trim() || runStatusLabel(run);
+  return runStatusLabel(run);
 }
 
 function SectionHeading({ icon: Icon, title, count }: { icon: typeof Bot; title: string; count: number }) {
@@ -186,7 +184,7 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
 
   const titleFor = (t?: Thread) => {
     if (!t) return "Chat";
-    return chatLabel(t, earliestOwnerMessage(messages[t.id]), t.taskId ? taskById.get(t.taskId) : undefined).title;
+    return chatPreview({ thread: t, messages: messages[t.id], task: t.taskId ? taskById.get(t.taskId) : undefined }).title;
   };
 
   return <div data-live-session-rail className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-4">
@@ -195,17 +193,17 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
         <span aria-hidden className="grid size-8 place-items-center rounded-xl border border-line bg-surface text-fg-3 shadow-card">
           <Sparkles size={15} strokeWidth={1.6} />
         </span>
-        <p className="text-xs font-medium text-fg-2">No active subagents or background runs</p>
+        <p className="text-xs font-medium text-fg-2">No active background work</p>
         <p className="max-w-[220px] text-2xs text-fg-3">
           {developerMode
-            ? "Delegated handoffs, T3 Code threads, and live runs appear here."
-            : "Delegated handoffs and live runs appear here."}
+            ? "Background chats, T3 Code threads, and active turns appear here."
+            : "Background chats and active turns appear here."}
         </p>
       </div>
     ) : <>
       {handoffs.length > 0 && (
-        <section data-session-section="handoffs" aria-label="Subagents and handoffs">
-          <SectionHeading icon={Bot} title="Subagents / Handoffs" count={handoffs.length} />
+        <section data-session-section="handoffs" aria-label="Background chats">
+          <SectionHeading icon={Bot} title="Background chats" count={handoffs.length} />
           <div className="flex flex-col gap-1.5">
             {handoffs.map((t) => {
               const active = liveByThread.get(t.id);
@@ -276,8 +274,8 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
       )}
 
       {activeRuns.length > 0 && (
-        <section data-session-section="runs" aria-label="Active Helm runs">
-          <SectionHeading icon={Activity} title="Active Helm Runs" count={activeRuns.length} />
+        <section data-session-section="runs" aria-label="Active chats">
+          <SectionHeading icon={Activity} title="Active chats" count={activeRuns.length} />
           <div className="flex flex-col gap-1.5">
             {activeRuns.map((run) => {
               const thread = threadById.get(run.threadId);

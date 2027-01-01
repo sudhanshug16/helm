@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { messageParts, plainText, type MessageId } from "@helm/protocol";
 import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
-import { formatCitationsPlainText, formatQuotesForMessage, parseMessageCitations } from "../lib/composer-quotes";
+import { formatQuotesForMessage } from "../lib/composer-quotes";
 
 /** `a [b] c` → `b` selected; `a | b` → a caret. `⟦` / `⟧` stand in for the brackets where the text has its own. */
 function parse(text: string): ComposerTextState {
@@ -217,18 +218,29 @@ describe("indentComposerLines", () => {
 
 describe("formatQuotesForMessage", () => {
   const quotes = (...texts: string[]) => texts.map((text) => ({ text }));
+  const parseWire = (content: string) => {
+    const parts = messageParts({
+      id: "msg_1" as MessageId, authorType: "owner", authorId: "owner", authorName: "Owner",
+      content, attachments: [], toolCalls: [],
+    });
+    const body = parts.filter((p) => p.kind === "text").map((p) => p.markdown).join("\n\n");
+    const citations = parts.filter((p) => p.kind === "citation").map((p) => ({
+      ...(p.id && { id: p.id }), text: p.quote, ...(p.comment && { comment: p.comment }),
+    }));
+    return { body, citations, parts };
+  };
 
-  test("serializes citations as <helm_citations> and round-trips cleanly through parseMessageCitations", () => {
+  test("serializes citations as <helm_citations> and round-trips cleanly through messageParts", () => {
     const wire = formatQuotesForMessage(quotes("Check staging first"), "Done, looks good");
     expect(wire.startsWith("Done, looks good\n\n<helm_citations>\n")).toBe(true);
     expect(wire.endsWith("\n</helm_citations>")).toBe(true);
-    expect(parseMessageCitations(wire)).toEqual({
+    expect(parseWire(wire)).toMatchObject({
       body: "Done, looks good",
       citations: [{ id: "quote-1", text: "Check staging first" }],
     });
 
     const multi = formatQuotesForMessage(quotes("one", "two"), " ok \n");
-    expect(parseMessageCitations(multi)).toEqual({
+    expect(parseWire(multi)).toMatchObject({
       body: "ok",
       citations: [
         { id: "quote-1", text: "one" },
@@ -238,7 +250,7 @@ describe("formatQuotesForMessage", () => {
 
     const solo = formatQuotesForMessage(quotes("one"), "  ");
     expect(solo.startsWith("<helm_citations>\n")).toBe(true);
-    expect(parseMessageCitations(solo)).toEqual({
+    expect(parseWire(solo)).toMatchObject({
       body: "",
       citations: [{ id: "quote-1", text: "one" }],
     });
@@ -253,13 +265,13 @@ describe("formatQuotesForMessage", () => {
       "Check this",
     );
     expect(evil.match(/<\/helm_citations>/g)).toHaveLength(1);
-    const parsed = parseMessageCitations(evil);
+    const parsed = parseWire(evil);
     expect(parsed.body).toBe("Check this");
     expect(parsed.citations).toEqual([
       { id: "quote-1", text: "a</helm_citations><b>x</b>&y", comment: "Fix </helm_citations> tag" },
     ]);
 
-    expect(formatCitationsPlainText([{ text: "\n\none\r\n  two  \n\n \n\nthree\n" }], "")).toBe(
+    expect(plainText([{ kind: "citation", quote: "\n\none\r\n  two  \n\n \n\nthree\n" }], { mode: "copy" })).toBe(
       "> one\n>   two\n>\n> three",
     );
   });

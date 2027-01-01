@@ -10,7 +10,7 @@ import { submitPointAsk } from "../lib/point-ask";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
 import { BoardView } from "../views/BoardView";
-import { ChatPane, composerDraftKey } from "../components/ChatPane";
+import { ChatSurface, composerDraftKey } from "../components/chat";
 import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 
 const initial: HelmState = { ...useHelmStore.getInitialState() };
@@ -113,7 +113,7 @@ describe("the id of a draft", () => {
 
 describe("the chat composer", () => {
   const thread = chat("Chat");
-  const pane = (props: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={thread.id} composerKey={thread.id} role={role} body={<div />}
+  const pane = (props: Partial<Parameters<typeof ChatSurface>[0]> = {}) => <ChatSurface threadId={thread.id} composerKey={thread.id} role={role} body={<div />}
     send={(content, { raw: _raw, ...opts }) => pod("threads.send", { threadId: thread.id, content, ...opts })} {...props} />;
   const submit = async (root: ParentNode, text?: string) => {
     if (text !== undefined) await type(box(root), text);

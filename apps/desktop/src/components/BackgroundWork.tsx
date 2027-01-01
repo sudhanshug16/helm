@@ -1,11 +1,10 @@
 import { useMemo, useState } from "react";
 import { ArrowUpRight, ChevronDown } from "lucide-react";
-import { type Thread, type ThreadId, isTerminalRunStatus } from "@helm/protocol";
+import { isHandoffActive, isTerminalRunStatus, type Thread, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { isHandoffActive } from "../lib/attention";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
-import { ThreadMessages, useThreadRead } from "./ThreadMessages";
+import { Transcript, useThreadRead } from "./chat";
 import { cx, Dot } from "./ui";
 
 /** Active (running or waiting) child handoff threads for `parent`. Done handoffs live chronologically in chat history. */
@@ -64,7 +63,7 @@ export function BackgroundWork({ parent, docked = false }: { parent?: ThreadId; 
             </button>
           </div>
           {isOpen && <div className="flex h-[26vh] min-h-32 flex-col border-t border-line bg-surface/80">
-            <ThreadMessages threadId={t.id} showMinimap={false} />
+            <Transcript threadId={t.id} size="side" showMinimap={false} />
             <ActiveRunBar threadId={t.id} docked />
           </div>}
         </div>;
@@ -89,7 +88,7 @@ export function BackgroundWork({ parent, docked = false }: { parent?: ThreadId; 
           <button className="icon-btn" title="Open background chat" aria-label="Open background chat" onClick={() => openThread(t.id)}><ArrowUpRight size={14} /></button>
         </div>
         {expanded === t.id && <div className="flex h-[26vh] min-h-32 flex-col">
-          <ThreadMessages threadId={t.id} showMinimap={false} />
+          <Transcript threadId={t.id} size="side" showMinimap={false} />
           <ActiveRunBar threadId={t.id} />
         </div>}
       </div>;

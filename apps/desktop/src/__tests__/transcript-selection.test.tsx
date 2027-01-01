@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { act } from "react";
 import { newId, nowIso, type AgentRole, type MessageId, type RunId, type Thread, type ThreadMessage } from "@helm/protocol";
 import { observeSelectionActions } from "../lib/selection-actions";
-import { ThreadMessages } from "../components/ThreadMessages";
+import { Transcript } from "../components/chat";
 import { useHelmStore } from "../store/useHelmStore";
 import { installDom, type TestDom } from "./helpers/dom";
 
@@ -31,7 +31,7 @@ describe("selecting while a chat goes on", () => {
   test("the list follows an answer, but not under a pressed button or a selection", async () => {
     const first = newId("message"), answer = newId("message");
     useHelmStore.setState({ messages: { [threadId]: [message(first, "Offer one costs ten.")] } });
-    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />); const { node, size } = list(container);
+    const { container } = await dom.mount(<Transcript threadId={threadId} />); const { node, size } = list(container);
     size.height = 1100; await say(answer, "a"); expect(size.top).toBe(1100);
     const press = (name: string) => { const event = new window.Event(name, { bubbles: true }); Object.defineProperty(event, "button", { value: 0 }); node.dispatchEvent(event as unknown as Event); };
     await act(async () => press("pointerdown")); size.height = 1300; await say(answer, "a b"); expect(size.top).toBe(1100);
@@ -44,7 +44,7 @@ describe("selecting while a chat goes on", () => {
   test("what is selected in an answer stays selected when it ends, in the same direction", async () => {
     const answer = newId("message"), text = "The price is **ten** euros.\n\nMoving costs more.";
     useHelmStore.setState({ messages: { [threadId]: [] } });
-    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />); await say(answer, text);
+    const { container } = await dom.mount(<Transcript threadId={threadId} />); await say(answer, text);
     const [one, two] = [...container.querySelectorAll("[data-streaming] .markdown p")];
     window.getSelection()!.setBaseAndExtent(two!.firstChild!, 6, one!.firstChild!, 4);
     const was = String(window.getSelection()); expect(was).toContain("price is ten euros.");
@@ -55,7 +55,7 @@ describe("selecting while a chat goes on", () => {
 
   test("an answer that ends with other words selects nothing by mistake", async () => {
     const answer = newId("message"); useHelmStore.setState({ messages: { [threadId]: [] } });
-    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />); await say(answer, "The price is ten.");
+    const { container } = await dom.mount(<Transcript threadId={threadId} />); await say(answer, "The price is ten.");
     select(container.querySelector("[data-streaming] .markdown p")!.firstChild!, 4, 9);
     await act(async () => { useHelmStore.setState({ streaming: {}, messages: { [threadId]: [message(answer, "It costs ten.")] } }); });
     expect(container.querySelector(`#${answer}`)!.contains(window.getSelection()!.anchorNode)).toBe(false);

@@ -137,7 +137,7 @@ describe("an open Board", () => {
     const card = root.querySelector(`[data-task="${task.id}"]`)!;
     return {
       assigned: !card.textContent!.includes("Unassigned"),
-      running: [...card.querySelectorAll("span")].some((item) => item.textContent === "Running"),
+      running: [...card.querySelectorAll("span")].some((item) => item.textContent === "Working"),
       unread: !!card.querySelector('[aria-label="Unread reply"]'),
       t3: card.querySelector("[data-task-t3]")?.getAttribute("data-task-t3") ?? card.querySelector("[data-task-t3-chip]")?.getAttribute("data-task-t3-chip") ?? undefined,
       waiting: card.hasAttribute("data-waiting"),

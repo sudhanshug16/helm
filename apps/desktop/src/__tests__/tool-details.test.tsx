@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import { newId, toolRowBudget, type ThreadMessage, type ToolCall } from "@helm/protocol";
-import { ThreadMessages } from "../components/ThreadMessages";
+import { Transcript } from "../components/chat";
 import { PodUnreachableError } from "../lib/helm-client";
 import { applyEvent, TOOL_BUDGET_CHARS, useHelmStore } from "../store/useHelmStore";
 import { button, click, installDom, type TestDom } from "./helpers/dom";
@@ -46,7 +46,7 @@ const answer = (fetch: { answer: () => void } | undefined) => act(async () => fe
 const open = async (origin = "http://pod.example:4242") => {
   useHelmStore.setState({ streamOnline: true, origin });
   await act(() => store().loadMessages(threadId));
-  return (await dom.mount(<ThreadMessages threadId={threadId} />)).container;
+  return (await dom.mount(<Transcript threadId={threadId} />)).container;
 };
 const row = (root: ParentNode, index: number) => root.querySelectorAll<HTMLElement>("[data-tool-call]")[index]!;
 const toggle = (root: ParentNode, index: number) => click(row(root, index).querySelector("button")!);
@@ -59,14 +59,14 @@ test("rows look the same closed, and an opened one loads its own values whole, o
   const messages = [reply(1, [bash("a"), failed])];
   pod(messages, { ignoresBudget: true });
   let root = await open();
-  await click(button(root, "2 tool calls · 1 failed"));
+  await click(button(root, "2 steps · 1 failed"));
   const before = root.innerHTML;
   await dom.cleanup();
 
   useHelmStore.setState({ messages: {} });
   const { fetches, pages } = pod(messages);
   root = await open();
-  await click(button(root, "2 tool calls · 1 failed"));
+  await click(button(root, "2 steps · 1 failed"));
   expect(pages()[0]!.params).toMatchObject({ toolRowBudgetChars: TOOL_BUDGET_CHARS });
   expect(store().messages[threadId]![0]!.toolCalls[0]).toMatchObject({ input: null, omitted: ["input", "output"] });
   expect(root.innerHTML).toBe(before);
@@ -95,7 +95,7 @@ test("calls merged from several messages each load from their own message", asyn
   const messages = [reply(1, [bash("item_1", { output: "first" })], ""), reply(2, [bash("item_2", { output: "second" })], ""), reply(3, [bash("item_3", { output: "third" })])];
   const { fetches } = pod(messages);
   const root = await open();
-  await click(button(root, "3 tool calls"));
+  await click(button(root, "3 steps"));
   await toggle(root, 2);
   await toggle(root, 1);
   await answer(fetches[1]);
@@ -114,7 +114,7 @@ test("a failure is shown with Retry", async () => {
   const messages = [reply(1, [bash("a")])];
   const { fetches } = pod(messages);
   const root = await open();
-  await click(button(root, "1 tool call"));
+  await click(button(root, "1 step"));
   await act(async () => fetches[0]!.fail(new Error("pod is busy")));
   expect(state(root)).toBe("failed");
   expect(root.querySelector("[role=alert]")!.textContent).toContain("pod is busy");
@@ -127,7 +127,7 @@ test("a failure is shown with Retry", async () => {
 test("a drop while loading asks again, and an offline row loads when the connection is back", async () => {
   const { fetches } = pod([reply(1, [bash("a")])]);
   const root = await open();
-  await click(button(root, "1 tool call"));
+  await click(button(root, "1 step"));
   await act(async () => fetches[0]!.fail(new PodUnreachableError("gone")));
   expect(state(root)).toBe("loading");
   expect(fetches).toHaveLength(2);
@@ -145,7 +145,7 @@ test("an open row survives a refresh and other live events; a live copy of its m
   const messages = [reply(1, [bash("a"), bash("b")])];
   const { fetches } = pod(messages);
   const root = await open();
-  await click(button(root, "2 tool calls"));
+  await click(button(root, "2 steps"));
   await toggle(root, 0);
   await answer(fetches[0]);
   const shown = values(row(root, 0));
@@ -168,7 +168,7 @@ test("older pods: whole pages need no loading, and a reply with every call still
   const messages = [reply(1, [bash("a"), bash("b")])];
   const old = pod(messages, { ignoresBudget: true });
   let root = await open();
-  await click(button(root, "2 tool calls"));
+  await click(button(root, "2 steps"));
   await toggle(root, 1);
   expect(values(row(root, 1))).toEqual(whole(messages[0]!.toolCalls[1]!));
   expect(old.fetches).toHaveLength(0);
@@ -177,7 +177,7 @@ test("older pods: whole pages need no loading, and a reply with every call still
   useHelmStore.setState({ messages: {} });
   const { fetches } = pod(messages, { ignoresToolCallId: true });
   root = await open();
-  await click(button(root, "2 tool calls"));
+  await click(button(root, "2 steps"));
   await toggle(root, 1);
   await answer(fetches[0]);
   expect(values(row(root, 1))).toEqual(whole(messages[0]!.toolCalls[1]!));
@@ -198,7 +198,7 @@ test("opening a row stops following the newest reply when it pushes that out of 
 
   // The loading line alone reaches a little past the bottom: from here on the row is being read.
   height = 1050;
-  await click(button(root, "1 tool call"));
+  await click(button(root, "1 step"));
   await act(async () => useHelmStore.setState((s) => applyEvent(s, { type: "message.delta", threadId, runId: newId("run"), messageId: newId("message"), delta: "text" })));
   expect(scroller.scrollTop).toBe(610);
   height = 1400;
@@ -210,7 +210,7 @@ test("opening a row stops following the newest reply when it pushes that out of 
 
   // Closed again, back at the bottom: following resumes.
   height = 1010;
-  await click(button(root, "1 tool call"));
+  await click(button(root, "1 step"));
   height = 1020;
   await act(async () => useHelmStore.setState((s) => applyEvent(s, { type: "message.created", message: reply(4, []) })));
   expect(scroller.scrollTop).toBe(1020);

@@ -1,11 +1,10 @@
 import { useEffect } from "react";
-import type { MessageId, TaskId, ThreadId } from "@helm/protocol";
-import { composerDraftKey } from "../components/ChatPane";
+import { chatPreview, type MessageId, type TaskId, type ThreadId } from "@helm/protocol";
+import { composerDraftKey } from "../components/chat";
 import { errorText, useHelmStore, type HelmState, type SettingsTab } from "../store/useHelmStore";
 import { isBrowserTab, parseChatHash, tabIsNewChat } from "./browser-tab-flag";
 import { chatIconSvg, preferredChatIcon } from "./chat-icons";
 import { tellQuestionOnScreen } from "./question-on-screen";
-import { chatLabel, withoutTaskKey } from "./chat-list";
 import { clearSendId, getDraft, sendIdFor, setDraft } from "./drafts";
 import { parsePlaceHash, placeHash, type HelmPlace } from "./places-url";
 import { popoutLabel, type PopoutTarget } from "./popout";
@@ -183,10 +182,10 @@ export function useBrowserTab(target: PopoutTarget) {
       if (!thread) return;
       const hash = `#thread=${thread.id}`;
       if (window.location.hash !== hash) window.history.replaceState(null, "", hash);
-      const task = state.tasks.find((item) => item.id === thread.taskId), label = chatLabel(thread, undefined, task).title;
-      const { title } = withoutTaskKey(label, thread, task);
-      if (document.title !== title) document.title = title;
-      setFavicon(iconHref(thread.id, label));
+      const task = state.tasks.find((item) => item.id === thread.taskId);
+      const preview = chatPreview({ thread, task });
+      if (document.title !== preview.shortTitle) document.title = preview.shortTitle;
+      setFavicon(iconHref(thread.id, preview.title));
     };
     const moved = () => { opened = -1; sync(); };
     sync();

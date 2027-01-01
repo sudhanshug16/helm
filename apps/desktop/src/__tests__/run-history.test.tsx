@@ -225,8 +225,8 @@ describe("opening an old chat", () => {
   beforeEach(async () => { dom = await installDom(); });
   afterEach(async () => { await dom.cleanup(); await dom.restore(); });
   const openChat = async (threadId: Thread["id"]) => {
-    const { ThreadMessages, useThreadRead } = await import("../components/ThreadMessages");
-    const Chat = () => { useThreadRead(threadId); return <ThreadMessages threadId={threadId} />; };
+    const { Transcript, useThreadRead } = await import("../components/chat");
+    const Chat = () => { useThreadRead(threadId); return <Transcript threadId={threadId} />; };
     const view = await dom.mount(<Chat />);
     return view.container;
   };
