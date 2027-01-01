@@ -140,8 +140,11 @@ async function main(): Promise<void> {
   await inPod("echo kept > ~/smoke && echo kept > /workspace/smoke");
   const kept = async (after: string) =>
     check(`everything is still there after ${after}`, (await health()).podId === podId && (await inPod("cat ~/smoke /workspace/smoke")) === "kept\nkept");
+  // An agent's project, in the folder helmd starts in.
+  await inPod(`echo 'preload = ["./gone.ts"]' > /workspace/bunfig.toml`);
   await api(userKey, "POST", "/api/cloud/pod/restart", {});
-  await kept("a restart");
+  await kept("a restart, and a project in the synced folder doesn't keep helmd from starting");
+  await inPod("rm /workspace/bunfig.toml");
   await api(adminKey, "POST", `/api/admin/cloud/pods/${userId}/stop`, {});
   check("a pod can be stopped", !(await inspect(pod)).State.Running);
   await kept("a stop, and using it starts it");

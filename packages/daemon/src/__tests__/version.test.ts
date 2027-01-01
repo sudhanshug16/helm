@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import pkg from "../../package.json" with { type: "json" };
 import { binaryBuildArgs, resolveBuildVersion } from "../../scripts/build-binary";
@@ -34,7 +34,7 @@ describe("helmd version injection", () => {
     expect(custom).toContain("--target=bun-linux-x64");
   });
 
-  test("a compiled helmd prints the injected release version", () => {
+  test("a compiled helmd prints the injected release version, and takes nothing from a project it is started in", () => {
     mkdirSync(outDir, { recursive: true });
     const exe = join(outDir, process.platform === "win32" ? "helmd.exe" : "helmd");
     const build = Bun.spawnSync([process.execPath, "scripts/build-binary.ts", `--outfile=${exe}`], {
@@ -43,8 +43,16 @@ describe("helmd version injection", () => {
     });
     expect(build.exitCode, build.stderr.toString()).toBe(0);
 
-    const run = Bun.spawnSync([exe, "--version"], { env: { ...process.env, HELM_BUILD_VERSION: "0.0.0" } });
-    expect(run.exitCode).toBe(0);
+    // A Cloud Pod starts it in the owner's synced folder, where agents make projects too.
+    const project = join(outDir, "project");
+    mkdirSync(project);
+    writeFileSync(join(project, "bunfig.toml"), 'preload = ["./gone.ts"]\n');
+    writeFileSync(join(project, ".env"), "HELM_TOKEN=token_of_the_project\n");
+    const run = Bun.spawnSync([exe, "--version"], { cwd: project, env: { ...process.env, HELM_BUILD_VERSION: "0.0.0" } });
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
     expect(run.stdout.toString().trim()).toBe("7.8.9-test.1");
+    const tokens = Bun.spawnSync([exe, "--print-token"], { cwd: project, env: { ...process.env, HELM_TOKEN: undefined, HELM_DATA_DIR: join(outDir, "data") } });
+    expect(JSON.parse(tokens.stdout.toString()).ownerToken).toBeString();
+    expect(tokens.stdout.toString()).not.toContain("token_of_the_project");
   }, 60_000);
 });
