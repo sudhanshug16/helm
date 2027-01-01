@@ -12,19 +12,23 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 
 | Setup | Platforms | What you get | Start here |
 | --- | --- | --- | --- |
-| **Desktop + local daemon** | macOS (Apple Silicon, 15+), Linux (`x86_64` & `arm64` AppImage / `.deb`) | One native Blood desktop app with bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
+| **Desktop + local daemon** | macOS (Apple Silicon, 15+), Linux (`x86_64` & `arm64` AppImage / `.deb`), Windows (`x64` installer & `.zip`, Win10 2004+ / Win11) | One native Blood desktop app with bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos-linux--windows) · [Installation guide](docs/installation.md#desktop--local-daemon) |
 | **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon), Windows ([`x64`](docs/installation.md#windows-x64)) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
 | **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
 | **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
 | **Self-hosting Helm Hub** | Docker (Linux / cloud VM) | Team gateway with built-in OAuth providers, 5h/weekly USD limits, quota stats & web dashboard | [Hub deployment guide](deploy/hub/README.md) |
 
-## Install (macOS & Linux)
+## Install (macOS, Linux & Windows)
 
-Install or update the Helm app (written in Blood for macOS and Linux) and the `helm` / `helmd` CLI (Apple Silicon macOS 15+ or `x86_64` / `arm64` Linux):
+Install or update the Helm app (written in Blood for macOS, Linux, and Windows) and the `helm` / `helmd` CLI:
+
+- **macOS (Apple Silicon, 15+) & Linux (`x86_64` / `arm64`):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
 ```
+
+- **Windows (`x64`, Windows 10 2004+ / Windows 11):** download and double-click `Helm_<version>_x64.exe` from the [latest GitHub Release](https://github.com/sudhanshug16/helm/releases/latest) (per-user installer, no administrator rights required; if Windows SmartScreen warns on unsigned builds, click **More info** → **Run anyway**). See [docs/installation.md#windows-x64](docs/installation.md#windows-x64).
 
 > **The `helm` command:** The installed Helm app automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` when writable) to its bundled binary on launch, and **Settings → General → Helm app → Set up the helm command** links it when that wasn't possible. Neither the app nor `install.sh` will ever overwrite an existing non-Helm `helm` binary (such as Kubernetes Helm).
 

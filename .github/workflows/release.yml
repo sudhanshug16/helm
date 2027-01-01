@@ -222,33 +222,199 @@ jobs:
           compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
-  # Runs the helmd.exe from the published archive on Windows, which the Linux build runner above cannot do.
-  verify-windows:
-    name: Verify helmd (windows-x64)
-    needs: [prepare, release-daemon]
+  # Helm's Windows x64 app (apps/mac with native/windows), written in Blood:
+  # built, tested, packaged as Helm_<version>_x64.exe (installer) + .zip, optionally signed, and verified.
+  release-windows:
+    name: Desktop (windows-x64)
+    needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: windows-latest
-    timeout-minutes: 10
-    # Only a warning: nobody runs helmd.exe today, so it must not hold back the release for everybody else.
-    continue-on-error: true
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-          sparse-checkout: scripts/release
 
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-daemon
-          path: archives
-
-      - name: Run helmd.exe
-        shell: bash
+      - name: Add Windows Defender exclusions for workspace and temp
         run: |
-          7z x -y -ohelmd "archives/helmd-$VERSION-windows-x64.zip" > /dev/null # the runner's bash has no unzip
-          scripts/release/smoke-helmd.sh helmd/helmd.exe "$VERSION"
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:LOCALAPPDATA "blood"))) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Set up Visual Studio MSVC & Windows SDK + LLVM
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path (Join-Path $llvmBin "clang.exe")) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\blood-win\*.zip
+          key: blood-win-${{ hashFiles('apps/mac/blood.sha256') }}
+
+      - name: Install Blood (windows-x86_64, checksum verified)
+        run: |
+          $pkg = Get-Content -Path "apps/mac/package.blood" -Raw
+          if ($pkg -notmatch 'toolchain:\s*"([0-9.]+)"') { throw "Could not read toolchain version from package.blood" }
+          $ver = $Matches[1]
+          $name = "blood-$ver-windows-x86_64.zip"
+          $sumLine = (Get-Content -Path "apps/mac/blood.sha256") | Where-Object { $_ -match "^([0-9a-f]{64})  $([regex]::Escape($name))$" } | Select-Object -First 1
+          if (-not $sumLine) { throw "Missing checksum for $name in apps/mac/blood.sha256" }
+          $want = $sumLine.Split(' ')[0].ToLowerInvariant()
+          $dir = Join-Path $env:RUNNER_TEMP "blood-win"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir $name
+          $need = $true
+          if (Test-Path $zip) {
+            if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant() -eq $want) { $need = $false } else { Remove-Item -Force $zip }
+          }
+          if ($need) {
+            Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$ver/$name" -OutFile $zip -UseBasicParsing
+            if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $want) { throw "SHA-256 mismatch for $name" }
+          }
+          $tc = Join-Path $dir "toolchain"
+          if (Test-Path $tc) { Remove-Item -Recurse -Force $tc }
+          Expand-Archive -Path $zip -DestinationPath $tc -Force
+          (Join-Path $tc "bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\blood\cache\v1\pkgs
+          key: blood-packages-win-${{ hashFiles('apps/mac/package.lock') }}
+
+      - name: Fetch Blood packages
+        working-directory: apps/mac
+        run: |
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            blood pkg fetch
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 5
+          }
+          exit 1
+
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install JS dependencies and build Windows helmd.exe + web pages
+        env:
+          VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+        run: |
+          bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $resDir = Join-Path $PWD "apps/mac/build/resources"
+          $binDir = Join-Path $resDir "bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          bun run --cwd packages/daemon build:binary --target=bun-windows-x64 --outfile="$binDir\helmd.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location apps/desktop
+          try {
+            bun x vite build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            bun scripts/prepare-web.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          Copy-Item -Recurse -Force "apps/desktop/resources/web" (Join-Path $resDir "web")
+          Get-ChildItem -Path (Join-Path $resDir "web") -Filter "*.map" -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force
+
+      - name: Start helmd.exe
+        shell: bash
+        run: scripts/release/smoke-helmd.sh apps/mac/build/resources/bin/helmd.exe "$VERSION"
+
+      - name: Build, sign (when Azure Trusted Signing secrets are set), and package Windows installer + archive
+        env:
+          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: |
+          Push-Location apps/mac
+          try {
+            New-Item -ItemType Directory -Force -Path build | Out-Null
+            blood build --release --opt=z --lto=thin -o build/helm.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          $signScript = Join-Path $PWD "apps/mac/scripts/sign-windows.ps1"
+          $signBlock = { param($file) & $signScript -Files @($file) }
+          & apps/mac/scripts/build-windows.ps1 `
+            -Version $env:VERSION `
+            -Release `
+            -HelmExe (Join-Path $PWD "apps/mac/build/helm.exe") `
+            -ResourcesDir (Join-Path $PWD "apps/mac/build/resources") `
+            -OutDir (Join-Path $PWD "apps/mac/build/windows") `
+            -SignFile $signBlock
+
+      - name: Verify Windows app and installer
+        run: |
+          pwsh -NoProfile -File apps/mac/scripts/verify-windows.ps1 `
+            -HelmExe (Join-Path $PWD "apps/mac/build/helm.exe") `
+            -ResourcesDir (Join-Path $PWD "apps/mac/build/resources")
+
+      - name: Collect installers and checksums
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $out = "apps/mac/build/windows"
+          $exe = "Helm_$($env:VERSION)_x64.exe"
+          $zip = "Helm_$($env:VERSION)_x64.zip"
+          Copy-Item "$out\$exe", "$out\$exe.sha256", "$out\$zip", "$out\$zip.sha256" "release-assets\"
+          Get-Content "release-assets\$exe.sha256", "release-assets\$zip.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-windows-x64
+          path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
+          if-no-files-found: error
 
   # Helm's Linux app (apps/mac with native/linux), written in Blood: built, tested, and verified on amd64 and arm64.
   release-linux:
@@ -262,7 +428,7 @@ jobs:
           - arch: amd64
             target: x64
             appimage_arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             target: arm64
             appimage_arch: aarch64
@@ -298,8 +464,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            clang lld libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev libgtk4-layer-shell-dev \
+            clang lld meson ninja-build pkg-config patchelf libwayland-dev wayland-protocols \
+            libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev \
             libx11-dev dbus sway wtype wl-clipboard ffmpeg pipewire-bin squashfs-tools dpkg-dev binutils
+
+      - name: Build gtk4-layer-shell from source
+        run: apps/mac/scripts/build-gtk4-layer-shell.sh --cache-dir "${{ runner.temp }}/gtk4-layer-shell"
 
       - uses: ./.github/actions/setup-blood
 
@@ -645,7 +815,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, verify-windows, release-linux, release-macos, release-android]
+    needs: [prepare, release-daemon, release-windows, release-linux, release-macos, release-android]
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

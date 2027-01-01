@@ -1006,6 +1006,14 @@ export type TimelineRow =
       cutShort?: string;
     }
   | {
+      kind: "ui";
+      key: string;
+      ui: ChatUi;
+      continued: boolean;
+      createdAt: string;
+      cutShort?: string;
+    }
+  | {
       kind: "live";
       key: string;
       stream: LiveMessage;
@@ -1191,14 +1199,27 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
     }
   }
 
-  const cutShort = cutShortNotes(sorted, runs);
+  const settledMessages = sorted.map((msg) => {
+    if (!msg.runId || !msg.toolCalls.length) return msg;
+    const run = runsById.get(msg.runId);
+    if (!run || !isTerminalRunStatus(run.status)) return msg;
+    if (!msg.toolCalls.some((c) => c.status === "running" || c.status === "pending")) return msg;
+    return {
+      ...msg,
+      toolCalls: msg.toolCalls.map((c) =>
+        c.status === "running" || c.status === "pending" ? { ...c, status: "stopped" as const } : c,
+      ),
+    };
+  });
+
+  const cutShort = cutShortNotes(settledMessages, runs);
   const waitingIds = effectiveThreadId && goingRun ? waitingMessages(runs, effectiveThreadId) : undefined;
 
   // Compute run usage (attached to each run's last rendered agent message).
   const usageByMsgId = new Map<string, { run: AgentRun; toolCount: number }>();
   {
     const byRun = new Map<string, { last?: string; tools: number }>();
-    for (const msg of sorted) {
+    for (const msg of settledMessages) {
       if (!msg.runId) continue;
       const entry = byRun.get(msg.runId) ?? { tools: 0 };
       entry.tools += msg.toolCalls.length;
@@ -1214,10 +1235,11 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
     }
   }
 
-  // Raw entries before chronological merge with settled handoffs/T3 watches.
+  // Raw entries before chronological merge with settled handoffs/T3 watches and standalone shown UIs.
   type RawItem =
     | { kind: "tools"; key: string; calls: ToolCall[]; messageIds: (MessageId | undefined)[]; anchorIds: MessageId[]; createdAt: string; order: number }
     | { kind: "message"; message: ThreadMessage; parts: MessagePart[]; blocks: MessageBlock[]; createdAt: string; order: number }
+    | { kind: "ui"; ui: ChatUi; createdAt: string; order: number; cutShort?: string }
     | { kind: "event"; messageId: MessageId; event: Extract<MessagePart, { kind: "event" }>; createdAt: string; order: number }
     | { kind: "moved"; key: string; from: PodId; to: PodId; back: boolean; createdAt: string; order: number }
     | { kind: "settled_handoff"; thread: Thread; projectName?: string; failed: boolean; createdAt: string; order: number }
@@ -1228,6 +1250,8 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
   const podsOfRun = new Map<string, PodId[]>();
   const mentionedHandoffs = new Set<string>();
   const t3EventContents: string[] = [];
+  const referencedUiIds = new Set<string>();
+  const agentMessageRunIds = new Set<string>();
 
   const pushLeadingTools = (key: string, calls: ToolCall[], msg: ThreadMessage, anchorId?: MessageId) => {
     if (!calls.length) return;
@@ -1251,7 +1275,8 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
     });
   };
 
-  for (const msg of sorted) {
+  for (const msg of settledMessages) {
+    if (msg.authorType === "agent" && msg.runId) agentMessageRunIds.add(msg.runId);
     if (msg.authorType === "agent" && msg.runId && msg.podId) {
       const pods = podsOfRun.get(msg.runId) ?? [];
       const from = pods.at(-1);
@@ -1264,6 +1289,9 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
     }
 
     const parts = cachedMessageParts(msg, uis);
+    for (const part of parts) {
+      if (part.kind === "ui") referencedUiIds.add(part.ui.id);
+    }
 
     // System event messages (handoff, T3, continuity)
     if (parts.length === 1 && parts[0]!.kind === "event") {
@@ -1306,9 +1334,41 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
     raw.push({ kind: "message", message: msg, parts, blocks, createdAt: msg.createdAt, order: raw.length });
   }
 
-  // Chronological settled handoffs (not already reported by a handoff message) & settled T3 watches
+  // Chronological standalone shown views (e.g. a turn showed a view via `helm_show` and then failed or stopped
+  // before saving a message that referenced it: what was shown stays shown, whatever happens to the turn).
   const oldestLoaded = hasOlder && sorted.length > 0 ? sorted[0]!.createdAt : undefined;
   let addedChrono = false;
+
+  if (uis) {
+    const uiIter = Array.isArray(uis) ? uis : (uis as ReadonlyMap<string, ChatUi>).values();
+    const orphanUis: ChatUi[] = [];
+    for (const ui of uiIter) {
+      if (referencedUiIds.has(ui.id)) continue;
+      if (effectiveThreadId && ui.threadId !== effectiveThreadId) continue;
+      if (oldestLoaded && ui.createdAt < oldestLoaded) continue;
+      orphanUis.push(ui);
+    }
+    if (orphanUis.length > 0) {
+      orphanUis.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+      const lastCancelledUiByRun = new Map<string, string>();
+      for (const ui of orphanUis) {
+        if (!ui.runId || agentMessageRunIds.has(ui.runId)) continue;
+        const run = runsById.get(ui.runId);
+        if (run?.status === "cancelled") lastCancelledUiByRun.set(ui.runId, ui.id);
+      }
+      orphanUis.forEach((ui, idx) => {
+        const isLastCancelled = ui.runId ? lastCancelledUiByRun.get(ui.runId) === ui.id : false;
+        raw.push({
+          kind: "ui",
+          ui,
+          createdAt: ui.createdAt,
+          order: 500_000 + idx,
+          ...(isLastCancelled ? { cutShort: "Stopped before it was finished." } : {}),
+        });
+      });
+      addedChrono = true;
+    }
+  }
 
   if (effectiveThreadId && handoffs?.length) {
     for (const child of handoffs) {
@@ -1374,6 +1434,19 @@ function buildHistoryTimeline(input: TimelineInput): TimelineHistoryCacheEntry {
       if (item.kind === "settled_t3") {
         lastAuthor = "system:t3";
         rows.push({ kind: "settled_t3", key: `t3:${item.watch.id}`, watch: item.watch, createdAt: item.createdAt });
+        continue;
+      }
+      if (item.kind === "ui") {
+        const continued = Boolean(lastAuthor?.startsWith("agent:"));
+        lastAuthor = AGENT_TURN;
+        rows.push({
+          kind: "ui",
+          key: `ui:${item.ui.id}`,
+          ui: item.ui,
+          continued,
+          createdAt: item.createdAt,
+          ...(item.cutShort && { cutShort: item.cutShort }),
+        });
         continue;
       }
       if (item.kind === "tools") {
@@ -1494,16 +1567,18 @@ export function timeline(input: TimelineInput): TimelineRow[] {
     return history.settledRows;
   }
 
-  const out: TimelineRow[] = [...history.settledRows];
-  if (history.movedRow) out.push(history.movedRow);
-
+  const liveRows: Extract<TimelineRow, { kind: "live" }>[] = [];
+  let liveUiIds: Set<string> | undefined;
   if (hasLive) {
     const streamingContinues = Boolean(history.lastAuthorBeforeLive?.startsWith("agent:"));
     for (let i = 0; i < liveList!.length; i++) {
       const stream = liveList![i]!;
       const parts = liveParts(stream, { uis: input.uis });
+      for (const part of parts) {
+        if (part.kind === "ui") (liveUiIds ??= new Set()).add(part.ui.id);
+      }
       const blocks = groupMessageParts(stream.messageId, parts, { live: true });
-      out.push({
+      liveRows.push({
         kind: "live",
         key: `live:${stream.messageId}`,
         stream,
@@ -1513,6 +1588,12 @@ export function timeline(input: TimelineInput): TimelineRow[] {
       });
     }
   }
+
+  const out: TimelineRow[] = liveUiIds
+    ? history.settledRows.filter((row) => !(row.kind === "ui" && liveUiIds!.has(row.ui.id)))
+    : [...history.settledRows];
+  if (history.movedRow) out.push(history.movedRow);
+  if (liveRows.length) out.push(...liveRows);
 
   if (history.waitingRows.length) out.push(...history.waitingRows);
   if (history.tailRows.length) out.push(...history.tailRows);
@@ -1623,7 +1704,7 @@ function stripInlineMarkdown(line: string, depth = 0): string {
   let nextCloseBracket = -1; // -1 unknown, n none
   let noCloseParen = false;
   let noDStar = false;
-  let noDUnder = false;
+  let nextDUnder = -1; // -1 unknown, n none
   let noDTilde = false;
   let nextEmStar = -1; // -1 unknown, n none
   let nextEmUnder = -1;
@@ -1633,6 +1714,16 @@ function stripInlineMarkdown(line: string, depth = 0): string {
       if (line[k] !== mark) continue;
       if (k > 0 && (isSpaceCode(line.charCodeAt(k - 1)) || line[k - 1] === "*" || line[k - 1] === "_")) continue;
       if (k + 1 < n && isWordCharCode(line.charCodeAt(k + 1))) continue;
+      return k;
+    }
+    return n;
+  };
+
+  const findDoubleUnderClose = (from: number): number => {
+    for (let k = from; k + 1 < n; k++) {
+      if (line[k] !== "_" || line[k + 1] !== "_") continue;
+      if (k > 0 && isSpaceCode(line.charCodeAt(k - 1))) continue;
+      if (k + 2 < n && isWordCharCode(line.charCodeAt(k + 2))) continue;
       return k;
     }
     return n;
@@ -1675,21 +1766,37 @@ function stripInlineMarkdown(line: string, depth = 0): string {
       }
     }
 
-    // Double-character marks: `**`, `__`, `~~`
+    // Double-character marks: `**`, `__`, `~~` (CommonMark word boundaries for `__` so snake_case stays intact)
     if ((ch === "*" || ch === "_" || ch === "~") && line[i + 1] === ch) {
-      const dead = ch === "*" ? noDStar : ch === "_" ? noDUnder : noDTilde;
-      if (!dead) {
-        const mark = ch + ch;
-        const close = line.indexOf(mark, i + 2);
-        if (close === -1) {
-          if (ch === "*") noDStar = true;
-          else if (ch === "_") noDUnder = true;
-          else noDTilde = true;
-        } else {
-          const inner = line.slice(i + 2, close);
-          out += depth < 3 ? stripInlineMarkdown(inner, depth + 1) : inner;
-          i = close + 2;
-          continue;
+      if (ch === "_") {
+        if (
+          nextDUnder !== n &&
+          (i === 0 || !isWordCharCode(line.charCodeAt(i - 1))) &&
+          i + 2 < n &&
+          !isSpaceCode(line.charCodeAt(i + 2))
+        ) {
+          if (nextDUnder <= i + 1) nextDUnder = findDoubleUnderClose(i + 2);
+          if (nextDUnder < n) {
+            const inner = line.slice(i + 2, nextDUnder);
+            out += depth < 3 ? stripInlineMarkdown(inner, depth + 1) : inner;
+            i = nextDUnder + 2;
+            continue;
+          }
+        }
+      } else {
+        const dead = ch === "*" ? noDStar : noDTilde;
+        if (!dead) {
+          const mark = ch + ch;
+          const close = line.indexOf(mark, i + 2);
+          if (close === -1) {
+            if (ch === "*") noDStar = true;
+            else noDTilde = true;
+          } else {
+            const inner = line.slice(i + 2, close);
+            out += depth < 3 ? stripInlineMarkdown(inner, depth + 1) : inner;
+            i = close + 2;
+            continue;
+          }
         }
       }
     }
@@ -1808,8 +1915,18 @@ function convertInlineToSlack(line: string, depth = 0): string {
   let lastUrlStart = -1;
   let lastUrlEnd = -1;
   let noDStar = false;
-  let noDUnder = false;
+  let nextDUnder = -1; // -1 unknown, n none
   let noDTilde = false;
+
+  const findDoubleUnderClose = (from: number): number => {
+    for (let k = from; k + 1 < n; k++) {
+      if (line[k] !== "_" || line[k + 1] !== "_") continue;
+      if (k > 0 && isSpaceCode(line.charCodeAt(k - 1))) continue;
+      if (k + 2 < n && isWordCharCode(line.charCodeAt(k + 2))) continue;
+      return k;
+    }
+    return n;
+  };
 
   while (i < n) {
     const ch = line[i]!;
@@ -1851,23 +1968,40 @@ function convertInlineToSlack(line: string, depth = 0): string {
       }
     }
 
-    // Bold `**...**` / `__...__` -> `*...*`, strike `~~...~~` -> `~...~`
+    // Bold `**...**` / `__...__` -> `*...*`, strike `~~...~~` -> `~...~` (word boundaries for `__`)
     if ((ch === "*" || ch === "_" || ch === "~") && line[i + 1] === ch) {
-      const dead = ch === "*" ? noDStar : ch === "_" ? noDUnder : noDTilde;
-      if (!dead) {
-        const mark = ch + ch;
-        const close = line.indexOf(mark, i + 2);
-        if (close === -1) {
-          if (ch === "*") noDStar = true;
-          else if (ch === "_") noDUnder = true;
-          else noDTilde = true;
-        } else if (close > i + 2) {
-          const inner = line.slice(i + 2, close);
-          const rendered = depth < 3 ? convertInlineToSlack(inner, depth + 1) : inner;
-          const slackMark = ch === "~" ? "~" : "*";
-          out += `${slackMark}${rendered}${slackMark}`;
-          i = close + 2;
-          continue;
+      if (ch === "_") {
+        if (
+          nextDUnder !== n &&
+          (i === 0 || !isWordCharCode(line.charCodeAt(i - 1))) &&
+          i + 2 < n &&
+          !isSpaceCode(line.charCodeAt(i + 2))
+        ) {
+          if (nextDUnder <= i + 1) nextDUnder = findDoubleUnderClose(i + 2);
+          if (nextDUnder < n && nextDUnder > i + 2) {
+            const inner = line.slice(i + 2, nextDUnder);
+            const rendered = depth < 3 ? convertInlineToSlack(inner, depth + 1) : inner;
+            out += `*${rendered}*`;
+            i = nextDUnder + 2;
+            continue;
+          }
+        }
+      } else {
+        const dead = ch === "*" ? noDStar : noDTilde;
+        if (!dead) {
+          const mark = ch + ch;
+          const close = line.indexOf(mark, i + 2);
+          if (close === -1) {
+            if (ch === "*") noDStar = true;
+            else noDTilde = true;
+          } else if (close > i + 2) {
+            const inner = line.slice(i + 2, close);
+            const rendered = depth < 3 ? convertInlineToSlack(inner, depth + 1) : inner;
+            const slackMark = ch === "~" ? "~" : "*";
+            out += `${slackMark}${rendered}${slackMark}`;
+            i = close + 2;
+            continue;
+          }
         }
       }
     }

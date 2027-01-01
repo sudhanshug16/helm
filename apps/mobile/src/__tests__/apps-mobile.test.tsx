@@ -25,9 +25,10 @@ const { default: AppsScreen } = await import("../../app/(tabs)/apps");
 const { default: AppInUseScreen } = await import("../../app/app/[id]");
 const { default: CompanySettingsScreen } = await import("../../app/company");
 const { default: DeviceScreen } = await import("../../app/(tabs)/device");
-const { primaryRowLabel, humanizeValue, displayValue } = await import("../components/apps/types");
+const { UiPart } = await import("../components/chat/UiPart");
 const { AppPageRenderer } = await import("../components/apps/AppPageRenderer");
 import type { MobileAppHost } from "../components/apps/types";
+const { primaryRowLabel, humanizeValue, displayValue, searchPlaceholder, searchA11yLabel, isRealUpdateWords } = await import("../components/apps/types");
 const { saveAppDocCache, saveAppPageCache, saveAppsListCache, saveCompanyStatusCache } = await import("../components/apps/offline-cache");
 const { pod } = await import("../lib/helm");
 
@@ -892,7 +893,7 @@ test("Company settings screen renders first steps, items, what's new, approvals,
   await until(() => wentBack.length === 1);
 
   // Approve waiting shared app
-  screen.labelled("Approve")[0]!.press!();
+  screen.labelled("Approve & make live")[0]!.press!();
   await until(() => decided.length === 1);
   expect(decided[0]).toMatchObject({ id: "apr_1", approve: true });
 });
@@ -975,4 +976,206 @@ test("Mobile mixed kept app shows per-part 'From …' stamp on frozen stats and 
   expect(screen.text()).not.toContain("From 2 January, 03:10");
   await screen.close();
   screen = undefined;
+});
+
+test("Finding 19: phone Orders page never stutters search placeholder, renders one search box, hides false saved bar on fresh cache, and shows compact stat strip", async () => {
+  expect(searchPlaceholder("Search orders")).toBe("Search orders…");
+  expect(searchPlaceholder("Orders")).toBe("Search orders…");
+  expect(searchA11yLabel("Search orders")).toBe("Search orders");
+  expect(isRealUpdateWords("Everything is up to date.")).toBe(false);
+  expect(isRealUpdateWords("Added a priority filter")).toBe(true);
+
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  // Match FreshFold Orders Desk structure: 3-column stat row + "Search orders" filter + table with >6 rows
+  doc.components.cmp_filters01 = {
+    type: "filters",
+    fields: [
+      { id: "flt_search01", key: "q", label: "Search orders", input: "text" },
+      { id: "flt_status01", key: "status", label: "Status", input: "select", options: [{ label: "Washing", value: "washing" }] },
+    ],
+  };
+  doc.components.cmp_stat01 = { type: "widget", kind: "stat", label: "Total orders", value: 300 };
+  doc.components.cmp_stat02 = { type: "widget", kind: "stat", label: "Rush orders", value: 75, tone: "warning" };
+  doc.components.cmp_stat03 = { type: "widget", kind: "stat", label: "Available drivers", value: 5, tone: "success" };
+  doc.components.cmp_kpis01 = {
+    type: "columns",
+    columns: [
+      { id: "itm_col01", children: ["cmp_stat01"] },
+      { id: "itm_col02", children: ["cmp_stat02"] },
+      { id: "itm_col03", children: ["cmp_stat03"] },
+    ],
+  };
+  doc.pages.pg_orders01!.components = ["cmp_kpis01", "cmp_filters01", "cmp_table01"];
+
+  const summary = makeLaundrySummary({
+    news: { release: 2, words: "Everything is up to date.", at: NOW },
+    hasNews: true,
+  });
+
+  const manyRows = Array.from({ length: 10 }, (_, i) => ({
+    id: `ord_${i + 1}`,
+    order_number: `LD-10000${i + 1}`,
+    customer_name: `Customer ${i + 1}`,
+    status: i % 2 === 0 ? "picked_up" : "washing",
+    notes: "Standard",
+  }));
+
+  let staleError = false;
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.get": () => ({ summary, doc, version: null }),
+    "apps.page": () => ({
+      ...makeOrdersPageResult(),
+      sources: {
+        qry_orders01: staleError
+          ? {
+            queryId: "qry_orders01",
+            status: "cached",
+            cached: true,
+            stale: true,
+            errorKind: "server_away",
+            errorMessage: "FreshFold Laundry isn't answering.",
+            canRetry: true,
+            page: 1,
+            pageSize: 15,
+            total: 300,
+            hasMore: true,
+            fetchedAt: NOW,
+            rows: manyRows,
+          }
+          : {
+            queryId: "qry_orders01",
+            status: "cached",
+            cached: true,
+            stale: false,
+            page: 1,
+            pageSize: 15,
+            total: 300,
+            hasMore: true,
+            fetchedAt: NOW,
+            rows: manyRows,
+          },
+      },
+    }),
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("LD-100001"));
+
+  const text = screen.text();
+  expect(text).toContain("Total orders");
+  expect(text).toContain("300");
+  expect(text).toContain("Rush orders");
+  expect(text).toContain("Available drivers");
+  // No false "Showing saved" bar on fresh online cache hit, and no bogus "Everything is up to date." banner
+  expect(text).not.toContain("Showing saved");
+  expect(text).not.toContain("Everything is up to date.");
+  // Only ONE search input on the page, and no stuttering "Search search orders…"
+  expect(screen.labelled("Search orders").length).toBe(1);
+  expect(screen.labelled("Search Today's Orders").length).toBe(0);
+  expect(screen.labelled("Search Search orders").length).toBe(0);
+
+  // When a live refresh actually fails and falls back to stale cache, show the error bar with Try again
+  staleError = true;
+  await until(() => screen!.labelled("Refresh")[0]?.dataset.busy !== "true");
+  screen.labelled("Refresh")[0]!.press!();
+  await until(() => screen!.text().includes("Showing what was there"));
+  expect(screen.text()).toContain("Try again");
+});
+
+test("Finding 27: Company screen uses Person role, dates and names in What's new (no 'Update 2'), and hides Go back when unchanged", async () => {
+  const status: CompanySetupStatus = {
+    connected: true,
+    role: "person",
+    release: 2,
+    latestRelease: 2,
+    syncedAt: NOW,
+    firstSteps: [],
+    items: [
+      { id: "si1", kind: "app", itemId: "freshfold-orders", label: "FreshFold Orders Desk", state: "on", release: 2, must: true, canGoBack: false, conflicts: [] },
+      { id: "si2", kind: "connection", itemId: "laundry", label: "FreshFold Laundry", state: "on", release: 2, must: true, canGoBack: false, conflicts: [] },
+      { id: "si3", kind: "skill", itemId: "dispatch-rules", label: "Dispatch rules", state: "on", release: 2, must: false, canGoBack: true, conflicts: [] },
+    ],
+    news: [
+      { release: 2, at: NOW, words: "Everything is up to date." },
+      { release: 3, at: NOW, words: "Everything is up to date. Updated Dispatch rules." },
+      { release: 1, at: NOW, words: "FreshFold Orders Desk: Added rush priority badge." },
+      { release: 2, at: NOW, words: "Added FreshFold Laundry connection." },
+    ],
+  };
+
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "company.setup.status": () => status,
+    "company.setup.releases": () => ({
+      releases: [{ number: 2, at: NOW, author: "Dana Ops", words: "Added FreshFold Laundry", itemCount: 3 }],
+    }),
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(CompanySettingsScreen));
+  await until(() => screen!.text().includes("FreshFold Orders Desk"));
+
+  const text = screen.text();
+  // Role is Person, not Member; no raw "Update 2" / "Update 1" badges or "release 2"
+  expect(text).toContain("Person");
+  expect(text).not.toContain("Member");
+  expect(text).not.toContain("Update 2");
+  expect(text).not.toContain("Update 1");
+  expect(text).not.toContain("release 2");
+  // No-op "Everything is up to date." filtered out; real items show names & formatted date
+  expect(text).not.toContain("Everything is up to date.");
+  expect(text).toContain("Company setup");
+  expect(text).toContain("Added rush priority badge.");
+  expect(text).toContain("20 Dec");
+  // Go back appears ONLY for the 1 item with canGoBack: true (not the 2 freshly installed unchanged items)
+  expect(screen.labelled("Go back").length).toBe(1);
+});
+
+test("Chat UiPart turns Keep as app into Open app after keeping", async () => {
+  screen = await openScreen(
+    createElement(UiPart, {
+      ui: {
+        id: "ui_rush01" as any,
+        threadId: "thr_rush01" as any,
+        title: "Today's Late Rush Orders",
+        fallback: "Late rush orders summary",
+        kind: "blocks",
+        payload: {
+          blocks: [
+            {
+              type: "table",
+              rowIdKey: "id",
+              title: "Rush queue",
+              columns: [
+                { key: "id", label: "Order" },
+                { key: "status", label: "Status", kind: "badge" },
+              ],
+              rows: [{ id: "LD-100001", status: "OUT_FOR_DELIVERY" }],
+            },
+          ],
+        },
+        createdAt: NOW,
+      },
+      onKeepAsApp: async () => ({
+        summary: { id: "app_kept01", name: "Today's Late Rush Orders" } as any,
+        doc: { id: "app_kept01", name: "Today's Late Rush Orders" } as any,
+        version: {} as any,
+      }),
+    }),
+  );
+
+  await until(() => screen!.text().includes("Out for delivery"));
+  expect(screen.text()).toContain("Out for delivery");
+  screen.labelled("Keep as app")[0]!.press!();
+  await until(() => screen!.labelled("Open app").length === 1);
+  expect(screen.labelled("Keep as app").length).toBe(0);
 });

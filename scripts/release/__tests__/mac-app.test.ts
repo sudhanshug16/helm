@@ -34,8 +34,12 @@ test("Release requires release-macos and release-linux (amd64 + arm64), tests Bl
   const linuxJob = yaml.slice(yaml.indexOf("  release-linux:"), yaml.indexOf("  release-macos:"));
   expect(linuxJob).toContain("arch: amd64");
   expect(linuxJob).toContain("arch: arm64");
+  expect(linuxJob).toContain("runner: ubuntu-24.04");
+  expect(linuxJob).toContain("runner: ubuntu-24.04-arm");
   expect(linuxJob).toContain("appimage_arch: amd64");
   expect(linuxJob).toContain("appimage_arch: aarch64");
+  expect(linuxJob).toContain("build-gtk4-layer-shell.sh");
+  expect(linuxJob).not.toContain("libgtk4-layer-shell-dev");
   expect(linuxJob).not.toContain("Helm-Small");
   expect(linuxJob).not.toContain("continue-on-error: true");
   expect(linuxJob).toContain("blood test\n");
@@ -44,9 +48,18 @@ test("Release requires release-macos and release-linux (amd64 + arm64), tests Bl
     expect(linuxJob).toContain(check);
   }
 
+  const winJob = yaml.slice(yaml.indexOf("  release-windows:"), yaml.indexOf("  release-linux:"));
+  expect(winJob).toContain('Helm_$($env:VERSION)_x64.exe');
+  expect(winJob).toContain('Helm_$($env:VERSION)_x64.zip');
+  expect(winJob).not.toContain("continue-on-error: true");
+  expect(winJob).toContain("blood test\n");
+  expect(winJob.indexOf("blood test\n")).toBeLessThan(winJob.indexOf("apps/mac/scripts/build-windows.ps1"));
+  expect(winJob).toContain("verify-windows.ps1");
+
   const publish = yaml.slice(yaml.indexOf("  publish-release:"));
   expect(publish).toMatch(/needs:\s*\[[^\]]*release-macos[^\]]*\]/);
   expect(publish).toMatch(/needs:\s*\[[^\]]*release-linux[^\]]*\]/);
+  expect(publish).toMatch(/needs:\s*\[[^\]]*release-windows[^\]]*\]/);
 
   const desktopPkg = text("apps/desktop/package.json");
   expect(desktopPkg).not.toMatch(/electron/i);
@@ -59,4 +72,5 @@ test("the compiler is the version that the app names, with a checksum for it", (
   for (const target of ["macos-arm64", "linux-x86_64", "linux-arm64"]) {
     expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  blood-${ver}-${target}\\.tar\\.gz$`, "m"));
   }
+  expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  blood-${ver}-windows-x86_64\\.zip$`, "m"));
 });

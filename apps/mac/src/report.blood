@@ -53,7 +53,7 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick
         }
         "diagnostics.get" => { app.work("report", "diagnostics", call.id); .Later }
         "logs.open" => {
-            if std.os.target() is .Linux {
+            if std.os.target() is .Linux || std.os.target() is .Windows {
                 let ok = helm.links.Native.folder("${app.config.own}/logs") == 1
                 return .Now(if ok { "true" } else { "false" })
             }
@@ -227,8 +227,8 @@ pub fn envelope(c: Crash, config: helm.Config, system: str, at: std.time.Timesta
     for i in 0..c.frames.len() { frames.push(c.frames[c.frames.len() - 1 - i].clone()) }
     let version = if c.version.is_empty() { config.version } else { c.version }
     let trace = if frames.is_empty() { "" } else { ",\"stacktrace\":{\"frames\":[${std.text.join(frames, ",")}]}" }
-    let sdk_name = if std.os.target() is .Linux { "helm.linux" } else { "helm.mac" }
-    let os_name = if std.os.target() is .Linux { "Linux" } else { "macOS" }
+    let sdk_name = match std.os.target() { .Linux => "helm.linux", .Windows => "helm.windows", _ => "helm.mac" }
+    let os_name = match std.os.target() { .Linux => "Linux", .Windows => "Windows", _ => "macOS" }
     let event = std.text.join([
         "{\"event_id\":\"${c.id}\",\"timestamp\":${at.ns / 1_000_000_000},\"platform\":\"native\",\"level\":\"fatal\""
         "\"release\":${helm.quote("helm@$version")},\"environment\":\"${environment(config)}\""
@@ -253,7 +253,7 @@ priv fn look(config: helm.Config) needs { helm.Quick } {
     }
     let before = std.num.parse_i64((std.sys.Fs.read_text(seen) ?? "").trim()) ?? -1
     // The first time ever, older reports are none of this app's: the app before it had the same name.
-    if before >= 0 && !(std.os.target() is .Linux) {
+    if before >= 0 && std.os.target() is .MacOs {
         let dir = "${config.home}/Library/Logs/DiagnosticReports"
         for e in std.sys.Fs.list(dir) ?? [] {
             if !e.name.starts_with("Helm") || !e.name.ends_with(".ips") { continue }

@@ -1,14 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ExternalLink } from "lucide-react";
 import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
   CHAT_UI_MIN_HEIGHT,
+  SANDBOX_CONNECTION_ALLOWLIST,
+  SANDBOX_SHELL_HEADERS,
   type AutomationUiRenderResult,
 } from "@helm/protocol";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import type { IssueDraft } from "../lib/automations";
 import { errorText } from "../store/useHelmStore";
-import { validWebUrl } from "./ui";
+import { cx, openExternal, validWebUrl } from "./ui";
 
 /**
  * The one sandbox for all untrusted HTML in Helm (chat `helm_show` HTML, MCP Apps `ui://`,
@@ -37,6 +40,7 @@ import { validWebUrl } from "./ui";
  *   `notifications/message`, `ping`).
  */
 
+export { SANDBOX_CONNECTION_ALLOWLIST, SANDBOX_SHELL_HEADERS };
 export const SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';";
 /** Only scripts may run: no same-origin, top navigation, popups, forms, or modals. */
@@ -305,6 +309,14 @@ export function bridgeScript(nonce: string, initialData: unknown, initialTheme: 
     }
   });
   var initial = ${scriptJson(initialData)};
+  // Disable WebRTC / WebTransport constructors inside the sandbox before user markup runs (defense in depth alongside Connection-Allowlist: ()).
+  try {
+    ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription", "RTCIceCandidate", "WebTransport"].forEach(function (name) {
+      if (name in window) {
+        Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+      }
+    });
+  } catch (e) {}
   var api = {
     initialData: initial,
     data: initial,
@@ -432,6 +444,114 @@ ${bodyHtml}
   return doc;
 }
 
+/* ------------------------------ view safety gates ------------------------------ */
+
+const SPAM_IGNORE_LIMIT = 2;
+
+export interface PendingLinkRequest {
+  href: string;
+  host: string;
+}
+
+export function parseLinkHost(href: string): string {
+  try {
+    return new URL(href).host;
+  } catch {
+    return href;
+  }
+}
+
+export interface ViewLinkGate {
+  request(rawUrl: string): { kind: "invalid" } | { kind: "ignored" } | { kind: "prompt"; link: PendingLinkRequest };
+  confirm(): string | undefined;
+  cancel(): void;
+  noteUserClick(): void;
+  pending(): PendingLinkRequest | null;
+  isMuted(): boolean;
+}
+
+/**
+ * Enforces the link-opening rule for untrusted views:
+ * - A view never opens an address by itself.
+ * - At most one address waits for confirmation at a time.
+ * - After Open or Cancel, the view may ask again at most after the person's own click into the view.
+ * - A view that keeps asking without waiting is muted and ignored.
+ */
+export function createViewLinkGate(): ViewLinkGate {
+  let current: PendingLinkRequest | null = null;
+  let awaitingClick = false;
+  let ignoredCount = 0;
+  let muted = false;
+
+  return {
+    request(rawUrl: string) {
+      const href = validWebUrl(rawUrl);
+      if (!href) return { kind: "invalid" };
+      if (muted) return { kind: "ignored" };
+      if (current !== null || awaitingClick) {
+        ignoredCount += 1;
+        if (ignoredCount >= SPAM_IGNORE_LIMIT) muted = true;
+        return { kind: "ignored" };
+      }
+      current = { href, host: parseLinkHost(href) };
+      return { kind: "prompt", link: current };
+    },
+    confirm() {
+      if (!current) return undefined;
+      const href = current.href;
+      current = null;
+      awaitingClick = true;
+      return href;
+    },
+    cancel() {
+      if (!current) return;
+      current = null;
+      awaitingClick = true;
+    },
+    noteUserClick() {
+      if (!muted && current === null) awaitingClick = false;
+    },
+    pending: () => current,
+    isMuted: () => muted,
+  };
+}
+
+export interface ViewDraftGate {
+  request(rawText: string): { kind: "invalid" } | { kind: "ignored" } | { kind: "draft"; text: string };
+  noteUserClick(): void;
+  isMuted(): boolean;
+}
+
+/**
+ * Enforces the message-drafting rule for untrusted views:
+ * - A view never sends a message by itself; text is placed in the composer as a draft.
+ * - At most one draft is accepted per user interaction; a view that floods drafts is muted and ignored.
+ */
+export function createViewDraftGate(): ViewDraftGate {
+  let awaitingClick = false;
+  let ignoredCount = 0;
+  let muted = false;
+
+  return {
+    request(rawText: string) {
+      const text = rawText.trim().slice(0, MAX_UI_MESSAGE_CHARS);
+      if (!text) return { kind: "invalid" };
+      if (muted) return { kind: "ignored" };
+      if (awaitingClick) {
+        ignoredCount += 1;
+        if (ignoredCount >= SPAM_IGNORE_LIMIT) muted = true;
+        return { kind: "ignored" };
+      }
+      awaitingClick = true;
+      return { kind: "draft", text };
+    },
+    noteUserClick() {
+      if (!muted) awaitingClick = false;
+    },
+    isMuted: () => muted,
+  };
+}
+
 /* ------------------------------ parent-side bridge ------------------------------ */
 
 interface WindowLike { postMessage(message: unknown, targetOrigin: string): void }
@@ -453,6 +573,10 @@ export interface SandboxBridgeOptions {
   getToolResult?: () => unknown;
   /** Whether the frame has declared actions/tools it may ask Helm to invoke. */
   hasTools?: boolean;
+  /** Shared link-confirmation gate (optional; created per bridge if omitted). */
+  linkGate?: ViewLinkGate;
+  /** Shared draft-message gate (optional; created per bridge if omitted). */
+  draftGate?: ViewDraftGate;
   /** Chat / MCP Apps action callback (MUST enforce allowlist + parent confirmation on non-read-only!). */
   onToolCall?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
   /** Optional refresh callback for app code parts (`window.helmApp.refresh()`). */
@@ -462,8 +586,10 @@ export interface SandboxBridgeOptions {
   onPong?: (id: string | number) => void;
   onRuntimeError?: (message: string) => void;
   onSizeChange?: (size: { width?: number; height: number }) => void;
-  onOpenLink?: (url: string) => void | Promise<void>;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  /** Called to show Helm's own "Open this address?" bar — NEVER opens the URL directly. */
+  onLinkRequest?: (link: PendingLinkRequest) => void;
+  /** Called to place text in the chat composer as a draft — NEVER sends a message directly. */
+  onDraftMessage?: (text: string) => void;
   onDisplayModeChange?: (mode: SandboxDisplayMode) => SandboxDisplayMode | void;
   onModelContext?: (ctx: { content?: unknown; structuredContent?: Record<string, unknown> }) => void;
   onLog?: (level: string, data: unknown) => void;
@@ -517,6 +643,8 @@ function buildHostContext(options: SandboxBridgeOptions) {
  * or `"handled"`.
  */
 export function createSandboxBridge(options: SandboxBridgeOptions) {
+  const linkGate = options.linkGate ?? createViewLinkGate();
+  const draftGate = options.draftGate ?? createViewDraftGate();
   const postToFrame = (message: unknown) => {
     options.getFrame()?.postMessage(message, "*");
   };
@@ -620,19 +748,37 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
             return "handled";
           }
           case "openLink": {
-            const url = typeof data.url === "string" ? validWebUrl(data.url) : undefined;
-            if (!url) { replyHelm(id, { ok: false, error: "Only http and https links are allowed." }); return "rejected"; }
-            if (options.onOpenLink) await options.onOpenLink(url);
-            else if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
-            replyHelm(id, { ok: true });
+            const rawUrl = typeof data.url === "string" ? data.url : "";
+            const outcome = linkGate.request(rawUrl);
+            if (outcome.kind === "invalid") {
+              replyHelm(id, { ok: false, error: "Only http and https links are allowed." });
+              return "rejected";
+            }
+            if (outcome.kind === "ignored") {
+              replyHelm(id, { ok: false, error: "Link request ignored." });
+              return "ignored";
+            }
+            options.onLinkRequest?.(outcome.link);
+            replyHelm(id, { ok: true, result: { pending: true } });
             return "handled";
           }
           case "sendMessage": {
-            const text = typeof data.text === "string" ? data.text.trim().slice(0, MAX_UI_MESSAGE_CHARS) : "";
-            if (!text) { replyHelm(id, { ok: false, error: "Message text is empty." }); return "rejected"; }
-            if (!options.onSendMessage) { replyHelm(id, { ok: false, error: "Sending messages is not enabled here." }); return "rejected"; }
-            await options.onSendMessage(text);
-            replyHelm(id, { ok: true });
+            const rawText = typeof data.text === "string" ? data.text : "";
+            if (!options.onDraftMessage) {
+              replyHelm(id, { ok: false, error: "Drafting messages is not enabled here." });
+              return "rejected";
+            }
+            const outcome = draftGate.request(rawText);
+            if (outcome.kind === "invalid") {
+              replyHelm(id, { ok: false, error: "Message text is empty." });
+              return "rejected";
+            }
+            if (outcome.kind === "ignored") {
+              replyHelm(id, { ok: false, error: "Message draft request ignored." });
+              return "ignored";
+            }
+            options.onDraftMessage(outcome.text);
+            replyHelm(id, { ok: true, result: { drafted: true } });
             return "handled";
           }
           default:
@@ -717,31 +863,42 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
           return "handled";
         }
         case "ui/open-link": {
-          const url = typeof params.url === "string" ? validWebUrl(params.url) : undefined;
-          if (!url) {
+          const rawUrl = typeof params.url === "string" ? params.url : "";
+          const outcome = linkGate.request(rawUrl);
+          if (outcome.kind === "invalid") {
             replyRpcError(id, -32000, "Invalid URL: only http and https links are permitted.");
             return "rejected";
           }
-          if (options.onOpenLink) await options.onOpenLink(url);
-          else if (typeof window !== "undefined") window.open(url, "_blank", "noopener,noreferrer");
-          replyRpc(id, {});
+          if (outcome.kind === "ignored") {
+            replyRpcError(id, -32000, "Link request ignored.");
+            return "ignored";
+          }
+          options.onLinkRequest?.(outcome.link);
+          replyRpc(id, { pending: true });
           return "handled";
         }
         case "ui/message": {
           const content = isRecord(params.content) ? params.content : undefined;
-          const text = content?.type === "text" && typeof content.text === "string"
-            ? content.text.trim().slice(0, MAX_UI_MESSAGE_CHARS)
-            : "";
-          if (params.role !== "user" || !text) {
+          const rawText = content?.type === "text" && typeof content.text === "string" ? content.text : "";
+          if (params.role !== "user" || !rawText.trim()) {
             replyRpcError(id, -32602, "Invalid message format: expected role \"user\" with text content.");
             return "rejected";
           }
-          if (!options.onSendMessage) {
-            replyRpcError(id, -32000, "Message sending is not enabled here.");
+          if (!options.onDraftMessage) {
+            replyRpcError(id, -32000, "Message drafting is not enabled here.");
             return "rejected";
           }
-          await options.onSendMessage(text);
-          replyRpc(id, {});
+          const outcome = draftGate.request(rawText);
+          if (outcome.kind === "invalid") {
+            replyRpcError(id, -32602, "Message text is empty.");
+            return "rejected";
+          }
+          if (outcome.kind === "ignored") {
+            replyRpcError(id, -32000, "Message draft request ignored.");
+            return "ignored";
+          }
+          options.onDraftMessage(outcome.text);
+          replyRpc(id, { drafted: true });
           return "handled";
         }
         case "ui/request-display-mode": {
@@ -809,8 +966,10 @@ export interface AppSandboxFrameProps {
   className?: string;
   onToolCall?: SandboxBridgeOptions["onToolCall"];
   onRefresh?: SandboxBridgeOptions["onRefresh"];
-  onOpenLink?: SandboxBridgeOptions["onOpenLink"];
-  onSendMessage?: SandboxBridgeOptions["onSendMessage"];
+  /** Invoked ONLY after the user clicks Helm's own "Open" button. Defaults to `openExternal`. */
+  onOpenLink?: (url: string) => void | Promise<void>;
+  /** Invoked to place text into the chat composer as a draft (never auto-sent). */
+  onDraftMessage?: (text: string) => void;
   onDisplayModeChange?: SandboxBridgeOptions["onDisplayModeChange"];
   onModelContext?: SandboxBridgeOptions["onModelContext"];
   onError?: (message: string) => void;
@@ -835,14 +994,14 @@ export function AppSandboxFrame({
   toolInput,
   toolResult,
   hasTools = false,
-  bootTimeoutMs = 3_000,
+  bootTimeoutMs = 5_000,
   pingIntervalMs = 3_500,
   hangTimeoutMs = 2_500,
   className,
   onToolCall,
   onRefresh,
   onOpenLink,
-  onSendMessage,
+  onDraftMessage,
   onDisplayModeChange,
   onModelContext,
   onError,
@@ -860,15 +1019,18 @@ export function AppSandboxFrame({
     autoHeight ? clampHeight(initialHeight ?? 240) : (initialHeight ?? 560),
   );
   const [failed, setFailed] = useState(false);
+  const [pendingLink, setPendingLink] = useState<PendingLinkRequest | null>(null);
+  const linkGateRef = useRef<ViewLinkGate>(createViewLinkGate());
+  const draftGateRef = useRef<ViewDraftGate>(createViewDraftGate());
 
   const latest = useRef({
     params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
-    onToolCall, onRefresh, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
+    onToolCall, onRefresh, onOpenLink, onDraftMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
     displayMode, minHeight, maxHeight, autoHeight,
   });
   latest.current = {
     params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
-    onToolCall, onRefresh, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
+    onToolCall, onRefresh, onOpenLink, onDraftMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
     displayMode, minHeight, maxHeight, autoHeight,
   };
 
@@ -901,11 +1063,27 @@ export function AppSandboxFrame({
   // Pre-check huge documents before mounting the iframe.
   useEffect(() => {
     setFailed(false);
+    setPendingLink(null);
+    linkGateRef.current = createViewLinkGate();
+    draftGateRef.current = createViewDraftGate();
     if (html.length > MAX_SANDBOX_DOC_BYTES) {
       setFailed(true);
       latest.current.onError?.(`View HTML exceeds the ${Math.floor(MAX_SANDBOX_DOC_BYTES / 1024)} KB size limit.`);
     }
   }, [html]);
+
+  const confirmPendingLink = useCallback(() => {
+    const href = linkGateRef.current.confirm();
+    setPendingLink(null);
+    if (!href) return;
+    if (latest.current.onOpenLink) void latest.current.onOpenLink(href);
+    else void openExternal(href).catch(() => undefined);
+  }, []);
+
+  const cancelPendingLink = useCallback(() => {
+    linkGateRef.current.cancel();
+    setPendingLink(null);
+  }, []);
 
   useEffect(() => {
     if (failed) return;
@@ -928,6 +1106,13 @@ export function AppSandboxFrame({
       latest.current.onError?.(reason);
     };
 
+    // One boot deadline from mount covering both shell load (`ready`) and view boot (`booted`/`ui/initialize`).
+    if (bootTimeoutMs > 0) {
+      bootTimer = setTimeout(() => {
+        if (!booted.current) failFrame("The view stopped responding while loading.");
+      }, bootTimeoutMs);
+    }
+
     const startPingLoop = () => {
       if (pingInterval || pingIntervalMs <= 0) return;
       pingInterval = setInterval(() => {
@@ -949,6 +1134,8 @@ export function AppSandboxFrame({
       api,
       hasTools,
       maxHeight,
+      linkGate: linkGateRef.current,
+      draftGate: draftGateRef.current,
       getFrame: () => frame.current?.contentWindow,
       getParams: () => latest.current.params ?? {},
       getTheme: () => readHelmSandboxTheme(),
@@ -971,11 +1158,6 @@ export function AppSandboxFrame({
             theme: readHelmSandboxTheme(),
           });
           frame.current?.contentWindow?.postMessage({ __helmAppHost: "render", doc }, "*");
-          if (bootTimeoutMs > 0) {
-            bootTimer = setTimeout(() => {
-              if (!booted.current) failFrame("The view stopped responding while loading.");
-            }, bootTimeoutMs);
-          }
         } catch (err) {
           failFrame(errorText(err));
         }
@@ -1000,8 +1182,8 @@ export function AppSandboxFrame({
         setHeight(clamped);
         latest.current.onHeightChange?.(clamped);
       },
-      onOpenLink: (url) => latest.current.onOpenLink?.(url),
-      onSendMessage: (text) => latest.current.onSendMessage?.(text),
+      onLinkRequest: (link) => setPendingLink(link),
+      ...(onDraftMessage ? { onDraftMessage: (text: string) => latest.current.onDraftMessage?.(text) } : {}),
       onDisplayModeChange: (mode) => latest.current.onDisplayModeChange?.(mode),
       onModelContext: (ctx) => latest.current.onModelContext?.(ctx),
       onResult: (result, used) => latest.current.onResult?.(result, used),
@@ -1011,6 +1193,15 @@ export function AppSandboxFrame({
 
     const listener = (event: MessageEvent) => { void handle(event); };
     window.addEventListener("message", listener);
+
+    // Detect real parent-side focus transfer into the sandbox iframe (cannot be forged by frame JS).
+    const onWindowBlur = () => {
+      if (typeof document !== "undefined" && document.activeElement === frame.current) {
+        linkGateRef.current.noteUserClick();
+        draftGateRef.current.noteUserClick();
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
 
     // Push live dark/light theme changes into the open sandbox frame immediately.
     let themeObserver: MutationObserver | undefined;
@@ -1038,12 +1229,14 @@ export function AppSandboxFrame({
         // ignore teardown errors
       }
       window.removeEventListener("message", listener);
+      window.removeEventListener("blur", onWindowBlur);
     };
-  }, [api, html, automationId, nonce, failed, hasTools, maxHeight, bootTimeoutMs, pingIntervalMs, hangTimeoutMs]);
+  }, [api, html, automationId, nonce, failed, hasTools, maxHeight, bootTimeoutMs, pingIntervalMs, hangTimeoutMs, Boolean(onDraftMessage)]);
 
   if (failed) return null;
 
-  return <iframe
+  const isFullscreen = displayMode === "fullscreen";
+  const iframeEl = <iframe
     ref={frame}
     key={nonce}
     title={`${automationName ?? automationId} (sandboxed)`}
@@ -1062,7 +1255,65 @@ export function AppSandboxFrame({
         latest.current.onError?.("The view attempted to navigate away.");
       }
     }}
-    className={className ?? "block w-full rounded-xl border border-line bg-surface"}
-    style={displayMode === "fullscreen" ? { width: "100%", height: "100%", minHeight } : { width: "100%", height }}
+    className={cx(
+      className ?? "block w-full rounded-xl border border-line bg-surface",
+      pendingLink && !className && "rounded-b-none border-b-0",
+      isFullscreen && "min-h-0 flex-1",
+    )}
+    style={isFullscreen ? { width: "100%", height: "100%", minHeight } : { width: "100%", height }}
   />;
+
+  return (
+    <div
+      className={cx("@container flex w-full min-w-0 flex-col", isFullscreen && "h-full min-h-0")}
+      data-app-sandbox-wrap={automationId}
+    >
+      {iframeEl}
+      {pendingLink && (
+        <div
+          role="region"
+          aria-label="Open external address confirmation"
+          data-sandbox-link-confirm
+          className={cx(
+            "flex flex-col gap-2.5 border-t border-line bg-field px-3.5 py-2.5 text-xs @min-[480px]:flex-row @min-[480px]:items-start @min-[480px]:justify-between @min-[480px]:gap-3 @min-[480px]:py-2",
+            !className && "rounded-b-xl border-x border-b border-line",
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <ExternalLink size={13} aria-hidden className="mt-0.5 shrink-0 text-fg-3" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                <span className="font-medium text-fg">Open this address?</span>
+                <span className="font-medium text-fg-2 break-all" data-sandbox-link-host>{pendingLink.host}</span>
+              </div>
+              <p
+                className="max-h-28 overflow-y-auto font-mono text-[11px] leading-snug text-fg-2 break-all [overflow-wrap:anywhere] selectable"
+                data-sandbox-link-url
+              >
+                {pendingLink.href}
+              </p>
+            </div>
+          </div>
+          <div className="flex w-full shrink-0 items-center justify-end gap-2 @min-[480px]:w-auto @min-[480px]:gap-1.5 @min-[480px]:self-center">
+            <button
+              type="button"
+              className="btn h-11 min-w-[84px] px-4 text-sm @min-[480px]:h-7 @min-[480px]:min-w-0 @min-[480px]:px-2.5 @min-[480px]:text-xs"
+              data-sandbox-link-cancel
+              onClick={cancelPendingLink}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary h-11 min-w-[84px] px-4 text-sm @min-[480px]:h-7 @min-[480px]:min-w-0 @min-[480px]:px-2.5 @min-[480px]:text-xs"
+              data-sandbox-link-open
+              onClick={confirmPendingLink}
+            >
+              Open
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }

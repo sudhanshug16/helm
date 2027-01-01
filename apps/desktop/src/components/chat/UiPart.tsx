@@ -1,6 +1,8 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, BookmarkPlus, ExternalLink, FileText, Maximize2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react";
 import {
+  CHAT_UI_MAX_HEIGHT,
+  CHAT_UI_MIN_HEIGHT,
   mcpAppBlockedDomains,
   type AutomationUiBlock,
   type AutomationUiSpec,
@@ -23,8 +25,10 @@ export interface UiPartProps {
   call?: ToolCall;
   /** Compact spacing for side chats or narrow panes. */
   compact?: boolean;
-  /** Forward a follow-up message from an interactive MCP App (`ui/message`). */
-  onSendMessage?: (text: string) => void | Promise<void>;
+  /** Place a follow-up message from an interactive HTML / MCP App into the composer as a draft (never auto-sent). */
+  onDraftMessage?: (text: string) => void;
+  /** Override opening an external URL after the person explicitly clicks Helm's "Open" button. */
+  onOpenLink?: (url: string) => void | Promise<void>;
   /** Override action RPC (defaults to `chats.uiAction` on the active pod). */
   onRunAction?: (input: {
     uiId: ChatUi["id"];
@@ -259,7 +263,7 @@ function UiFallbackBody({
           </div>
           {onRetry && (
             <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={onRetry}>
-              <RotateCcw size={11} /> Try again
+              <RotateCcw size={11} /> Show again
             </button>
           )}
         </div>
@@ -282,7 +286,8 @@ interface PendingConfirmation {
 export function UiPart({
   ui: initialUi,
   compact = false,
-  onSendMessage,
+  onDraftMessage,
+  onOpenLink,
   onRunAction,
   onKeepAsApp,
   onRefreshApp,
@@ -294,6 +299,13 @@ export function UiPart({
   const [showText, setShowText] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
+  const [lastHeight, setLastHeight] = useState(() =>
+    Math.max(CHAT_UI_MIN_HEIGHT, Math.min(CHAT_UI_MAX_HEIGHT, initialUi.payload.height ?? 240)),
+  );
+  const isSandboxedKind = ui.kind === "html" || ui.kind === "mcp_app";
+  const hasIO = typeof IntersectionObserver === "function";
+  const [sandboxActive, setSandboxActive] = useState(() => !hasIO);
+  const cardRef = useRef<HTMLElement>(null);
 
   // Action state & confirmation queue
   const [actionBusy, setActionBusy] = useState(false);
@@ -317,12 +329,51 @@ export function UiPart({
     if (prevUiId.current !== initialUi.id) {
       prevUiId.current = initialUi.id;
       setBrokenReason(undefined);
+      setLastHeight(Math.max(CHAT_UI_MIN_HEIGHT, Math.min(CHAT_UI_MAX_HEIGHT, initialUi.payload.height ?? 240)));
     }
     setAppSnapshot({
       data: initialUi.payload.snapshot,
       at: initialUi.payload.snapshotAt ?? initialUi.createdAt,
     });
   }, [initialUi]);
+
+  // Mount sandboxed iframes only near the scroll viewport and unmount them far offscreen so
+  // chats with dozens of views scroll smoothly (<50 ms frames) and release iframe memory.
+  useEffect(() => {
+    if (!isSandboxedKind || !hasIO) {
+      setSandboxActive(true);
+      return;
+    }
+    const el = cardRef.current;
+    if (!el) return;
+    let firstCallback = true;
+    let mountTimer: ReturnType<typeof setTimeout> | undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.some((entry) => entry.isIntersecting);
+        if (mountTimer) { clearTimeout(mountTimer); mountTimer = undefined; }
+        if (visible) {
+          if (firstCallback) {
+            setSandboxActive(true);
+          } else {
+            mountTimer = setTimeout(() => {
+              mountTimer = undefined;
+              setSandboxActive(true);
+            }, 120);
+          }
+        } else {
+          setSandboxActive(false);
+        }
+        firstCallback = false;
+      },
+      { rootMargin: "320px 0px" },
+    );
+    observer.observe(el);
+    return () => {
+      if (mountTimer) clearTimeout(mountTimer);
+      observer.disconnect();
+    };
+  }, [isSandboxedKind, hasIO, ui.id]);
 
   // Hydrate >64 KB payloads spilled to the attachment store.
   const needsBlob = Boolean(
@@ -522,6 +573,7 @@ export function UiPart({
             spec={spec}
             hideTitle
             busy={actionBusy}
+            draftKeyPrefix={`chat.ui.${ui.id}`}
             onAction={(action, payload) => { void runActionWithConfirm(action, payload ?? {}).catch(() => undefined); }}
             onParamsChange={() => undefined}
           />
@@ -533,6 +585,16 @@ export function UiPart({
       if (!ui.payload.html?.trim()) {
         return <UiFallbackBody fallback={ui.fallback} brokenReason="This view has no HTML content." />;
       }
+      if (mode === "inline" && !sandboxActive) {
+        return (
+          <div
+            data-ui-sandbox-placeholder
+            className="w-full bg-surface"
+            style={{ height: lastHeight }}
+            aria-hidden
+          />
+        );
+      }
       return (
         <AppSandboxFrame
           key={`${resetKey}-${mode}`}
@@ -543,14 +605,15 @@ export function UiPart({
           toolInput={mcpData.toolInput}
           toolResult={mcpData.toolResult}
           autoHeight={mode === "inline"}
-          initialHeight={ui.payload.height}
+          initialHeight={mode === "inline" ? lastHeight : ui.payload.height}
           displayMode={mode}
           hasTools={hasActions}
           className="block w-full border-0 bg-transparent"
           onToolCall={runActionWithConfirm}
-          onOpenLink={(url) => void openExternal(url)}
-          onSendMessage={onSendMessage}
+          onOpenLink={onOpenLink ?? ((url) => void openExternal(url))}
+          onDraftMessage={onDraftMessage}
           onDisplayModeChange={handleDisplayModeChange}
+          onHeightChange={(h) => { if (mode === "inline") setLastHeight(h); }}
           onToast={(text) => setNotice({ tone: "neutral", text })}
           onError={handleError}
         />
@@ -584,6 +647,7 @@ export function UiPart({
                 spec={{ title: ui.title, blocks: appSnapshotBlocks }}
                 hideTitle
                 busy={actionBusy || refreshBusy}
+                draftKeyPrefix={`chat.ui.${ui.id}`}
                 onAction={(action, payload) => { void runActionWithConfirm(action, payload ?? {}).catch(() => undefined); }}
                 onParamsChange={() => undefined}
               />
@@ -604,7 +668,13 @@ export function UiPart({
 
   return (
     <section
+      ref={cardRef}
       className="@container my-2 flex min-w-0 flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-card"
+      style={{
+        contentVisibility: "auto",
+        containIntrinsicSize: `auto ${lastHeight + 56}px`,
+        contain: "layout style paint",
+      }}
       aria-label={ui.title}
       data-ui-part={ui.id}
       data-ui-kind={ui.kind}

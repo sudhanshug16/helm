@@ -278,7 +278,7 @@ export function analyzeAppLinks(doc: AppDoc): { reachablePageIds: PageId[]; disc
 }
 
 /** Placeholders used in action confirm text. */
-export const STUDIO_CONFIRM_TOKEN_REGEX = /\{(count|record\.[A-Za-z0-9_.]+)\}/g;
+export const STUDIO_CONFIRM_TOKEN_REGEX = /\{\{?(count|record\.[A-Za-z0-9_.]+)\}?\}/g;
 
 // ---------------------------------------------------------------------------
 // Validator
@@ -975,6 +975,10 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
         });
         component.rowButtons?.forEach((btn, i) => {
           if (btn.action) checkAction(btn.action, `${base}.rowButtons.${i}.action`, { pageId, componentId, rowSource: mainId ?? null });
+          if (q && mainId) {
+            btn.when?.forEach((condition, ci) => checkRowPath(q, mainId, condition.field, `${base}.rowButtons.${i}.when.${ci}.field`, ids));
+            btn.action?.when?.forEach((condition, ci) => checkRowPath(q, mainId, condition.field, `${base}.rowButtons.${i}.action.when.${ci}.field`, ids));
+          }
         });
         if (q && mainId) {
           if (component.rowIdField) checkRowPath(q, mainId, component.rowIdField, `${base}.rowIdField`, ids);

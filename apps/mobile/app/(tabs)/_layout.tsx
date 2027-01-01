@@ -70,8 +70,9 @@ export default function TabsLayout() {
       headerShown: false,
       tabBarActiveTintColor: c.accent,
       tabBarInactiveTintColor: c.muted,
-      tabBarStyle: { backgroundColor: c.panel, borderTopColor: c.line, paddingTop: 4, paddingBottom: 8, height: 64 },
-      tabBarLabelStyle: { fontSize: 11, fontWeight: "700", marginBottom: 2 },
+      tabBarStyle: { backgroundColor: c.panel, borderTopColor: c.line, paddingTop: 6, paddingBottom: 8, minHeight: 64, height: "auto" as unknown as number },
+      tabBarItemStyle: { paddingVertical: 2 },
+      tabBarLabelStyle: { fontSize: 11, fontWeight: "700", marginTop: 2 },
       tabBarBadgeStyle: { backgroundColor: c.red, color: "#ffffff", fontSize: 10, fontWeight: "800" },
       sceneStyle: { backgroundColor: c.bg },
     }}>

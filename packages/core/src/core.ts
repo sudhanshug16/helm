@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
 import {
   type AppId,
   DEFAULT_AGENT_SETTING_KEY,
@@ -75,7 +74,6 @@ import { EventRepository } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
 import { IssueReportsRepository } from "./repositories/issues";
 import { AutomationKvRepository, AutomationRunsRepository } from "./repositories/automations";
-import { FileAppBlobStore, MemoryAppBlobStore, type AppBlobStore } from "./repositories/app-blobs";
 import { AppsRepository, ConflictAnswersRepository, SetupItemsRepository } from "./repositories/apps";
 import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
 import { ProjectRepository } from "./repositories/projects";
@@ -155,8 +153,6 @@ export interface HelmCoreOptions {
   clock?: Clock;
   /** Pods without a heartbeat for this long are reported offline (default 60s). */
   podOfflineAfterMs?: number;
-  /** Content-addressed blob store for large AppDocs (>16 KB); defaults to `<dbDir>/app-blobs` or in-memory. */
-  appBlobs?: AppBlobStore;
 }
 
 const POD_ID_META = "pod_id";
@@ -274,8 +270,6 @@ export class HelmCore {
   readonly skills: SkillStore;
   /** User Habits: the owner's standing preferences in plain English. */
   readonly habits: HabitStore;
-  /** Content-addressed blob store for large AppDocs (>16 KB). */
-  readonly appBlobs: AppBlobStore;
   /** Unified Helm Apps and version history (synced). */
   readonly apps: AppsRepository;
   /** Remembered answers to merge conflicts (synced). */
@@ -335,8 +329,7 @@ export class HelmCore {
       if ("deleted" in change) this.emit({ type: "habit.deleted", habitId: change.deleted });
       else this.emit({ type: "habit.updated", habit: change });
     });
-    this.appBlobs = opts.appBlobs ?? (opts.path && opts.path !== ":memory:" ? new FileAppBlobStore(join(dirname(opts.path), "app-blobs")) : new MemoryAppBlobStore());
-    this.apps = new AppsRepository(ctx, this.appBlobs);
+    this.apps = new AppsRepository(ctx);
     this.conflictAnswers = new ConflictAnswersRepository(ctx);
     this.setupItems = new SetupItemsRepository(ctx);
     this.retireApprovals();

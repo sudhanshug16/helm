@@ -12,6 +12,7 @@
  */
 
 import vm from "node:vm";
+import { LOCK_OPTIONS_BY_KIND } from "@helm/protocol";
 
 export const SETUP_DASHBOARD_STYLE = `
 .st-head { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
@@ -134,36 +135,7 @@ var HelmSetup = (function () {
     first_step: "First step"
   };
 
-  var LOCK_OPTIONS = {
-    app: [
-      { id: "confirm", label: "Confirmation prompts" },
-      { id: "connections", label: "Connections" },
-      { id: "actions", label: "Action buttons" },
-      { id: "*", label: "Whole app (no changes)" }
-    ],
-    connection: [
-      { id: "url", label: "Address" },
-      { id: "auth", label: "Sign-in method" },
-      { id: "*", label: "Whole connection" }
-    ],
-    site: [
-      { id: "url", label: "Web address" },
-      { id: "*", label: "Whole site" }
-    ],
-    skill: [
-      { id: "body", label: "Instructions" },
-      { id: "*", label: "Whole skill" }
-    ],
-    fact: [{ id: "*", label: "Whole fact" }],
-    habit: [{ id: "*", label: "Whole habit" }],
-    dictation_word: [{ id: "*", label: "Spelling" }],
-    dictation_snippet: [{ id: "*", label: "Whole shortcut" }],
-    dictation_config: [{ id: "*", label: "Voice setting" }],
-    schedule: [{ id: "cadence", label: "Timing" }, { id: "*", label: "Whole schedule" }],
-    automation: [{ id: "*", label: "Whole automation" }],
-    harness: [{ id: "*", label: "Whole tool" }],
-    first_step: [{ id: "*", label: "Whole step" }]
-  };
+  var LOCK_OPTIONS = ` + JSON.stringify(LOCK_OPTIONS_BY_KIND) + String.raw`;
 
   var STARTER_ITEMS = [
     { id: "team-chat", kind: "site", label: "Team Chat", description: "Company chat pinned in the sidebar.", who: "everybody", must: true, locked: ["url"], data: { url: "https://chat.example.com" } },
@@ -460,12 +432,14 @@ var HelmSetup = (function () {
         '<label class="st-field-lbl"><span>Who gets it</span><select class="field" data-setup-field="who" data-item-key="' + esc(k) + '">' +
           '<option value="everybody"' + (item.who !== "role" ? " selected" : "") + '>Everybody</option>' +
           '<option value="role:editor"' + (item.who === "role" && item.role === "editor" ? " selected" : "") + '>Editors &amp; admins</option>' +
-          '<option value="role:admin"' + (item.who === "role" && item.role === "admin" ? " selected" : "") + '>Admins only</option>' +
+          (state.canLock || (item.who === "role" && item.role === "admin")
+            ? '<option value="role:admin"' + (item.who === "role" && item.role === "admin" ? " selected" : "") + (!state.canLock ? " disabled" : "") + '>Admins only</option>'
+            : "") +
         "</select></label>" +
       "</div>" +
       '<label class="st-field-lbl"><span>Plain-English note shown to teammates</span><input class="field" data-setup-field="description" data-item-key="' + esc(k) + '" value="' + esc(item.description || "") + '" placeholder="What this is for"></label>' +
-      '<label class="st-check"><input type="checkbox" data-setup-field="must" data-item-key="' + esc(k) + '"' + (item.must ? " checked" : "") + '>' +
-        '<span><strong>Always stays</strong> \u2014 people cannot remove this from their Helm</span></label>' +
+      '<label class="st-check" title="' + esc(state.canLock ? "" : "Only admins can change required items") + '"><input type="checkbox" data-setup-field="must" data-item-key="' + esc(k) + '"' + (item.must ? " checked" : "") + (state.canLock ? "" : " disabled") + '>' +
+        '<span><strong>Always stays</strong> \u2014 people cannot remove this from their Helm' + (state.canLock ? "" : ' <span class="muted">(admins only)</span>') + "</span></label>" +
       '<div class="st-field-lbl"><span>Locked parts' + (state.canLock ? "" : ' <span class="muted">(admins only)</span>') + '</span><div class="st-locks">' + lockHtml + "</div></div>" +
       '<div class="form-row"><button type="button" class="btn small" data-setup-act="toggle-edit" data-item-key="' + esc(k) + '">Done</button></div>' +
     "</div>";
@@ -564,10 +538,10 @@ var HelmSetup = (function () {
           }).join("") +
         "</select></label>" +
         '<label class="st-field-lbl"><span>Name</span><input class="field" name="label" required placeholder="e.g. Company Handbook or Orders Service"></label>' +
-        '<label class="st-field-lbl"><span>Who gets it</span><select class="field" name="who"><option value="everybody">Everybody</option><option value="role:editor">Editors &amp; admins</option><option value="role:admin">Admins only</option></select></label>' +
+        '<label class="st-field-lbl"><span>Who gets it</span><select class="field" name="who"><option value="everybody">Everybody</option><option value="role:editor">Editors &amp; admins</option>' + (state.canLock ? '<option value="role:admin">Admins only</option>' : "") + '</select></label>' +
         (nKind === "site" || nKind === "connection" ? '<label class="st-field-lbl"><span>Address (URL)</span><input class="field" name="url" type="url" placeholder="https://\u2026"></label>' : "") +
         '<label class="st-field-lbl" style="grid-column:1 / -1"><span>Short plain-English note</span><input class="field" name="description" placeholder="What teammates get or what they should do"></label>' +
-        '<label class="st-check" style="grid-column:1 / -1"><input type="checkbox" name="must"><span>Always stays (people cannot remove it)</span></label>' +
+        (state.canLock ? '<label class="st-check" style="grid-column:1 / -1"><input type="checkbox" name="must"><span>Always stays (people cannot remove it)</span></label>' : "") +
         '<div class="form-row" style="grid-column:1 / -1"><button type="submit" class="btn primary small">Add to setup</button><button type="button" class="btn small ghost" data-setup-act="close-picker">Cancel</button></div>' +
       "</form>";
     }
@@ -620,6 +594,19 @@ var HelmSetup = (function () {
 
       body += '<label class="st-field-lbl"><span>Plain-English note for teammates (shown in "What\u2019s new")</span>' +
         '<input class="field" data-setup-release-words="1" value="' + esc(state.releaseWords || diff.autoSummary) + '" placeholder="Describe what changed in one sentence"></label>';
+      if (state.clashes && state.clashes.length) {
+        body += '<div class="st-danger-box" data-setup-clashes="1"><h4>Someone else saved changes while you were editing (Release ' + esc(state.conflictCurrentRelease || "") + ')</h4>' +
+          '<div class="dim" style="font-size:12.5px">Changes to other items were combined automatically, but these items were changed by both of you:</div>' +
+          state.clashes.map(function (c) {
+            return '<div class="st-diff-item rem"><span class="badge danger">Clash</span><div><strong>' + esc(c.label || c.key) + '</strong>' +
+              ' <span class="muted">(' + esc(c.changedBy || "Another admin") + ' \u00b7 Release ' + esc(c.changedInRelease || "") + ')</span>' +
+              '<div style="font-size:12px">' + esc(c.summary || "") + '</div></div></div>';
+          }).join("") +
+          '<div class="form-row">' +
+            '<button type="button" class="btn small primary" data-setup-act="resolve-clash-theirs">Use their changes &amp; keep my others</button>' +
+            '<button type="button" class="btn small" data-setup-act="resolve-clash-mine">Keep mine &amp; update to Release ' + esc(state.conflictCurrentRelease || "") + '</button>' +
+          '</div></div>';
+      }
       if (state.releaseError) {
         body += '<div class="err" style="margin:0">' + esc(state.releaseError) + "</div>";
       }

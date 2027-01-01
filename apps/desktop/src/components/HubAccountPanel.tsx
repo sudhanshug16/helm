@@ -43,7 +43,7 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
     })}>
     {inviting.busy ? <Spinner size={12} /> : <Plus size={12} />} Add a device</button>}>
     <div className="flex flex-col gap-3 p-4">
-      <p className="text-sm text-fg-2">Every device has a key of its own on Helm Hub. Sign one out when you lose it or give it away. A cloud container then starts anew, and agents that run in it stop. Your admin sees this list, but never a key.</p>
+      <p className="text-sm text-fg-2">Every computer and phone signed in to your company appears here. Sign one out when you lose it or stop using it. Your admin sees this list, never your sign-in key.</p>
       {invite && <div className="flex flex-wrap items-center gap-4 rounded-lg border border-line bg-field/40 p-3">
         <QrCode value={invite.url} />
         <div className="flex min-w-0 flex-1 basis-60 flex-col gap-2 text-xs text-fg-2">
@@ -61,7 +61,7 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
         {account.devices.map((device) => <li key={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-2 last:border-0">
           <div className="min-w-0 flex-1">
             <p className="flex min-w-0 items-center gap-1.5 text-sm text-fg"><span className="truncate">{device.label || "Unnamed"}</span>
-              {device.current && <Pill tone="ok">This one</Pill>}{device.kind === "cloud" && <Pill>Cloud container</Pill>}</p>
+              {device.current && <Pill tone="ok">This one</Pill>}{device.kind === "cloud" && <Pill>Cloud computer</Pill>}</p>
             <p className="text-2xs text-fg-3">{device.lastUsedAt ? `Last used ${formatDate(device.lastUsedAt)}` : "Never used"}</p>
           </div>
           {confirming === device.id
@@ -69,7 +69,7 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
                 onClick={() => void signingOut.run(async () => { await api.hubSignOutDevice(device.id); setConfirming(undefined); await load(); })}>
                 {signingOut.busy && <Spinner size={12} />} Sign out for good</button>
             : <button type="button" className="btn h-7 px-2.5 text-xs" aria-label={`Sign out ${device.label}`} onClick={() => setConfirming(device.id)}>Sign out</button>}
-          {confirming === device.id && inUse(device) && <p role="alert" className="basis-full text-xs text-warn">This key is still in use. All that has it stops, also Claude Code, Codex and <span className="font-mono">helm hub</span> in a terminal. To keep a computer that uses it, add that computer with a link of its own first.</p>}
+          {confirming === device.id && inUse(device) && <p role="alert" className="basis-full text-xs text-warn">This computer is still active. Everything signed in with it stops, including Claude Code, Codex and <span className="font-mono">helm hub</span> in a terminal. To keep a computer that uses it, add that computer with a link of its own first.</p>}
         </li>)}
       </ul>}
       {!!account?.log.length && <details>

@@ -31,7 +31,10 @@ export { resolveLinkParams };
 export interface AppPageCanvasProps {
   doc: AppDoc;
   pageId: PageId;
+  pageParams?: Record<string, string | number | boolean>;
   pageData?: AppsPageResult;
+  /** Suppress AppPageView's own top error banner when the parent shell already renders it. */
+  suppressPageError?: boolean;
   api?: AppPageApi;
   origin?: AppOrigin | null;
   loading?: boolean;
@@ -202,7 +205,9 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
   const {
     doc,
     pageId,
+    pageParams,
     pageData,
+    suppressPageError = false,
     origin,
     editing = false,
     readOnlyPreview = false,
@@ -465,6 +470,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
       <AppPageView
         doc={doc}
         pageId={pageId}
+        {...(pageParams ? { params: pageParams } : {})}
         mode={editing ? "changing" : "use"}
         origin={effectiveOrigin}
         api={bridgedApi}
@@ -472,6 +478,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
         hideHeader
         embedded
         shellShowsSnapshotBanner={shellShowsSnapshotBanner}
+        suppressPageError={suppressPageError}
         {...(now !== undefined ? { now } : {})}
         {...(editing ? { wrapPart: wrapChangingPart } : {})}
         emptyPage={
@@ -495,8 +502,19 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
           ) : undefined
         }
         onNavigate={(entry) => {
-          if (entry.kind === "page" && entry.pageId !== pageId && onNavigate) {
-            onNavigate({ kind: "page", pageId: entry.pageId });
+          if (entry.kind === "page" && onNavigate) {
+            const constParams: Record<string, { const: string | number | boolean }> = {};
+            for (const [k, v] of Object.entries(entry.params ?? {})) {
+              if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+                constParams[k] = { const: v };
+              }
+            }
+            const nextLink: StudioLink = {
+              kind: "page",
+              pageId: entry.pageId,
+              ...(Object.keys(constParams).length > 0 ? { params: constParams } : {}),
+            };
+            onNavigate(nextLink);
           }
         }}
         onAskHelmToFix={

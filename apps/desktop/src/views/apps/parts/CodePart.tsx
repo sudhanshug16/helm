@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Clock, RefreshCw, Sparkles, TriangleAlert } from "lucide-react";
-import { buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ComponentId } from "@helm/protocol";
+import { appActionId, buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ComponentId } from "@helm/protocol";
 import { AppSandboxFrame } from "../../../components/AppSandboxFrame";
 import { cx } from "../../../components/ui";
 import { formatSnapshotStamp, resolveActionArgs } from "./format";
@@ -87,8 +87,10 @@ export function CodePart({
         }),
         ...payload,
       };
+      const actionKey = appActionId({ kind: "codeAction", actionId: actionName as ActionId });
+      if (!actionKey) throw new Error("This view isn’t allowed to run that action.");
       const res = await current.ctx.runAction({
-        actionKey: `code:${componentId}:${actionName}`,
+        actionKey,
         label: actionDef.label,
         anchor: `code:${componentId}`,
         componentId,
@@ -213,7 +215,7 @@ export function CodePart({
                 setReloadTick((t) => t + 1);
               }}
             >
-              Try again
+              Show again
             </button>
           )}
         </div>

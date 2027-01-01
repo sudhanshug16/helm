@@ -35,7 +35,7 @@ import {
   hashAppDoc,
 } from "@helm/protocol";
 import { cx, Modal, openInHelm, Spinner } from "../../components/ui";
-import type { AppsApi } from "../../lib/helm-client";
+import { companyApi, type AppsApi } from "../../lib/helm-client";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
 import { MenuButton, MenuItem } from "./MenuButton";
 import type { AppChatAdapterProps } from "./AppChatAdapter";
@@ -46,6 +46,7 @@ import { NewsAndConflicts } from "./NewsAndConflicts";
 import { ShareSheet } from "./ShareSheet";
 import { formatSnapshotStamp } from "./parts/format";
 import { formatClockTime, formatRelativeTime, menuPages, plainError } from "./app-helpers";
+import { effectivePageFreshness } from "./parts/format";
 
 export interface AppShellProps {
   api: AppsApi;
@@ -95,7 +96,8 @@ function ConnectionBar({
             >
               <Link2 size={14} className="shrink-0 text-info" />
               <span className="min-w-0 flex-1">
-                This app wants to use your <b>{cand.name}</b> connection ({conn.why}).
+                This app wants to use your <b>{cand.name}</b> connection
+                {conn.why ? ` (${conn.why.replace(/\.+$/, "")})` : ""}.
               </span>
               <button
                 type="button"
@@ -196,6 +198,23 @@ export function AppShell({
   const [now, setNow] = useState(() => nowProp ?? Date.now());
 
   const [shareOpen, setShareOpen] = useState(initialOpenShare);
+  const [shareMeta, setShareMeta] = useState<{ role?: HubUserRole | null; companyName?: string }>({});
+  const callSystem = useHelmStore((s) => s.callSystem);
+  useEffect(() => {
+    if (!shareOpen) return;
+    let active = true;
+    void Promise.all([
+      api.catalogue().catch(() => null),
+      companyApi(callSystem).setupStatus().catch(() => null),
+    ]).then(([cat, setup]) => {
+      if (!active) return;
+      setShareMeta({
+        role: setup?.role ?? cat?.role ?? null,
+        companyName: setup?.companyName,
+      });
+    });
+    return () => { active = false; };
+  }, [api, callSystem, shareOpen]);
   const [historyOpen, setHistoryOpen] = useState(initialOpenHistory);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -317,6 +336,7 @@ export function AppShell({
   const handleNavigate = (link: StudioLink, ctx?: { row?: Record<string, unknown> }) => {
     if (link.kind === "page") {
       if (!doc.pages[link.pageId]) return;
+      setPageError(undefined);
       setPageParams(resolveLinkParams(link, { row: ctx?.row, params: pageParams }));
       setFilters({});
       setPageId(link.pageId);
@@ -429,9 +449,9 @@ export function AppShell({
     }
   };
 
-  const handleCheckUpdates = async () => {
+  const handleCheckUpdates = async (force = false) => {
     try {
-      const res = await api.updateCheck({ appId: doc.id });
+      const res = await api.updateCheck({ appId: doc.id, ...(force ? { force: true } : {}) });
       const latest = await api.get(doc.id);
       setSummary(latest.summary);
       setDoc(latest.doc);
@@ -467,11 +487,10 @@ export function AppShell({
       hasMixedSnapshotParts: hasLive,
     };
   }, [displayDoc]);
+  const freshness = effectivePageFreshness(pageData, now);
   const updatedLabel = snapshotAt
     ? formatSnapshotStamp(snapshotAt)
-    : pageData?.fetchedAt
-      ? `Updated ${formatRelativeTime(pageData.fetchedAt, now)}`
-      : undefined;
+    : freshness?.label;
 
   if (mode === "change") {
     return (
@@ -517,7 +536,8 @@ export function AppShell({
           <ShareSheet
             summary={summary}
             doc={doc}
-            userRole={userRole}
+            userRole={shareMeta.role}
+            companyName={shareMeta.companyName}
             onClose={() => setShareOpen(false)}
             onShare={async (input) => {
               const res = await api.share({ appId: doc.id, ...input });
@@ -588,7 +608,7 @@ export function AppShell({
                   key={p.id}
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => { setPageId(p.id); setPageParams({}); }}
+                  onClick={() => { setPageError(undefined); setPageId(p.id); setPageParams({}); }}
                   className={cx(
                     "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium transition-colors",
                     active ? "bg-active text-fg" : "text-fg-3 hover:bg-hover hover:text-fg-2",
@@ -603,7 +623,7 @@ export function AppShell({
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {updatedLabel && !isOffline && (
-            <span className="hidden items-center gap-1 text-2xs text-fg-3 sm:inline-flex" data-updated-stamp>
+            <span className={cx("hidden items-center gap-1 text-2xs sm:inline-flex", !snapshotAt && freshness?.isStale ? "text-warn" : "text-fg-3")} data-updated-stamp>
               {snapshotAt && <Clock size={11} aria-hidden />}
               {updatedLabel}
             </span>
@@ -721,7 +741,7 @@ export function AppShell({
                 key={p.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => { setPageId(p.id); setPageParams({}); }}
+                onClick={() => { setPageError(undefined); setPageId(p.id); setPageParams({}); }}
                 className={cx(
                   "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium",
                   active ? "bg-active text-fg" : "text-fg-3",
@@ -845,10 +865,12 @@ export function AppShell({
             {!previewVersion && (
               <NewsAndConflicts
                 news={summary.news}
+                origin={summary.origin}
                 conflicts={summary.conflicts}
                 showPostUpdateRollback={showPostUpdateRollback}
                 onSeeNews={() => setHistoryOpen(true)}
                 onGoBackBeforeUpdate={handleGoBackBeforeUpdate}
+                onUpdateFromRollback={() => handleCheckUpdates(true)}
                 onDismissNews={async () => {
                   const res = await api.dismissNews(doc.id);
                   setSummary(res.summary);
@@ -871,7 +893,9 @@ export function AppShell({
             <AppPageCanvas
               doc={displayDoc}
               pageId={displayPageId}
+              pageParams={pageParams}
               pageData={pageData}
+              suppressPageError={Boolean(pageError)}
               api={api}
               origin={summary.origin}
               loading={pageLoading}
@@ -934,7 +958,8 @@ export function AppShell({
         <ShareSheet
           summary={summary}
           doc={doc}
-          userRole={userRole}
+          userRole={shareMeta.role}
+          companyName={shareMeta.companyName}
           onClose={() => setShareOpen(false)}
           onFixIssues={() => setMode("change")}
           onShare={async (input) => {

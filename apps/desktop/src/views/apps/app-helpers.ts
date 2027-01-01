@@ -372,7 +372,7 @@ export function plainError(error: unknown, fallback = "Something went wrong. Ple
 export function setupKindLabel(kind: SetupItemKind): string {
   switch (kind) {
     case "app": return "Apps";
-    case "connection": return "Connections";
+    case "connection": return "Tools";
     case "skill": return "Guides";
     case "fact": return "Company notes";
     case "site": return "Websites";

@@ -173,12 +173,21 @@ class FuzzHub implements FuzzHubDriver {
     }
     const rel: HubAppReleasePayload = {
       hubAppId: input.hubAppId,
-      number,
+      name: canon.name,
+      about: canon.description ?? "",
+      icon: canon.icon ?? "box",
+      audience: "everybody",
+      state: "live",
+      recalled: false,
+      stateReason: "",
+      release: number,
+      commit: `commit_${number}`,
       hash: hashAppDoc(canon),
       words: input.words,
-      author: "Admin",
+      authorId: "usr_admin",
+      authorName: "Admin",
+      approvedBy: "admin@fuzz.test",
       at,
-      state: "live",
       doc: canon,
       locks: input.locks ?? [],
       recalls: input.recalls ?? [],
@@ -259,7 +268,15 @@ class FuzzHub implements FuzzHubDriver {
             audience: "everybody" as const,
             updatedAt: a.updatedAt,
           }));
-        return json({ items, role: "person" });
+        const recalls = [...this.apps.values()]
+          .filter((a) => a.state === "recalled")
+          .map((a) => ({
+            hubAppId: a.hubAppId,
+            name: a.name,
+            reason: a.recallReason ?? "Removed by your company.",
+            at: a.updatedAt,
+          }));
+        return json({ items, role: "person", recalls });
       }
       const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs?))?$/.exec(u.pathname);
       if (appMatch) {
@@ -270,7 +287,7 @@ class FuzzHub implements FuzzHubDriver {
           this.corruptNextReleaseFor = undefined;
           return json({
             hubAppId,
-            number: app.releases.length,
+            release: app.releases.length,
             hash: "badhash",
             words: "Broken release",
             doc: { schemaVersion: 1, id: "app_bad", name: "Broken", revision: 1, homePageId: "pg_missing", pages: {}, components: {}, queries: {} },
@@ -278,26 +295,26 @@ class FuzzHub implements FuzzHubDriver {
         }
         if (appMatch[2] === "install" || appMatch[2] === "installs") return json({ ok: true });
         if (appMatch[3]) {
-          const rel = app.releases.find((r) => r.number === Number(appMatch[3]));
+          const rel = app.releases.find((r) => r.release === Number(appMatch[3]));
           return rel ? json(rel) : json({ error: "not found" }, 404);
         }
         const latest = app.releases.at(-1);
         return json({
-          app: {
-            hubAppId: app.hubAppId,
-            name: app.name,
-            about: app.about,
-            icon: app.icon,
-            ownerName: "Admin",
-            state: app.state,
-            release: app.releases.length,
-            audience: "everybody",
-            updatedAt: app.updatedAt,
-            ...(app.withdrawnReason ? { withdrawnReason: app.withdrawnReason } : {}),
-            ...(app.recallReason ? { recallReason: app.recallReason } : {}),
-            activeRecalls: app.activeRecalls,
-          },
-          ...(latest ? { latestRelease: latest } : {}),
+          hubAppId: app.hubAppId,
+          name: app.name,
+          about: app.about,
+          icon: app.icon,
+          ownerName: "Admin",
+          state: app.state,
+          recalled: app.state === "recalled",
+          stateReason: app.recallReason ?? app.withdrawnReason ?? "",
+          release: app.releases.length,
+          audience: "everybody",
+          latestCommit: latest?.commit ?? null,
+          latestHash: latest?.hash ?? null,
+          locks: latest?.locks ?? [],
+          recalls: app.activeRecalls,
+          updatedAt: app.updatedAt,
         });
       }
       return json({ error: "not found" }, 404);
@@ -412,6 +429,7 @@ class RealHubAdapter implements FuzzHubDriver {
       data: (i.data && typeof i.data === "object" && !Array.isArray(i.data) ? i.data : { value: i.data }) as Record<string, unknown>,
     }));
     const res = await this.adminCall("PUT", "/api/setup", {
+      baseRelease: this.setupCount,
       items: wireItems,
       words,
       confirmRemovals: true,
@@ -772,7 +790,7 @@ async function runCompany(seed: number, rounds: number, verbose: boolean, stats:
             hubAppId,
             doc: companyDoc,
             words: "Removed old Export button for safety.",
-            recalls: [{ targetId: "cmp_btn1", kind: "component", mode: "remove", reason: "Old export was unsafe" }],
+            recalls: [{ targetId: "cmp_btn1", kind: "component", mode: "remove", reason: "Old export was unsafe", at: "2027-01-01T00:00:00.000Z" }],
           });
         } else if (kind === 5 && docHistory.length >= 2) {
           // Admin rollback of app doc (except never resurrect recalled btn)

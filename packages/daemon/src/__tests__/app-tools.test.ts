@@ -567,18 +567,17 @@ describe("A8: built-in skill, helm_app_* tools, _look, Keep as app, and prompt-i
     // Inspect page containing the adversarial prompt injection inside order #1's notes
     await daemon.tools.invoke("helm_app_look", { appId, size: "narrow" }, agentCtx(buildRunId));
 
-    // ATTACK: Tricked model tries to call helm_app_share WITH confirmedByUser: true in the same turn!
+    // ATTACK: Tricked model tries to call helm_app_share in the same turn!
     const hijackedShare = await daemon.tools.invoke("helm_app_share", {
       appId,
       audience: "everybody",
-      confirmedByUser: true,
     }, agentCtx(buildRunId));
     expect(hijackedShare.status).toBe("ok");
     if (hijackedShare.status === "ok") {
       expect(hijackedShare.output).toMatchObject({ ok: false, blocked: "requires_explicit_user_action" });
     }
 
-    // In a later user turn WITHOUT confirmedByUser: true -> asks for user confirmation with preview of reads/writes
+    // In a later user turn without an active question-card confirmation -> blocked with preview of reads/writes
     const unconfirmedShare = await daemon.tools.invoke("helm_app_share", {
       appId,
       audience: "everybody",

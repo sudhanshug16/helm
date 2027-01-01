@@ -1,11 +1,11 @@
 import { memo, useCallback, useMemo } from "react";
 import { Text, View } from "react-native";
-import { buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ChatUi, type ChatUiId, type ComponentId, type ThreadId } from "@helm/protocol";
+import { appActionId, buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ChatUi, type ChatUiId, type ComponentId, type ThreadId } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { MarkdownText } from "../chat/MarkdownText";
 import { UiPart, type MobileUiActionOutcome } from "../chat/UiPart";
 import { Button, Chip, useUi } from "../ui";
-import { actionKeyFor, formatSnapshotStamp, type MobileAppHost } from "./types";
+import { formatSnapshotStamp, type MobileAppHost } from "./types";
 
 function composeCodeHtml(component: AppCodeComponent): string {
   const parts: string[] = [];
@@ -78,8 +78,10 @@ export const CodePartSlot = memo(function CodePartSlot({
     async (input: { action: string; arguments: Record<string, unknown> }): Promise<MobileUiActionOutcome> => {
       const match = declaredActions.find((d) => d.id === input.action);
       if (!match) throw new Error("This view isn't allowed to run that action.");
+      const actionKey = appActionId({ kind: "codeAction", actionId: match.id });
+      if (!actionKey) throw new Error("This view isn't allowed to run that action.");
       host.runAction({
-        actionKey: actionKeyFor(cid, "codeAction", match.id),
+        actionKey,
         label: match.action.label,
         tone: match.action.tone,
         componentId: cid,
@@ -122,24 +124,29 @@ export const CodePartSlot = memo(function CodePartSlot({
         />
         {declaredActions.length > 0 ? (
           <View style={s.actions}>
-            {declaredActions.map(({ id, action }) => (
-              <Button
-                key={id}
-                size="sm"
-                tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
-                label={action.label}
-                onPress={() =>
-                  host.runAction({
-                    actionKey: actionKeyFor(cid, "codeAction", id),
-                    label: action.label,
-                    tone: action.tone,
-                    componentId: cid,
-                    actionId: id,
-                    confirm: action.confirm,
-                  })
-                }
-              />
-            ))}
+            {declaredActions.map(({ id, action }) => {
+              const actionKey = appActionId({ kind: "codeAction", actionId: id });
+              return (
+                <Button
+                  key={id}
+                  size="sm"
+                  tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
+                  label={action.label}
+                  disabled={!actionKey}
+                  onPress={() => {
+                    if (!actionKey) return;
+                    host.runAction({
+                      actionKey,
+                      label: action.label,
+                      tone: action.tone,
+                      componentId: cid,
+                      actionId: id,
+                      confirm: action.confirm,
+                    });
+                  }}
+                />
+              );
+            })}
           </View>
         ) : null}
       </View>
@@ -182,25 +189,29 @@ export const CodePartSlot = memo(function CodePartSlot({
 
         {declaredActions.length > 0 ? (
           <View style={[s.actions, s.divider]}>
-            {declaredActions.map(({ id, action }) => (
-              <Button
-                key={id}
-                size="sm"
-                tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
-                label={action.label}
-                disabled={host.offline}
-                onPress={() =>
-                  host.runAction({
-                    actionKey: actionKeyFor(cid, "codeAction", id),
-                    label: action.label,
-                    tone: action.tone,
-                    componentId: cid,
-                    actionId: id,
-                    confirm: action.confirm,
-                  })
-                }
-              />
-            ))}
+            {declaredActions.map(({ id, action }) => {
+              const actionKey = appActionId({ kind: "codeAction", actionId: id });
+              return (
+                <Button
+                  key={id}
+                  size="sm"
+                  tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
+                  label={action.label}
+                  disabled={host.offline || !actionKey}
+                  onPress={() => {
+                    if (!actionKey) return;
+                    host.runAction({
+                      actionKey,
+                      label: action.label,
+                      tone: action.tone,
+                      componentId: cid,
+                      actionId: id,
+                      confirm: action.confirm,
+                    });
+                  }}
+                />
+              );
+            })}
           </View>
         ) : null}
       </View>

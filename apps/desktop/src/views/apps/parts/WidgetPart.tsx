@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ArrowUpRight, ChevronRight, Clock, RefreshCw, RotateCcw, Search, Star } from "lucide-react";
 import {
+  appActionId,
   isStudioRecordWidget,
   readField,
   resolveStudioProps,
@@ -19,9 +20,9 @@ import { cx, Spinner } from "../../../components/ui";
 import { describeLinkTarget } from "../auto-nav";
 import { CollectionPart, RecordWidgetPart } from "./CalendarBoardPart";
 import { ChartPart } from "./ChartPart";
-import { formatNumber, formatSnapshotStamp, humanizeState, resolveActionArgs } from "./format";
+import { formatClockTime, formatNumber, formatSnapshotStamp, humanizeState, resolveActionArgs } from "./format";
 import { MapPart } from "./MapPart";
-import { InlineActionErrorBar, PartErrorCard, SkeletonBar } from "./PartErrorCard";
+import { InlineActionErrorBar, PartErrorCard, SkeletonBar, StaleDataStrip } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
 
 /**
@@ -310,8 +311,10 @@ function ButtonWidget({
               params: ctx.params,
               filters: ctx.filters,
             });
+            const actionKey = appActionId({ kind: "button", componentId, component: c });
+            if (!actionKey) return;
             void ctx.runAction({
-              actionKey: `btn:${componentId}:${actionDef.tool}`,
+              actionKey,
               label: c.label,
               anchor: `btn:${componentId}`,
               componentId,
@@ -419,6 +422,7 @@ function MetricWidget({
           : c.text
             ? c.text
             : "—";
+    const staleFrom = source?.error && source.fetchedAt ? formatClockTime(source.fetchedAt, ctx.now) : undefined;
     return (
       <div
         role="group"
@@ -426,16 +430,22 @@ function MetricWidget({
         data-app-part="stat"
         data-part-id={componentId}
         className={cx(
-          "flex h-full flex-col justify-between gap-1 rounded-xl border border-line bg-surface shadow-card transition-opacity",
+          "flex h-full flex-col justify-between gap-1 rounded-xl border bg-surface shadow-card transition-opacity",
+          source?.error ? "border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)]" : "border-line",
           compact ? "p-2.5" : "p-4",
           source?.refreshing && "opacity-60",
         )}
       >
-        <span className={cx("flex items-center gap-1.5 font-medium text-fg-2", compact ? "truncate text-[11px]" : "truncate text-xs")}>
-          {meaningfulTone !== "neutral" && (
-            <span className={cx("size-1.5 shrink-0 rounded-full", TONE_FILL[meaningfulTone])} aria-hidden />
+        <span
+          className={cx(
+            "flex items-start gap-1.5 font-medium text-fg-2",
+            compact ? "text-[11px] leading-tight" : "truncate text-xs",
           )}
-          <span className="truncate">{c.label}</span>
+        >
+          {meaningfulTone !== "neutral" && (
+            <span className={cx("mt-1 size-1.5 shrink-0 rounded-full", TONE_FILL[meaningfulTone])} aria-hidden />
+          )}
+          <span className={compact ? "line-clamp-2 break-words" : "truncate"}>{c.label}</span>
         </span>
         <span
           className={cx(
@@ -456,6 +466,15 @@ function MetricWidget({
             <span className="truncate">{snapshotLabel}</span>
           </span>
         )}
+        {source?.error && (
+          <span
+            role="status"
+            data-stale-strip={componentId}
+            className="mt-0.5 truncate text-[10.5px] font-medium text-warn"
+          >
+            {staleFrom ? `Saved from ${staleFrom} · couldn't refresh` : "Saved · couldn't refresh"}
+          </span>
+        )}
       </div>
     );
   }
@@ -464,6 +483,15 @@ function MetricWidget({
   const pct = num !== undefined ? Math.min(100, Math.max(0, (num / max) * 100)) : 0;
   return (
     <div className={cx("flex flex-col gap-1.5 transition-opacity", source?.refreshing && "opacity-60")}>
+      {source?.error && (
+        <StaleDataStrip
+          ctx={ctx}
+          source={source}
+          componentId={componentId}
+          {...(connSlot ? { connectionSlot: connSlot } : {})}
+          title={c.label}
+        />
+      )}
       <div className="flex items-baseline gap-2 text-xs">
         <span className="font-medium text-fg-2">{c.label}</span>
         <span className="ml-auto text-fg-3 tnum">
@@ -733,9 +761,19 @@ export function CustomPartView({
   const def = ctx.doc.definitions?.[c.definitionId];
   if (!def) return null;
   const source = c.query ? ctx.getSource(c.query) : undefined;
+  const query = c.query ? ctx.doc.queries[c.query] : undefined;
+  const connSlot = query && query.kind !== "script" ? query.connection : undefined;
   if (source?.firstLoading) return <SkeletonBar w={220} h={64} />;
   if (source?.error && source.rows.length === 0) {
-    return <PartErrorCard ctx={ctx} source={source} componentId={componentId} title={def.name} />;
+    return (
+      <PartErrorCard
+        ctx={ctx}
+        source={source}
+        componentId={componentId}
+        {...(connSlot ? { connectionSlot: connSlot } : {})}
+        title={def.name}
+      />
+    );
   }
   const values = resolveStudioProps(def, c, source?.rows[0]);
   const layout =
@@ -746,12 +784,22 @@ export function CustomPartView({
         : "flex flex-col gap-2.5";
 
   return (
-    <section
-      aria-label={def.name}
-      data-app-part="custom"
-      data-part-id={componentId}
-      className={cx("rounded-xl border border-line bg-surface p-4 shadow-card", layout)}
-    >
+    <div className="flex flex-col gap-2">
+      {source?.error && (
+        <StaleDataStrip
+          ctx={ctx}
+          source={source}
+          componentId={componentId}
+          {...(connSlot ? { connectionSlot: connSlot } : {})}
+          title={def.name}
+        />
+      )}
+      <section
+        aria-label={def.name}
+        data-app-part="custom"
+        data-part-id={componentId}
+        className={cx("rounded-xl border border-line bg-surface p-4 shadow-card", layout)}
+      >
       {def.parts.map((part: StudioDefinitionPart, i: number) => {
         const val: StudioScalar | undefined = part.prop ? values[part.prop] : undefined;
         const text = val === undefined ? (part.label ?? "") : typeof val === "boolean" ? (val ? "Yes" : "No") : String(val);
@@ -771,6 +819,7 @@ export function CustomPartView({
         if (part.kind === "spacer") return <div key={i} className="h-3" />;
         return <p key={i} className="text-xs text-fg-2">{text}</p>;
       })}
-    </section>
+      </section>
+    </div>
   );
 }

@@ -8,6 +8,7 @@ import {
   rowActionPayload, sortRows, telemetryParts, uiTone, uiToneBg, uiToneSoft, uiToneText, validateFields,
   type FieldValues, type PendingAction, type SortDir,
 } from "../lib/automations";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../lib/drafts";
 import { cx, EmptyState, Markdown, Modal, Pill, Spinner } from "./ui";
 
 type Payload = Record<string, unknown>;
@@ -18,6 +19,7 @@ interface RenderCtx {
   onParamsChange: (params: Payload) => unknown;
   params: Payload;
   busy: boolean;
+  draftKeyPrefix?: string;
 }
 
 /* ------------------------------ confirm ------------------------------ */
@@ -296,15 +298,19 @@ function DetailBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type:
   </section>;
 }
 
-function FormBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: RenderCtx }) {
-  const [values, setValues] = useState<FieldValues>(() => fieldDefaults(block.fields));
+function FormBlock({ block, ctx, blockIndex }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: RenderCtx; blockIndex: number }) {
+  const savedDefaults = useMemo(() => fieldDefaults(block.fields), [block.fields]);
+  const draftKey = ctx.draftKeyPrefix ? `${ctx.draftKeyPrefix}.form.${blockIndex}.${block.action}` : undefined;
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(draftKey, savedDefaults);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const found = validateFields(block.fields, values);
     setErrors(found);
     if (Object.keys(found).length) return;
+    const submitted = { ...values };
     ctx.request({ def: { label: block.submitLabel ?? "Submit", action: block.action, confirm: block.confirm, tone: "accent" }, payload: coerceFieldValues(block.fields, values) });
+    clearSubmitted(submitted);
   };
   return <form className="card flex flex-col gap-3 px-3.5 py-3.5 @min-[480px]:px-4 @min-[480px]:py-4" aria-label={block.title ?? "Form"} noValidate onSubmit={submit}>
     {(block.title || block.description) && <div>
@@ -313,10 +319,29 @@ function FormBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "
     </div>}
     {block.fields.length ? <>
       <div className="grid grid-cols-1 gap-3 @min-[520px]:grid-cols-2">
-        {block.fields.map((field) => <div key={field.name} className={cx(field.type === "textarea" && "@min-[520px]:col-span-2")}>
-          <FieldInput field={field} value={values[field.name]} error={errors[field.name]}
-            onChange={(value) => { setValues((prev) => ({ ...prev, [field.name]: value })); setErrors((prev) => { const { [field.name]: _, ...rest } = prev; return rest; }); }} />
-        </div>)}
+        {block.fields.map((field) => {
+          const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
+          const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
+          return <div key={field.name} className={cx("flex min-w-0 flex-col gap-1", field.type === "textarea" && "@min-[520px]:col-span-2")}>
+            <FieldInput field={field} value={values[field.name]} error={errors[field.name]}
+              onChange={(value) => { setField(field.name, value); setErrors((prev) => { const { [field.name]: _, ...rest } = prev; return rest; }); }} />
+            {hasRemoteChange && (
+              <p data-field-remote-change={field.name} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-fg-3">
+                <span className="min-w-0 truncate">
+                  Updated elsewhere: <span className="font-medium text-fg-2">{formatRemoteFieldValue(remoteValue)}</span>
+                </span>
+                <button
+                  type="button"
+                  data-use-remote-value={field.name}
+                  className="shrink-0 font-medium text-fg underline-offset-2 hover:underline"
+                  onClick={() => useRemoteValue(field.name)}
+                >
+                  Use it
+                </button>
+              </p>
+            )}
+          </div>;
+        })}
       </div>
       <div className="flex justify-end"><button type="submit" className="btn btn-primary" disabled={ctx.busy}>{block.submitLabel ?? "Submit"}</button></div>
     </> : <EmptyState compact title="No form fields" />}
@@ -676,14 +701,14 @@ export function TelemetryStrip({ telemetry, durationMs, onFlagIssue }: {
 
 /* ------------------------------ renderer ------------------------------ */
 
-function Block({ block, ctx }: { block: AutomationUiBlock; ctx: RenderCtx }) {
+function Block({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: RenderCtx; blockIndex: number }) {
   switch (block.type) {
     case "header": return <HeaderBlock block={block} ctx={ctx} />;
     case "metrics": return <MetricsBlock block={block} />;
     case "filters": return <FiltersBlock block={block} ctx={ctx} />;
     case "table": return <TableBlock block={block} ctx={ctx} />;
     case "detail": return <DetailBlock block={block} ctx={ctx} />;
-    case "form": return <FormBlock block={block} ctx={ctx} />;
+    case "form": return <FormBlock block={block} ctx={ctx} blockIndex={blockIndex} />;
     case "chart": return <AutomationChart block={block} />;
     case "markdown": return <div className="card px-3.5 py-3 @min-[480px]:px-4"><Markdown content={block.content} /></div>;
     case "alert": return <AlertBlock tone={block.tone} title={block.title} message={block.message} />;
@@ -691,7 +716,7 @@ function Block({ block, ctx }: { block: AutomationUiBlock; ctx: RenderCtx }) {
 }
 
 /** Renders a structured `AutomationUiSpec` with Helm's UI Kit. */
-export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue, hideTitle = false }: {
+export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue, hideTitle = false, draftKeyPrefix }: {
   spec: AutomationUiSpec; telemetry?: AutomationRunTelemetry; durationMs?: number;
   params?: Payload; busy?: boolean; error?: string | null;
   onAction: AutomationActionHandler; onParamsChange: (params: Payload) => unknown;
@@ -699,10 +724,13 @@ export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy =
   onFlagIssue?: () => void;
   /** Suppress the default spec title header when the enclosing card already shows it (e.g. inline chat `UiPart`). */
   hideTitle?: boolean;
+  /** Stable prefix for persisting form block drafts across chat switches and reloads. */
+  draftKeyPrefix?: string;
 }) {
   const [pending, setPending] = useState<PendingAction>();
   const ctx: RenderCtx = {
     busy, params, onParamsChange,
+    ...(draftKeyPrefix ? { draftKeyPrefix } : {}),
     request: (next) => dispatchUiAction(next, { confirm: setPending, run: onAction }),
   };
   const hasHeader = hideTitle || spec.blocks[0]?.type === "header";
@@ -713,7 +741,7 @@ export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy =
       {busy && <Spinner />}
     </header>}
     {error && <AlertBlock tone="danger" title="App error" message={error} />}
-    {spec.blocks.map((block, index) => <Block key={`${block.type}-${index}`} block={block} ctx={ctx} />)}
+    {spec.blocks.map((block, index) => <Block key={`${block.type}-${index}`} block={block} ctx={ctx} blockIndex={index} />)}
     {telemetry && <TelemetryStrip telemetry={telemetry} durationMs={durationMs} onFlagIssue={onFlagIssue} />}
     {pending && <ConfirmActionModal pending={pending} onCancel={() => setPending(undefined)}
       onConfirm={() => { const next = pending; setPending(undefined); void onAction(next.def.action, next.payload); }} />}

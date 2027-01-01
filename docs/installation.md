@@ -9,7 +9,7 @@ Helm ships as an app for your computer (which bundles the `helm` / `helmd` binar
 | **macOS Apple Silicon (`darwin-arm64`, macOS 15+)** | Yes (signed & notarized `.dmg`, native Blood + AppKit) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
 | **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`, native Blood + GTK4) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
 | **Linux `arm64` (`linux-arm64`)** | Yes (`.AppImage` & `.deb`, native Blood + GTK4) | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
-| **Windows `x64` (`windows-x64`)** | — | Yes, [by hand](#windows-x64) (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
+| **Windows `x64` (`windows-x64`, Windows 10 2004+ / Windows 11)** | Yes (`Helm_<ver>_x64.exe` per-user installer & `.zip`, native Blood + Win32) | Yes (`helmd-<ver>-windows-x64.zip`) | Double-click `Helm_<ver>_x64.exe` from [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Android** | Sideload `.apk` | — | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 
 > **macOS Intel (`darwin-x64`) or other architectures:** Build from source with Bun (see [Building from source](#building-from-source)).
@@ -42,20 +42,31 @@ Options:
 - **Desktop app only:** `... | bash -s -- --desktop-only`
 - **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
 
-Helm's desktop app (built from [apps/mac](../apps/mac/README.md)) is one native app written in Blood for both macOS and Linux:
+Helm's desktop app (built from [apps/mac](../apps/mac/README.md)) is one native app written in Blood for macOS, Linux, and Windows:
 - **macOS:** `Helm_<version>_aarch64.dmg` (AppKit; requires Apple Silicon and macOS 15 or newer).
 - **Linux:** `Helm_<version>_amd64.AppImage` / `.deb` and `Helm_<version>_aarch64.AppImage` / `_arm64.deb` (GTK4 + `gtk4-layer-shell`, D-Bus, PipeWire).
+- **Windows:** `Helm_<version>_x64.exe` (single-file per-user installer) and `Helm_<version>_x64.zip` (portable / self-update archive; requires Windows 10 version 2004 / build 19041 or Windows 11, zero extra runtime dependencies).
+
+### Windows (`x64`)
+
+1. Download `Helm_<version>_x64.exe` from the [latest release](https://github.com/sudhanshug16/helm/releases/latest).
+2. Double-click it. It installs into `%LOCALAPPDATA%\Programs\Helm` for your account only (**no administrator rights needed**), adds a Start Menu shortcut, registers `helm://` links, adds `helm` to your user `PATH`, and launches Helm in the system tray.
+   - **If Windows Defender SmartScreen warns "Windows protected your PC" (unsigned builds):** until Azure Trusted Signing is enabled on releases, click **More info** and then **Run anyway**. You can verify the download first against `SHA256SUMS.txt` with `certutil -hashfile Helm_<version>_x64.exe SHA256`.
+3. To upgrade, either click **Update to Latest** in Helm's tray menu or run a newer `Helm_<version>_x64.exe` directly — it stops the running copy, upgrades in place, and relaunches while keeping your data in `%USERPROFILE%\.helm`.
+4. To uninstall, open **Settings → Apps → Installed apps** in Windows and choose **Helm → Uninstall** (or run `%LOCALAPPDATA%\Programs\Helm\Uninstall Helm.exe`).
+
+Nothing extra needs to be installed on Windows: screen recording uses Windows.Graphics.Capture and Media Foundation (H.264/AAC), audio uses WASAPI (microphone + computer sound loopback), and Ask Helm uses Windows UI Automation.
 
 #### Linux runtime requirements
 
-The `.deb` package installs these dependencies automatically. When running the AppImage, Helm checks for required libraries on startup and prints the exact install command if anything is missing:
+`gtk4-layer-shell` is bundled with both the `.deb` and AppImage (no distro package required, so Ubuntu 24.04 LTS works out of the box). The `.deb` package installs the remaining system dependencies automatically. When running the AppImage, Helm checks for required libraries on startup and prints the exact install command if anything is missing:
 
-- **Debian / Ubuntu:**
-  `sudo apt install libgtk-4-1 libgtk4-layer-shell0 libdbus-1-3 libcurl4 libx11-6 pipewire-bin ffmpeg wtype wl-clipboard grim`
+- **Debian / Ubuntu (24.04+ / Debian 13+):**
+  `sudo apt install libgtk-4-1 libwayland-client0 libdbus-1-3 libcurl4 libx11-6 pipewire-bin ffmpeg wtype wl-clipboard grim`
 - **Fedora:**
-  `sudo dnf install gtk4 gtk4-layer-shell dbus-libs libcurl libX11 pipewire-utils ffmpeg wtype wl-clipboard grim`
+  `sudo dnf install gtk4 libwayland-client dbus-libs libcurl libX11 pipewire-utils ffmpeg wtype wl-clipboard grim`
 - **Arch Linux:**
-  `sudo pacman -S gtk4 gtk4-layer-shell dbus curl libx11 pipewire ffmpeg wtype wl-clipboard grim`
+  `sudo pacman -S gtk4 wayland dbus curl libx11 pipewire ffmpeg wtype wl-clipboard grim`
 
 (`wtype`, `wl-clipboard`, `grim`, `pipewire`, and `ffmpeg` power dictation, screen/audio recording, and Ask Helm on Wayland/Hyprland; without `wtype`, dictation copies text to your clipboard and says so on screen.)
 
@@ -84,11 +95,9 @@ curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/in
 
 (`--daemon-only` is an exact alias for `--cli-only`.)
 
-### Windows (`x64`)
+### Windows (`x64`) — standalone CLI & daemon only
 
-There is no Helm app for Windows, only the CLI & daemon. Unpack `helmd-<version>-windows-x64.zip` from the [latest release](https://github.com/sudhanshug16/helm/releases/latest) and run `helmd.exe`: alone it starts the daemon, with a command (`helmd hub login`, `helmd join ...`, `helmd update`) it is the CLI.
-
-Older versions had a Windows app too. An installed one keeps running and Helm still updates the daemon inside it, but the app itself gets no more updates. To switch, remove it under **Settings → Apps** in Windows and run `helmd.exe`, which uses the same data (`.helm` in your user folder).
+For servers or terminals where you only want the CLI & daemon without the tray app, unpack `helmd-<version>-windows-x64.zip` from the [latest release](https://github.com/sudhanshug16/helm/releases/latest) and run `helmd.exe`: alone it starts the daemon, with a command (`helmd hub login`, `helmd join ...`, `helmd update`) it is the CLI. For the full desktop experience, use `Helm_<version>_x64.exe` above.
 
 ### Common headless options
 
@@ -205,5 +214,6 @@ ln -sf helmd "$HOME/.local/bin/helm"
 - **CLI / daemon-only:** Remove `~/.local/bin/helm`, `~/.local/bin/helmd` (and `/usr/local/bin/helm` if linked there). Local pod data and credentials live in `~/.helm/` — delete that directory only if you want to remove local tasks, history, and Hub CLI login state.
 - **macOS app:** Quit Helm from its menu bar item, move `/Applications/Helm.app` to Trash, and remove any symlink at `/usr/local/bin/helm` or `~/.local/bin/helm`.
 - **Linux app:** Remove `~/.local/bin/Helm.AppImage` (or `sudo apt remove helm` for `.deb`).
+- **Windows app:** Open **Settings → Apps → Installed apps** and uninstall **Helm** (or run `%LOCALAPPDATA%\Programs\Helm\Uninstall Helm.exe`). Your chats and settings in `%USERPROFILE%\.helm` stay unless you delete that folder.
 - **Helm in Ardia:** Remove the folder `plugins/helm` and the file `helm.json` from Ardia's config folder (`~/.config/ardia`).
 - **Revert coding CLI configs first:** Run `helm hub unsetup all` before uninstalling to cleanly restore `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.gemini/antigravity-cli/settings.json`, and shell profile blocks.

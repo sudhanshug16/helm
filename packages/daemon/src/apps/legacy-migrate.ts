@@ -8,11 +8,12 @@ import {
 import {
   canonicalAppDoc,
   createBlankApp,
-  newStudioId,
+  hashAppDoc,
   sha256Hex,
   staticCheckApp,
   type AppDoc,
   type AppId,
+  type AppVersionId,
   type ComponentId,
   type PageId,
   type QueryId,
@@ -55,6 +56,18 @@ function deterministicScriptAppId(automationId: string): AppId {
   return `app_scr${hash}` as AppId;
 }
 
+function deterministicScriptQueryId(automationId: string): QueryId {
+  return `qry_scr${sha256Hex(`scripted-query:${automationId}`).slice(0, 12)}` as QueryId;
+}
+
+function deterministicScriptComponentId(automationId: string, kind: "code" | "table"): ComponentId {
+  return `cmp_scr${sha256Hex(`scripted-cmp:${kind}:${automationId}`).slice(0, 12)}` as ComponentId;
+}
+
+function deterministicScriptPageId(automationId: string): PageId {
+  return `pg_scr${sha256Hex(`scripted-page-home:${automationId}`).slice(0, 12)}` as PageId;
+}
+
 function buildScriptedPageAppDoc(
   appId: AppId,
   manifest: Required<Pick<LegacyScriptManifest, "id" | "name">> & LegacyScriptManifest,
@@ -66,12 +79,13 @@ function buildScriptedPageAppDoc(
     return { ok: false, reason: `Missing script entry file "${entryFile}".` };
   }
 
+  const homePageId = deterministicScriptPageId(manifest.id);
   const base = createBlankApp({
     id: appId,
+    homePageId,
     name: manifest.name.slice(0, 120),
     description: (manifest.description ?? `Migrated from scripted page "${manifest.id}".`).slice(0, 500),
   });
-  const homePageId = base.homePageId as PageId;
   const page = base.pages[homePageId]!;
 
   // Declare connection slots for any MCP servers referenced in the manifest.
@@ -87,7 +101,7 @@ function buildScriptedPageAppDoc(
     }
   }
 
-  const qid = newStudioId("query") as QueryId;
+  const qid = deterministicScriptQueryId(manifest.id);
   base.queries[qid] = {
     kind: "script",
     pageId: homePageId,
@@ -100,7 +114,7 @@ function buildScriptedPageAppDoc(
 
   if (hasSandboxHtml) {
     const html = readFileSync(uiHtmlPath, "utf8");
-    const cid = newStudioId("component") as ComponentId;
+    const cid = deterministicScriptComponentId(manifest.id, "code");
     base.components[cid] = {
       type: "code",
       title: manifest.name,
@@ -111,7 +125,7 @@ function buildScriptedPageAppDoc(
     page.components.push(cid);
   } else {
     // Structured scripted page: render live rows/output via a script-backed table.
-    const tableCid = newStudioId("component") as ComponentId;
+    const tableCid = deterministicScriptComponentId(manifest.id, "table");
     base.components[tableCid] = {
       type: "table",
       title: manifest.name,
@@ -135,15 +149,15 @@ function buildScriptedPageAppDoc(
 }
 
 /**
- * One-time, non-destructive migration for A9:
+ * One-time, atomic, crash-safe, non-destructive migration at startup:
  * 1. Runs `migrateLegacyStudioData` (Studio apps, revision history, Ask turns -> Apps + threads).
- * 2. Turns legacy scripted UI pages (`kind: "ui"` automations) into Apps whose source is a `script`,
- *    preserving the underlying script files on disk so they keep running live.
- * 3. Counts headless automations and preserves any previously-shared headless automations into
- *    `personal/` before `org/shared.git` sync is removed.
- * 4. Leaves anything that cannot be converted readable on disk and names it in `unconverted`.
- *
- * Idempotent across restarts; persists the combined counts in `local_meta["apps_migration_report_v1"]`.
+ * 2. Turns legacy scripted UI pages (`kind: "ui"` automations) in both
+ *    `<dataDir>/workspace/automations/{personal,shared}` and `<dataDir>/automations/{personal,shared}`
+ *    into Apps whose source is a `script`, preserving the underlying script files on disk so they
+ *    keep running live.
+ * 3. Counts headless automations and preserves any previously-shared automations into `personal/`.
+ * 4. Verifies every migrated record reads back equal BEFORE writing the finished marker.
+ * 5. Never deletes old folders; leaves unconverted items readable on disk and named in `unconverted`.
  */
 export function migrateAllLegacyAppData(opts: {
   core: HelmCore;
@@ -170,16 +184,29 @@ export function migrateAllLegacyAppData(opts: {
 
   const unconverted: UnconvertedMigrationItem[] = [...studioRes.unconverted];
   const migratedScriptedAppIds: AppId[] = [];
+  const expectedScriptedDocs: { appId: AppId; expectedHash: string }[] = [];
   let headlessAutomations = 0;
   let preservedSharedAutomations = 0;
 
-  const autoRoot = join(dataDir, "automations");
-  const personalRoot = join(autoRoot, "personal");
-  const sharedRoot = join(autoRoot, "shared");
+  // Check both real v0.2.25 layout (`<dataDir>/workspace/automations`) and direct `<dataDir>/automations`.
+  const workspaceAutoRoot = join(dataDir, "workspace", "automations");
+  const directAutoRoot = join(dataDir, "automations");
+  const candidateRoots = [workspaceAutoRoot, directAutoRoot];
   const seenAutomationIds = new Set<string>();
 
-  const scanScope = (scope: "personal" | "shared", root: string) => {
+  const copyDirIfMissing = (src: string, dest: string): boolean => {
+    if (existsSync(dest)) return false;
+    mkdirSync(join(dest, ".."), { recursive: true });
+    cpSync(src, dest, { recursive: true });
+    return true;
+  };
+
+  const scanScope = (autoRoot: string, scope: "personal" | "shared") => {
+    const root = join(autoRoot, scope);
+    const personalRoot = join(autoRoot, "personal");
+    const workspacePersonalRoot = join(workspaceAutoRoot, "personal");
     if (!existsSync(root)) return;
+
     for (const entry of readdirSync(root).sort()) {
       if (entry.startsWith(".")) continue;
       const dir = join(root, entry);
@@ -207,23 +234,20 @@ export function migrateAllLegacyAppData(opts: {
 
       const id = typeof manifest.id === "string" && manifest.id.trim() ? manifest.id.trim() : entry;
       const name = typeof manifest.name === "string" && manifest.name.trim() ? manifest.name.trim() : id;
+      if (seenAutomationIds.has(id)) continue;
 
       if (manifest.kind === "ui") {
         // Preserve shared scripted page directory in personal/ so `kind: "script"` runner finds it after org/shared.git goes away.
         let runnableDir = dir;
         if (scope === "shared") {
           const targetDir = join(personalRoot, entry);
-          if (!existsSync(targetDir)) {
-            mkdirSync(personalRoot, { recursive: true });
-            cpSync(dir, targetDir, { recursive: true });
+          copyDirIfMissing(dir, targetDir);
+          if (workspacePersonalRoot !== personalRoot && existsSync(join(dataDir, "workspace"))) {
+            copyDirIfMissing(dir, join(workspacePersonalRoot, entry));
           }
           runnableDir = targetDir;
         }
         const appId = deterministicScriptAppId(id);
-        if (core.apps.get(appId, { includeDeleted: true })) {
-          seenAutomationIds.add(id);
-          continue;
-        }
         const built = buildScriptedPageAppDoc(appId, { ...manifest, id, name }, runnableDir);
         if (!built.ok) {
           unconverted.push({
@@ -233,37 +257,57 @@ export function migrateAllLegacyAppData(opts: {
             reason: built.reason,
             backupPath: dir,
           });
+          seenAutomationIds.add(id);
           continue;
         }
-        core.apps.create({
-          doc: built.doc,
-          words: `Migrated from scripted page "${name}"`,
-          by: "me",
-          at: manifest.updatedAt ?? manifest.createdAt ?? core.clock().toISOString(),
-          publish: true,
-        });
-        migratedScriptedAppIds.push(appId);
+
+        const expectedHash = hashAppDoc(built.doc);
+        const existingApp = core.apps.get(appId, { includeDeleted: true });
+        if (!existingApp) {
+          const detVerId = `ver_scr_${sha256Hex(`${appId}|0`).slice(0, 24)}` as AppVersionId;
+          core.db.tx(() => {
+            core.apps.create({
+              doc: built.doc,
+              words: `Migrated from scripted page "${name}"`,
+              by: "me",
+              versionId: detVerId,
+              at: manifest.updatedAt ?? manifest.createdAt ?? core.clock().toISOString(),
+              publish: true,
+            });
+          });
+          migratedScriptedAppIds.push(appId);
+        } else {
+          migratedScriptedAppIds.push(appId);
+        }
+        expectedScriptedDocs.push({ appId, expectedHash });
         seenAutomationIds.add(id);
       } else {
         // Headless automation: keep intact, and preserve any shared automation into personal/ so nothing disappears.
-        if (scope === "shared" && !seenAutomationIds.has(id)) {
-          const targetDir = join(personalRoot, entry);
-          if (!existsSync(targetDir)) {
-            mkdirSync(personalRoot, { recursive: true });
-            cpSync(dir, targetDir, { recursive: true });
-            preservedSharedAutomations++;
+        if (scope === "shared") {
+          const copied = copyDirIfMissing(dir, join(personalRoot, entry));
+          if (workspacePersonalRoot !== personalRoot && existsSync(join(dataDir, "workspace"))) {
+            copyDirIfMissing(dir, join(workspacePersonalRoot, entry));
           }
+          if (copied) preservedSharedAutomations++;
         }
-        if (!seenAutomationIds.has(id)) {
-          seenAutomationIds.add(id);
-          headlessAutomations++;
-        }
+        seenAutomationIds.add(id);
+        headlessAutomations++;
       }
     }
   };
 
-  scanScope("personal", personalRoot);
-  scanScope("shared", sharedRoot);
+  for (const root of candidateRoots) {
+    scanScope(root, "personal");
+    scanScope(root, "shared");
+  }
+
+  // Verify every migrated scripted page app is in SQLite and reads back equal before writing the finished marker.
+  for (const expected of expectedScriptedDocs) {
+    const storedDoc = core.apps.getDoc(expected.appId);
+    if (!storedDoc || hashAppDoc(storedDoc) !== expected.expectedHash) {
+      throw new Error(`Migration verification failed for scripted page app ${expected.appId}: stored document did not match.`);
+    }
+  }
 
   const report: AppsMigrationReport = {
     at: core.clock().toISOString(),

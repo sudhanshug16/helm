@@ -848,6 +848,35 @@ export class ThreadRepository {
     return this.ensureProjectThreadWithResult(projectId).thread;
   }
 
+  /** Ensure a deterministic app page chat thread exists (works even before agent seeding during startup migration). */
+  ensureAppPageThread(id: ThreadId, title: string): Thread {
+    const existing = this.get(id);
+    if (existing) return existing;
+    const helm = this.roles.get(DEFAULT_MAIN_AGENT_ID);
+    const now = nowOf(this.ctx);
+    return this.ctx.db.tx(() => {
+      this.ctx.oplog.commit("threads", id, "upsert", {
+        id,
+        role_id: helm?.id ?? DEFAULT_MAIN_AGENT_ID,
+        task_id: null,
+        project_id: null,
+        title,
+        kind: "side_chat",
+        parent_thread_id: null,
+        branch_from_message_id: null,
+        pinned_pod_id: null,
+        first_pod_id: null,
+        status: "active",
+        auto_archive_on_task_land: 0,
+        unread_count: 0,
+        last_read_at: null,
+        created_at: now,
+        updated_at: now,
+      });
+      return this.require(id);
+    });
+  }
+
   /** `threads.send` (without the run): append a message; side effects on unread counts. */
   reply(threadId: string, input: PostMessageInput): ThreadMessage {
     const thread = this.require(threadId);
@@ -859,7 +888,9 @@ export class ThreadRepository {
     const parsedAttachments = (input.attachments ?? []).map((a) => Attachment.parse(a));
     return this.ctx.db.tx(() => {
       const id = this.nextMessageId(input.id);
-      const at = input.createdAt ?? nowOf(this.ctx);
+      const now = input.createdAt ?? nowOf(this.ctx);
+      const createdAt = this.placeBefore("thread_messages", id, input.before)
+        ?? (input.createdAt ?? this.afterLatest("thread_messages", threadId, now));
       this.ctx.oplog.commit("thread_messages", id, "append", {
         id,
         thread_id: threadId,
@@ -873,9 +904,9 @@ export class ThreadRepository {
         run_id: input.runId ?? null,
         pod_id: input.podId,
         copied_from_message_id: null,
-        created_at: this.placeBefore("thread_messages", id, input.before) ?? at,
+        created_at: createdAt,
       });
-      this.touch(thread, input.authorType, at);
+      this.touch(thread, input.authorType, input.before ? now : createdAt);
       return this.getMessage(id) as ThreadMessage;
     });
   }
@@ -888,7 +919,9 @@ export class ThreadRepository {
     return this.ctx.db.tx(() => {
       const thread = this.ensureTaskThread(taskId);
       const id = this.nextMessageId(input.id);
-      const at = input.createdAt ?? nowOf(this.ctx);
+      const now = input.createdAt ?? nowOf(this.ctx);
+      const createdAt = this.placeBefore("task_messages", id, input.before)
+        ?? (input.createdAt ?? this.afterLatest("task_messages", thread.id, now));
       this.ctx.oplog.commit("task_messages", id, "append", {
         id,
         task_id: taskId,
@@ -903,9 +936,9 @@ export class ThreadRepository {
         ...(input.order?.length ? { order_json: toJson(input.order) } : {}),
         run_id: input.runId ?? null,
         pod_id: input.podId,
-        created_at: this.placeBefore("task_messages", id, input.before) ?? at,
+        created_at: createdAt,
       });
-      this.touch(thread, input.authorType, at);
+      this.touch(thread, input.authorType, input.before ? now : createdAt);
       if (countsAsUnread(input.authorType)) {
         const t = this.ctx.db.get<{ unread_count: number }>("SELECT unread_count FROM tasks WHERE id = ?", taskId);
         this.ctx.oplog.commit("tasks", taskId, "patch", {
@@ -915,6 +948,18 @@ export class ThreadRepository {
       }
       return taskMessageFromRow(this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id) as TaskMessageRow);
     });
+  }
+
+  /**
+   * Keep messages written to the same thread strictly ordered in milliseconds even when two arrive
+   * within one clock tick, so `placeBefore` always has room to place an answer before a waiting message.
+   */
+  private afterLatest(table: "thread_messages" | "task_messages", threadId: string, now: string): string {
+    const latest = this.ctx.db.get<{ created_at: string }>(
+      `SELECT created_at FROM ${table} WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1`,
+      threadId,
+    )?.created_at;
+    return latest && latest >= now ? new Date(Date.parse(latest) + 1).toISOString() : now;
   }
 
   /**

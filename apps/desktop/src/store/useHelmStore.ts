@@ -11,6 +11,7 @@ import {
 } from "@helm/protocol";
 import { create } from "zustand";
 import { hasDetectedT3, useDeveloperMode } from "../lib/dev-mode";
+import { clearCompanyAppDrafts } from "../lib/drafts";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
 import { DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, type HelmTransport } from "../lib/helm-client";
 import { isLoopbackUrl, loadPodConfig, mergePodsIntoConfig, readCachedPodConfig, savePodConfig, tokenForPod, type SharedPodConfig } from "../lib/pod-config";
@@ -570,6 +571,37 @@ async function liveRuns(rpc: SnapshotTransport, signal: AbortSignal, known: read
   return mergeRuns(listed, await runsById(rpc, ended, signal));
 }
 
+/** Keep only the active thread's (and any live streaming threads') inline UI payloads in memory so leaving a heavy chat frees RAM immediately. */
+function pruneChatUis(
+  current: Record<string, ChatUi[]>,
+  keepThreadId: string | undefined,
+  streaming: Record<string, StreamingMessage>,
+): Record<string, ChatUi[]> {
+  const keys = Object.keys(current);
+  if (!keys.length) return current;
+  const keep = new Set<string>();
+  if (keepThreadId) keep.add(keepThreadId);
+  for (const s of Object.values(streaming)) keep.add(s.threadId);
+  let dropped = false;
+  const next: Record<string, ChatUi[]> = {};
+  for (const key of keys) {
+    if (keep.has(key)) next[key] = current[key]!;
+    else dropped = true;
+  }
+  return dropped ? next : current;
+}
+
+/** Drop cached per-thread tool details once a thread is no longer on screen. */
+function pruneToolDetails(
+  current: Record<string, Record<string, ToolCall>>,
+  keepThreadId: string | undefined,
+): Record<string, Record<string, ToolCall>> {
+  const keys = Object.keys(current);
+  if (!keys.length) return current;
+  if (keepThreadId && keys.length === 1 && keys[0] === keepThreadId) return current;
+  return keepThreadId && current[keepThreadId] ? { [keepThreadId]: current[keepThreadId]! } : {};
+}
+
 /** Keep at most this many threads' message histories resident in renderer memory (never evicts the active thread). */
 const MAX_CACHED_MESSAGE_THREADS = 40;
 
@@ -1064,7 +1096,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         if (session === get().session) set({ triggers: items });
       }).catch(() => {});
     }
-    if (event.type === "hub.signed_out") get().notify(event.message, { place: "settings", tab: "hub" });
+    if (event.type === "hub.signed_out") {
+      clearCompanyAppDrafts();
+      get().notify(event.message, { place: "settings", tab: "hub" });
+    }
     if (event.type === "hub.notice") get().notify(event.message, event.place === "automations" ? { place: "automations" } : { place: "settings", tab: "hub" });
     if (event.type === "t3.watch.updated") {
       useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
@@ -1151,11 +1186,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           return { chatLastActiveAt: next };
         })()
         : {};
+      const pruned = section !== "agents"
+        ? { chatUis: pruneChatUis(leaving.chatUis, undefined, leaving.streaming), toolDetails: pruneToolDetails(leaving.toolDetails, undefined) }
+        : {};
       if (section === "memory") {
-        set({ section: "settings", settingsTab: "memory", ...chatStamp });
+        set({ section: "settings", settingsTab: "memory", ...chatStamp, ...pruned });
         return;
       }
-      set({ section, ...chatStamp });
+      set({ section, ...chatStamp, ...pruned });
     },
     openChat: () => {
       const state = get();
@@ -1173,9 +1211,17 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         messageId: undefined,
         chatDraft: false,
         openChatTabs,
+        chatUis: pruneChatUis(state.chatUis, thread?.id, state.streaming),
+        toolDetails: pruneToolDetails(state.toolDetails, thread?.id),
       });
     },
-    startNewChat: () => void (leave({ place: "new-chat" }) || set({ section: "agents", chatDraft: true, messageId: undefined })),
+    startNewChat: () => void (leave({ place: "new-chat" }) || set((state) => ({
+      section: "agents",
+      chatDraft: true,
+      messageId: undefined,
+      chatUis: pruneChatUis(state.chatUis, undefined, state.streaming),
+      toolDetails: pruneToolDetails(state.toolDetails, undefined),
+    }))),
     closeChatTab: (id) => {
       // An unread chat keeps its row, so removing one also reads it.
       void markThreadRead(id).catch((error) => get().notify(errorText(error)));
@@ -1278,7 +1324,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           chatLastActiveAt = touchChatActivity(chatLastActiveAt, current.threadId, now);
         }
         writeChatLastActive(chatLastActiveAt);
-        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, chatLastActiveAt };
+        return {
+          section: "agents",
+          threadId,
+          messageId,
+          chatDraft: false,
+          openChatTabs,
+          chatLastActiveAt,
+          chatUis: pruneChatUis(current.chatUis, threadId, current.streaming),
+          toolDetails: pruneToolDetails(current.toolDetails, threadId),
+        };
       });
     },
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),

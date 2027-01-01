@@ -1,8 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalJson, sha256Hex } from "@helm/protocol";
+import {
+  canonicalJson,
+  readField,
+  sha256Hex,
+  type AppDoc,
+  type PageId,
+  type QueryId,
+  type StudioRow,
+} from "@helm/protocol";
 import type { McpToolInfo } from "../tools/mcp-client";
 import { ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
+import { APPS_CACHE_DIR } from "./company-caches";
 
 export interface ToolSchemaSnapshot {
   name: string;
@@ -161,6 +170,153 @@ export function checkToolArgsAgainstSchema(tool: McpToolInfo, args: Record<strin
   return `Tool "${tool.name}" changed: ${problems.join("; ")}.`;
 }
 
+export interface OutputFieldDrift {
+  missingFields: { field: string; label: string }[];
+  objectFields: { field: string; label: string }[];
+  message: string;
+  schemaDiff: string;
+}
+
+function hasFieldPath(row: StudioRow, path: string): boolean {
+  if (!path) return false;
+  const parts = path.split(".");
+  let cur: unknown = row;
+  for (const part of parts) {
+    if (cur === null || typeof cur !== "object" || Array.isArray(cur)) return false;
+    if (!Object.prototype.hasOwnProperty.call(cur, part)) return false;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return true;
+}
+
+function humanFieldLabel(field: string, label?: string): string {
+  const clean = label?.trim();
+  if (clean) return clean;
+  const leaf = field.split(".").pop() ?? field;
+  const spaced = leaf.replace(/[_-]+/g, " ").trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : field;
+}
+
+function formatQuotedList(labels: readonly string[]): string {
+  const quoted = labels.map((l) => `"${l}"`);
+  if (quoted.length <= 1) return quoted[0] ?? "";
+  if (quoted.length === 2) return `${quoted[0]} and ${quoted[1]}`;
+  return `${quoted.slice(0, -1).join(", ")}, and ${quoted[quoted.length - 1]}`;
+}
+
+/** Collect every field shown by components bound to `queryId` on `pageId`. */
+function shownFieldsForQuery(doc: AppDoc, pageId: PageId, queryId: QueryId): { field: string; label: string; scalar: boolean }[] {
+  const seen = new Map<string, { field: string; label: string; scalar: boolean }>();
+  const add = (field: string | undefined, label: string | undefined, scalar = true) => {
+    if (!field || seen.has(field)) return;
+    seen.set(field, { field, label: humanFieldLabel(field, label), scalar });
+  };
+  const page = doc.pages[pageId];
+  if (!page) return [];
+  for (const comp of Object.values(doc.components)) {
+    if (comp.type === "table") {
+      if (comp.query === queryId) {
+        for (const col of comp.columns) {
+          if (!col.from) add(col.field, col.label, true);
+        }
+      }
+      for (const col of comp.columns) {
+        if (col.from === queryId) add(col.field, col.label, true);
+      }
+    } else if (comp.type === "detail" && comp.query === queryId) {
+      if (comp.titleField) add(comp.titleField, undefined, true);
+      for (const f of comp.fields) add(f.field, f.label, true);
+    } else if (comp.type === "media" && comp.query === queryId) {
+      add(comp.valueField, comp.label, true);
+    } else if (comp.type === "custom" && comp.query === queryId && comp.fields) {
+      for (const [propName, fieldPath] of Object.entries(comp.fields)) {
+        add(fieldPath, propName, true);
+      }
+    } else if (comp.type === "widget" && "query" in comp && comp.query === queryId) {
+      if ("labelField" in comp && comp.labelField) add(comp.labelField, comp.label, true);
+      if ("valueField" in comp && comp.valueField) {
+        const isRawJson = comp.kind === "jsonExplorer" || comp.kind === "codeViewer";
+        add(comp.valueField, comp.label, !isRawJson);
+      }
+      if ("categoryField" in comp && comp.categoryField) add(comp.categoryField, undefined, true);
+      if ("latField" in comp && comp.latField) add(comp.latField, "Latitude", true);
+      if ("lngField" in comp && comp.lngField) add(comp.lngField, "Longitude", true);
+    }
+  }
+  return [...seen.values()];
+}
+
+/**
+ * Detect when a field the app displays is missing in every returned row (or changed from
+ * scalar values into nested objects in every row), so the app names the missing field in
+ * plain words, offers agent repair, and keeps the last good rows.
+ */
+export function detectOutputFieldDrift(
+  doc: AppDoc,
+  pageId: PageId,
+  queryId: QueryId,
+  rows: readonly StudioRow[],
+  serviceLabel: string,
+): OutputFieldDrift | null {
+  if (rows.length === 0) return null;
+  const shown = shownFieldsForQuery(doc, pageId, queryId);
+  if (shown.length === 0) return null;
+
+  const sample = rows.slice(0, 50);
+  const missingFields: { field: string; label: string }[] = [];
+  const objectFields: { field: string; label: string }[] = [];
+
+  for (const spec of shown) {
+    if (sample.every((r) => !hasFieldPath(r, spec.field))) {
+      missingFields.push({ field: spec.field, label: spec.label });
+      continue;
+    }
+    if (spec.scalar) {
+      const nonNullValues = sample
+        .map((r) => readField(r, spec.field))
+        .filter((v) => v !== undefined && v !== null);
+      if (
+        nonNullValues.length > 0 &&
+        nonNullValues.every((v) => typeof v === "object" && !Array.isArray(v))
+      ) {
+        objectFields.push({ field: spec.field, label: spec.label });
+      }
+    }
+  }
+
+  if (missingFields.length === 0 && objectFields.length === 0) return null;
+
+  const parts: string[] = [];
+  const diffParts: string[] = [];
+
+  if (missingFields.length > 0) {
+    const labels = missingFields.map((m) => m.label);
+    parts.push(
+      labels.length === 1
+        ? `The ${formatQuotedList(labels)} field is no longer in the data from ${serviceLabel}.`
+        : `The ${formatQuotedList(labels)} fields are no longer in the data from ${serviceLabel}.`,
+    );
+    diffParts.push(`Missing fields: ${missingFields.map((m) => `${m.label} (${m.field})`).join(", ")}`);
+  }
+  if (objectFields.length > 0) {
+    const labels = objectFields.map((m) => m.label);
+    parts.push(
+      labels.length === 1
+        ? `The ${formatQuotedList(labels)} field changed format in ${serviceLabel}.`
+        : `The ${formatQuotedList(labels)} fields changed format in ${serviceLabel}.`,
+    );
+    diffParts.push(`Changed field format: ${objectFields.map((m) => `${m.label} (${m.field})`).join(", ")}`);
+  }
+
+  parts.push("Ask Helm to fix it.");
+  return {
+    missingFields,
+    objectFields,
+    message: parts.join(" "),
+    schemaDiff: diffParts.join("; "),
+  };
+}
+
 /**
  * Pod-local tool schema watcher.
  *
@@ -179,8 +335,12 @@ export class AppSchemaWatch {
   constructor(opts: { dataDir?: string; clock?: () => Date } = {}) {
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
-      const dir = join(opts.dataDir, "apps-cache");
-      ensurePrivateDir0700(dir);
+      const dir = join(opts.dataDir, APPS_CACHE_DIR);
+      try {
+        ensurePrivateDir0700(dir);
+      } catch {
+        // Cache directory errors must never crash startup.
+      }
       this.filePath = join(dir, "tool-schemas.json");
       this.load();
     }
@@ -204,7 +364,11 @@ export class AppSchemaWatch {
     if (!this.filePath) return;
     const obj: Record<string, ConnectionSchemaSnapshot> = {};
     for (const [k, v] of this.snapshots.entries()) obj[k] = v;
-    writePrivateFile0600(this.filePath, JSON.stringify(obj));
+    try {
+      writePrivateFile0600(this.filePath, JSON.stringify(obj));
+    } catch {
+      // Schema cache persistence is best-effort; never fail a live page or action.
+    }
   }
 
   /** Record `tools/list` for a connection and return any breaking schema changes compared to the previous snapshot. */
@@ -309,7 +473,11 @@ export class AppSchemaWatch {
     this.snapshots.clear();
     this.changesByConnection.clear();
     if (this.filePath && existsSync(this.filePath)) {
-      writePrivateFile0600(this.filePath, "{}");
+      try {
+        writePrivateFile0600(this.filePath, "{}");
+      } catch {
+        // ignore on unwritable disk
+      }
     }
   }
 }

@@ -15,6 +15,43 @@ export const CHAT_UI_MAX_ACTIONS = 20;
 export const CHAT_UI_MIN_HEIGHT = 80;
 export const CHAT_UI_MAX_HEIGHT = 520;
 
+/**
+ * Single canonical sandbox policy shared by every place that renders untrusted
+ * HTML or app `code` parts (desktop, mobile, and headless `look.ts` renderer).
+ */
+export const APP_SANDBOX_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';";
+export const APP_SANDBOX_FLAGS = "allow-scripts";
+export const APP_SANDBOX_ALLOW =
+  "accelerometer 'none'; camera 'none'; geolocation 'none'; gyroscope 'none'; magnetometer 'none'; microphone 'none'; payment 'none'; usb 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'";
+
+/** Deny all network connections from sandboxed HTML views (including WebRTC STUN/TURN, WebTransport, DNS/preconnect, and child srcdoc/about:blank frames). */
+export const SANDBOX_CONNECTION_ALLOWLIST = "()";
+/** HTTP response headers sent whenever `app-sandbox.html` is served. */
+export const SANDBOX_SHELL_HEADERS = {
+  "content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'",
+  "connection-allowlist": SANDBOX_CONNECTION_ALLOWLIST,
+} as const;
+
+/** Escape `</style` so inline CSS can never close its `<style>` tag and inject arbitrary markup. */
+export function escapeInlineStyle(css: string): string {
+  return css.replace(/<\/(style)/gi, "<\\/$1");
+}
+
+/** Escape `</script` and `<!--` so inline JS can never close its `<script>` tag and inject markup. */
+export function escapeInlineScript(js: string): string {
+  return js.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
+}
+
+/** Strip `<base>`, `<meta http-equiv="refresh">`, prefetch `<link>`, and `ping=` attributes from untrusted HTML. */
+export function stripUnsafeSandboxTags(html: string): string {
+  return html
+    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "")
+    .replace(/<base\b[^>]*>/gi, "")
+    .replace(/<link\b[^>]*rel\s*=\s*["']?[^"'>]*(?:dns-prefetch|preconnect|prefetch|preload|modulepreload)[^"'>]*["']?[^>]*>/gi, "")
+    .replace(/\s+ping\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+}
+
 export const ChatUiKind = z.enum(["blocks", "html", "app", "mcp_app"]);
 export type ChatUiKind = z.infer<typeof ChatUiKind>;
 

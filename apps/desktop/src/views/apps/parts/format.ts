@@ -1,10 +1,12 @@
 import {
   cellValue,
+  plainErrorMessage,
   readField,
   rowIdOf,
   ulid,
   type AppActionValue,
   type AppDoc,
+  type AppsPageResult,
   type StudioColumn,
   type StudioFormat,
   type StudioQueryResults,
@@ -35,13 +37,15 @@ export function formatSnapshotStamp(iso: string | undefined): string {
   return `From ${day} ${month}, ${hh}:${mm}`;
 }
 
-/** `OUT_FOR_DELIVERY` -> `Out for delivery`; already human-cased text stays as is. */
+/** `OUT_FOR_DELIVERY` -> `Out for delivery`, `washing` -> `Washing`; preserves IDs like `LD-100001`. */
 export function humanizeState(value: string): string {
   const raw = value.trim();
   if (!raw) return raw;
+  if (/^[A-Z]{2,5}-\d[\w-]*$/.test(raw)) return raw;
   const shouty = raw === raw.toUpperCase() && /[A-Z]/.test(raw);
   const snake = raw.includes("_") || raw.includes("-");
-  if (!shouty && !snake) return raw;
+  const allLower = raw === raw.toLowerCase() && /[a-z]/.test(raw);
+  if (!shouty && !snake && !allLower) return raw;
   const words = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -167,12 +171,53 @@ export function formatDateTimeHuman(
   };
 }
 
-/** Quiet relative freshness ("just now", "2m ago", "9:41 AM", "Dec 15"). */
+/**
+ * Compute the truthful header freshness label for a page.
+ * If any source fell back to cached/stale data (or errored while keeping older rows),
+ * report the oldest cached timestamp ("Saved from 9:41 AM") instead of "Updated just now".
+ */
+export function effectivePageFreshness(
+  pageData: AppsPageResult | undefined,
+  nowMs: number = Date.now(),
+): { label: string; isStale: boolean; fetchedAt: string } | undefined {
+  if (!pageData) return undefined;
+  let oldestStaleMs: number | undefined;
+  let oldestStaleIso: string | undefined;
+  for (const src of Object.values(pageData.sources ?? {})) {
+    const isStaleCached =
+      (src.status === "cached" || src.cached || src.stale) &&
+      Boolean(src.errorKind || src.errorMessage || src.stale);
+    if (!isStaleCached || !src.fetchedAt) continue;
+    const ms = parseTimestamp(src.fetchedAt)?.getTime();
+    if (ms !== undefined && (oldestStaleMs === undefined || ms < oldestStaleMs)) {
+      oldestStaleMs = ms;
+      oldestStaleIso = src.fetchedAt;
+    }
+  }
+  if (oldestStaleIso) {
+    return {
+      label: `Saved from ${formatClockTime(oldestStaleIso, nowMs)}`,
+      isStale: true,
+      fetchedAt: oldestStaleIso,
+    };
+  }
+  if (!pageData.fetchedAt) return undefined;
+  const rel = formatFreshness(pageData.fetchedAt, nowMs);
+  if (!rel) return undefined;
+  return {
+    label: `Updated ${rel}`,
+    isStale: false,
+    fetchedAt: pageData.fetchedAt,
+  };
+}
+
+/** Quiet relative freshness ("just now", "2m ago", "9:41 AM", "Dec 15"). Future times count as old. */
 export function formatFreshness(isoOrMs: string | number | undefined, nowMs: number = Date.now()): string {
   if (isoOrMs === undefined || isoOrMs === "") return "";
   const date = parseTimestamp(isoOrMs);
   if (!date) return "";
   const diffSec = Math.round((nowMs - date.getTime()) / 1000);
+  if (diffSec < -5) return formatClockTime(date.getTime(), nowMs);
   if (diffSec < 45) return "just now";
   if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))}m ago`;
   if (isSameLocalDay(date, new Date(nowMs))) {
@@ -374,17 +419,11 @@ export function newActionRequestId(): string {
 }
 
 /**
- * Strip technical jargon and garbled prose field lists (Fixes UX fault #8 & #10).
- * Keeps the message short, plain, and actionable for non-technical readers.
+ * Turn any technical error into calm, plain English via the shared `@helm/protocol` function.
  */
 export function cleanPlainError(raw: string | undefined, fallback = "Something went wrong. Try again."): string {
   if (!raw || !raw.trim()) return fallback;
-  let text = raw.trim();
-  // Strip garbled "(fields: ...)" suffixes caused by greedy prose regexes on older servers.
-  text = text.replace(/\s*\(fields:\s*[^)]+\)\s*$/i, "");
-  // Keep concise.
-  if (text.length > 260) text = `${text.slice(0, 257).trimEnd()}…`;
-  return text || fallback;
+  return plainErrorMessage(raw, { fallback });
 }
 
 /** Format a tool/field identifier into readable plain words (`orders_update_status` -> `Orders update status`). */

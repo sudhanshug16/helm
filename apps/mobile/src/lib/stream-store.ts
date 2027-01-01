@@ -197,6 +197,12 @@ export class HelmStreamStore {
     this.expected.clear();
   }
 
+  /** Drops in-memory inline views (e.g. company app snapshots) on sign-out, disable, or disconnect. */
+  clearCompanyViews() {
+    if (Object.keys(this.snapshot.uisByThread).length === 0) return;
+    this.set({ ...this.snapshot, uisByThread: {} });
+  }
+
   /** Clears all live state (pod switch or disconnect). Only a pod switch drops the chat lists and machine names. */
   reset() {
     this.clearTimers();

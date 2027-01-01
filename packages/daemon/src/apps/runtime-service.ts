@@ -27,7 +27,9 @@ import type { McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
 import { ActionRequestLedger, type ActionLedgerEntry, runAppAction } from "./actions";
 import { AppAnswerCache, ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
+import { APPS_CACHE_DIR } from "./company-caches";
 import { fetchRecordComments, fetchRecordHistory, promoteAutoPageIntoApp, runAutoPage } from "./auto-pages";
+import { formatAdminRecallMessage, getActivePartRecalls, getWholeAppRecall } from "./recalls";
 import { AppSchemaWatch, type ToolSchemaChange } from "./schema-watch";
 import {
   classifyMcpFailure,
@@ -103,8 +105,12 @@ export class AppRuntimeService {
       clock: this.clock,
     });
     if (deps.dataDir) {
-      const dir = join(deps.dataDir, "apps-cache");
-      ensurePrivateDir0700(dir);
+      const dir = join(deps.dataDir, APPS_CACHE_DIR);
+      try {
+        ensurePrivateDir0700(dir);
+      } catch {
+        // An unwritable cache dir must never crash startup.
+      }
       this.issuesFilePath = join(dir, "flagged-issues.json");
     }
   }
@@ -136,13 +142,22 @@ export class AppRuntimeService {
     doc: AppDoc;
     slotBindings: Record<string, string>;
     isCompanyApp: boolean;
+    hubAppId?: import("@helm/protocol").HubAppId;
   } {
     const app = this.core.apps.get(appId);
+    const maybeDeleted = app ?? this.core.apps.get(appId, { includeDeleted: true });
+    if (maybeDeleted?.origin?.hubAppId) {
+      const wholeRecall = getWholeAppRecall(this.core, maybeDeleted.origin.hubAppId);
+      if (wholeRecall) {
+        throw new HelmError("forbidden", formatAdminRecallMessage(wholeRecall.reason));
+      }
+    }
     if (draftDoc) {
       return {
         doc: draftDoc,
         slotBindings: app?.slotBindings ?? {},
         isCompanyApp: Boolean(app?.origin),
+        ...(app?.origin?.hubAppId ? { hubAppId: app.origin.hubAppId } : {}),
       };
     }
     if (!app) throw new HelmError("not_found", `App ${appId} was not found.`);
@@ -152,6 +167,7 @@ export class AppRuntimeService {
       doc,
       slotBindings: app.slotBindings,
       isCompanyApp: Boolean(app.origin),
+      ...(app.origin?.hubAppId ? { hubAppId: app.origin.hubAppId } : {}),
     };
   }
 
@@ -185,7 +201,36 @@ export class AppRuntimeService {
   // ---------------------------------------------------------------------------
 
   async action(input: AppsActionInput, signal?: AbortSignal): Promise<AppsActionResult> {
-    const { doc, slotBindings } = this.loadAppAndDoc(input.appId, input.draftDoc);
+    // Confirmation and action rules for real writes are ALWAYS decided from the saved app,
+    // never from a caller-supplied `draftDoc` (only `dryRun` previews may use `draftDoc`).
+    const { doc, slotBindings, hubAppId } = this.loadAppAndDoc(
+      input.appId,
+      input.dryRun ? input.draftDoc : undefined,
+    );
+    if (hubAppId) {
+      const partRecalls = getActivePartRecalls(this.core, hubAppId);
+      const targetAct = input.actionId ?? input.actionKey;
+      const recalledAct = partRecalls.find((r) => r.kind === "action" && r.targetId === targetAct);
+      if (recalledAct) {
+        return {
+          ok: false,
+          status: "error",
+          requestId: input.requestId,
+          message: formatAdminRecallMessage(recalledAct.reason),
+        };
+      }
+      if (input.componentId) {
+        const recalledComp = partRecalls.find((r) => r.kind === "component" && r.targetId === input.componentId);
+        if (recalledComp) {
+          return {
+            ok: false,
+            status: "error",
+            requestId: input.requestId,
+            message: formatAdminRecallMessage(recalledComp.reason),
+          };
+        }
+      }
+    }
     return await runAppAction(
       doc,
       slotBindings,
@@ -572,7 +617,11 @@ export class AppRuntimeService {
       }
       existing.push(entry);
       if (existing.length > MAX_FLAGGED_ISSUES) existing = existing.slice(-MAX_FLAGGED_ISSUES);
-      writePrivateFile0600(this.issuesFilePath, JSON.stringify(existing));
+      try {
+        writePrivateFile0600(this.issuesFilePath, JSON.stringify(existing));
+      } catch {
+        // Best-effort local issue log; never crash when disk is full.
+      }
     }
 
     return { issueId, queuedForHub: entry.queuedForHub, hubStatus: entry.hubStatus ?? "no_hub" };

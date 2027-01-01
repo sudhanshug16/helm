@@ -36,6 +36,7 @@ const desktopFiles: Record<string, Partial<Record<DesktopKind, readonly [name: s
   "darwin-arm64": { app: ["Helm", "aarch64.dmg"] },
   "linux-x64": { appimage: ["Helm", "amd64.AppImage"] },
   "linux-arm64": { appimage: ["Helm", "aarch64.AppImage"] },
+  "win32-x64": { windows: ["Helm", "x64.zip"] },
 };
 export function desktopAsset(release: Release, platform: string, kind: DesktopKind): ReleaseAsset | undefined {
   const file = desktopFiles[platform]?.[kind];

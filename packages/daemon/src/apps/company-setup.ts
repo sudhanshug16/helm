@@ -1,14 +1,15 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { HelmError, sourceId, type HelmCore, type SetupItemRecord } from "@helm/core";
 import {
   apply,
   canonicalJson,
+  describeLockedNotice,
   DictationPolishProvider,
   DictationProvider,
+  enforceLocks,
   merge,
   sha256Hex,
   staticCheckApp,
+  ulid,
   When,
   type CompanyFirstStep,
   type CompanySetupItemStatus,
@@ -30,6 +31,7 @@ import {
   type WebApp,
   type WebAppUpsertInput,
 } from "@helm/protocol";
+import { purgeCompanyDiskCaches } from "./company-caches";
 import {
   exportMcpServer,
   normalizeTemplateUrl,
@@ -74,6 +76,8 @@ interface CompanySetupNewsEntry {
 }
 
 interface CompanySetupSharedState {
+  companyName?: string;
+  companyIcon?: string;
   release: number | null;
   latestRelease: number | null;
   syncedAt: string | null;
@@ -101,6 +105,10 @@ interface CompanySetupPodState {
   history: Record<string, ItemHistorySnapshot[]>;
   /** Deduplication map for failed updates: `${key}:${release}:${errHash}` -> iso timestamp. */
   reportedErrors: Record<string, string>;
+  /** Setup schedule itemIds that leaving/offboarding explicitly turned off so coming back restores only those. */
+  pausedByLeave: { schedules: string[] };
+  /** Stable request ids for in-flight `give` calls so retries never create duplicate setup releases. */
+  pendingGiveRequests: Record<string, { requestId: string; fingerprint: string }>;
 }
 
 export interface CompanySetupDeps {
@@ -185,6 +193,8 @@ function defaultPodState(): CompanySetupPodState {
     agreedCommands: [],
     history: {},
     reportedErrors: {},
+    pausedByLeave: { schedules: [] },
+    pendingGiveRequests: {},
   };
 }
 
@@ -287,6 +297,8 @@ export class CompanySetupEngine {
     const raw = this.deps.core.settings.get<Partial<CompanySetupSharedState> | null>(COMPANY_SETUP_STATE_KEY, null);
     if (!raw || typeof raw !== "object") return defaultSharedState();
     return {
+      ...(typeof raw.companyName === "string" && raw.companyName.trim() ? { companyName: raw.companyName.trim() } : {}),
+      ...(typeof raw.companyIcon === "string" && raw.companyIcon.trim() ? { companyIcon: raw.companyIcon.trim() } : {}),
       release: typeof raw.release === "number" ? raw.release : null,
       latestRelease: typeof raw.latestRelease === "number" ? raw.latestRelease : null,
       syncedAt: typeof raw.syncedAt === "string" ? raw.syncedAt : null,
@@ -313,6 +325,17 @@ export class CompanySetupEngine {
       agreedCommands: Array.isArray(raw.agreedCommands) ? raw.agreedCommands.filter((x): x is string => typeof x === "string") : [],
       history: isObj(raw.history) ? (raw.history as Record<string, ItemHistorySnapshot[]>) : {},
       reportedErrors: isObj(raw.reportedErrors) ? (raw.reportedErrors as Record<string, string>) : {},
+      pausedByLeave:
+        isObj(raw.pausedByLeave) && Array.isArray((raw.pausedByLeave as { schedules?: unknown }).schedules)
+          ? {
+              schedules: (raw.pausedByLeave as { schedules: unknown[] }).schedules.filter(
+                (x): x is string => typeof x === "string" && x.length > 0,
+              ),
+            }
+          : { schedules: [] },
+      pendingGiveRequests: isObj(raw.pendingGiveRequests)
+        ? (raw.pendingGiveRequests as Record<string, { requestId: string; fingerprint: string }>)
+        : {},
     };
   }
 
@@ -460,6 +483,8 @@ export class CompanySetupEngine {
     const connected = Boolean(this.deps.hubApps.active);
     let latestRelease = shared.latestRelease;
     let role = this.deps.hubApps.role ?? shared.role;
+    let companyName = this.deps.hubApps.companyName ?? shared.companyName;
+    let companyIcon = this.deps.hubApps.companyIcon ?? shared.companyIcon;
 
     if (connected) {
       try {
@@ -467,15 +492,31 @@ export class CompanySetupEngine {
         if (latest) {
           latestRelease = latest.latestRelease ?? latest.release;
           role = normalizeHubRole(latest.role) ?? role;
+          if (latest.companyName?.trim()) companyName = latest.companyName.trim();
+          if (latest.companyIcon?.trim()) companyIcon = latest.companyIcon.trim();
+          if (companyName !== shared.companyName || companyIcon !== shared.companyIcon) {
+            this.writeSharedState({
+              ...shared,
+              ...(companyName ? { companyName } : {}),
+              ...(companyIcon ? { companyIcon } : {}),
+            });
+          }
         }
       } catch {
         // Offline or unreachable: return locally known status cleanly.
       }
     }
 
+    const pod = this.readPodState();
     const records = this.deps.core.setupItems.list();
     const items: CompanySetupItemStatus[] = records.map((rec) => {
-      const meta = shared.itemMeta[itemKey(rec.kind, rec.itemId)];
+      const key = itemKey(rec.kind, rec.itemId);
+      const meta = shared.itemMeta[key];
+      const hist = pod.history[key] ?? [];
+      const currentLocal = this.readLocalItem(rec.kind, rec.itemId, pod);
+      const hasDifferentPrior = hist.some((h) => !eq(h.data, currentLocal));
+      const differsFromBase = rec.base !== undefined && currentLocal !== undefined && !eq(currentLocal, rec.base);
+      const canGoBack = rec.state === "removed_here" || rec.state === "conflict" || hasDifferentPrior || differsFromBase;
       return {
         id: rec.id,
         kind: rec.kind,
@@ -484,12 +525,15 @@ export class CompanySetupEngine {
         state: rec.state,
         release: rec.release,
         must: meta?.must ?? false,
+        canGoBack,
         conflicts: rec.conflicts,
       };
     });
 
     return {
       connected,
+      ...(companyName ? { companyName } : {}),
+      ...(companyIcon ? { companyIcon } : {}),
       role,
       release: shared.release,
       latestRelease,
@@ -619,6 +663,8 @@ export class CompanySetupEngine {
     const shared = this.readSharedState();
     const pod = this.readPodState();
     const userRole = normalizeHubRole(payload.role) ?? this.deps.hubApps.role ?? shared.role;
+    if (payload.companyName?.trim()) shared.companyName = payload.companyName.trim();
+    if (payload.companyIcon?.trim()) shared.companyIcon = payload.companyIcon.trim();
     const agreedSet = new Set([...pod.agreedCommands, ...(opts.agreed ?? [])]);
     // Persist newly agreed commands immediately so future syncs don't re-ask.
     if (opts.agreed && opts.agreed.length > 0) {
@@ -677,8 +723,22 @@ export class CompanySetupEngine {
           continue;
         }
 
+        // Coming back: restore schedules that leaving explicitly turned off (and nothing else),
+        // before 3-way merge runs so it is never mistaken for the person's own edit.
+        let restoredFromLeave = false;
+        if (spec.kind === "schedule" && pod.pausedByLeave.schedules.includes(spec.itemId)) {
+          const trigId = (pod.localIds[key] ?? sourceId("trigger", `company-setup:schedule:${spec.itemId}`)) as TriggerId;
+          const trig = this.deps.triggers.list().find((t) => t.id === trigId);
+          if (trig && !trig.enabled) {
+            this.deps.triggers.save({ id: trig.id, enabled: true });
+            restoredFromLeave = true;
+          }
+          pod.pausedByLeave.schedules = pod.pausedByLeave.schedules.filter((id) => id !== spec.itemId);
+          this.writePodState(pod);
+        }
+
         const itemRes = await this.syncNonAppItem(spec, payload.release, payload.words, pod, opts.signal);
-        if (itemRes.updated) updatedCount++;
+        if (itemRes.updated || restoredFromLeave) updatedCount++;
         if (itemRes.conflictCount > 0) conflictCount += itemRes.conflictCount;
         if (itemRes.news) newsBits.push(itemRes.news);
         this.clearErrorsFor(key);
@@ -761,6 +821,10 @@ export class CompanySetupEngine {
       }
     }
 
+    // Any schedules left in pausedByLeave are no longer in the company setup; clear them now that we synced back in.
+    if (pod.pausedByLeave.schedules.length > 0) {
+      pod.pausedByLeave.schedules = [];
+    }
     pod.lastSyncedRelease = payload.release;
     this.writePodState(pod);
 
@@ -1148,6 +1212,17 @@ export class CompanySetupEngine {
       throw new HelmError("not_found", "No earlier version is saved for this item.");
     }
 
+    // Enforce active company locks so going back never restores a tampered value on a locked field.
+    const shared = this.readSharedState();
+    const itemMeta = shared.itemMeta[key];
+    if (rec && itemMeta?.locked.length) {
+      const enforced = enforceLocks(rec.base, targetData, itemMeta.locked, { itemKind: input.kind });
+      if (enforced.reverted.length > 0) {
+        targetData = enforced.result;
+        this.recordCompanyNews(rec.release, describeLockedNotice(enforced.reverted, itemMeta.label));
+      }
+    }
+
     const currentBefore = this.readLocalItem(input.kind, input.itemId, pod);
     if (currentBefore !== undefined) {
       this.pushHistory(pod, key, rec?.release ?? targetRelease, currentBefore, "Before going back");
@@ -1191,6 +1266,28 @@ export class CompanySetupEngine {
     signal?: AbortSignal,
   ): Promise<{ ok: true; release: number; words: string }> {
     const exported = this.exportLocalItemForCompany(input.kind, input.itemId);
+    const pod = this.readPodState();
+    const key = itemKey(input.kind, exported.itemId);
+    const giveFingerprint = sha256Hex(
+      canonicalJson({
+        kind: input.kind,
+        itemId: exported.itemId,
+        label: exported.label,
+        item: exported.data,
+        who: input.who,
+        role: input.role ?? null,
+        must: input.must,
+        locked: [...input.locked].sort(),
+      }),
+    );
+    const prevGive = pod.pendingGiveRequests[key];
+    const requestId =
+      prevGive && prevGive.fingerprint === giveFingerprint ? prevGive.requestId : `give_${ulid()}`;
+    if (!prevGive || prevGive.fingerprint !== giveFingerprint) {
+      pod.pendingGiveRequests[key] = { requestId, fingerprint: giveFingerprint };
+      this.writePodState(pod);
+    }
+
     const res = await this.deps.hubApps.giveSetupItem(
       {
         kind: input.kind,
@@ -1201,16 +1298,17 @@ export class CompanySetupEngine {
         ...(input.role ? { role: input.role } : {}),
         must: input.must,
         locked: input.locked,
+        requestId,
         ...(input.words ? { words: input.words } : {}),
       },
       signal,
     );
 
     // Record locally in setup_items so the admin's own computer adopts it seamlessly without duplication.
-    const pod = this.readPodState();
-    const key = itemKey(input.kind, exported.itemId);
-    if (exported.localId) pod.localIds[key] = exported.localId;
-    this.writePodState(pod);
+    const latestPod = this.readPodState();
+    delete latestPod.pendingGiveRequests[key];
+    if (exported.localId) latestPod.localIds[key] = exported.localId;
+    this.writePodState(latestPod);
 
     if (input.kind !== "app") {
       this.deps.core.setupItems.upsert({
@@ -1235,15 +1333,18 @@ export class CompanySetupEngine {
 
     switch (kind) {
       case "app": {
-        const app = core.apps.require(itemId);
-        const doc = core.apps.getDoc(itemId);
-        if (!doc) throw new HelmError("not_found", `App ${itemId} has no readable version.`);
+        const app =
+          core.apps.get(itemId) ??
+          core.apps.list().find((a) => a.origin?.hubAppId === itemId);
+        if (!app) throw new HelmError("not_found", `App ${itemId} was not found.`);
+        const doc = core.apps.getDoc(app.id);
+        if (!doc) throw new HelmError("not_found", `App ${app.id} has no readable version.`);
         const check = staticCheckApp(doc);
         if (!check.ok) {
           throw new HelmError("bad_request", scrubPlainWords(check.oneLineIssues[0] ?? "This app has a problem that needs fixing first."));
         }
         return {
-          itemId: app.origin?.hubAppId ?? itemId,
+          itemId: app.origin?.hubAppId ?? app.id,
           label: app.name,
           data: {
             hubAppId: app.origin?.hubAppId,
@@ -1368,30 +1469,17 @@ export class CompanySetupEngine {
     this.deps.hubApps.clearCaches();
     const pod = this.readPodState();
 
-    // 1. Purge pod-local cached answers.
+    // 1. Purge all pod-local company caches (in-memory + disk directories in COMPANY_CACHE_DIRS).
     let purgedCache = false;
+    if (this.deps.dataDir && purgeCompanyDiskCaches(this.deps.dataDir)) {
+      purgedCache = true;
+    }
     if (this.deps.purgeAppCache) {
       try {
         await this.deps.purgeAppCache();
         purgedCache = true;
       } catch {
         // best effort
-      }
-    }
-    if (this.deps.dataDir) {
-      for (const dirName of ["app-cache", "apps-cache", "answer-cache"]) {
-        const full = join(this.deps.dataDir, dirName);
-        if (existsSync(full)) {
-          try {
-            for (const entry of readdirSync(full)) {
-              rmSync(join(full, entry), { recursive: true, force: true });
-            }
-            rmSync(full, { recursive: true, force: true });
-            purgedCache = true;
-          } catch {
-            // best effort
-          }
-        }
       }
     }
 
@@ -1418,8 +1506,9 @@ export class CompanySetupEngine {
       }
     }
 
-    // 3. Stop (disable) company schedules/triggers.
+    // 3. Stop (disable) company schedules/triggers and remember exactly which ones leaving turned off.
     const stoppedSchedules: string[] = [];
+    const pausedSet = new Set(pod.pausedByLeave.schedules);
     const triggersById = new Map(this.deps.triggers.list().map((t) => [t.id, t]));
     for (const rec of this.deps.core.setupItems.list({ kind: "schedule" })) {
       const trigId = (pod.localIds[itemKey("schedule", rec.itemId)] ?? sourceId("trigger", `company-setup:schedule:${rec.itemId}`)) as TriggerId;
@@ -1428,11 +1517,14 @@ export class CompanySetupEngine {
         try {
           this.deps.triggers.save({ id: trig.id, enabled: false });
           stoppedSchedules.push(trig.id);
+          pausedSet.add(rec.itemId);
         } catch {
           // best effort
         }
       }
     }
+    pod.pausedByLeave = { schedules: [...pausedSet] };
+    this.writePodState(pod);
 
     const shared = this.readSharedState();
     shared.role = null;

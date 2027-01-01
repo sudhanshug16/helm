@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Text, TextInput, View } from "react-native";
 import {
   readField,
-  type AppRecordCommentsComponent, type AppRecordHistoryComponent, type StudioLinkValue,
+  type AppRecordCommentsComponent, type AppRecordHistoryComponent, type ComponentId, type StudioLinkValue,
 } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
+import { useDraft } from "../../lib/drafts";
 import { Banner, Button, EmptyState, Feedback, StatusDot, useUi } from "../ui";
 import { displayValue, present, shortClockTime, sourceRows, type MobileAppHost } from "./types";
 
@@ -120,22 +121,28 @@ export function RecordHistoryPart({
   );
 }
 
-/** Comments thread on one record (`apps.recordComments`), with thumb-friendly add-comment composer. */
+/** Comments thread on one record (`apps.recordComments` read + confirmed `apps.action` write). */
 export function RecordCommentsPart({
   host,
+  cid,
   component,
 }: {
   host: MobileAppHost;
+  cid: ComponentId;
   component: AppRecordCommentsComponent;
 }) {
   const s = useUi();
   const c = useThemeColors();
   const recordId = resolveRecordId(host, component.query, component.recordId);
   const [items, setItems] = useState<{ id: string; at: string; by: string; text: string }[]>();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft, clearCommentDraft] = useDraft(
+    recordId ? `app.comment.${host.appId}.${component.resource}.${recordId}` : undefined,
+    "",
+  );
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string>();
+  const connectionName = host.doc.connections?.[component.connection]?.name ?? component.connection;
 
   const load = useCallback(async () => {
     if (!recordId || host.offline) return;
@@ -161,18 +168,25 @@ export function RecordCommentsPart({
 
   async function postComment() {
     const text = draft.trim();
-    if (!text || !recordId || host.offline || sending) return;
+    if (!text || !recordId || host.offline || sending || !host.postRecordComment) return;
     setSending(true);
     setError(undefined);
     try {
-      const updated = await host.loadRecordComments({
-        connection: component.connection,
-        resource: component.resource,
+      const res = await host.postRecordComment({
+        componentId: cid,
         recordId,
-        addText: text,
+        text,
       });
-      setItems(updated);
-      setDraft("");
+      if (res.status === "uncertain") {
+        setError(res.message ?? "We don't know whether your comment was posted. Refresh to check before trying again.");
+        return;
+      }
+      if (!res.ok || res.status !== "done") {
+        setError(res.message ?? "Couldn't post comment.");
+        return;
+      }
+      clearCommentDraft();
+      await load();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Couldn't post comment.");
     } finally {
@@ -231,7 +245,7 @@ export function RecordCommentsPart({
             <Button
               size="sm"
               tone="primary"
-              label="Post comment"
+              label={`Send comment to ${connectionName}`}
               loading={sending}
               disabled={host.offline || !draft.trim()}
               onPress={() => void postComment()}

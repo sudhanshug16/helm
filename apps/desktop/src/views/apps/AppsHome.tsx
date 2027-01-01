@@ -18,8 +18,9 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AppId, AppSummary, HubAppId, HubCatalogueApp, IssueReport } from "@helm/protocol";
+import type { AppId, AppRemovedNotice, AppSummary, HubAppId, HubCatalogueApp, IssueReport } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
+import { useDraft } from "../../lib/drafts";
 import { MenuButton, MenuItem } from "./MenuButton";
 import { formatRelativeTime } from "./app-helpers";
 
@@ -28,6 +29,9 @@ export interface AppsHomeProps {
   catalogue: readonly HubCatalogueApp[] | undefined;
   /** Open teammate reports from Hub for apps this person owns or administers. */
   reportedIssues?: readonly IssueReport[];
+  companyName?: string;
+  companyIcon?: string;
+  removedNotices?: readonly AppRemovedNotice[];
   catalogueLoading?: boolean;
   catalogueError?: string;
   listError?: string;
@@ -38,6 +42,7 @@ export interface AppsHomeProps {
   onRetryCatalogue?(): void;
   onCheckUpdates?(): Promise<void>;
   onResolveIssue?(issueId: string): Promise<void>;
+  onDismissRemovedNotice?(noticeId: string): Promise<void>;
   onOpen(appId: AppId, opts?: { edit?: boolean; openHistory?: boolean; openShare?: boolean }): void;
   onBuildFromPrompt(prompt: string): Promise<void>;
   onCreateBlank(name: string): Promise<void>;
@@ -64,9 +69,11 @@ function AppIconBadge({ icon, name, company }: { icon?: string; name: string; co
 }
 
 export function AppsHome(props: AppsHomeProps) {
-  const { apps, catalogue, catalogueLoading, catalogueError, listError, offline, now = Date.now() } = props;
+  const { apps, catalogue, companyName, companyIcon, removedNotices, catalogueLoading, catalogueError, listError, offline, now = Date.now() } = props;
+  const companyDisplay = companyName?.trim();
+  const companyIconTrimmed = companyIcon?.trim();
   const [search, setSearch] = useState("");
-  const [prompt, setPrompt] = useState("");
+  const [prompt, setPrompt, clearPrompt] = useDraft("apps.home.prompt", "");
   const [blankName, setBlankName] = useState<string | undefined>();
   const [renaming, setRenaming] = useState<{ id: AppId; name: string } | undefined>();
   const [deleting, setDeleting] = useState<AppSummary | undefined>();
@@ -121,7 +128,7 @@ export function AppsHome(props: AppsHomeProps) {
     if (!trimmed || busy) return;
     void run("build", async () => {
       await props.onBuildFromPrompt(trimmed);
-      setPrompt("");
+      clearPrompt();
     });
   };
 
@@ -284,10 +291,40 @@ export function AppsHome(props: AppsHomeProps) {
       )}
 
       <div className="mx-auto flex w-full max-w-[820px] flex-col gap-6 px-4 pt-6 pb-12 sm:px-6">
+        {/* Notices when a company app was turned off or removed */}
+        {removedNotices && removedNotices.length > 0 && (
+          <div className="flex flex-col gap-2" data-apps-removed-notices>
+            {removedNotices.map((n) => (
+              <div
+                key={n.id}
+                role="status"
+                className="flex items-start gap-3 rounded-xl border border-warn/30 bg-warn-soft px-4 py-3 text-xs text-fg"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium text-fg">
+                    {n.appName} was {n.kind === "recalled" ? "removed" : "turned off"} by {companyDisplay || "your company"}
+                  </p>
+                  <p className="mt-0.5 text-fg-2">{n.reason}</p>
+                </div>
+                {props.onDismissRemovedNotice && (
+                  <button
+                    type="button"
+                    aria-label={`Dismiss notice for ${n.appName}`}
+                    onClick={() => void run(`dismiss:${n.id}`, () => props.onDismissRemovedNotice!(n.id))}
+                    className="btn h-7 shrink-0 px-2.5 text-xs"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* One prompt box: "What should it do?" */}
         <div className="flex flex-col gap-2">
           <div
-            className="flex flex-col gap-2 rounded-2xl border border-line-2 bg-surface p-3 shadow-composer transition-colors focus-within:border-fg-3/50"
+            className="flex flex-col gap-2 rounded-2xl border border-line-2 bg-surface p-3 shadow-composer transition-[border-color] focus-within:border-fg-3/50"
             data-new-app-box
           >
             <label htmlFor="apps-home-prompt" className="flex items-center gap-1.5 px-1 text-xs font-medium text-fg-2">
@@ -525,8 +562,13 @@ export function AppsHome(props: AppsHomeProps) {
             {/* From your company */}
             {fromCompany.length > 0 && (
               <div className="flex flex-col gap-2" data-section="from-company">
-                <div className="flex items-baseline gap-2 px-0.5">
-                  <h2 className="section-title">From your company</h2>
+                <div className="flex items-center gap-2 px-0.5">
+                  {companyIconTrimmed && (
+                    companyIconTrimmed.startsWith("data:image/")
+                      ? <img src={companyIconTrimmed} alt="" className="size-4 rounded object-cover" />
+                      : <span aria-hidden className="text-xs">{companyIconTrimmed}</span>
+                  )}
+                  <h2 className="section-title">{companyDisplay ? `From ${companyDisplay}` : "From your company"}</h2>
                   <span className="text-2xs text-fg-3 tnum">{fromCompany.length}</span>
                 </div>
                 <ul className="flex flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-card">
@@ -539,7 +581,7 @@ export function AppsHome(props: AppsHomeProps) {
             {(moreFromCompany.length > 0 || catalogueLoading || catalogueError) && (
               <div className="flex flex-col gap-2" data-section="more-company">
                 <div className="flex items-baseline gap-2 px-0.5">
-                  <h2 className="section-title">More from the company</h2>
+                  <h2 className="section-title">{companyDisplay ? `More from ${companyDisplay}` : "More from the company"}</h2>
                   {moreFromCompany.length > 0 && <span className="text-2xs text-fg-3 tnum">{moreFromCompany.length}</span>}
                 </div>
 

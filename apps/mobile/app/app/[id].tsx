@@ -5,7 +5,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
-  appSnapshotParts, buildMakeItLivePrompt, resolveLink, resolvePageParams,
+  appActionId, appSnapshotParts, buildMakeItLivePrompt, resolveLink, resolvePageParams,
   type AppDoc, type AppId, type AppSummary, type AppVersionId, type AppsActionResult, type AppsPageResult,
   type ComponentId, type ConflictResolutionAnswer, type PageId, type QueryId, type StudioLink, type StudioRow,
 } from "@helm/protocol";
@@ -13,13 +13,13 @@ import { AppPageRenderer } from "../../src/components/apps/AppPageRenderer";
 import { ChangeAppSheet } from "../../src/components/apps/ChangeAppSheet";
 import { ConfirmActionSheet, type PendingConfirmState } from "../../src/components/apps/ConfirmActionSheet";
 import { HistorySheet } from "../../src/components/apps/HistorySheet";
-import { AppNewsBanner, QuestionsCard } from "../../src/components/apps/NewsAndConflicts";
+import { AppHeldBackBanner, AppNewsBanner, QuestionsCard } from "../../src/components/apps/NewsAndConflicts";
 import {
   loadAppDocCache, loadAppPageCache, saveAppDocCache, saveAppPageCache,
 } from "../../src/components/apps/offline-cache";
 import { ShareAppSheet } from "../../src/components/apps/ShareAppSheet";
 import {
-  formatSnapshotStamp, newActionRequestId, shortClockTime, timeAgo,
+  formatSnapshotStamp, isRealUpdateWords, newActionRequestId, shortClockTime, timeAgo,
   type ActionTrigger, type FootActionItem, type MobileAppHost, type NavEntry, type PageNavState, type RowId,
 } from "../../src/components/apps/types";
 import {
@@ -537,6 +537,21 @@ export default function AppInUseScreen() {
       },
       loadRecordHistory: async (input) => (await pod.appsApi().recordHistory(input)).items,
       loadRecordComments: async (input) => (await pod.appsApi().recordComments(input)).items,
+      postRecordComment: async ({ componentId, recordId, text }) => {
+        const actionKey = appActionId({ kind: "recordComment", componentId });
+        if (!actionKey) {
+          return { ok: false, status: "error", requestId: newActionRequestId(), message: "This comment box isn't wired up anymore." };
+        }
+        return pod.appsApi().action({
+          appId,
+          componentId,
+          actionKey,
+          requestId: newActionRequestId(),
+          args: { recordId, text },
+          params: entry?.params,
+          confirmed: true,
+        });
+      },
       lookupRecords: async ({ connection: conn, resource }) => {
         const auto = await pod.appsApi().autoPage({ connection: conn, resource, kind: "list" });
         const firstSource = Object.values(auto.sources)[0];
@@ -596,14 +611,14 @@ export default function AppInUseScreen() {
     setFeedback({ text: "Undid the last change." });
   }
 
-  async function handleCheckUpdates() {
+  async function handleCheckUpdates(force = false) {
     setMoreOpen(false);
     if (!online) {
       setFeedback({ text: "You're offline. Updates can be checked once your computer reconnects.", error: true });
       return;
     }
     try {
-      const res = await pod.appsApi().updateCheck({ appId });
+      const res = await pod.appsApi().updateCheck({ appId, ...(force ? { force: true } : {}) });
       await loadApp();
       if (res.updated.includes(appId)) setFeedback({ text: "Updated to the newest version." });
       else if (res.conflicts.includes(appId)) setFeedback({ text: "New update ready — answer the question at the top." });
@@ -721,7 +736,7 @@ export default function AppInUseScreen() {
           </View>
         )}
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
           {activeDoc && (wholeAppSnapshotAt || hasMixedSnapshotParts) ? (
             <Button
               size="sm"
@@ -743,6 +758,7 @@ export default function AppInUseScreen() {
               loading={loading || refreshing}
               disabled={isOffline}
               onPress={() => void refreshAll()}
+              style={{ paddingHorizontal: 6, minWidth: 32 }}
             />
           ) : null}
           {doc ? (
@@ -754,6 +770,7 @@ export default function AppInUseScreen() {
                 setChangePrompt(undefined);
                 setChangeOpen(true);
               }}
+              style={{ paddingHorizontal: 9 }}
             />
           ) : null}
           {doc ? (
@@ -763,6 +780,7 @@ export default function AppInUseScreen() {
               label="⋯"
               accessibilityLabel="More options"
               onPress={() => setMoreOpen(true)}
+              style={{ paddingHorizontal: 6, minWidth: 32 }}
             />
           ) : null}
         </View>
@@ -793,7 +811,7 @@ export default function AppInUseScreen() {
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={[s.page, { paddingBottom: footActions.length > 0 ? 24 : 36 }]}
+          contentContainerStyle={[s.page, { paddingHorizontal: 14, paddingTop: 10, gap: 12, paddingBottom: footActions.length > 0 ? 24 : 36 }]}
           refreshControl={
             !isOffline ? (
               <RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll()} tintColor={c.muted} colors={[c.accent]} />
@@ -822,14 +840,22 @@ export default function AppInUseScreen() {
             </View>
           ) : null}
 
-          {/* Compact one-line News & Question above the page (never on a record's page) */}
-          {!isRecordPage && summary?.news && !summary.news.dismissedAt ? (
+          {/* Compact one-line News, Held-back & Question above the page (never on a record's page) */}
+          {!isRecordPage && summary?.news && !summary.news.dismissedAt && isRealUpdateWords(summary.news.words) ? (
             <AppNewsBanner
               news={summary.news}
               offline={isOffline}
               onSeeHistory={() => setHistoryOpen(true)}
               onGoBack={() => setHistoryOpen(true)}
               onDismiss={() => void handleDismissNews()}
+            />
+          ) : null}
+
+          {!isRecordPage && summary?.origin?.heldBackFromRelease !== undefined ? (
+            <AppHeldBackBanner
+              origin={summary.origin}
+              offline={isOffline}
+              onUpdate={() => void handleCheckUpdates(true)}
             />
           ) : null}
 

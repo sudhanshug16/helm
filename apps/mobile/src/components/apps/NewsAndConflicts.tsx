@@ -1,9 +1,49 @@
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { AppNewsBannerDto, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
+import type { AppNewsBannerDto, AppOrigin, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Feedback, useUi } from "../ui";
-import { displayValue, shortClockTime } from "./types";
+import { displayValue, formatUpdateDate, isRealUpdateWords } from "./types";
+
+/** Quiet banner shown when the person went back from a company release R. */
+export function AppHeldBackBanner({
+  origin,
+  offline,
+  onUpdate,
+}: {
+  origin: AppOrigin;
+  offline: boolean;
+  onUpdate: () => void;
+}) {
+  const c = useThemeColors();
+  const heldBackR = origin.heldBackFromRelease;
+  if (heldBackR === undefined) return null;
+  const offeredR = origin.offeredRelease;
+  const text =
+    offeredR && offeredR > heldBackR
+      ? `You went back from version ${heldBackR}. Version ${offeredR} is available.`
+      : `You went back from version ${heldBackR}.`;
+
+  return (
+    <View
+      accessibilityRole="alert"
+      style={{
+        backgroundColor: c.panel,
+        borderColor: c.line,
+        borderWidth: 1,
+        borderRadius: 12,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+      }}
+    >
+      <Text style={{ flex: 1, color: c.text, fontSize: 13, lineHeight: 18 }}>{text}</Text>
+      <Button size="sm" label="Update" disabled={offline} onPress={onUpdate} />
+    </View>
+  );
+}
 
 function summarizeValue(val: unknown): string {
   if (val === undefined) return "Removed";
@@ -43,7 +83,7 @@ export function AppNewsBanner({
   const c = useThemeColors();
   const [expanded, setExpanded] = useState(false);
 
-  if (news.dismissedAt) return null;
+  if (news.dismissedAt || !isRealUpdateWords(news.words)) return null;
 
   return (
     <View
@@ -78,7 +118,7 @@ export function AppNewsBanner({
 
       {expanded ? (
         <View style={{ gap: 8 }}>
-          <Text style={s.muted}>Updated {shortClockTime(news.at)}</Text>
+          <Text style={s.muted}>Updated {formatUpdateDate(news.at)}</Text>
           <View style={s.actions}>
             <Button size="sm" tone="ghost" label="See history" onPress={onSeeHistory} />
             <Button size="sm" label="Go back" disabled={offline} onPress={onGoBack} />

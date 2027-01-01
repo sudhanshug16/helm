@@ -6,12 +6,16 @@ import {
   type AppAction,
   type AppActionAfter,
   type AppActionConfirm,
+  appActionId,
   type AppActionValue,
   type AppDoc,
   type AppFormComponent,
   type AppsActionInput,
   type AppsActionResult,
   HELM_MCP_META_KEY,
+  isActionVisibleForRow,
+  isRowButtonVisible,
+  looksTechnicalError,
   readField,
   renderConfirmText,
   STUDIO_LIMITS,
@@ -24,6 +28,7 @@ import { decodeMcpResult } from "../automations/runner";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
 import { AppAnswerCache, ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
+import { APPS_CACHE_DIR } from "./company-caches";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, toolUiMeta, toolUndoableHint } from "./schema-watch";
 import { classifyMcpFailure, extractStructuredError, matchAppConnections, type RuntimeMcpClient } from "./sources";
 
@@ -65,8 +70,12 @@ export class ActionRequestLedger {
   constructor(opts: { dataDir?: string; clock?: () => Date } = {}) {
     this.clock = opts.clock ?? (() => new Date());
     if (opts.dataDir) {
-      const dir = join(opts.dataDir, "apps-cache");
-      ensurePrivateDir0700(dir);
+      const dir = join(opts.dataDir, APPS_CACHE_DIR);
+      try {
+        ensurePrivateDir0700(dir);
+      } catch {
+        // Handled cleanly when a write tries to record its journal entry.
+      }
       this.filePath = join(dir, "action-ledger.json");
       this.loadAndRecover();
     }
@@ -94,7 +103,13 @@ export class ActionRequestLedger {
     } catch {
       // Ignore corrupt ledger file
     }
-    if (mutated) this.persist();
+    if (mutated) {
+      try {
+        this.persist();
+      } catch {
+        // Keep recovered state in memory if disk is full at boot.
+      }
+    }
   }
 
   private persist(): void {
@@ -123,11 +138,13 @@ export class ActionRequestLedger {
 
   setInFlightPromise(requestId: string, promise: Promise<AppsActionResult>): void {
     this.inFlightPromises.set(requestId, promise);
-    void promise.finally(() => {
-      if (this.inFlightPromises.get(requestId) === promise) {
-        this.inFlightPromises.delete(requestId);
-      }
-    });
+    promise
+      .finally(() => {
+        if (this.inFlightPromises.get(requestId) === promise) {
+          this.inFlightPromises.delete(requestId);
+        }
+      })
+      .catch(() => {});
   }
 
   markInFlight(entry: Omit<ActionLedgerEntry, "status" | "startedAt">): ActionLedgerEntry {
@@ -137,7 +154,12 @@ export class ActionRequestLedger {
       startedAt: this.clock().toISOString(),
     };
     this.entries.set(full.requestId, full);
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      this.entries.delete(full.requestId);
+      throw err;
+    }
     return full;
   }
 
@@ -146,14 +168,22 @@ export class ActionRequestLedger {
     if (!cur) return undefined;
     const next: ActionLedgerEntry = { ...cur, ...patch, finishedAt: this.clock().toISOString() };
     this.entries.set(requestId, next);
-    this.persist();
+    try {
+      this.persist();
+    } catch {
+      // Keep the settled status in memory so retries with the same requestId still deduplicate.
+    }
     return next;
   }
 
   purgeAll(): void {
     this.entries.clear();
     if (this.filePath && existsSync(this.filePath)) {
-      writePrivateFile0600(this.filePath, "[]");
+      try {
+        writePrivateFile0600(this.filePath, "[]");
+      } catch {
+        // ignore on unwritable disk
+      }
     }
   }
 }
@@ -255,6 +285,18 @@ function validateFormArgs(
   return errors;
 }
 
+/**
+ * True if ANY `code` component in the saved app declares `actionId` in its `actions` list.
+ * Confirmation rules are always decided from the saved app, never from whether the caller
+ * passed or omitted `componentId`.
+ */
+function isActionUsedByCodePart(doc: AppDoc, actionId: ActionId): boolean {
+  for (const c of Object.values(doc.components)) {
+    if (c.type === "code" && c.actions?.includes(actionId)) return true;
+  }
+  return false;
+}
+
 function resolveActionTarget(
   doc: AppDoc,
   input: AppsActionInput,
@@ -265,20 +307,22 @@ function resolveActionTarget(
   const rowIds = input.rowIds ? [...new Set(input.rowIds)] : undefined;
 
   const comp = input.componentId ? doc.components[input.componentId] : undefined;
+  const key = input.actionKey;
 
   // 1. Code part: ONLY declared actions listed in `component.actions` are permitted!
   if (comp?.type === "code") {
-    const requestedId = (input.actionId ?? input.actionKey) as ActionId;
+    const requestedId = (input.actionId ?? key) as ActionId;
     const allowedIds = comp.actions ?? [];
-    if (!allowedIds.includes(requestedId)) {
+    const matchedId = allowedIds.find((id) => appActionId({ kind: "codeAction", actionId: id }) === requestedId);
+    if (!matchedId) {
       return {
         ok: false,
-        message: `This custom part is not allowed to run "${requestedId}". Only declared actions attached to this part can run.`,
+        message: "This custom view is not allowed to run that action. Only declared actions attached to this part can run.",
       };
     }
-    const action = doc.actions?.[requestedId];
+    const action = doc.actions?.[matchedId];
     if (!action) {
-      return { ok: false, message: `Action "${requestedId}" does not exist in this app.` };
+      return { ok: false, message: "This button isn't wired up anymore. Ask Helm to fix it." };
     }
     return {
       ok: true,
@@ -296,7 +340,7 @@ function resolveActionTarget(
   }
 
   // 2. Form submission
-  if (comp?.type === "form") {
+  if (comp?.type === "form" && input.componentId && appActionId({ kind: "form", componentId: input.componentId }) === key) {
     const resolved: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(comp.fixedInput ?? {})) {
       const val = resolveActionValue(v, { params, args, row, rowIds });
@@ -333,11 +377,13 @@ function resolveActionTarget(
     };
   }
 
-  // 3. Table component: batchAction or rowButton action
-  if (comp?.type === "table") {
-    if (input.actionKey === "batch" || (comp.batchAction && rowIds && rowIds.length > 0 && !comp.rowButtons?.some((b) => b.id === input.actionKey || b.label === input.actionKey))) {
+  // 3. Table component: batchAction or rowButton action (matched strictly via shared appActionId)
+  if (comp?.type === "table" && input.componentId) {
+    if (
+      comp.batchAction &&
+      appActionId({ kind: "batch", componentId: input.componentId, batchAction: comp.batchAction }) === key
+    ) {
       const batch = comp.batchAction;
-      if (!batch) return { ok: false, message: "This table does not have a batch action." };
       const ids = rowIds ?? [];
       if (ids.length === 0) return { ok: false, message: "Select at least one row first." };
       const max = batch.maxSelected ?? STUDIO_LIMITS.maxSelection;
@@ -367,14 +413,12 @@ function resolveActionTarget(
       };
     }
     const btn = (comp.rowButtons ?? []).find(
-      (b, idx) =>
-        b.action &&
-        (b.id === input.actionKey ||
-          b.action.id === input.actionKey ||
-          b.label === input.actionKey ||
-          input.actionKey === `rowButton:${idx}`),
+      (b) => b.action && appActionId({ kind: "rowButton", button: b }) === key,
     );
     if (btn?.action) {
+      if (row && !isRowButtonVisible(btn, row)) {
+        return { ok: false, message: "This action isn't available for this item." };
+      }
       return {
         ok: true,
         spec: {
@@ -394,9 +438,12 @@ function resolveActionTarget(
   // 4. Detail component action
   if (comp?.type === "detail") {
     const act = (comp.actions ?? []).find(
-      (a, idx) => a.id === input.actionKey || a.label === input.actionKey || input.actionKey === `detailAction:${idx}`,
+      (a) => appActionId({ kind: "detailAction", action: a }) === key,
     );
     if (act) {
+      if (row && !isActionVisibleForRow(act, row)) {
+        return { ok: false, message: "This action isn't available for this item." };
+      }
       return {
         ok: true,
         spec: {
@@ -414,7 +461,13 @@ function resolveActionTarget(
   }
 
   // 5. Widget button action
-  if (comp?.type === "widget" && comp.kind === "button" && comp.action === "tool") {
+  if (
+    comp?.type === "widget" &&
+    comp.kind === "button" &&
+    comp.action === "tool" &&
+    input.componentId &&
+    appActionId({ kind: "button", componentId: input.componentId, component: comp }) === key
+  ) {
     const act = comp.toolAction ?? (comp.actionId ? doc.actions?.[comp.actionId] : undefined);
     if (act) {
       return {
@@ -433,9 +486,48 @@ function resolveActionTarget(
     }
   }
 
+  // 5b. Record comments write action: adding a comment goes through the exact same
+  // confirmed, slot-matched, ledger-guarded action path as every other write.
+  if (
+    comp?.type === "recordComments" &&
+    input.componentId &&
+    appActionId({ kind: "recordComment", componentId: input.componentId }) === key
+  ) {
+    if (comp.allowAdd === false) {
+      return { ok: false, message: "Adding comments is turned off on this part." };
+    }
+    const text = typeof args.text === "string" ? args.text.trim() : typeof args.addText === "string" ? args.addText.trim() : "";
+    if (!text) return { ok: false, message: "Write a comment first." };
+    const rawRecId = args.id ?? args.recordId ?? params.id ?? (row ? row.id : undefined);
+    if (rawRecId === undefined || rawRecId === null || rawRecId === "") {
+      return { ok: false, message: "Missing record id for this comment." };
+    }
+    const idVal = typeof rawRecId === "string" && /^\d+$/.test(rawRecId) ? Number(rawRecId) : rawRecId;
+    return {
+      ok: true,
+      spec: {
+        label: "Add comment",
+        connectionSlot: comp.connection,
+        tool: "record_comment_add",
+        args: { resource: comp.resource, id: idVal, text },
+        confirm: {
+          title: `Add comment on ${comp.resource} ${rawRecId}?`,
+          message: `Posts "${text.slice(0, 120)}" to ${comp.resource} #${rawRecId}.`,
+          confirmLabel: "Add comment",
+        },
+        after: { refresh: true },
+        fromCodePart: false,
+        selectionCount: 1,
+      },
+    };
+  }
+
   // 6. Top-level declared action (`doc.actions[actionId]`)
-  const topId = (input.actionId ?? input.actionKey) as ActionId;
-  const declared = doc.actions?.[topId];
+  const topId = (input.actionId ?? key) as ActionId;
+  const declared =
+    doc.actions?.[topId] && appActionId({ kind: "action", actionId: topId }) === topId
+      ? doc.actions[topId]
+      : undefined;
   if (declared) {
     return {
       ok: true,
@@ -446,13 +538,13 @@ function resolveActionTarget(
         args: resolveAppActionArgs(declared, { params, args, row, rowIds }),
         confirm: declared.confirm,
         after: declared.after,
-        fromCodePart: false,
+        fromCodePart: isActionUsedByCodePart(doc, topId),
         selectionCount: rowIds?.length ?? 1,
       },
     };
   }
 
-  return { ok: false, message: `Action "${input.actionKey}" was not found in this app.` };
+  return { ok: false, message: "This button isn't wired up anymore. Ask Helm to fix it." };
 }
 
 function boundedJson(value: unknown): unknown {
@@ -625,7 +717,10 @@ async function runAppActionInner(
   // 3. Discover tools & verify caller has access + schema compatibility
   let tools: McpToolInfo[];
   try {
-    tools = await deps.mcp.discoverTools(connId);
+    tools = await deps.mcp.discoverTools(connId, {
+      timeoutMs: ACTION_TIMEOUT_MS,
+      ...(signal ? { signal } : {}),
+    });
     deps.schemaWatch.observeTools(connId, tools);
   } catch (e) {
     const classified = classifyMcpFailure(connLabel, e);
@@ -712,16 +807,27 @@ async function runAppActionInner(
     sendArgs.idempotencyKey = input.requestId;
   }
 
-  // Persist `in_flight` BEFORE sending to the server!
-  deps.ledger.markInFlight({
-    requestId: input.requestId,
-    appId: doc.id,
-    actionKey: input.actionKey,
-    connection: connLabel,
-    tool: toolDef.name,
-    args: spec.args,
-    undoable: isUndoable,
-  });
+  // Persist `in_flight` BEFORE sending to the server! If the journal cannot be written,
+  // refuse cleanly without sending so a write is never left unjournaled.
+  try {
+    deps.ledger.markInFlight({
+      requestId: input.requestId,
+      appId: doc.id,
+      actionKey: input.actionKey,
+      connection: connLabel,
+      tool: toolDef.name,
+      args: spec.args,
+      undoable: isUndoable,
+    });
+  } catch {
+    return {
+      ok: false,
+      status: "error",
+      requestId: input.requestId,
+      summary,
+      message: "This computer's disk is full. Nothing was sent. Free up some space and try again.",
+    };
+  }
 
   const userId = deps.identity?.userId();
   const deviceId = deps.identity?.deviceId();
@@ -773,7 +879,9 @@ async function runAppActionInner(
     const msg =
       classified.kind === "not_allowed"
         ? `You don't have permission to do this in ${connLabel}. Ask your admin if you need access.`
-        : structured.message ?? classified.message;
+        : structured.message && !looksTechnicalError(structured.message)
+          ? structured.message
+          : classified.message;
     deps.ledger.update(input.requestId, {
       status: "error",
       message: msg,

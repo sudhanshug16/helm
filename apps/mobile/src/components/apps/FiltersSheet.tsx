@@ -3,7 +3,7 @@ import { Pressable, Text, TextInput, View } from "react-native";
 import type { ComponentId, QueryId, StudioFiltersComponent } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, ModalSheet, useUi } from "../ui";
-import type { InputValues, MobileAppHost } from "./types";
+import { searchA11yLabel, searchPlaceholder, type InputValues, type MobileAppHost } from "./types";
 
 /**
  * Phone-native search & filters bar:
@@ -132,20 +132,20 @@ export function FiltersPart({
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         {searchField ? (
-          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 12, minHeight: 44 }}>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 42 }}>
             <Text style={{ color: c.muted, fontSize: 15, marginRight: 6 }}>⌕</Text>
             <TextInput
               value={draft[searchField.key] ?? ""}
               onChangeText={(text) => setDraft((prev) => ({ ...prev, [searchField.key]: text }))}
-              placeholder={`Search ${searchField.label.toLowerCase()}…`}
+              placeholder={searchPlaceholder(searchField.label)}
               placeholderTextColor={c.muted}
               returnKeyType="search"
               autoCapitalize="none"
               autoCorrect={false}
               onSubmitEditing={() => commitValues(draft)}
               onBlur={() => commitValues(draft)}
-              accessibilityLabel={`Search ${searchField.label}`}
-              style={{ flex: 1, color: c.text, fontSize: 15, paddingVertical: 8 }}
+              accessibilityLabel={searchA11yLabel(searchField.label)}
+              style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 15, paddingVertical: 7 }}
             />
             {draft[searchField.key] ? (
               <Pressable
@@ -166,6 +166,7 @@ export function FiltersPart({
             tone={nonSearchActiveCount > 0 || (!searchField && activeEntries.length > 0) ? "accent" : "normal"}
             onPress={() => setOpen(true)}
             accessibilityLabel="Open filters"
+            style={{ flexShrink: 0 }}
           />
         ) : null}
       </View>

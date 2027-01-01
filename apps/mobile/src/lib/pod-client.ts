@@ -8,6 +8,7 @@ import {
 } from "@helm/protocol";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
 import { covers, freshest } from "./pod-choice";
+import { purgeMobileCompanyData, type MobileCompanyPurgeReason } from "./company-data";
 import { localTimezone } from "./timezone";
 
 export { localTimezone };
@@ -87,10 +88,10 @@ export type QuickAddResult = RpcOutput<"tasks.create"> & {
   dispatchError?: string;
 };
 
-/** Every stream topic a mobile screen or store handles. `mesh` resyncs the chat list after a peer sync; `trigger` refreshes schedules. */
+/** Every stream topic a mobile screen or store handles. `mesh` resyncs the chat list after a peer sync; `trigger` refreshes schedules; `hub` delivers sign-out/offboarding events. */
 export const STREAM_TOPICS = [
   "task", "breadcrumb", "memory", "thread", "message", "agent", "run", "project",
-  "secret_request", "skill", "mesh", "trigger",
+  "secret_request", "skill", "mesh", "trigger", "hub",
 ] as const;
 
 const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
@@ -240,6 +241,8 @@ export class PodClient {
   private inFlight = 0;
   /** What the phone holds, to tell whether a pod has newer or older data. */
   known: () => Promise<SyncCursor | undefined> = async () => undefined;
+  /** Optional host hook to purge every company cache on this phone (defaults to `purgeMobileCompanyData` for this pod). */
+  onPurgeCompanyData?: (reason: MobileCompanyPurgeReason, podUrl?: string) => void | Promise<void>;
   private meshSync?: Promise<number>;
   private lastMeshSyncAt = new Map<string, number>();
   private lastSeq?: number;
@@ -284,6 +287,9 @@ export class PodClient {
 
   /** Tells every listener about a change this phone made, as if the pod had announced it. */
   emit(event: HelmStreamEvent) {
+    if (event.type === "hub.signed_out") {
+      void this.triggerCompanyPurge("sign_out", this.settings?.url);
+    }
     this.events.forEach((listener) => listener(event));
   }
 
@@ -369,7 +375,21 @@ export class PodClient {
     await AsyncStorage.setItem(ORIGIN_KEY, url);
   }
 
+  /** Clears in-memory RPC responses cached by this client. */
+  clearResponseCache() {
+    this.cache.clear();
+  }
+
+  private async triggerCompanyPurge(reason: MobileCompanyPurgeReason, podUrl?: string) {
+    if (this.onPurgeCompanyData) {
+      await this.onPurgeCompanyData(reason, podUrl);
+    } else {
+      await purgeMobileCompanyData({ reason, podUrl, pod: this });
+    }
+  }
+
   async removePod(url: string) {
+    await this.triggerCompanyPurge("disconnect", url);
     await writeSecure(podTokenKey(url), null);
     const remaining = this.pods.filter((pod) => pod.url !== url);
     await this.persistPods(remaining);
@@ -783,10 +803,18 @@ export class PodClient {
     };
     const { response, payload } = await (active ? this.track(post()) : post());
     if (active && session.aborted) throw new Error("Pod connection changed");
-    if (response.status === 401) throw new Error("The pod rejected this access token");
+    if (response.status === 401) {
+      await this.triggerCompanyPurge("disabled", settings.url);
+      throw new Error("The pod rejected this access token");
+    }
     const envelope = RpcResponse.safeParse(payload);
     if (!envelope.success || envelope.data.id !== id) throw new Error(`Unexpected pod RPC reply (HTTP ${response.status})`);
-    if (!envelope.data.ok) throw new PodRpcError(envelope.data.error.code, envelope.data.error.message);
+    if (!envelope.data.ok) {
+      if (envelope.data.error.code === "unauthorized" || /account_disabled|hub_signed_out/i.test(envelope.data.error.message)) {
+        await this.triggerCompanyPurge("disabled", settings.url);
+      }
+      throw new PodRpcError(envelope.data.error.code, envelope.data.error.message);
+    }
     if (!response.ok) throw new Error(`Pod RPC failed (HTTP ${response.status})`);
     return envelope.data.result;
   }
@@ -836,6 +864,7 @@ export class PodClient {
       goBack: (input: DaemonSystemInput<"apps.goBack">, signal?: AbortSignal) => call("apps.goBack", input, signal),
       bindSlot: (input: DaemonSystemInput<"apps.bindSlot">, signal?: AbortSignal) => call("apps.bindSlot", input, signal),
       dismissNews: (appId: DaemonSystemInput<"apps.dismissNews">["appId"], signal?: AbortSignal) => call("apps.dismissNews", { appId }, signal),
+      dismissNotice: (noticeId: string, signal?: AbortSignal) => call("apps.dismissNotice", { noticeId }, signal),
       keep: (input: DaemonSystemInput<"apps.keep">, signal?: AbortSignal) => call("apps.keep", input, signal),
       page: (input: DaemonSystemInput<"apps.page">, signal?: AbortSignal) => call("apps.page", input, signal),
       action: (input: DaemonSystemInput<"apps.action">, signal?: AbortSignal) => call("apps.action", input, signal),

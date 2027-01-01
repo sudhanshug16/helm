@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ChevronDown, FileUp, Image as ImageIcon, Search, Upload, X } from "lucide-react";
 import {
+  appActionId,
   readField,
   type AppFormComponent,
   type AppFormField,
@@ -9,6 +10,7 @@ import {
   type StudioRow,
 } from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../../lib/drafts";
 import { cleanPlainError } from "./format";
 import { InlineActionErrorBar } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
@@ -66,25 +68,25 @@ export function FormPart({
   const formId = useId();
   const recordSource = form.record ? ctx.getSource(form.record) : undefined;
   const record = recordSource?.rows[0];
-  const recordSeedKey = record ? JSON.stringify(record) : "";
+  const savedValues = useMemo(() => initialFormValues(form, record), [form, record]);
+  const paramsKey = useMemo(() => {
+    const entries = Object.entries(ctx.params).sort(([a], [b]) => a.localeCompare(b));
+    return entries.length ? JSON.stringify(entries) : "";
+  }, [ctx.params]);
+  const draftKey = `app.form.${ctx.doc.id}.${ctx.pageId}.${componentId}${paramsKey ? `.${paramsKey}` : ""}`;
+  const { values, remoteChanges, setField: setDraftField, useRemoteValue, clearSubmitted } = useFieldFormDraft(
+    draftKey,
+    savedValues,
+    { savedReady: !form.record || Boolean(record) },
+  );
 
-  const [values, setValues] = useState<Record<string, unknown>>(() => initialFormValues(form, record));
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
-  const seededRef = useRef<string>(recordSeedKey);
   const formRef = useRef<HTMLFormElement>(null);
 
-  // Hydrate initial values once when an edit record finishes loading (never overwrite user edits afterwards).
-  useEffect(() => {
-    if (recordSeedKey && recordSeedKey !== seededRef.current) {
-      seededRef.current = recordSeedKey;
-      setValues(initialFormValues(form, record));
-    }
-  }, [form, record, recordSeedKey]);
-
   const setField = (name: string, value: unknown) => {
-    setValues((prev) => ({ ...prev, [name]: value }));
+    setDraftField(name, value);
     setFieldErrors((prev) => {
       if (!prev[name]) return prev;
       const next = { ...prev };
@@ -143,13 +145,16 @@ export function FormPart({
       }
     }
 
+    const submittedSnapshot = { ...values };
     setSubmitting(true);
     setFieldErrors({});
     setSavedMessage(null);
     try {
       const submitBtn = formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]');
+      const actionKey = appActionId({ kind: "form", componentId });
+      if (!actionKey) return;
       const result = await ctx.runAction({
-        actionKey: `form:${componentId}:${form.tool}`,
+        actionKey,
         label: form.submitLabel ?? "Save",
         anchor: `form:${componentId}`,
         componentId,
@@ -180,6 +185,7 @@ export function FormPart({
           el?.focus({ preventScroll: false });
         }
       } else if (result?.status === "done") {
+        clearSubmitted(submittedSnapshot);
         setSavedMessage(form.after?.say ?? result.message ?? "Saved.");
       } else if (result?.status === "dry_run") {
         setSavedMessage("Trying out: nothing was sent.");
@@ -215,6 +221,8 @@ export function FormPart({
             field.input === "file" ||
             field.input === "photo";
           const error = fieldErrors[field.name];
+          const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
+          const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
           return (
             <div key={field.id} className={cx("flex min-w-0 flex-col gap-1.5", fullWidth && "md:col-span-2")}>
               <FormFieldControl
@@ -225,6 +233,24 @@ export function FormPart({
                 error={error}
                 onChange={(v) => setField(field.name, v)}
               />
+              {hasRemoteChange && (
+                <p
+                  data-field-remote-change={field.name}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-fg-3"
+                >
+                  <span className="min-w-0 truncate">
+                    Updated elsewhere: <span className="font-medium text-fg-2">{formatRemoteFieldValue(remoteValue)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-use-remote-value={field.name}
+                    className="shrink-0 font-medium text-fg underline-offset-2 hover:underline"
+                    onClick={() => useRemoteValue(field.name)}
+                  >
+                    Use it
+                  </button>
+                </p>
+              )}
             </div>
           );
         })}

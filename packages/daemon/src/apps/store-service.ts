@@ -12,13 +12,20 @@ import {
   type AppVersionSummaryDto,
   applyStudioEdit,
   canonicalAppDoc,
+  canonicalAppJson,
   changes,
   createBlankApp,
+  describeLockedNotice,
   newStudioId,
   semanticHashAppDoc,
   staticCheckApp,
   words,
 } from "@helm/protocol";
+import {
+  enforceCompanyAppGuards,
+  formatAdminRecallMessage,
+  getWholeAppRecall,
+} from "./recalls";
 
 export function toAppSummary(app: AppRecord, doc?: AppDoc): AppSummary {
   return {
@@ -81,6 +88,13 @@ export class AppStoreService {
   }
 
   create(input: AppsCreateInput): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    if (input.doc?.id) {
+      const prior = this.core.apps.get(input.doc.id, { includeDeleted: true });
+      if (prior?.origin?.hubAppId) {
+        const recall = getWholeAppRecall(this.core, prior.origin.hubAppId);
+        if (recall) throw new HelmError("forbidden", formatAdminRecallMessage(recall.reason));
+      }
+    }
     const doc = input.doc
       ? canonicalAppDoc({ ...input.doc, name: input.name, ...(input.icon !== undefined ? { icon: input.icon } : {}), ...(input.description !== undefined ? { description: input.description } : {}) })
       : createBlankApp({ name: input.name, icon: input.icon, description: input.description });
@@ -147,8 +161,34 @@ export class AppStoreService {
         issues: check.issues,
       };
     }
-    const diff = changes(currentDoc, applied.doc);
-    if (semanticHashAppDoc(currentDoc) === semanticHashAppDoc(applied.doc) && diff.length === 0) {
+    let guarded;
+    try {
+      guarded = enforceCompanyAppGuards(this.core, app, applied.doc);
+    } catch (e) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: e instanceof Error ? e.message : String(e),
+      };
+    }
+    if (guarded.revertedLocks.length > 0 && canonicalAppJson({ ...guarded.doc, revision: currentDoc.revision }) === canonicalAppJson(currentDoc)) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: describeLockedNotice(guarded.revertedLocks, currentDoc.name),
+      };
+    }
+    const finalCheck = staticCheckApp(guarded.doc);
+    if (!finalCheck.ok) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: finalCheck.oneLineIssues[0] ?? "App has validation errors.",
+        issues: finalCheck.issues,
+      };
+    }
+    const diff = changes(currentDoc, guarded.doc);
+    if (!guarded.notice && semanticHashAppDoc(currentDoc) === semanticHashAppDoc(guarded.doc) && diff.length === 0) {
       const head = app.headVersionId ? this.core.apps.getVersion(app.headVersionId) : undefined;
       if (head) {
         return {
@@ -162,9 +202,12 @@ export class AppStoreService {
     const summaryWords = input.words?.trim() || words(diff) || "Updated app";
     const committed = this.core.apps.commitVersion({
       appId: input.appId,
-      doc: applied.doc,
+      doc: guarded.doc,
       by: input.by ?? "me",
       words: summaryWords,
+      ...(guarded.notice
+        ? { news: { release: app.origin?.release ?? 0, words: guarded.notice, at: this.core.clock().toISOString() } }
+        : {}),
     });
     return {
       ok: true,
@@ -175,8 +218,9 @@ export class AppStoreService {
   }
 
   saveDoc(input: AppsSaveDocInput): AppsSaveDocResult {
+    const app = this.core.apps.get(input.appId);
     const currentDoc = this.core.apps.getDoc(input.appId);
-    if (!currentDoc) throw new HelmError("not_found", `App ${input.appId} was not found.`);
+    if (!app || !currentDoc) throw new HelmError("not_found", `App ${input.appId} was not found.`);
     const nextDoc = canonicalAppDoc({ ...input.doc, id: input.appId, revision: currentDoc.revision + 1 });
     const check = staticCheckApp(nextDoc);
     if (!check.ok) {
@@ -187,9 +231,27 @@ export class AppStoreService {
         issues: check.issues,
       };
     }
-    const diff = changes(currentDoc, nextDoc);
-    if (semanticHashAppDoc(currentDoc) === semanticHashAppDoc(nextDoc) && diff.length === 0) {
-      const app = this.core.apps.require(input.appId);
+    let guarded;
+    try {
+      guarded = enforceCompanyAppGuards(this.core, app, nextDoc);
+    } catch (e) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: e instanceof Error ? e.message : String(e),
+        issues: [],
+      };
+    }
+    if (guarded.revertedLocks.length > 0 && canonicalAppJson({ ...guarded.doc, revision: currentDoc.revision }) === canonicalAppJson(currentDoc)) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: describeLockedNotice(guarded.revertedLocks, currentDoc.name),
+        issues: [],
+      };
+    }
+    const diff = changes(currentDoc, guarded.doc);
+    if (!guarded.notice && semanticHashAppDoc(currentDoc) === semanticHashAppDoc(guarded.doc) && diff.length === 0) {
       const head = app.headVersionId ? this.core.apps.getVersion(app.headVersionId) : undefined;
       if (head) {
         return {
@@ -203,9 +265,12 @@ export class AppStoreService {
     const summaryWords = input.words?.trim() || words(diff) || "Updated app";
     const committed = this.core.apps.commitVersion({
       appId: input.appId,
-      doc: nextDoc,
+      doc: guarded.doc,
       by: input.by ?? "me",
       words: summaryWords,
+      ...(guarded.notice
+        ? { news: { release: app.origin?.release ?? 0, words: guarded.notice, at: this.core.clock().toISOString() } }
+        : {}),
     });
     return {
       ok: true,
@@ -220,12 +285,14 @@ export class AppStoreService {
   }
 
   history(appId: AppId, limit = 100): AppVersionSummaryDto[] {
-    this.core.apps.require(appId);
+    const app = this.core.apps.get(appId, { includeDeleted: true });
+    if (!app) throw new HelmError("not_found", `App ${appId} was not found.`);
     return this.core.apps.listVersions(appId, limit).map(toVersionSummary);
   }
 
   version(appId: AppId, versionId: AppVersionId): { version: AppVersionSummaryDto; doc: AppDoc } {
-    this.core.apps.require(appId);
+    const app = this.core.apps.get(appId, { includeDeleted: true });
+    if (!app) throw new HelmError("not_found", `App ${appId} was not found.`);
     const loaded = this.core.apps.getVersion(versionId);
     if (!loaded || loaded.version.appId !== appId) {
       throw new HelmError("not_found", `Version ${versionId} was not found for app ${appId}.`);
@@ -234,6 +301,11 @@ export class AppStoreService {
   }
 
   undo(appId: AppId): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    const maybeDeleted = this.core.apps.get(appId, { includeDeleted: true });
+    if (maybeDeleted?.origin?.hubAppId) {
+      const recall = getWholeAppRecall(this.core, maybeDeleted.origin.hubAppId);
+      if (recall) throw new HelmError("forbidden", formatAdminRecallMessage(recall.reason));
+    }
     try {
       const undone = this.core.apps.undo(appId);
       return { summary: toAppSummary(undone.app, undone.doc), doc: undone.doc, version: toVersionSummary(undone.version) };
@@ -244,8 +316,18 @@ export class AppStoreService {
   }
 
   goBack(appId: AppId, versionId: AppVersionId, customWords?: string): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
-    const restored = this.core.apps.goBack(appId, versionId, customWords);
-    return { summary: toAppSummary(restored.app, restored.doc), doc: restored.doc, version: toVersionSummary(restored.version) };
+    const maybeDeleted = this.core.apps.get(appId, { includeDeleted: true });
+    if (maybeDeleted?.origin?.hubAppId) {
+      const recall = getWholeAppRecall(this.core, maybeDeleted.origin.hubAppId);
+      if (recall) throw new HelmError("forbidden", formatAdminRecallMessage(recall.reason));
+    }
+    try {
+      const restored = this.core.apps.goBack(appId, versionId, customWords);
+      return { summary: toAppSummary(restored.app, restored.doc), doc: restored.doc, version: toVersionSummary(restored.version) };
+    } catch (e) {
+      if (e instanceof HelmError) throw e;
+      throw new HelmError("bad_request", e instanceof Error ? e.message : String(e));
+    }
   }
 
   bindSlot(appId: AppId, slot: string, connectionId: string | null): { slotBindings: Record<string, string> } {

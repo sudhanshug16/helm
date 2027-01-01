@@ -880,4 +880,22 @@ describe("direct API: in-run injection", () => {
     // The follow-up run saw r1's finished answer.
     expect(JSON.stringify(req.messages)).toContain("gated reply");
   });
+
+  test("an earlier reply that fell to the end of a same-millisecond tie still lets the next reply stand before later waiting messages", async () => {
+    resetGate();
+    const chat = newChat("direct tie order");
+    const r1 = (await send(chat.id, "GATED hold")).runId!;
+    await until(() => run(r1).status === "running" && t.llm.requests.some((r) => JSON.stringify(r.messages).includes("GATED hold")));
+    const sameMs = new Date(Date.now() + 50).toISOString();
+    const laterMs = new Date(Date.parse(sameMs) + 10).toISOString();
+    const s1 = t.daemon.core.sendToThread(chat.id, { authorType: "owner", authorId: "owner", content: "TIE-ONE", createdAt: sameMs, delivery: "followup" });
+    const s2 = t.daemon.core.sendToThread(chat.id, { authorType: "owner", authorId: "owner", content: "TIE-TWO", createdAt: sameMs, delivery: "followup" });
+    const s3 = t.daemon.core.sendToThread(chat.id, { authorType: "owner", authorId: "owner", content: "TIE-THREE", createdAt: laterMs, delivery: "followup" });
+    openGate();
+    expect((await waitRun(s3.runId!)).status).toBe("completed");
+    const items = transcript(chat.id).map((m) => (m.authorType === "agent" ? m.runId : m.content));
+    expect(items.indexOf("TIE-TWO")).toBeLessThan(items.indexOf(s2.runId!));
+    expect(items.indexOf(s2.runId!)).toBeLessThan(items.indexOf("TIE-THREE"));
+    expect(items.indexOf(s1.runId!)).toBeGreaterThan(-1);
+  });
 });

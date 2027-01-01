@@ -367,6 +367,7 @@ describe("Company Apps & Approvals dashboard module (HelmApps)", () => {
     const html = A.render(baseState(), helpers);
     expect(html).toContain("Today&#39;s Late Orders");
     expect(html).toContain("Waiting for approval");
+    expect(html).toContain("Picture from the author");
     expect(html).toContain(TINY_PNG);
     expect(html).toContain("What it reads");
     expect(html).toContain("Orders (list and details)");
@@ -375,7 +376,7 @@ describe("Company Apps & Approvals dashboard module (HelmApps)", () => {
     expect(html).toContain("Where it connects to");
     expect(html).toContain("FreshFold Orders Service");
     expect(html).toContain("Driver SMS Gateway");
-    expect(html).toContain("New connection");
+    expect(html).toContain("New tool");
     expect(html).toContain("What changed since Release 1");
     expect(html).toContain("Added Priority filter at top of the page");
     expect(html).toContain("Needs admin review:");
@@ -392,13 +393,30 @@ describe("Company Apps & Approvals dashboard module (HelmApps)", () => {
     expect(A.safeImgSrc("/api/approvals/apr_01/shots/0")).toBe("/api/approvals/apr_01/shots/0");
   });
 
-  test("renders withdraw, recall ('must go'), takeover, and release history drawers with plain words", () => {
-    const withdrawHtml = A.render(baseState({ openDrawer: { "orders-desk": "withdraw" } }), helpers);
-    expect(withdrawHtml).toContain("People who made their own changes keep their copy");
+  test("renders unified Turn off drawer (stop offering / remove from everyone), takeover, and release history drawers with plain words", () => {
+    const stopHtml = A.render(baseState({ openDrawer: { "orders-desk": "turnoff" } }), helpers);
+    expect(stopHtml).toContain("Turn off Laundry Orders Desk");
+    expect(stopHtml).toContain("Stop offering it");
+    expect(stopHtml).toContain("Remove it from everyone now");
+    expect(stopHtml).toContain("people who made changes keep their copy");
 
-    const recallHtml = A.render(baseState({ openDrawer: { "orders-desk": "recall" } }), helpers);
-    expect(recallHtml).toContain("Recall Laundry Orders Desk (must go)");
-    expect(recallHtml).toContain("stay in their history");
+    const removeHtml = A.render(baseState({ openDrawer: { "orders-desk": "turnoff" }, turnOffMode: { "orders-desk": "remove" } }), helpers);
+    expect(removeHtml).toContain("Remove from everyone now");
+    expect(removeHtml).toContain("Earlier versions stay in history");
+    expect(stopHtml).not.toContain("LIVE APPS");
+
+    // Recalled app shows Bring back button and Bring back drawer even when opened via turnoff or restore
+    const recalledApps = catalogue.map((a) =>
+      a.hubAppId === "orders-desk" ? { ...a, state: "recalled", recalled: true } : a,
+    );
+    const recalledCardHtml = A.render(baseState({ apps: recalledApps }), helpers);
+    expect(recalledCardHtml).toContain("Bring back");
+    const recalledTurnoffHtml = A.render(
+      baseState({ apps: recalledApps, openDrawer: { "orders-desk": "turnoff" } }),
+      helpers,
+    );
+    expect(recalledTurnoffHtml).toContain("Bring back Laundry Orders Desk?");
+    expect(recalledTurnoffHtml).toContain("Bring back app");
 
     const takeoverHtml = A.render(baseState({ openDrawer: { "old-manifest": "takeover" } }), helpers);
     expect(takeoverHtml).toContain("private apps are never touched");
@@ -659,7 +677,8 @@ describe("End-to-end Hub dashboard runtime against played A2a routes", () => {
     await clickAttr("[data-setup-act]", { setupAct: "release-now" });
     const putSetup = calls.find((c) => c.method === "PUT" && c.path === "/api/setup");
     expect(putSetup).toBeDefined();
-    expect((putSetup!.body as { confirmRemovals: boolean }).confirmRemovals).toBe(true);
+    expect(putSetup!.body).toMatchObject({ confirmRemovals: true, baseRelease: 2 });
+    expect(typeof (putSetup!.body as { requestId?: string }).requestId).toBe("string");
     expect(setupRootEl.innerHTML).toContain("Release 3");
 
     // 3. Roll back to Release 1 via "Go back to this".
@@ -675,7 +694,8 @@ describe("End-to-end Hub dashboard runtime against played A2a routes", () => {
     await fire("change", { dataset: { appsTrust: "apr_late" }, checked: true });
     await clickAttr("[data-apps-act]", { appsAct: "approve", approval: "apr_late" });
     const decideCall = calls.find((c) => c.path === "/api/approvals/apr_late/decide");
-    expect(decideCall?.body).toEqual({ approve: true, word: "Looks great for dispatch!", trustAuthor: true });
+    expect(decideCall?.body).toMatchObject({ approve: true, word: "Looks great for dispatch!", trustAuthor: true });
+    expect(typeof (decideCall?.body as { requestId?: string }).requestId).toBe("string");
 
     // 5. Switch to People tab, open "Left the company" on Maya, transfer her shared app to Dana, and stop access.
     await clickAttr("[data-tab]", { tab: "users" });
@@ -686,5 +706,64 @@ describe("End-to-end Hub dashboard runtime against played A2a routes", () => {
     await clickAttr("[data-act]", { act: "user-disable", user: "usr_maya", email: "maya@freshfold.example", offboardConfirm: "1" });
     expect(calls.some((c) => c.path === "/api/apps/orders-desk/takeover")).toBe(true);
     expect(calls.some((c) => c.path === "/api/admin/users/usr_maya/disable")).toBe(true);
+  });
+
+  test("Company Setup review panel shows true clashes with who changed what and recovery buttons", () => {
+    const api = loadSetupDashboard();
+    const item = api.normalizeItem({
+      kind: "site",
+      id: "site_a",
+      label: "Site A",
+      who: "everybody",
+      must: false,
+      locked: [],
+      data: { url: "https://a.laundry.test" },
+    });
+    const draft = api.normalizeItem({
+      kind: "site",
+      id: "site_a",
+      label: "Site A",
+      who: "everybody",
+      must: false,
+      locked: [],
+      data: { url: "https://a-mine.laundry.test" },
+    });
+    const html = api.render(
+      {
+        loading: false,
+        release: 3,
+        canEdit: true,
+        canLock: true,
+        saved: [item],
+        draft: [draft],
+        reviewOpen: true,
+        editOpen: {},
+        expandedGroups: {},
+        releases: [],
+        peopleCounts: { everybody: 5, byRole: { person: 3, editor: 1, admin: 1 } },
+        conflictCurrentRelease: 4,
+        clashes: [
+          {
+            key: "site:site_a",
+            label: "Site A",
+            changedBy: "Admin One",
+            changedInRelease: 4,
+            summary: 'Admin One changed "Site A" in Release 4 while you also changed it.',
+          },
+        ],
+      },
+      {
+        card: (_t: string, _c: unknown, body: string) => body,
+        kpi: () => "",
+        num: (n: number) => String(n),
+        ago: () => "just now",
+        esc: (s: string) => s,
+      },
+    );
+    expect(html).toContain('data-setup-clashes="1"');
+    expect(html).toContain("Admin One");
+    expect(html).toContain("Release 4");
+    expect(html).toContain("Use their changes");
+    expect(html).toContain("Keep mine");
   });
 });

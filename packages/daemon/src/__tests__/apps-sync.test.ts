@@ -67,6 +67,8 @@ class PlayedHub {
   readonly setupReleases: HubSetupReleasePayload[] = [];
   readonly approvals = new Map<string, { item: HubApprovalItem; doc: AppDoc; audience: "everybody" | "opt_in" }>();
   readonly installs: { hubAppId: string; userId: string; release: number }[] = [];
+  readonly syncedInstalls: { userId: string; items: { hubAppId: string; release: number }[] }[] = [];
+  readonly sharedScreenshots: Record<string, string[]> = {};
   readonly requestLog: { method: string; path: string; status: number }[] = [];
 
   /** Optional failure injectors for outage/broken-release tests. */
@@ -102,12 +104,21 @@ class PlayedHub {
     const canon = canonicalAppDoc(input.doc);
     const rel: HubAppReleasePayload = {
       hubAppId: input.hubAppId,
-      number,
+      name: input.name ?? canon.name,
+      about: input.about ?? canon.description ?? existing?.about ?? "",
+      icon: input.icon ?? canon.icon ?? existing?.icon ?? "box",
+      audience: input.audience ?? existing?.audience ?? "everybody",
+      state: "live",
+      recalled: false,
+      stateReason: "",
+      release: number,
+      commit: `commit_${number}`,
       hash: hashAppDoc(canon),
       words: input.words,
-      author: input.ownerName ?? existing?.ownerName ?? "Admin",
+      authorId: input.ownerId ?? existing?.ownerId ?? "usr_admin",
+      authorName: input.ownerName ?? existing?.ownerName ?? "Admin",
+      approvedBy: "admin@company.test",
       at,
-      state: "live",
       doc: canon,
       locks: input.locks ?? [],
       recalls: input.recalls ?? [],
@@ -252,8 +263,17 @@ class PlayedHub {
       // Apps catalogue
       if (path === "/api/apps" && method === "GET") {
         const items: HubCatalogueApp[] = [];
+        const recalls: { hubAppId: HubAppId; name: string; reason: string; at: string }[] = [];
         for (const a of this.apps.values()) {
-          if (a.state === "recalled") continue;
+          if (a.state === "recalled") {
+            recalls.push({
+              hubAppId: a.hubAppId,
+              name: a.name,
+              reason: a.recallReason ?? "Removed by your company.",
+              at: a.updatedAt,
+            });
+            continue;
+          }
           if (a.state === "waiting" && user.appRole !== "admin" && a.ownerId !== user.userId) continue;
           items.push({
             hubAppId: a.hubAppId,
@@ -267,15 +287,24 @@ class PlayedHub {
             updatedAt: a.updatedAt,
           });
         }
-        const etag = `"cat-${hashAppDoc({ schemaVersion: 1, id: "app_0001", name: JSON.stringify(items), revision: items.length, homePageId: "pg_home1", pages: { pg_home1: { name: "a", components: [] } }, components: {}, queries: {} }).slice(0, 12)}"`;
+        const etag = `"cat-${hashAppDoc({ schemaVersion: 1, id: "app_0001", name: JSON.stringify({ items, recalls }), revision: items.length + recalls.length, homePageId: "pg_home1", pages: { pg_home1: { name: "a", components: [] } }, components: {}, queries: {} }).slice(0, 12)}"`;
         if (headers.get("if-none-match") === etag) return record(new Response(null, { status: 304, headers: { etag } }));
-        return record(json({ items, role: user.appRole }, 200, etag));
+        return record(json({ items, role: user.appRole, recalls }, 200, etag));
+      }
+
+      // Sync installed apps snapshot
+      if (path === "/api/apps/sync-installs" && method === "POST") {
+        const items = Array.isArray(parsedBody?.installed) ? parsedBody.installed : [];
+        this.syncedInstalls.push({ userId: user.userId, items });
+        return record(json({ ok: true, count: items.length }));
       }
 
       // Share an app
       if (path === "/api/apps/share" && method === "POST") {
         const doc = AppDocSchema.parse(parsedBody.doc);
         const hubAppId = (parsedBody.hubAppId ?? `hub_${parsedBody.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 30)}`) as HubAppId;
+        const shots = Array.isArray(parsedBody.screenshots) ? parsedBody.screenshots.filter((s: unknown): s is string => typeof s === "string") : [];
+        this.sharedScreenshots[hubAppId] = shots;
         const instant = user.appRole === "admin" || user.appRole === "editor";
         if (instant) {
           const rel = this.publishAppRelease({
@@ -289,7 +318,7 @@ class PlayedHub {
             words: parsedBody.words ?? `Shared "${parsedBody.name}"`,
             doc,
           });
-          return record(json({ hubAppId, release: rel.number, state: "live", message: "Shared with your company.", hash: rel.hash }));
+          return record(json({ hubAppId, release: rel.release, state: "live", message: "Shared with your company.", hash: rel.hash }));
         }
         const existing = this.apps.get(hubAppId);
         const nextNum = existing ? existing.releases.length + 1 : 1;
@@ -323,7 +352,7 @@ class PlayedHub {
             reads: ["Laundry API"],
             writes: [],
             changes: [parsedBody.words ?? "New app"],
-            screenshots: [],
+            screenshots: shots,
             submittedAt: new Date().toISOString(),
           },
         });
@@ -331,40 +360,54 @@ class PlayedHub {
       }
 
       // Specific app detail or release or install
-      const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs))?$/.exec(path);
+      const appMatch = /^\/api\/apps\/([^/]+)(?:\/(releases\/(\d+)|installs?))?$/.exec(path);
       if (appMatch) {
         const hubAppId = decodeURIComponent(appMatch[1]!) as HubAppId;
         const app = this.apps.get(hubAppId);
         if (!app) return record(json({ error: "App not found" }, 404));
         const sub = appMatch[2];
         if (!sub && method === "GET") {
+          if (app.state === "recalled" && user.appRole !== "admin") {
+            return record(json({
+              error: `An admin turned this off: ${app.recallReason ?? "Removed by your company."}`,
+              code: "app_recalled",
+              recall: {
+                hubAppId: app.hubAppId,
+                name: app.name,
+                reason: app.recallReason ?? "Removed by your company.",
+                at: app.updatedAt,
+              },
+            }, 403));
+          }
           const latest = app.releases.at(-1);
           const etag = `"app-${hubAppId}-${app.state}-${app.releases.length}-${latest?.hash.slice(0, 8) ?? "0"}"`;
           if (headers.get("if-none-match") === etag) return record(new Response(null, { status: 304, headers: { etag } }));
           return record(json({
-            app: {
-              hubAppId: app.hubAppId,
-              name: app.name,
-              about: app.about,
-              icon: app.icon,
-              ownerName: app.ownerName,
-              state: app.state,
-              release: app.releases.length,
-              audience: app.audience,
-              updatedAt: app.updatedAt,
-              ...(app.withdrawnReason ? { withdrawnReason: app.withdrawnReason } : {}),
-              ...(app.recallReason ? { recallReason: app.recallReason } : {}),
-            },
-            ...(latest ? { latestRelease: latest } : {}),
+            hubAppId: app.hubAppId,
+            name: app.name,
+            about: app.about,
+            icon: app.icon,
+            ownerId: app.ownerId,
+            ownerName: app.ownerName,
+            state: app.state,
+            recalled: app.state === "recalled",
+            stateReason: app.recallReason ?? app.withdrawnReason ?? "",
+            release: app.releases.length,
+            audience: app.audience,
+            latestCommit: latest?.commit ?? null,
+            latestHash: latest?.hash ?? null,
+            locks: latest?.locks ?? [],
+            recalls: latest?.recalls ?? [],
+            updatedAt: app.updatedAt,
           }, 200, etag));
         }
-        if (sub === "installs" && method === "POST") {
+        if ((sub === "install" || sub === "installs") && method === "POST") {
           this.installs.push({ hubAppId, userId: user.userId, release: Number(parsedBody?.release ?? 0) });
           return record(json({ ok: true }));
         }
         if (appMatch[3] && method === "GET") {
           const num = Number(appMatch[3]);
-          const rel = app.releases.find((r) => r.number === num);
+          const rel = app.releases.find((r) => r.release === num);
           if (!rel) return record(json({ error: "Release not found" }, 404));
           return record(json(rel));
         }
@@ -994,7 +1037,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
         delete d.components.cmp_legacyExport;
         if (d.actions) delete d.actions.act_exportCsv;
       },
-      recalls: [{ targetId: "cmp_legacyExport", kind: "component", mode: "remove", reason: "Old export was unsafe" }],
+      recalls: [{ targetId: "cmp_legacyExport", kind: "component", mode: "remove", reason: "Old export was unsafe", at: "2027-01-01T00:00:00.000Z" }],
     });
     const afterR16 = await rpc<{ summary: AppSummary; doc: AppDoc }>(desktop, "apps.get", { appId });
     expect(afterR16.doc.components.cmp_legacyExport).toBeUndefined();
@@ -1076,7 +1119,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
     // Must-have Driver Handbook is present on Laptop too!
     expect((await rpc<{ items: AppSummary[] }>(laptop, "apps.list")).items.some((a) => a.origin?.hubAppId === "driver-handbook")).toBe(true);
 
-    // Go back always works: Ada can restore an earlier version from before the recall (her customized export button is still in history!)
+    // History keeps Ada's earlier version readable, while going back NEVER resurrects a recalled part!
     const lapHist = await rpc<{ items: AppVersionSummaryDto[] }>(laptop, "apps.history", { appId });
     const withOldExport = lapHist.items.find((v) => {
       const loaded = laptop.core.apps.getVersion(v.id);
@@ -1084,7 +1127,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
     });
     expect(withOldExport).toBeDefined();
     const restored = await rpc<{ doc: AppDoc }>(laptop, "apps.goBack", { appId, versionId: withOldExport!.id });
-    expect(restored.doc.components.cmp_legacyExport).toBeDefined();
+    expect(restored.doc.components.cmp_legacyExport).toBeUndefined();
   });
 });
 
@@ -1304,8 +1347,13 @@ describe("AppSyncService — Failed updates, Sharing/Approvals, Withdrawn, Recal
     await rpc(ada, "apps.updateCheck", {});
     await rpc(bob, "apps.updateCheck", {});
 
-    // Bob (did not edit) had it removed cleanly with a plain reason; Ada (edited) kept her own copy detached from original!
-    expect((await rpc<{ items: AppSummary[] }>(bob, "apps.list")).items.some((a) => a.id === bobInst.summary.id)).toBe(false);
+    // Bob (did not edit) had it removed cleanly with a plain reason shown in Apps Home AND Company news;
+    // Ada (edited) kept her own copy detached from original!
+    const bobList = await rpc<{ items: AppSummary[]; notices?: { id: string; appName: string; kind: string; reason: string }[] }>(bob, "apps.list");
+    expect(bobList.items.some((a) => a.id === bobInst.summary.id)).toBe(false);
+    expect(bobList.notices?.some((n) => n.appName === "Washer Tracker" && n.reason.includes("Replaced by Maintenance app"))).toBe(true);
+    await rpc(bob, "apps.dismissNotice", { noticeId: bobList.notices![0]!.id });
+    expect((await rpc<{ notices?: unknown[] }>(bob, "apps.list")).notices ?? []).toEqual([]);
     const bobStatus = await rpc<CompanySetupStatus>(bob, "company.setup.status");
     expect(bobStatus.news.some((n) => n.words.includes("Replaced by Maintenance app"))).toBe(true);
 
@@ -1328,5 +1376,44 @@ describe("AppSyncService — Failed updates, Sharing/Approvals, Withdrawn, Recal
     expect(ada.core.apps.listVersions(adaPromo.summary.id).length).toBeGreaterThanOrEqual(2);
     const adaNotFound = await rpcRaw(ada, "apps.get", { appId: adaPromo.summary.id });
     expect(adaNotFound.ok).toBe(false);
+  });
+
+  test("share attaches captured preview pictures and sync/update report installed company apps", async () => {
+    const hub = new PlayedHub();
+    hub.addUser({ apiKey: "hk_ada", userId: "usr_ada", email: "ada@laundry.test", name: "Ada", role: "member", appRole: "person" });
+    hub.addUser({ apiKey: "hk_maya", userId: "usr_maya", email: "maya@laundry.test", name: "Maya", role: "admin", appRole: "admin" });
+
+    const fakePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const ada = makeDaemon(hub, "ada-pics");
+    const maya = makeDaemon(hub, "maya-pics");
+    // Override captureScreenshots on Ada's sync service to return a deterministic preview picture without headless Chrome.
+    ada.apps.sync.attach({
+      ...ada.apps.sync["deps"]!,
+      captureScreenshots: async () => [fakePng],
+    });
+
+    await rpc(ada, "hub.join", { link: hub.createJoinLink("tp1", { email: "ada@laundry.test", name: "Ada", apiKey: "hk_ada" }), agreed: [] });
+    await rpc(maya, "hub.join", { link: hub.createJoinLink("tp2", { email: "maya@laundry.test", name: "Maya", apiKey: "hk_maya" }), agreed: [] });
+
+    const created = await rpc<{ summary: AppSummary }>(ada, "apps.create", { name: "Rush Board", description: "Rush orders" });
+    const shared = await rpc<{ hubAppId: HubAppId; state: string }>(ada, "apps.share", {
+      appId: created.summary.id,
+      audience: "everybody",
+      words: "Ready to review",
+    });
+    expect(shared.state).toBe("waiting");
+    expect(hub.sharedScreenshots[shared.hubAppId]).toEqual([fakePng]);
+
+    // Admin sees the exact preview picture on the approval item
+    const pending = await rpc<{ items: HubApprovalItem[] }>(maya, "company.approvals.list");
+    expect(pending.items[0]?.screenshots).toEqual([fakePng]);
+
+    // Approve and install on Maya -> sync-installs reports accurate installed company apps on install & updateCheck
+    await rpc(maya, "company.approvals.decide", { id: pending.items[0]!.id, approve: true });
+    await rpc(maya, "apps.install", { hubAppId: shared.hubAppId });
+    await rpc(maya, "apps.updateCheck", {});
+    const mayaReports = hub.syncedInstalls.filter((s) => s.userId === "usr_maya");
+    expect(mayaReports.length).toBeGreaterThanOrEqual(2);
+    expect(mayaReports.at(-1)?.items).toEqual([{ hubAppId: shared.hubAppId, release: 1 }]);
   });
 });

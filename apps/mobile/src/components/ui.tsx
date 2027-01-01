@@ -12,7 +12,7 @@ export const monoFont = Platform.select({ ios: "Menlo", default: "monospace" });
 export function makeUi(c: ThemeColors) {
   return StyleSheet.create({
     safe: { flex: 1, backgroundColor: c.bg },
-    page: { width: "100%", maxWidth: 620, alignSelf: "center", paddingHorizontal: 20, paddingTop: 16, paddingBottom: 32, gap: 18 },
+    page: { width: "100%", maxWidth: 620, alignSelf: "center", paddingHorizontal: 16, paddingTop: 14, paddingBottom: 32, gap: 16 },
     header: { gap: 5, marginBottom: 4, flexShrink: 1 },
     headingRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 },
     heading: { fontSize: 34, fontWeight: "800", color: c.text, letterSpacing: -1.5 },
@@ -103,7 +103,7 @@ export function BackHeader({ title, subtitle, onBack, right }: {
       >
         <Text style={{ color: c.text, fontSize: 26, fontWeight: "600", marginTop: -2 }}>‹</Text>
       </Pressable>
-      <View style={{ flex: 1, gap: 1 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800" }}>{title}</Text>
         {subtitle ? <Text numberOfLines={1} style={s.muted}>{subtitle}</Text> : null}
       </View>
@@ -240,12 +240,12 @@ export function SegmentedControl<T extends string>({ options, value, onChange, d
             key={option.value} accessibilityRole="tab" accessibilityState={{ selected, disabled }} disabled={disabled}
             onPress={() => onChange(option.value)}
             style={({ pressed }) => ({
-              flex: 1, minHeight: 34, alignItems: "center", justifyContent: "center", borderRadius: 9,
+              flex: 1, minWidth: 0, minHeight: 34, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", borderRadius: 9,
               backgroundColor: selected ? c.panel : "transparent", opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
               borderWidth: selected ? 1 : 0, borderColor: c.line,
             })}
           >
-            <Text style={{ fontSize: 13, fontWeight: "700", color: selected ? c.text : c.muted }}>{option.label}</Text>
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78} style={{ fontSize: 13, fontWeight: "700", color: selected ? c.text : c.muted }}>{option.label}</Text>
           </Pressable>
         );
       })}
@@ -385,8 +385,8 @@ export function ModalSheet({ visible, onClose, title, children, footer }: PropsW
             <View style={{ width: 38, height: 4, borderRadius: 2, backgroundColor: c.line }} />
           </View>
           {title ? (
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 20, paddingTop: 10 }}>
-              <Text accessibilityRole="header" style={{ color: c.text, fontSize: 18, fontWeight: "800" }}>{title}</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 20, paddingTop: 10 }}>
+              <Text accessibilityRole="header" numberOfLines={2} style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 18, fontWeight: "800" }}>{title}</Text>
               <Pressable accessibilityRole="button" accessibilityLabel="Close" hitSlop={10} onPress={onClose}>
                 <Text style={{ color: c.muted, fontSize: 18, fontWeight: "700" }}>✕</Text>
               </Pressable>

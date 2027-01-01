@@ -50,6 +50,8 @@ mock.module("@react-native-async-storage/async-storage", () => ({
     getItem: async (key: string) => storage.get(key) ?? null,
     setItem: async (key: string, value: string) => { storage.set(key, value); },
     removeItem: async (key: string) => { storage.delete(key); },
+    getAllKeys: async () => [...storage.keys()],
+    multiRemove: async (keys: readonly string[]) => { for (const k of keys) storage.delete(k); },
   },
 }));
 

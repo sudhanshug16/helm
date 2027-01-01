@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { newId, type MessageId, type TaskId } from "@helm/protocol";
 
 /**
@@ -95,6 +95,14 @@ export function setDraft(key: string, value: string): void {
   else store(key, value);
 }
 
+/** Append text suggested by an inline view below what the person already typed, never replacing it. */
+export function appendDraftFromView(existing: string, incoming: string): string {
+  const clean = incoming.trim();
+  if (!clean) return existing;
+  if (!existing.trim()) return clean;
+  return `${existing.replace(/\s+$/, "")}\n${clean}`;
+}
+
 export function clearDraft(key: string): void {
   restore();
   remove(key);
@@ -147,6 +155,46 @@ export const isSending = (key: string): boolean => getDraft(key + SEND_ID) !== u
 export function clearAllDrafts(): void {
   restore();
   for (const key of [...drafts.keys()]) remove(key);
+}
+
+const COMPANY_APP_DRAFT_RE = /^app\.(?:form|comment|share)\.([^.]+)/;
+
+/**
+ * Clear saved form, comment, and share drafts belonging to company apps (in memory and sessionStorage).
+ * Company-installed apps have deterministic `app_h...` ids; pass `companyAppIds` to include others,
+ * or `includeAllAppDrafts: true` when disconnecting from a pod completely.
+ */
+export function clearCompanyAppDrafts(opts: {
+  companyAppIds?: Iterable<string>;
+  includeAllAppDrafts?: boolean;
+} = {}): void {
+  restore();
+  const extra = new Set(opts.companyAppIds ?? []);
+  const shouldClear = (key: string): boolean => {
+    const m = COMPANY_APP_DRAFT_RE.exec(key);
+    if (!m) return false;
+    if (opts.includeAllAppDrafts) return true;
+    const appId = m[1]!;
+    return appId.startsWith("app_h") || extra.has(appId);
+  };
+  for (const key of [...drafts.keys()]) {
+    if (shouldClear(key)) remove(key);
+  }
+  const store = storage();
+  if (store) {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const name = store.key(i);
+        if (name?.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(name.slice(DRAFT_STORAGE_PREFIX.length))) {
+          toRemove.push(name);
+        }
+      }
+      for (const name of toRemove) store.removeItem(name);
+    } catch {
+      // Best-effort
+    }
+  }
 }
 
 function subscribe(key: string, listener: () => void) {
@@ -223,4 +271,189 @@ export function useFormDraft<T>(key: string, initial: T): [T, SetDraft<T>, () =>
   }, [key, base, saved]);
   const clear = useCallback(() => clearDraft(key), [key]);
   return [value, set, clear];
+}
+
+/* ------------------------------ field-level live-merging form drafts ------------------------------ */
+
+export interface FieldDraftEntry {
+  value: unknown;
+  base: unknown;
+}
+
+export type FieldDraftMap = Record<string, FieldDraftEntry>;
+
+export function sameFormValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === undefined || b === undefined || a === null || b === null) return false;
+  if (typeof a !== "object" || typeof b !== "object") return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+export function formatRemoteFieldValue(value: unknown): string {
+  if (value === undefined || value === null || value === "") return "empty";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (Array.isArray(value)) return value.length ? value.map(String).join(", ") : "empty";
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.name === "string" && rec.name) return rec.name;
+    try {
+      const text = JSON.stringify(value);
+      return text.length > 100 ? `${text.slice(0, 99)}…` : text;
+    } catch {
+      return String(value);
+    }
+  }
+  const text = String(value);
+  return text.length > 120 ? `${text.slice(0, 119)}…` : text;
+}
+
+function parseFieldDraftMap(raw: string | undefined): FieldDraftMap {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: FieldDraftMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v && typeof v === "object" && !Array.isArray(v) && "value" in v) {
+        const rec = v as { value: unknown; base?: unknown };
+        out[k] = { value: rec.value, base: rec.base };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export interface FieldFormDraftResult {
+  /** Merged field values: untouched fields refresh live from `savedValues`; touched fields never overwrite. */
+  values: Record<string, unknown>;
+  /** Set of field names currently carrying unsaved user edits. */
+  touched: ReadonlySet<string>;
+  /** For touched fields whose saved value changed away from their starting value: the new remote value. */
+  remoteChanges: Readonly<Record<string, unknown>>;
+  setField: (name: string, nextValue: unknown) => void;
+  /** Adopt the new remote value for a touched field and clear its dirty draft. */
+  useRemoteValue: (name: string) => void;
+  clearForm: () => void;
+  /** Clear only fields whose current draft still equals what was submitted (preserves edits made mid-submit). */
+  clearSubmitted: (submitted: Record<string, unknown>) => void;
+}
+
+/**
+ * Per-field form draft hook that never overwrites what a person has typed:
+ * - Untouched fields refresh live whenever `savedValues` updates.
+ * - Touched fields stay as typed, survive closing the page / switching chats / reloading.
+ * - When a touched field changes elsewhere (`savedValues[k]` diverges from its starting `base`),
+ *   `remoteChanges[k]` surfaces the new value so the UI can show one quiet line with "Use it".
+ */
+export function useFieldFormDraft(
+  key: string | undefined,
+  savedValues: Record<string, unknown>,
+  opts: { savedReady?: boolean } = {},
+): FieldFormDraftResult {
+  const savedReady = opts.savedReady !== false;
+  const [localMap, setLocalMap] = useState<FieldDraftMap>({});
+  const rawStored = useStoredDraft(key);
+  const draftMap = useMemo(
+    () => (key === undefined ? localMap : parseFieldDraftMap(rawStored)),
+    [key, localMap, rawStored],
+  );
+
+  const savedJson = JSON.stringify(savedValues);
+  const latestSaved = useRef(savedValues);
+  latestSaved.current = savedValues;
+
+  const { values, touched, remoteChanges } = useMemo(() => {
+    const merged: Record<string, unknown> = { ...savedValues };
+    const dirty = new Set<string>();
+    const remote: Record<string, unknown> = {};
+    for (const [name, entry] of Object.entries(draftMap)) {
+      const savedVal = savedValues[name];
+      if (savedReady && sameFormValue(savedVal, entry.value)) {
+        // Remote already matches what the person typed; treat as clean.
+        continue;
+      }
+      merged[name] = entry.value;
+      dirty.add(name);
+      if (savedReady && !sameFormValue(savedVal, entry.base)) {
+        remote[name] = savedVal;
+      }
+    }
+    return { values: merged, touched: dirty, remoteChanges: remote };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `savedJson` tracks structural changes to `savedValues`
+  }, [draftMap, savedJson, savedReady]);
+
+  const commit = useCallback(
+    (updater: (prev: FieldDraftMap) => FieldDraftMap) => {
+      if (key === undefined) {
+        setLocalMap(updater);
+        return;
+      }
+      const prev = parseFieldDraftMap(getDraft(key));
+      const next = updater(prev);
+      if (Object.keys(next).length === 0) clearDraft(key);
+      else store(key, JSON.stringify(next));
+    },
+    [key],
+  );
+
+  const setField = useCallback(
+    (name: string, nextValue: unknown) => {
+      const currentSaved = latestSaved.current[name];
+      commit((prev) => {
+        const existing = prev[name];
+        const base = existing ? existing.base : currentSaved;
+        if (sameFormValue(nextValue, currentSaved)) {
+          if (!existing) return prev;
+          const copy = { ...prev };
+          delete copy[name];
+          return copy;
+        }
+        return { ...prev, [name]: { value: nextValue, base } };
+      });
+    },
+    [commit],
+  );
+
+  const useRemoteValue = useCallback(
+    (name: string) => {
+      commit((prev) => {
+        if (!(name in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[name];
+        return copy;
+      });
+    },
+    [commit],
+  );
+
+  const clearForm = useCallback(() => {
+    if (key === undefined) setLocalMap({});
+    else clearDraft(key);
+  }, [key]);
+
+  const clearSubmitted = useCallback(
+    (submitted: Record<string, unknown>) => {
+      commit((prev) => {
+        let changed = false;
+        const copy: FieldDraftMap = {};
+        for (const [name, entry] of Object.entries(prev)) {
+          if (name in submitted && sameFormValue(entry.value, submitted[name])) {
+            changed = true;
+          } else {
+            copy[name] = entry;
+          }
+        }
+        return changed ? copy : prev;
+      });
+    },
+    [commit],
+  );
+
+  return { values, touched, remoteChanges, setField, useRemoteValue, clearForm, clearSubmitted };
 }

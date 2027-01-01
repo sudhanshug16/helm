@@ -156,6 +156,10 @@ export const AppOriginSchema = z.strictObject({
   hubAppId: HubAppIdSchema,
   release: z.number().int().nonnegative(),
   baseHash: z.string().min(1).max(128),
+  /** Set when the person went back from company release R so automatic sync does not silently re-apply R or newer. */
+  heldBackFromRelease: z.number().int().positive().optional(),
+  /** Newer company release (> heldBackFromRelease) offered while the person stays on an older version. */
+  offeredRelease: z.number().int().positive().optional(),
 });
 export type AppOrigin = z.infer<typeof AppOriginSchema>;
 
@@ -396,6 +400,13 @@ export const AppActionAfterSchema = z.strictObject({
 });
 export type AppActionAfter = z.infer<typeof AppActionAfterSchema>;
 
+export const StudioRowConditionSchema = z.strictObject({
+  field: StudioFieldPathSchema,
+  op: z.enum(["eq", "neq", "in", "not_in", "is_null", "not_null"]),
+  value: ScalarOrList.optional(),
+});
+export type StudioRowCondition = z.infer<typeof StudioRowConditionSchema>;
+
 /** An action invoked by a button, table row, detail header, form, or declared `code` part. */
 export const AppActionSchema = z.strictObject({
   id: ItemIdSchema.optional(),
@@ -405,6 +416,8 @@ export const AppActionSchema = z.strictObject({
   input: z.record(StudioNameSchema, AppActionValueSchema),
   /** Optional `get` query on the page whose fields confirm text may reference. */
   record: QueryIdSchema.optional(),
+  /** Optional row conditions: only show/run this action on rows where every condition holds. */
+  when: z.array(StudioRowConditionSchema).max(STUDIO_LIMITS.maxConditions).optional(),
   confirm: AppActionConfirmSchema.optional(),
   after: AppActionAfterSchema.optional(),
   tone: z.enum(["neutral", "accent", "danger"]).optional(),
@@ -432,13 +445,6 @@ export const StudioColumnSchema = z.strictObject({
 });
 export type StudioColumn = z.infer<typeof StudioColumnSchema>;
 
-export const StudioRowConditionSchema = z.strictObject({
-  field: StudioFieldPathSchema,
-  op: z.enum(["eq", "neq", "in", "not_in", "is_null", "not_null"]),
-  value: ScalarOrList.optional(),
-});
-export type StudioRowCondition = z.infer<typeof StudioRowConditionSchema>;
-
 export const StudioTimeWindowSchema = z.strictObject({
   field: StudioFieldPathSchema,
   fromMinutes: z.number().int().min(-525_600).max(525_600).optional(),
@@ -448,6 +454,7 @@ export type StudioTimeWindow = z.infer<typeof StudioTimeWindowSchema>;
 
 /** One confirmed write over selected table rows, sent as a single call. */
 export const StudioBatchActionSchema = z.strictObject({
+  id: ItemIdSchema.optional(),
   label: z.string().trim().min(1).max(60),
   connection: StudioConnectionIdSchema,
   tool: StudioToolNameSchema,
@@ -470,6 +477,8 @@ export const StudioRowButtonSchema = z.strictObject({
   label: z.string().trim().min(1).max(40),
   link: StudioLinkSchema.optional(),
   action: AppActionSchema.optional(),
+  /** Optional row conditions: only show this button on rows where every condition holds. */
+  when: z.array(StudioRowConditionSchema).max(STUDIO_LIMITS.maxConditions).optional(),
   tone: z.enum(["neutral", "accent", "danger"]).optional(),
 }).refine((b) => Boolean(b.link || b.action), "A row button needs a link or an action");
 export type StudioRowButton = z.infer<typeof StudioRowButtonSchema>;
@@ -1139,6 +1148,14 @@ export function ensureStableIds(doc: AppDoc): AppDoc {
           }
           seenBtn.add(btn.id);
         });
+        if (c.batchAction && !c.batchAction.id) {
+          let n = 0;
+          let id = deterministicItemId("btn", `${cid}:batch:${c.batchAction.tool}`);
+          while (seenBtn.has(id)) id = deterministicItemId("btn", `${cid}:batch:${c.batchAction.tool}:${++n}`);
+          c.batchAction.id = id;
+        }
+      } else if (c.batchAction && !c.batchAction.id) {
+        c.batchAction.id = deterministicItemId("btn", `${cid}:batch:${c.batchAction.tool}`);
       }
     } else if (c.type === "detail") {
       const seenFld = new Set<string>();
@@ -1193,6 +1210,43 @@ export function ensureStableIds(doc: AppDoc): AppDoc {
     }
   }
   return next;
+}
+
+/**
+ * Anything a person can press in an AppDoc to trigger an action.
+ */
+export type AppPressableTarget =
+  | { kind: "rowButton"; button: StudioRowButton }
+  | { kind: "batch"; componentId: ComponentId; batchAction: StudioBatchAction }
+  | { kind: "detailAction"; action: AppAction }
+  | { kind: "form"; componentId: ComponentId }
+  | { kind: "button"; componentId: ComponentId; component: Extract<StudioWidgetComponent, { kind: "button" }> }
+  | { kind: "recordComment"; componentId: ComponentId }
+  | { kind: "codeAction"; actionId: ActionId }
+  | { kind: "action"; actionId: ActionId };
+
+/**
+ * Single canonical identity for anything that can be pressed in an AppDoc.
+ * Always returns the saved id of the button or action — no prefixes, no indexes, no labels.
+ * Shared by desktop, phone, and daemon so every press resolves to the exact same target.
+ */
+export function appActionId(target: AppPressableTarget): string | undefined {
+  switch (target.kind) {
+    case "rowButton":
+      return target.button.id ?? target.button.action?.id;
+    case "batch":
+      return target.batchAction.id ?? target.componentId;
+    case "detailAction":
+      return target.action.id;
+    case "form":
+    case "recordComment":
+      return target.componentId;
+    case "button":
+      return target.component.actionId ?? target.component.toolAction?.id ?? target.componentId;
+    case "codeAction":
+    case "action":
+      return target.actionId;
+  }
 }
 
 function sortRecord<T>(rec: Record<string, T> | undefined): Record<string, T> | undefined {
@@ -1433,6 +1487,7 @@ function mintInnerIds(c: StudioComponent, now?: number): StudioComponent {
   if (copy.type === "table") {
     for (const col of copy.columns) col.id = newStudioId("item", now) as ItemId;
     if (copy.rowButtons) for (const b of copy.rowButtons) b.id = newStudioId("item", now) as ItemId;
+    if (copy.batchAction) copy.batchAction.id = newStudioId("item", now) as ItemId;
   } else if (copy.type === "detail") {
     for (const f of copy.fields) f.id = newStudioId("item", now) as ItemId;
     if (copy.actions) for (const a of copy.actions) a.id = newStudioId("item", now) as ItemId;

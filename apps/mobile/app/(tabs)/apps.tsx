@@ -3,15 +3,16 @@ import { ActivityIndicator, Pressable, Switch, Text, TextInput, View } from "rea
 import { useFocusEffect, useRouter, type Href } from "expo-router";
 import {
   isTerminalRunStatus, NOBODY,
-  type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
+  type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
-import { shortClockTime, timeAgo } from "../../src/components/apps/types";
+import { isRealUpdateWords, shortClockTime, timeAgo } from "../../src/components/apps/types";
 import { runStatusLabel } from "../../src/components/chat";
+import { useDraft } from "../../src/lib/drafts";
 import { errorText, useHelm, usePodNames, usePolled } from "../../src/lib/helm";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
@@ -94,13 +95,15 @@ export default function AppsScreen() {
   const router = useRouter();
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod, pods, refresh: streamRefresh } = useHelm("trigger");
+  const { connection, pod, pods, refresh: streamRefresh } = useHelm("trigger hub");
   const podNamesById = usePodNames();
   const online = connection.state === "online";
   const [tab, setTab] = useState<Tab>("apps");
   const [search, setSearch] = useState("");
-  const [newIdea, setNewIdea] = useState("");
+  const [newIdea, setNewIdea, clearNewIdea] = useDraft("apps.home.prompt", "");
   const [apps, setApps] = useState<AppSummary[]>();
+  const [removedNotices, setRemovedNotices] = useState<AppRemovedNotice[]>([]);
+  const [companyName, setCompanyName] = useState<string>();
   const [catalogue, setCatalogue] = useState<HubCatalogueApp[]>();
   const [savedAt, setSavedAt] = useState<string>();
   const [schedules, setSchedules] = useState<TriggerView[]>();
@@ -132,11 +135,14 @@ export default function AppsScreen() {
       try {
         if (which === "apps") {
           const api = pod.appsApi();
-          const [listRes, catRes] = await Promise.all([
+          const [listRes, catRes, compRes] = await Promise.all([
             api.list({}),
             api.catalogue().catch(() => ({ items: [] as HubCatalogueApp[], role: null })),
+            pod.companyApi().setupStatus().catch(() => null),
           ]);
           setApps(listRes.items);
+          setRemovedNotices(listRes.notices ?? []);
+          if (compRes?.companyName) setCompanyName(compRes.companyName);
           setCatalogue(catRes.items);
           const url = pod.getSnapshot().url;
           if (url) {
@@ -179,6 +185,11 @@ export default function AppsScreen() {
     }
   }
 
+  async function dismissRemovedNotice(noticeId: string) {
+    setRemovedNotices((cur) => cur.filter((n) => n.id !== noticeId));
+    await pod.appsApi().dismissNotice(noticeId).catch(() => undefined);
+  }
+
   async function startNewApp() {
     const idea = newIdea.trim();
     if (!idea || !online || busy) return;
@@ -187,7 +198,7 @@ export default function AppsScreen() {
     try {
       const name = deriveAppNameFromIdea(idea);
       const created = await pod.appsApi().create({ name, description: idea.slice(0, 200) });
-      setNewIdea("");
+      clearNewIdea();
       setApps((prev) => [created.summary, ...(prev ?? [])]);
       router.push(`/app/${created.summary.id}?change=1&prompt=${encodeURIComponent(idea)}` as Href);
     } catch (cause) {
@@ -286,7 +297,10 @@ export default function AppsScreen() {
   const currentSchedules = (schedules ?? []).filter((item) => !isPastSchedule(item));
   const pastSchedules = (schedules ?? []).filter(isPastSchedule);
 
-  const appRow = (app: AppSummary) => (
+  const appRow = (app: AppSummary) => {
+    const hasRealNews = Boolean(app.hasNews && (!app.news || isRealUpdateWords(app.news.words)));
+    const newsSummary = app.news && isRealUpdateWords(app.news.words) ? app.news.words.trim() : undefined;
+    return (
     <Pressable
       key={app.id}
       accessibilityRole="button"
@@ -306,6 +320,7 @@ export default function AppsScreen() {
                 borderColor: app.origin ? c.accent + "55" : c.line,
                 alignItems: "center",
                 justifyContent: "center",
+                flexShrink: 0,
               }}
             >
               <Text style={{ fontSize: 18, fontWeight: "800", color: app.origin ? c.accent : c.text }}>
@@ -317,7 +332,7 @@ export default function AppsScreen() {
                 <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flexShrink: 1 }}>
                   {app.name}
                 </Text>
-                {app.hasNews ? <StatusDot tone="accent" size={8} /> : null}
+                {hasRealNews ? <StatusDot tone="accent" size={8} /> : null}
               </View>
               {app.about ? (
                 <Text numberOfLines={1} style={s.muted}>{app.about}</Text>
@@ -325,26 +340,35 @@ export default function AppsScreen() {
                 <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text>
               )}
             </View>
-            <Text style={{ color: c.muted, fontSize: 22 }}>›</Text>
+            <Text style={{ color: c.muted, fontSize: 22, flexShrink: 0 }}>›</Text>
           </View>
 
-          {(app.about || app.hasNews || app.conflictCount > 0) ? (
-            <View style={[s.actions, { paddingLeft: 50 }]}>
-              {app.hasNews ? <Chip label="What's new" tone="accent" selected /> : null}
-              {app.conflictCount > 0 ? (
-                <Chip
-                  label={app.conflictCount === 1 ? "1 question" : `${app.conflictCount} questions`}
-                  tone="gold"
-                  selected
-                />
+          {(app.about || hasRealNews || app.conflictCount > 0) ? (
+            <View style={{ paddingLeft: 50, gap: 4 }}>
+              {hasRealNews ? (
+                <Text numberOfLines={1} style={{ color: c.accent, fontSize: 12.5, fontWeight: "600" }}>
+                  {newsSummary ? `What's new: ${newsSummary}` : "What's new"}
+                </Text>
               ) : null}
-              {app.about ? <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text> : null}
+              {(app.conflictCount > 0 || app.about) ? (
+                <View style={s.actions}>
+                  {app.conflictCount > 0 ? (
+                    <Chip
+                      label={app.conflictCount === 1 ? "1 question" : `${app.conflictCount} questions`}
+                      tone="gold"
+                      selected
+                    />
+                  ) : null}
+                  {app.about ? <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text> : null}
+                </View>
+              ) : null}
             </View>
           ) : null}
         </View>
       )}
     </Pressable>
-  );
+    );
+  };
 
   const scheduleCard = (item: TriggerView, past = false) => {
     const tz = item.when.kind === "event" ? undefined : item.when.timezone;
@@ -497,6 +521,17 @@ export default function AppsScreen() {
             </View>
           ) : (
             <View style={{ gap: 14 }}>
+              {/* Notices when a company app was turned off */}
+              {removedNotices.map((n) => (
+                <Banner
+                  key={n.id}
+                  tone="gold"
+                  title={`${n.appName} was ${n.kind === "recalled" ? "removed" : "turned off"} by ${companyName || "your company"}`}
+                  body={n.reason}
+                  action={<Button size="sm" label="Dismiss" onPress={() => void dismissRemovedNotice(n.id)} />}
+                />
+              ))}
+
               {/* Search box */}
               <View
                 style={{
@@ -519,7 +554,7 @@ export default function AppsScreen() {
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel="Search apps"
-                  style={{ flex: 1, color: c.text, fontSize: 15, paddingVertical: 8 }}
+                  style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 15, paddingVertical: 8 }}
                 />
                 {search ? (
                   <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setSearch("")}>
@@ -541,7 +576,7 @@ export default function AppsScreen() {
                     returnKeyType="go"
                     onSubmitEditing={() => void startNewApp()}
                     accessibilityLabel="What should it do?"
-                    style={[s.input, { flex: 1 }]}
+                    style={[s.input, { flex: 1, minWidth: 0 }]}
                   />
                   <Button
                     tone="primary"
@@ -549,6 +584,7 @@ export default function AppsScreen() {
                     loading={busy === "create-app"}
                     disabled={!online || !newIdea.trim() || Boolean(busy)}
                     onPress={() => void startNewApp()}
+                    style={{ flexShrink: 0 }}
                   />
                 </View>
                 {!online ? (
@@ -580,7 +616,10 @@ export default function AppsScreen() {
                 <View style={{ gap: 16 }}>
                   {companyApps.length > 0 ? (
                     <View style={{ gap: 10 }}>
-                      <SectionHeader title="From your company" detail={String(companyApps.length)} />
+                      <SectionHeader
+                        title={companyName ? `From ${companyName}` : "From your company"}
+                        detail={String(companyApps.length)}
+                      />
                       {companyApps.map(appRow)}
                     </View>
                   ) : null}
@@ -594,7 +633,10 @@ export default function AppsScreen() {
 
                   {moreFromCompany.length > 0 ? (
                     <View style={{ gap: 10 }}>
-                      <SectionHeader title="More from the company" detail={String(moreFromCompany.length)} />
+                      <SectionHeader
+                        title={companyName ? `More from ${companyName}` : "More from the company"}
+                        detail={String(moreFromCompany.length)}
+                      />
                       {moreFromCompany.map((item) => (
                         <View key={item.hubAppId} style={[s.panel, { gap: 10, padding: 14 }]}>
                           <View style={s.row}>
@@ -629,6 +671,7 @@ export default function AppsScreen() {
                               loading={busy === `install-${item.hubAppId}`}
                               disabled={!online || Boolean(busy)}
                               onPress={() => void installCatalogueApp(item)}
+                              style={{ flexShrink: 0 }}
                             />
                           </View>
                         </View>

@@ -280,6 +280,11 @@ export class ChatStore {
        ORDER BY unread > 0 DESC, updated_at DESC`, [recent]).map((thread) => thread.id);
   }
 
+  /** Forgets cached inline UIs (which may hold company app snapshots) without wiping personal chats. */
+  clearUis(): void {
+    this.write((sql) => sql.run("DELETE FROM chat_uis", []));
+  }
+
   /** Forgets every chat (not unsent messages): the phone has no pod any more. */
   clear(): void {
     this.write((sql) => sql.tx(() => dropChats(sql)));

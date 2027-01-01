@@ -10,7 +10,7 @@ import { chatPaneForTyping, clickFocusesComposer } from "../../lib/chat-focus";
 import { pulseCitationHighlight } from "../../lib/citation-highlight";
 import { addQuoteDraft, moveQuoteDrafts, type MessageCitation } from "../../lib/composer-quotes";
 import { useIsDeveloperMode } from "../../lib/dev-mode";
-import { clearSendId, moveDraft, sendIdFor } from "../../lib/drafts";
+import { appendDraftFromView, clearSendId, getDraft, moveDraft, sendIdFor, setDraft } from "../../lib/drafts";
 import { uploadWhenLive } from "../../lib/when-live";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun, selectRunningCommands } from "../ActiveRunBar";
@@ -204,7 +204,8 @@ export function ChatSurface({
 
   const draftKey = composerDraftKey(threadId, composerKey);
   const [activeCitationEdit, setActiveCitationEdit] = useState<ActiveCitationEdit | null>(null);
-  useEffect(() => { setActiveCitationEdit(null); }, [draftKey, composerKey]);
+  const [draftNote, setDraftNote] = useState<string | undefined>();
+  useEffect(() => { setActiveCitationEdit(null); setDraftNote(undefined); }, [draftKey, composerKey]);
   const latest = useRef({ composerKey, draftKey });
   latest.current = { composerKey, draftKey };
 
@@ -236,11 +237,29 @@ export function ChatSurface({
 
   const readOnly = archived || Boolean(readOnlyBar);
   const attachFiles = useRef<((files: File[]) => void) | null>(null);
+  const appendDraft = useRef<((text: string) => void) | null>(null);
   const drop = useFileDrop(readOnly ? undefined : (files) => attachFiles.current?.(files));
   useBlockStrayFileDrops();
 
   const pane = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
+  const draftFromView = useCallback((text: string) => {
+    if (readOnly) return;
+    const clean = text.trim();
+    if (!clean) return;
+    if (appendDraft.current) {
+      appendDraft.current(clean);
+    } else if (draftKey) {
+      setDraft(draftKey, appendDraftFromView(getDraft(draftKey) ?? "", clean));
+    }
+    setDraftNote("From the view above");
+    const input = composerInput.current;
+    if (input && !input.disabled) {
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  }, [draftKey, readOnly]);
+  const dismissDraftNote = useCallback(() => setDraftNote(undefined), []);
   const clearHighlightRef = useRef<(() => void) | undefined>(undefined);
   const clearHighlight = useCallback(() => {
     clearHighlightRef.current?.();
@@ -311,6 +330,9 @@ export function ChatSurface({
         canDictate={live}
         uploadFile={uploadWhenLive}
         attachRef={attachFiles}
+        appendDraftRef={appendDraft}
+        draftNote={draftNote}
+        onDismissDraftNote={dismissDraftNote}
         send={deliver}
       />
     );
@@ -348,6 +370,7 @@ export function ChatSurface({
               docked={docked}
               hideRoutineTools={hideRoutineTools}
               onJumpToCitation={jumpToCitation}
+              onDraftMessage={readOnly ? undefined : draftFromView}
               onQuote={readOnly || !draftKey ? undefined : (quote, sourceAnchor) => {
                 const created = addQuoteDraft(draftKey, quote);
                 if (created) setActiveCitationEdit({ quoteId: created.id, isNew: true, sourceAnchor });

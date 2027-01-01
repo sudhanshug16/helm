@@ -14,6 +14,7 @@ import {
 import { effectiveAppRole, isAdmin, isEditor, issueApiKey, requireKeyId, requireOwnDevice, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubApiKey, type HubUser } from "../db";
 import {
+  getCompanyProfile,
   gitOrgRepoUrl,
   gitUserRepoUrl,
   HUB_VERSION,
@@ -21,8 +22,11 @@ import {
   intParam,
   parseJsonBody,
   PROXY_PROVIDERS,
+  sanitizeCompanyIcon,
+  setCompanyProfile,
   type HubContext,
 } from "../context";
+import { getCurrentSetupDoc } from "../setup-git";
 import { startCloudPod } from "../cloud-start";
 import { withoutContent } from "./telemetry";
 
@@ -100,6 +104,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         : user.role === "person"
           ? "person"
           : "member";
+    const company = getCompanyProfile(ctx);
     const identity = HubIdentitySchema.parse({
       hubId: hubId(ctx),
       userId: user.id,
@@ -118,6 +123,8 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       cloudPod,
       availableRegions: regions,
       hubVersion: HUB_VERSION,
+      ...(company.configured ? { companyName: company.name } : {}),
+      ...(company.icon ? { companyIcon: company.icon } : {}),
     });
     return c.json({
       ...identity,
@@ -201,9 +208,31 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       isAdmin: isAdmin(p),
       isEditor: isEditor(p),
       user: p.kind === "user" ? userView(p.user) : null,
+      company: getCompanyProfile(ctx),
       hubVersion: HUB_VERSION,
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
     });
+  });
+
+  // -- company name & picture ------------------------------------------------
+
+  app.get("/api/company", ctx.auth.requireAuth(), (c) => {
+    return c.json(getCompanyProfile(ctx));
+  });
+
+  app.put("/api/company", admin, async (c) => {
+    const CompanyBodySchema = z.object({
+      name: z.string().trim().min(1, "Enter your company name.").max(120),
+      icon: z.string().max(90_000).optional(),
+    });
+    const body = await parseJsonBody(c, CompanyBodySchema);
+    if (!body.ok) return body.response;
+    if (body.data.icon !== undefined && body.data.icon.trim() !== "" && !sanitizeCompanyIcon(body.data.icon)) {
+      return c.json({ error: "Use a small PNG, JPEG, or WebP picture (under 64 KB) or a short icon." }, 400);
+    }
+    const profile = setCompanyProfile(ctx, { name: body.data.name, icon: body.data.icon });
+    ctx.auth.audit(c, "Updated company profile", { detail: profile.name });
+    return c.json(profile);
   });
 
   // -- users ------------------------------------------------------------------
@@ -329,9 +358,38 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const runs7d = ctx.store.runStats(week);
     const runs24h = ctx.store.runStats(day);
     const recentLimit = intParam(c.req.query("limit"), 20, 100);
+    const setupState = getCurrentSetupDoc(ctx);
+    const hasCompanyTool = setupState.doc.items.some((item) => item.kind === "connection");
+    const waitingApprovals = ctx.store.listHubAppApprovals({ status: "waiting", limit: 20 });
+    const deviceKeys = ctx.store.listKeys().filter((k) => k.kind === "device" && k.lastUsedAt);
+    const joinedUserIds = new Set(deviceKeys.map((k) => k.userId));
+    const peopleNotJoined = users
+      .filter((u) => !u.disabled && !joinedUserIds.has(u.id))
+      .map((u) => ({ id: u.id, name: u.name, email: u.email }));
+    const openIssueItems = ctx.store.listIssues({ status: "open", limit: 10 }).map((i) => ({
+      id: i.id,
+      title: i.title,
+      severity: i.severity,
+      createdAt: i.createdAt,
+    }));
     return c.json({
       hubVersion: HUB_VERSION,
       generatedAt: new Date(now).toISOString(),
+      company: getCompanyProfile(ctx),
+      setup: {
+        release: setupState.release?.number ?? 0,
+        itemCount: setupState.doc.items.length,
+        hasCompanyTool,
+      },
+      pendingApprovals: waitingApprovals.map((a) => ({
+        id: a.id,
+        hubAppId: a.appId,
+        name: a.name,
+        authorName: a.authorName,
+        submittedAt: a.createdAt,
+      })),
+      peopleNotJoined,
+      openIssueItems,
       users: {
         total: users.length,
         active: users.filter((u) => !u.disabled).length,

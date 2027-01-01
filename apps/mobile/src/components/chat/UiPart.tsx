@@ -1,5 +1,6 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Linking, Platform, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { useRouter, type Href } from "expo-router";
 import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
@@ -14,9 +15,18 @@ import {
   type ToolCall,
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { errorText, useHelm } from "../../lib/helm";
 import { useTheme, type ThemeColors } from "../../lib/theme";
 import { MarkdownText } from "./MarkdownText";
+import {
+  createViewDraftGate,
+  createViewLinkGate,
+  type PendingLinkRequest,
+  type ViewDraftGate,
+  type ViewLinkGate,
+} from "./sandbox-gate";
+import { badgeToneFor, humanizeValue } from "../apps/types";
 import { Banner, Button, Chip, Feedback, ModalSheet, monoFont, useUi, type ButtonTone, type Tone } from "../ui";
 
 export type MobileUiActionOutcome = DaemonSystemOutput<"chats.uiAction">;
@@ -36,6 +46,9 @@ export interface SandboxWebViewProps {
   allowUniversalAccessFromFileURLs?: boolean;
   setSupportMultipleWindows?: boolean;
   javaScriptCanOpenWindowsAutomatically?: boolean;
+  injectedJavaScriptBeforeContentLoaded?: string;
+  injectedJavaScriptForMainFrameOnly?: boolean;
+  injectedJavaScriptBeforeContentLoadedForMainFrameOnly?: boolean;
   mixedContentMode?: "never";
   scrollEnabled?: boolean;
   style?: { height: number; width?: string | number; backgroundColor?: string };
@@ -50,8 +63,10 @@ export interface SandboxWebViewProps {
 export interface MobileUiPartProps {
   ui: ChatUi;
   call?: ToolCall;
+  /** Called for markdown fallback taps, or ONLY after the person explicitly taps "Open" in Helm's link bar. */
   onOpenLink?: (url: string) => void;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  /** Place text from an interactive view into the chat composer as a draft (never auto-sent). */
+  onDraftMessage?: (text: string) => void;
   onRunAction?: (input: {
     uiId: ChatUi["id"];
     action: string;
@@ -63,6 +78,8 @@ export interface MobileUiPartProps {
   hideKeepAsApp?: boolean;
   /** Optional WebView component injection (e.g. `react-native-webview` or test stub). */
   WebViewComponent?: ComponentType<SandboxWebViewProps>;
+  /** Override boot readiness timeout in ms (defaults to 5000). */
+  bootTimeoutMs?: number;
 }
 
 export type UiPartProps = MobileUiPartProps;
@@ -71,6 +88,29 @@ export type UiPartProps = MobileUiPartProps;
 
 export const MOBILE_SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';";
+
+/**
+ * Injected into the WebView main frame AND every child frame (`srcdoc` / `about:blank`) before any
+ * page script runs, removing WebRTC and WebTransport constructors since inline WebView HTML carries
+ * no HTTP `Connection-Allowlist` header.
+ */
+export const MOBILE_SANDBOX_BEFORE_CONTENT_JS = `(function(){
+  "use strict";
+  var blocked = [
+    "RTCPeerConnection",
+    "webkitRTCPeerConnection",
+    "mozRTCPeerConnection",
+    "RTCDataChannel",
+    "RTCSessionDescription",
+    "RTCIceCandidate",
+    "WebTransport"
+  ];
+  for (var i = 0; i < blocked.length; i++) {
+    try {
+      Object.defineProperty(window, blocked[i], { value: undefined, writable: false, configurable: false });
+    } catch (e) {}
+  }
+})(); true;`;
 
 const STRIP_META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh\b)[^>]*>/gi;
 const STRIP_BASE_RE = /<base\b[^>]*>/gi;
@@ -154,6 +194,13 @@ export function buildMobileSandboxDocument(opts: {
         window.parent.postMessage(msg, "*");
       }
     }
+    try {
+      ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription", "RTCIceCandidate", "WebTransport"].forEach(function (name) {
+        if (name in window) {
+          Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+        }
+      });
+    } catch (e) {}
     var api = {
       initialData: ${scriptJson(opts.initialData)},
       data: ${scriptJson(opts.initialData)},
@@ -279,20 +326,13 @@ function formatCell(value: unknown, kind?: string): string {
   }
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "object") return JSON.stringify(value).slice(0, 240);
+  if (kind === "badge") return humanizeValue(String(value));
   return String(value);
-}
-
-function validWebUrl(raw: string): string | undefined {
-  try {
-    const u = new URL(raw);
-    return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password ? u.href : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 interface NativeBlockCtx {
   busy: boolean;
+  draftKeyPrefix?: string;
   onAction: (action: string, payload?: Payload) => void;
 }
 
@@ -344,11 +384,11 @@ function NativeTableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { 
               const text = formatCell(row[col.key], col.kind);
               const isNeg = col.kind === "number" && Number(row[col.key]) < 0;
               return (
-                <View key={col.key} style={{ flexDirection: "row", gap: 10 }}>
-                  <Text style={{ color: c.muted, fontSize: 12, width: 96 }} numberOfLines={1}>{col.label}</Text>
+                <View key={col.key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+                  <Text style={{ color: c.muted, fontSize: 12, width: "34%", maxWidth: 112, flexShrink: 0 }} numberOfLines={2}>{col.label}</Text>
                   {col.kind === "badge" && text !== "—"
-                    ? <Chip label={text} tone="accent" selected />
-                    : <Text selectable style={{ flex: 1, color: isNeg ? c.gold : c.text, fontSize: 13, fontFamily: col.kind === "mono" ? monoFont : undefined }}>{text}</Text>}
+                    ? <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start" }}><Chip label={text} tone={badgeToneFor(row[col.key])} selected /></View>
+                    : <Text selectable style={{ flex: 1, minWidth: 0, color: isNeg ? c.gold : c.text, fontSize: 13, fontFamily: col.kind === "mono" ? monoFont : undefined }}>{text}</Text>}
                 </View>
               );
             })}
@@ -411,12 +451,15 @@ function NativeChartBlock({ block }: { block: Extract<AutomationUiBlock, { type:
   );
 }
 
-function NativeFormBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: NativeBlockCtx }) {
+function NativeFormBlock({ block, ctx, blockIndex }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: NativeBlockCtx; blockIndex: number }) {
   const s = useUi();
   const { colors: c } = useTheme();
-  const [values, setValues] = useState<Payload>(() =>
-    Object.fromEntries(block.fields.map((f) => [f.name, f.defaultValue ?? (f.type === "boolean" ? false : "")])),
+  const savedDefaults = useMemo<Payload>(
+    () => Object.fromEntries(block.fields.map((f) => [f.name, f.defaultValue ?? (f.type === "boolean" ? false : "")])),
+    [block.fields],
   );
+  const draftKey = ctx.draftKeyPrefix ? `${ctx.draftKeyPrefix}.form.${blockIndex}.${block.action}` : undefined;
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(draftKey, savedDefaults);
   const [error, setError] = useState<string>();
   const submit = () => {
     for (const f of block.fields) {
@@ -427,52 +470,69 @@ function NativeFormBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { t
       }
     }
     setError(undefined);
+    const submitted = { ...values };
     ctx.onAction(block.action, values);
+    clearSubmitted(submitted);
   };
   return (
     <View style={[s.panel, { padding: 12, gap: 10 }]}>
       {block.title ? <Text style={[s.label, { fontSize: 14 }]}>{block.title}</Text> : null}
       {block.description ? <Text style={s.muted}>{block.description}</Text> : null}
-      {block.fields.map((field: AutomationUiField) => (
-        <View key={field.name} style={{ gap: 4 }}>
-          {field.type === "boolean" ? (
-            <View style={s.spread}>
-              <Text style={s.label}>{field.label}</Text>
-              <Switch value={Boolean(values[field.name])} onValueChange={(v) => setValues((p) => ({ ...p, [field.name]: v }))} />
-            </View>
-          ) : field.type === "select" ? (
-            <>
-              <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
-              <View style={s.actions}>
-                {(field.options ?? []).map((opt) => (
-                  <Chip key={opt.value} label={opt.label} selected={values[field.name] === opt.value}
-                    onPress={() => setValues((p) => ({ ...p, [field.name]: p[field.name] === opt.value ? "" : opt.value }))} />
-                ))}
+      {block.fields.map((field: AutomationUiField) => {
+        const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
+        const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
+        return (
+          <View key={field.name} style={{ gap: 4 }}>
+            {field.type === "boolean" ? (
+              <View style={s.spread}>
+                <Text style={s.label}>{field.label}</Text>
+                <Switch value={Boolean(values[field.name])} onValueChange={(v) => setField(field.name, v)} />
               </View>
-            </>
-          ) : (
-            <>
-              <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
-              <TextInput
-                value={String(values[field.name] ?? "")}
-                onChangeText={(text) => setValues((p) => ({ ...p, [field.name]: text }))}
-                placeholder={field.placeholder}
-                placeholderTextColor={c.muted}
-                keyboardType={field.type === "number" ? "decimal-pad" : "default"}
-                multiline={field.type === "textarea"}
-                style={[s.input, field.type === "textarea" && { minHeight: 72, textAlignVertical: "top" }]}
-              />
-            </>
-          )}
-        </View>
-      ))}
+            ) : field.type === "select" ? (
+              <>
+                <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
+                <View style={s.actions}>
+                  {(field.options ?? []).map((opt) => (
+                    <Chip key={opt.value} label={opt.label} selected={values[field.name] === opt.value}
+                      onPress={() => setField(field.name, values[field.name] === opt.value ? "" : opt.value)} />
+                  ))}
+                </View>
+              </>
+            ) : (
+              <>
+                <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
+                <TextInput
+                  value={String(values[field.name] ?? "")}
+                  onChangeText={(text) => setField(field.name, text)}
+                  placeholder={field.placeholder}
+                  placeholderTextColor={c.muted}
+                  keyboardType={field.type === "number" ? "decimal-pad" : "default"}
+                  multiline={field.type === "textarea"}
+                  accessibilityLabel={field.label}
+                  style={[s.input, field.type === "textarea" && { minHeight: 72, textAlignVertical: "top" }]}
+                />
+              </>
+            )}
+            {hasRemoteChange ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+                  Updated elsewhere: {formatRemoteFieldValue(remoteValue)}
+                </Text>
+                <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue(field.name)}>
+                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        );
+      })}
       <Feedback text={error} error />
       <Button tone="primary" label={block.submitLabel ?? "Submit"} disabled={ctx.busy} onPress={submit} />
     </View>
   );
 }
 
-function NativeBlock({ block, ctx }: { block: AutomationUiBlock; ctx: NativeBlockCtx }) {
+function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: NativeBlockCtx; blockIndex: number }) {
   const s = useUi();
   const { colors: c } = useTheme();
   switch (block.type) {
@@ -493,9 +553,9 @@ function NativeBlock({ block, ctx }: { block: AutomationUiBlock; ctx: NativeBloc
             const isNeg = typeof item.value === "number" && item.value < 0;
             const ink = tone === "green" ? c.green : tone === "gold" ? c.gold : tone === "red" ? c.red : tone === "accent" ? c.accent : isNeg ? c.gold : c.text;
             return (
-              <View key={`${item.label}-${i}`} style={[s.panel, { padding: 12, gap: 2, flexGrow: 1, minWidth: "44%" }]}>
+              <View key={`${item.label}-${i}`} style={[s.panel, { padding: 11, gap: 2, flexGrow: 1, flexBasis: "45%", minWidth: 120 }]}>
                 <Text style={s.muted} numberOfLines={1}>{item.label}</Text>
-                <Text style={{ fontSize: 22, fontWeight: "700", color: ink }} numberOfLines={1}>
+                <Text style={{ fontSize: 21, fontWeight: "700", color: ink }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
                   {typeof item.value === "number" ? item.value.toLocaleString() : item.value}
                 </Text>
                 {item.delta ? <Text style={[s.muted, { fontSize: 12 }]} numberOfLines={1}>{item.delta}</Text> : null}
@@ -506,7 +566,7 @@ function NativeBlock({ block, ctx }: { block: AutomationUiBlock; ctx: NativeBloc
       );
     case "table": return <NativeTableBlock block={block} ctx={ctx} />;
     case "chart": return <NativeChartBlock block={block} />;
-    case "form": return <NativeFormBlock block={block} ctx={ctx} />;
+    case "form": return <NativeFormBlock block={block} ctx={ctx} blockIndex={blockIndex} />;
     case "detail":
       return (
         <View style={[s.panel, { padding: 12, gap: 8 }]}>
@@ -539,28 +599,53 @@ interface MobilePendingConfirm {
 export function UiPart({
   ui,
   onOpenLink,
-  onSendMessage,
+  onDraftMessage,
   onRunAction,
   onKeepAsApp,
   onOpenApp,
   hideKeepAsApp,
   WebViewComponent,
+  bootTimeoutMs = 5_000,
 }: MobileUiPartProps) {
+  const router = useRouter();
   const s = useUi();
   const { scheme, colors: c } = useTheme();
   const { pod } = useHelm();
 
   const [brokenReason, setBrokenReason] = useState<string>();
   const [showText, setShowText] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; error?: boolean }>();
   const [keptAppId, setKeptAppId] = useState<string>();
+  const [status, setStatus] = useState<{ text: string; error?: boolean }>();
   const [pendingConfirm, setPendingConfirm] = useState<MobilePendingConfirm>();
+  const [pendingLink, setPendingLink] = useState<PendingLinkRequest | null>(null);
   const [webHeight, setWebHeight] = useState(() =>
     Math.max(CHAT_UI_MIN_HEIGHT, Math.min(CHAT_UI_MAX_HEIGHT, ui.payload.height ?? 240)),
   );
   const nonce = useMemo(() => newNonce(), [ui.id, ui.payload.html]);
   const bootedRef = useRef(false);
+  const linkGateRef = useRef<ViewLinkGate>(createViewLinkGate());
+  const draftGateRef = useRef<ViewDraftGate>(createViewDraftGate());
+
+  useEffect(() => {
+    setPendingLink(null);
+    linkGateRef.current = createViewLinkGate();
+    draftGateRef.current = createViewDraftGate();
+  }, [nonce]);
+
+  const confirmPendingLink = useCallback(() => {
+    const href = linkGateRef.current.confirm();
+    setPendingLink(null);
+    if (!href) return;
+    if (onOpenLink) onOpenLink(href);
+    else void Linking.openURL(href).catch(() => undefined);
+  }, [onOpenLink]);
+
+  const cancelPendingLink = useCallback(() => {
+    linkGateRef.current.cancel();
+    setPendingLink(null);
+  }, []);
 
   const blockedDomains = useMemo(
     () => (ui.kind === "mcp_app" ? mcpAppBlockedDomains(ui.payload.csp) : []),
@@ -621,15 +706,27 @@ export function UiPart({
       const res = onKeepAsApp
         ? await onKeepAsApp(ui)
         : await pod.callSystem("apps.keep", { chatUiId: ui.id, name: ui.title });
+      const savedName = res.summary?.name ?? res.doc?.name ?? ui.title;
       const savedId = res.summary?.id ?? res.doc?.id;
       if (savedId) setKeptAppId(savedId);
-      else setStatus({ text: `Kept as “${res.summary?.name ?? res.doc?.name ?? ui.title}”.` });
+      setStatus({ text: `Kept as “${savedName}”.` });
     } catch (err) {
       setStatus({ text: errorText(err), error: true });
     } finally {
       setBusy(false);
     }
   }, [onKeepAsApp, pod, ui]);
+
+  const requestLink = useCallback((rawUrl: string) => {
+    const outcome = linkGateRef.current.request(rawUrl);
+    if (outcome.kind === "prompt") setPendingLink(outcome.link);
+  }, []);
+
+  const requestDraft = useCallback((rawText: string) => {
+    if (!onDraftMessage) return;
+    const outcome = draftGateRef.current.request(rawText);
+    if (outcome.kind === "draft") onDraftMessage(outcome.text);
+  }, [onDraftMessage]);
 
   const handleSandboxMessage = useCallback((raw: string) => {
     let data: unknown;
@@ -643,6 +740,10 @@ export function UiPart({
       if (msg.type === "callAction" && typeof msg.action === "string") {
         const payload = msg.payload && typeof msg.payload === "object" && !Array.isArray(msg.payload) ? msg.payload as Payload : {};
         void triggerAction(msg.action, payload);
+      } else if (msg.type === "openLink" && typeof msg.url === "string") {
+        requestLink(msg.url);
+      } else if (msg.type === "sendMessage" && typeof msg.text === "string") {
+        requestDraft(msg.text);
       }
       return;
     }
@@ -654,19 +755,15 @@ export function UiPart({
         const args = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments as Payload : {};
         void triggerAction(params.name, args);
       } else if (msg.method === "ui/open-link" && typeof params.url === "string") {
-        const href = validWebUrl(params.url);
-        if (href) {
-          if (onOpenLink) onOpenLink(href);
-          else void Linking.openURL(href).catch(() => undefined);
-        }
+        requestLink(params.url);
       } else if (msg.method === "ui/message" && params.role === "user") {
         const content = params.content as { type?: string; text?: string } | undefined;
-        if (content?.type === "text" && typeof content.text === "string" && content.text.trim()) {
-          void onSendMessage?.(content.text.trim());
+        if (content?.type === "text" && typeof content.text === "string") {
+          requestDraft(content.text);
         }
       }
     }
-  }, [nonce, onSendMessage, triggerAction]);
+  }, [nonce, requestDraft, requestLink, triggerAction]);
 
   const sandboxDoc = useMemo(() => {
     if ((ui.kind !== "html" && ui.kind !== "mcp_app") || !ui.payload.html?.trim()) return undefined;
@@ -685,20 +782,31 @@ export function UiPart({
 
   const NativeWebView = resolveNativeWebView(WebViewComponent);
 
-  // Boot watchdog for native WebView
+  // Boot watchdog for native WebView (5 s default from mount)
   useEffect(() => {
-    if (!NativeWebView || typeof sandboxDoc !== "string" || showText || brokenReason) return;
+    if (!NativeWebView || typeof sandboxDoc !== "string" || showText || brokenReason || bootTimeoutMs <= 0) return;
     bootedRef.current = false;
     const timer = setTimeout(() => {
-      if (!bootedRef.current) setBrokenReason("The view stopped responding.");
-    }, 3_500);
+      if (!bootedRef.current) setBrokenReason("The view stopped responding while loading.");
+    }, bootTimeoutMs);
     return () => clearTimeout(timer);
-  }, [NativeWebView, sandboxDoc, showText, brokenReason]);
+  }, [NativeWebView, sandboxDoc, showText, brokenReason, bootTimeoutMs, retrySeq]);
+
+  const showAgain = useCallback(() => {
+    setBrokenReason(undefined);
+    setShowText(false);
+    setRetrySeq((n) => n + 1);
+  }, []);
 
   const renderFallback = (reason?: string) => (
     <View style={{ gap: 8 }}>
       {reason !== undefined ? (
-        <Banner tone="gold" title="Something in this view broke" body={reason || undefined} />
+        <Banner
+          tone="gold"
+          title="Something in this view broke"
+          body={reason || undefined}
+          action={<Button size="sm" label="Show again" onPress={showAgain} />}
+        />
       ) : null}
       <MarkdownText text={ui.fallback} onOpenLink={onOpenLink} />
     </View>
@@ -711,10 +819,14 @@ export function UiPart({
 
     if (ui.kind === "blocks") {
       if (!ui.payload.blocks?.length) return renderFallback("This view has no blocks.");
-      const ctx: NativeBlockCtx = { busy, onAction: (action, payload) => { void triggerAction(action, payload); } };
+      const ctx: NativeBlockCtx = {
+        busy,
+        draftKeyPrefix: `chat.ui.${ui.id}`,
+        onAction: (action, payload) => { void triggerAction(action, payload); },
+      };
       return (
         <View style={{ gap: 10 }}>
-          {ui.payload.blocks.map((block, i) => <NativeBlock key={`${block.type}-${i}`} block={block} ctx={ctx} />)}
+          {ui.payload.blocks.map((block, i) => <NativeBlock key={`${block.type}-${i}`} block={block} ctx={ctx} blockIndex={i} />)}
         </View>
       );
     }
@@ -725,27 +837,66 @@ export function UiPart({
 
       if (NativeWebView) {
         return (
-          <NativeWebView
-            source={{ html: sandboxDoc, baseUrl: "about:blank" }}
-            originWhitelist={["about:blank"]}
-            javaScriptEnabled
-            domStorageEnabled={false}
-            sharedCookiesEnabled={false}
-            thirdPartyCookiesEnabled={false}
-            incognito
-            allowFileAccess={false}
-            allowFileAccessFromFileURLs={false}
-            allowUniversalAccessFromFileURLs={false}
-            setSupportMultipleWindows={false}
-            javaScriptCanOpenWindowsAutomatically={false}
-            mixedContentMode="never"
-            style={{ height: webHeight, width: "100%", backgroundColor: "transparent" }}
-            onShouldStartLoadWithRequest={(req) => isAllowedMobileSandboxUrl(req.url)}
-            onMessage={(ev) => handleSandboxMessage(ev.nativeEvent.data)}
-            onError={() => setBrokenReason("The view could not be loaded.")}
-            onRenderProcessGone={() => setBrokenReason("The view stopped responding.")}
-            onContentProcessDidTerminate={() => setBrokenReason("The view stopped responding.")}
-          />
+          <View
+            style={{ gap: 8 }}
+            onTouchStart={() => {
+              linkGateRef.current.noteUserClick();
+              draftGateRef.current.noteUserClick();
+            }}
+          >
+            <NativeWebView
+              key={retrySeq}
+              source={{ html: sandboxDoc, baseUrl: "about:blank" }}
+              originWhitelist={["about:blank"]}
+              javaScriptEnabled
+              domStorageEnabled={false}
+              sharedCookiesEnabled={false}
+              thirdPartyCookiesEnabled={false}
+              incognito
+              allowFileAccess={false}
+              allowFileAccessFromFileURLs={false}
+              allowUniversalAccessFromFileURLs={false}
+              setSupportMultipleWindows={false}
+              javaScriptCanOpenWindowsAutomatically={false}
+              injectedJavaScriptBeforeContentLoaded={MOBILE_SANDBOX_BEFORE_CONTENT_JS}
+              injectedJavaScriptForMainFrameOnly={false}
+              injectedJavaScriptBeforeContentLoadedForMainFrameOnly={false}
+              mixedContentMode="never"
+              style={{ height: webHeight, width: "100%", backgroundColor: "transparent" }}
+              onShouldStartLoadWithRequest={(req) => isAllowedMobileSandboxUrl(req.url)}
+              onMessage={(ev) => handleSandboxMessage(ev.nativeEvent.data)}
+              onError={() => setBrokenReason("The view could not be loaded.")}
+              onRenderProcessGone={() => setBrokenReason("The view stopped responding.")}
+              onContentProcessDidTerminate={() => setBrokenReason("The view stopped responding.")}
+            />
+            {pendingLink ? (
+              <View
+                accessibilityRole="summary"
+                accessibilityLabel="Open this address?"
+                style={{
+                  borderTopWidth: 1,
+                  borderTopColor: c.line,
+                  backgroundColor: c.panelAlt,
+                  borderRadius: 10,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", gap: 6 }}>
+                  <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>Open this address?</Text>
+                  <Text selectable style={{ color: c.muted, fontSize: 12, fontWeight: "600" }}>{pendingLink.host}</Text>
+                </View>
+                <Text selectable style={{ color: c.muted, fontSize: 11, fontFamily: monoFont, lineHeight: 16 }}>
+                  {pendingLink.href}
+                </Text>
+                <View style={[s.actions, { justifyContent: "flex-end" }]}>
+                  <Button label="Cancel" onPress={cancelPendingLink} />
+                  <Button tone="primary" label="Open" onPress={confirmPendingLink} />
+                </View>
+              </View>
+            ) : null}
+          </View>
         );
       }
 
@@ -766,28 +917,28 @@ export function UiPart({
 
   return (
     <View style={[s.panel, { padding: 12, gap: 10 }]}>
-      <View style={s.spread}>
-        <View style={{ flex: 1, gap: 2 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 140, gap: 2 }}>
           <Text style={[s.label, { fontSize: 15 }]} numberOfLines={2}>{ui.title}</Text>
           {ui.kind === "mcp_app" && ui.payload.mcpServer ? (
             <Text style={[s.muted, { fontSize: 11 }]}>From {ui.payload.mcpServer}</Text>
           ) : null}
         </View>
-        <View style={s.actions}>
-          <Button size="sm" tone="ghost" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
+        <View style={[s.actions, { flexShrink: 0 }]}>
+          <Button size="sm" tone="normal" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
           {!hideKeepAsApp ? (
             keptAppId ? (
               <Button
                 size="sm"
-                tone="primary"
+                tone="accent"
                 label="Open app"
                 onPress={() => {
                   if (onOpenApp) onOpenApp(keptAppId);
-                  else void Linking.openURL(`helm://app/${keptAppId}`).catch(() => undefined);
+                  else router.push(`/app/${keptAppId}` as Href);
                 }}
               />
             ) : (
-              <Button size="sm" tone="ghost" label={busy ? "Keeping…" : "Keep as app"} disabled={busy} onPress={() => void keepAsApp()} />
+              <Button size="sm" tone="normal" label={busy ? "Keeping…" : "Keep as app"} disabled={busy} onPress={() => void keepAsApp()} />
             )
           ) : null}
         </View>
@@ -818,27 +969,31 @@ export function UiPart({
       >
         {pendingConfirm ? (
           <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 10 }}>
+            <Text style={s.body}>
+              Run <Text style={{ fontWeight: "700" }}>{humanizeValue(pendingConfirm.summary.action)}</Text>
+              {pendingConfirm.summary.server !== "helm" ? ` via ${humanizeValue(pendingConfirm.summary.server)}` : ""}?
+            </Text>
             <Text style={s.muted}>Helm asks before taking any action that can make changes.</Text>
-            <View style={[s.panel, { padding: 10, gap: 6 }]}>
-              <Text style={s.label}>Action: {pendingConfirm.summary.action}</Text>
-              <Text style={{ fontFamily: monoFont, fontSize: 12, color: c.text }}>
-                Will call: {pendingConfirm.summary.server === "helm"
-                  ? pendingConfirm.summary.tool
-                  : `${pendingConfirm.summary.server} / ${pendingConfirm.summary.tool}`}
-              </Text>
-            </View>
             <View style={[s.panel, { padding: 10, gap: 4 }]}>
               <Text style={s.muted}>Values to send</Text>
               {Object.keys(pendingConfirm.summary.arguments).length ? (
                 Object.entries(pendingConfirm.summary.arguments).map(([k, v]) => (
-                  <Text key={k} style={{ fontFamily: monoFont, fontSize: 12, color: c.text }}>
-                    {k}: {typeof v === "string" ? v : JSON.stringify(v)}
-                  </Text>
+                  <View key={k} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                    <Text style={[s.muted, { width: "34%", maxWidth: 108, flexShrink: 0 }]} numberOfLines={2}>{humanizeValue(k)}</Text>
+                    <Text style={[s.body, { flex: 1, minWidth: 0, fontSize: 13 }]} selectable>
+                      {typeof v === "string" ? v : JSON.stringify(v)}
+                    </Text>
+                  </View>
                 ))
               ) : (
                 <Text style={s.muted}>No values</Text>
               )}
             </View>
+            <Text style={[s.muted, { fontSize: 11, fontFamily: monoFont }]}>
+              {pendingConfirm.summary.server === "helm"
+                ? pendingConfirm.summary.tool
+                : `${pendingConfirm.summary.server} / ${pendingConfirm.summary.tool}`}
+            </Text>
           </ScrollView>
         ) : null}
       </ModalSheet>

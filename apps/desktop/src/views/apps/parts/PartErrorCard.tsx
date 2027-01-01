@@ -14,7 +14,13 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import type { AppConnectionMatch, AppSourceErrorKind, ComponentId } from "@helm/protocol";
+import {
+  looksTechnicalError,
+  toPlainError,
+  type AppConnectionMatch,
+  type AppSourceErrorKind,
+  type ComponentId,
+} from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
 import { cleanPlainError, formatClockTime } from "./format";
 import type { AppPageContext, InlineActionError, SourceView } from "./types";
@@ -257,13 +263,38 @@ export function PartErrorCard({
   const [flagState, setFlagState] = useState<false | "sent" | "waiting" | "no_hub">(false);
   const [flagging, setFlagging] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
 
   const err = source.error;
   if (!err) return null;
 
+  const connMatch = connectionSlot
+    ? ctx.pageResult?.connections?.find((c) => c.slot === connectionSlot)
+    : undefined;
+  const waitingConsent = connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous";
+  if (waitingConsent) {
+    return (
+      <div
+        data-part-waiting-consent={connectionSlot}
+        data-part-id={componentId}
+        aria-label={title ? `${title} — waiting for access` : "Waiting for access"}
+        className="min-h-[76px] rounded-xl border border-line bg-surface/40"
+      />
+    );
+  }
+
   const connName = connectionSlot ? (ctx.doc.connections?.[connectionSlot]?.name ?? connectionSlot) : undefined;
   const meta = errorCopy(err.kind, connName);
-  const detail = cleanPlainError(err.message, fallbackMessage ?? "Something went wrong. Try again.");
+  const plain = toPlainError(err.message, {
+    ...(connName ? { subject: connName } : {}),
+    kind: err.kind,
+    ...(err.details ? { details: err.details } : {}),
+    ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
+    fallback: fallbackMessage ?? "Something went wrong. Try again.",
+  });
+  const detail = plain.message;
+  const technicalDetails = plain.details;
+  const visibleSchemaDiff = err.schemaDiff && !looksTechnicalError(err.schemaDiff) ? cleanPlainError(err.schemaDiff) : undefined;
   const showTellOwner = err.canTellOwner || ctx.isCompanyApp;
   const showFixWithHelm = (err.canFixWithHelm || err.kind === "changed" || err.kind === "broken") && Boolean(ctx.onAskHelmToFix);
 
@@ -317,10 +348,18 @@ export function PartErrorCard({
             {meta.title}
           </p>
           <p className="mt-0.5 text-xs leading-relaxed text-fg-2">{detail}</p>
-          {err.schemaDiff && (
+          {visibleSchemaDiff && visibleSchemaDiff !== detail && (
             <p className="mt-1.5 rounded-md bg-surface/80 px-2.5 py-1.5 text-xs text-fg-2 shadow-[inset_0_0_0_1px_var(--c-line)]">
-              {cleanPlainError(err.schemaDiff)}
+              {visibleSchemaDiff}
             </p>
+          )}
+          {showDetails && technicalDetails && (
+            <pre
+              data-error-details
+              className="mt-1.5 overflow-x-auto whitespace-pre-wrap break-words rounded-md bg-surface/85 px-2.5 py-1.5 font-mono text-[11px] text-fg-3 shadow-[inset_0_0_0_1px_var(--c-line)]"
+            >
+              {technicalDetails}
+            </pre>
           )}
         </div>
       </div>
@@ -360,7 +399,7 @@ export function PartErrorCard({
             }
           >
             <Sparkles size={12} aria-hidden />
-            {err.kind === "changed" ? "Fix with Helm" : "Ask Helm to fix it"}
+            Ask Helm to fix it
           </button>
         )}
         {showTellOwner && (
@@ -388,6 +427,16 @@ export function PartErrorCard({
                   : "Tell the owner"}
           </button>
         )}
+        {technicalDetails && (
+          <button
+            type="button"
+            className="btn btn-ghost h-7 px-2 text-xs text-fg-3"
+            aria-expanded={showDetails}
+            onClick={() => setShowDetails((v) => !v)}
+          >
+            {showDetails ? "Hide details" : "Details"}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -412,95 +461,130 @@ export function StaleDataStrip({
 }) {
   const [flagState, setFlagState] = useState<false | "sent" | "waiting" | "no_hub">(false);
   const [retrying, setRetrying] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
   const err = source.error;
   if (!err) return null;
 
+  const connMatch = connectionSlot
+    ? ctx.pageResult?.connections?.find((c) => c.slot === connectionSlot)
+    : undefined;
+  if (connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous") return null;
+
+  const connName = connectionSlot ? (ctx.doc.connections?.[connectionSlot]?.name ?? connectionSlot) : undefined;
   const from = source.fetchedAt ? formatClockTime(source.fetchedAt, ctx.now) : undefined;
-  const label = err.kind === "changed" ? "Needs update" : cleanPlainError(err.message, "Couldn’t refresh");
+  const plain = toPlainError(err.message, {
+    ...(connName ? { subject: connName } : {}),
+    kind: err.kind,
+    ...(err.details ? { details: err.details } : {}),
+    ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
+    fallback: err.kind === "changed" ? "Needs update" : "Couldn’t refresh",
+  });
+  const label = plain.message;
+  const technicalDetails = plain.details;
 
   return (
     <div
       role="status"
       data-stale-strip={componentId}
-      className="flex flex-wrap items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--c-warn)_28%,transparent)] bg-warn-soft/55 px-3 py-1.5 text-xs text-fg"
+      className="flex flex-col gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--c-warn)_28%,transparent)] bg-warn-soft/55 px-3 py-1.5 text-xs text-fg"
     >
-      <AlertCircle size={13} className="shrink-0 text-warn" aria-hidden />
-      <span className="min-w-0 flex-1 text-fg-2">
-        <strong className="font-medium text-fg">{from ? `Saved from ${from}` : "Saved view"}</strong>
-        {" · "}
-        {label}
-      </span>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {err.kind === "not_signed_in" && ctx.onOpenConnections && (
-          <button
-            type="button"
-            className="btn h-6 px-2 text-2xs"
-            onClick={() => ctx.onOpenConnections?.(connectionSlot)}
-          >
-            Sign in
-          </button>
-        )}
-        {err.canRetry && (
-          <button
-            type="button"
-            className="btn h-6 px-2 text-2xs"
-            disabled={retrying}
-            onClick={async () => {
-              setRetrying(true);
-              try {
-                await ctx.refresh(true);
-              } finally {
-                setRetrying(false);
+      <div className="flex flex-wrap items-center gap-2">
+        <AlertCircle size={13} className="shrink-0 text-warn" aria-hidden />
+        <span className="min-w-0 flex-1 text-fg-2">
+          <strong className="font-medium text-fg">{from ? `Saved from ${from}` : "Saved view"}</strong>
+          {" · "}
+          {label}
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {err.kind === "not_signed_in" && ctx.onOpenConnections && (
+            <button
+              type="button"
+              className="btn h-6 px-2 text-2xs"
+              onClick={() => ctx.onOpenConnections?.(connectionSlot)}
+            >
+              Sign in
+            </button>
+          )}
+          {err.canRetry && (
+            <button
+              type="button"
+              className="btn h-6 px-2 text-2xs"
+              disabled={retrying}
+              onClick={async () => {
+                setRetrying(true);
+                try {
+                  await ctx.refresh(true);
+                } finally {
+                  setRetrying(false);
+                }
+              }}
+            >
+              {retrying ? <Spinner size={10} /> : <RefreshCw size={10} aria-hidden />}
+              Try again
+            </button>
+          )}
+          {(err.kind === "changed" || err.canFixWithHelm) && ctx.onAskHelmToFix && (
+            <button
+              type="button"
+              className="btn h-6 px-2 text-2xs"
+              onClick={() =>
+                ctx.onAskHelmToFix?.({
+                  componentId,
+                  queryId: source.queryId,
+                  message: label,
+                  ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
+                })
               }
-            }}
-          >
-            {retrying ? <Spinner size={10} /> : <RefreshCw size={10} aria-hidden />}
-            Try again
-          </button>
-        )}
-        {(err.kind === "changed" || err.canFixWithHelm) && ctx.onAskHelmToFix && (
-          <button
-            type="button"
-            className="btn h-6 px-2 text-2xs"
-            onClick={() =>
-              ctx.onAskHelmToFix?.({
-                componentId,
-                queryId: source.queryId,
-                message: label,
-                ...(err.schemaDiff ? { schemaDiff: err.schemaDiff } : {}),
-              })
-            }
-          >
-            <Sparkles size={10} aria-hidden />
-            Fix with Helm
-          </button>
-        )}
-        {(err.canTellOwner || ctx.isCompanyApp) && (
-          <button
-            type="button"
-            className="btn btn-ghost h-6 px-2 text-2xs"
-            disabled={Boolean(flagState)}
-            onClick={async () => {
-              const res = await ctx.onFlagIssue({
-                title: `${title ?? "App part"}: refresh failed`,
-                detail: label,
-                sourceId: source.queryId,
-                componentId,
-              });
-              if (res === true) setFlagState("sent");
-              else if (res) setFlagState(res);
-            }}
-          >
-            {flagState === "sent"
-              ? "Sent to owner"
-              : flagState === "waiting"
-                ? "Waiting for Hub"
-                : flagState === "no_hub"
-                  ? "Saved locally"
-                  : "Tell the owner"}
-          </button>
-        )}
+            >
+              <Sparkles size={10} aria-hidden />
+              Ask Helm to fix it
+            </button>
+          )}
+          {(err.canTellOwner || ctx.isCompanyApp) && (
+            <button
+              type="button"
+              className="btn btn-ghost h-6 px-2 text-2xs"
+              disabled={Boolean(flagState)}
+              onClick={async () => {
+                const res = await ctx.onFlagIssue({
+                  title: `${title ?? "App part"}: refresh failed`,
+                  detail: label,
+                  sourceId: source.queryId,
+                  componentId,
+                });
+                if (res === true) setFlagState("sent");
+                else if (res) setFlagState(res);
+              }}
+            >
+              {flagState === "sent"
+                ? "Sent to owner"
+                : flagState === "waiting"
+                  ? "Waiting for Hub"
+                  : flagState === "no_hub"
+                    ? "Saved locally"
+                    : "Tell the owner"}
+            </button>
+          )}
+          {technicalDetails && (
+            <button
+              type="button"
+              className="btn btn-ghost h-6 px-2 text-2xs text-fg-3"
+              aria-expanded={showDetails}
+              onClick={() => setShowDetails((v) => !v)}
+            >
+              {showDetails ? "Hide details" : "Details"}
+            </button>
+          )}
+        </div>
       </div>
+      {showDetails && technicalDetails && (
+        <pre
+          data-error-details
+          className="overflow-x-auto whitespace-pre-wrap break-words rounded-md bg-surface/85 px-2 py-1 font-mono text-[11px] text-fg-3 shadow-[inset_0_0_0_1px_var(--c-line)]"
+        >
+          {technicalDetails}
+        </pre>
+      )}
     </div>
   );
 }
@@ -519,106 +603,130 @@ export function InlineActionErrorBar({
   onDismiss: () => void;
 }) {
   const [flagState, setFlagState] = useState<false | "sent" | "waiting" | "no_hub">(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const plain = toPlainError(error.message, {
+    fallback: error.uncertain ? "Check the page before trying again." : "Something went wrong. Try again.",
+  });
 
   return (
     <div
       role="alert"
       data-action-error={error.anchor}
       className={cx(
-        "flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-xs animate-rise-in",
+        "flex flex-col gap-1.5 rounded-lg border px-3 py-2 text-xs animate-rise-in",
         error.uncertain
           ? "border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)] bg-warn-soft/70 text-fg"
           : "border-[color-mix(in_srgb,var(--c-bad)_30%,transparent)] bg-bad-soft/75 text-fg",
       )}
     >
-      <TriangleAlert
-        size={14}
-        className={cx("shrink-0", error.uncertain ? "text-warn" : "text-bad")}
-        aria-hidden
-      />
-      <span className="min-w-0 flex-1 leading-relaxed text-fg">
-        {error.uncertain ? (
-          <>
-            <strong className="font-medium">We don’t know whether it worked.</strong>{" "}
-            <span className="text-fg-2">{cleanPlainError(error.message, "Check the page before trying again.")}</span>
-          </>
-        ) : (
-          cleanPlainError(error.message)
-        )}
-      </span>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {error.uncertain ? (
-          <button
-            type="button"
-            className="btn h-6 px-2 text-2xs"
-            onClick={() => {
-              onDismiss();
-              void ctx.refresh(true);
-            }}
-          >
-            <RefreshCw size={10} aria-hidden />
-            Refresh to check
-          </button>
-        ) : (
-          error.retry && (
+      <div className="flex flex-wrap items-center gap-2">
+        <TriangleAlert
+          size={14}
+          className={cx("shrink-0", error.uncertain ? "text-warn" : "text-bad")}
+          aria-hidden
+        />
+        <span className="min-w-0 flex-1 leading-relaxed text-fg">
+          {error.uncertain ? (
+            <>
+              <strong className="font-medium">We don’t know whether it worked.</strong>{" "}
+              <span className="text-fg-2">{plain.message}</span>
+            </>
+          ) : (
+            plain.message
+          )}
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {error.uncertain ? (
             <button
               type="button"
               className="btn h-6 px-2 text-2xs"
               onClick={() => {
                 onDismiss();
-                error.retry?.();
+                void ctx.refresh(true);
               }}
             >
               <RefreshCw size={10} aria-hidden />
-              Try again
+              Refresh to check
             </button>
-          )
-        )}
-        {ctx.onAskHelmToFix && (
-          <button
-            type="button"
-            className="btn h-6 px-2 text-2xs"
-            onClick={() =>
-              ctx.onAskHelmToFix?.({
-                ...(error.componentId ? { componentId: error.componentId } : {}),
-                ...(error.sourceId ? { queryId: error.sourceId } : {}),
-                message: error.message,
-              })
-            }
-          >
-            <Sparkles size={10} aria-hidden />
-            Ask Helm to fix it
+          ) : (
+            error.retry && (
+              <button
+                type="button"
+                className="btn h-6 px-2 text-2xs"
+                onClick={() => {
+                  onDismiss();
+                  error.retry?.();
+                }}
+              >
+                <RefreshCw size={10} aria-hidden />
+                Try again
+              </button>
+            )
+          )}
+          {ctx.onAskHelmToFix && (
+            <button
+              type="button"
+              className="btn h-6 px-2 text-2xs"
+              onClick={() =>
+                ctx.onAskHelmToFix?.({
+                  ...(error.componentId ? { componentId: error.componentId } : {}),
+                  ...(error.sourceId ? { queryId: error.sourceId } : {}),
+                  message: plain.message,
+                })
+              }
+            >
+              <Sparkles size={10} aria-hidden />
+              Ask Helm to fix it
+            </button>
+          )}
+          {ctx.isCompanyApp && (
+            <button
+              type="button"
+              className="btn btn-ghost h-6 px-2 text-2xs"
+              disabled={Boolean(flagState)}
+              onClick={async () => {
+                const res = await ctx.onFlagIssue({
+                  title: "Action failed",
+                  detail: plain.message,
+                  ...(error.componentId ? { componentId: error.componentId } : {}),
+                  ...(error.sourceId ? { sourceId: error.sourceId } : {}),
+                });
+                if (res === true) setFlagState("sent");
+                else if (res) setFlagState(res);
+              }}
+            >
+              {flagState === "sent"
+                ? "Sent to owner"
+                : flagState === "waiting"
+                  ? "Waiting for Hub"
+                  : flagState === "no_hub"
+                    ? "Saved locally"
+                    : "Tell the owner"}
+            </button>
+          )}
+          {plain.details && (
+            <button
+              type="button"
+              className="btn btn-ghost h-6 px-2 text-2xs text-fg-3"
+              aria-expanded={showDetails}
+              onClick={() => setShowDetails((v) => !v)}
+            >
+              {showDetails ? "Hide details" : "Details"}
+            </button>
+          )}
+          <button type="button" className="icon-btn size-5" aria-label="Dismiss error" onClick={onDismiss}>
+            <X size={12} />
           </button>
-        )}
-        {ctx.isCompanyApp && (
-          <button
-            type="button"
-            className="btn btn-ghost h-6 px-2 text-2xs"
-            disabled={Boolean(flagState)}
-            onClick={async () => {
-              const res = await ctx.onFlagIssue({
-                title: "Action failed",
-                detail: error.message,
-                ...(error.componentId ? { componentId: error.componentId } : {}),
-                ...(error.sourceId ? { sourceId: error.sourceId } : {}),
-              });
-              if (res === true) setFlagState("sent");
-              else if (res) setFlagState(res);
-            }}
-          >
-            {flagState === "sent"
-              ? "Sent to owner"
-              : flagState === "waiting"
-                ? "Waiting for Hub"
-                : flagState === "no_hub"
-                  ? "Saved locally"
-                  : "Tell the owner"}
-          </button>
-        )}
-        <button type="button" className="icon-btn size-5" aria-label="Dismiss error" onClick={onDismiss}>
-          <X size={12} />
-        </button>
+        </div>
       </div>
+      {showDetails && plain.details && (
+        <pre
+          data-error-details
+          className="overflow-x-auto whitespace-pre-wrap break-words rounded-md bg-surface/85 px-2 py-1 font-mono text-[11px] text-fg-3 shadow-[inset_0_0_0_1px_var(--c-line)]"
+        >
+          {plain.details}
+        </pre>
+      )}
     </div>
   );
 }

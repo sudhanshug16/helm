@@ -104,15 +104,40 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 16px 64px; }
 header.top { position: sticky; top: 0; z-index: 5; backdrop-filter: blur(10px); background: var(--header-bg); border-bottom: 1px solid var(--line); }
 header.top .wrap { display: flex; align-items: center; gap: 16px; padding-top: 12px; padding-bottom: 12px; flex-wrap: wrap; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.01em; }
-.brand-mark { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, #dfe3ea, #6d7584); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 0 1px var(--line-strong); }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.01em; background: none; border: 0; padding: 0; color: inherit; cursor: pointer; }
+.brand-mark { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, #dfe3ea, #6d7584); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 0 1px var(--line-strong); flex-shrink: 0; }
+.brand-pic { width: 26px; height: 26px; border-radius: 8px; object-fit: cover; border: 1px solid var(--line-strong); flex-shrink: 0; }
+.brand-emoji { width: 26px; height: 26px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--panel-2); border: 1px solid var(--line-strong); font-size: 15px; flex-shrink: 0; }
 .brand small { color: var(--text-3); font-weight: 500; }
 .spacer { flex: 1; }
 .who { color: var(--text-2); font-size: 13px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-nav.tabs { display: flex; gap: 4px; overflow-x: auto; padding: 14px 0 6px; scrollbar-width: none; }
-nav.tabs button { background: none; border: 1px solid transparent; color: var(--text-2); padding: 7px 12px; border-radius: 999px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
-nav.tabs button:hover { color: var(--text); }
-nav.tabs button.on { color: var(--text); background: var(--panel-2); border-color: var(--line-strong); font-weight: 500; }
+nav.tabs { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; padding: 14px 0 8px; position: relative; }
+nav.tabs > button, nav.tabs .more-btn { background: none; border: 1px solid transparent; color: var(--text-2); padding: 7px 12px; border-radius: 999px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+nav.tabs > button:hover, nav.tabs .more-btn:hover { color: var(--text); }
+nav.tabs > button.on, nav.tabs .more-btn.on { color: var(--text); background: var(--panel-2); border-color: var(--line-strong); font-weight: 500; }
+.more-wrap { position: relative; display: inline-flex; }
+.more-menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 210px; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 12px; padding: 6px; box-shadow: 0 12px 32px rgba(0,0,0,0.34); z-index: 25; display: grid; gap: 2px; }
+.more-menu button { text-align: left; width: 100%; background: none; border: 0; border-radius: 8px; padding: 8px 10px; color: var(--text-2); cursor: pointer; font-size: 13px; display: flex; align-items: center; justify-content: space-between; }
+.more-menu button:hover { background: var(--panel-2); color: var(--text); }
+.more-menu button.on { background: var(--accent-soft); color: var(--text); font-weight: 600; }
+.guide-head { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 14px; }
+.guide-head h2 { margin: 0 0 3px; font-size: 19px; font-weight: 600; }
+.guide-head p { margin: 0; color: var(--text-2); font-size: 13.5px; }
+.guide-list { display: grid; gap: 10px; }
+.guide-step { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 10px; }
+.guide-step.open { border-color: var(--line-strong); }
+.guide-step.done { opacity: 0.85; border-color: rgba(111,211,165,0.35); }
+.guide-step-top { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.guide-num { width: 24px; height: 24px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--text-2); flex-shrink: 0; }
+.guide-step.done .guide-num { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.guide-step-title { font-weight: 600; font-size: 14px; color: var(--text); }
+.guide-step-desc { font-size: 13px; color: var(--text-2); margin-left: 34px; }
+.co-editor { margin-left: 34px; display: grid; gap: 8px; padding: 10px 12px; background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; }
+.need-grid { display: grid; gap: 12px; }
+.need-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.need-row:last-child { border-bottom: 0; }
+.usage-line { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
+.usage-line strong { color: var(--text); }
 .btn { display: inline-flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--text); padding: 7px 12px; border-radius: 9px; cursor: pointer; font-size: 13px; }
 .btn:hover { border-color: var(--accent); background: var(--btn-hover); }
 .btn.primary { background: var(--btn-primary-bg); color: var(--btn-primary-fg); border-color: var(--btn-primary-bg); font-weight: 600; }
@@ -122,6 +147,7 @@ nav.tabs button.on { color: var(--text); background: var(--panel-2); border-colo
 .btn.danger { color: var(--danger); }
 .btn:disabled { opacity: 0.5; cursor: default; }
 input.field, select.field, textarea.field { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 9px; padding: 7px 10px; outline: none; min-width: 0; }
+select.field { padding-right: 26px; }
 input.field:focus, select.field:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .grid { display: grid; gap: 14px; }
 .kpis { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin: 8px 0 18px; }
@@ -178,7 +204,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .login p { color: var(--text-2); margin: 0 0 18px; }
 .login .form-row .field { flex: 1 1 100%; }
 .err { color: var(--danger); font-size: 13px; margin-top: 10px; min-height: 18px; }
-.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--panel-2); border: 1px solid var(--line-strong); padding: 8px 14px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 20; }
+.toast { position: fixed; bottom: 18px; right: 20px; background: var(--panel-2); border: 1px solid var(--line-strong); padding: 8px 14px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 20; box-shadow: 0 8px 24px rgba(0,0,0,0.28); }
 .toast.on { opacity: 1; }
 .hidden { display: none !important; }
 .json-editor { width: 100%; min-height: 440px; resize: vertical; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; font: 12.5px/1.55 var(--mono); color: var(--text); tab-size: 2; }
@@ -248,7 +274,7 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookSecret: null, webhookDeleted: null };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookSecret: null, webhookDeleted: null, moreOpen: false, companyEditOpen: false, companyIconDraft: null };
   var HU = HelmUsage;
   var esc = HU.esc, usd = HU.usd, ago = HU.ago, resetIn = HU.resetIn;
   // Providers tab state: cached providers, active inline OAuth flows, inline edit drawers, stats refresh flags.
@@ -264,7 +290,7 @@ const SCRIPT = `
   // Company setup tab state.
   var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
   // Company apps & approvals tab state.
-  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
+  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, turnOffMode: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
   // People tab state (filter, offboarding panel, cached users/people/apps).
   var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], error: "", offline: false };
   var root = document.getElementById("app");
@@ -328,6 +354,7 @@ const SCRIPT = `
       err.status = res.status;
       err.issues = json.issues || null;
       err.canForget = json.canForget === true;
+      err.data = json;
       throw err;
     }
     return json;
@@ -396,21 +423,39 @@ const SCRIPT = `
     return list.map(function (p) { return '<span class="chip">' + esc(p) + "</span>"; }).join("");
   }
 
-  /** What is shown once: an invite link, or a key the person made for a device of their own. */
+  /** What is shown once: an invite link (with ready-to-send message), or a key the person made for a device of their own. */
   function revealBannerHtml() {
     var r = state.reveal;
     if (!r) return "";
+    var msgHtml = r.readyMessage
+      ? '<div style="margin-top:10px"><div class="form-row" style="justify-content:space-between;margin-bottom:4px"><span class="dim" style="font-size:12px">Ready-to-send message</span><button type="button" class="btn small" data-copy="' + esc(r.readyMessage) + '">Copy message</button></div><textarea class="pp-invite-msg" rows="2" readonly aria-label="Ready-to-send invite message">' + esc(r.readyMessage) + "</textarea></div>"
+      : "";
     return '<div class="reveal" id="reveal"><h4>' + esc(r.title) + "</h4>" + (r.text ? '<div class="muted" style="margin-bottom:6px">' + esc(r.text) + "</div>" : "") +
       copyLine(r.invite ? "Invite link" : "API key", r.invite ? r.invite.url : r.key) +
+      msgHtml +
       '<div style="margin-top:8px"><button type="button" class="btn small" data-act="dismiss-reveal">Done</button></div></div>';
   }
   function until(iso) { return new Date(iso).toLocaleString(); }
-  function revealInvite(email, res, before) {
+  function companyDisplayName() {
+    var co = state.session && state.session.company;
+    return (co && co.configured && co.name) ? co.name : "our company";
+  }
+  function revealInvite(email, res, before, personName) {
+    var who = (personName || (res.user && res.user.name) || "").trim();
+    var greeting = who ? "Hi " + who + ", " : "Hi, ";
+    var readyMessage = greeting + "join " + companyDisplayName() + " on Helm using your personal invite link (works once): " + res.invite.url;
     state.reveal = {
       invite: res.invite, title: "Send this link to " + email,
       text: (before ? before + " " : "") + "It works once, until " + until(res.invite.expiresAt) + ", and signs in whoever opens it. Send it to that person only." +
-        (res.containerError ? " Their cloud container has not stopped yet, the Hub keeps trying: " + res.containerError : ""),
+        (res.containerError ? " Their cloud computer has not stopped yet, the Hub keeps trying: " + res.containerError : ""),
+      readyMessage: readyMessage,
     };
+  }
+  function scrollRevealIntoView() {
+    setTimeout(function () {
+      var el = document.getElementById("reveal");
+      if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest" });
+    }, 20);
   }
 
   /** Scope is "me", or "admin" for somebody else's device, which an admin can only sign out. */
@@ -462,34 +507,166 @@ const SCRIPT = `
     var res = await Promise.all([api("GET", "/api/me/keys"), api("GET", "/api/me/audit"), api("GET", "/api/me")]);
     devices.list = res[0].keys;
     return revealBannerHtml() + '<div id="devices-root">' + renderDevicesCard() + '</div><div style="height:14px"></div>' +
-      card("What was done to your account", null, auditTable(res[1].entries, false)) + '<div style="height:14px"></div>' +
-      card("Your endpoints", null, '<div class="body">' + copyLine("Personal automations repo", res[2].gitUserRepoUrl) + copyLine("Shared automations repo", res[2].gitOrgRepoUrl) + "</div>");
+      card("What was done to your account", null, auditTable(res[1].entries, false));
   }
 
   async function viewAudit() {
     return card("Audit log", null, auditTable((await api("GET", "/api/admin/audit?limit=500")).entries, true));
   }
 
+  function companyProfileEditorHtml(company) {
+    var curName = company && company.configured ? company.name : "";
+    var curIcon = state.companyIconDraft !== null ? state.companyIconDraft : (company && company.icon ? company.icon : "");
+    var isImg = curIcon && curIcon.indexOf("data:image/") === 0;
+    var preview = isImg
+      ? '<img class="brand-pic" alt="Company picture" src="' + esc(curIcon) + '">'
+      : (curIcon ? '<span class="brand-emoji">' + esc(curIcon) + "</span>" : '<span class="brand-mark"></span>');
+    return '<form id="company-profile-form" class="co-editor">' +
+      '<div class="form-row">' +
+        preview +
+        '<input class="field" name="companyName" value="' + esc(curName) + '" placeholder="Company name (e.g. FreshFold Laundry)" maxlength="120" required>' +
+        '<input class="field" name="companyIconText" style="flex:0 1 130px" value="' + esc(isImg ? "" : curIcon) + '" placeholder="Icon (optional)" maxlength="8">' +
+        '<label class="btn small" style="cursor:pointer">Upload picture<input type="file" accept="image/png,image/jpeg,image/webp" data-company-pic="1" style="display:none"></label>' +
+        (curIcon ? '<button type="button" class="btn small ghost" data-act="company-clear-icon">Remove picture</button>' : "") +
+        '<button type="submit" class="btn primary small">Save</button>' +
+      "</div>" +
+      '<div class="muted" style="font-size:12px">Shown on invite links, in Helm Settings, Apps, and on phones.</div>' +
+    "</form>";
+  }
+
   async function viewOverview() {
     if (state.session.isAdmin) {
       var o = await api("GET", "/api/admin/overview");
       (o.usage && o.usage.byUser || []).forEach(function (r) { rememberUserName(r.userId, r.userName); });
-      var html = '<div class="grid kpis">' +
-        kpi("Users", num(o.users.active), num(o.users.admins) + " admin · " + num(o.users.disabled) + " disabled") +
-        kpi("Automation runs · 7d", num(o.runs.last7d), num(o.runs.last24h) + " in 24h · " + num(o.automations.activeLast7d) + " automations") +
-        kpi("N+1 warnings · 7d", num(o.nPlusOneWarnings), num(o.runs.nPlusOneRunsLast7d) + " runs affected", o.nPlusOneWarnings ? "warn" : "") +
-        kpi("Open issues", num(o.openIssues), num(o.issues.acknowledged) + " acknowledged", o.openIssues ? "danger" : "") +
-        kpi("Token spend · month", usd(o.usage.totals.estimatedCostUsd), num(o.usage.totals.inputTokens + o.usage.totals.outputTokens) + " tokens · " + num(o.usage.totals.requests) + " req") +
-        kpi("Waiting events", num(o.events.waiting), "webhook deliveries that no Helm has taken yet") +
+      var company = o.company || (state.session && state.session.company) || { name: "Helm Hub", icon: "", configured: false };
+      if (state.session) state.session.company = company;
+      var setupInfo = o.setup || { release: 0, itemCount: 0, hasCompanyTool: false };
+      var approvals = Array.isArray(o.pendingApprovals) ? o.pendingApprovals : [];
+      var openIssues = Array.isArray(o.openIssueItems) ? o.openIssueItems : [];
+      var notJoined = Array.isArray(o.peopleNotJoined) ? o.peopleNotJoined : [];
+      var step1Done = !!company.configured;
+      var step2Done = !!setupInfo.hasCompanyTool;
+      var step3Done = !!(setupInfo.release > 0 && setupInfo.itemCount > 0);
+      var step4Done = !!(o.users && o.users.active > 0);
+      var doneCount = (step1Done ? 1 : 0) + (step2Done ? 1 : 0) + (step3Done ? 1 : 0) + (step4Done ? 1 : 0);
+      var allDone = doneCount === 4;
+      var html = "";
+
+      if (!allDone) {
+        html += '<div class="guide-head">' +
+          '<div style="flex:1 1 280px">' +
+            '<h2>' + (step1Done ? "Finish setting up " + esc(company.name) : "Set up your company on Helm") + "</h2>" +
+            '<p>Four quick steps to get your team started. Each step shows whether it is done or still open.</p>' +
+          "</div>" +
+          '<span class="badge accent">' + doneCount + " of 4 done</span>" +
         "</div>";
-      html += '<div class="grid two">' +
-        card("Spend by user", null, table([{ label: "User" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Est. cost", num: true }],
-          o.usage.byUser.map(function (r) { return "<tr><td>" + esc(r.userName) + '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens + r.outputTokens) + '</td><td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>"; }), "No usage yet")) +
-        card("Spend by provider", null, table([{ label: "Provider" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Est. cost", num: true }],
-          o.usage.byProvider.map(function (r) { return "<tr><td>" + esc(r.provider) + '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens + r.outputTokens) + '</td><td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>"; }), "No usage yet")) +
-        "</div><div style=\\"height:14px\\"></div>";
-      html += '<div class="grid">' + card("Recent runs", o.runs.recent.length, runsTable(o.runs.recent.slice(0, 8))) + "</div>";
-      html += '<div style="height:14px"></div>' + card("Org endpoints", null, '<div class="body">' + copyLine("Shared automations repo", o.gitOrgRepoUrl) + "</div>");
+
+        html += '<div class="guide-list">';
+        html += '<div class="guide-step ' + (step1Done ? "done" : "open") + '">' +
+          '<div class="guide-step-top">' +
+            '<span class="guide-num">' + (step1Done ? "\u2713" : "1") + "</span>" +
+            '<span class="guide-step-title">Name your company</span>' +
+            '<span class="badge ' + (step1Done ? "ok" : "warn") + '">' + (step1Done ? "Done" : "Open") + "</span>" +
+            '<span class="spacer"></span>' +
+            (step1Done ? '<button type="button" class="btn small ghost" data-act="toggle-company-edit">' + (state.companyEditOpen ? "Close" : "Change") + "</button>" : "") +
+          "</div>" +
+          '<div class="guide-step-desc">' + (step1Done ? esc(company.name) + " is shown on invite links and in everyone\u2019s Helm." : "Give your company a name (and an optional small picture) so people recognize invites and company apps.") + "</div>" +
+          (!step1Done || state.companyEditOpen ? companyProfileEditorHtml(company) : "") +
+        "</div>";
+
+        html += '<div class="guide-step ' + (step2Done ? "done" : "open") + '">' +
+          '<div class="guide-step-top">' +
+            '<span class="guide-num">' + (step2Done ? "\u2713" : "2") + "</span>" +
+            '<span class="guide-step-title">Connect a company tool</span>' +
+            '<span class="badge ' + (step2Done ? "ok" : "warn") + '">' + (step2Done ? "Done" : "Open") + "</span>" +
+            '<span class="spacer"></span>' +
+            '<button type="button" class="btn small ' + (!step2Done && step1Done ? "primary" : "") + '" data-act="guide-connect-tool">' + (step2Done ? "Manage tools" : "Add a company tool") + "</button>" +
+          "</div>" +
+          '<div class="guide-step-desc">' + (step2Done ? "At least one company tool is part of your setup. Each person signs in as themselves." : "Add a shared tool in Company setup so apps work with each person\u2019s own sign-in.") + "</div>" +
+        "</div>";
+
+        html += '<div class="guide-step ' + (step3Done ? "done" : "open") + '">' +
+          '<div class="guide-step-top">' +
+            '<span class="guide-num">' + (step3Done ? "\u2713" : "3") + "</span>" +
+            '<span class="guide-step-title">Pick what everybody gets</span>' +
+            '<span class="badge ' + (step3Done ? "ok" : "warn") + '">' + (step3Done ? "Done" : "Open") + "</span>" +
+            '<span class="spacer"></span>' +
+            '<button type="button" class="btn small ' + (!step3Done && step2Done ? "primary" : "") + '" data-tab="setup">' + (step3Done ? "Open Company setup" : "Set up day one") + "</button>" +
+          "</div>" +
+          '<div class="guide-step-desc">' + (step3Done ? "Release " + setupInfo.release + " is live with " + setupInfo.itemCount + (setupInfo.itemCount === 1 ? " item." : " items.") : "Choose the apps, tools, sites, and habits everyone gets on day one, then release it.") + "</div>" +
+        "</div>";
+
+        html += '<div class="guide-step ' + (step4Done ? "done" : "open") + '">' +
+          '<div class="guide-step-top">' +
+            '<span class="guide-num">' + (step4Done ? "\u2713" : "4") + "</span>" +
+            '<span class="guide-step-title">Invite people</span>' +
+            '<span class="badge ' + (step4Done ? "ok" : "warn") + '">' + (step4Done ? "Done" : "Open") + "</span>" +
+            '<span class="spacer"></span>' +
+            '<button type="button" class="btn small ' + (!step4Done && step3Done ? "primary" : "") + '" data-tab="users">' + (step4Done ? "Manage people" : "Invite people") + "</button>" +
+          "</div>" +
+          '<div class="guide-step-desc">' + (step4Done ? num(o.users.active) + (o.users.active === 1 ? " person is" : " people are") + " on this Hub." : "Make a one-time invite link for each teammate so they can join in a minute.") + "</div>" +
+        "</div>";
+        html += "</div>";
+      } else {
+        html += '<div class="guide-head">' +
+          '<div style="flex:1 1 280px">' +
+            '<h2>' + esc(company.name) + "</h2>" +
+            '<p>What needs attention right now.</p>' +
+          "</div>" +
+          '<button type="button" class="btn small ghost" data-act="toggle-company-edit">' + (state.companyEditOpen ? "Close" : "Company name &amp; picture") + "</button>" +
+        "</div>";
+        if (state.companyEditOpen) {
+          html += '<div style="margin-bottom:14px">' + companyProfileEditorHtml(company) + "</div>";
+        }
+
+        var needsAnything = approvals.length > 0 || (o.openIssues || 0) > 0 || notJoined.length > 0;
+        if (!needsAnything) {
+          html += '<div class="card"><div class="body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+            '<span class="badge ok">All clear</span>' +
+            '<span>No approvals waiting, no open issues, and everyone invited has joined Helm.</span>' +
+          "</div></div>";
+        } else {
+          html += '<div class="need-grid">';
+          if (approvals.length > 0) {
+            html += card("Waiting for approval", approvals.length,
+              approvals.map(function (a) {
+                return '<div class="need-row"><strong>' + esc(a.name) + '</strong><span class="dim">shared by ' + esc(a.authorName) + "</span>" +
+                  '<span class="spacer"></span><span class="muted">' + ago(a.submittedAt) + '</span>' +
+                  '<button type="button" class="btn small primary" data-tab="apps">Review</button></div>';
+              }).join(""));
+          }
+          if ((o.openIssues || 0) > 0) {
+            var issueRows = openIssues.length
+              ? openIssues.map(function (i) {
+                  return '<div class="need-row">' + sevBadge(i.severity) + '<strong>' + esc(i.title) + '</strong>' +
+                    '<span class="spacer"></span><span class="muted">' + ago(i.createdAt) + '</span>' +
+                    '<button type="button" class="btn small" data-tab="issues">Open</button></div>';
+                }).join("")
+              : '<div class="need-row"><span>' + num(o.openIssues) + ' open issue(s) reported.</span><span class="spacer"></span><button type="button" class="btn small" data-tab="issues">Open Issues</button></div>';
+            html += card("Broken things", o.openIssues, issueRows);
+          }
+          if (notJoined.length > 0) {
+            html += card("People without Helm yet", notJoined.length,
+              notJoined.slice(0, 8).map(function (p) {
+                return '<div class="need-row"><strong>' + esc(p.name) + '</strong><span class="muted">' + esc(p.email) + '</span>' +
+                  '<span class="spacer"></span><button type="button" class="btn small" data-tab="users">Open People</button></div>';
+              }).join(""));
+          }
+          html += "</div>";
+        }
+      }
+
+      var tot = (o.usage && o.usage.totals) || { estimatedCostUsd: 0, inputTokens: 0, outputTokens: 0, requests: 0 };
+      if (allDone || tot.requests > 0) {
+        html += '<div class="usage-line">' +
+          '<span>Usage this month:</span>' +
+          '<strong>' + usd(tot.estimatedCostUsd) + "</strong>" +
+          '<span>\u00b7 ' + num(tot.requests) + (tot.requests === 1 ? " request" : " requests") + "</span>" +
+          '<span>\u00b7 ' + num((tot.inputTokens || 0) + (tot.outputTokens || 0)) + " tokens</span>" +
+          '<span class="spacer"></span>' +
+          '<button type="button" class="btn small ghost" data-tab="usage">Open Usage</button>' +
+        "</div>";
+      }
       return html;
     }
     var meRes = await Promise.all([
@@ -832,23 +1009,28 @@ const SCRIPT = `
     if (peopleSt.error) {
       html += '<div class="st-err-card" role="alert"><div><strong>Could not load People.</strong> ' + esc(peopleSt.error) + '</div><span class="spacer"></span><button type="button" class="btn small" data-act="refresh">Try again</button></div>';
     }
-    html += revealBannerHtml() + HelmPeople.kpis(people || [], ui) + HelmPeople.rolesLegend(ui);
+    html += HelmPeople.kpis(people || [], ui) + HelmPeople.rolesLegend(ui);
     html += card("Invite someone", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
       '<div class="form-row">' +
         '<input class="field" name="email" type="email" placeholder="Work email" aria-label="Work email" required>' +
         '<input class="field" name="name" placeholder="Name" aria-label="Name" maxlength="120">' +
         '<select class="field" name="role" aria-label="Role" style="flex:0 0 130px">' + HelmPeople.roleOptions("person") + "</select>" +
-        '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
-        '<select class="field" name="accountAccess" aria-label="Accounts this user may use" style="flex:0 1 210px">' + accessOptions() + "</select>" +
-      "</div>" +
-      '<div class="usr-create-label">Optional USD &amp; token budgets (blank = unlimited)</div>' +
-      '<div class="form-row">' +
-        '<input class="field" name="limit5hUsd" type="number" min="0" step="0.01" placeholder="5h USD Limit ($)">' +
-        '<input class="field" name="limitWeeklyUsd" type="number" min="0" step="0.01" placeholder="Weekly (7d) USD Limit ($)">' +
-        '<input class="field" name="limitMonthlyUsd" type="number" min="0" step="0.01" placeholder="Monthly USD Limit ($)">' +
-        '<input class="field" name="limit" type="number" min="0" placeholder="Monthly token limit">' +
         '<button class="btn primary" type="submit">Make invite link</button>' +
-      "</div></form></div>");
+      "</div>" +
+      '<details class="pp-invite-limits"><summary>Limits</summary>' +
+        '<div class="usr-create-grid">' +
+          '<div class="form-row">' +
+            '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
+            '<select class="field" name="accountAccess" aria-label="Accounts this person may use" style="flex:0 1 240px">' + accessOptions() + "</select>" +
+          "</div>" +
+          '<div class="form-row">' +
+            '<input class="field" name="limit5hUsd" type="number" min="0" step="0.01" placeholder="5h USD Limit ($)">' +
+            '<input class="field" name="limitWeeklyUsd" type="number" min="0" step="0.01" placeholder="Weekly (7d) USD Limit ($)">' +
+            '<input class="field" name="limitMonthlyUsd" type="number" min="0" step="0.01" placeholder="Monthly USD Limit ($)">' +
+            '<input class="field" name="limit" type="number" min="0" placeholder="Monthly token limit">' +
+          "</div>" +
+        "</div>" +
+      "</details></form>" + (state.reveal ? '<div style="margin-top:12px">' + revealBannerHtml() + "</div>" : "") + "</div>");
     html += '<div style="height:14px"></div>';
     html += '<div class="st-bar">' +
       '<input class="field" data-people-search="1" value="' + esc(peopleSt.search || "") + '" placeholder="Search people by name, email, role, or app\u2026">' +
@@ -880,8 +1062,10 @@ const SCRIPT = `
       var roleVal = HelmPeople.normalizeRole(u.role);
       return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">Left the company</span>' : "") + '</div><div class="muted">' + esc(u.email) + "</div>" + gone + (person ? HelmPeople.activity(person, ui) : "") +
         (u.allowedProviders && u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
-        '<td><div class="pp-role-box"><span class="badge ' + HelmPeople.roleBadgeTone(roleVal) + '">' + esc(HelmPeople.roleLabel(roleVal)) + "</span>" +
-          (!u.disabled ? '<select class="field" aria-label="Role for ' + esc(u.name) + '" data-role-for="' + esc(u.id) + '">' + HelmPeople.roleOptions(roleVal) + '</select><button type="button" class="btn small" data-act="save-role" data-user="' + esc(u.id) + '">Save role</button>' : "") +
+        '<td><div class="pp-role-box">' +
+          (!u.disabled
+            ? '<select class="field" aria-label="Role for ' + esc(u.name) + '" data-role-for="' + esc(u.id) + '">' + HelmPeople.roleOptions(roleVal) + "</select>"
+            : '<span class="badge ' + HelmPeople.roleBadgeTone(roleVal) + '">' + esc(HelmPeople.roleLabel(roleVal)) + "</span>") +
         "</div></td>" +
         "<td>" + HelmPeople.appsCell(u, person, appsList, ui) + "</td>" +
         "<td>" + keyList + "</td>" +
@@ -1329,16 +1513,16 @@ const SCRIPT = `
             kpi("Region", esc(p.region), "Where it runs") +
             storageKpi +
           "</div>" +
-          copyLine("Cloud Pod URL", p.proxyUrl) +
+          copyLine("Cloud computer URL", p.proxyUrl) +
           xferHtml +
-          '<div class="form-row" style="margin-top:12px"><button class="btn" data-act="cloud-my-restart">Restart my Cloud Pod</button></div>' +
+          '<div class="form-row" style="margin-top:12px"><button class="btn" data-act="cloud-my-restart">Restart my cloud computer</button></div>' +
           (p.lastError ? '<div class="err">' + esc(p.lastError) + "</div>" : "") +
           "</div>"
-        : '<div class="body"><p class="dim" style="margin-top:0">No Cloud Pod provisioned yet. Pick a region (or leave Auto for nearest) and provision one now.</p>' +
+        : '<div class="body"><p class="dim" style="margin-top:0">No cloud computer started yet. Pick a region (or leave Auto for nearest) and start one now.</p>' +
           '<form id="cloud-my-ensure" class="form-row">' +
           '<select class="field" name="region"><option value="">Auto (nearest region)</option>' + regionOpts + "</select>" +
-          '<button class="btn primary" type="submit">Provision my Cloud Pod</button></form>' + xferHtml + "</div>";
-      return card("My Cloud Pod", null, body);
+          '<button class="btn primary" type="submit">Start my cloud computer</button></form>' + xferHtml + "</div>";
+      return card("My cloud computer", null, body);
     }
     var hData = await api("GET", "/api/admin/cloud/hosts");
     var pData = await api("GET", "/api/admin/cloud/pods");
@@ -1350,11 +1534,11 @@ const SCRIPT = `
     var totalCap = hosts.reduce(function (acc, h) { return acc + (h.enabled ? h.maxPods : 0); }, 0);
     var summary = '<div class="grid kpis">' +
       kpi("Hosts", num(hosts.length), hosts.filter(function (h) { return h.enabled; }).length + " enabled") +
-      kpi("Cloud Pods", num(pods.length), runningCount + " running") +
+      kpi("Cloud computers", num(pods.length), runningCount + " running") +
       kpi("Total capacity", num(totalCap), Math.max(0, totalCap - pods.length) + " free slots") +
       "</div>";
 
-    var addHostCard = card("Register a Cloud Pod host", null,
+    var addHostCard = card("Register a cloud computer host", null,
       '<div class="body"><form id="create-cloud-host" class="form-row">' +
       '<input class="field" name="region" placeholder="Region (e.g. office, us-east-1)" required>' +
       '<input class="field" name="label" placeholder="Label (e.g. Office PC, Mumbai #1)" required>' +
@@ -1405,20 +1589,36 @@ const SCRIPT = `
       "No users yet"
     );
 
-    return summary + addHostCard + '<div style="height:14px"></div>' + card("Cloud Pod hosts", hosts.length, hostsTable) +
-      '<div style="height:14px"></div>' + card("User Cloud Pods", pods.length, podsTable);
+    return summary + addHostCard + '<div style="height:14px"></div>' + card("Cloud computer hosts", hosts.length, hostsTable) +
+      '<div style="height:14px"></div>' + card("Team cloud computers", pods.length, podsTable);
   }
 
   var VIEWS = { overview: viewOverview, account: viewAccount, providers: viewProviders, users: viewUsers, setup: viewSetup, apps: viewApps, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, audit: viewAudit };
-  var NAV_TABS = ["overview", "setup", "apps", "users", "account", "providers", "cloud", "usage", "automations", "events", "issues", "audit"];
-  var LABELS = { overview: "Overview", setup: "Company setup", apps: "Apps", account: "Your account", providers: "Providers", users: "People", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", audit: "Audit log" };
+  var PRIMARY_TABS = ["overview", "setup", "apps", "users", "usage", "issues"];
+  var MORE_TABS = ["providers", "cloud", "automations", "events", "audit", "account"];
+  var LABELS = { overview: "Overview", setup: "Company setup", apps: "Apps", account: "Your account", providers: "Providers", users: "People", cloud: "Cloud computers", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", audit: "Audit log" };
   var ADMIN_TABS = { providers: true, users: true, audit: true };
   function hasTab(t) { return ADMIN_TABS[t] ? state.session.isAdmin : t === "account" ? !!state.session.user : true; }
 
+  function brandHtml(s) {
+    var co = s && s.company;
+    var hasCo = !!(co && co.configured && co.name);
+    var icon = co && co.icon ? String(co.icon).trim() : "";
+    var mark = icon && icon.indexOf("data:image/") === 0
+      ? '<img class="brand-pic" alt="" src="' + esc(icon) + '">'
+      : icon
+        ? '<span class="brand-emoji" aria-hidden="true">' + esc(icon) + "</span>"
+        : '<div class="brand-mark"></div>';
+    var title = hasCo ? esc(co.name) + ' <small>Helm Hub</small>' : 'Helm Hub <small>' + esc(s.hubVersion) + "</small>";
+    return '<button type="button" class="brand" data-tab="overview">' + mark + "<span>" + title + "</span></button>";
+  }
+
   function shell() {
     var s = state.session;
-    var tabs = NAV_TABS.filter(hasTab);
+    var primary = PRIMARY_TABS.filter(hasTab);
+    var more = MORE_TABS.filter(hasTab);
     var activeTab = state.tab;
+    var activeInMore = more.indexOf(activeTab) >= 0;
     var pendingApprovals = (appsSt.approvals || []).length;
     var roleText = s.isAdmin ? "admin" : (s.role === "editor" ? "editor" : "");
     var themeMode = currentTheme();
@@ -1427,15 +1627,27 @@ const SCRIPT = `
     var themeIcon = isLight
       ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
       : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
-    root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>' + esc(s.hubVersion) + "</small></div>" +
-      '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted who-email">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
+    var moreHtml = more.length
+      ? '<div class="more-wrap">' +
+          '<button type="button" class="more-btn ' + (activeInMore ? "on" : "") + '" data-act="toggle-more" aria-expanded="' + (state.moreOpen ? "true" : "false") + '">' +
+            (activeInMore ? "More \u00b7 " + esc(LABELS[activeTab]) : "More") + ' <span aria-hidden="true">\u25be</span>' +
+          "</button>" +
+          (state.moreOpen
+            ? '<div class="more-menu" role="menu">' + more.map(function (t) {
+                return '<button type="button" role="menuitem" data-tab="' + t + '" class="' + (activeTab === t ? "on" : "") + '">' + esc(LABELS[t]) + "</button>";
+              }).join("") + "</div>"
+            : "") +
+        "</div>"
+      : "";
+    root.innerHTML = '<header class="top"><div class="wrap">' + brandHtml(s) +
+      '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted who-email">' + esc(s.user.email) + "</span>" : "Admin") +
       (roleText ? ' <span class="badge accent">' + esc(roleText) + "</span>" : "") +
       '<button class="btn small ghost" data-act="toggle-theme" aria-label="' + themeTitle + '" title="' + themeTitle + '" style="padding:4px 7px">' + themeIcon + "</button>" +
       '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
-      '<div class="wrap"><nav class="tabs" aria-label="Hub sections">' + tabs.map(function (t) {
+      '<div class="wrap"><nav class="tabs" aria-label="Hub sections">' + primary.map(function (t) {
         var extra = t === "apps" ? ' <span class="badge warn tab-badge' + (pendingApprovals ? "" : " hidden") + '">' + (pendingApprovals || "") + "</span>" : "";
         return '<button data-tab="' + t + '" class="' + (activeTab === t ? "on" : "") + '">' + LABELS[t] + extra + "</button>";
-      }).join("") +
+      }).join("") + moreHtml +
       '</nav><main id="view"><div class="empty">Loading…</div></main></div>';
   }
 
@@ -1514,8 +1726,23 @@ const SCRIPT = `
             throw errRole;
           }
         }
-        revealInvite(res.user.email, res);
+        revealInvite(res.user.email, res, "", res.user.name);
         toast("Invite link made");
+        await render();
+        scrollRevealIntoView();
+      } catch (e) { toast(e.message); }
+    } else if (form.id === "company-profile-form") {
+      ev.preventDefault();
+      var cname = form.companyName ? form.companyName.value.trim() : "";
+      if (!cname) return;
+      var iconTxt = form.companyIconText ? form.companyIconText.value.trim() : "";
+      var nextIcon = state.companyIconDraft !== null ? state.companyIconDraft : (iconTxt || undefined);
+      try {
+        var savedCo = await api("PUT", "/api/company", nextIcon !== undefined ? { name: cname, icon: nextIcon } : { name: cname });
+        if (state.session) state.session.company = savedCo;
+        state.companyEditOpen = false;
+        state.companyIconDraft = null;
+        toast("Company saved");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "setup-create-item") {
@@ -1767,9 +1994,43 @@ const SCRIPT = `
       return paintSetup();
     }
     if (t.dataset && t.dataset.appsAud) { appsSt.audienceFilter = t.value; return paintApps(); }
+    if (t.dataset && t.dataset.appsTurnoffMode) {
+      appsSt.turnOffMode[t.dataset.appsTurnoffMode] = t.value;
+      return paintApps();
+    }
     if (t.dataset && t.dataset.appsTrust) {
       var tAid = t.dataset.appsTrust;
       appsSt.decisionDraft[tAid] = Object.assign({ word: "", trustAuthor: false, busy: false, error: "" }, appsSt.decisionDraft[tAid], { trustAuthor: !!t.checked });
+      return;
+    }
+    if (t.dataset && t.dataset.companyPic && t.files && t.files[0]) {
+      var file = t.files[0];
+      if (file.size > 65536) { toast("Picture must be under 64 KB."); return; }
+      var reader = new FileReader();
+      reader.onload = function () {
+        if (typeof reader.result === "string") {
+          state.companyIconDraft = reader.result;
+          render();
+        }
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+    if (t.dataset && t.dataset.roleFor) {
+      var chUid = t.dataset.roleFor;
+      var chVal = t.value || "person";
+      api("PATCH", "/api/admin/users/" + encodeURIComponent(chUid), { role: chVal }).catch(function (errRolePatch) {
+        if (chVal === "person" && errRolePatch && errRolePatch.status === 400) {
+          return api("PATCH", "/api/admin/users/" + encodeURIComponent(chUid), { role: "member" });
+        }
+        throw errRolePatch;
+      }).then(function () {
+        toast("Role saved");
+        peopleSt.users.forEach(function (u) { if (u.id === chUid) u.role = chVal; });
+      }, function (err) {
+        toast(err.message);
+        render();
+      });
       return;
     }
     if (t.dataset && t.dataset.peopleRoleFilter) { peopleSt.role = t.value; return paintPeople(); }
@@ -1777,6 +2038,7 @@ const SCRIPT = `
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") {
+      if (state.moreOpen) { state.moreOpen = false; shell(); return; }
       if (appsSt.lightbox) { appsSt.lightbox = null; paintApps(); return; }
       if (setup.pickerOpen || setup.reviewOpen || setup.previewOpen) {
         setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; paintSetup(); return;
@@ -1862,19 +2124,55 @@ const SCRIPT = `
       if (act === "open-review") {
         var diff = HelmSetup.computeDiff(setup.saved, setup.draft, setup.peopleCounts);
         setup.reviewOpen = true; setup.pickerOpen = false; setup.previewOpen = false;
-        setup.confirmRemovals = false; setup.releaseError = "";
+        setup.confirmRemovals = false; setup.releaseError = ""; setup.clashes = [];
         setup.releaseWords = diff.autoSummary;
         return paintSetup();
       }
-      if (act === "close-review") { setup.reviewOpen = false; return paintSetup(); }
+      if (act === "close-review") { setup.reviewOpen = false; setup.clashes = []; return paintSetup(); }
+      if (act === "resolve-clash-theirs") {
+        var curItems = (setup.conflictCurrentItems || []).map(HelmSetup.normalizeItem);
+        var mergedItems = (setup.conflictMergedItems || curItems).map(HelmSetup.normalizeItem);
+        setup.release = Number(setup.conflictCurrentRelease || setup.release);
+        setup.saved = curItems;
+        setup.draft = JSON.parse(JSON.stringify(mergedItems));
+        setup.clashes = []; setup.releaseError = ""; setup.pendingRequestId = null; setup.pendingRequestFp = null;
+        setup.notice = "Loaded Release " + setup.release + " and kept your other edits. Review and release when ready.";
+        return paintSetup();
+      }
+      if (act === "resolve-clash-mine") {
+        var curItemsM = (setup.conflictCurrentItems || []).map(HelmSetup.normalizeItem);
+        var clashKeys = {};
+        (setup.clashes || []).forEach(function (c) { clashKeys[c.key] = true; });
+        var draftByKey = {};
+        setup.draft.forEach(function (it) { draftByKey[HelmSetup.itemKey(it)] = it; });
+        var baseMerged = (setup.conflictMergedItems || curItemsM).map(HelmSetup.normalizeItem);
+        var nextDraft = baseMerged.filter(function (it) { return !clashKeys[HelmSetup.itemKey(it)]; });
+        Object.keys(clashKeys).forEach(function (k) {
+          if (draftByKey[k]) nextDraft.push(JSON.parse(JSON.stringify(draftByKey[k])));
+        });
+        setup.release = Number(setup.conflictCurrentRelease || setup.release);
+        setup.saved = curItemsM;
+        setup.draft = nextDraft;
+        setup.clashes = []; setup.releaseError = ""; setup.pendingRequestId = null; setup.pendingRequestFp = null;
+        setup.notice = "Updated base to Release " + setup.release + " keeping your choices. Click Release to save.";
+        return paintSetup();
+      }
       if (act === "release-now") {
         var curDiff = HelmSetup.computeDiff(setup.saved, setup.draft, setup.peopleCounts);
         if (curDiff.removed.length && !setup.confirmRemovals) return;
-        setup.releasing = true; setup.releaseError = ""; paintSetup();
+        setup.releasing = true; setup.releaseError = ""; setup.clashes = []; paintSetup();
         try {
           var words = (setup.releaseWords || curDiff.autoSummary || "Updated company setup").trim();
+          var wireItems = setup.draft.map(HelmSetup.toWireItem);
+          var fp = JSON.stringify({ baseRelease: setup.release, items: wireItems, words: words });
+          if (setup.pendingRequestFp !== fp || !setup.pendingRequestId) {
+            setup.pendingRequestFp = fp;
+            setup.pendingRequestId = "setup_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+          }
           var savedRes = await api("PUT", "/api/setup", {
-            items: setup.draft.map(HelmSetup.toWireItem),
+            baseRelease: setup.release,
+            requestId: setup.pendingRequestId,
+            items: wireItems,
             words: words,
             confirmRemovals: !!setup.confirmRemovals,
           });
@@ -1884,11 +2182,22 @@ const SCRIPT = `
           setup.saved = (savedRes.items || setup.draft).map(HelmSetup.normalizeItem);
           setup.draft = JSON.parse(JSON.stringify(setup.saved));
           setup.reviewOpen = false; setup.confirmRemovals = false; setup.editOpen = {};
-          setup.notice = "Released Release " + setup.release + " to the company.";
+          setup.clashes = []; setup.pendingRequestId = null; setup.pendingRequestFp = null;
+          setup.notice = savedRes.merged
+            ? "Released Release " + setup.release + " to the company (combined with changes made meanwhile)."
+            : "Released Release " + setup.release + " to the company.";
           toast("Company setup released");
           api("GET", "/api/setup/releases?limit=25").then(function (r) { setup.releases = r.releases || []; paintSetup(); }).catch(function () {});
         } catch (err) {
-          setup.releaseError = err.message || "Could not release setup.";
+          if (err && err.status === 409 && err.data && err.data.conflict) {
+            setup.clashes = err.data.clashes || [];
+            setup.conflictCurrentRelease = Number(err.data.currentRelease || setup.release);
+            setup.conflictCurrentItems = err.data.currentItems || [];
+            setup.conflictMergedItems = err.data.mergedNonConflictingItems || err.data.currentItems || [];
+            setup.releaseError = err.message || "Someone else changed the same items while you were editing.";
+          } else {
+            setup.releaseError = err.message || "Could not release setup.";
+          }
         } finally {
           setup.releasing = false;
           paintSetup();
@@ -1915,12 +2224,17 @@ const SCRIPT = `
         var targetRel = Number(el.dataset.release);
         setup.releasing = true; paintSetup();
         try {
-          var rb = await api("POST", "/api/setup/rollback", { release: targetRel });
+          var rbKey = "rb_" + setup.release + "_" + targetRel;
+          if (setup.pendingRollbackKey !== rbKey || !setup.pendingRollbackId) {
+            setup.pendingRollbackKey = rbKey;
+            setup.pendingRollbackId = "rb_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+          }
+          var rb = await api("POST", "/api/setup/rollback", { release: targetRel, requestId: setup.pendingRollbackId });
           setup.release = Number(rb.release || (setup.release + 1));
           setup.at = rb.at || new Date().toISOString();
           setup.saved = (rb.items || []).map(HelmSetup.normalizeItem);
           setup.draft = JSON.parse(JSON.stringify(setup.saved));
-          setup.rollbackConfirm = null;
+          setup.rollbackConfirm = null; setup.pendingRollbackId = null; setup.pendingRollbackKey = null;
           setup.notice = "Went back to Release " + targetRel + " (now Release " + setup.release + ").";
           toast("Restored Release " + targetRel);
           api("GET", "/api/setup/releases?limit=25").then(function (r) { setup.releases = r.releases || []; paintSetup(); }).catch(function () {});
@@ -1950,7 +2264,7 @@ const SCRIPT = `
         var appr = appsSt.approvals.find(function (a) { return a.id === el.dataset.approval; });
         var idx = Number(el.dataset.shotIdx || 0);
         if (appr && appr.screenshots && appr.screenshots[idx]) {
-          appsSt.lightbox = { title: appr.name + " \u2014 Preview " + (idx + 1), src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
+          appsSt.lightbox = { title: appr.name + " \u2014 Picture from the author (" + (idx + 1) + ")", src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
           paintApps();
         }
         return;
@@ -1963,8 +2277,14 @@ const SCRIPT = `
         appsSt.decisionDraft[id] = draft;
         paintApps();
         try {
+          var decFp = act + "|" + (draft.word || "").trim() + "|" + (act === "approve" ? !!draft.trustAuthor : false);
+          if (draft.requestFp !== decFp || !draft.requestId) {
+            draft.requestFp = decFp;
+            draft.requestId = "dec_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+          }
           await api("POST", "/api/approvals/" + encodeURIComponent(id) + "/decide", {
             approve: act === "approve",
+            requestId: draft.requestId,
             word: (draft.word || "").trim() || undefined,
             trustAuthor: act === "approve" ? !!draft.trustAuthor : false,
           });
@@ -2018,6 +2338,15 @@ const SCRIPT = `
         await loadAppsData();
         return paintApps();
       }
+      if (act === "restore-confirm") {
+        var rsId = el.dataset.app;
+        var rsReason = (appsSt.actionReason[rsId] || "").trim();
+        await api("POST", "/api/apps/" + encodeURIComponent(rsId) + "/restore", rsReason ? { reason: rsReason } : {});
+        delete appsSt.openDrawer[rsId]; delete appsSt.actionReason[rsId];
+        toast("App brought back");
+        await loadAppsData();
+        return paintApps();
+      }
       if (act === "takeover-confirm") {
         var tkId = el.dataset.app;
         var sel = document.querySelector('[data-apps-owner="' + tkId + '"]');
@@ -2066,16 +2395,49 @@ const SCRIPT = `
   window.addEventListener("resize", function () { clearTimeout(resizeTimer); resizeTimer = setTimeout(paintUsageCharts, 150); });
 
   document.addEventListener("click", async function (ev) {
+    if (state.moreOpen && !(ev.target && ev.target.closest && ev.target.closest(".more-wrap"))) {
+      state.moreOpen = false;
+      var m = document.querySelector(".more-menu");
+      if (m) m.remove();
+      var mb = document.querySelector('[data-act="toggle-more"]');
+      if (mb) mb.setAttribute("aria-expanded", "false");
+    }
     var el = ev.target.closest("[data-tab],[data-act],[data-copy]");
     if (!el) return;
     if (el.dataset.copy !== undefined) return copy(el.dataset.copy);
     if (el.dataset.tab) {
+      state.moreOpen = false;
       state.tab = el.dataset.tab;
       try { history.replaceState(null, "", state.tab === "usage" ? HU.stateToHash(usage.range, usage.filters) : "#" + state.tab); } catch (e) {}
       return render();
     }
     var act = el.dataset.act;
     try {
+      if (act === "toggle-more") {
+        state.moreOpen = !state.moreOpen;
+        var curViewHtml = document.getElementById("view") ? document.getElementById("view").innerHTML : "";
+        shell();
+        var vEl = document.getElementById("view");
+        if (vEl && curViewHtml) vEl.innerHTML = curViewHtml;
+        return;
+      }
+      if (act === "toggle-company-edit") {
+        state.companyEditOpen = !state.companyEditOpen;
+        state.companyIconDraft = null;
+        return render();
+      }
+      if (act === "company-clear-icon") {
+        state.companyIconDraft = "";
+        return render();
+      }
+      if (act === "guide-connect-tool") {
+        state.tab = "setup";
+        setup.pickerOpen = true;
+        setup.pickerTab = "new";
+        setup.newItemKind = "connection";
+        try { history.replaceState(null, "", "#setup"); } catch (e) {}
+        return render();
+      }
       if (act === "logout") {
         if (!mayDropSecret()) return;
         saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookSecret = null; state.webhookDeleted = null;
@@ -2271,7 +2633,7 @@ const SCRIPT = `
       }
       if (act === "device-invite") {
         var link = await api("POST", "/api/me/invites", {});
-        state.reveal = { invite: link.invite, title: "Open this on your other device", text: "Or paste it in Helm there, under Settings, Helm Hub. To show a phone a code it can scan, use Helm on your computer: Settings, Helm Hub, Add a device. It works once, until " + until(link.invite.expiresAt) + ", and signs in whoever opens it." };
+        state.reveal = { invite: link.invite, title: "Open this on your other device", text: "Or paste it in Helm there, under Settings › Company. To show a phone a code it can scan, use Helm on your computer: Settings › Company, Add a device. It works once, until " + until(link.invite.expiresAt) + ", and signs in whoever opens it." };
         return render();
       }
       if (act === "key-form-toggle") { devices.addOpen = !devices.addOpen; devices.addErr = ""; return paintDevices(); }

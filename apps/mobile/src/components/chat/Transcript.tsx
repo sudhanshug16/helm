@@ -119,14 +119,14 @@ function RenderMessageBlocks({
   onLoadDetails,
   onOpenLink,
   onJumpToMessage,
-  onSendMessage,
+  onDraftMessage,
 }: {
   blocks: readonly MessageBlock[];
   cached: boolean;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  onDraftMessage?: (text: string) => void;
 }) {
   const attachments: Extract<MessagePart, { kind: "attachment" }>["attachment"][] = [];
   const elements: React.ReactNode[] = [];
@@ -153,7 +153,7 @@ function RenderMessageBlocks({
         elements.push(<MarkdownText key={`text-${index}`} text={part.markdown} cached={cached} onOpenLink={onOpenLink} />);
         break;
       case "ui":
-        elements.push(<UiPart key={`ui-${part.ui.id}`} ui={part.ui} call={part.call} onOpenLink={onOpenLink} onSendMessage={onSendMessage} />);
+        elements.push(<UiPart key={`ui-${part.ui.id}`} ui={part.ui} call={part.call} onOpenLink={onOpenLink} onDraftMessage={onDraftMessage} />);
         break;
       case "context":
         elements.push(<ContextChips key={`ctx-${index}`} parts={[part]} align="start" />);
@@ -271,7 +271,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
   onLoadDetails,
   onOpenLink,
   onJumpToMessage,
-  onSendMessage,
+  onDraftMessage,
 }: {
   row: Extract<TimelineRow, { kind: "message" }>;
   roleName?: string;
@@ -279,7 +279,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  onDraftMessage?: (text: string) => void;
 }) {
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
@@ -305,7 +305,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
           onLoadDetails={onLoadDetails}
           onOpenLink={onOpenLink}
           onJumpToMessage={onJumpToMessage}
-          onSendMessage={onSendMessage}
+          onDraftMessage={onDraftMessage}
         />
       </Pressable>
 
@@ -330,13 +330,13 @@ const LiveMessageRow = memo(function LiveMessageRow({
   roleName,
   onOpenLink,
   onJumpToMessage,
-  onSendMessage,
+  onDraftMessage,
 }: {
   row: Extract<TimelineRow, { kind: "live" }>;
   roleName?: string;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  onDraftMessage?: (text: string) => void;
 }) {
   const c = useThemeColors();
   const hasBlocks = row.blocks.length > 0;
@@ -352,7 +352,7 @@ const LiveMessageRow = memo(function LiveMessageRow({
           cached={false}
           onOpenLink={onOpenLink}
           onJumpToMessage={onJumpToMessage}
-          onSendMessage={onSendMessage}
+          onDraftMessage={onDraftMessage}
         />
       ) : (
         <TypingDots />
@@ -597,7 +597,7 @@ export interface TranscriptRowCallbacks {
   onOpenThread: (threadId: ThreadId) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage: (messageId: string) => void;
-  onSendMessage?: (text: string) => void | Promise<void>;
+  onDraftMessage?: (text: string) => void;
 }
 
 /** Single memoized transcript row renderer for every `TimelineRow` kind + unsent outbox messages. */
@@ -627,7 +627,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           roleName={callbacks.roleName}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
-          onSendMessage={callbacks.onSendMessage}
+          onDraftMessage={callbacks.onDraftMessage}
         />
       );
     case "tools":
@@ -667,8 +667,16 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           onLoadDetails={callbacks.onLoadDetails}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
-          onSendMessage={callbacks.onSendMessage}
+          onDraftMessage={callbacks.onDraftMessage}
         />
+      );
+    case "ui":
+      return (
+        <View style={{ alignSelf: "stretch", gap: 6 }}>
+          {!item.continued ? <AgentHeader name={callbacks.roleName ?? "Helm"} /> : null}
+          <UiPart ui={item.ui} onOpenLink={callbacks.onOpenLink} onDraftMessage={callbacks.onDraftMessage} />
+          {item.cutShort ? <MessageNote text={item.cutShort} /> : null}
+        </View>
       );
     case "event":
       return <EventRow row={item} onOpenThread={callbacks.onOpenThread} onOpenLink={callbacks.onOpenLink} />;

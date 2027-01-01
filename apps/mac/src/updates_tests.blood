@@ -1,35 +1,45 @@
 namespace helm.updates
 
 fn real() -> helm.Config {
-    if std.os.target() is .Linux {
-        helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "/home/a/.local/bin/Helm.AppImage", arch: "x64", install_kind: "appimage", env: ["APPIMAGE=/home/a/.local/bin/Helm.AppImage"] }
-    } else {
-        helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "/Applications/Helm.app" }
+    match std.os.target() {
+        .Linux => helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "/home/a/.local/bin/Helm.AppImage", arch: "x64", install_kind: "appimage", env: ["APPIMAGE=/home/a/.local/bin/Helm.AppImage"] }
+        .Windows => helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\helm.exe", arch: "x64", install_kind: "windows", env: ["LOCALAPPDATA=C:\\Users\\a\\AppData\\Local"] }
+        _ => helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "/Applications/Helm.app" }
     }
 }
 fn labels(app: helm.App) -> Vec<str> { menu(app).map({ i => "${i.label}${if i.id.is_empty() { " (off)" } else { "" }}" }) }
-const NEWER: str = "{\"repo\":\"o/r\",\"latestVersion\":\"v1.3.0\",\"desktopPlatforms\":[\"darwin-arm64\",\"linux-x64\",\"linux-arm64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}"
+const NEWER: str = "{\"repo\":\"o/r\",\"latestVersion\":\"v1.3.0\",\"desktopPlatforms\":[\"darwin-arm64\",\"linux-x64\",\"linux-arm64\",\"win32-x64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}"
 
 test "only the installed app is updated" {
-    if std.os.target() is .Linux {
-        assert target(real()) == "/home/a/.local/bin/Helm.AppImage"
-        assert target(helm.Config { env: [], ..real() }) == ""
-        assert target(helm.Config { bundle: "dev.helm.linux.test", ..real() }) == ""
-        assert labels(helm.App.new(helm.Config {})) == []
-        assert registration(real(), "p1") == "clientId=app-p1&clientKind=desktop&clientVersion=1.2.0&clientPlatform=linux-x64&canSelfUpdate=true"
-        let deb = helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "/usr/lib/helm/helm", arch: "x64", install_kind: "deb" }
-        assert target(deb) == "" && is_deb(deb)
-        let app_deb = helm.App.new(deb.clone())
-        assert labels(app_deb) == ["Updates are managed by apt (off)"]
-        take(mut app_deb, NEWER)
-        assert labels(app_deb) == ["Helm 1.3.0 is out — update with apt (off)"]
-        assert answer_for(NEWER, "1.2.0", deb) == "Helm 1.3.0 is out. Update it with apt."
-    } else {
-        assert target(real()) == "/Applications/Helm.app"
-        assert target(helm.Config { path: "/Users/a/Downloads/Helm.app", ..real() }) == ""
-        assert target(helm.Config { bundle: "dev.helm.mac.test", ..real() }) == ""
-        assert labels(helm.App.new(helm.Config {})) == []
-        assert registration(real(), "p1") == "clientId=app-p1&clientKind=desktop&clientVersion=1.2.0&clientPlatform=darwin-arm64&canSelfUpdate=true"
+    match std.os.target() {
+        .Linux => {
+            assert target(real()) == "/home/a/.local/bin/Helm.AppImage"
+            assert target(helm.Config { env: [], ..real() }) == ""
+            assert target(helm.Config { bundle: "dev.helm.linux.test", ..real() }) == ""
+            assert labels(helm.App.new(helm.Config {})) == []
+            assert registration(real(), "p1") == "clientId=app-p1&clientKind=desktop&clientVersion=1.2.0&clientPlatform=linux-x64&canSelfUpdate=true"
+            let deb = helm.Config { version: "1.2.0", bundle: helm.RELEASED, path: "/usr/lib/helm/helm", arch: "x64", install_kind: "deb" }
+            assert target(deb) == "" && is_deb(deb)
+            let app_deb = helm.App.new(deb.clone())
+            assert labels(app_deb) == ["Updates are managed by apt (off)"]
+            take(mut app_deb, NEWER)
+            assert labels(app_deb) == ["Helm 1.3.0 is out — update with apt (off)"]
+            assert answer_for(NEWER, "1.2.0", deb) == "Helm 1.3.0 is out. Update it with apt."
+        }
+        .Windows => {
+            assert target(real()) == "C:\\Users\\a\\AppData\\Local\\Programs\\Helm\\helm.exe"
+            assert target(helm.Config { path: "C:\\Users\\a\\Downloads\\helm.exe", ..real() }) == ""
+            assert target(helm.Config { bundle: "dev.helm.windows.test", ..real() }) == ""
+            assert labels(helm.App.new(helm.Config {})) == []
+            assert registration(real(), "p1") == "clientId=app-p1&clientKind=desktop&clientVersion=1.2.0&clientPlatform=win32-x64&canSelfUpdate=true"
+        }
+        _ => {
+            assert target(real()) == "/Applications/Helm.app"
+            assert target(helm.Config { path: "/Users/a/Downloads/Helm.app", ..real() }) == ""
+            assert target(helm.Config { bundle: "dev.helm.mac.test", ..real() }) == ""
+            assert labels(helm.App.new(helm.Config {})) == []
+            assert registration(real(), "p1") == "clientId=app-p1&clientKind=desktop&clientVersion=1.2.0&clientPlatform=darwin-arm64&canSelfUpdate=true"
+        }
     }
 }
 
@@ -55,7 +65,7 @@ test "the one line in the menu" {
     app.updates.want = app.updates.found.clone()
     assert labels(app) == ["Updating to 1.3.0… (off)"]
     app.updates.step = .None
-    take(mut app, NEWER.replace("\"darwin-arm64\",", "").replace("\"linux-x64\",", "").replace("\"linux-arm64\"", ""))
+    take(mut app, NEWER.replace("\"darwin-arm64\",", "").replace("\"linux-x64\",", "").replace("\"linux-arm64\",", "").replace("\"win32-x64\"", ""))
     assert labels(app) == ["Check for Updates…"]
     take(mut app, NEWER.replace("o/r", "o/../r"))
     assert labels(app) == ["Check for Updates…"]
@@ -144,7 +154,7 @@ test "opening the menu checks quietly when stale, stays silent, and updates the 
 
 test "what a check found, in words" {
     assert answer(NEWER, "1.2.0") == "Helm 1.3.0 is out. You can update from Helm's menu or in its settings."
-    assert answer(NEWER.replace("\"darwin-arm64\",", "").replace("\"linux-x64\",", "").replace("\"linux-arm64\"", ""), "1.2.0") == "Helm 1.3.0 is out, but there is no download for this computer yet."
+    assert answer(NEWER.replace("\"darwin-arm64\",", "").replace("\"linux-x64\",", "").replace("\"linux-arm64\",", "").replace("\"win32-x64\"", ""), "1.2.0") == "Helm 1.3.0 is out, but there is no download for this computer yet."
     assert answer(NEWER, "1.3.0") == "Helm 1.3.0 is the newest version."
     assert answer("", "1.3.0").starts_with("Helm could not look for an update.")
     // helmd answers without having reached GitHub.
@@ -154,13 +164,13 @@ test "what a check found, in words" {
 
 test "helmd's order is followed only for this app's file in one release on GitHub" {
     let at = "https://github.com/O/r/releases/download/v1.3.0"
-    let good = "{\"commandId\":\"c\",\"targetVersion\":\"1.3.0\",\"sha256SumsUrl\":\"$at/SHA256SUMS.txt\",\"assets\":[{\"platform\":\"darwin-arm64\",\"name\":\"Helm_1.3.0_aarch64.dmg\",\"url\":\"$at/Helm_1.3.0_aarch64.dmg\"},{\"platform\":\"linux-x64\",\"name\":\"Helm_1.3.0_amd64.AppImage\",\"url\":\"$at/Helm_1.3.0_amd64.AppImage\"},{\"platform\":\"linux-arm64\",\"name\":\"Helm_1.3.0_aarch64.AppImage\",\"url\":\"$at/Helm_1.3.0_aarch64.AppImage\"}]}"
+    let good = "{\"commandId\":\"c\",\"targetVersion\":\"1.3.0\",\"sha256SumsUrl\":\"$at/SHA256SUMS.txt\",\"assets\":[{\"platform\":\"darwin-arm64\",\"name\":\"Helm_1.3.0_aarch64.dmg\",\"url\":\"$at/Helm_1.3.0_aarch64.dmg\"},{\"platform\":\"linux-x64\",\"name\":\"Helm_1.3.0_amd64.AppImage\",\"url\":\"$at/Helm_1.3.0_amd64.AppImage\"},{\"platform\":\"linux-arm64\",\"name\":\"Helm_1.3.0_aarch64.AppImage\",\"url\":\"$at/Helm_1.3.0_aarch64.AppImage\"},{\"platform\":\"win32-x64\",\"name\":\"Helm_1.3.0_x64.zip\",\"url\":\"$at/Helm_1.3.0_x64.zip\"}]}"
     let .Ok(want) = command_for(good, real()) else { assert false; return }
     assert want.repo == "o/r"
     assert want.version == "1.3.0"
     assert command_for(good.replace("$at/SHA", "https://github.com/o/other/releases/download/v1.3.0/SHA"), real()).is_err()
     assert command_for(good.replace("Helm_1.3.0", "Helm_1.2.0"), real()).is_err()
-    assert command_for(good.replace("darwin-arm64", "darwin-x64").replace("linux-x64", "linux-other"), real()).is_err()
+    assert command_for(good.replace("darwin-arm64", "darwin-x64").replace("linux-x64", "linux-other").replace("win32-x64", "win32-other"), real()).is_err()
     assert command_for("{", real()).is_err()
 }
 
@@ -187,6 +197,6 @@ test "which version is newer" {
 }
 
 test "a whole answer of helmd's is understood" {
-    let whole = "{\"repo\":\"o/r\",\"autoUpdate\":false,\"latestVersion\":\"1.3.0\",\"releaseTag\":\"v1.3.0\",\"releaseUrl\":\"https://github.com/o/r/releases/tag/v1.3.0\",\"releaseNotes\":\"## New\\n* \\u00e4 \\\"b\\\"\",\"checkedAt\":\"2026-01-01T00:00:00.000Z\",\"desktopPlatforms\":[\"darwin-arm64\",\"linux-x64\",\"linux-arm64\"],\"pods\":[{\"podId\":\"p\",\"podName\":\"Mac\",\"baseUrl\":\"http://127.0.0.1:4242\",\"daemonVersion\":\"1.2.0\",\"desktopInstalled\":true,\"updateAvailable\":true,\"phase\":\"available\",\"availableComponents\":[\"desktop\"]}],\"clients\":[{\"clientId\":\"app-p\",\"clientKind\":\"desktop\",\"canSelfUpdate\":true}]}"
+    let whole = "{\"repo\":\"o/r\",\"autoUpdate\":false,\"latestVersion\":\"1.3.0\",\"releaseTag\":\"v1.3.0\",\"releaseUrl\":\"https://github.com/o/r/releases/tag/v1.3.0\",\"releaseNotes\":\"## New\\n* \\u00e4 \\\"b\\\"\",\"checkedAt\":\"2026-01-01T00:00:00.000Z\",\"desktopPlatforms\":[\"darwin-arm64\",\"linux-x64\",\"linux-arm64\",\"win32-x64\"],\"pods\":[{\"podId\":\"p\",\"podName\":\"Mac\",\"baseUrl\":\"http://127.0.0.1:4242\",\"daemonVersion\":\"1.2.0\",\"desktopInstalled\":true,\"updateAvailable\":true,\"phase\":\"available\",\"availableComponents\":[\"desktop\"]}],\"clients\":[{\"clientId\":\"app-p\",\"clientKind\":\"desktop\",\"canSelfUpdate\":true}]}"
     assert answer(whole, "1.2.0").starts_with("Helm 1.3.0 is out. You can update")
 }

@@ -144,6 +144,7 @@ function MessageBlocks({
   busy = false,
   cachedMarkdown = true,
   onJumpToCitation,
+  onDraftMessage,
 }: {
   blocks: readonly MessageBlock[];
   threadId?: ThreadId;
@@ -152,6 +153,7 @@ function MessageBlocks({
   busy?: boolean;
   cachedMarkdown?: boolean;
   onJumpToCitation?: (citation: MessageCitation) => void;
+  onDraftMessage?: (text: string) => void;
 }) {
   const tail = blocks.at(-1);
   const nodes: ReactNode[] = [];
@@ -196,7 +198,7 @@ function MessageBlocks({
         </div>,
       );
     } else if (part.kind === "ui") {
-      nodes.push(<UiPart key={`ui:${part.ui.id}`} ui={part.ui} call={part.call} compact={compact} />);
+      nodes.push(<UiPart key={`ui:${part.ui.id}`} ui={part.ui} call={part.call} compact={compact} onDraftMessage={onDraftMessage} />);
     } else if (part.kind === "context") {
       nodes.push(<ContextPartChip key={`ctx:${i}`} part={part} align="start" />);
     } else if (part.kind === "citation") {
@@ -231,6 +233,7 @@ export const MessageRow = memo(function MessageRow({
   focused,
   onFork,
   onJumpToCitation,
+  onDraftMessage,
   hideToolCalls = false,
   continued = false,
   usage,
@@ -245,6 +248,7 @@ export const MessageRow = memo(function MessageRow({
   usage?: { run: AgentRun; toolCount: number };
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   onJumpToCitation?: (citation: MessageCitation) => void;
+  onDraftMessage?: (text: string) => void;
   hideToolCalls?: boolean;
   continued?: boolean;
   compact?: boolean;
@@ -330,7 +334,7 @@ export const MessageRow = memo(function MessageRow({
           {trailingContexts.map((part, idx) => <ContextPartChip key={idx} part={part} align="end" />)}
           {attachmentList.length > 0 && <MessageAttachments attachments={attachmentList} align="end" />}
         </div>
-        {uiParts.map((part) => <UiPart key={part.ui.id} ui={part.ui} call={part.call} compact={compact} />)}
+        {uiParts.map((part) => <UiPart key={part.ui.id} ui={part.ui} call={part.call} compact={compact} onDraftMessage={onDraftMessage} />)}
         {toolBlocks.map((b) => <ToolGroup key={b.group.key} group={b.group} threadId={message.threadId} compact />)}
         <MessageActions align="end" className="mt-1" copyText={copyText} createdAt={message.createdAt} machine={machine} onFork={fork} forking={action.busy} />
       </article>
@@ -350,7 +354,7 @@ export const MessageRow = memo(function MessageRow({
       className={cx("group/msg flex min-w-0 flex-col outline-none", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}
     >
       {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
-      <MessageBlocks blocks={blocks} threadId={message.threadId} compact={compact} onJumpToCitation={onJumpToCitation} />
+      <MessageBlocks blocks={blocks} threadId={message.threadId} compact={compact} onJumpToCitation={onJumpToCitation} onDraftMessage={onDraftMessage} />
       <MessageActions
         className="mt-1"
         copyText={copyText}
@@ -404,6 +408,7 @@ const LiveRow = memo(function LiveRow({
   last = true,
   compact = false,
   onGrow,
+  onDraftMessage,
 }: {
   id: string;
   threadId?: ThreadId;
@@ -413,6 +418,7 @@ const LiveRow = memo(function LiveRow({
   last?: boolean;
   compact?: boolean;
   onGrow?: () => void;
+  onDraftMessage?: (text: string) => void;
 }) {
   const stream = useHelmStore((state) => state.streaming[id]);
   const uis = useHelmStore((state) => (threadId ? state.chatUis[threadId] : undefined));
@@ -458,7 +464,7 @@ const LiveRow = memo(function LiveRow({
     <article ref={row} aria-live="polite" aria-busy="true" data-streaming className="flex min-w-0 flex-col">
       {!continued && <AuthorLine slug={slug} name={name ?? "Helm"} live />}
       {!allBlocks.length && <ThinkingIndicator />}
-      <MessageBlocks blocks={blocks} threadId={threadId} compact={compact} streaming busy={busy} cachedMarkdown={false} />
+      <MessageBlocks blocks={blocks} threadId={threadId} compact={compact} streaming busy={busy} cachedMarkdown={false} onDraftMessage={onDraftMessage} />
       {last && tail?.kind === "tools" && !busy && <div className="mt-1.5 flex"><ThinkingIndicator /></div>}
       {background.length > 0 && <RunningCommands calls={background} />}
     </article>
@@ -860,6 +866,7 @@ const TimelineRowsList = memo(function TimelineRowsList({
   compact,
   onFork,
   onJumpToCitation,
+  onDraftMessage,
 }: {
   rows: readonly TimelineRow[];
   threadId?: ThreadId;
@@ -869,6 +876,7 @@ const TimelineRowsList = memo(function TimelineRowsList({
   compact: boolean;
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   onJumpToCitation?: (citation: MessageCitation) => void;
+  onDraftMessage?: (text: string) => void;
 }) {
   const renderEmbedded = useCallback(
     (childId: ThreadId) => <Transcript threadId={childId} size="side" showMinimap={false} />,
@@ -931,12 +939,22 @@ const TimelineRowsList = memo(function TimelineRowsList({
                 focused={row.message.id === focusMessageId}
                 onFork={onFork}
                 onJumpToCitation={onJumpToCitation}
+                onDraftMessage={onDraftMessage}
                 continued={row.continued}
                 usage={row.usage}
                 compact={compact}
               />
             );
             return row.cutShort ? <Fragment key={row.key}>{msgEl}<StoppedNote text={row.cutShort} /></Fragment> : msgEl;
+          }
+          case "ui": {
+            const uiEl = (
+              <article key={row.key} data-ui-row={row.ui.id} className="flex min-w-0 flex-col">
+                {!row.continued && <AuthorLine slug={agentSlug} name={agentName ?? "Helm"} />}
+                <UiPart ui={row.ui} compact={compact} onDraftMessage={onDraftMessage} />
+              </article>
+            );
+            return row.cutShort ? <Fragment key={row.key}>{uiEl}<StoppedNote text={row.cutShort} /></Fragment> : uiEl;
           }
           case "waiting_note":
             return <WaitingNote key={row.key} run={row.run} />;
@@ -969,6 +987,7 @@ export function Transcript({
   docked = false,
   onQuote,
   onJumpToCitation,
+  onDraftMessage,
   hideRoutineTools = false,
   showMinimap = size === "full",
 }: {
@@ -980,6 +999,7 @@ export function Transcript({
   docked?: boolean;
   onQuote?: QuoteHandler;
   onJumpToCitation?: (citation: MessageCitation) => void;
+  onDraftMessage?: (text: string) => void;
   hideRoutineTools?: boolean;
   showMinimap?: boolean;
 }) {
@@ -996,6 +1016,22 @@ export function Transcript({
   })));
   const { messages: messagesForThread, chatUis, agentSlug, agentName, hasOlder, failedRun, missedRun } = view;
   const pending = useMemo(() => (view.pendingIds ? view.pendingIds.split("\n") : []), [view.pendingIds]);
+  // Track UI ids currently rendered inside live streams so standalone rows never duplicate them while streaming,
+  // without changing reference on every streamed text delta.
+  const liveUiIdsKey = useHelmStore((state) => {
+    if (!threadId) return "";
+    const threadUis = state.chatUis[threadId];
+    if (!threadUis?.length) return "";
+    const ids: string[] = [];
+    for (const [id, stream] of Object.entries(state.streaming)) {
+      if (stream.threadId !== threadId) continue;
+      for (const part of liveParts(toLiveMessage(id as ThreadMessage["id"], stream, threadUis), { uis: threadUis })) {
+        if (part.kind === "ui") ids.push(part.ui.id);
+      }
+    }
+    return ids.sort().join("\n");
+  });
+  const liveUiIds = useMemo(() => (liveUiIdsKey ? new Set(liveUiIdsKey.split("\n")) : undefined), [liveUiIdsKey]);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -1072,23 +1108,26 @@ export function Transcript({
 
   // Split settled rows (before live) from waiting messages & tail banners (after live).
   const { beforeLive, waitingRows, tailRows, streamingContinues } = useMemo(() => {
-    const splitAt = historyRows.findIndex(
+    const visibleHistory = liveUiIds
+      ? historyRows.filter((row) => !(row.kind === "ui" && liveUiIds.has(row.ui.id)))
+      : historyRows;
+    const splitAt = visibleHistory.findIndex(
       (row) => (row.kind === "message" && row.waiting) || row.kind === "waiting_note" || row.kind === "failed_run" || row.kind === "missed_run",
     );
-    const before = splitAt === -1 ? historyRows : historyRows.slice(0, splitAt);
-    const rest = splitAt === -1 ? [] : historyRows.slice(splitAt);
+    const before = splitAt === -1 ? visibleHistory : visibleHistory.slice(0, splitAt);
+    const rest = splitAt === -1 ? [] : visibleHistory.slice(splitAt);
     const waiting = rest.filter((row) => row.kind === "message" && row.waiting);
     const tail = rest.filter((row) => !(row.kind === "message" && row.waiting));
     let continues = false;
     for (let i = before.length - 1; i >= 0; i--) {
       const r = before[i]!;
       if (r.kind === "moved") continue;
-      if (r.kind === "tools") continues = true;
+      if (r.kind === "tools" || r.kind === "ui") continues = true;
       else if (r.kind === "message") continues = r.message.authorType === "agent";
       break;
     }
     return { beforeLive: before, waitingRows: waiting, tailRows: tail, streamingContinues: continues };
-  }, [historyRows]);
+  }, [historyRows, liveUiIds]);
 
   const minimapMessages = useMemo(
     () =>
@@ -1158,6 +1197,7 @@ export function Transcript({
         compact={compact}
         onFork={onFork}
         onJumpToCitation={onJumpToCitation}
+        onDraftMessage={onDraftMessage}
       />
       {pending.map((id, index) => (
         <LiveRow
@@ -1170,6 +1210,7 @@ export function Transcript({
           last={index === pending.length - 1}
           compact={compact}
           onGrow={followBottom}
+          onDraftMessage={onDraftMessage}
         />
       ))}
       {waitingRows.length > 0 && (
@@ -1183,6 +1224,7 @@ export function Transcript({
             compact={compact}
             onFork={onFork}
             onJumpToCitation={onJumpToCitation}
+            onDraftMessage={onDraftMessage}
           />
         </div>
       )}
@@ -1196,6 +1238,7 @@ export function Transcript({
           compact={compact}
           onFork={onFork}
           onJumpToCitation={onJumpToCitation}
+          onDraftMessage={onDraftMessage}
         />
       )}
     </div>

@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { Check, Copy, FileText } from "lucide-react";
 import {
+  appActionId,
+  isActionVisibleForRow,
   readField,
   renderConfirmText,
   type AppAction,
@@ -124,6 +126,8 @@ export function DetailPart({
   const statusValue = statusField ? readField(record, statusField.field) : undefined;
 
   const triggerAction = (act: AppAction, triggerEl: HTMLElement | null) => {
+    const actionKey = appActionId({ kind: "detailAction", action: act });
+    if (!actionKey) return;
     const args = resolveActionArgs(act.input, {
       params: ctx.params,
       filters: ctx.filters,
@@ -136,7 +140,7 @@ export function DetailPart({
       ? renderConfirmText(act.confirm.message, { count: 1, record })
       : `This will run “${act.label}” on ${titleText}.`;
     void ctx.runAction({
-      actionKey: `detail:${componentId}:${act.id ?? act.tool}`,
+      actionKey,
       label: act.label,
       anchor: `detail:${componentId}`,
       componentId,
@@ -160,8 +164,10 @@ export function DetailPart({
     });
   };
 
+  const visibleActions = actions.filter((act) => isActionVisibleForRow(act, record));
+
   const renderActionButtons = (fullWidth?: boolean) =>
-    actions.map((act, i) => (
+    visibleActions.map((act, i) => (
       <button
         key={act.id ?? `${act.tool}-${i}`}
         type="button"
@@ -210,7 +216,7 @@ export function DetailPart({
             <CellValueDisplay value={statusValue} format="badge" now={ctx.now} />
           )}
         </div>
-        {!narrow && actions.length > 0 && (
+        {!narrow && visibleActions.length > 0 && (
           <div className="flex flex-wrap items-center gap-2" data-detail-actions="top">
             {renderActionButtons()}
           </div>
@@ -307,7 +313,7 @@ export function DetailPart({
       </div>
 
       {/* Narrow (420px): actions pinned cleanly at the foot of the screen */}
-      {narrow && actions.length > 0 && (
+      {narrow && visibleActions.length > 0 && (
         <div
           data-detail-actions="foot"
           className="sticky bottom-2 z-20 flex flex-col gap-2"
@@ -320,7 +326,7 @@ export function DetailPart({
             />
           )}
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line-2 bg-raised/95 p-2.5 shadow-pop backdrop-blur-md">
-            {renderActionButtons(actions.length <= 2)}
+            {renderActionButtons(visibleActions.length <= 2)}
           </div>
         </div>
       )}

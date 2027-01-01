@@ -943,7 +943,8 @@ export class HubClient implements HubAgents, HubLlm {
 
   /** Ask the Hub which providers this person may use, unless the last answer is younger than `maxAgeMs`. */
   private loadProviders(maxAgeMs: number): Promise<void> {
-    if (this.providers && this.now() - this.providers.at < maxAgeMs) return Promise.resolve();
+    const now = this.now();
+    if (this.providers && this.providers.at <= now && now - this.providers.at < maxAgeMs) return Promise.resolve();
     return (this.providersLoading ??= (async () => {
       const base = this.active();
       if (!base) return;

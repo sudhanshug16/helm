@@ -2,15 +2,17 @@ import { useMemo, useState } from "react";
 import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, Users } from "lucide-react";
 import { staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { summarizeAppAccess } from "./app-helpers";
 
 export interface ShareSheetProps {
   summary: AppSummary;
   doc: AppDoc;
+  /** Caller's company role so the sheet can tell non-editors honestly when an admin will review first. */
+  userRole?: HubUserRole | null;
+  companyName?: string;
   /** Pre-computed plain-English description of what changed since the last shared version. */
   defaultChangeWords?: string;
-  /** Current person's role in the company Hub (used to explain approval upfront for non-editors). */
-  userRole?: HubUserRole | null;
   onShare(input: {
     name: string;
     about: string;
@@ -21,14 +23,24 @@ export interface ShareSheetProps {
   onClose(): void;
 }
 
-export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare, onFixIssues, onClose }: ShareSheetProps) {
+export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
-  const needsApprovalHint = userRole === "person";
-  const initialAbout = summary.about || doc.description || "";
-  const [name, setName] = useState(doc.name);
-  const [about, setAbout] = useState(initialAbout);
-  const [audience, setAudience] = useState<"everybody" | "opt_in">("everybody");
-  const [changeWords, setChangeWords] = useState(defaultChangeWords || "");
+  const needsReview = userRole === "person";
+  const coLabel = companyName?.trim() || "the company";
+  const savedValues = useMemo(
+    () => ({
+      name: doc.name,
+      about: summary.about || doc.description || "",
+      audience: "everybody",
+      changeWords: defaultChangeWords || "",
+    }),
+    [doc.name, summary.about, doc.description, defaultChangeWords],
+  );
+  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(`app.share.${doc.id}`, savedValues);
+  const name = String(values.name ?? "");
+  const about = String(values.about ?? "");
+  const audience = values.audience === "opt_in" ? "opt_in" : "everybody";
+  const changeWords = String(values.changeWords ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<{ state: "waiting" | "live"; release: number; message: string }>();
@@ -47,6 +59,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
         audience,
         ...(isUpdate && changeWords.trim() ? { words: changeWords.trim() } : {}),
       });
+      clearForm();
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't share right now. Try again.");
@@ -112,9 +125,15 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
                 maxLength={120}
                 placeholder="e.g. Late Rush Orders"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => setField("name", e.target.value)}
                 className="field h-9 text-sm"
               />
+              {Object.prototype.hasOwnProperty.call(remoteChanges, "name") && (
+                <span data-field-remote-change="name" className="flex items-center gap-2 text-2xs font-normal text-fg-3">
+                  <span className="min-w-0 truncate">Updated elsewhere: <span className="font-medium text-fg-2">{formatRemoteFieldValue(remoteChanges.name)}</span></span>
+                  <button type="button" className="shrink-0 font-medium text-fg hover:underline" onClick={() => useRemoteValue("name")}>Use it</button>
+                </span>
+              )}
             </label>
             <label htmlFor="share-app-about" className="flex flex-col gap-1 text-xs font-medium text-fg-2">
               <span>One line about what it does</span>
@@ -127,9 +146,15 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
                 maxLength={500}
                 placeholder="e.g. Today's late orders with one-click driver messages"
                 value={about}
-                onChange={(e) => setAbout(e.target.value)}
+                onChange={(e) => setField("about", e.target.value)}
                 className="field h-9 text-sm"
               />
+              {Object.prototype.hasOwnProperty.call(remoteChanges, "about") && (
+                <span data-field-remote-change="about" className="flex items-center gap-2 text-2xs font-normal text-fg-3">
+                  <span className="min-w-0 truncate">Updated elsewhere: <span className="font-medium text-fg-2">{formatRemoteFieldValue(remoteChanges.about)}</span></span>
+                  <button type="button" className="shrink-0 font-medium text-fg hover:underline" onClick={() => useRemoteValue("about")}>Use it</button>
+                </span>
+              )}
             </label>
           </div>
 
@@ -141,7 +166,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
                 rows={2}
                 maxLength={500}
                 value={changeWords}
-                onChange={(e) => setChangeWords(e.target.value)}
+                onChange={(e) => setField("changeWords", e.target.value)}
                 placeholder="e.g. Added a priority filter and bag count"
                 className="field text-sm"
               />
@@ -156,7 +181,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
                 type="button"
                 role="radio"
                 aria-checked={audience === "everybody"}
-                onClick={() => setAudience("everybody")}
+                onClick={() => setField("audience", "everybody")}
                 className={cx(
                   "flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors",
                   audience === "everybody" ? "border-fg bg-active/70" : "border-line bg-field hover:border-line-2",
@@ -165,14 +190,18 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
                 <Users size={15} className="mt-0.5 shrink-0 text-fg-2" />
                 <span className="flex flex-col gap-0.5">
                   <span className="text-xs font-semibold text-fg">Everybody</span>
-                  <span className="text-2xs leading-snug text-fg-3">Added to Apps for everyone in the company</span>
+                  <span className="text-2xs leading-snug text-fg-3">
+                    {needsReview
+                      ? "Added to company setup for everyone once an admin approves it"
+                      : "Added to company setup — arrives in everyone's Apps on join and next sync"}
+                  </span>
                 </span>
               </button>
               <button
                 type="button"
                 role="radio"
                 aria-checked={audience === "opt_in"}
-                onClick={() => setAudience("opt_in")}
+                onClick={() => setField("audience", "opt_in")}
                 className={cx(
                   "flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors",
                   audience === "opt_in" ? "border-fg bg-active/70" : "border-line bg-field hover:border-line-2",
@@ -181,7 +210,9 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
                 <Globe size={15} className="mt-0.5 shrink-0 text-fg-2" />
                 <span className="flex flex-col gap-0.5">
                   <span className="text-xs font-semibold text-fg">Whoever wants it</span>
-                  <span className="text-2xs leading-snug text-fg-3">Listed under More from the company to get in one click</span>
+                  <span className="text-2xs leading-snug text-fg-3">
+                    Listed under More from {coLabel} to get in one click
+                  </span>
                 </span>
               </button>
             </div>
@@ -232,10 +263,10 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
             </div>
           )}
 
-          {needsApprovalHint && (
-            <div className="flex items-start gap-2 rounded-xl border border-line bg-field px-3 py-2.5 text-xs text-fg-2" data-share-approval-hint>
+          {needsReview && (
+            <div className="flex items-start gap-2 rounded-xl border border-line bg-field px-3 py-2 text-xs text-fg-2" data-share-approval-note data-share-approval-hint>
               <Info size={14} className="mt-0.5 shrink-0 text-fg-3" />
-              <span>An admin will review this before it goes live for your company.</span>
+              <span>An admin will review what this app reads and changes before it goes live for {coLabel}.</span>
             </div>
           )}
 
@@ -255,13 +286,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, userRole, onShare
               disabled={busy || !name.trim() || blockers.length > 0}
             >
               {busy && <Spinner size={12} className="text-primary-ink" />}
-              {needsApprovalHint
-                ? isUpdate
-                  ? "Send update for approval"
-                  : "Send for approval"
-                : isUpdate
-                  ? "Share the new version"
-                  : "Share"}
+              {needsReview ? (isUpdate ? "Send update for approval" : "Send for approval") : isUpdate ? "Share the new version" : "Share"}
             </button>
           </div>
         </form>

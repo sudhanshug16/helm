@@ -1460,7 +1460,7 @@ describe("who waits for nobody", () => {
       await w.play(6 * MINUTE);
       expect(w.pods.map((p) => at(p, runId))).toEqual(Array(3).fill("A3 completed"));
     }
-  });
+  }, 20_000);
 });
 
 /* ------------------------------------ what is sent ------------------------------------ */

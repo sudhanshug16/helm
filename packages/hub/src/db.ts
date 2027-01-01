@@ -4,8 +4,12 @@ import {
   HUB_API_KEY_PROVIDER_TYPES,
   HubAccountAccessSchema,
   HubAccountKindSchema,
+  HubAppPartRecallSchema,
+  inferHubAppPartRecallKind,
   type HubAccountAccess,
   type HubAccountKind,
+  type HubAppPartRecall,
+  type HubRecalledApp,
   type HubAuditEntry,
   type HubAutomationRunReport,
   type HubBirdseyeProviderBreakdown,
@@ -799,6 +803,17 @@ CREATE TABLE hub_setup_release_docs (
   number INTEGER PRIMARY KEY REFERENCES hub_setup_releases(number) ON DELETE CASCADE,
   setup_json TEXT NOT NULL
 );
+
+CREATE TABLE hub_idempotency (
+  scope TEXT NOT NULL,
+  actor_key TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (scope, actor_key, request_id)
+);
+CREATE INDEX idx_hub_idempotency_created ON hub_idempotency(created_at);
 `,
   },
 ];
@@ -836,12 +851,7 @@ export interface HubUser {
 
 export type HubAppState = "waiting" | "live" | "withdrawn";
 export type HubAppAudience = "everybody" | "opt_in";
-
-export interface HubAppPartRecall {
-  targetId: string;
-  reason: string;
-  at: string;
-}
+export type { HubAppPartRecall, HubRecalledApp };
 
 export interface HubAppRecord {
   id: string;
@@ -3097,7 +3107,21 @@ export class HubStore {
       latestCommit: r.latest_commit,
       latestHash: r.latest_hash,
       locks: parseJson<string[]>(r.locks_json, []),
-      recalls: parseJson<HubAppPartRecall[]>(r.recalls_json, []),
+      recalls: parseJson<unknown[]>(r.recalls_json, []).flatMap((raw) => {
+        if (!raw || typeof raw !== "object") return [];
+        const obj = raw as Record<string, unknown>;
+        const targetId = typeof obj.targetId === "string" ? obj.targetId : "";
+        if (!targetId) return [];
+        const parsed = HubAppPartRecallSchema.safeParse({
+          targetId,
+          kind: obj.kind ?? inferHubAppPartRecallKind(targetId),
+          mode: obj.mode ?? "remove",
+          ...(typeof obj.replacementId === "string" && obj.replacementId ? { replacementId: obj.replacementId } : {}),
+          reason: typeof obj.reason === "string" && obj.reason.trim() ? obj.reason : "Removed by an admin.",
+          at: typeof obj.at === "string" ? obj.at : "",
+        });
+        return parsed.success ? [parsed.data] : [];
+      }),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     };
@@ -3306,17 +3330,24 @@ export class HubStore {
     return rows.map((r) => this.toHubApp(r));
   }
 
-  listRecalledAppsForUser(userId: string): { hubAppId: string; name: string; reason: string; at: string }[] {
+  hasUserHubInstall(appId: string, userId: string): boolean {
+    const row = this.raw
+      .query("SELECT 1 AS found FROM hub_installs WHERE app_id = ? AND user_id = ? LIMIT 1")
+      .get(appId, userId) as { found: number } | null;
+    return row !== null;
+  }
+
+  listRecalledAppsForUser(userId: string): HubRecalledApp[] {
     const rows = this.raw
       .query(
         `SELECT a.id, a.name, a.state_reason, a.updated_at
          FROM hub_apps a
-         JOIN hub_installs i ON i.app_id = a.id
-         WHERE i.user_id = ? AND a.recalled = 1
+         WHERE a.recalled = 1
+           AND (a.release > 0 OR EXISTS (SELECT 1 FROM hub_installs i WHERE i.app_id = a.id AND i.user_id = ?))
          ORDER BY a.updated_at DESC`,
       )
       .all(userId) as { id: string; name: string; state_reason: string; updated_at: string }[];
-    return rows.map((r) => ({ hubAppId: r.id, name: r.name, reason: r.state_reason, at: r.updated_at }));
+    return rows.map((r) => ({ hubAppId: r.id as HubRecalledApp["hubAppId"], name: r.name, reason: r.state_reason, at: r.updated_at }));
   }
 
   /** Cheap aggregate fingerprint for `GET /api/apps` ETag computation without loading app docs. */
@@ -3326,14 +3357,24 @@ export class HubStore {
       .query(`SELECT COUNT(*) AS cnt, COALESCE(SUM(release), 0) AS rels, COALESCE(MAX(updated_at), '') AS max_at FROM hub_apps ${where}`)
       .get() as { cnt: number; rels: number; max_at: string };
     let installPart = "anon";
-    if (opts.userId) {
+    if (opts.includeHidden) {
+      const allInst = this.raw
+        .query(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(i.release), 0) AS rels, COALESCE(MAX(i.at), '') AS max_at
+           FROM hub_installs i JOIN hub_users u ON u.id = i.user_id WHERE u.disabled = 0`,
+        )
+        .get() as { cnt: number; rels: number; max_at: string };
+      installPart = `all:${allInst.cnt}:${allInst.rels}:${allInst.max_at}`;
+    } else if (opts.userId) {
       const inst = this.raw
         .query("SELECT COUNT(*) AS cnt, COALESCE(SUM(release), 0) AS rels, COALESCE(MAX(at), '') AS max_at FROM hub_installs WHERE user_id = ?")
         .get(opts.userId) as { cnt: number; rels: number; max_at: string };
       const rec = this.raw
         .query(
           `SELECT COUNT(*) AS cnt, COALESCE(MAX(a.updated_at), '') AS max_at
-           FROM hub_apps a JOIN hub_installs i ON i.app_id = a.id WHERE i.user_id = ? AND a.recalled = 1`,
+           FROM hub_apps a
+           WHERE a.recalled = 1
+             AND (a.release > 0 OR EXISTS (SELECT 1 FROM hub_installs i WHERE i.app_id = a.id AND i.user_id = ?))`,
         )
         .get(opts.userId) as { cnt: number; max_at: string };
       installPart = `${inst.cnt}:${inst.rels}:${inst.max_at}|rec:${rec.cnt}:${rec.max_at}`;
@@ -3347,6 +3388,15 @@ export class HubStore {
     this.raw
       .query("UPDATE hub_apps SET state = ?, recalled = ?, state_reason = ?, updated_at = ? WHERE id = ?")
       .run(state, (opts.recalled ?? existing.recalled) ? 1 : 0, opts.reason ?? existing.stateReason, nowIso(), id);
+    return this.getHubApp(id);
+  }
+
+  updateHubAppAudience(id: string, audience: "everybody" | "opt_in"): HubAppRecord | null {
+    const existing = this.getHubApp(id);
+    if (!existing) return null;
+    this.raw
+      .query("UPDATE hub_apps SET audience = ?, updated_at = ? WHERE id = ?")
+      .run(audience, nowIso(), id);
     return this.getHubApp(id);
   }
 
@@ -3579,6 +3629,37 @@ export class HubStore {
     return this.raw.query("DELETE FROM hub_installs WHERE app_id = ? AND user_id = ?").run(appId, userId).changes > 0;
   }
 
+  /** Replace a user's reported installed company apps in one transaction (called on pod sync). */
+  syncUserHubInstalls(userId: string, installed: readonly { appId: string; release: number }[]): HubInstallRecord[] {
+    const at = nowIso();
+    const valid: { appId: string; release: number }[] = [];
+    const seen = new Set<string>();
+    for (const item of installed) {
+      if (seen.has(item.appId)) continue;
+      const app = this.getHubApp(item.appId);
+      if (!app || app.recalled) continue;
+      seen.add(item.appId);
+      valid.push({ appId: item.appId, release: Math.max(1, Math.trunc(item.release || app.release || 1)) });
+    }
+    this.raw.transaction(() => {
+      const existing = this.listUserHubInstalls(userId);
+      for (const prev of existing) {
+        if (!seen.has(prev.appId)) {
+          this.raw.query("DELETE FROM hub_installs WHERE app_id = ? AND user_id = ?").run(prev.appId, userId);
+        }
+      }
+      for (const item of valid) {
+        this.raw
+          .query(
+            `INSERT INTO hub_installs (app_id, user_id, release, at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(app_id, user_id) DO UPDATE SET release = excluded.release, at = excluded.at`,
+          )
+          .run(item.appId, userId, item.release, at);
+      }
+    })();
+    return this.listUserHubInstalls(userId);
+  }
+
   listUserHubInstalls(userId: string): HubInstallRecord[] {
     const rows = this.raw
       .query("SELECT app_id, user_id, release, at FROM hub_installs WHERE user_id = ? ORDER BY at DESC")
@@ -3587,7 +3668,14 @@ export class HubStore {
   }
 
   countHubAppInstalls(appId: string): number {
-    const row = this.raw.query("SELECT COUNT(*) AS cnt FROM hub_installs WHERE app_id = ?").get(appId) as { cnt: number };
+    const row = this.raw
+      .query(
+        `SELECT COUNT(DISTINCT i.user_id) AS cnt
+         FROM hub_installs i
+         JOIN hub_users u ON u.id = i.user_id
+         WHERE i.app_id = ? AND u.disabled = 0`,
+      )
+      .get(appId) as { cnt: number };
     return row.cnt;
   }
 
@@ -3670,5 +3758,42 @@ export class HubStore {
       .query("SELECT * FROM hub_setup_releases ORDER BY number DESC LIMIT ? OFFSET ?")
       .all(limit, offset) as Parameters<HubStore["toHubSetupRelease"]>[0][];
     return rows.map((r) => this.toHubSetupRelease(r));
+  }
+
+  getIdempotencyRecord(
+    scope: string,
+    actorKey: string,
+    requestId: string,
+  ): { statusCode: number; responseJson: string } | null {
+    const row = this.raw
+      .query(
+        "SELECT status_code, response_json FROM hub_idempotency WHERE scope = ? AND actor_key = ? AND request_id = ?",
+      )
+      .get(scope, actorKey, requestId) as { status_code: number; response_json: string } | null;
+    if (!row) return null;
+    return { statusCode: row.status_code, responseJson: row.response_json };
+  }
+
+  putIdempotencyRecord(
+    scope: string,
+    actorKey: string,
+    requestId: string,
+    statusCode: number,
+    responseJson: string,
+    at = nowIso(),
+  ): void {
+    this.raw
+      .query(
+        `INSERT OR IGNORE INTO hub_idempotency (scope, actor_key, request_id, status_code, response_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(scope, actorKey, requestId, statusCode, responseJson, at);
+  }
+
+  /** Remove idempotency records older than 30 days (same retention window as done events). */
+  pruneIdempotencyRecords(now = Date.now(), maxAgeMs = DONE_EVENTS_KEPT_MS): number {
+    const cutoff = new Date(now - maxAgeMs).toISOString();
+    const res = this.raw.query("DELETE FROM hub_idempotency WHERE created_at < ?").run(cutoff);
+    return res.changes;
   }
 }

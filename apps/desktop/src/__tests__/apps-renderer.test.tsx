@@ -877,15 +877,16 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
     };
 
     let failComment = true;
+    const commentsList = [{ id: "c1", at: new Date(NOW - 600_000).toISOString(), by: "Samir Patel", text: "On my way." }];
     const api = makeStubApi({
-      recordComments: async (input) => {
-        if (input.addText && failComment) throw new Error("Network hiccup");
-        return {
-          items: [
-            { id: "c1", at: new Date(NOW - 600_000).toISOString(), by: "Samir Patel", text: "On my way." },
-            ...(input.addText ? [{ id: "c2", at: new Date(NOW).toISOString(), by: "Me", text: input.addText }] : []),
-          ],
-        };
+      recordComments: async () => ({ items: [...commentsList] }),
+      action: async (input) => {
+        if (failComment) {
+          return { ok: false, status: "error", requestId: input.requestId, message: "Network hiccup" };
+        }
+        const text = String(input.args?.text ?? "");
+        commentsList.push({ id: `c${commentsList.length + 1}`, at: new Date(NOW).toISOString(), by: "Me", text });
+        return { ok: true, status: "done", requestId: input.requestId, message: "Comment posted." };
       },
     });
 
@@ -909,7 +910,10 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
     // Try posting a comment when it fails -> draft text stays intact!
     const textarea = view.container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Add a comment"]')!;
     await typeInto(textarea, "Call on arrival");
-    const postBtn = [...view.container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Post")!;
+    const postBtn = [...view.container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Send comment to"),
+    )!;
+    expect(postBtn).toBeTruthy();
     await act(async () => postBtn.click());
 
     expect(textarea.value).toBe("Call on arrival");
@@ -1049,7 +1053,7 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
       expect(pageText).not.toContain(bad);
     }
 
-    const fixBtn = [...errCard!.querySelectorAll("button")].find((b) => b.textContent?.includes("Fix with Helm"))!;
+    const fixBtn = [...errCard!.querySelectorAll("button")].find((b) => b.textContent?.includes("Ask Helm to fix it"))!;
     await act(async () => fixBtn.click());
     expect(fixedWithHelm).toBe(true);
 

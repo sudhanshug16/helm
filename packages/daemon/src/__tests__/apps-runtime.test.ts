@@ -145,8 +145,8 @@ describe("Apps runtime: once-per-press actions & uncertainty", () => {
 
     const reqId = "press_double_click_1";
     const [first, second] = await Promise.all([
-      env.runtime.action({ appId: doc.id, componentId: "cmp_btn1", actionKey: "Send SMS", requestId: reqId, confirmed: true }),
-      env.runtime.action({ appId: doc.id, componentId: "cmp_btn1", actionKey: "Send SMS", requestId: reqId, confirmed: true }),
+      env.runtime.action({ appId: doc.id, componentId: "cmp_btn1", actionKey: "cmp_btn1", requestId: reqId, confirmed: true }),
+      env.runtime.action({ appId: doc.id, componentId: "cmp_btn1", actionKey: "cmp_btn1", requestId: reqId, confirmed: true }),
     ]);
 
     expect(first.ok).toBe(true);
@@ -156,7 +156,7 @@ describe("Apps runtime: once-per-press actions & uncertainty", () => {
     expect(env.laundry.sideEffects.filter((e) => e.tool === "orders_send_sms")).toHaveLength(1);
 
     // A third replay after completion also never sends again.
-    const third = await env.runtime.action({ appId: doc.id, componentId: "cmp_btn1", actionKey: "Send SMS", requestId: reqId, confirmed: true });
+    const third = await env.runtime.action({ appId: doc.id, componentId: "cmp_btn1", actionKey: "cmp_btn1", requestId: reqId, confirmed: true });
     expect(third.status).toBe("done");
     expect(env.laundry.sideEffects.filter((e) => e.tool === "orders_send_sms")).toHaveLength(1);
   });
@@ -193,7 +193,7 @@ describe("Apps runtime: once-per-press actions & uncertainty", () => {
     const res = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_btn1",
-      actionKey: "Send SMS",
+      actionKey: "cmp_btn1",
       requestId: reqId,
       confirmed: true,
     });
@@ -214,7 +214,7 @@ describe("Apps runtime: once-per-press actions & uncertainty", () => {
     const retry = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_btn1",
-      actionKey: "Send SMS",
+      actionKey: "cmp_btn1",
       requestId: reqId,
       confirmed: true,
     });
@@ -273,7 +273,7 @@ describe("Apps runtime: once-per-press actions & uncertainty", () => {
     const afterRestart = await restarted.action({
       appId: doc.id,
       componentId: "cmp_btn1",
-      actionKey: "Send SMS",
+      actionKey: "cmp_btn1",
       requestId: reqId,
       confirmed: true,
     });
@@ -327,7 +327,7 @@ describe("Apps runtime: confirmation safety & dangerous tools", () => {
     const preview = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_sneaky",
-      actionKey: "Tidy up",
+      actionKey: "cmp_sneaky",
       requestId: "req_sneaky_1",
       confirmed: false,
     });
@@ -452,7 +452,7 @@ describe("Apps runtime: confirmation safety & dangerous tools", () => {
     const dry = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_btn1",
-      actionKey: "Send SMS",
+      actionKey: "cmp_btn1",
       requestId: "req_dry_1",
       dryRun: true,
       confirmed: true,
@@ -519,7 +519,7 @@ describe("Apps runtime: kind permission messages", () => {
     const actRes = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_ref1",
-      actionKey: "Refund order",
+      actionKey: "cmp_ref1",
       requestId: "req_perm_refund",
       confirmed: true,
     });
@@ -1055,7 +1055,7 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     const localFail = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_form1",
-      actionKey: "submit",
+      actionKey: "cmp_form1",
       requestId: "req_form_local",
       args: { bags_count: 2 },
       confirmed: true,
@@ -1068,7 +1068,7 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     const serverFail = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_form1",
-      actionKey: "submit",
+      actionKey: "cmp_form1",
       requestId: "req_form_server",
       args: { customer_id: 999_999, address: "123", bags_count: 2 },
       confirmed: true,
@@ -1081,7 +1081,7 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     const okRes = await env.runtime.action({
       appId: doc.id,
       componentId: "cmp_form1",
-      actionKey: "submit",
+      actionKey: "cmp_form1",
       requestId: "req_form_ok",
       args: { customer_id: 1, address: "450 Maple Ave, Midtown", bags_count: 3, priority: "rush" },
       confirmed: true,
@@ -1115,17 +1115,55 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     expect(hasComments).toBe(true);
     expect(Object.values(autoDetail.sources).every((s) => s.status === "ok")).toBe(true);
 
-    // Record history & comments RPCs
+    // Record history & comments RPCs (reads work directly; comment writes go through confirmed apps.action)
     const hist = await env.runtime.recordHistory({ connection: "laundry", resource: "orders", recordId: "1" });
     expect(hist.items.length).toBeGreaterThanOrEqual(2);
     const cmtsBefore = await env.runtime.recordComments({ connection: "laundry", resource: "orders", recordId: "1" });
     expect(cmtsBefore.items.length).toBe(2);
-    const cmtsAfter = await env.runtime.recordComments({
-      connection: "laundry",
-      resource: "orders",
-      recordId: "1",
-      addText: "Confirmed gate code with customer",
+    await expect(
+      env.runtime.recordComments({
+        connection: "laundry",
+        resource: "orders",
+        recordId: "1",
+        addText: "Unconfirmed direct write must be refused",
+      }),
+    ).rejects.toThrow();
+
+    const commentApp = saveApp(env.core, {
+      name: "Order Comments",
+      connections: { laundry: { name: "Laundry", url: "http://127.0.0.1/laundry", why: "Orders" } },
+      homePageId: "pg_home01",
+      pages: { pg_home01: { name: "Home", components: ["cmp_cmts01"] } },
+      components: {
+        cmp_cmts01: {
+          type: "recordComments",
+          label: "Comments",
+          connection: "laundry",
+          resource: "orders",
+          allowAdd: true,
+        },
+      },
+      queries: {},
     });
+    const confirmCmt = await env.runtime.action({
+      appId: commentApp.id,
+      componentId: "cmp_cmts01",
+      actionKey: "cmp_cmts01",
+      requestId: "req_cmt_1",
+      args: { recordId: "1", text: "Confirmed gate code with customer" },
+      confirmed: false,
+    });
+    expect(confirmCmt.status).toBe("needs_confirm");
+    const doneCmt = await env.runtime.action({
+      appId: commentApp.id,
+      componentId: "cmp_cmts01",
+      actionKey: "cmp_cmts01",
+      requestId: "req_cmt_1",
+      args: { recordId: "1", text: "Confirmed gate code with customer" },
+      confirmed: true,
+    });
+    expect(doneCmt.status).toBe("done");
+    const cmtsAfter = await env.runtime.recordComments({ connection: "laundry", resource: "orders", recordId: "1" });
     expect(cmtsAfter.items.length).toBe(3);
 
     // Promote free page into a real saved app ("Change this page")
@@ -1227,10 +1265,11 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     const changes = await env.runtime.checkSchemaChanges();
     expect(changes.some((c) => c.tool === "zone_capacity_report" && c.kind === "changed")).toBe(true);
 
-    // Opening the page surfaces `errorKind: "changed"` + `schemaDiff` + `canFixWithHelm: true`
+    // Opening the page surfaces `errorKind: "changed"` + `schemaDiff` + `canFixWithHelm: true` while keeping last good rows
     const afterChange = await env.runtime.page({ appId: doc.id, pageId, fresh: true });
     const st = afterChange.sources.qry_cap1!;
-    expect(st.status).toBe("error");
+    expect(st.status).toBe("cached");
+    expect(st.rows?.length).toBeGreaterThan(0);
     expect(st.errorKind).toBe("changed");
     expect(st.schemaDiff).toContain("region_code");
     expect(st.canFixWithHelm).toBe(true);
