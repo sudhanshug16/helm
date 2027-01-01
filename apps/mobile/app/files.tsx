@@ -6,7 +6,7 @@ import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, monoFont, useUi,
 } from "../src/components/ui";
 import { canUseFiles, pickFiles, saveToPhone, uploadToCloud } from "../src/lib/device-files";
-import { mimeTypeOf } from "../src/lib/file-names";
+import { freeName, mimeTypeOf } from "../src/lib/file-names";
 import { errorText, usePods } from "../src/lib/helm";
 import type { PodClient } from "../src/lib/pod-client";
 import { useThemeColors } from "../src/lib/theme";
@@ -153,7 +153,7 @@ export default function CloudFilesScreen() {
 
   async function submitCreate() {
     const settings = pod.getSettings();
-    const cleanName = nameInput.trim().replace(/^\/+|\/+$/g, "");
+    const cleanName = nameInput.split(/[\\/]+/).filter((part) => part.trim()).join("/").trim();
     if (!settings || !cleanName || !creating) return;
     const relPath = dir ? `${dir}/${cleanName}` : cleanName;
     setBusy("create");
@@ -167,6 +167,11 @@ export default function CloudFilesScreen() {
         if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error ?? `HTTP ${res.status}`);
         setFeedback({ text: `Created folder ${cleanName}` });
       } else {
+        // Asked here too, of the folder the name leads to: an older pod does not refuse, it replaces the file that is there.
+        const slash = relPath.lastIndexOf("/");
+        const name = relPath.slice(slash + 1);
+        const taken = (await listFolder(pod, relPath.slice(0, Math.max(slash, 0)))).map((entry) => entry.name);
+        if (freeName(name, taken) !== name) throw new Error(`${relPath} already exists`);
         const res = await fetch(`${settings.url}/api/files/content?path=${encodeURIComponent(relPath)}`, {
           method: "PUT",
           headers: { authorization: `Bearer ${settings.token}`, "content-type": "application/octet-stream" },
