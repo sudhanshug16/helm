@@ -3,7 +3,7 @@
  * Runs the real thing on a throwaway Linux machine with Docker, and fails unless it works: Hub and Cloud Pod Agent with
  * docker compose, and the pod and its public browser as the agent makes them. CI does this
  * (.github/workflows/cloud-pods.yml). It makes and removes containers, images and folders under /srv/helm-pods,
- * /mnt/helm-efs and /var/lib/helm-cloud-agent, so it refuses to run anywhere else.
+ * /mnt/helm-efs and /var/lib/helm-cloud-agent, and sets the host's firewall, so it refuses to run anywhere else.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
@@ -53,6 +53,7 @@ async function main(): Promise<void> {
   await tagPodImage(1);
   console.log(`pod image: ${Math.round(Number(await $`docker image inspect -f ${"{{.Size}}"} ${IMAGE}`.text()) / 1e6)} MB`);
   await $`docker pull -q ${BROWSER_IMAGE}`; // The agent does this by itself, but a pod made before it is done has no public browser yet.
+  await $`sudo sh deploy/cloud-pods/firewall.sh`;
   await $`docker ${compose} up -d --build`.env(composeEnv);
   await until("the Hub answers", async () => (await fetch(`${hub}/healthz`)).ok);
   await until("the agent answers", async () => (await fetch("http://127.0.0.1:4444/agent/health")).status === 401);
@@ -88,6 +89,7 @@ async function main(): Promise<void> {
   check("helmd does not run as root", (await inPod(`stat -c %u ${process}`)) === "1000", process);
   check("agents start in the synced folder", (await inPod(`readlink ${process}/cwd`)) === "/workspace");
   check("there is no way in without a token", (await inPod(`curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"id":"1","method":"browser.status"}' http://127.0.0.1:4242/api/rpc`)) === "401");
+  await checkFirewall(inPod);
   check("claude runs", /\d+\.\d+/.test(await inPod("claude --version")));
   check("codex runs", /\d+\.\d+/.test(await inPod("codex --version")));
   check("claude and codex are pointed at the Hub",
@@ -167,6 +169,27 @@ async function main(): Promise<void> {
   check("syncing goes on in the new container, and nothing is deleted or doubled", !synced.deleted && !synced.conflicts && (await inPod("ls /workspace")) === "agent.txt\nlaptop.sh\nsmoke", synced);
   const reopened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });
   check("Chromium opens the profile that a killed one left locked", reopened.engine === "chromium", reopened);
+}
+
+/** A machine in the host's private network, as EFS is one, that answers on a name server's port and on EFS's. */
+async function checkFirewall(inPod: (script: string) => Promise<string>): Promise<void> {
+  const address = "192.168.231.2";
+  await $`sudo ip netns add helm-smoke`;
+  await $`sudo ip link add helm-smoke type veth peer name eth0 netns helm-smoke`;
+  await $`sudo ip addr add 192.168.231.1/30 dev helm-smoke`;
+  await $`sudo ip link set helm-smoke up`;
+  await $`sudo ip -n helm-smoke addr add ${address}/30 dev eth0`;
+  await $`sudo ip -n helm-smoke link set eth0 up`;
+  const serve = 'for (const port of [53, 2049]) Bun.serve({ hostname: "0.0.0.0", port, fetch: () => new Response("private") })';
+  const machine = Bun.spawn(["sudo", "ip", "netns", "exec", "helm-smoke", process.execPath, "-e", serve], { stdout: "inherit", stderr: "inherit" });
+  try {
+    await until("the host reaches a machine in its private network", async () => (await fetch(`http://${address}:2049`)).ok);
+    check("a pod reaches name servers there", (await inPod(`curl -s -m 5 http://${address}:53`)) === "private");
+    check("and nothing else, such as EFS", (await inPod(`curl -s -m 5 http://${address}:2049 || echo no`)) === "no");
+  } finally {
+    machine.kill();
+    await $`sudo ip netns del helm-smoke`.nothrow();
+  }
 }
 
 /** The pinned Blood Browser with Helm's own client. One that may open private addresses, because the page is on this machine. */

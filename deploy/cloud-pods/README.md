@@ -12,6 +12,7 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 | `helm-pod-<user>-browser` | [Blood Browser](https://github.com/context-dot-dev/blood-browser), pinned by digest in `server.ts`, for signed-out public pages | As nobody, read-only, no capabilities, folders, secrets or published port, 1 GB of memory. It wants a token and refuses private addresses. |
 
 - **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. When it no longer answers, helmd starts it again. Above 20 tabs in one browser the one that was not used for longest closes, but no pinned one. Only Chromium's own sandbox is between a hostile page in it and what is in `/data`, including the vault.
+- **Firewall.** `firewall.sh` keeps every pod away from the host's private network, except name servers. The commands below run it. Without it a pod could read and change everybody's `/workspace`: its traffic has the host's address, and EFS trusts that. The rules are the host's, in place before Docker starts. If they can't be set at boot, Docker doesn't start either: `systemctl status helm-pods-firewall`. `sudo nft list table inet helm_pods` shows them.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
 - **Limits.** A pod gets `HELM_CLOUD_POD_MEMORY` and `HELM_CLOUD_POD_CPUS`, 4 GB and 2 by default, and 4096 processes. Linux counts threads there: helmd with Chromium and one page is about 170, each further tab about 14.
 - **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. The files stay. Once no container uses the old image, the agent removes that too. A new version of Blood Browser is downloaded first, within the same five minutes.
@@ -44,6 +45,7 @@ git fetch --tags && git checkout <tag of the release>
 VERSION=$(git describe --tags)
 git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub apps/desktop/ardia-plugin/src/shared deploy/cloud-pods \
   | ssh ubuntu@<host> "rm -rf /opt/helm/packages /opt/helm/apps /opt/helm/deploy/cloud-pods && tar -xf - -C /opt/helm && cd /opt/helm \
+      && sudo sh deploy/cloud-pods/firewall.sh \
       && docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=$VERSION -f deploy/cloud-pods/Dockerfile.pod . \
       && HELM_CLOUD_REGION=us-east-1 docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build"
 ```
@@ -86,4 +88,4 @@ These ran as root and kept some files inside the container. Update the Hub and t
 
 ## Test
 
-`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it builds the images, starts Hub and agent with docker compose, has them make a pod, and checks the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop and a new image, of which the old one is then removed.
+`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it builds the images, starts Hub and agent with docker compose, has them make a pod, and checks the firewall, the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop and a new image, of which the old one is then removed.
