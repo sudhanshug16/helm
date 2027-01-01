@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { RunTiming } from "../continuity";
-import { UNKNOWN_RESULT } from "../continuity/earlier-part";
+import { goOnNote, UNKNOWN_RESULT } from "../continuity/earlier-part";
 import { RunRecorder } from "../continuity/recorder";
 import { CheckpointStore } from "../continuity/store";
 import type { MockScript } from "../llm/router";
@@ -39,12 +39,13 @@ afterEach(async () => {
 });
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
-/** Each pod has its own. */
-const cloudFolder = (name: string) => {
-  const dir = join(work, "cloud-folders", name);
+let folders = 0;
+const newCloudFolder = () => {
+  const dir = join(work, `cloud-folder-${++folders}`);
   mkdirSync(dir, { recursive: true });
   return dir;
 };
+const cloudFolder = (t: TestDaemon) => t.daemon.hubSync.getCloudFolderPath();
 
 interface PodOptions {
   model?: ModelConfig;
@@ -73,7 +74,7 @@ async function pod(name: string, opts: PodOptions = {}): Promise<TestDaemon> {
     fetch: guarded,
     runTiming: { ...TIMING, ...opts.timing },
     // Never the real Cloud folder of whoever runs this.
-    env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: cloudFolder(name) },
+    env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: newCloudFolder() },
     config: { podName: name, ...(opts.dataDir && { dataDir: opts.dataDir, dbPath: join(opts.dataDir, "helm.db") }) },
   });
   self = t.url;
@@ -506,6 +507,24 @@ describe("nobody can say who has the turn", () => {
   });
 });
 
+test("a secret that the owner gave as a file is no finished step: the file is gone", async () => {
+  const { daemon: { core } } = await pod("laptop");
+  const role = core.getRole(core.getDefaultRoleId()!)!;
+  const thread = core.createThread({ title: "Chat" });
+  const run = core.startRun({ agentId: role.id, threadId: thread.id, status: "running" });
+  const call = (id: string, output: unknown) => ({ id, tool: "mcp__helm__helm_request_secret", input: { title: id }, status: "succeeded" as const, output });
+  core.replyToThread(thread.id, {
+    authorType: "agent", authorId: role.id, authorName: "Helm", runId: run.id, content: "",
+    toolCalls: [call("as a file", { status: "submitted", delivery: "file", results: { key: { kind: "file", path: "/tmp/helm-secret-1/key" } } }), call("as a name", { status: "submitted", delivery: "secretRef" })],
+  });
+  const note = goOnNote(core, { ...run, epoch: 2 }, core.threads.recentTranscript(thread.id, 10), { synced: false, behind: [] })!;
+  const [finished, lost] = note.split("Secrets that the owner gave as a file.");
+  expect(finished).toContain("as a name");
+  expect(finished).not.toContain("as a file");
+  expect(lost).toContain("as a file");
+  expect(note).not.toContain("/tmp/helm-secret-1");
+});
+
 test("what a turn did is on disk step by step, also when the last line was cut off by a crash", () => {
   const dir = join(work, "store");
   const store = new CheckpointStore(dir);
@@ -590,10 +609,10 @@ describe("a helmd that is started again", () => {
 });
 
 describe("computers that only the Hub connects", () => {
-  async function onHub(hub: Awaited<ReturnType<typeof startHub>>, name: string, opts: PodOptions = {}): Promise<TestDaemon> {
+  async function onHub(hub: Awaited<ReturnType<typeof startHub>>, name: string, { files = false, ...opts }: PodOptions & { files?: boolean } = {}): Promise<TestDaemon> {
     const t = await pod(name, opts);
     t.daemon.secrets.set("hub_key", hub.memberKey);
-    await t.daemon.hubClient.configure({ url: hub.hub.ctx.publicUrl, apiKeyRef: "secret:hub_key", enabled: true, syncData: true, cloudFolderEnabled: false });
+    await t.daemon.hubClient.configure({ url: hub.hub.ctx.publicUrl, apiKeyRef: "secret:hub_key", enabled: true, syncData: true, cloudFolderEnabled: files });
     return t;
   }
 
@@ -652,4 +671,123 @@ describe("computers that only the Hub connects", () => {
     await until(() => news.some((e) => e.type === "run.computers" && e.computers.some((c) => c.podId === podId(cloud) && !c.online)));
     expect(listed().computers).toContainEqual({ podId: podId(cloud), online: false });
   }, 20_000);
+
+  /** Two that know what the other one can run. */
+  async function two(laptop: PodOptions & { files?: boolean }, cloud: PodOptions & { files?: boolean }): Promise<[TestDaemon, TestDaemon]> {
+    const hub = await startHub(`${crypto.randomUUID()}@example.com`);
+    closers.push(hub.stop);
+    const pods = [await onHub(hub, "laptop", laptop), await onHub(hub, "cloud", cloud)] as const;
+    await until(() => pods.every((t) => pods.every((other) => t.daemon.core.settings.get(`run_pod.${podId(other)}`, null))), 8_000);
+    return [...pods];
+  }
+  const atTool = (t: TestDaemon, runId: string) => () => t.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool");
+
+  test("a file attached on one computer is there when the turn begins on another one, and when it goes on there", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await two({ script: toolThenText }, { script: [{ text: "read" }] });
+    slowTool(laptop, letters);
+    const attach = (text: string) => laptop.daemon.attachments.save({ bytes: new TextEncoder().encode(text), name: "note.txt", mimeType: "text/plain" });
+    const asked = () => JSON.stringify(cloud.llm.requests.at(-1)!.messages);
+    const send = async (note: string, pinnedPodId?: PodId) => {
+      const { id: threadId } = laptop.daemon.core.createThread({ title: "Chat", ...(pinnedPodId && { pinnedPodId }) });
+      return (await laptop.rpc<{ runId: string }>("threads.send", { threadId, content: "read it", attachments: [attach(note)] })).runId;
+    };
+    const there = await send("the first note", podId(cloud));
+    await until(() => runOn(laptop, there)?.status === "completed", 10_000);
+    expect(asked()).toContain("the first note");
+
+    const moved = await send("the second note");
+    await until(() => letters.length === 1 && atTool(cloud, moved)(), 8_000);
+    await laptop.rpc("power.sleeping");
+    closeLid(laptop);
+    await until(() => runOn(cloud, moved)?.status === "completed", 10_000);
+    expect(asked()).toContain("the second note");
+    expect(asked()).not.toContain("not available on this pod");
+  }, 40_000);
+
+  test("what a turn wrote into the Cloud folder goes up before its computer leaves; what did not is named", async () => {
+    const letters: string[] = [];
+    const script: MockScript = (_req, i) => ({ text: "", toolCalls: [{ id: `call-${i}`, name: "send_letter", input: { to: "Ada" } }] });
+    const [laptop, cloud] = await two({ script, files: true }, { script: [{ text: "went on" }], files: true });
+    slowTool(laptop, letters);
+    await laptop.daemon.hubSync.syncNow();
+    await cloud.daemon.hubSync.syncNow();
+    const [mine, theirs] = [cloudFolder(laptop), cloudFolder(cloud)];
+    const inTurn = async (write: () => void, { awakeFor }: { awakeFor: () => unknown }) => {
+      const before = letters.length;
+      const { runId } = await say(laptop, "Write to Ada");
+      await until(() => letters.length > before && atTool(cloud, runId)(), 8_000);
+      write();
+      await laptop.rpc("power.sleeping");
+      // The computer does not wait for helmd: what goes up until then is a matter of time.
+      await until(awakeFor);
+      closeLid(laptop);
+      await until(() => runOn(cloud, runId)?.status === "completed", 15_000);
+      expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 2 });
+      return JSON.stringify(cloud.llm.requests.at(-1)!.messages);
+    };
+    const sent = await inTurn(() => writeFileSync(join(mine, "report.md"), "the report"), { awakeFor: () => !laptop.daemon.hubSync.getStatus().syncing });
+    expect(readFileSync(join(theirs, "report.md"), "utf8")).toBe("the report");
+    expect(sent).not.toContain("had not sent these files");
+
+    cutOff.clear();
+    await laptop.rpc("power.woke");
+    await until(() => inSync(laptop, cloud) && laptop.daemon.continuity.online().includes(podId(cloud)), 8_000);
+    // The computer is asleep before the upload is through.
+    const { syncNow } = laptop.daemon.hubSync;
+    const kept = await inTurn(() => {
+      laptop.daemon.hubSync.syncNow = () => new Promise(() => undefined);
+      writeFileSync(join(mine, "late.md"), "too late");
+    }, { awakeFor: () => true });
+    expect(existsSync(join(theirs, "late.md"))).toBe(false);
+    expect(kept).toMatch(/had not sent these files[^;]*late\.md/);
+    laptop.daemon.hubSync.syncNow = syncNow;
+  }, 60_000);
+
+  test("a file that a step wrote goes up while the turn still runs", async () => {
+    const script: MockScript = async (_req, i) => {
+      if (i === 0) return { text: "", toolCalls: [{ id: "w-1", name: "write_report", input: {} }] };
+      await Bun.sleep(4_000);
+      return { text: "done" };
+    };
+    const [laptop, cloud] = await two({ script, files: true }, { files: true });
+    await laptop.daemon.hubSync.syncNow();
+    laptop.daemon.tools.register({ name: "write_report", title: "Write", description: "Writes.", input: z.object({}), run: async () => { writeFileSync(join(cloudFolder(laptop), "draft.md"), "draft"); return {}; } });
+    const { runId } = await say(laptop, "Write it");
+    await until(async () => {
+      await cloud.daemon.hubSync.syncNow();
+      return existsSync(join(cloudFolder(cloud), "draft.md"));
+    }, 8_000, 200);
+    expect(runOn(laptop, runId)?.status).toBe("running");
+  }, 40_000);
+
+  test("what an agent asks for shows on every computer of the owner, and the answer reaches only the one that asks", async () => {
+    const ask: MockScript = (_req, i) => (i === 0
+      ? { text: "I need a key.", toolCalls: [{ id: "ask-1", name: "helm_request_secret", input: { title: "Key", reason: "To deploy", delivery: "secretRef", fields: [{ name: "key", label: "Key" }] } }] }
+      : { text: "Thanks." });
+    const [laptop, cloud] = await two({}, { script: ask });
+    const events: HelmStreamEvent[] = [];
+    laptop.daemon.hub.subscribe(({ event }) => void events.push(event));
+    const { runId, threadId } = await say(laptop, "Deploy", { pinnedPodId: podId(cloud) });
+    const pending = (t: TestDaemon) => t.daemon.secretRequests.list({ status: ["pending"] });
+    const card = await until(() => pending(laptop)[0], 8_000);
+    expect(card).toMatchObject({ title: "Key", threadId, runId });
+    expect(events).toContainEqual({ type: "secret_request.created", request: card });
+
+    const value = `synthetic-${crypto.randomUUID()}`;
+    const passed = JSON.stringify;
+    const seen: string[] = [];
+    laptop.daemon.hub.subscribe(({ event }) => void seen.push(passed(event)));
+    await laptop.rpc("secrets.requests.submit", { id: card.id, values: { key: value } });
+    expect(pending(laptop)).toEqual([]);
+    expect(passed(laptop.daemon.secretRequests.answers())).not.toContain(value);
+    await until(() => runOn(laptop, runId)?.status === "completed", 8_000);
+    const { output } = transcript(cloud, threadId).flatMap((m) => m.toolCalls)[0]! as unknown as { output: { results: { key: { ref: string } } } };
+    expect(passed(output)).not.toContain(value);
+    expect(cloud.daemon.secrets.resolveRef(output.results.key.ref)).toBe(value);
+    expect(seen.join()).not.toContain(value);
+    // It arrived, so nobody passes it on any more.
+    await until(() => !laptop.daemon.secretRequests.answers().length);
+    expect(() => laptop.daemon.secretRequests.submit(card.id, { key: value })).toThrow("gone");
+  }, 40_000);
 });

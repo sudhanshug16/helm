@@ -198,3 +198,44 @@ test("the role-scoped MCP transport returns only the reference from a submitted 
     await t.stop();
   }
 });
+
+test("a form can be answered on another computer, and only the one that asks can read the answer", async () => {
+  const pods = [0, 1].map(() => {
+    const core = new HelmCore();
+    const secrets = new SecretStore(undefined, {});
+    return { core, secrets, manager: new SecretRequestManager(core, secrets, new EventHub(), silentLogger) };
+  });
+  const [asks, answers] = pods as [typeof pods[0], typeof pods[0]];
+  try {
+    const waiting = asks.manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "secretRef" });
+    const show = () => answers.manager.setForeign(asks.manager.asks().map((ask) => ({ podId: asks.core.podId, ask })));
+    show();
+    const [request] = answers.manager.list();
+    const values = Object.fromEntries(request!.fields.map((field) => [field.name, "synthetic-value"]));
+    expect(() => answers.manager.submit(request!.id, {})).toThrow("Missing required field");
+    answers.manager.submit(request!.id, values);
+    expect(() => answers.manager.submit(request!.id, values)).toThrow("already resolved");
+    const [sealed] = answers.manager.answers();
+    expect(JSON.stringify(sealed)).not.toContain("synthetic-value");
+
+    // For another form, or changed on the way: it asks on.
+    const parts = sealed!.sealed.split(".");
+    asks.manager.receive({ ...sealed!, sealed: [...parts.slice(0, 3), Buffer.from("changed").toString("base64")].join(".") });
+    answers.manager.receive(sealed!);
+    expect(asks.manager.list()[0]!.status).toBe("pending");
+    asks.manager.receive(sealed!);
+    asks.manager.receive(sealed!);
+    expect(await waiting).toMatchObject({ status: "submitted" });
+    show();
+    expect(answers.manager.answers()).toEqual([]);
+
+    // Cancelled from there, too.
+    const second = asks.manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID });
+    show();
+    answers.manager.cancel(answers.manager.list()[0]!.id);
+    asks.manager.receive(answers.manager.answers()[0]!);
+    expect(await second).toMatchObject({ status: "cancelled" });
+  } finally {
+    for (const { manager, core } of pods) { manager.stop(); core.close(); }
+  }
+});
