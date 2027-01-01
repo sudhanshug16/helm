@@ -374,6 +374,7 @@ export class LaundryMcpServer {
       port: 0,
       hostname: "127.0.0.1",
       fetch: (req) => this.handleHttpRequest(req),
+      error: (err) => new Response(err instanceof Error ? err.message : String(err), { status: 502 }),
     });
     return `http://127.0.0.1:${this.httpServer.port}/mcp`;
   }
