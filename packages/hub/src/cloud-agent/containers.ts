@@ -59,18 +59,18 @@ export class Containers {
     return !state ? "missing" : state.running ? "running" : "stopped";
   }
 
-  /** Has the container run as `spec` says. One that runs as an older spec is replaced only if `mayReplace` agrees. True when it was started. */
-  async ensure(spec: ContainerSpec, mayReplace: () => Promise<boolean>): Promise<boolean> {
+  /** Has the container run as `spec` says. One that runs as an older spec is replaced only if `mayReplace` agrees. */
+  async ensure(spec: ContainerSpec, mayReplace: () => Promise<boolean>): Promise<void> {
     const fingerprint = await this.fingerprint(spec);
     const state = await this.state(spec.name);
     // One whose image is gone still works, and there is nothing to replace it with.
     if (state && !state.cutOff && (!fingerprint || state.fingerprint === fingerprint)) {
-      if (state.running) return false;
+      if (state.running) return;
       await spec.prepare?.();
-      if ((await this.podman(["start", spec.name])).ok) return true;
+      if ((await this.podman(["start", spec.name])).ok) return;
     }
     if (!fingerprint) throw new Error(`the image ${spec.image} is not on this host`);
-    if (state?.running && !state.cutOff && !(await mayReplace())) return false;
+    if (state?.running && !state.cutOff && !(await mayReplace())) return;
     if (state) await this.remove(spec.name);
     await spec.prepare?.();
     writeFileSync(spec.envFile, Object.entries(spec.env).map(([name, value]) => `${name}=${value.replace(/[\r\n]+/g, " ")}\n`).join(""), { mode: 0o600 });
@@ -78,7 +78,6 @@ export class Containers {
       "run", "-d", "--pull", "never", "--name", spec.name, "--label", `${LABEL}=${fingerprint}`, ...spec.options, "--env-file", spec.envFile,
       spec.image,
     ]);
-    return true;
   }
 
   /** Downloads the image unless it is here. */

@@ -246,8 +246,9 @@ EnvironmentFile=$SETTINGS
 ExecStart=/usr/local/bin/helm-cloud-agent
 Restart=always
 RestartSec=5
-# Only the agent is told to stop, and it waits for what Podman is doing: cut off in the middle, a pod can run with no way to it.
-KillMode=mixed
+# Podman goes on with what it is doing when the agent ends: cut off in the middle, it leaves a pod that runs with no way to it, or a port
+# that nothing can use. An agent that is told to stop waits for it, and after a crash the next one starts five seconds later.
+KillMode=process
 OOMScoreAdjust=-900
 
 [Install]

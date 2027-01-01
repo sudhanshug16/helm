@@ -18,7 +18,7 @@ const MIB = 1024 ** 2, GIB = 1024 ** 3;
 function setup() {
   const root = tempDir();
   const space = { free: 400 * GIB, total: 500 * GIB };
-  const projects: Record<number, { used: number; limit: number; files: number; maxFiles: number }> = {};
+  const projects: Record<number, { used: number; soft?: number; limit: number; files: number; maxFiles: number }> = {};
   const said: string[] = [];
   const reserve = join(root, ".reserve");
   const machine: MachineCommand = async (...command) => {
@@ -26,9 +26,11 @@ function setup() {
     if (command[0] === "fallocate") writeFileSync(reserve, ""), space.free -= Number(command[2]);
     if (command[0] !== "xfs_quota") return "";
     return command.filter((_, i) => command[i - 1] === "-c").map((each) => {
-      const limit = /^limit -p bhard=(\d+)k(?: ihard=(\d+))? (\d+)$/.exec(each);
+      const limit = /^limit -p(?: bsoft=0)? bhard=(\d+)k(?: ihard=(\d+))? (\d+)$/.exec(each);
       if (limit) {
         const project = (projects[Number(limit[3])] ??= { used: 0, limit: 0, files: 0, maxFiles: 0 });
+        if (each.includes("bsoft=0")) project.soft = 0;
+        if (Number(limit[1]) < (project.soft ?? 0)) return ""; // As Linux does.
         project.limit = Number(limit[1]);
         // Nobody may take more before there is more to take.
         if (project.limit <= project.used) expect(existsSync(reserve)).toBe(true);
@@ -90,7 +92,7 @@ test("when the pods have filled the disk, room is kept for Podman that nobody in
   projects[1] = { used: 30 * MIB, limit: LIMIT, files: 1, maxFiles: 1 };
   projects[2] = { used: 0, limit: LIMIT, files: 0, maxFiles: 1 };
   projects[1340001] = { used: 8, limit: 0, files: 0, maxFiles: 0 };
-  projects[1340002] = { used: 3000, limit: 20 * MIB, files: 0, maxFiles: 0 };
+  projects[1340002] = { used: 3000, soft: 20 * MIB, limit: 20 * MIB, files: 0, maxFiles: 0 };
   await disk.makeRoom();
   expect(existsSync(reserve)).toBe(true);
   expect(disk.full).toBe(false);
@@ -102,17 +104,19 @@ test("when the pods have filled the disk, room is kept for Podman that nobody in
   expect(limits()).toEqual({ 1: 30 * MIB, 2: 1, 1340001: 0, 1340002: 3000 });
   expect(said.join()).toContain("is full");
 
-  // A pod still starts, with what helmd needs for that.
+  // A pod still starts, with what helmd needs for that, also in a new container.
   space.free = 4 * GIB;
   await start(1);
-  expect(projects[1]!.limit).toBe(30 * MIB + 64 * 1024);
+  projects[1340003] = { used: 3000, soft: 20 * MIB, limit: 20 * MIB, files: 0, maxFiles: 0 };
+  await disk.makeRoom();
+  expect([projects[1]!.limit, projects[1340003].limit]).toEqual([30 * MIB + 64 * 1024, 3000 + 64 * 1024]);
   await disk.keepReserve();
   expect(existsSync(reserve)).toBe(false);
 
   space.free = 30 * GIB;
   await disk.keepReserve();
   expect([existsSync(reserve), disk.full]).toEqual([true, false]);
-  expect(limits()).toEqual({ 1: LIMIT, 2: LIMIT, 1340001: 0, 1340002: 20 * MIB });
+  expect(limits()).toEqual({ 1: LIMIT, 2: LIMIT, 1340001: 0, 1340002: 20 * MIB, 1340003: 20 * MIB });
 });
 
 test("an agent that was stopped while it let go of the reserve gives everybody their own limit back", async () => {

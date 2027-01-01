@@ -422,8 +422,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     return rec;
   };
 
-  /** Makes, starts or replaces the pod's containers, inside a turn. True when the pod's own was started. */
-  const update = async (rec: PodRecord, mayReplace: () => Promise<boolean>): Promise<boolean> => {
+  /** Makes, starts or replaces the pod's containers, inside a turn. */
+  const update = async (rec: PodRecord, mayReplace: () => Promise<boolean>): Promise<void> => {
     const userDir = dirNameOf(rec.userId);
     const envDir = join(opts.podsRootDir, userDir);
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
@@ -435,7 +435,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     } catch (err) {
       log(`no public browser for ${rec.userId}, its pages open in the pod's Chromium: ${errorText(err)}`);
     }
-    return containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
+    await containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
+    await disk.makeRoom();
   };
 
   /** Has the pod run, on the current image and settings unless it is at work. Inside a turn. */

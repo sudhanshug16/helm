@@ -86,13 +86,14 @@ export class PodsDisk {
   }
 
   /** What each that has a limit has used, in KB or in files. */
-  private async everybody(machine: MachineCommand, what: "b" | "i" = "b"): Promise<{ id: number; used: number }[]> {
+  private async everybody(machine: MachineCommand, what: "b" | "i" = "b"): Promise<{ id: number; used: number; limit: number }[]> {
     const lines = (await this.quota(machine, `report -p -${what} -n -N`)).split("\n").map((line) => /^#(\d+)\s+(\d+)\s+\d+\s+(\d+)/.exec(line.trim()));
-    return lines.flatMap((line) => (line && Number(line[3]) ? [{ id: Number(line[1]), used: Number(line[2]) }] : []));
+    return lines.flatMap((line) => (line && Number(line[3]) ? [{ id: Number(line[1]), used: Number(line[2]), limit: Number(line[3]) }] : []));
   }
 
   private async setLimits(machine: MachineCommand, limits: { id: number; kb: number }[]): Promise<void> {
-    if (limits.length) await this.quota(machine, ...limits.map(({ id, kb }) => `limit -p bhard=${kb}k ${id}`));
+    // Podman also sets a soft limit, and Linux takes no hard one below that, without a word.
+    if (limits.length) await this.quota(machine, ...limits.map(({ id, kb }) => `limit -p bsoft=0 bhard=${kb}k ${id}`));
   }
 
   /** Whether the reserve is in use. */
@@ -100,11 +101,18 @@ export class PodsDisk {
     return !!this.opts.machine && !existsSync(this.reserve);
   }
 
-  /** Before anything that Podman or a pod has to write. Lets go of the reserve when the disk is full. */
+  /**
+   * Before anything that Podman or a pod has to write, and after a pod was started. Lets go of the reserve when the disk is full. Containers
+   * made from then on get little of it too.
+   */
   makeRoom(): Promise<void> {
     return this.inTurn(async (machine) => {
       const { free, size, held } = this.look();
-      if (free >= size || !held) return;
+      if (held && free >= size) return;
+      if (!held) {
+        const made = (await this.everybody(machine)).filter(({ id, used, limit }) => id > MAX_PEOPLE && limit > used + TO_START.kb);
+        return this.setLimits(machine, made.map(({ id, used }) => ({ id, kb: used + TO_START.kb })));
+      }
       this.settled = false;
       // XFS takes no limit of 0 for one.
       await this.setLimits(machine, (await this.everybody(machine)).map(({ id, used }) => ({ id, kb: Math.max(1, used) })));
@@ -117,7 +125,7 @@ export class PodsDisk {
   keepReserve(): Promise<void> {
     return this.inTurn(async (machine) => {
       const { free, size, held } = this.look();
-      if ((held && this.settled) || free < (held ? size : 3 * size)) return;
+      if ((held && this.settled) || free < (held ? size : 2 * size)) return;
       if (!held) await machine("fallocate", "-l", String(size), this.reserve);
       const own = (await this.everybody(machine)).map(({ id, used }) => ({ id, kb: id <= MAX_PEOPLE ? Math.max(this.personKb, used) : this.systemKb }));
       await this.setLimits(machine, own);
