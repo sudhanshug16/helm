@@ -300,6 +300,8 @@ interface HelmStore extends Snapshot {
   detachThreadLink(id: ThreadLinkId): Promise<void>;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
+  /** A Hub's join link someone opened; Settings › Helm Hub asks about it. */
+  hubJoinLink?: string;
   /** Active part of the Apps section; survives leaving and returning to the section. */
   appsMode: AppsMode;
   setAppsMode(mode: AppsMode): void;

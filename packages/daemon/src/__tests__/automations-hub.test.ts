@@ -276,7 +276,7 @@ describe("AutomationStore", () => {
     const store = new AutomationStore({ dataDir: dir, configSnapshot: () => ({ podName: "test" }) });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
     const identity = {
-      userId: "usr_1", email: "a@b.c", name: "A", role: "admin", gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
+      hubId: "hub_1", userId: "usr_1", email: "a@b.c", name: "A", role: "admin", gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
@@ -323,7 +323,7 @@ describe("AutomationStore", () => {
     const store = new AutomationStore({ dataDir: tmp(), gitAsync: slowRemote });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
     const identity = {
-      userId: "usr_1", email: "a@b.c", name: "A", role: "admin", gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
+      hubId: "hub_1", userId: "usr_1", email: "a@b.c", name: "A", role: "admin", gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
@@ -711,7 +711,7 @@ describe("cron automation with a missing required MCP server", () => {
 /* -------------------------------------------------------------------------- */
 
 const IDENTITY: HubIdentity = {
-  userId: "usr_1", email: "dev@example.com", name: "Dev", role: "member",
+  hubId: "hub_1", userId: "usr_1", email: "dev@example.com", name: "Dev", role: "member",
   gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: ["anthropic", "openai"],
 };
 

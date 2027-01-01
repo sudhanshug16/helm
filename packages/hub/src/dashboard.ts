@@ -8,6 +8,7 @@
  */
 
 import { getHubMasterTemplateJsonSchema } from "@helm/protocol";
+import { PEOPLE_DASHBOARD_SCRIPT } from "./people-dashboard";
 import { STARTER_MASTER_TEMPLATE } from "./routes/template";
 import { TEMPLATE_FORM_SCRIPT, TEMPLATE_FORM_STYLE } from "./template-schema-form";
 import { USAGE_DASHBOARD_SCRIPT, USAGE_DASHBOARD_STYLE } from "./usage-dashboard";
@@ -693,12 +694,15 @@ const SCRIPT = `
     return parts.length ? parts.join(" · ") : "No limits";
   }
 
-  function renderUsersHtml(users) {
-    var html = revealBannerHtml();
-    html += card("Create user", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
+  function renderUsersHtml(users, people) {
+    var ui = { esc: esc, usd: usd, ago: ago, num: num, kpi: kpi };
+    var activity = {};
+    people.forEach(function (p) { activity[p.userId] = p; });
+    var html = revealBannerHtml() + HelmPeople.kpis(people, ui);
+    html += card("Invite someone", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
       '<div class="form-row">' +
-        '<input class="field" name="email" type="email" placeholder="email@company.com" required>' +
-        '<input class="field" name="name" placeholder="Name (optional)">' +
+        '<input class="field" name="email" type="email" placeholder="Work email" aria-label="Work email" required>' +
+        '<input class="field" name="name" placeholder="Name" aria-label="Name" maxlength="120">' +
         '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
         '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
       "</div>" +
@@ -708,11 +712,11 @@ const SCRIPT = `
         '<input class="field" name="limitWeeklyUsd" type="number" min="0" step="0.01" placeholder="Weekly (7d) USD Limit ($)">' +
         '<input class="field" name="limitMonthlyUsd" type="number" min="0" step="0.01" placeholder="Monthly USD Limit ($)">' +
         '<input class="field" name="limit" type="number" min="0" placeholder="Monthly token limit">' +
-        '<button class="btn primary" type="submit">Create user and invite</button>' +
+        '<button class="btn primary" type="submit">Make invite link</button>' +
       "</div></form></div>");
     html += '<div style="height:14px"></div>';
-    html += card("Users", users.length, table(
-      [{ label: "User" }, { label: "Role" }, { label: "Devices" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
+    html += card("People", users.length, table(
+      [{ label: "Person" }, { label: "Role" }, { label: "Activity" }, { label: "Devices" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
       users.map(function (u) {
         var tokens = u.usage.inputTokens + u.usage.outputTokens;
         var summary = formatUserLimitsSummary(u);
@@ -724,7 +728,7 @@ const SCRIPT = `
         return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" + gone +
           (u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
           '<td><span class="badge ' + (u.role === "admin" ? "accent" : "") + '">' + esc(u.role) + "</span></td>" +
-          "<td>" + keyList + "</td>" +
+          "<td>" + (activity[u.id] ? HelmPeople.activity(activity[u.id], ui) : "") + "</td><td>" + keyList + "</td>" +
           '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
             '<div class="usr-limits-grid">' +
               '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="∞"></label>' +
@@ -739,14 +743,14 @@ const SCRIPT = `
             ? btn("user-enable", "Enable") + btn("user-delete", "Delete now", "danger")
             : btn("user-reset", u.keys.length ? "Reset" : "New invite") + btn("user-disable", "Disable", "danger")) + "</div></td></tr>";
       }),
-      "No users yet — create the first one above"
-    ));
+      "Nobody yet. Invite the first person above."
+    )) + '<p class="muted">The Hub shows you when and how much, never what someone wrote.</p>';
     return html;
   }
 
   async function viewUsers() {
-    var data = await api("GET", "/api/admin/users");
-    return renderUsersHtml(data.users);
+    var res = await Promise.all([api("GET", "/api/admin/users"), api("GET", "/api/admin/people")]);
+    return renderUsersHtml(res[0].users, res[1].people);
   }
 
   // ---- Usage analytics (HelmUsage renders; this wires data + events) ---------
@@ -1332,7 +1336,7 @@ const SCRIPT = `
   }
 
   var VIEWS = { overview: viewOverview, account: viewAccount, providers: viewProviders, users: viewUsers, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate, audit: viewAudit };
-  var LABELS = { overview: "Overview", account: "Your account", providers: "Providers", users: "Users", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template", audit: "Audit log" };
+  var LABELS = { overview: "Overview", account: "Your account", providers: "Providers", users: "People", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template", audit: "Audit log" };
   var ADMIN_TABS = { providers: true, users: true, audit: true };
   function hasTab(t) { return ADMIN_TABS[t] ? state.session.isAdmin : t === "account" ? !!state.session.user : true; }
 
@@ -1407,7 +1411,7 @@ const SCRIPT = `
       try {
         var res = await api("POST", "/api/admin/users", body);
         revealInvite(res.user.email, res);
-        toast("User created");
+        toast("Invite link made");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "create-key") {
@@ -1876,7 +1880,7 @@ const SCRIPT = `
       }
       if (act === "device-invite") {
         var link = await api("POST", "/api/me/invites", {});
-        state.reveal = { invite: link.invite, title: "Open this on your other device", text: "Or paste it in Helm there, under Settings, Helm Hub. It works once, until " + until(link.invite.expiresAt) + ", and signs in whoever opens it." };
+        state.reveal = { invite: link.invite, title: "Open this on your other device", text: "Or paste it in Helm there, under Settings, Helm Hub. To show a phone a code it can scan, use Helm on your computer: Settings, Helm Hub, Add a device. It works once, until " + until(link.invite.expiresAt) + ", and signs in whoever opens it." };
         return render();
       }
       if (act === "key-form-toggle") { devices.addOpen = !devices.addOpen; devices.addErr = ""; return paintDevices(); }
@@ -2021,6 +2025,7 @@ export function renderDashboardHtml(): string {
 <script id="helm-template-schema" type="application/json">${inlineJson(getHubMasterTemplateJsonSchema())}</script>
 <script>${TEMPLATE_FORM_SCRIPT}
 ${USAGE_DASHBOARD_SCRIPT}
+${PEOPLE_DASHBOARD_SCRIPT}
 ${SCRIPT}</script>
 </body>
 </html>`;

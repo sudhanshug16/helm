@@ -239,16 +239,13 @@ export const DaemonMethods = {
     }
     return status;
   }),
-  "hub.join": system(DaemonSystemMethods["hub.join"], async (p, d) => {
-    const status = await d.hubClient.join(p.invite);
-    void d.hubSync.announceMesh().catch(() => undefined);
-    return status;
-  }),
   "hub.account": system(DaemonSystemMethods["hub.account"], (_p, d) => d.hubClient.account()),
   "hub.devices.signOut": system(DaemonSystemMethods["hub.devices.signOut"], (p, d) => d.hubClient.signOutDevice(p.id)),
   "hub.devices.invite": system(DaemonSystemMethods["hub.devices.invite"], (_p, d) => d.hubClient.inviteDevice()),
   "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config)),
   "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),
+  "hub.invite": system(DaemonSystemMethods["hub.invite"], (p, d) => d.hubClient.readJoinLink(p.link)),
+  "hub.join": system(DaemonSystemMethods["hub.join"], (p, d) => d.hubJoin(p.link)),
   "hub.template.get": system(DaemonSystemMethods["hub.template.get"], (_p, d) => d.hubTemplateGet()),
   "hub.template.apply": system(DaemonSystemMethods["hub.template.apply"], async (p, d) => ({ result: await d.hubTemplateApply(p) })),
   "hub.template.export": system(DaemonSystemMethods["hub.template.export"], (p, d) => d.hubTemplateExport(p)),

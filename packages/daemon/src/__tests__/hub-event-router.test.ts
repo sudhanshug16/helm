@@ -378,10 +378,10 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     const t = await startDaemon({ script: replies() });
     try {
       const link = async () => ((await (await fetch(`${h.hub.ctx.publicUrl}/api/me/invites`, { method: "POST", headers: { authorization: `Bearer ${h.memberKey}` } })).json()) as { invite: { url: string } }).invite.url;
-      const refused = async (invite: string) => JSON.stringify((await t.rpcRaw("hub.join", { invite })).body);
+      const refused = async (link: string) => JSON.stringify((await t.rpcRaw("hub.join", { link })).body);
       expect(await refused(h.hub.ctx.publicUrl)).toContain("not an invite link");
       const first = await link();
-      const status = await t.rpc("hub.join", { invite: first });
+      const status = await t.rpc("hub.join", { link: first });
       expect(status).toMatchObject({ connected: true, identity: { email: "alice@example.com" } });
       const key = t.daemon.secrets.resolveRef("secret:hub_api_key")!;
       expect(key).toStartWith("hk_");
@@ -392,7 +392,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       expect(devices.find((d: { current?: boolean }) => d.current)?.label).toBe(t.daemon.config.podName);
       // `helm hub login` later does not replace the key this computer has, but gives one to a computer that has none.
       const dir = t.daemon.config.dataDir, file = join(dir, "hub-cli.json");
-      writeFileSync(file, JSON.stringify({ url: h.hub.ctx.publicUrl, apiKey: "hk_from_cli" }));
+      writeFileSync(file, JSON.stringify({ url: h.hub.ctx.publicUrl, apiKey: "hk_from_cli", account: { hubId: status.identity.hubId, email: "alice@example.com" } }));
       expect(t.daemon.hubClient.bootstrapFromCliCredentials(dir, t.daemon.secrets)).toBe(false);
       t.daemon.secrets.delete("hub_api_key");
       expect(t.daemon.hubClient.bootstrapFromCliCredentials(dir, t.daemon.secrets)).toBe(true);
@@ -440,6 +440,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         if (u.pathname === "/api/me") {
           return new Response(
             JSON.stringify({
+              hubId: "hub_1",
               userId: "u1",
               email: "a@b.c",
               name: "A",

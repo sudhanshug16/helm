@@ -23,6 +23,7 @@ test("every place has an address that leads back to it", () => {
     [{ place: "clips", id: "clip_1" }, "clips&bare=1#clip=clip_1"],
     [{ place: "memory" }, "memory&bare=1"],
     [{ place: "settings", tab: "secrets" }, "settings&bare=1#tab=secrets"],
+    [{ place: "settings", tab: "hub", join: "https://h.test/join#tok_1" }, "settings&bare=1#tab=hub&join=https%3A%2F%2Fh.test%2Fjoin%23tok_1"],
   ];
   for (const [place, url] of all) {
     expect(placeUrl(`${base}/`, place)).toBe(at + url);

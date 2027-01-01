@@ -21,6 +21,7 @@ import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { providerRoutes } from "./routes/providers";
+import { joinRoutes } from "./routes/join";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
 import { syncRoutes } from "./routes/sync";
 import { telemetryRoutes } from "./routes/telemetry";
@@ -201,6 +202,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   for (const path of ["/pods/me", "/pods/me/*", "/p/*", "/proxy/*", "/git/*"]) app.use(path, endWithKey(auth));
 
   app.route("/", adminRoutes(ctx));
+  app.route("/", joinRoutes(ctx));
   app.route("/", eventRoutes(ctx));
   app.route("/", webhookRoutes(ctx));
   app.route("/", providerRoutes(ctx));

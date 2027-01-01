@@ -2,14 +2,12 @@ import { HubIdentitySchema, HubRoleSchema, type HubDevice } from "@helm/protocol
 import { Hono } from "hono";
 import { z } from "zod";
 import {
-  acceptInvite,
   deleteAccount,
   DEVICE_INVITE_TTL_MS,
   disableAccount,
   enableAccount,
   INVITE_TTL_MS,
   makeInvite,
-  openInvite,
   resetAccount,
   signOutDevice,
 } from "../accounts";
@@ -19,13 +17,13 @@ import {
   gitOrgRepoUrl,
   gitUserRepoUrl,
   HUB_VERSION,
+  hubId,
   intParam,
   parseJsonBody,
   PROXY_PROVIDERS,
   type HubContext,
 } from "../context";
-import { INVITE_PAGE_CSP, renderInvitePage } from "../invite-page";
-import { ensureUserCloudPod } from "./cloud";
+import { startCloudPod } from "../cloud-start";
 import { ensureBareRepo, userRepoPath } from "./git";
 import { withoutContent } from "./telemetry";
 
@@ -59,10 +57,8 @@ const PatchUserSchema = z.strictObject({
 
 /** Every key is one device's, and says which. */
 const DeviceSchema = z.strictObject({ label: z.string().trim().min(1).max(80) });
-const InviteTokenSchema = z.object({ token: z.string().min(20).max(200) });
-const AcceptInviteSchema = InviteTokenSchema.extend({ deviceName: z.string().trim().min(1).max(80) });
 
-const publicKey = (k: HubApiKey): HubDevice => ({
+export const publicKey = (k: HubApiKey): HubDevice => ({
   id: k.id,
   label: k.label,
   kind: k.kind,
@@ -84,28 +80,17 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
 
   // -- identity ---------------------------------------------------------------
 
-  app.get("/api/me", ctx.auth.requireAuth(), async (c) => {
+  app.get("/api/me", ctx.auth.requireAuth(), (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
+    startCloudPod(ctx, user, { timezone: c.req.header("x-helm-timezone"), countryCode: c.req.header("cf-ipcountry") });
     const budget = ctx.store.userBudgetStatus(user);
-    let storedPod = ctx.store.syncCloud.getCloudPodByUser(user.id);
+    const storedPod = ctx.store.syncCloud.getCloudPodByUser(user.id);
     const regions = ctx.store.syncCloud.listAvailableRegions();
-    // Auto-provision a Cloud Pod seamlessly when requested (`?ensureCloudPod=1`) or on login if hosts exist and user has none yet.
-    const wantEnsure = c.req.query("ensureCloudPod") === "1" || c.req.header("x-helm-ensure-cloud-pod") === "1";
-    if (!storedPod && wantEnsure && regions.some((r) => r.availableSlots > 0)) {
-      try {
-        const ensured = await ensureUserCloudPod(ctx, user, {
-          timezone: c.req.header("x-helm-timezone") ?? undefined,
-          countryCode: c.req.header("cf-ipcountry") ?? undefined,
-        });
-        storedPod = ensured.pod;
-      } catch (err) {
-        ctx.log(`auto-provision cloud pod skipped for ${user.id}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
     const cloudPod = storedPod ? ctx.store.syncCloud.sanitizeCloudPod(storedPod, ctx.publicUrl) : null;
     const preferredRegion = ctx.store.syncCloud.getUserPreferredRegion(user.id);
     const identity = HubIdentitySchema.parse({
+      hubId: hubId(ctx),
       userId: user.id,
       email: user.email,
       name: user.name,
@@ -190,33 +175,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = requireUser(c);
     if (user instanceof Response) return user;
     return c.json({ entries: ctx.store.listAudit(Math.max(1, intParam(c.req.query("limit"), 50, 500)), user.id) });
-  });
-
-  // -- opening an invite (nobody is signed in yet) ----------------------------
-
-  app.get("/invite", (c) => {
-    c.header("Cache-Control", "no-store");
-    c.header("X-Frame-Options", "DENY");
-    c.header("Referrer-Policy", "no-referrer");
-    c.header("Content-Security-Policy", INVITE_PAGE_CSP);
-    return c.html(renderInvitePage());
-  });
-
-  app.post("/api/invites/read", async (c) => {
-    const body = await parseJsonBody(c, InviteTokenSchema);
-    if (!body.ok) return body.response;
-    const opened = openInvite(ctx, body.data.token);
-    if ("error" in opened) return c.json(opened, 410);
-    return c.json({ email: opened.user.email, name: opened.user.name, expiresAt: opened.invite.expiresAt });
-  });
-
-  app.post("/api/invites/accept", async (c) => {
-    const body = await parseJsonBody(c, AcceptInviteSchema);
-    if (!body.ok) return body.response;
-    c.header("Cache-Control", "no-store");
-    const accepted = acceptInvite(ctx, body.data.token, body.data.deviceName);
-    if ("error" in accepted) return c.json(accepted, 410);
-    return c.json({ hubUrl: ctx.publicUrl, email: accepted.user.email, name: accepted.user.name, apiKey: { ...publicKey(accepted.record), key: accepted.key } }, 201);
   });
 
   /** Who is this key? Works for the bootstrap admin key too (dashboard uses it). */

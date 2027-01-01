@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseHubInviteLink } from "@helm/protocol";
+import { parseHubJoinLink } from "@helm/protocol";
 import { KEEP_DISABLED_MS, sweepAccounts } from "../accounts";
 import { sha256Hex } from "../auth";
 import { createCloudAgentServer } from "../cloud-agent/server";
@@ -65,7 +65,7 @@ describe("a key is its user's alone", () => {
     const made = await admin(hub, "POST", "/api/admin/users", { email: "alice@example.com", name: "Alice" });
     expect(made.status).toBe(201);
     expect(made.text).not.toContain("hk_");
-    const link = parseHubInviteLink(made.json.invite.url)!;
+    const link = parseHubJoinLink(made.json.invite.url)!;
     expect(link.hubUrl).toBe("https://hub.test");
     // The token is in the database only as a digest.
     expect(readFileSync(join(hub.dir, "hub.db")).includes(Buffer.from(link.token))).toBe(false);
@@ -73,7 +73,7 @@ describe("a key is its user's alone", () => {
     for (const path of [`/api/admin/users/${made.json.user.id}/keys`, `/api/admin/users/${made.json.user.id}/invite`]) expect((await admin(hub, "POST", path, { label: "mine" })).status).toBe(404);
 
     // Looking at it, as a chat app's preview does, does not use it up.
-    const page = await call(hub, "GET", "/invite");
+    const page = await call(hub, "GET", "/join");
     expect([page.status, page.headers.get("referrer-policy"), page.headers.get("x-frame-options")]).toEqual([200, "no-referrer", "DENY"]);
     expect((await call(hub, "POST", "/api/invites/read", { body: { token: link.token } })).json).toMatchObject({ email: "alice@example.com" });
     const opened = await call(hub, "POST", "/api/invites/accept", { body: { token: link.token, deviceName: "Alice's Mac" } });
@@ -91,7 +91,7 @@ describe("a key is its user's alone", () => {
   test("an invite expires, a new one stops the old one, and an unknown one opens nothing", async () => {
     const hub = makeHub();
     const { json } = await admin(hub, "POST", "/api/admin/users", { email: "alice@example.com" });
-    const token = (url: string) => parseHubInviteLink(url)!.token;
+    const token = (url: string) => parseHubJoinLink(url)!.token;
     const accept = (t: string) => call(hub, "POST", "/api/invites/accept", { body: { token: t, deviceName: "Mac" } });
     hub.store.raw.query("UPDATE hub_invites SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
     expect((await accept(token(json.invite.url))).json.error).toContain("expired");
@@ -136,7 +136,7 @@ describe("a key is its user's alone", () => {
   test("an invite that a device made stops with that device, and not with another one", async () => {
     const hub = makeHub(), alice = await createUser(hub, "alice@example.com");
     const invite = async (key: string) => (await call(hub, "POST", "/api/me/invites", { key })).json.invite.url as string;
-    const accept = (url: string) => call(hub, "POST", "/api/invites/accept", { body: { token: parseHubInviteLink(url)!.token, deviceName: "Again" } });
+    const accept = (url: string) => call(hub, "POST", "/api/invites/accept", { body: { token: parseHubJoinLink(url)!.token, deviceName: "Again" } });
     const id = (label: string) => hub.store.activeKeys(alice.userId).find((k) => k.label === label)!.id;
     for (const by of ["person", "admin"]) {
       const stolen = await acceptInvite(hub, await invite(alice.key), "Stolen"), kept = await invite(stolen);
@@ -669,7 +669,7 @@ describe("how far an admin reaches", () => {
     const answer = await call(hub, "GET", `/proxy/llm/openai/v1/files/x?key=${alice.key}`);
     expect([answer.text, answer.headers.get("content-security-policy")]).toEqual([page, "sandbox"]);
     // The Hub's own pages do run.
-    for (const path of ["/dashboard", "/invite", watch]) expect((await call(hub, "GET", path)).headers.get("content-security-policy")).toContain("script-src 'unsafe-inline'");
+    for (const path of ["/dashboard", "/join", watch]) expect((await call(hub, "GET", path)).headers.get("content-security-policy")).toContain("script-src 'unsafe-inline'");
   });
 
   test("whatever an admin changes is in the audit log, which only admins read whole", async () => {

@@ -20,7 +20,6 @@ import {
   HubDeviceSchema,
   HubFleetSyncStatusSchema,
   HubIdentitySchema,
-  HubInviteLinkSchema,
   HubMasterTemplateSchema,
   HubStatusSchema,
   HubTemplateApplyResultSchema,
@@ -38,6 +37,7 @@ import {
   IssueStatusSchema,
   AutomationRunStatusSchema,
 } from "./hub";
+import { HubInviteForPodSchema, HubInviteLinkSchema } from "./hub-join";
 import {
   AutomationIdSchema,
   AutomationKindSchema,
@@ -653,11 +653,6 @@ export const DaemonSystemMethods = {
     HubStatusSchema,
     "Update Helm Hub settings (URL, API key reference, proxying, polling limits).",
   ),
-  "hub.join": method(
-    z.object({ invite: z.string().trim().min(1).max(2000) }),
-    HubStatusSchema,
-    "Sign this computer in to Helm Hub with a one-time invite link. It gets a key of its own, which stays in its secret store.",
-  ),
   "hub.account": method(
     Empty,
     z.object({ devices: z.array(HubDeviceSchema), log: z.array(HubAuditEntrySchema) }),
@@ -668,7 +663,7 @@ export const DaemonSystemMethods = {
     z.object({ ok: z.literal(true) }),
     "Sign one of the person's own devices out of Helm Hub, for good.",
   ),
-  "hub.devices.invite": method(Empty, HubInviteLinkSchema, "A one-time link that signs in another device of the same person."),
+  "hub.devices.invite": method(Empty, HubInviteLinkSchema, "Make a one-time link that signs in another phone or computer of this person."),
   "hub.test": method(
     z.object({ config: HubConfigPatchSchema.optional() }).default({}),
     z.object({
@@ -684,12 +679,24 @@ export const DaemonSystemMethods = {
     z.object({ status: HubStatusSchema, eventsProcessed: z.number().int().nonnegative() }),
     "Immediately sync identity and automations with Helm Hub and poll queued events.",
   ),
+  "hub.invite": method(
+    z.object({ link: z.string().trim().min(1).max(2_048) }),
+    HubInviteForPodSchema,
+    "Read who a Helm Hub join link is for. Does not use the link up.",
+  ),
+  "hub.join": method(
+    z.object({ link: z.string().trim().min(1).max(2_048) }),
+    HubStatusSchema,
+    "Join a Helm Hub with a join link: trade it for this pod's own key, which stays in its secret store, connect, and add what the company's template has.",
+  ),
   "hub.template.get": method(
     Empty,
     z.object({
       template: HubMasterTemplateSchema.nullable(),
       appliedVersion: z.string().nullable(),
       checklist: z.array(HubTemplateChecklistItemSchema),
+      /** Names of the AI accounts this person may use through the Hub. */
+      agents: z.array(z.string()),
       error: z.string().nullable().optional(),
     }),
     "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",

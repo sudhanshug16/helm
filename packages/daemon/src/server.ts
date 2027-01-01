@@ -46,6 +46,7 @@ import {
   type HelmStreamEvent,
   type HubMasterTemplate,
   type HubTemplateApplyResult,
+  type HubStatus,
   type HubTemplateChecklistItem,
   type HubTemplateExportInput,
   type HubTemplateExportResult,
@@ -306,6 +307,8 @@ export class HelmDaemon {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
+  /** This start took over a `helm hub login` made while helmd was not running. */
+  private tookCliLogin = false;
   private readonly streamId = crypto.randomUUID();
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
@@ -625,7 +628,7 @@ export class HelmDaemon {
       setupToolsFromEnv(env, (tool, error) => this.logger.warn(`${tool} is not set up for the Hub`, { error: error.message }));
     }
     else if (persistent) {
-      this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
+      this.tookCliLogin = this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
     }
     this.hubSync = new HubSyncRelay({
       core: this.core,
@@ -1237,14 +1240,33 @@ export class HelmDaemon {
     };
   }
 
+  /** `hub.join`: this pod gets its own key, connects, and takes what the company set up. */
+  async hubJoin(link: string): Promise<HubStatus> {
+    const status = await this.hubClient.join(link);
+    if (!status.connected) return status;
+    void this.hubSync.announceMesh().catch(() => undefined);
+    await this.takeCompanyTemplate();
+    return this.hubClient.getStatus();
+  }
+
+  /** What the company set up, right after this pod got on its Hub. */
+  private async takeCompanyTemplate(): Promise<void> {
+    try {
+      await this.hubTemplateApply();
+    } catch (e) {
+      // A Hub without a template is fine, and a template that failed can be applied again from Settings.
+      this.logger.info("hub template not applied after joining", { error: redactSecrets(errorMessage(e)) });
+    }
+  }
+
   /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
-  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; error: string | null }> {
+  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; agents: string[]; error: string | null }> {
     const appliedVersion = readAppliedState(this.core)?.version ?? null;
     try {
-      const template = await fetchHubTemplate(this.hubClient);
-      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], error: null };
+      const [template, agents] = await Promise.all([fetchHubTemplate(this.hubClient), this.hubClient.agentNames()]);
+      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], agents, error: null };
     } catch (e) {
-      return { template: null, appliedVersion, checklist: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
+      return { template: null, appliedVersion, checklist: [], agents: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
     }
   }
 
@@ -1390,6 +1412,7 @@ export class HelmDaemon {
       this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
+    if (this.tookCliLogin) void this.takeCompanyTemplate();
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
     this.logger.info("helmd listening", {
       area: "app", urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode,

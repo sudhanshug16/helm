@@ -9,7 +9,7 @@ import type { Root } from "react-dom/client";
  */
 const GLOBALS = [
   "window", "document", "navigator", "sessionStorage", "localStorage", "HTMLElement", "HTMLIFrameElement", "Element", "Node", "Event",
-  "KeyboardEvent", "MouseEvent", "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle", "IS_REACT_ACT_ENVIRONMENT",
+  "KeyboardEvent", "MouseEvent", "MutationObserver", "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle", "IS_REACT_ACT_ENVIRONMENT",
 ] as const;
 
 export async function installDom() {

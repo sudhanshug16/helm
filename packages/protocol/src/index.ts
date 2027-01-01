@@ -39,6 +39,7 @@ export * from "./browser-workspace";
 export * from "./dictation";
 export * from "./clips";
 export * from "./hub";
+export * from "./hub-join";
 export * from "./automations";
 export * from "./apps";
 export * from "./apps-catalog";

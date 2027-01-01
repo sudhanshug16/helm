@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { issueApiKey, requireUser, sha256Hex, stoppedMeanwhile, type HubEnv } from "../auth";
+import { allowCloudPod, isCloudPodOff, keepCloudPodOff } from "../cloud-start";
 import { AS_SENT, parseJsonBody, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
@@ -247,6 +248,7 @@ export async function stopCloudPod(ctx: HubContext, userId: string): Promise<voi
 
 /** Restarts a user's container, with the files it has. Throws when that does not work, or when the account was signed out meanwhile. */
 async function restartCloudPod(ctx: HubContext, user: HubUser): Promise<StoredCloudPod> {
+  allowCloudPod(ctx, user.id);
   // With a key that has stopped it would come up signed out.
   if (cloudKeys(ctx, user.id).length === 0) return (await ensureUserCloudPod(ctx, user)).pod;
   const { host } = resolveProxyTarget(ctx, user.id)!;
@@ -270,8 +272,8 @@ export async function renewCloudPod(ctx: HubContext, userId: string): Promise<vo
   if (!user || !pod) return;
   ctx.auth.stopKeys(cloudKeys(ctx, userId), "replaced");
   if (isStopped(pod)) return;
-  // With no device left it stays off until the person signs in again.
-  if (ctx.store.activeKeys(userId).length === 0) await stopCloudPod(ctx, userId);
+  // With no device left it stays off until the person signs in again, and one that an admin could not remove stays off too.
+  if (ctx.store.activeKeys(userId).length === 0 || isCloudPodOff(ctx, userId)) await stopCloudPod(ctx, userId);
   else await ensureUserCloudPod(ctx, user);
 }
 
@@ -359,12 +361,12 @@ export function ensureUserCloudPod(ctx: HubContext, user: HubUser, opts: EnsureO
     };
     return running.then(next, next);
   }
-  const mine = startCloudPod(ctx, user, opts).finally(() => ctx.ensuringPods.delete(user.id));
+  const mine = provisionCloudPod(ctx, user, opts).finally(() => ctx.ensuringPods.delete(user.id));
   ctx.ensuringPods.set(user.id, mine);
   return mine;
 }
 
-async function startCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOptions): Promise<EnsuredPod> {
+async function provisionCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOptions): Promise<EnsuredPod> {
   if (ctx.store.getUser(user.id)?.disabled !== false) throw new Error("This account is disabled.");
   const existing = ctx.store.syncCloud.getCloudPodByUser(user.id);
   // A pod stays where its files are, also on a host that takes no new ones.
@@ -466,14 +468,12 @@ function resolveProxyTarget(ctx: HubContext, userId: string): { pod: StoredCloud
   return { pod, host };
 }
 
-/** Where a request for the user's pod goes. One that isn't running is started first, and one that isn't there is made. */
+/** Where a request for the user's pod goes. One that isn't running is started first, and one that isn't there is made, but not one an admin removed: phones ask all day. */
 export async function proxyTarget(ctx: HubContext, user: HubUser, headers: Headers): Promise<{ pod: StoredCloudPod; host: StoredCloudHost }> {
   const target = resolveProxyTarget(ctx, user.id);
   if (target?.pod.status === "running") return target;
-  return ensureUserCloudPod(ctx, user, {
-    timezone: headers.get("x-helm-timezone"),
-    countryCode: headers.get("cf-ipcountry"),
-  });
+  if (isCloudPodOff(ctx, user.id)) throw new Error("An admin removed your always-on container.");
+  return ensureUserCloudPod(ctx, user, { timezone: headers.get("x-helm-timezone"), countryCode: headers.get("cf-ipcountry") });
 }
 
 /** Extract bearer/query Hub key from a request (supports `?token=` for SSE/WebSocket/browser downloads). */
@@ -595,6 +595,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     }
     const stopped = stoppedMeanwhile(c);
     if (stopped) return stopped;
+    allowCloudPod(ctx, user.id);
     try {
       const { pod, provisioned } = await ensureUserCloudPod(ctx, user, { requestedRegion: region });
       ctx.auth.audit(c, "Started the cloud container", { user, detail: pod.region });
@@ -632,11 +633,14 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
   /** The container goes, its files on the host stay until the account is deleted. `?forget=1`: for a host that is gone, only the Hub's own record goes. Should the host come back, the container is stopped. */
   app.delete("/api/admin/cloud/pods/:userId", admin, async (c) => {
     const user = ctx.store.getUser(c.req.param("userId"));
-    const target = user && resolveProxyTarget(ctx, user.id);
-    if (!target) return c.json({ error: "cloud pod not found" }, 404);
+    if (!user || !resolveProxyTarget(ctx, user.id)) return c.json({ error: "cloud pod not found" }, 404);
+    // Off before the wait below, so that nothing starts it again. A start under way ends first, or it would bring it back.
+    keepCloudPodOff(ctx, user.id);
+    await ctx.ensuringPods.get(user.id)?.catch(() => undefined);
+    const target = resolveProxyTarget(ctx, user.id);
     const forget = c.req.query("forget") === "1";
     if (forget) {
-      ctx.store.syncCloud.setPodForgotten(user.id, target.host.id, true);
+      if (target) ctx.store.syncCloud.setPodForgotten(user.id, target.host.id, true);
       forgetCloudPod(ctx, user.id);
     } else {
       try {
@@ -679,6 +683,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
     if (parsed.region) ctx.store.syncCloud.setUserPreferredRegion(user.id, parsed.region);
+    allowCloudPod(ctx, user.id);
     try {
       const { pod, provisioned } = await ensureUserCloudPod(ctx, user, {
         requestedRegion: parsed.region,

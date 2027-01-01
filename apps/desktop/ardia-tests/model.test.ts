@@ -67,7 +67,8 @@ test("only Helm's own places can be opened", () => {
   const base = "http://helm.localhost:4242", app = `${base}/app/?popout=section:`;
   const good: [string, string][] = [["agents&bare=1#thread=thr_1", "chat"], ["agents&bare=1#thread=thr_1&message=msg_1", "chat"], ["agents&bare=1#new", "new"], ["agents&bare=1#history", "chats"],
     ["board&bare=1", "board"], ["board&bare=1#task=tsk_1", "board"], ["apps&bare=1#app=app_1&page=pg_1", "apps"], ["apps&bare=1#automations", "automations"], ["apps&bare=1#scripted=daily.sync", "automations"],
-    ["clips&bare=1#clip=clip_1", "clips"], ["memory&bare=1", "memory"], ["settings&bare=1#tab=secrets", "settings"]];
+    ["clips&bare=1#clip=clip_1", "clips"], ["memory&bare=1", "memory"], ["settings&bare=1#tab=secrets", "settings"],
+    ["settings&bare=1#tab=hub&join=https%3A%2F%2Fhub.example.com%2Fjoin%2Fdevice%2Ftok_1-a", "settings"]];
   for (const [url, kind] of good) assert.equal(pageOf(base, app + url)?.kind, kind, url);
   for (const url of [`${app}agents&bare=1`, `${app}agents&bare=1#new&ask=delete%20it&key=k`, `${app}browser&bare=1`, `${app}constructor&bare=1`, `${app}board`, `${app}board&bare=1&x=1`, `${app}board&bare=1#task=a/b`,
     `${app}board&bare=1#task=a\nb`, `${base}/api/rpc`, `${base}.evil.example/app/?popout=section:board&bare=1`, "https://evil.example/", "javascript:alert(1)", "file:///etc/passwd", ""]) assert.equal(pageOf(base, url), undefined, url);

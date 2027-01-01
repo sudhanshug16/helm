@@ -867,14 +867,19 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     const form = { id: "create-user", dataset: {}, email: field("new@team.test"), name: field("New"), role: field("member"), providers: field(), limit: field(), limit5hUsd: field(), limitWeeklyUsd: field(), limitMonthlyUsd: field() };
     for (const fn of listeners.submit ?? []) fn({ target: form, preventDefault() {} });
     await flush();
-    const linkIn = (text: string) => /https:\/\/[^\s"<]+\/invite#[\w-]+/.exec(text)?.[0];
+    const linkIn = (text: string) => /https:\/\/[^\s"<]+\/join#[\w-]+/.exec(text)?.[0];
     const first = linkIn(viewEl.innerHTML)!;
     expect(viewEl.innerHTML).toContain("Send this link to new@team.test");
     expect(viewEl.innerHTML).toContain("Nobody is signed in. Invited until");
     expect(viewEl.innerHTML).not.toContain("hk_");
     const key = await acceptInvite(hub, first, "New's laptop");
+    expect((await call(hub, "GET", "/api/me", { key })).status).toBe(200);
     await click({ act: "refresh" });
     expect(viewEl.innerHTML).toContain("New&#39;s laptop");
+    // One table for who it is and who is active.
+    expect(viewEl.innerHTML).toContain("People");
+    expect(viewEl.innerHTML).toMatch(/Joined <span[^>]*>/);
+    expect(viewEl.innerHTML).toContain("Used AI not in 30 days");
     await click({ act: "user-reset", user: hub.store.getUserByEmail("new@team.test")!.id, email: "new@team.test" });
     expect((await call(hub, "GET", "/api/me", { key })).status).toBe(401);
     expect(linkIn(viewEl.innerHTML)).toBeDefined();
@@ -955,7 +960,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
       await flush();
     };
     await click("device-invite");
-    const link = /https:\/\/[^\s"<]+\/invite#[\w-]+/.exec(viewEl.innerHTML)![0];
+    const link = /https:\/\/[^\s"<]+\/join#[\w-]+/.exec(viewEl.innerHTML)![0];
     expect((await call(hub, "GET", "/api/me", { key: await acceptInvite(hub, link, "Phone") })).json.email).toBe("member@team.test");
 
     await click("key-form-toggle");

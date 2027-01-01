@@ -261,7 +261,7 @@ describe("AppSandboxFrame", () => {
 });
 
 const identity = {
-  userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const,
+  hubId: "hub_1", userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const,
   gitUserRepoUrl: "https://hub.team.dev/git/sam.git", gitOrgRepoUrl: "https://hub.team.dev/git/org.git", allowedProviders: ["anthropic", "openai"], monthlyTokenLimit: 5_000_000,
 };
 const hubStatus: HubStatus = {
@@ -315,7 +315,7 @@ describe("HubSettings", () => {
 
   test("signed out: asks for an invite link. Signed in: the person's devices and what was done to their account", () => {
     const out = renderToStaticMarkup(<HubSettings initial={{ status: { ...hubStatus, connected: false, error: "An admin signed this device out of Helm Hub." }, issues: [] }} />);
-    expect(inputTag(out, "hubInvite")).not.toBe("");
+    expect(inputTag(out, "hubInviteLink")).not.toBe("");
     expect(out).toContain("An admin signed this device out of Helm Hub.");
     expect(out).not.toContain("Your devices");
     const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [], account: {
@@ -325,7 +325,7 @@ describe("HubSettings", () => {
       ],
       log: [{ seq: 1, at: "2027-01-01T00:00:00.000Z", actorId: "usr_boss", actor: "boss@example.com", action: "Signed out a device", userId: "usr_1", user: "sam@example.com", detail: "Old Mac" }],
     } }} />);
-    expect(inputTag(html, "hubInvite")).toBe("");
+    expect(inputTag(html, "hubInviteLink")).toBe("");
     for (const text of ["Your devices", "MacBook", "This one", "Cloud container", "Never used", "Add a device", "boss@example.com", "Signed out a device", "Old Mac"]) expect(html).toContain(text);
   });
 
@@ -366,9 +366,9 @@ const checklist = [
   { id: "harness:git", title: "Install Git", kind: "harness", refId: "git", done: true, detail: "`git` found on PATH" },
   { id: "mic", title: "Allow microphone access", kind: "permission", done: false, detail: "Manual step — complete it on this device" },
 ];
-const templateState: HubTemplateState = { template: masterTemplate, appliedVersion: null, checklist, error: null };
+const templateState: HubTemplateState = { template: masterTemplate, appliedVersion: null, checklist, agents: [], error: null };
 const applyResult: HubTemplateApplyResult = {
-  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedRoutingRules: 2, addedMcpServers: 1, addedMemoryItems: 0,
+  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedRoutingRules: 2, addedMcpServers: 1, addedMemoryItems: 0, addedHabits: 0,
   addedDictionaryWords: 12, addedSnippets: 1, skippedExisting: 4, checklist,
 };
 
@@ -402,7 +402,7 @@ describe("Org Master Template & Onboarding Checklist", () => {
   test("renders template summary, live checklist with install hints, and an inline write-only secret input", () => {
     const { callSystem } = fakeCallSystem(() => templateState);
     const html = renderToStaticMarkup(<HubTemplatePanel api={hubAutomationsApi(callSystem)} initial={templateState} />);
-    expect(html).toContain("Org Master Template &amp; Onboarding Checklist");
+    expect(html).toContain("Set up by your company");
     expect(html).toContain("Acme Onboarding");
     expect(html).toContain("v2.1.0");
     expect(html).toContain("Starter bundle for every Acme pod");
@@ -411,7 +411,7 @@ describe("Org Master Template & Onboarding Checklist", () => {
     expect(html).not.toContain(">Agents<");
     expect(html).toContain("Apply / Sync Template");
     expect(html).toContain("Preview");
-    expect(html).toContain("Onboarding Checklist");
+    expect(html).toContain("Your list");
     expect(html).toContain("2 of 5 done");
     expect((html.match(/data-done="true"/g) ?? []).length).toBe(2);
     expect((html.match(/data-done="false"/g) ?? []).length).toBe(3);
@@ -439,20 +439,20 @@ describe("Org Master Template & Onboarding Checklist", () => {
     expect(outdated).toContain("Applied v1.0.0 · update available");
     expect(outdated).toContain("Would add +3 sites");
 
-    const empty = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], error: null }} />);
-    expect(empty).toContain("No Master Template yet");
+    const empty = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], agents: [], error: null }} />);
+    expect(empty).toContain("Nothing here yet");
     expect(empty).not.toContain("Apply / Sync Template");
 
-    const failed = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], error: "Helm Hub is not connected" }} />);
+    const failed = renderToStaticMarkup(<HubTemplatePanel api={api} initial={{ template: null, appliedVersion: null, checklist: [], agents: [], error: "Helm Hub is not connected" }} />);
     expect(failed).toContain("Helm Hub is not connected");
   });
 
   test("HubSettings shows the template panel only when connected to Hub", () => {
     const connected = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [], template: templateState }} />);
-    expect(connected).toContain("Org Master Template &amp; Onboarding Checklist");
+    expect(connected).toContain("Set up by your company");
     expect(connected).toContain("Acme Onboarding");
     const disconnected = renderToStaticMarkup(<HubSettings initial={{ status: { ...hubStatus, connected: false }, issues: [] }} />);
-    expect(disconnected).not.toContain("Org Master Template");
+    expect(disconnected).not.toContain("Set up by your company");
   });
 });
 

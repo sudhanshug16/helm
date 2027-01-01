@@ -1,8 +1,10 @@
+import { rmSync } from "node:fs";
+import { hubJoinLink } from "@helm/protocol";
 import { randomToken, issueApiKey, sha256Hex } from "./auth";
 import { withBlob } from "./blob-store";
+import { allowCloudPod, isCloudPodOff } from "./cloud-start";
 import type { HubContext } from "./context";
 import type { HubApiKey, HubInvite, HubUser } from "./db";
-import { rmSync } from "node:fs";
 import { clipDir } from "./routes/clips";
 import { cloudKeys, deleteCloudFiles, ensureUserCloudPod, renewCloudPod, stopCloudPod, stopForgottenPods } from "./routes/cloud";
 import { userRepoPath } from "./routes/git";
@@ -29,7 +31,7 @@ const messageOf = (err: unknown): string => (err instanceof Error ? err.message 
 export function makeInvite(ctx: HubContext, userId: string, ttlMs: number, keyId: string | null = null): { url: string; expiresAt: string } {
   const token = randomToken();
   const { expiresAt } = ctx.store.putInvite(userId, sha256Hex(token), new Date(Date.now() + ttlMs).toISOString(), keyId);
-  return { url: `${ctx.publicUrl}/invite#${token}`, expiresAt };
+  return { url: hubJoinLink(ctx.publicUrl, token).link, expiresAt };
 }
 
 /** The invite a token opens, or why it does not. */
@@ -54,7 +56,7 @@ export function acceptInvite(ctx: HubContext, token: string, deviceName: string)
   })();
   if (!made) return { error: "This invite link was already used." };
   // The container's key stopped with the account. It comes back with a new one.
-  if (ctx.store.syncCloud.getCloudPodByUser(user.id) && cloudKeys(ctx, user.id).length === 0) {
+  if (ctx.store.syncCloud.getCloudPodByUser(user.id) && cloudKeys(ctx, user.id).length === 0 && !isCloudPodOff(ctx, user.id)) {
     void ensureUserCloudPod(ctx, user).catch((err: unknown) => ctx.log(`could not start the cloud container of ${user.id} again: ${messageOf(err)}`));
   }
   return { user, ...made };
@@ -133,6 +135,7 @@ async function removeEverything(ctx: HubContext, userId: string): Promise<void> 
     await withBlob(sha256, async () => { if (!syncCloud.isBlobReferenced(sha256, userId)) await ctx.blobStore.delete(sha256); });
   }
   ctx.activeTransfers?.delete(userId);
+  allowCloudPod(ctx, userId); // Only its own record of it.
   ctx.store.deleteUser(userId);
 }
 

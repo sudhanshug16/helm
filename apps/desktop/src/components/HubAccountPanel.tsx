@@ -4,6 +4,7 @@ import type { DaemonSystemOutput, HubInviteLink } from "@helm/protocol";
 import { formatDate } from "../lib/automations";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText } from "../store/useHelmStore";
+import { QrCode } from "./HubJoin";
 import { Panel, Pill, Spinner, useAction, useCopy } from "./ui";
 
 export type HubAccount = DaemonSystemOutput<"hub.account">;
@@ -26,17 +27,29 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
     }
   }, [api]);
   useEffect(() => { if (!initial) void load(); }, [initial, load]);
+  useEffect(() => {
+    if (!invite) return;
+    const timer = setTimeout(() => setInvite(undefined), Math.max(0, Date.parse(invite.expiresAt) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [invite]);
 
   return <Panel title="Your devices" icon={KeyRound} actions={<button type="button" className="btn h-7 px-2.5 text-xs" disabled={inviting.busy}
-    onClick={() => void inviting.run(async () => { setInvite(await api.hubInviteDevice()); await load(); })}>
+    onClick={() => void inviting.run(async () => {
+      try { setInvite(await api.hubInviteDevice()); } catch (reason) { return setError(errorText(reason)); }
+      await load();
+    })}>
     {inviting.busy ? <Spinner size={12} /> : <Plus size={12} />} Add a device</button>}>
     <div className="flex flex-col gap-3 p-4">
       <p className="text-sm text-fg-2">Every device has a key of its own on Helm Hub. Sign one out when you lose it or give it away. A cloud container then starts anew, and agents that run in it stop. Your admin sees this list, but never a key.</p>
-      {invite && <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-field/40 p-3">
-        <p className="text-xs text-fg-2">Paste this link in Helm on the other device, under Settings, Helm Hub, or open it in a browser there. It works once, until {formatDate(invite.expiresAt)}, and signs in whoever has it.</p>
-        <div className="flex min-w-0 items-center gap-2">
-          <code className="min-w-0 flex-1 truncate font-mono text-xs text-fg selectable" title={invite.url}>{invite.url}</code>
-          <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" onClick={() => copy(invite.url)}><Copy size={12} />{copied ? "Copied" : "Copy"}</button>
+      {invite && <div className="flex flex-wrap items-center gap-4 rounded-lg border border-line bg-field/40 p-3">
+        <QrCode value={invite.url} />
+        <div className="flex min-w-0 flex-1 basis-60 flex-col gap-2 text-xs text-fg-2">
+          <p className="text-sm">On a phone, point the camera at the code and open the link. On another computer, open the link there.</p>
+          <p>It signs in one device as you, and works once, until {formatDate(invite.expiresAt)}. Do not share it.</p>
+          <div className="flex min-w-0 items-center gap-2">
+            <code className="min-w-0 flex-1 truncate font-mono text-fg selectable" title={invite.url}>{invite.url}</code>
+            <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" onClick={() => copy(invite.url)}><Copy size={12} />{copied ? "Copied" : "Copy"}</button>
+          </div>
         </div>
       </div>}
       {error && <p role="alert" className="text-xs text-bad selectable">{error}</p>}
