@@ -1083,6 +1083,21 @@ const parts: Record<string, () => Promise<void>> = {
     await until("the composer goes", () => pointed("close").length === 1, 3000);
   },
   /** How the windows look: pictures the app makes of its own, in build/pictures. */
+  /** The recorder: its panel, the pill, and the pill when the video is nearly as large as Clips takes. */
+  async recorder() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    say("clips", "menu", "record");
+    await wait(1000); await picture("clips-panel");
+    say("clips", "pick", JSON.stringify({ id: "more", value: "" }));
+    await wait(500); await picture("clips-more");
+    await record("both");
+    await wait(1500); await picture("clips-pill");
+    say("clips", "piece", JSON.stringify({ id: spools()[0]!.id, ms: 3_600_000, bytes: 1_990_000_000 }));
+    await wait(800); await picture("clips-ends");
+    say("clips", "menu", "discard");
+    await until("nothing is left", () => spools().length === 0, 5000);
+  },
   async looks() {
     pretend("works", () => { env.HELM_ARDIA_APP = ardia(); });
     await until("setup asks for Ardia", () => step() === "ardia");
