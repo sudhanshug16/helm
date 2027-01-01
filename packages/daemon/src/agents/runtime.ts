@@ -316,6 +316,8 @@ export class AgentRuntime {
   private readonly hops = new Map<string, number>();
   /** By active run: the agent and model (`agentKey`) the owner had chosen when it started. */
   private readonly agents = new Map<string, string>();
+  /** Ids of steering messages left for a queued run, until a run reads them: another one, if that is stopped before it starts. */
+  private readonly unread = new Set<string>();
   /** By run of a background chat: the answer it reported last. */
   private readonly reported = new Map<string, string>();
   /** Runs to interrupt, for a message that waits, as soon as only the model's reply is going. */
@@ -777,12 +779,14 @@ export class AgentRuntime {
     const thread = core.getThread(threadId);
     const agentId = agent ?? core.getDefaultRoleId();
     if (!agentId || thread?.status !== "active") return undefined;
+    this.unread.add(message.id);
     return core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: thread.pinnedPodId ?? core.podId, messageId: message.id });
   }
 
   /** The running turn took `message` up after all, so the queued run has nothing left to do for it. */
   private takenUp(queuedId: string, message: ThreadMessage): void {
     const { core } = this.deps;
+    this.unread.delete(message.id);
     const queued = core.runs.get(queuedId);
     if (queued?.status !== "queued") return;
     const waiting = (queued.waiting ?? []).filter((id) => id !== message.id);
@@ -859,6 +863,7 @@ export class AgentRuntime {
   }
 
   private leaveFor(run: AgentRun, message: ThreadMessage): { runId: RunId } {
+    this.unread.add(message.id);
     const { waiting = [] } = this.deps.core.runs.get(run.id) ?? {};
     if (!waiting.includes(message.id)) this.deps.core.setRunWaiting(run.id, [...waiting, message.id]);
     return { runId: run.id };
@@ -1210,6 +1215,7 @@ export class AgentRuntime {
         this.agents.set(run.id, this.agentKey(saved));
         const waiting = this.deps.continuity().waitingBefore(run);
         const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest), waiting && waitsNote(core, waiting)].filter(Boolean).join("\n\n") || undefined;
+        for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {
           await this.executeAcp(run, role, thread, latest, notice, note);
@@ -1343,8 +1349,9 @@ export class AgentRuntime {
     const held = new Set(waiting.flatMap(leftFor));
     const turn = history.filter((m) => own.has(m) || !held.has(m));
     if (!wake) return { history: turn };
+    const at = turn.indexOf(wake);
     const lastReply = turn.findLastIndex((m) => isReply(m) && m.runId !== run.id);
-    const unanswered = (m: PromptMessage, i: number) => own.has(m) || i > lastReply || m.runId === run.id;
+    const unanswered = (m: PromptMessage, i: number) => own.has(m) || i > lastReply || m.runId === run.id || (i > at && this.unread.has(m.id));
     return { history: [...turn.filter((m, i) => !unanswered(m, i)), ...turn.filter(unanswered)], wake };
   }
 
@@ -1686,7 +1693,7 @@ export class AgentRuntime {
     const { core } = this.deps;
     const queued = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && r.status === "queued");
     if (!queued.length) return next;
-    const left = new Set<string | undefined>([...queued.flatMap((r) => r.waiting ?? []), next]);
+    const left = new Set<string | undefined>([...queued.flatMap((r) => r.waiting ?? []), ...this.unread, next]);
     for (const id of run.waiting ?? []) left.delete(id);
     const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
     const read = messages.findLastIndex((m) => !left.has(m.id));
