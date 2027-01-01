@@ -1179,4 +1179,46 @@ describe("computers that only the Hub connects", () => {
     await laptop.rpc("secrets.requests.submit", { id: shown.id, values: { key: "synthetic-after-wake" } });
     await until(() => runOn(cloud, runId)?.status === "completed", 8_000);
   }, 40_000);
+
+  test("a Hub that answers 404 on run routes does not mark hubSilent or skip pre-turn sync", async () => {
+    const hub = await newHub();
+    let mode: "404" | "down" = "404";
+    let beats = 0;
+    const baseFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.includes("/api/sync/runs/")) {
+        beats++;
+        if (mode === "404") return new Response("Not Found", { status: 404 });
+        throw new Error("connection refused");
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
+    const t = await startDaemon({
+      script: [{ text: "synced fine" }, { text: "offline" }],
+      mainAgentModel: API,
+      fetch: baseFetch,
+      runTiming: TIMING,
+      env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: newCloudFolder() },
+      config: { podName: "laptop" },
+    });
+    running.push(t);
+    t.daemon.secrets.set("hub_key", hub.memberKey);
+    await t.daemon.hubClient.configure({ url: hub.hub.ctx.publicUrl, apiKeyRef: "secret:hub_key", enabled: true, syncData: true, cloudFolderEnabled: false });
+    await until(() => beats >= 1, 5_000);
+    expect(t.daemon.continuity.hubSilent).toBe(false);
+
+    let prepared = 0;
+    const realPrepare = t.daemon.hubSync.prepareForAgentTurn.bind(t.daemon.hubSync);
+    t.daemon.hubSync.prepareForAgentTurn = async () => { prepared++; return realPrepare(); };
+    const { runId } = await say(t, "Hello");
+    await until(() => runOn(t, runId)?.status === "completed", 8_000);
+    expect(prepared).toBeGreaterThanOrEqual(1);
+    expect(t.daemon.continuity.hubSilent).toBe(false);
+
+    // Once the Hub stops answering altogether, hubSilent turns true again.
+    mode = "down";
+    const before = beats;
+    await until(() => beats > before && t.daemon.continuity.hubSilent, 5_000);
+    expect(t.daemon.continuity.hubSilent).toBe(true);
+  }, 30_000);
 });

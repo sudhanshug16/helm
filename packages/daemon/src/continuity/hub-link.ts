@@ -40,6 +40,8 @@ export class HubLink {
   private got?: Record<string, number>;
   private busy = false;
   private failures = 0;
+  /** The Hub answered 404 (does not know the run-continuity routes yet), so it is reachable for normal sync. */
+  private unsupported = false;
   private retryAt = 0;
   private lastStamp = 0;
 
@@ -104,7 +106,7 @@ export class HubLink {
   }
 
   private enter(hub: RunHub | undefined): void {
-    Object.assign(this, { hub, okAt: Number.NEGATIVE_INFINITY, answer: undefined, got: undefined, failures: 0, retryAt: 0 });
+    Object.assign(this, { hub, okAt: Number.NEGATIVE_INFINITY, answer: undefined, got: undefined, failures: 0, unsupported: false, retryAt: 0 });
     const bound = this.deps.memory.boundHub();
     this.bound = !!hub && bound === hub.id;
     if (hub && bound && !this.bound) this.deps.memory.bindHub(undefined);
@@ -149,11 +151,13 @@ export class HubLink {
       if (opts.bare || !this.got) await this.send(hub, undefined, opts.timeoutMs);
       if (!opts.bare) for (const checkpoints of this.parts(this.deps.body().checkpoints)) await this.send(hub, checkpoints, opts.timeoutMs);
       this.failures = 0;
+      this.unsupported = false;
       this.retryAt = 0;
       return true;
     } catch (e) {
       if (hub !== this.hub) return false;
-      if (++this.failures === 1) this.deps.logger.info("the Hub does not answer", { area: "continuity", error: errorMessage(e) });
+      this.unsupported = (e as { status?: number })?.status === 404;
+      if (++this.failures === 1) this.deps.logger.info(this.unsupported ? "the Hub does not know run continuity yet" : "the Hub does not answer", { area: "continuity", error: errorMessage(e) });
       this.got = undefined;
       this.retryAt = this.now + Math.min(this.scaled(BEAT_RETRY_MS), this.deps.beatMs * 2 ** Math.min(this.failures - 1, 5));
       return false;
@@ -234,9 +238,9 @@ export class HubLink {
     return this.free || this.now - this.okAt < this.scaled(OWNER_STOPS_MS);
   }
 
-  /** It did not answer the last time it was asked. */
+  /** It did not answer the last time it was asked. A 404 means it answered but does not know the run routes yet. */
   get silent(): boolean {
-    return !!this.hub && this.failures > 0;
+    return !!this.hub && this.failures > 0 && !this.unsupported;
   }
 
   /** The Hub answered a moment ago. */

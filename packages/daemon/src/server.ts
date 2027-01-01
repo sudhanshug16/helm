@@ -863,7 +863,7 @@ export class HelmDaemon {
           method: "POST", signal: AbortSignal.timeout(timeoutMs), body: JSON.stringify(body),
           headers: { "content-type": "application/json", authorization: `Bearer ${conn.apiKey}` },
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
         return res.json();
       },
       sync: () => this.hubSync.syncOps(),
