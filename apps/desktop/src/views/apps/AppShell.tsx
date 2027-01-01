@@ -215,6 +215,7 @@ export function AppShell({
   const [bannerMessage, setBannerMessage] = useState<string>();
 
   const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
   useEffect(() => () => { mountedRef.current = false; }, []);
@@ -237,6 +238,7 @@ export function AppShell({
     async (opts: { fresh?: boolean; draftDoc?: AppDoc; nextPageId?: PageId; nextFilters?: Record<string, unknown>; nextPaging?: Record<string, { page: number; sort?: { field: string; dir: "asc" | "desc" } }> } = {}) => {
       const targetPageId = opts.nextPageId ?? pageId;
       const targetDoc = opts.draftDoc ?? doc;
+      const seq = ++loadSeqRef.current;
       // Don't hit the network if seeded with initialPageData and this is an unmodified first render without `fresh`.
       setPageLoading(true);
       setPageError(undefined);
@@ -250,11 +252,11 @@ export function AppShell({
           ...(opts.fresh ? { fresh: true } : {}),
           ...(opts.draftDoc ? { draftDoc: opts.draftDoc } : {}),
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setPageData(res);
         setOfflineState(res.offline);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         const msg = plainError(err);
         if (msg.startsWith("You're offline")) {
           setOfflineState(true);
@@ -262,7 +264,7 @@ export function AppShell({
           setPageError(msg);
         }
       } finally {
-        if (mountedRef.current) setPageLoading(false);
+        if (mountedRef.current && seq === loadSeqRef.current) setPageLoading(false);
       }
     },
     [api, doc, filters, pageId, pageParams, paging],
