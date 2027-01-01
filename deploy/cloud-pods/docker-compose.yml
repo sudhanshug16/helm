@@ -1,7 +1,5 @@
-# Regional AWS EC2 Cloud Pod Host stack (run on each regional m7g.2xlarge box), from the repository root:
-#
-#   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=<version> -f deploy/cloud-pods/Dockerfile.pod .
-#   docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build
+# The Cloud Pod Agent, one on each machine with pods. setup-host.sh starts it, after what it needs on the machine: without that
+# the pods could reach the machine's private networks. It keeps the settings below in .env beside this file; what you add there stays.
 #
 # The agent makes the pods' own containers. It moves pods to a newly built image within five minutes, each as soon as no
 # agent is working in it, and then removes the old image.
@@ -20,20 +18,23 @@ services:
     # while Caddy terminates TLS on :443 -> 127.0.0.1:4444.
     network_mode: host
     environment:
-      HELM_CLOUD_REGION: ${HELM_CLOUD_REGION:-us-east-1}
+      HELM_CLOUD_REGION: ${HELM_CLOUD_REGION:?}
       HELM_CLOUD_AGENT_HOST: 127.0.0.1
       HELM_CLOUD_AGENT_PORT: "4444"
       HELM_CLOUD_AGENT_TOKEN: ${HELM_CLOUD_AGENT_TOKEN:-}
       HELM_CLOUD_AGENT_STATE_DIR: /var/lib/helm-cloud-agent
       HELM_CLOUD_PODS_ROOT: /srv/helm-pods
-      # Set to /mnt/helm-efs on EFS-backed hosts so per-user /workspace lives on elastic EFS while /data stays on fast EBS.
-      HELM_CLOUD_WORKSPACES_ROOT: ${HELM_CLOUD_WORKSPACES_ROOT:-/mnt/helm-efs}
+      # /mnt/helm-efs on AWS, so that /workspace is on an elastic network disk while /data stays on a fast one.
+      HELM_CLOUD_WORKSPACES_ROOT: ${HELM_CLOUD_WORKSPACES_ROOT:?}
+      HELM_CLOUD_HUB: ${HELM_CLOUD_HUB:-}
+      HELM_CLOUD_POD_DNS: ${HELM_CLOUD_POD_DNS:-}
       HELM_CLOUD_POD_IMAGE: ${HELM_CLOUD_POD_IMAGE:-helm-cloud-pod:latest}
-      HELM_CLOUD_MAX_PODS: ${HELM_CLOUD_MAX_PODS:-40}
+      # Otherwise as many as fit in the machine's memory, at HELM_CLOUD_POD_MEMORY and 1 GB for the public browser each.
+      HELM_CLOUD_MAX_PODS: ${HELM_CLOUD_MAX_PODS:-}
       HELM_CLOUD_POD_MEMORY: ${HELM_CLOUD_POD_MEMORY:-4g}
       HELM_CLOUD_POD_CPUS: ${HELM_CLOUD_POD_CPUS:-2}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /var/lib/helm-cloud-agent:/var/lib/helm-cloud-agent
       - /srv/helm-pods:/srv/helm-pods
-      - /mnt/helm-efs:/mnt/helm-efs
+      - ${HELM_CLOUD_WORKSPACES_ROOT:?}:${HELM_CLOUD_WORKSPACES_ROOT:?}

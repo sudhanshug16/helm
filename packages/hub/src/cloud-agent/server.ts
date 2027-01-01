@@ -319,7 +319,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     for (const dir of new Set([opts.podsRootDir, workspacesRootDir])) {
       const { free, total } = (opts.diskSpace ?? diskSpaceOf)(dir);
       if (free < Math.min(total / 10, 50 * GIB)) {
-        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods. Who uses it: sudo du -xsh ${dir}/*`;
+        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods. Who uses it: sudo du -xhd1 ${dir}`;
       }
     }
     return undefined;

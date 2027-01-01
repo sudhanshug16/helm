@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent AWS EC2 + EFS One Zone (us-east-1) + S3 Cloud Pod host provisioner.
+# Idempotent AWS EC2 + EFS One Zone + S3 provisioner for a Cloud Pod host. What the machine needs then is in setup-host.sh.
 # Usage:
 #   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.noscrubs.dev --hub-ip 34.232.38.131
 set -euo pipefail
@@ -11,7 +11,6 @@ VOLUME_GB="120"
 DOMAIN=""
 HUB_IP="34.232.38.131"
 KEY_NAME=""
-MAX_PODS="40"
 SSH_CIDR=""
 WITH_EFS="1"
 EFS_ID=""
@@ -26,7 +25,6 @@ while [[ $# -gt 0 ]]; do
     --domain) DOMAIN="$2"; shift 2 ;;
     --hub-ip) HUB_IP="$2"; shift 2 ;;
     --key-name) KEY_NAME="$2"; shift 2 ;;
-    --max-pods) MAX_PODS="$2"; shift 2 ;;
     --ssh-cidr) SSH_CIDR="$2"; shift 2 ;;
     --efs-id) EFS_ID="$2"; shift 2 ;;
     --no-efs) WITH_EFS="0"; shift ;;
@@ -177,31 +175,15 @@ if [[ -z "$INSTANCE_ID" || "$INSTANCE_ID" == "None" ]]; then
   USER_DATA=$(cat <<CLOUDINIT
 #!/usr/bin/env bash
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y ca-certificates curl gnupg debian-keyring debian-archive-keyring apt-transport-https nfs-common
-# Docker official repo
-install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-chmod a+r /etc/apt/keyrings/docker.gpg
-echo "deb [arch=\$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \$(. /etc/os-release && echo "\$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
-# Caddy official repo
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin caddy
-usermod -aG docker ubuntu
-mkdir -p /opt/helm /srv/helm-pods /var/lib/helm-cloud-agent /mnt/helm-efs
-chown -R ubuntu:ubuntu /opt/helm
-# Mount EFS One Zone for elastic full-POSIX per-user /workspace
+mkdir -p /opt/helm
+chown ubuntu:ubuntu /opt/helm
+# EFS One Zone for elastic full-POSIX per-user /workspace. The rest is setup-host.sh's.
 if [[ -n "${EFS_DNS}" ]]; then
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y nfs-common
+  mkdir -p /mnt/helm-efs
   echo "${EFS_DNS}:/ /mnt/helm-efs nfs4 nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev 0 0" >> /etc/fstab
-  mount -a || true
-fi
-# 4 GB swap cushion for browser spikes
-if [[ ! -f /swapfile ]]; then
-  fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
-  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  mount /mnt/helm-efs
 fi
 CLOUDINIT
 )
@@ -240,8 +222,7 @@ echo "================================================================"
 echo ""
 echo "Next steps:"
 echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.noscrubs.dev} -> ${PUBLIC_IP} (DNS-only / unproxied)"
-echo "  2. Deploy the Cloud Pod image + agent to ubuntu@${PUBLIC_IP}:"
-echo "     git archive HEAD -- package.json bun.lock tsconfig.base.json packages/protocol packages/core packages/daemon packages/hub apps/desktop/ardia-plugin/src/shared deploy/cloud-pods \\"
-echo "       | ssh ubuntu@${PUBLIC_IP} 'tar -xf - -C /opt/helm && cd /opt/helm && docker build -t helm-cloud-pod:latest -f deploy/cloud-pods/Dockerfile.pod . && HELM_CLOUD_REGION=${REGION} HELM_CLOUD_MAX_PODS=${MAX_PODS} HELM_CLOUD_WORKSPACES_ROOT=/mnt/helm-efs docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build'"
+echo "  2. Set the machine up, from a checkout of Helm. Run it again to update:"
+echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"cloud-init status --wait; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
 echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in /opt/helm/deploy/hub/.env on helm.noscrubs.dev"
 echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://helm.noscrubs.dev/dashboard#cloud)"

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Makes an Ubuntu LTS machine, ARM or x86_64, rented or in an office, a host for Cloud Pods, and updates one that is.
+# Run it as root from a copy of the repository that stays there. It keeps its settings in deploy/cloud-pods/.env.
+#
+#   sudo deploy/cloud-pods/setup-host.sh --region office [--hub 100.101.102.103:443]
+#
+#   --region NAME      What the Hub calls this place: an AWS region, or any name of letters, digits and hyphens.
+#   --hub IP:PORT      Where pods find the Hub, if that is a private address (office, Tailscale) or this machine: they can
+#                      reach no other private address. "none" takes it back.
+#   --dns "IP IP"      DNS servers for pods, 1.1.1.1 and 9.9.9.9 by default. For a network that only lets its own through.
+#   --workspaces DIR   Where the pods' /workspace folders are, /srv/helm-workspaces by default. Mount a network disk first.
+#   --domain NAME      Have Caddy answer https://NAME for the Hub. Not needed over Tailscale.
+#   --version X        The version the pods say they are. By default what git says.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+SETTINGS=deploy/cloud-pods/.env
+PODS=10.231.0.0/16 # All the pods' networks (packages/hub/src/cloud-agent/server.ts).
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+step() { echo "==> $*"; }
+saved() { if [[ -f $SETTINGS ]]; then sed -n "s/^$1=\"\(.*\)\"\$/\1/p" "$SETTINGS"; fi; }
+save() {
+  touch "$SETTINGS"
+  sed -i "/^$1=/d" "$SETTINGS"
+  echo "$1=\"$2\"" >> "$SETTINGS"
+}
+
+REGION=$(saved HELM_CLOUD_REGION)
+HUB=$(saved HELM_CLOUD_HUB)
+DNS=$(saved HELM_CLOUD_POD_DNS)
+WORKSPACES=$(saved HELM_CLOUD_WORKSPACES_ROOT)
+DOMAIN=""
+VERSION=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) sed -n '2,15p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
+    --region) REGION="${2:?}" ;;
+    --hub) HUB="${2:?}" ;;
+    --dns) DNS="${2:?}" ;;
+    --workspaces) WORKSPACES="${2:?}" ;;
+    --domain) DOMAIN="${2:?}" ;;
+    --version) VERSION="${2:?}" ;;
+    *) fail "Unknown option: $1" ;;
+  esac
+  shift 2
+done
+[[ $HUB == none ]] && HUB=""
+DNS="${DNS:-1.1.1.1 9.9.9.9}"
+
+[[ $EUID -eq 0 ]] || fail "Run this as root, with sudo."
+SYSTEM=$(. /etc/os-release && echo "$PRETTY_NAME")
+[[ $SYSTEM == Ubuntu*LTS* ]] || fail "This needs an LTS version of Ubuntu, not $SYSTEM."
+[[ $REGION =~ ^[A-Za-z0-9-]{2,64}$ ]] || fail "Say what the Hub calls this place, for example --region office."
+IP='([0-9]{1,3}\.){3}[0-9]{1,3}'
+[[ -z $HUB || $HUB =~ ^$IP:[0-9]+$ ]] || fail "--hub is an IPv4 address and a port, for example 100.101.102.103:443."
+[[ $DNS =~ ^$IP(\ $IP)*$ ]] || fail "--dns is one or more IPv4 addresses, for example \"1.1.1.1 9.9.9.9\"."
+if [[ -z $WORKSPACES ]]; then
+  # In the wrong place they would all start with an empty folder.
+  [[ ! -s /var/lib/helm-cloud-agent/pods.json ]] || fail "There are pods on this machine. Say where their /workspace folders are, for example --workspaces /mnt/helm-efs."
+  WORKSPACES=/srv/helm-workspaces
+fi
+[[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && $WORKSPACES != /srv/helm-pods ]] || fail "--workspaces is a full path, and not /srv/helm-pods."
+if findmnt --fstab "$WORKSPACES" >/dev/null && ! mountpoint -q "$WORKSPACES"; then fail "$WORKSPACES is not mounted."; fi
+VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || true)}"
+[[ -n $VERSION ]] || fail "Say which version of Helm this is, for example --version 0.2.18."
+
+step "Installing what this needs"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates curl jq nftables unattended-upgrades
+
+step "Keeping pods away from this machine and its private networks"
+# Rules of our own, before Docker's and next to ufw's. Docker keeps pods from each other, and their networks have no IPv6.
+# The Hub is told by the address the pod asked for: for a container on this machine Docker has put in another by then.
+TO_HUB=${HUB:+"meta l4proto tcp ct original ip daddr ${HUB%:*} ct original proto-dst ${HUB#*:} accept"}
+cat > /etc/helm-pods.nft <<NFT
+# Written by Helm's setup-host.sh.
+table inet helm_pods
+delete table inet helm_pods
+table inet helm_pods {
+  chain may {
+    ct state established,related accept
+    ip daddr { ${DNS// /, } } meta l4proto { tcp, udp } th dport 53 accept
+    $TO_HUB
+  }
+  # To this machine.
+  chain input {
+    type filter hook input priority filter - 5; policy accept;
+    ip saddr $PODS jump may
+    ip saddr $PODS reject with icmpx admin-prohibited
+  }
+  # Through it.
+  chain forward {
+    type filter hook forward priority filter - 5; policy accept;
+    ip saddr $PODS jump may
+    ip saddr $PODS ip daddr $PODS accept
+    ip saddr $PODS ip daddr {
+      0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+      192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3
+    } reject with icmpx admin-prohibited
+  }
+}
+NFT
+# Docker requires it: no rules, no pods.
+cat > /etc/systemd/system/helm-pods-firewall.service <<'UNIT'
+[Unit]
+Description=Keeps Helm's Cloud Pods away from this machine and its private networks
+After=nftables.service ufw.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/helm-pods.nft
+
+[Install]
+RequiredBy=docker.service
+UNIT
+mkdir -p /srv/helm-pods "$WORKSPACES" /var/lib/helm-cloud-agent /etc/apt/keyrings /etc/systemd/system/docker.service.d
+chmod 700 /srv/helm-pods "$WORKSPACES" /var/lib/helm-cloud-agent
+# Without their disks the pods would start on empty folders.
+printf '[Unit]\nRequiresMountsFor=/srv/helm-pods %s\n' "$WORKSPACES" > /etc/systemd/system/docker.service.d/helm-pods.conf
+systemctl daemon-reload
+nft -f /etc/helm-pods.nft
+systemctl enable --now helm-pods-firewall.service
+
+step "Docker"
+# Pods go on while Docker is updated or restarted, and no log grows without end.
+mkdir -p /etc/docker
+[[ -s /etc/docker/daemon.json ]] || echo '{}' > /etc/docker/daemon.json
+WANTED=$(jq '. + {"live-restore": true, "log-driver": "local"}' /etc/docker/daemon.json)
+if [[ $WANTED != "$(jq . /etc/docker/daemon.json)" ]]; then
+  echo "$WANTED" > /etc/docker/daemon.json
+  # First only read again, so that the restart already leaves the pods running.
+  if systemctl is-active -q docker; then systemctl reload docker && sleep 2 && systemctl restart docker; fi
+fi
+if ! docker compose version >/dev/null 2>&1; then
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update -q
+  apt-get install -qy -o DPkg::Lock::Timeout=300 docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+fi
+
+if [[ -n $DOMAIN ]]; then
+  step "Caddy for https://$DOMAIN"
+  if ! command -v caddy >/dev/null; then
+    curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o /etc/apt/keyrings/caddy.asc
+    echo "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" > /etc/apt/sources.list.d/caddy-stable.list
+    apt-get update -q
+    apt-get install -qy -o DPkg::Lock::Timeout=300 caddy
+  fi
+  if ! grep -qF "$DOMAIN" /etc/caddy/Caddyfile; then
+    printf '\n%s {\n\treverse_proxy 127.0.0.1:4444 {\n\t\tflush_interval -1\n\t}\n}\n' "$DOMAIN" >> /etc/caddy/Caddyfile
+    systemctl reload-or-restart caddy
+  fi
+fi
+
+# Ubuntu's own security updates come by themselves, those of Docker and Caddy only with this.
+cat > /etc/apt/apt.conf.d/52helm-pods <<'APT'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Origins-Pattern { "origin=Docker"; "origin=cloudsmith/caddy/stable"; };
+APT
+
+step "Building and starting Helm $VERSION"
+save HELM_CLOUD_REGION "$REGION"
+save HELM_CLOUD_HUB "$HUB"
+save HELM_CLOUD_POD_DNS "$DNS"
+save HELM_CLOUD_WORKSPACES_ROOT "$WORKSPACES"
+docker build -t helm-cloud-pod:latest --build-arg "HELM_BUILD_VERSION=$VERSION" -f deploy/cloud-pods/Dockerfile.pod .
+docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build
+
+step "Done. Running pods move to this version within five minutes, each when no agent is working in it."
+echo "The Hub asks for this machine's token when you register it under Cloud Pods: sudo cat /var/lib/helm-cloud-agent/agent-token.txt"
+if [[ -e /run/reboot-required ]]; then echo "Ubuntu wants a restart, for a new kernel for example."; fi

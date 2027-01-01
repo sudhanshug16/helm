@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 /**
- * Runs the real thing on a throwaway Linux machine with Docker, and fails unless it works: Hub and Cloud Pod Agent with
- * docker compose, and the pod and its public browser as the agent makes them. CI does this
- * (.github/workflows/cloud-pods.yml). It makes and removes containers, images and folders under /srv/helm-pods,
- * /mnt/helm-efs and /var/lib/helm-cloud-agent, so it refuses to run anywhere else.
+ * Runs the real thing on a throwaway Ubuntu machine, and fails unless it works: setup-host.sh with what it starts, a Hub,
+ * and pods and their public browsers as the Cloud Pod Agent makes them. CI does this (.github/workflows/cloud-pods.yml).
+ * It changes the machine's Docker and firewall and makes folders under /srv and /var/lib/helm-cloud-agent, so it refuses
+ * to run anywhere else.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
@@ -19,6 +19,7 @@ const key = (prefix: string) => `${prefix}${randomBytes(24).toString("hex")}`;
 const adminKey = key("hka_");
 const agentToken = key("hca_");
 const browserToken = key("");
+/** This machine, as pods would reach it. */
 const gateway = (await $`docker network inspect bridge -f ${"{{(index .IPAM.Config 0).Gateway}}"}`.text()).trim();
 const hub = `http://${gateway}:4343`;
 const compose = ["compose", "-f", "deploy/cloud-pods/docker-compose.yml", "-f", "deploy/cloud-pods/docker-compose.smoke.yml"];
@@ -48,7 +49,8 @@ async function api(token: string, method: string, path: string, body?: unknown):
 const tagPodImage = (version: number) => $`docker build -q -t ${IMAGE} - < ${new Response(`FROM helm-cloud-pod:built\nENV HELM_TELEMETRY=0 DO_NOT_TRACK=1\nLABEL smoke=${version}\n`)}`.quiet();
 
 async function main(): Promise<void> {
-  await $`docker build -t helm-cloud-pod:built -f deploy/cloud-pods/Dockerfile.pod .`;
+  await $`sudo ./deploy/cloud-pods/setup-host.sh --region smoke --hub ${gateway}:4343 --version 0.0.0-smoke`;
+  await $`docker tag ${IMAGE} helm-cloud-pod:built`;
   await tagPodImage(1);
   console.log(`pod image: ${Math.round(Number(await $`docker image inspect -f ${"{{.Size}}"} ${IMAGE}`.text()) / 1e6)} MB`);
   await $`docker pull -q ${BROWSER_IMAGE}`; // The agent does this by itself, but a pod made before it is done has no public browser yet.
@@ -56,7 +58,7 @@ async function main(): Promise<void> {
   await until("the Hub answers", async () => (await fetch(`${hub}/healthz`)).ok);
   await until("the agent answers", async () => (await fetch("http://127.0.0.1:4444/agent/health")).status === 401);
 
-  await api(adminKey, "POST", "/api/admin/cloud/hosts", { region: "us-east-1", label: "Smoke", endpointUrl: "http://127.0.0.1:4444", agentToken });
+  await api(adminKey, "POST", "/api/admin/cloud/hosts", { region: "smoke", label: "Smoke", endpointUrl: "http://127.0.0.1:4444", agentToken });
   for (const type of ["claude", "codex"]) await api(adminKey, "POST", "/api/admin/providers", { slug: `smoke-${type}`, type });
   const { apiKey: { key: userKey } } = await api(adminKey, "POST", "/api/admin/users", { email: "smoke@example.com", name: "Smoke" });
   const { userId } = await api(userKey, "GET", "/api/me");
@@ -76,6 +78,8 @@ async function main(): Promise<void> {
     return reply.result.output;
   };
 
+  await checkApart(pod, userId, inPod);
+
   const { podId } = await health();
   check("helmd is healthy, through the Hub", podId);
   const list = await fetch(`${hub}/pods/me/api/rpc`, {
@@ -83,7 +87,8 @@ async function main(): Promise<void> {
   });
   check("a long list comes packed, and can be read", list.headers.get("content-encoding") === "gzip" && (await list.json()).ok, list.headers.get("content-encoding") ?? "not packed");
   const process = await inPod(`for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = helmd ] && echo $p && break; done`);
-  check("helmd does not run as root", (await inPod(`stat -c %u ${process}`)) === "1000", process);
+  check("helmd runs as the person's own user number", (await inPod(`stat -c %u ${process}`)) === "70000", process);
+  check("that user has a name and a home folder", (await inPod("id -un && node -p 'os.userInfo().homedir'")) === "helm\n/data/home");
   check("agents start in the synced folder", (await inPod(`readlink ${process}/cwd`)) === "/workspace");
   check("there is no way in without a token", (await inPod(`curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"id":"1","method":"browser.status"}' http://127.0.0.1:4242/api/rpc`)) === "401");
   check("claude runs", /\d+\.\d+/.test(await inPod("claude --version")));
@@ -148,6 +153,31 @@ async function main(): Promise<void> {
   check("syncing goes on in the new container, and nothing is deleted or doubled", !synced.deleted && !synced.conflicts && (await inPod("ls /workspace")) === "agent.txt\nlaptop.sh\nsmoke", synced);
   const reopened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });
   check("Chromium opens the profile that a killed one left locked", reopened.engine === "chromium", reopened);
+}
+
+/** Pods reach the internet and the Hub, and nothing else around them. */
+async function checkApart(pod: string, userId: string, inPod: (script: string) => Promise<string>): Promise<void> {
+  const opens = (url: string) => inPod(`curl -s -o /dev/null -m 5 ${url}`).then(() => true, () => false);
+  const other = Bun.serve({ hostname: "0.0.0.0", port: 0, fetch: () => new Response("of the machine") });
+  try {
+    check("a pod reaches the internet by name, and the Hub", (await opens("https://example.com/")) && (await opens(`${hub}/healthz`)));
+    const own = (await $`hostname -I`.text()).trim().split(" ").filter((ip) => ip.includes("."));
+    for (const ip of own) check(`a pod does not reach the machine at ${ip}`, !(await opens(`http://${ip}:${other.port}/`)));
+    check("a pod does not reach the cloud's metadata address", !(await opens("http://169.254.169.254/")));
+    check("a pod has no IPv6", !(await inPod("cat /proc/net/if_inet6 2>/dev/null || true")).includes("eth0"));
+
+    const { apiKey: { key } } = await api(adminKey, "POST", "/api/admin/users", { email: "second@example.com", name: "Second" });
+    const { userId: secondId } = await api(key, "GET", "/api/me");
+    const { pod: { containerName: second } } = await api(key, "POST", "/api/cloud/pod/ensure", {});
+    const address = (await $`docker inspect -f ${"{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"} ${second}`.text()).trim();
+    check("the second pod answers the machine", (await fetch(`http://${address}:4242/health`)).status);
+    check("a pod does not reach another person's pod", !(await opens(`http://${address}:4242/health`)), address);
+    const owners = (await $`sudo stat -c %u /srv/helm-pods/${userId}/data /srv/helm-workspaces/${userId}/workspace /srv/helm-pods/${secondId}/data /srv/helm-workspaces/${secondId}/workspace`.text()).trim();
+    check("each person's folders have an owner of their own", owners === "70000\n70000\n70001\n70001", owners);
+    await api(adminKey, "DELETE", `/api/admin/cloud/pods/${secondId}`);
+  } finally {
+    other.stop(true);
+  }
 }
 
 /** The pinned Blood Browser with Helm's own client. One that may open private addresses, because the page is on this machine. */
