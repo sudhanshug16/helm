@@ -86,6 +86,40 @@ export function toolInputLine(input: unknown, max = 60): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
+/** Something an agent has going in a turn: a command, in the foreground or the background, or another tool call. */
+export const RunWork = z.object({
+  toolCallId: z.string().min(1),
+  /** The command line, else what the harness calls the tool call. */
+  title: z.string(),
+  /** What the agent said it is for. */
+  label: z.string().optional(),
+  startedAt: Timestamp.optional(),
+});
+export type RunWork = z.infer<typeof RunWork>;
+
+/** Error of a tool call that ended because its run was stopped. */
+export const CANCELLED_TOOL_CALL_ERROR = "Cancelled: the run was stopped before this call finished.";
+
+/** The tool call has not finished. */
+export const isToolCallGoing = (call: Pick<ToolCall, "status">): boolean => call.status === "running" || call.status === "pending";
+
+function toRunWork(call: ToolCall): RunWork {
+  const outer = (call.input ?? {}) as Record<string, unknown>;
+  // Harness calls carry the tool's own arguments in `input`, beside a title.
+  const args = (typeof outer.input === "object" && outer.input !== null ? outer.input : outer) as Record<string, unknown>;
+  const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.replace(/\s+/g, " ").trim().slice(0, 300);
+  const title = text(args.command, args.CommandLine, outer.title) ?? text(call.inputLine, toolInputLine(call.input, 300)) ?? call.tool;
+  const label = text(args.toolSummary, typeof args.command === "string" ? args.description : undefined);
+  return { toolCallId: call.id, title, ...(label && { label }), ...(call.startedAt && { startedAt: call.startedAt }) };
+}
+
+/** What a live run has going, from its streamed tool calls. */
+export const workGoing = (calls: readonly ToolCall[]): RunWork[] => calls.filter(isToolCallGoing).map(toRunWork);
+
+/** What ended with a run that was stopped, from the tool calls of its stored messages. */
+export const workEnded = (calls: readonly ToolCall[]): RunWork[] =>
+  calls.filter((call) => call.status === "failed" && call.error === CANCELLED_TOOL_CALL_ERROR).map(toRunWork);
+
 /**
  * `toolValueBudget` for clients whose closed rows show more than the tool's name: an input left out is replaced by its
  * `inputLine`, and errors always come (they do not count towards `maxChars`).

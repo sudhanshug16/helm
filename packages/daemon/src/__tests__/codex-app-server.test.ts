@@ -165,7 +165,7 @@ describe("CodexAppServerRunner", () => {
     expect(core.runs.get(runId)).toMatchObject({ inputTokens: 300, cachedTokens: 200, outputTokens: 5 });
 
     const init = inbound("initialize")[0]!.m.params;
-    expect(init).toMatchObject({ clientInfo: { name: "helm", version: "9.9.9-test" }, capabilities: { experimentalApi: false } });
+    expect(init).toMatchObject({ clientInfo: { name: "helm", version: "9.9.9-test" }, capabilities: { experimentalApi: true } });
     expect(inbound("initialized")).toHaveLength(1);
     const start = inbound("thread/start")[0]!.m.params;
     expect(start).toMatchObject({ cwd: work, model: "mock-large", approvalPolicy: "never", sandbox: "danger-full-access" });

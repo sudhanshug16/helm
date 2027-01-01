@@ -141,7 +141,7 @@ export class CliRunner {
     return path ? { name, path, description: KNOWN_CLIS[name] ?? "", custom: false } : undefined;
   }
 
-  async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number }): Promise<CliRunResult> {
+  async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<CliRunResult> {
     const info = this.resolve(input.cli);
     if (!info && which(input.cli)) throw new Error(`CLI ${input.cli} is on this pod but not registered with Helm: run it in your shell instead, or ask the owner to register it.`);
     if (!info) {
@@ -155,6 +155,7 @@ export class CliRunner {
       stdin: input.stdin !== undefined ? new TextEncoder().encode(input.stdin) : "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      ...(input.signal && { signal: input.signal }),
       env: childEnv({ ...process.env, NO_COLOR: "1", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }, info.path),
     });
     let timedOut = false;

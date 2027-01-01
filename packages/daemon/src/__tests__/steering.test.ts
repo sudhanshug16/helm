@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, CANCELLED_TOOL_CALL_ERROR, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { markSeen, messageOrigins, newCursor, promptLines } from "../acp/prompt";
-import { CANCELLED_TOOL_CALL_ERROR, finalizeCancelledToolCalls } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls } from "../agents/tool-call-stream";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();

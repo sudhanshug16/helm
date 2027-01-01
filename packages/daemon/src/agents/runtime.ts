@@ -33,13 +33,17 @@ import {
   BROWSER_SKILL_PATTERN,
   BUILTIN_SKILLS,
   skillToolMatch,
+  isToolCallGoing,
   toolValueBudget,
+  workEnded,
+  workGoing,
+  type RunWork,
 } from "@helm/protocol";
 import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
-import { hasPromptContent, inlineAttachments, promptImagePaths, withAttachments, type AttachmentResolver } from "../attachments/prompt";
+import { hasPromptContent, inlineAttachments, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
@@ -248,6 +252,11 @@ const LIVE_TOOL_CALLS = 100;
 /** Characters of tool input and output that `liveMessages` carries, newest call first: under a second at 1 Mbit/s. */
 const LIVE_TOOL_BUDGET_CHARS = 100_000;
 
+/** How long a turn must have nothing going before a waiting message interrupts it: its next call can follow at once. */
+const WORK_OVER_MS = 300;
+/** Most ended calls that the next turn is told about. */
+const MAX_ENDED_IN_NOTICE = 20;
+
 /** What a run has streamed so far (any harness), kept only while it is active. */
 interface LiveTrace {
   threadId: ThreadId;
@@ -293,6 +302,10 @@ export class AgentRuntime {
   private readonly hops = new Map<string, number>();
   /** Ids of steering messages left for a queued run, until a run reads them. */
   private readonly unread = new Set<string>();
+  /** Runs to interrupt, for a message that waits, as soon as only the model's reply is going. */
+  private readonly interruptAfterWork = new Set<string>();
+  /** Calls a stopped run had going when it was stopped, until its output is stored. */
+  private readonly cutOff = new Map<string, Set<string>>();
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
   private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
@@ -392,6 +405,8 @@ export class AgentRuntime {
         state?.abort.abort(new Error(`run ${run.status}`));
         this.internalRuns.get(run.id)?.abort(new Error(`run ${run.status}`));
         this.states.delete(run.id);
+        this.interruptAfterWork.delete(run.id);
+        if (run.status === "cancelled" && this.active.has(run.id)) this.cutOff.set(run.id, new Set(this.workOf(run.id).map((work) => work.toolCallId)));
         // Direct-API run stopped mid-flight / parked: keep what it streamed (text + tool calls) in the transcript.
         if (state && run.status === "cancelled") this.defer(async () => this.salvageCancelled(state));
         this.live.delete(run.id);
@@ -456,11 +471,12 @@ export class AgentRuntime {
         trace.toolCalls.delete(id);
         trace.toolCalls.set(id, e.toolCall);
         const old = trace.toolCalls.size - LIVE_TOOL_CALLS;
-        // Each event moves one call past the limit at most.
+        // Each event moves one call past the limit at most. One that is still going keeps its name; its next event moves it up.
         if (old > 0) {
           const [oldId, call] = [...trace.toolCalls][old - 1]!;
-          if (!call.omitted) trace.toolCalls.set(oldId, toolValueBudget(0)(call));
+          if (!call.omitted && !isToolCallGoing(call)) trace.toolCalls.set(oldId, toolValueBudget(0)(call));
         }
+        if (this.interruptAfterWork.has(e.runId) && !this.workOf(e.runId).length) this.defer(() => this.interruptWhenIdle(e.runId));
       }
     } catch {
       // live telemetry only
@@ -597,12 +613,13 @@ export class AgentRuntime {
    * queues a follow-up run. Per harness:
    * - direct API: the message joins the live loop; an in-flight LLM response is aborted (its streamed
    *   text is kept) and the loop continues with the message, while running tools finish first.
-   * - `codex app-server`: native `turn/steer` into the live turn; if Codex rejects it, interrupt + continue.
-   * - `claude` CLI / generic ACP: the turn is interrupted (partial output kept) and a continuation
-   *   run starts at once with the message.
+   * - `codex app-server`, `claude` CLI, and ACP agents that can (OpenCode, Antigravity): into the live turn, whose
+   *   commands go on.
+   * - other ACP agents, or a turn that rejects it: the turn is interrupted (partial output kept) and a continuation run
+   *   starts at once with the message. That would end the turn's commands, so while it has any the message waits for them.
    * A run still queued (not started) simply picks the message up from the transcript.
    */
-  steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId } | undefined {
+  steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId; waitsFor?: RunWork[] } | undefined {
     const { core } = this.deps;
     const runs = activeRuns ?? core.listActiveRuns().filter((r) => r.threadId === threadId);
     if (!runs.length || runs.some((r) => r.podId !== core.podId)) return undefined;
@@ -623,7 +640,7 @@ export class AgentRuntime {
     const native = this.acp?.steerNative(running.id, {
       id: message.id,
       text: steeringLine(message, this.deps.resolveAttachment),
-      imagePaths: promptImagePaths([message], this.deps.resolveAttachment),
+      attachments: message.attachments,
     });
     if (native) {
       void native.then(
@@ -639,27 +656,71 @@ export class AgentRuntime {
    * Steering on a harness that cannot take input mid-turn: stop the running turn (its streamed text and
    * tool calls are kept) and start a continuation run that the per-thread lock admits as soon as the
    * stopped turn unwinds. Reuses a run already queued on the thread instead of adding another.
+   * Stopping the turn ends the work it has going, which only the owner may do: then the continuation run waits for it.
    */
-  private interruptForSteer(message: ThreadMessage, runningId: string): { runId: RunId } | undefined {
+  private interruptForSteer(message: ThreadMessage, runningId: string): { runId: RunId; waitsFor?: RunWork[] } | undefined {
     const { core, logger } = this.deps;
     const { threadId } = message;
     const running = core.runs.get(runningId);
-    if (running && !isTerminalRunStatus(running.status)) {
-      try {
-        core.updateRunStatus(runningId, "cancelled", { summary: "Interrupted by a steering message" });
-      } catch {
-        // finished concurrently
-      }
-    }
+    const waitsFor = this.workOf(runningId);
+    if (waitsFor.length) this.interruptAfterWork.add(runningId);
+    else this.interrupt(runningId);
+    const waits = waitsFor.length ? { waitsFor } : {};
     const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued");
-    if (queued) return this.leaveFor(queued, message);
+    if (queued) return { ...this.leaveFor(queued, message), ...waits };
     const thread = core.getThread(threadId);
     if (!thread || thread.status !== "active") return undefined;
     const agentId = running?.agentId ?? core.getDefaultRoleId();
     if (!agentId) return undefined;
     const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId });
-    logger.info("steering interrupted the active turn", { area: "steer", interruptedRunId: runningId, runId: next.id });
-    return this.leaveFor(next, message);
+    logger.info(waitsFor.length ? "steering message waits for the active turn's work" : "steering interrupted the active turn", { area: "steer", activeRunId: runningId, runId: next.id, work: waitsFor.length });
+    return { ...this.leaveFor(next, message), ...waits };
+  }
+
+  private interrupt(runId: string): void {
+    const { core } = this.deps;
+    const run = core.runs.get(runId);
+    if (!run || isTerminalRunStatus(run.status)) return;
+    try {
+      core.updateRunStatus(runId, "cancelled", { summary: "Interrupted by a steering message" });
+    } catch {
+      // finished concurrently
+    }
+  }
+
+  /** The work a waiting message waited for is over, and the turn goes on. */
+  private async interruptWhenIdle(runId: string): Promise<void> {
+    await Bun.sleep(WORK_OVER_MS);
+    if (!this.interruptAfterWork.has(runId) || this.workOf(runId).length) return;
+    this.interruptAfterWork.delete(runId);
+    const { core } = this.deps;
+    const threadId = core.runs.get(runId)?.threadId;
+    // The owner may have cancelled the run that waits.
+    if (core.listActiveRuns().some((r) => r.threadId === threadId && r.status === "queued")) this.interrupt(runId);
+  }
+
+  /** What an active run has going besides its reply. */
+  private workOf(runId: string): RunWork[] {
+    return workGoing([...this.live.get(runId)?.toolCalls.values() ?? []]);
+  }
+
+  /** What ended when the turns before this one were stopped, until one went through: the agent thinks it is still running. */
+  private endedNotice(run: AgentRun, history: PromptMessage[]): string | undefined {
+    const { core } = this.deps;
+    const ended: RunWork[] = [];
+    for (const m of history.toReversed()) {
+      const by = m.authorType === "agent" && m.runId ? core.runs.get(m.runId) : undefined;
+      if (by?.threadId !== run.threadId) continue;
+      if (by.status === "completed") break;
+      ended.unshift(...workEnded(core.threads.getMessage(m.id)?.toolCalls ?? []));
+    }
+    if (!ended.length) return undefined;
+    const lines = ended.slice(-MAX_ENDED_IN_NOTICE).map(({ title, label }) => `- ${title}${label ? ` (${label})` : ""}`);
+    return [
+      "Your turn before this one was stopped, and that ended what it still had running:",
+      ...lines,
+      "None of it is running any more: do not say or assume that it is. Before you start any of it again, look for what it left behind, such as a partial download, and resume from there if that is possible.",
+    ].join("\n");
   }
 
   private leaveFor(run: AgentRun, message: ThreadMessage): { runId: RunId } {
@@ -998,7 +1059,7 @@ export class AgentRuntime {
         await this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined);
         if (!ready()) return;
         const latest = this.turnHistory(run).history;
-        const notice = this.deps.cloudWorkspace?.turnNotice();
+        const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest)].filter(Boolean).join("\n\n") || undefined;
         for (const m of latest) this.unread.delete(m.id);
         if (role.modelConfig.provider === "acp") {
           await this.executeAcp(run, role, thread, latest, notice);
@@ -1030,6 +1091,7 @@ export class AgentRuntime {
       logger.warn("run failed", { runId, error: errorMessage(e) });
     } finally {
       this.active.delete(runId);
+      this.cutOff.delete(runId);
       this.deps.cloudWorkspace?.flushAfterTurn();
     }
   }
@@ -1153,7 +1215,7 @@ export class AgentRuntime {
         "Prefer structured tools (registered MCP servers, connectors like Slack and GitHub, T3 Code, and discovered CLIs) over browser automation when an integration exists. For T3 Code work, use the registered T3 Code MCP server (mcp_call t3_thread_launch / t3_thread_send). Browser automation is slower and uses more tokens. For browser work, delegate with helm_handoff and skill browser when available. Pass the relevant tab reference and specific question in the brief.",
         "When handling browser work directly in the browser worker or if handoff is unavailable, use helm_browser_tabs to find it, helm_browser_open if the Web App is closed, and helm_browser_action with its tabId. Never attempt to read cookies or credentials from the browser.",
         "Sub-agents: there is one Helm agent. Start background work with helm_handoff (clean slate, its answers return to this chat automatically; no nesting). A chat the owner wants to continue separately is helm_thread_create with a brief: nothing returns here. Fork a chat at a message with helm_thread_branch. helm_thread_read peeks at a thread's status and latest message only. Messages labelled \"from another thread\" are incoming (a handoff result or a steering message), not your own earlier replies.",
-        "To steer another thread's agent while it is running (an urgent correction, \"stop\", a changed requirement), call helm_thread_send with interrupt: true: its current turn is cancelled and it restarts immediately with your message. Without interrupt the message queues until that turn finishes; the result's queuedBehindActiveRun tells you when that happened. Use helm_thread_send for follow-up questions or summaries too.",
+        "To steer another thread's agent while it is running (an urgent correction, \"stop\", a changed requirement), call helm_thread_send with interrupt: true: its current turn is cancelled, commands it has running end, and it restarts immediately with your message. Without interrupt the message queues until that turn finishes; the result's queuedBehindActiveRun tells you when that happened. Use helm_thread_send for follow-up questions or summaries too.",
         "When driving the owner's own browser, Ardia (helm_browser_open mode \"user-chrome\", which works only while Ardia is connected), in the background, open a background sub-tab (newTab: true, activate: false) instead of taking over the owner's active tab, and close it when you are done.",
         "When the user refers to what they are looking at or something they checked recently (\"this order\", \"the thread I just had open\", \"the page from a minute ago\"), call helm_user_activity to see their last Helm view and recent navigation (Web Apps, Browser tabs, tasks in Work, threads, Apps & Automations, Clips) before asking. It knows nothing of what they look at in Ardia: when it comes back empty or old, ask.",
         "Reply with your final answer as plain text when you are done.",
@@ -1446,10 +1508,14 @@ export class AgentRuntime {
   private persistCancelled(state: FinishState, text: string, messageId: MessageId): ThreadMessage | undefined {
     const { core, logger } = this.deps;
     const content = text.trim();
-    if (!content && !state.toolCalls.length) return undefined;
+    // A harness reports the calls it cut off for the stop as failed.
+    const cut = this.cutOff.get(state.run.id);
+    this.cutOff.delete(state.run.id);
+    const calls = state.toolCalls.map((c): ToolCall => c.status === "failed" && cut?.has(c.id) ? { ...c, status: "running", error: undefined } : c);
+    if (!content && !calls.length) return undefined;
     try {
       if (core.threads.getMessage(messageId)) return undefined;
-      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(state.toolCalls));
+      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(calls));
     } catch (e) {
       logger.warn("persisting cancelled run output failed", { runId: state.run.id, error: errorMessage(e) });
       return undefined;

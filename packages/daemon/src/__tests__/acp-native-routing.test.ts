@@ -35,9 +35,12 @@ const ENV = { PATH: BIN, HOME: work, MOCK_CODEX_LOG: CODEX_LOG, MOCK_ACP_LOG: AC
 /** Minimal `claude -p --output-format stream-json` stand-in: logs each call; HANG waits for SIGINT. */
 const MOCK_CLAUDE_SRC = String.raw`
 import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("2.1.341 (Claude Code)"); process.exit(0); }
-const stdin = await new Response(Bun.stdin.stream()).text();
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const nextMessage = async () => { const { value, done } = await input.next(); return done ? undefined : JSON.parse(value); };
+const stdin = (await nextMessage()).message.content[0].text;
 appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, stdin, pid: process.pid }) + "\n");
 const i = args.indexOf("--session-id");
 const sid = i >= 0 ? args[i + 1] : "11111111-2222-4333-8444-555555555555";

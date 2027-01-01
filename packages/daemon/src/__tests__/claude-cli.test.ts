@@ -24,6 +24,7 @@ const SESSION = "5b0c1f43-2b6f-4a9e-9d58-0c1f2b6f4a9e";
 /** A fake `claude` speaking the real `-p --output-format stream-json --verbose --include-partial-messages` protocol. */
 const MOCK_SRC = String.raw`
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 if (args[0] === "--version") { console.log("2.1.341 (Claude Code)"); process.exit(0); }
@@ -31,7 +32,9 @@ if (args[0] === "--help") {
   console.log("Options:\n  --effort <level>                      Effort level for the current session\n                                        (low, medium, high, xhigh, max)\n  --model <model>  Model");
   process.exit(0);
 }
-const stdin = await new Response(Bun.stdin.stream()).text();
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const nextMessage = async () => { const { value, done } = await input.next(); return done ? undefined : JSON.parse(value); };
+const stdin = (await nextMessage()).message.content[0].text;
 const mcpPath = opt("--mcp-config");
 const mcp = mcpPath && existsSync(mcpPath) ? JSON.parse(readFileSync(mcpPath, "utf8")) : null;
 appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, stdin, mcpPath, mcp, cwd: process.cwd(), pid: process.pid, helmToken: process.env.HELM_OWNER_TOKEN ?? null, env: process.env }) + "\n");

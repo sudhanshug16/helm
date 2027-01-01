@@ -1,4 +1,4 @@
-import type { AgentRun, HelmStreamEvent, MessageId, ThreadId, ToolCall } from "@helm/protocol";
+import { CANCELLED_TOOL_CALL_ERROR, isToolCallGoing, type AgentRun, type HelmStreamEvent, type MessageId, type ThreadId, type ToolCall } from "@helm/protocol";
 
 /** Largest serialized input / output carried by one live `message.tool_call` frame. */
 export const LIVE_TOOL_FIELD_CHARS = 16_000;
@@ -56,9 +56,6 @@ export function publishToolCall(hub: ToolCallHub, target: ToolCallStreamTarget, 
   }
 }
 
-/** Error recorded on a tool call that was still in flight when its run was cancelled. */
-export const CANCELLED_TOOL_CALL_ERROR = "Cancelled: the run was stopped before this call finished.";
-
 /**
  * Settle the tool calls of a cancelled run for persistence. Finished calls (`succeeded` / `failed` /
  * `blocked`) keep their outcome; calls still `pending` / `running` become `failed` with a
@@ -67,7 +64,7 @@ export const CANCELLED_TOOL_CALL_ERROR = "Cancelled: the run was stopped before 
  */
 export function finalizeCancelledToolCalls(calls: ToolCall[], at = new Date().toISOString()): ToolCall[] {
   return calls.map((c) =>
-    c.status === "pending" || c.status === "running"
+    isToolCallGoing(c)
       ? { ...c, status: "failed", error: c.error ?? CANCELLED_TOOL_CALL_ERROR, finishedAt: c.finishedAt ?? at }
       : c);
 }

@@ -47,7 +47,7 @@ import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch,
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
@@ -257,7 +257,8 @@ export class CodexAppServerProcess {
       "initialize",
       {
         clientInfo: { name: "helm", title: "Helm", version: clientVersion },
-        capabilities: { experimentalApi: false, requestAttestation: false, optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATIONS] },
+        // For `thread/backgroundTerminals/terminate`.
+        capabilities: { experimentalApi: true, requestAttestation: false, optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATIONS] },
       },
       { timeoutMs },
     );
@@ -535,6 +536,8 @@ interface ItemMeta {
   title: string;
   target: string;
   input?: unknown;
+  /** Of a command, to end it with. */
+  processId?: string;
 }
 
 interface Turn {
@@ -859,13 +862,13 @@ export class CodexAppServerRunner {
    * ending, not steerable such as review / compact, or the expected turn id no longer matches).
    * `undefined` when the run has no started turn here.
    */
-  steer(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
+  steer(runId: string, message: SteerMessage): Promise<boolean> | undefined {
     const turn = this.turnsByRun.get(runId);
     const conn = turn?.conn;
     if (!turn || turn.cancelled || !turn.turnId || !conn?.proc.alive) return undefined;
     const params = {
       threadId: turn.codexThreadId,
-      input: codexInput(message.text, message.imagePaths),
+      input: codexInput(message.text, promptImagePaths([message], this.opts.resolveAttachment)),
       expectedTurnId: turn.turnId,
     };
     return conn.proc.request<{ turnId?: string }>("turn/steer", params, { timeoutMs: 30_000 }).then(
@@ -875,19 +878,29 @@ export class CodexAppServerRunner {
         return true;
       },
       (e) => {
-        this.opts.logger.info("codex turn/steer rejected; interrupting instead", { area: "steer", runId, error: errorMessage(e) });
+        this.opts.logger.info("codex turn/steer rejected", { area: "steer", runId, error: errorMessage(e) });
         return false;
       },
     );
   }
 
-  /** Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. */
+  /**
+   * Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. Codex leaves the turn's
+   * commands running when it is interrupted, so they are ended one by one.
+   */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
     if (!turn || turn.cancelled) return false;
     this.releaseTurn(turn);
     const { conn } = turn;
-    this.interrupt(turn);
+    const commands = [...turn.itemMeta].flatMap(([id, { processId }]) => processId && turn.toolCalls.get(id)?.status === "running" ? [processId] : []);
+    void this.interrupt(turn).then(() => {
+      for (const processId of commands) {
+        conn.proc.request("thread/backgroundTerminals/terminate", { threadId: turn.codexThreadId, processId }, { timeoutMs: 30_000 }).catch((e) => {
+          this.opts.logger.warn("codex did not end a command of a stopped turn", { runId, error: errorMessage(e) });
+        });
+      }
+    });
     const timer = setTimeout(() => {
       if (this.turnsByRun.get(runId) === turn && conn.proc.alive) {
         this.opts.logger.warn("codex app-server ignored turn/interrupt; killing it", { runId, pid: conn.proc.pid });
@@ -980,7 +993,7 @@ export class CodexAppServerRunner {
       const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
       if (res?.turn?.id) {
         turn.turnId = res.turn.id;
-        if (turn.interruptPending) this.interrupt(turn);
+        if (turn.interruptPending) void this.interrupt(turn);
       }
       const done = await turn.completed;
       const toolCalls = [...turn.toolCalls.values()];
@@ -1060,7 +1073,7 @@ export class CodexAppServerRunner {
     }
   }
 
-  private interrupt(turn: Turn): void {
+  private async interrupt(turn: Turn): Promise<void> {
     const { conn } = turn;
     if (!conn.proc.alive) return;
     if (!turn.turnId) {
@@ -1068,7 +1081,7 @@ export class CodexAppServerRunner {
       return;
     }
     turn.interruptPending = false;
-    conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch((e) => {
+    await conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch((e) => {
       this.opts.logger.debug("codex turn/interrupt failed", { runId: turn.runId, error: errorMessage(e) });
     });
   }
@@ -1246,7 +1259,7 @@ export class CodexAppServerRunner {
       case "turn/started":
         if (!turn.turnId && p.turn?.id) {
           turn.turnId = String(p.turn.id);
-          if (turn.interruptPending) this.interrupt(turn);
+          if (turn.interruptPending) void this.interrupt(turn);
         }
         return;
       case "turn/completed": {
@@ -1336,7 +1349,7 @@ export class CodexAppServerRunner {
     const d = describeItem(item);
     if (!d) return;
     turn.thinking = false;
-    turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input });
+    turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input, ...(typeof item.processId === "string" && { processId: item.processId }) });
     const prev = turn.toolCalls.get(item.id);
     const status: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
     const done = status === "succeeded" || status === "failed" || (completed && status === "blocked");

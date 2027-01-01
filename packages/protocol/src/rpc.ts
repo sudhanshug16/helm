@@ -71,7 +71,7 @@ import { PodDiagnosticsBundle } from "./diag-log";
 import { SecretRequest, SecretRequestStatus } from "./secret-requests";
 import { MeshUpdateStatus, UpdateApplyInput, UpdateApplyResult, UpdateConfig } from "./updates";
 import { SecretRequestCreatedEvent, SecretRequestResolvedEvent, UpdateClientCommandEvent, UpdateStatusEvent } from "./stream";
-import { Attachment, Timestamp, ToolCall } from "./common";
+import { Attachment, RunWork, Timestamp, ToolCall } from "./common";
 import {
   AgentId,
   ConnectorId,
@@ -1135,15 +1135,19 @@ export const RpcMethods = {
       wake: z.boolean().default(true),
       targetPodId: PodId.optional(),
       /**
-       * When the thread's agent is mid-run: `steer` (default for the owner) delivers the message to the
-       * active run right away (injected into the live turn, or the turn is interrupted and continued
-       * with it); `followup` queues a run that starts after the active one finishes.
+       * When the thread's agent is mid-run: `steer` (default for the owner) delivers the message as soon as that
+       * ends nothing the agent has going; `followup` queues a run that starts after the active one finishes.
        */
       delivery: MessageDelivery.optional(),
     }).refine((p) => p.content.length > 0 || p.attachments.length > 0, { path: ["content"], message: "Write a message or attach a file" }),
     z.object({ message: ThreadMessage, runId: RunId.optional(), /** True when the message went to the already-active run (steered) instead of waking a new one. */
-      steered: z.boolean().optional() }),
-    "Post a message to a thread and optionally wake its agent. While a run is active the owner's message steers it by default (`delivery: \"followup\"` queues it after the run instead).",
+      steered: z.boolean().optional(),
+      /**
+       * The agent can take nothing in this turn, and interrupting it would end this work. The message waits for it: `runId` is
+       * the queued run that answers it. "Stop and send now" is `runs.cancel` of the thread's running run.
+       */
+      waitsFor: z.array(RunWork).optional() }),
+    "Post a message to a thread and optionally wake its agent. While a run is active the owner's message steers it by default (`delivery: \"followup\"` queues it after the run instead). It never ends a command the agent has running: when the agent cannot take it before that is done, it waits, and `waitsFor` names the work.",
   ),
   "threads.changes": method(
     z.object({

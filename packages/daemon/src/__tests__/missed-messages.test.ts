@@ -15,21 +15,19 @@ const work = mkdtempSync(join(tmpdir(), "helm-missed-"));
 const BIN = join(work, "bin");
 const LOGS = { codex: join(work, "codex.log"), acp: join(work, "acp.log"), claude: join(work, "claude.log") };
 
-/** `claude -p --output-format stream-json` stand-in: logs stdin and args, answers at once. HANG streams, then takes a while to stop. */
+/** `claude -p --output-format stream-json` stand-in: logs stdin and args, answers at once. */
 const MOCK_CLAUDE = String.raw`
 import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("2.1.341 (Claude Code)"); process.exit(0); }
-const text = await new Response(Bun.stdin.stream()).text();
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const nextMessage = async () => { const { value, done } = await input.next(); return done ? undefined : JSON.parse(value); };
+const text = (await nextMessage()).message.content[0].text;
 appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, text }) + "\n");
 const at = (name) => args.indexOf(name) >= 0 ? args[args.indexOf(name) + 1] : undefined;
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: at("--session-id") ?? at("--resume") }) + "\n");
 out({ type: "system", subtype: "init", model: "mock" });
-if (text.includes("HANG")) {
-  process.on("SIGINT", () => setTimeout(() => process.exit(130), 300));
-  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } } });
-  await new Promise((r) => setTimeout(r, 30_000));
-}
 out({ type: "assistant", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "laptop answer" }] } });
 out({ type: "result", subtype: "success", is_error: false, result: "laptop answer", total_cost_usd: 0 });
 `;
@@ -215,11 +213,11 @@ const order = (prompt: string, ...texts: string[]): string[] => {
 };
 const streaming = (runId: string) => until(() => t.daemon.runtime.liveMessages().some((m) => m.runId === runId && m.text));
 
-test("two steering messages sent while Claude is still stopping keep their order", async () => {
+test("two steering messages sent while the agent is still stopping keep their order", async () => {
   const { core, runtime } = t.daemon;
-  core.upsertRole({ role: template(HARNESSES["claude-cli"]!.config) });
+  core.upsertRole({ role: template(HARNESSES.acp!.config) });
   const chat = core.createThread({ title: "Steered twice" });
-  const first = await t.rpc("threads.send", { threadId: chat.id, content: "HANG job" });
+  const first = await t.rpc("threads.send", { threadId: chat.id, content: "SLOWSTOP job" });
   await streaming(first.runId);
   const red = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER-1 use red" });
   await Bun.sleep(20);
@@ -227,8 +225,8 @@ test("two steering messages sent while Claude is still stopping keep their order
   expect(blue.runId).toBe(red.runId);
   expect(await runtime.waitForRun(red.runId)).toMatchObject({ status: "completed" });
   // The stopped turn's text was stored after both messages, which is what used to swap them.
-  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["HANG job", "OWNER-1 use red", "OWNER-2 no, use blue", "partial", "laptop answer"]);
-  expect(order(HARNESSES["claude-cli"]!.prompts().at(-1)!, "OWNER-2", "OWNER-1")).toEqual(["OWNER-1", "OWNER-2"]);
+  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["SLOWSTOP job", "OWNER-1 use red", "OWNER-2 no, use blue", "working…", expect.stringContaining("Hello")]);
+  expect(order(HARNESSES.acp!.prompts().at(-1)!, "OWNER-2", "OWNER-1")).toEqual(["OWNER-1", "OWNER-2"]);
 }, 20_000);
 
 test.each(["acp", "codex-app-server"])("%s: an owner who steers after an event was queued has the last word", async (name) => {
@@ -253,9 +251,9 @@ test.each(["acp", "codex-app-server"])("%s: an owner who steers after an event w
 
 test("a steering message whose queued run is stopped reaches the next run, still as the newest", async () => {
   const { core, runtime } = t.daemon;
-  core.upsertRole({ role: template(HARNESSES["claude-cli"]!.config) });
+  core.upsertRole({ role: template(HARNESSES.acp!.config) });
   const chat = core.createThread({ title: "Steered, then stopped" });
-  const busy = event(chat.id, "HANG job");
+  const busy = event(chat.id, "SLOWSTOP job");
   await streaming(busy);
   const one = event(chat.id, "EVENT-ONE");
   const two = event(chat.id, "EVENT-TWO");
@@ -263,7 +261,7 @@ test("a steering message whose queued run is stopped reaches the next run, still
   expect(sent.runId).toBe(one);
   await t.rpc("runs.cancel", { runId: one });
   expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
-  expect(order(HARNESSES["claude-cli"]!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
+  expect(order(HARNESSES.acp!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
 }, 20_000);
 
 test("a message steered into the running turn is not put after the event that waited behind that turn", async () => {

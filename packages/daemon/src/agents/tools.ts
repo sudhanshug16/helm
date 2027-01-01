@@ -647,8 +647,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "Post to a thread and wake its agent: steer a background handoff or fork, ask it a follow-up question, or ask for a summary " +
       "(helm_thread_read only peeks at the latest message). If that agent is mid-turn, the message normally queues until the turn " +
-      "ends; pass interrupt: true for an urgent correction or stop so its current run is cancelled and it restarts at once with this " +
-      "message (cancel-and-redirect). The result reports interruptedRunIds and queuedBehindActiveRun.",
+      "ends; pass interrupt: true for an urgent correction or stop so its current run is cancelled, which also ends the commands it has " +
+      "running, and it restarts at once with this message (cancel-and-redirect). The result reports interruptedRunIds and queuedBehindActiveRun.",
     input: z.object({
       threadId: ThreadId,
       content: z.string().min(1),
@@ -1201,7 +1201,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       stdin: z.string().optional(),
       timeoutMs: z.number().int().positive().max(600_000).default(60_000),
     }),
-    run: async (i) => s.cli.run(i),
+    // Stopping the run ends the command.
+    run: async (i, ctx) => s.cli.run({ ...i, ...(ctx.signal && { signal: ctx.signal }) }),
   });
 
   /* ------------------------------- Slack --------------------------------- */
