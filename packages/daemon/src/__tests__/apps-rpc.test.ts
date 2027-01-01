@@ -112,7 +112,7 @@ describe("Unified apps.* and company.* RPCs", () => {
     if (del.ok) expect((del.result as { deleted: boolean }).deleted).toBe(true);
   });
 
-  test("A4 runtime RPCs execute live and unimplemented A3 RPCs answer with plain unavailable errors", async () => {
+  test("A4 runtime RPCs execute live and A3 Hub/sync RPCs handle offline/unconnected cleanly", async () => {
     const d = makeDaemon();
     const created = await rpc(d, "apps.create", { name: "Runtime Check" });
     expect(created.ok).toBe(true);
@@ -133,29 +133,30 @@ describe("Unified apps.* and company.* RPCs", () => {
     const flagRes = await rpc(d, "apps.flagIssue", { appId: doc.id, title: "Slow table" });
     expect(flagRes.ok).toBe(true);
 
-    // A3 Hub/sync RPCs remain stubbed until A3 lands
-    const stubCalls: [string, unknown][] = [
+    // A3 RPCs: offline/unconnected works cleanly for status & updateCheck, and gives plain Hub messages for Hub actions
+    const status = await rpc(d, "company.setup.status", {});
+    expect(status.ok).toBe(true);
+    if (status.ok) expect((status.result as { connected: boolean }).connected).toBe(false);
+
+    const check = await rpc(d, "apps.updateCheck", {});
+    expect(check.ok).toBe(true);
+    if (check.ok) expect(check.result).toEqual({ checked: 0, updated: [], conflicts: [] });
+
+    const hubRequired: [string, unknown][] = [
       ["apps.catalogue", {}],
       ["apps.install", { hubAppId: "hub_orders1" as HubAppId }],
       ["apps.share", { appId: doc.id, audience: "everybody" }],
-      ["apps.updateCheck", {}],
-      ["apps.resolveConflict", { appId: doc.id, answers: [{ conflictId: "c1", choice: "mine" }] }],
-      ["company.setup.status", {}],
       ["company.setup.sync", {}],
-      ["company.setup.goBack", { kind: "skill", itemId: "skl_1" }],
-      ["company.setup.resolveConflict", { kind: "skill", itemId: "skl_1", answers: [{ conflictId: "c1", choice: "mine" }] }],
-      ["company.setup.give", { kind: "skill", itemId: "skl_1" }],
       ["company.setup.releases", {}],
       ["company.approvals.list", {}],
       ["company.approvals.decide", { id: "apr_1", approve: true }],
     ];
-
-    for (const [method, params] of stubCalls) {
+    for (const [method, params] of hubRequired) {
       const res = await rpc(d, method, params);
       expect(res.ok).toBe(false);
       if (!res.ok) {
         expect(res.error.code).toBe("unavailable");
-        expect(res.error.message).toContain("not available yet");
+        expect(res.error.message).toContain("company Hub");
       }
     }
   });

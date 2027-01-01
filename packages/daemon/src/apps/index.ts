@@ -1,19 +1,31 @@
 import type { HelmCore } from "@helm/core";
 import { AppRuntimeService, type AppRuntimeServiceDeps } from "./runtime-service";
 import { AppStoreService } from "./store-service";
-import { AppSyncService } from "./sync-service";
+import { AppSyncService, type AppSyncDeps } from "./sync-service";
 
 export { AppStoreService, toAppSummary, toVersionSummary } from "./store-service";
 export { AppRuntimeService, type AppRuntimeServiceDeps, type FlaggedAppIssue } from "./runtime-service";
-export { AppSyncService } from "./sync-service";
+export { AppSyncService, hubLocalAppId, type AppSyncDeps } from "./sync-service";
 export { ActionRequestLedger, type ActionLedgerEntry } from "./actions";
 export { AppAnswerCache, hashSourceArgs } from "./answer-cache";
 export { AppSchemaWatch, type ToolSchemaChange } from "./schema-watch";
 export { runIsolatedScriptSource, matchAppConnections } from "./sources";
 export { buildAutoPageDoc, buildFormFieldsFromTool } from "./auto-pages";
+export { CompanySetupEngine, COMPANY_SETUP_AUTHOR, type CompanySetupDeps } from "./company-setup";
+export {
+  HubAppsClient,
+  normalizeHubRole,
+  type HubAppRecallSpec,
+  type HubAppReleasePayload,
+  type HubSetupItemSpec,
+  type HubSetupRecallSpec,
+  type HubSetupReleasePayload,
+} from "./hub-apps-client";
+export { narrateUpdate, scrubPlainWords, deterministicConflictCopy, deterministicUpdateSummary } from "./update-words";
 
 export interface AppsServiceDeps {
   runtime?: AppRuntimeServiceDeps;
+  sync?: AppSyncDeps;
 }
 
 /**
@@ -30,6 +42,6 @@ export class AppsService {
   constructor(core: HelmCore, deps: AppsServiceDeps = {}) {
     this.store = new AppStoreService(core);
     this.runtime = new AppRuntimeService(core, deps.runtime);
-    this.sync = new AppSyncService();
+    this.sync = new AppSyncService(deps.sync);
   }
 }
