@@ -35,6 +35,9 @@ const known = <T>(read: () => T): T | undefined => {
 /** The computer that does it when there is no Hub. No other one does, so nothing is done twice. */
 export const homeOf = (core: HelmCore, trigger: Trigger): PodId => core.getThread(trigger.threadId)?.pinnedPodId ?? trigger.homePodId;
 
+/** That computer is this one, or is online, so that it hears of what is changed here. */
+export const isThere = (core: HelmCore, podId: PodId): boolean => podId === core.podId || core.listPods().computers.some((c) => c.podId === podId && c.online);
+
 /**
  * The one timer for due times. It writes the turn of a due time, or that it was missed; who works on the turn is not its
  * business. Every computer's clock may write the same, for the ids are made from the trigger and the due time.
@@ -81,7 +84,7 @@ export class TriggerClock {
     if (!this.due(trigger, core.clock()).length) return undefined;
     if (desk.hubSetUp()) return this.silentSince === undefined ? undefined : "Waits for Helm Hub, which does not answer.";
     const home = homeOf(core, trigger);
-    if (home === core.podId || core.listPods().computers.some((c) => c.podId === home && c.online)) return undefined;
+    if (isThere(core, home)) return undefined;
     return `Waits for ${core.podName(home) ?? "another computer"}, which does not answer.`;
   }
 
