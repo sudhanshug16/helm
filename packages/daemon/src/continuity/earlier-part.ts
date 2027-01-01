@@ -1,5 +1,5 @@
 import type { HelmCore, PromptMessage } from "@helm/core";
-import { CHECKPOINT_VALUE_CHARS, newId, toolInputLine, type AgentRun, type MessageId, type PodId, type RunCheckpoint, type ThreadMessage, type ToolCall, type UnsentFile } from "@helm/protocol";
+import { CHECKPOINT_VALUE_CHARS, newId, NOBODY, toolInputLine, type AgentRun, type MessageId, type PodId, type RunCheckpoint, type ThreadMessage, type ToolCall, type UnsentFile } from "@helm/protocol";
 import { postAgentMessage } from "../agents/messages";
 import { WAIT_TOOL } from "./wait-tool";
 
@@ -62,7 +62,21 @@ function computerBefore(core: HelmCore, parts: readonly ThreadMessage[]): PodId 
   return (elsewhere.findLast(hasUnknown) ?? elsewhere.at(-1))?.podId;
 }
 
-const storedParts = (core: HelmCore, run: AgentRun) => partsOf(core, run, core.threads.recentTranscript(run.threadId, 200));
+const MAX_HISTORY = 200;
+/**
+ * The newest messages of a chat, and all of `ids`, however old they are. Those that wait there for a turn do not count
+ * towards the limit: behind many of them the rest of the chat would be out of sight.
+ */
+export function recentMessages(core: HelmCore, threadId: string, ids: Iterable<string> = []): PromptMessage[] {
+  const waiting = new Set(core.listActiveRuns().flatMap((r) => (r.threadId === threadId ? r.waiting ?? [] : [])));
+  const recent = core.threads.recentTranscript(threadId, MAX_HISTORY + waiting.size);
+  const there = new Set<string>(recent.map((m) => m.id));
+  const older = [...new Set(ids)].flatMap((id) => (there.has(id) ? [] : core.threads.getMessage(id) ?? []));
+  const place = (m: PromptMessage) => m.createdAt + m.id;
+  return [...older.sort((a, b) => (place(a) < place(b) ? -1 : 1)), ...recent];
+}
+
+const storedParts = (core: HelmCore, run: AgentRun) => partsOf(core, run, recentMessages(core, run.threadId));
 export const podBefore = (core: HelmCore, run: AgentRun): PodId | undefined => computerBefore(core, storedParts(core, run));
 /** The last other computer that worked on it. */
 export const podItCameFrom = (core: HelmCore, run: AgentRun): PodId | undefined => partsElsewhere(core, storedParts(core, run)).at(-1)?.podId;
@@ -123,7 +137,7 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
   const canSee = unknown.some(({ on }) => !on || on === core.podId);
   const written = parts.filter((m) => m.content.trim()).map((m) => `[${m.id}]`);
   // `history` has them before this turn's message, for they were answered.
-  const transcript = back ? core.threads.recentTranscript(run.threadId, 200) : [];
+  const transcript = back ? recentMessages(core, run.threadId) : [];
   const since = transcript.slice(transcript.findLastIndex((m) => m.runId === run.id) + 1).filter((m) => history.some((h) => h.id === m.id)).map((m) => `[${m.id}]`);
   return [
     "[system] <helm-go-on>",
@@ -150,7 +164,17 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
 }
 
 /** For another turn of a chat in which an earlier one waits for its computer. */
-export const waitsNote = (core: HelmCore, waiting: AgentRun): string =>
-  `An earlier turn of this chat waits for the computer "${core.podName(waiting.podId) ?? "another computer"}" and goes on there by itself once that is online. Do not do its remaining steps here, unless the owner asks for that now.`;
+export const waitsNote = (core: HelmCore, waiting: AgentRun): string => waiting.podId === NOBODY
+  ? "An earlier turn of this chat has not begun: it waits for a computer that can do it, and starts there by itself. You do not see its message. Do not do its work here, unless the owner asks for that now."
+  : `An earlier turn of this chat waits for the computer "${core.podName(waiting.podId) ?? "another computer"}" and goes on there by itself once that is online. Do not do its remaining steps here, unless the owner asks for that now.`;
+
+/** For a chat whose last turn was on another computer. `history`: what this turn is told. */
+export function computerChangedNote(core: HelmCore, run: AgentRun, history: readonly PromptMessage[]): string | undefined {
+  const last = history.findLast((m) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId);
+  // Of this turn's own parts `goOnNote` tells.
+  if (!last?.podId || last.podId === core.podId || last.runId === run.id) return undefined;
+  const name = (podId: PodId, otherwise: string) => { const named = core.podName(podId); return named ? `"${named}"` : otherwise; };
+  return `The last turn of this chat ran on ${name(last.podId, "another computer")}; you are on ${name(core.podId, "this one")} now. Files and programs may be left there.`;
+}
 
 const asText = (value: unknown): string => (value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value) ?? "");

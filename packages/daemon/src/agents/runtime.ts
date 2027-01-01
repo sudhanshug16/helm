@@ -6,6 +6,8 @@ import {
   INTERNAL_MODEL_DEFAULT_CODEX_MODEL,
   InternalModelConfig,
   isTerminalRunStatus,
+  NOBODY,
+  TERMINAL_RUN_STATUSES,
   mergeInternalModelConfig,
   newId,
   RECENT_MATTERS_IN_CONTEXT,
@@ -45,11 +47,12 @@ import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { endedNotice, messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import type { RunContinuity } from "../continuity";
-import { goOnNote, waitsNote } from "../continuity/earlier-part";
+import { computerChangedNote, goOnNote, recentMessages, waitsNote } from "../continuity/earlier-part";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { hasPromptContent, inlineAttachments, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
+import { nowLine, triggerNote } from "../triggers/note";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
 import { modelForTurn } from "./default-agent";
@@ -250,7 +253,6 @@ export function skillIndexSection(skills: readonly Pick<Skill, "slug" | "title" 
   if (!lines.length) return undefined;
   return ["## Available skills (on demand)", "Call skill_read with the skill's slug only when the current task matches it.", ...lines].join("\n");
 }
-const MAX_HISTORY = 200;
 /** Tail of streamed text shown by debug inspection. */
 const LIVE_TEXT_CHARS = 8_000;
 /** Most tool calls per live run that keep their input and output, and most shown by debug inspection. */
@@ -485,7 +487,7 @@ export class AgentRuntime {
         // A harness that is held still cannot wind down.
         if (this.deps.continuity().holds(run.id)) this.acp?.abandon(run.id);
         else this.acp?.cancel(run.id);
-        if (!remote && e.type === "run.finished" && run.status !== "cancelled") this.returnHandoff(run);
+        if (!remote && e.type === "run.finished" && run.status !== "cancelled" && run.status !== "skipped") this.returnHandoff(run);
         this.reported.delete(run.id);
       }
     }
@@ -656,7 +658,7 @@ export class AgentRuntime {
   }
 
   /** Resolve when the run reaches one of `statuses` (default: terminal). */
-  waitForRun(runId: string, statuses: AgentRunStatus[] = ["completed", "failed", "cancelled"], timeoutMs = 10_000): Promise<AgentRun> {
+  waitForRun(runId: string, statuses: readonly AgentRunStatus[] = TERMINAL_RUN_STATUSES, timeoutMs = 10_000): Promise<AgentRun> {
     const { core } = this.deps;
     return new Promise((resolve, reject) => {
       const check = () => {
@@ -1182,7 +1184,7 @@ export class AgentRuntime {
       // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices and pull
       // what they wrote. It can bring in messages, settings or a Stop, so everything about the turn is read after it.
       await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
-      const run = ready();
+      let run = ready();
       if (!run) return;
       const thread = core.getThread(run.threadId);
       if (!thread || !core.getRole(run.agentId)) throw new Error("run role or thread no longer exists");
@@ -1210,17 +1212,25 @@ export class AgentRuntime {
         const saved = core.getRole(run.agentId);
         if (!saved) throw new Error("run role no longer exists");
         const modelConfig = await modelForTurn(saved.modelConfig, this.deps.llm);
-        if (!(await this.mine(run)) || !ready()) return;
+        if (!(await this.mine(run))) return;
+        run = ready();
+        if (!run) return;
+        // In this order: after a long turn the newest of the waiting times counts, and the older ones leave no line each.
+        // One that began before goes on with its own messages only.
+        if (!run.startedAt) run = core.joinQueued(run);
+        if (this.deps.continuity().tooLate(run)) return this.miss(run);
         const latest = this.turnHistory(run).history;
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
         if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
         this.agents.set(run.id, this.agentKey(saved));
         const waiting = this.deps.continuity().waitingBefore(run);
+        const now = core.clock();
+        const about = [nowLine(now, core.ownerTimezone()), triggerNote(core, run, now), computerChangedNote(core, run, latest)].filter(Boolean).join("\n\n");
         const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest), waiting && waitsNote(core, waiting)].filter(Boolean).join("\n\n") || undefined;
         for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {
-          await this.executeAcp(run, role, thread, latest, notice, note);
+          await this.executeAcp(run, role, thread, latest, [notice, about].filter(Boolean).join("\n\n"), note);
           return;
         }
         core.updateRunStatus(run.id, "running", { epoch: run.epoch });
@@ -1228,7 +1238,7 @@ export class AgentRuntime {
           run,
           role,
           thread,
-          requester: requesterOf(latest),
+          requester: requesterOf(run, latest),
           system: [joinSystemPrompt(this.systemPrompt(role, thread)), notice].filter(Boolean).join("\n\n"),
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
           messages: toLlmHistory(latest, role, thread, core, this.deps.resolveAttachment),
@@ -1239,6 +1249,8 @@ export class AgentRuntime {
           abort: new AbortController(),
           steer: [],
         };
+        // Not with the system prompt: it is different every time, and the provider would have to read the whole chat again.
+        appendUserText(state, `[system] ${about}`);
         if (note) appendUserText(state, note);
         this.states.set(run.id, state);
         await this.loop(state);
@@ -1255,6 +1267,15 @@ export class AgentRuntime {
       this.active.delete(attemptOf(first));
       if (!this.activeRunIds.includes(runId)) this.agents.delete(runId);
       this.deps.cloudWorkspace?.flushAfterTurn();
+    }
+  }
+
+  /** A turn whose time is over before it began. What somebody else wrote while it waited is still to be answered. */
+  private miss(run: AgentRun): void {
+    const { core } = this.deps;
+    core.skipRun(run.id, { error: "Missed: it could not begin in time." });
+    for (const message of (run.waiting ?? []).flatMap((id) => core.threads.getMessage(id) ?? [])) {
+      if (message.authorId !== run.triggerId) this.queueFor(message, run.agentId);
     }
   }
 
@@ -1300,7 +1321,7 @@ export class AgentRuntime {
       volatile: prompt.volatile,
       memoryRev: core.memoryRev,
       notice,
-      requester: requesterOf(history),
+      requester: requesterOf(run, history),
       ...(goOn && { goOn }),
       store: (part) => this.storeAnswer(run, part),
     });
@@ -1340,14 +1361,14 @@ export class AgentRuntime {
    */
   private turnHistory(run: AgentRun): { history: PromptMessage[]; wake?: PromptMessage } {
     const { core } = this.deps;
-    const history = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const history = recentMessages(core, run.threadId, run.waiting);
     const isReply = (m: PromptMessage) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId;
     // None: a run queued without a message (a retry) only continues the chat.
     const leftFor = (r: AgentRun) => history.filter((m) => r.waiting?.includes(m.id) && !isReply(m));
     const own = new Set(leftFor(run));
     const [wake] = own;
     const waiting = core.listActiveRuns().filter((r) =>
-      r.id !== run.id && r.threadId === run.threadId && r.status === "queued" && this.deps.continuity().waitsOrWorks(r));
+      r.id !== run.id && r.threadId === run.threadId && r.status === "queued" && (r.podId === NOBODY || this.deps.continuity().waitsOrWorks(r)));
     const held = new Set(waiting.flatMap(leftFor));
     const turn = history.filter((m) => own.has(m) || !held.has(m));
     if (!wake) return { history: turn };
@@ -1360,10 +1381,7 @@ export class AgentRuntime {
   private hopFor(run: AgentRun, wake: PromptMessage | undefined, history: PromptMessage[]): number {
     // Wakes from outside (an inbound event or schedule, a T3 Code result) start a new chain.
     // A background chat's report is agent work, so it keeps counting.
-    // Task status changes and failed runs are caused by agents too, so they keep counting.
-    const event = run.triggerEventId ? this.deps.core.events.getEvent(run.triggerEventId) : undefined;
-    const agentCaused = event?.source === "internal" && /^(task\.status\.|run\.failed$)/.test(event.channelOrRepo);
-    if (!agentCaused && (run.triggerEventId || (wake?.authorType === "system" && wake.authorId !== HANDOFF_RESULT_AUTHOR_ID))) return 0;
+    if (run.triggerId || run.topic || (wake?.authorType === "system" && wake.authorId !== HANDOFF_RESULT_AUTHOR_ID)) return 0;
     const last = [...history].reverse().find((m) => m.authorType !== "system");
     if (!last || last.authorType !== "agent" || !last.runId) return 0;
     return (this.hops.get(last.runId) ?? 0) + 1;
@@ -1697,7 +1715,7 @@ export class AgentRuntime {
     if (!queued.length) return next;
     const left = new Set<string | undefined>([...queued.flatMap((r) => r.waiting ?? []), ...this.unread, next]);
     for (const id of run.waiting ?? []) left.delete(id);
-    const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const messages = recentMessages(core, run.threadId, queued.flatMap((r) => r.waiting ?? []));
     const read = messages.findLastIndex((m) => !left.has(m.id));
     return messages[read + 1]?.id;
   }
@@ -1730,7 +1748,7 @@ export class AgentRuntime {
     const { core, logger } = this.deps;
     const content = text.trim();
     // Another computer may have written down what this turn did when it stopped it.
-    const stored = new Set(core.threads.recentTranscript(state.thread.id, MAX_HISTORY).flatMap((m) => (m.runId === state.run.id ? core.threads.getMessage(m.id)?.toolCalls ?? [] : [])).map((c) => c.id));
+    const stored = new Set(recentMessages(core, state.thread.id).flatMap((m) => (m.runId === state.run.id ? core.threads.getMessage(m.id)?.toolCalls ?? [] : [])).map((c) => c.id));
     const toolCalls = state.toolCalls.filter((c) => !stored.has(c.id));
     if (!content && !toolCalls.length) return undefined;
     try {
@@ -1792,8 +1810,9 @@ function appendUserText(state: Pick<RunState, "messages">, text: string): void {
   else state.messages.push({ role: "user", content: [{ type: "text", text }] });
 }
 
-function requesterOf(history: PromptMessage[]): Requester {
-  const last = [...history].reverse().find((m) => m.authorType === "owner" || m.authorType === "team_member");
+/** Who wrote last. The work of a schedule is the owner's, whoever else writes in its chat. */
+function requesterOf(run: AgentRun, history: PromptMessage[]): Requester {
+  const last = run.triggerId && !run.topic ? undefined : [...history].reverse().find((m) => m.authorType === "owner" || m.authorType === "team_member");
   if (!last) return { type: "owner", id: "owner", name: "Owner" };
   return { type: last.authorType as Requester["type"], id: last.authorId, name: last.authorName || last.authorId };
 }

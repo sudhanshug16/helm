@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, NOBODY, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ import { startHub } from "./hub-helper";
  * on with them. A computer that sleeps is cut off from the others; its harness is a real process.
  */
 
-const TIMING: RunTiming = { beatMs: 100, idleBeatMs: 100, silentMs: 900, gapMs: 1_500 };
+const TIMING = { beatMs: 100, idleBeatMs: 100, silentMs: 900, gapMs: 1_500 } satisfies Partial<RunTiming>;
 const API: ModelConfig = { provider: "anthropic", model: "claude-opus-4-8", apiKeyEnvOrRef: "env:HELM_TEST_INTERNAL_LLM" } as ModelConfig;
 const ACP = {
   provider: "acp", model: "mock-large", acpPreset: "custom", acpCommand: process.execPath,
@@ -511,7 +511,11 @@ describe("a turn goes on on another computer", () => {
     expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 1 });
     // A chat started on a computer that runs none waits for one that does.
     const later = await say(cloud, "Anybody?");
-    expect(runOn(cloud, later.runId)).toMatchObject({ podId: podId(laptop), status: "queued" });
+    expect(runOn(cloud, later.runId)).toMatchObject({ podId: NOBODY, status: "queued" });
+    cutOff.clear();
+    await laptop.rpc("power.woke");
+    await until(() => runOn(cloud, later.runId)?.status === "completed");
+    expect(runOn(cloud, later.runId)).toMatchObject({ podId: podId(laptop), epoch: 3 });
   }, 30_000);
 
   test("a turn cancelled while its computer sleeps moves nowhere, and stops there", async () => {
@@ -975,6 +979,35 @@ describe("computers that only the Hub connects", () => {
     await Bun.sleep(300);
     laptop.daemon.core.upsertRole({ role: { ...helmAgentTemplate(), modelConfig: ACP } });
     await until(() => laptop.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${podId(cloud)}`, { harnesses: [] }).harnesses.includes(`command:${process.execPath}`));
+  }, 20_000);
+
+  test("two messages from the phone that no computer could answer: two computers come at once, and each message is answered once, in order", async () => {
+    const hub = await newHub();
+    const box = await onHub(hub, "box");
+    // The phone is connected to this one, which runs no agents.
+    box.daemon.core.setRunPlacement({ order: ["here"], off: [podId(box)] });
+    const { id: threadId } = box.daemon.core.createThread({ title: "Chat" });
+    const send = async (content: string): Promise<string> => (await box.rpc("threads.send", { threadId, content, from: "phone" })).runId;
+    const runs = [await send("FIRST"), await send("SECOND")];
+    expect(runs.map((id) => runOn(box, id)!.podId)).toEqual([NOBODY, NOBODY]);
+    const others = await Promise.all(["laptop", "cloud"].map((name) => onHub(hub, name, { script: (_req, i) => ({ text: `${name} ${i}` }) })));
+    await until(() => runs.every((id) => runOn(box, id)?.status === "completed"), 15_000);
+    const [first, second] = runs.map((id) => runOn(box, id)!);
+    expect(plain(box, threadId).map((m) => (m.by === "owner" ? m.text : m.pod))).toEqual(["FIRST", first!.podId, "SECOND", second!.podId]);
+    expect(others.map((t) => t.llm.callCount).reduce((a, b) => a + b)).toBe(2);
+  }, 30_000);
+
+  test("the next turn of a chat is told that the last one ran on another computer", async () => {
+    const [laptop, cloud] = await pair();
+    const { threadId, runId } = await say(laptop, "Hello");
+    await until(() => runOn(cloud, runId)?.status === "completed");
+    const line = 'The last turn of this chat ran on \\"laptop\\"; you are on \\"cloud\\" now.';
+    for (const moved of [true, false]) {
+      const next = await laptop.rpc("threads.send", { threadId, content: "And now?", targetPodId: podId(cloud) });
+      await until(() => runOn(cloud, next.runId)?.status === "completed");
+      expect(JSON.stringify(cloud.llm.requests.at(-1)!.messages).includes(line)).toBe(moved);
+    }
+    expect(JSON.stringify(laptop.llm.requests)).not.toContain("The last turn of this chat");
   }, 20_000);
 
   test("a chat kept on the first computer of the owner's order runs there", async () => {
