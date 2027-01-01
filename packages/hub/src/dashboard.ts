@@ -1452,7 +1452,8 @@ const SCRIPT = `
           throw e;
         }
       }
-      var items = (res.items || []).map(HelmSetup.normalizeItem);
+      var rawItems = (res.doc && Array.isArray(res.doc.items)) ? res.doc.items : (res.items || []);
+      var items = rawItems.map(HelmSetup.normalizeItem);
       setup.release = Number(res.release || 0);
       setup.at = res.at || null;
       setup.author = res.author || null;
@@ -1680,11 +1681,15 @@ const SCRIPT = `
     var pendingApprovals = (appsSt.approvals || []).length;
     var roleText = s.isAdmin ? "admin" : (s.role === "editor" ? "editor" : "");
     var themeMode = currentTheme();
-    var themeLabel = themeMode === "light" ? "Dark mode" : themeMode === "dark" ? "Light mode" : "Theme";
+    var isLight = themeMode === "light";
+    var themeTitle = isLight ? "Switch to dark theme" : "Switch to light theme";
+    var themeIcon = isLight
+      ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+      : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>';
     root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>' + esc(s.hubVersion) + "</small></div>" +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted who-email">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
       (roleText ? ' <span class="badge accent">' + esc(roleText) + "</span>" : "") +
-      '<button class="btn small ghost" data-act="toggle-theme" title="Switch light or dark theme">' + themeLabel + "</button>" +
+      '<button class="btn small ghost" data-act="toggle-theme" aria-label="' + themeTitle + '" title="' + themeTitle + '" style="padding:4px 7px">' + themeIcon + "</button>" +
       '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
       '<div class="wrap"><nav class="tabs" aria-label="Hub sections">' + tabs.map(function (t) {
         var extra = t === "apps" ? ' <span class="badge warn tab-badge' + (pendingApprovals ? "" : " hidden") + '">' + (pendingApprovals || "") + "</span>" : "";
@@ -2212,7 +2217,7 @@ const SCRIPT = `
         try {
           var words = (setup.releaseWords || curDiff.autoSummary || "Updated company setup").trim();
           var savedRes = await api("PUT", "/api/setup", {
-            items: setup.draft,
+            items: setup.draft.map(HelmSetup.toWireItem),
             words: words,
             confirmRemovals: !!setup.confirmRemovals,
           });
@@ -2434,8 +2439,6 @@ const SCRIPT = `
         var nextT = curT === "light" ? "dark" : "light";
         applyTheme(nextT);
         shell();
-        var btnT = document.querySelector('[data-act="toggle-theme"]');
-        if (btnT) btnT.textContent = nextT === "light" ? "Dark mode" : "Light mode";
         return render();
       }
       if (act === "people-show-more") { peopleSt.showAll = true; return paintPeople(); }

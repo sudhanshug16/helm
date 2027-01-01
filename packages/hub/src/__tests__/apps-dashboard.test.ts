@@ -4,6 +4,7 @@ import { APPS_DASHBOARD_SCRIPT, loadAppsDashboard } from "../apps-dashboard";
 import { renderDashboardHtml } from "../dashboard";
 import { loadPeopleDashboard, PEOPLE_DASHBOARD_SCRIPT } from "../people-dashboard";
 import { loadSetupDashboard, SETUP_DASHBOARD_SCRIPT } from "../setup-dashboard";
+import { SetupItemSchema } from "../setup-git";
 import type { HubApprovalItem, HubCatalogueApp, HubUserRole } from "@helm/protocol";
 
 const BANNED_JARGON = /\b(studio|publish(?:ed|ing)?|draft|source|query|schema|mcp|repository|merge|conflict|fork|template)\b/i;
@@ -184,18 +185,29 @@ describe("Company Setup dashboard module (HelmSetup)", () => {
     expect(stripTags(html)).not.toMatch(BANNED_JARGON);
   });
 
-  test("renders plain-English list grouped by kind with who/remove/edit rules, releases & Go back to this", () => {
+  test("renders plain-English list grouped by kind with quiet one-line rules, no loud KPI boxes, releases & Go back to this", () => {
     const html = S.render(baseState(), helpers);
     expect(html).toContain("Laundry Orders Desk");
-    expect(html).toContain("Always stays (cannot be removed)");
-    expect(html).toContain("Locked: Confirmation prompts (rest can be changed)");
-    expect(html).toContain("People can remove it");
-    expect(html).toContain("People can change their own copy");
-    expect(html).toContain("Editors &amp; admins");
-    expect(html).toContain("Cannot be changed");
+    expect(html).not.toContain('class="grid kpis"');
+    expect(html).toContain("Everybody gets it · stays · can be changed, except");
+    expect(html).toContain('<span class="st-rule-locked">confirmation prompts</span>');
+    expect(html).toContain('<span class="st-rule-locked">its address</span>');
+    expect(html).toContain("Everybody gets it · can be removed · can be changed");
+    expect(html).toContain("Editors &amp; admins get it · can be removed · ");
+    expect(html).toContain('<span class="st-rule-locked">cannot be changed</span>');
     expect(html).toContain("Release 3");
     expect(html).toContain("Go back to this");
     expect(stripTags(html)).not.toMatch(BANNED_JARGON);
+
+    // Every item serializes cleanly to Hub's strict SetupItemSchema and round-trips through normalizeItem.
+    for (const raw of laundryItems) {
+      const wire = S.toWireItem(raw);
+      const parsed = SetupItemSchema.parse(wire);
+      const roundTripped = S.normalizeItem(parsed);
+      expect(roundTripped.id).toBe(raw.id);
+      expect(roundTripped.who).toBe(raw.who);
+      if (raw.who === "role") expect(roundTripped.role).toBe(raw.role);
+    }
   });
 
   test("computes exact diff counts, highlights removals in red, and blocks release until confirmed", () => {
@@ -226,7 +238,7 @@ describe("Company Setup dashboard module (HelmSetup)", () => {
   test("preview 'What a new person sees in the first minute' filters cleanly by role", () => {
     const extractPreview = (html: string) => {
       const start = html.indexOf('id="setup-preview"');
-      const end = html.indexOf('<div class="grid kpis"', start);
+      const end = html.indexOf('<div class="st-bar">', start);
       return start >= 0 ? html.slice(start, end > start ? end : html.length) : "";
     };
     const asPerson = extractPreview(S.render(baseState({ previewOpen: true, previewRole: "person" }), helpers));

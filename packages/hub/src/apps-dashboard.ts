@@ -204,7 +204,7 @@ var HelmApps = (function () {
             '<div class="st-rel-main">' +
               '<div><strong>Release ' + esc(r.number) + "</strong> " + (current ? '<span class="badge ok">Current</span>' : "") + "</div>" +
               '<div class="dim" style="font-size:12.5px">' + esc(r.words || "Updated app") + "</div>" +
-              '<div class="muted" style="font-size:12px">By ' + esc(r.author || app.ownerName) + (r.approvedBy ? " \u00b7 Approved by " + esc(r.approvedBy) : "") + DOT + (r.at ? h.ago(r.at) : "") + "</div>" +
+              '<div class="muted" style="font-size:12px">By ' + esc(r.authorName || r.author || app.ownerName) + (r.approvedBy ? " \u00b7 Approved by " + esc(r.approvedBy) : "") + DOT + (r.at ? h.ago(r.at) : "") + "</div>" +
               (ask ? '<div class="st-rel-confirm"><div>Go back to Release ' + esc(r.number) + ' for everybody? People\u2019s own changes stay safe.</div>' +
                 '<div class="form-row"><button type="button" class="btn small primary" data-apps-act="app-rollback-confirm" data-app="' + esc(app.hubAppId) + '" data-release="' + esc(r.number) + '">Yes, go back to Release ' + esc(r.number) + '</button>' +
                 '<button type="button" class="btn small ghost" data-apps-act="app-rollback-cancel">Cancel</button></div></div>' : "") +
@@ -257,7 +257,7 @@ var HelmApps = (function () {
         '<div class="ap-card-info">' +
           '<div class="ap-card-title">' +
             '<span class="ap-card-name" title="' + esc(app.name) + '">' + esc(app.name) + "</span>" +
-            stateBadge(app.state) +
+            stateBadge(app.recalled ? "recalled" : app.state) +
             '<span class="badge">Release ' + esc(app.release || 1) + "</span>" +
             '<span class="badge accent">' + esc(audienceLabel(app.audience)) + "</span>" +
             (app.inSetup ? '<span class="badge ok">In company setup</span>' : "") +
@@ -310,7 +310,7 @@ var HelmApps = (function () {
     var approvals = state.approvals || [];
     var liveCount = apps.filter(function (a) { return a.state === "live"; }).length;
     var waitingCount = approvals.length || apps.filter(function (a) { return a.state === "waiting"; }).length;
-    var withdrawnCount = apps.filter(function (a) { return a.state === "withdrawn" || a.state === "recalled"; }).length;
+    var withdrawnCount = apps.filter(function (a) { return a.recalled || a.state === "withdrawn" || a.state === "recalled"; }).length;
 
     html += '<div class="ap-head">' +
       '<div class="ap-head-main">' +
@@ -355,8 +355,8 @@ var HelmApps = (function () {
 
     var filtered = apps.filter(function (a) {
       if (stFilter === "withdrawn") {
-        if (a.state !== "withdrawn" && a.state !== "recalled") return false;
-      } else if (stFilter !== "all" && a.state !== stFilter) return false;
+        if (!a.recalled && a.state !== "withdrawn" && a.state !== "recalled") return false;
+      } else if (stFilter !== "all" && (a.recalled ? "recalled" : a.state) !== stFilter) return false;
       if (audFilter !== "all" && a.audience !== audFilter) return false;
       if (!q) return true;
       return (a.name + " " + (a.about || "") + " " + (a.ownerName || "")).toLowerCase().indexOf(q) >= 0;

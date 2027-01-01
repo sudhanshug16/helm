@@ -54,11 +54,8 @@ export const SETUP_DASHBOARD_STYLE = `
 .st-row-name { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-weight: 600; font-size: 13.5px; }
 .st-row-title { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .st-row-desc { color: var(--text-2); font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
-.st-row-rules { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
-.st-rule { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--bg-raised); border: 1px solid var(--line); color: var(--text-2); }
-.st-rule.must { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
-.st-rule.locked { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
-.st-rule.open { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+.st-row-rules { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; margin-top: 5px; font-size: 12px; color: var(--text-3); }
+.st-rule-locked { color: var(--warn); font-weight: 500; }
 .st-row-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-left: auto; }
 .st-edit-box { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; display: grid; gap: 10px; margin-top: 4px; }
 .st-edit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; }
@@ -191,19 +188,38 @@ var HelmSetup = (function () {
 
   function normalizeItem(raw) {
     var it = raw && typeof raw === "object" ? raw : {};
-    var who = it.who === "role" ? "role" : "everybody";
-    var role = who === "role" ? String(it.role || "editor") : undefined;
+    var whoObj = it.who && typeof it.who === "object" ? it.who : null;
+    var who = (it.who === "role" || (whoObj && typeof whoObj.role === "string")) ? "role" : "everybody";
+    var role = who === "role" ? String((whoObj && whoObj.role) || it.role || "editor") : undefined;
     var locked = Array.isArray(it.locked) ? it.locked.map(String).filter(Boolean) : [];
+    var data = it.data && typeof it.data === "object" ? clone(it.data) : {};
+    var desc = String(it.description || it.about || (typeof data.description === "string" ? data.description : "") || "");
     return {
       id: String(it.id || ("item-" + Math.random().toString(36).slice(2, 8))),
       kind: String(it.kind || "fact"),
       label: String(it.label || it.name || it.title || it.id || "Untitled"),
-      description: String(it.description || it.about || ""),
+      description: desc,
       who: who,
       role: role,
       must: !!it.must,
       locked: locked,
-      data: it.data && typeof it.data === "object" ? clone(it.data) : {}
+      data: data
+    };
+  }
+
+  /** Serialize a UI SetupItem into the Hub API wire shape (SetupItemSchema). */
+  function toWireItem(raw) {
+    var it = normalizeItem(raw);
+    var data = clone(it.data || {});
+    if (it.description && !data.description) data.description = it.description;
+    return {
+      id: it.id,
+      kind: it.kind,
+      label: it.label,
+      who: it.who === "role" ? { role: it.role || "editor" } : "everybody",
+      must: !!it.must,
+      locked: it.locked.slice(),
+      data: data
     };
   }
 
@@ -265,21 +281,38 @@ var HelmSetup = (function () {
 
   function describeRules(item) {
     var who = whoLabel(item);
-    var remove = item.must ? "Always stays (cannot be removed)" : "People can remove it";
+    var whoQuiet = item.who !== "role" ? "Everybody gets it" : (who + " get it");
+    var remove = item.must ? "stays" : "can be removed";
     var locks = Array.isArray(item.locked) ? item.locked : [];
     var edit;
+    var editHtml;
     var editTone;
     if (locks.indexOf("*") >= 0 || locks.indexOf("all") >= 0) {
-      edit = "Cannot be changed";
+      edit = "cannot be changed";
+      editHtml = '<span class="st-rule-locked">cannot be changed</span>';
       editTone = "locked";
     } else if (locks.length > 0) {
-      edit = "Locked: " + locks.map(function (l) { return lockOptionLabel(item.kind, l); }).join(", ") + " (rest can be changed)";
+      var lockNames = locks.map(function (l) {
+        var lbl = lockOptionLabel(item.kind, l).toLowerCase();
+        return locks.length === 1 && (l === "url" || l === "auth") ? "its " + lbl : lbl;
+      }).join(", ");
+      edit = "can be changed, except " + lockNames;
+      editHtml = 'can be changed, except <span class="st-rule-locked">' + esc(lockNames) + "</span>";
       editTone = "locked";
     } else {
-      edit = "People can change their own copy";
+      edit = "can be changed";
+      editHtml = "can be changed";
       editTone = "open";
     }
-    return { who: who, remove: remove, edit: edit, editTone: editTone };
+    return {
+      who: who,
+      whoQuiet: whoQuiet,
+      remove: remove,
+      edit: edit,
+      editTone: editTone,
+      lineText: whoQuiet + DOT + remove + DOT + edit,
+      lineHtml: esc(whoQuiet + DOT + remove + DOT) + editHtml
+    };
   }
 
   function itemAudienceCount(item, counts) {
@@ -459,11 +492,7 @@ var HelmSetup = (function () {
             statusBadge +
           "</div>" +
           (item.description ? '<div class="st-row-desc">' + esc(item.description) + "</div>" : "") +
-          '<div class="st-row-rules">' +
-            '<span class="st-rule"><strong>Who:</strong> ' + esc(rules.who) + "</span>" +
-            '<span class="st-rule ' + (item.must ? "must" : "") + '">' + esc(rules.remove) + "</span>" +
-            '<span class="st-rule ' + rules.editTone + '">' + esc(rules.edit) + "</span>" +
-          "</div>" +
+          '<div class="st-row-rules">' + rules.lineHtml + "</div>" +
         "</div>" +
         (state.canEdit ? '<div class="st-row-acts">' +
           (status === "removed"
@@ -661,7 +690,7 @@ var HelmSetup = (function () {
           '<div class="st-preview-box"><h4>What they can freely change or remove <span class="badge ok">' + canChange.length + "</span></h4>" +
             '<div class="muted" style="font-size:12.5px">' + (canChange.length ? canChange.slice(0, 6).map(function (x) { return esc(x.label); }).join(", ") + (canChange.length > 6 ? " and " + (canChange.length - 6) + " more." : ".") : "Everything has a rule or lock on it.") + "</div></div>" +
           '<div class="st-preview-box"><h4>What stays fixed or partly locked <span class="badge warn">' + fixedItems.length + "</span></h4>" +
-            '<div class="muted" style="font-size:12.5px">' + (fixedItems.length ? fixedItems.slice(0, 6).map(function (x) { return esc(x.label) + " (" + esc(describeRules(x).remove === "Always stays (cannot be removed)" ? "always stays" : describeRules(x).edit) + ")"; }).join("; ") + (fixedItems.length > 6 ? "; +" + (fixedItems.length - 6) + " more." : ".") : "Nothing is locked \u2014 teammates can change or remove anything.") + "</div></div>" +
+            '<div class="muted" style="font-size:12.5px">' + (fixedItems.length ? fixedItems.slice(0, 6).map(function (x) { return esc(x.label) + " (" + esc(describeRules(x).remove === "stays" ? "stays" : describeRules(x).edit) + ")"; }).join("; ") + (fixedItems.length > 6 ? "; +" + (fixedItems.length - 6) + " more." : ".") : "Nothing is locked \u2014 teammates can change or remove anything.") + "</div></div>" +
         "</div>" +
       "</div>";
     }
@@ -761,16 +790,8 @@ var HelmSetup = (function () {
     html += renderReviewPanel(state, diff);
     html += renderPreviewPanel(state);
 
-    // Summary KPIs when items exist
+    // Search + filters when items exist (no loud number boxes)
     if (state.draft.length > 0 || diff.removed.length > 0) {
-      html += '<div class="grid kpis">' +
-        h.kpi("What everybody gets", h.num(state.draft.length), "across " + GROUPS.filter(function (g) { return state.draft.some(function (it) { return g.kinds.indexOf(it.kind) >= 0; }); }).length + " kinds") +
-        h.kpi("Always stays", h.num(mustCount), "cannot be removed by teammates") +
-        h.kpi("Freely editable", h.num(editableCount), "teammates can tailor their copy") +
-        h.kpi("People on this Hub", h.num(totalPeople), totalPeople === 1 ? "gets automatic updates" : "get automatic updates") +
-      "</div>";
-
-      // Search + filters
       var q = String(state.search || "").trim().toLowerCase();
       var gFilter = state.groupFilter || "all";
       var wFilter = state.whoFilter || "all";
@@ -838,6 +859,7 @@ var HelmSetup = (function () {
     STARTER_ITEMS: STARTER_ITEMS,
     itemKey: itemKey,
     normalizeItem: normalizeItem,
+    toWireItem: toWireItem,
     fromLegacyTemplate: fromLegacyTemplate,
     whoLabel: whoLabel,
     describeRules: describeRules,
@@ -854,9 +876,10 @@ export interface SetupDashboardApi {
   STARTER_ITEMS: Array<Record<string, unknown>>;
   itemKey: (it: { kind: string; id: string }) => string;
   normalizeItem: (raw: unknown) => Record<string, unknown>;
+  toWireItem: (raw: unknown) => Record<string, unknown>;
   fromLegacyTemplate: (tpl: unknown) => Array<Record<string, unknown>>;
   whoLabel: (item: Record<string, unknown>) => string;
-  describeRules: (item: Record<string, unknown>) => { who: string; remove: string; edit: string; editTone: string };
+  describeRules: (item: Record<string, unknown>) => { who: string; whoQuiet: string; remove: string; edit: string; editTone: string; lineText: string; lineHtml: string };
   computeDiff: (
     saved: Array<Record<string, unknown>>,
     draft: Array<Record<string, unknown>>,
