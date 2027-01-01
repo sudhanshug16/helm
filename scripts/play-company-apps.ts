@@ -1150,7 +1150,7 @@ async function main() {
       await page.setTheme("light");
       await page.waitForText("Rush orders by zone");
       await page.clickSelector("[data-ui-keep-as-app]");
-      await page.waitForText("Kept as");
+      await page.waitForText("Open app");
       const afterList = await mayaPod.rpc("apps.list", {});
       assert(afterList.items.length === beforeCount + 1, "Clicking Keep as app did not create a real app on helmd");
       const shot = await page.screenshot("all-chat-ui-keep.png");
