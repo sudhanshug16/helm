@@ -150,7 +150,7 @@ describe("Company Setup: releases, accidental wipe guard, rollback, secret strip
     const emptyDoc: SetupDoc = { schemaVersion: 1, name: "Laundry Co Setup", description: "", items: [] };
     const refusedHttp = await reqJson(hub, "POST", "/api/setup/release", {
       token: admin.key,
-      body: { doc: emptyDoc, words: "Oops wiped" },
+      body: { doc: emptyDoc, baseRelease: 1, words: "Oops wiped" },
     });
     expect(refusedHttp.status).toBe(409);
     expect(refusedHttp.json.requiresConfirmation).toBe(true);
@@ -176,7 +176,7 @@ describe("Company Setup: releases, accidental wipe guard, rollback, secret strip
     unlockedDoc.items.find((i) => i.id === "dispatch-chat")!.locked = [];
     const edLockHttp = await reqJson(hub, "PUT", "/api/setup", {
       token: editor.key,
-      body: { doc: unlockedDoc, words: "Editor removes lock" },
+      body: { doc: unlockedDoc, baseRelease: 1, words: "Editor removes lock" },
     });
     expect(edLockHttp.status).toBe(403);
     expect(String(edLockHttp.json.error)).toContain("Only admins");
@@ -184,7 +184,7 @@ describe("Company Setup: releases, accidental wipe guard, rollback, secret strip
     // 4. Admin confirms accidental wipe via HTTP -> lands as r2 (0 items).
     const wiped = await reqJson(hub, "POST", "/api/setup/release", {
       token: admin.key,
-      body: { doc: emptyDoc, words: "Removed everything", confirmRemovals: true },
+      body: { doc: emptyDoc, baseRelease: 1, words: "Removed everything", confirmRemovals: true },
     });
     expect(wiped.status).toBe(201);
     expect(wiped.json).toMatchObject({ ok: true, release: 2, itemCount: 0 });
@@ -404,5 +404,219 @@ describe("One-time migration of legacy master_template and org/shared.git", () =
     expect(hub2.store.getHubApp("orders-screen")!.release).toBe(1);
     // Keep unused import check satisfied
     expect(join(hub2.ctx.reposDir, "org", "shared.git")).toBe(orgGit);
+  });
+});
+
+describe("Setup 3-way merge with hidden admin-only items, merged lock checks, and idempotency retention", () => {
+  test("an editor with an old baseRelease never removes or reveals hidden admin-only items, and locks are checked on the merged result", async () => {
+    const { hub } = makeListeningHub();
+    const editor = await createUser(hub, "ed@brightfold.test", { name: "Ed Editor", role: "editor" });
+    const editorKey = editor.key;
+
+    // Release 1: Admin creates public-a (locked body), public-shared (editable), and admin-secret (admin-only).
+    const r1 = await reqJson(hub, "PUT", "/api/setup", {
+      token: hub.adminKey,
+      body: {
+        words: "Initial setup",
+        items: [
+          {
+            kind: "skill",
+            id: "public-a",
+            label: "Public A",
+            who: "everybody",
+            must: false,
+            locked: ["data.body"],
+            data: { body: "Locked company policy" },
+          },
+          {
+            kind: "skill",
+            id: "public-shared",
+            label: "Public Shared",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "Initial shared text" },
+          },
+          {
+            kind: "skill",
+            id: "admin-secret",
+            label: "Admin Secret Runbook",
+            who: { role: "admin" },
+            must: false,
+            locked: [],
+            data: { body: "Top secret admin procedure v1" },
+          },
+        ],
+      },
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.json.release).toBe(1);
+
+    // Editor reads setup at r1: admin-secret is hidden!
+    const edViewR1 = await reqJson(hub, "GET", "/api/setup", { token: editorKey });
+    expect(edViewR1.status).toBe(200);
+    expect((edViewR1.json.items as { id: string }[]).some((i) => i.id === "admin-secret")).toBe(false);
+
+    // Release 2: Admin updates admin-secret AND adds public-b (and updates public-shared).
+    const r2 = await reqJson(hub, "PUT", "/api/setup", {
+      token: hub.adminKey,
+      body: {
+        baseRelease: 1,
+        words: "Admin update",
+        items: [
+          {
+            kind: "skill",
+            id: "public-a",
+            label: "Public A",
+            who: "everybody",
+            must: false,
+            locked: ["data.body"],
+            data: { body: "Locked company policy" },
+          },
+          {
+            kind: "skill",
+            id: "public-shared",
+            label: "Public Shared",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "Admin updated shared text" },
+          },
+          {
+            kind: "skill",
+            id: "public-b",
+            label: "Public B",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "Added by admin in r2" },
+          },
+          {
+            kind: "skill",
+            id: "admin-secret",
+            label: "Admin Secret Runbook",
+            who: { role: "admin" },
+            must: false,
+            locked: [],
+            data: { body: "Top secret admin procedure v2" },
+          },
+        ],
+      },
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.json.release).toBe(2);
+
+    // 1. Editor saves with old baseRelease=1 adding editor-c (without knowing about admin-secret or public-b):
+    //    3-way merge succeeds, preserves admin-secret v2 untouched, keeps public-b, adds editor-c, and NEVER reveals admin-secret!
+    const edMerge = await reqJson(hub, "PUT", "/api/setup", {
+      token: editorKey,
+      body: {
+        baseRelease: 1,
+        words: "Editor adds editor-c",
+        items: [
+          ...(edViewR1.json.items as unknown[]),
+          {
+            kind: "skill",
+            id: "editor-c",
+            label: "Editor C",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "Added by editor from r1" },
+          },
+        ],
+      },
+    });
+    expect(edMerge.status).toBe(200);
+    expect(edMerge.json.merged).toBe(true);
+    expect(JSON.stringify(edMerge.json)).not.toContain("admin-secret");
+    expect(JSON.stringify(edMerge.json)).not.toContain("Top secret admin procedure");
+    expect((edMerge.json.items as { id: string }[]).some((i) => i.id === "public-b")).toBe(true);
+    expect((edMerge.json.items as { id: string }[]).some((i) => i.id === "editor-c")).toBe(true);
+
+    // Admin verifies admin-secret v2 survived completely intact!
+    const adminCheck = await reqJson(hub, "GET", "/api/setup", { token: hub.adminKey });
+    const secretItem = (adminCheck.json.items as { id: string; data: { body: string } }[]).find(
+      (i) => i.id === "admin-secret",
+    );
+    expect(secretItem?.data.body).toBe("Top secret admin procedure v2");
+
+    // 2. Editor with old baseRelease=1 clashes on public-shared -> 409 conflict NEVER reveals admin-secret!
+    const edClash = await reqJson(hub, "PUT", "/api/setup", {
+      token: editorKey,
+      body: {
+        baseRelease: 1,
+        words: "Editor clashes on shared",
+        items: [
+          {
+            kind: "skill",
+            id: "public-a",
+            label: "Public A",
+            who: "everybody",
+            must: false,
+            locked: ["data.body"],
+            data: { body: "Locked company policy" },
+          },
+          {
+            kind: "skill",
+            id: "public-shared",
+            label: "Public Shared",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "Editor conflicting shared text" },
+          },
+        ],
+      },
+    });
+    expect(edClash.status).toBe(409);
+    expect(edClash.json.conflict).toBe(true);
+    expect(JSON.stringify(edClash.json)).not.toContain("admin-secret");
+    expect(JSON.stringify(edClash.json)).not.toContain("Top secret admin procedure");
+
+    // 3. Editor with old baseRelease=1 tries to change locked field `data.body` on public-a -> rejected (403) on the merged result!
+    const edLocked = await reqJson(hub, "PUT", "/api/setup", {
+      token: editorKey,
+      body: {
+        baseRelease: 1,
+        words: "Editor tries locked edit",
+        items: [
+          {
+            kind: "skill",
+            id: "public-a",
+            label: "Public A",
+            who: "everybody",
+            must: false,
+            locked: ["data.body"],
+            data: { body: "Bypassed policy!" },
+          },
+          {
+            kind: "skill",
+            id: "public-shared",
+            label: "Public Shared",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "Initial shared text" },
+          },
+        ],
+      },
+    });
+    expect(edLocked.status).toBe(403);
+  });
+
+  test("hub_idempotency lives in migration 20 and prunes rows older than 30 days", async () => {
+    const { hub } = makeListeningHub();
+    const now = Date.now();
+    const oldAt = new Date(now - 31 * 24 * 3_600_000).toISOString();
+    const recentAt = new Date(now - 5 * 24 * 3_600_000).toISOString();
+
+    hub.store.putIdempotencyRecord("app.share", "u1", "req_old", 201, '{"ok":true}', oldAt);
+    hub.store.putIdempotencyRecord("app.share", "u1", "req_recent", 201, '{"ok":true}', recentAt);
+
+    const pruned = hub.store.pruneIdempotencyRecords(now);
+    expect(pruned).toBe(1);
+    expect(hub.store.getIdempotencyRecord("app.share", "u1", "req_old")).toBeNull();
+    expect(hub.store.getIdempotencyRecord("app.share", "u1", "req_recent")).not.toBeNull();
   });
 });

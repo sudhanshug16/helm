@@ -659,7 +659,8 @@ describe("End-to-end Hub dashboard runtime against played A2a routes", () => {
     await clickAttr("[data-setup-act]", { setupAct: "release-now" });
     const putSetup = calls.find((c) => c.method === "PUT" && c.path === "/api/setup");
     expect(putSetup).toBeDefined();
-    expect((putSetup!.body as { confirmRemovals: boolean }).confirmRemovals).toBe(true);
+    expect(putSetup!.body).toMatchObject({ confirmRemovals: true, baseRelease: 2 });
+    expect(typeof (putSetup!.body as { requestId?: string }).requestId).toBe("string");
     expect(setupRootEl.innerHTML).toContain("Release 3");
 
     // 3. Roll back to Release 1 via "Go back to this".
@@ -675,7 +676,8 @@ describe("End-to-end Hub dashboard runtime against played A2a routes", () => {
     await fire("change", { dataset: { appsTrust: "apr_late" }, checked: true });
     await clickAttr("[data-apps-act]", { appsAct: "approve", approval: "apr_late" });
     const decideCall = calls.find((c) => c.path === "/api/approvals/apr_late/decide");
-    expect(decideCall?.body).toEqual({ approve: true, word: "Looks great for dispatch!", trustAuthor: true });
+    expect(decideCall?.body).toMatchObject({ approve: true, word: "Looks great for dispatch!", trustAuthor: true });
+    expect(typeof (decideCall?.body as { requestId?: string }).requestId).toBe("string");
 
     // 5. Switch to People tab, open "Left the company" on Maya, transfer her shared app to Dana, and stop access.
     await clickAttr("[data-tab]", { tab: "users" });
@@ -686,5 +688,64 @@ describe("End-to-end Hub dashboard runtime against played A2a routes", () => {
     await clickAttr("[data-act]", { act: "user-disable", user: "usr_maya", email: "maya@freshfold.example", offboardConfirm: "1" });
     expect(calls.some((c) => c.path === "/api/apps/orders-desk/takeover")).toBe(true);
     expect(calls.some((c) => c.path === "/api/admin/users/usr_maya/disable")).toBe(true);
+  });
+
+  test("Company Setup review panel shows true clashes with who changed what and recovery buttons", () => {
+    const api = loadSetupDashboard();
+    const item = api.normalizeItem({
+      kind: "site",
+      id: "site_a",
+      label: "Site A",
+      who: "everybody",
+      must: false,
+      locked: [],
+      data: { url: "https://a.laundry.test" },
+    });
+    const draft = api.normalizeItem({
+      kind: "site",
+      id: "site_a",
+      label: "Site A",
+      who: "everybody",
+      must: false,
+      locked: [],
+      data: { url: "https://a-mine.laundry.test" },
+    });
+    const html = api.render(
+      {
+        loading: false,
+        release: 3,
+        canEdit: true,
+        canLock: true,
+        saved: [item],
+        draft: [draft],
+        reviewOpen: true,
+        editOpen: {},
+        expandedGroups: {},
+        releases: [],
+        peopleCounts: { everybody: 5, byRole: { person: 3, editor: 1, admin: 1 } },
+        conflictCurrentRelease: 4,
+        clashes: [
+          {
+            key: "site:site_a",
+            label: "Site A",
+            changedBy: "Admin One",
+            changedInRelease: 4,
+            summary: 'Admin One changed "Site A" in Release 4 while you also changed it.',
+          },
+        ],
+      },
+      {
+        card: (_t: string, _c: unknown, body: string) => body,
+        kpi: () => "",
+        num: (n: number) => String(n),
+        ago: () => "just now",
+        esc: (s: string) => s,
+      },
+    );
+    expect(html).toContain('data-setup-clashes="1"');
+    expect(html).toContain("Admin One");
+    expect(html).toContain("Release 4");
+    expect(html).toContain("Use their changes");
+    expect(html).toContain("Keep mine");
   });
 });

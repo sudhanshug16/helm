@@ -31,11 +31,45 @@ import {
   type StudioQuery,
   ulid,
 } from "@helm/protocol";
-import type { AppBlobStore } from "./app-blobs";
-import { APP_INLINE_DOC_BYTES } from "./app-blobs";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { nowOf, type CoreContext } from "./context";
-import { notFound } from "../util/errors";
+import { HelmError, notFound } from "../util/errors";
 import { compact, opt } from "../util/rows";
+
+/** Above this size (16 KB), `app_versions.doc_json` is stored gzipped + base64-encoded inline so the full doc always travels in its synced row. */
+export const APP_INLINE_DOC_BYTES = 16 * 1024;
+/** Hard limit on raw canonical AppDoc JSON size (1 MB). */
+export const APP_MAX_DOC_BYTES = 1024 * 1024;
+/** Hard limit on encoded `doc_json` stored in a synced row (512 KB, comfortably inside mesh/Hub 1 MB sync pages). */
+export const APP_MAX_ENCODED_DOC_BYTES = 512 * 1024;
+const COMPRESSED_DOC_PREFIX = "gz+b64:";
+
+export function encodeAppDocForRow(json: string): string {
+  const rawBytes = Buffer.byteLength(json, "utf8");
+  if (rawBytes > APP_MAX_DOC_BYTES) {
+    throw new HelmError(
+      "bad_request",
+      "This app is too large to save and sync (maximum 1 MB). Trim large code blocks or text and try again.",
+    );
+  }
+  if (rawBytes <= APP_INLINE_DOC_BYTES) return json;
+  const encoded = `${COMPRESSED_DOC_PREFIX}${gzipSync(Buffer.from(json, "utf8")).toString("base64")}`;
+  if (Buffer.byteLength(encoded, "utf8") > APP_MAX_ENCODED_DOC_BYTES) {
+    throw new HelmError(
+      "bad_request",
+      "This app is too large to save and sync (maximum 512 KB stored). Trim large code blocks or text and try again.",
+    );
+  }
+  return encoded;
+}
+
+export function decodeAppDocFromRow(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  if (raw.startsWith(COMPRESSED_DOC_PREFIX)) {
+    return gunzipSync(Buffer.from(raw.slice(COMPRESSED_DOC_PREFIX.length), "base64")).toString("utf8");
+  }
+  return raw;
+}
 
 export type AppVersionAuthor = "me" | "helm" | "company";
 
@@ -252,10 +286,7 @@ function setupItemFromRow(r: SetupItemRow): SetupItemRecord {
 // ---------------------------------------------------------------------------
 
 export class AppsRepository {
-  constructor(
-    private readonly ctx: CoreContext,
-    readonly blobs: AppBlobStore,
-  ) {}
+  constructor(private readonly ctx: CoreContext) {}
 
   list(opts: { includeDeleted?: boolean } = {}): AppRecord[] {
     const sql = opts.includeDeleted
@@ -277,7 +308,7 @@ export class AppsRepository {
     return app;
   }
 
-  /** Read the current head `AppDoc` of an app (transparently loading large docs from `blobs`). */
+  /** Read the current head `AppDoc` of an app (transparently decompressing inline docs >16 KB). */
   getDoc(appId: string): AppDoc | undefined {
     const app = this.get(appId);
     if (!app?.headVersionId) return undefined;
@@ -295,9 +326,9 @@ export class AppsRepository {
   getVersion(versionId: string): { version: AppVersionRecord; doc: AppDoc } | undefined {
     const row = this.ctx.db.get<AppVersionRow>("SELECT * FROM app_versions WHERE id = ?", versionId);
     if (!row) return undefined;
-    const raw = row.doc_json ?? this.blobs.get(row.doc_hash);
-    if (!raw) return undefined;
     try {
+      const raw = decodeAppDocFromRow(row.doc_json);
+      if (!raw) return undefined;
       const doc = AppDocSchema.parse(JSON.parse(raw));
       return { version: versionFromRow(row), doc };
     } catch {
@@ -312,9 +343,9 @@ export class AppsRepository {
       appId,
     );
     for (const row of rows) {
-      const raw = row.doc_json ?? this.blobs.get(row.doc_hash);
-      if (!raw) continue;
       try {
+        const raw = decodeAppDocFromRow(row.doc_json);
+        if (!raw) continue;
         const doc = AppDocSchema.parse(JSON.parse(raw));
         if (doc.revision === revision) return { version: versionFromRow(row), doc };
       } catch {
@@ -349,13 +380,14 @@ export class AppsRepository {
     words?: string;
     origin?: AppOrigin | null;
     publish?: boolean;
+    versionId?: AppVersionId;
     at?: string;
   }): { app: AppRecord; version: AppVersionRecord; doc: AppDoc } {
     const doc = canonicalAppDoc(AppDocSchema.parse(input.doc));
     const at = input.at ?? nowOf(this.ctx);
     const by = input.by ?? "me";
     const words = input.words ?? `Created "${doc.name}"`;
-    const versionId = `ver_${ulid(Date.parse(at) || Date.now())}` as AppVersionId;
+    const versionId = input.versionId ?? (`ver_${ulid(Date.parse(at) || Date.now())}` as AppVersionId);
 
     return this.ctx.db.tx(() => {
       const version = this.writeVersionRow({
@@ -456,12 +488,7 @@ export class AppsRepository {
     const canon = canonicalAppDoc(AppDocSchema.parse(doc));
     const id = baseVersionId(appId, origin.hubAppId, origin.release);
     const existing = this.ctx.db.get<AppVersionRow>("SELECT * FROM app_versions WHERE id = ?", id);
-    if (existing) {
-      // Ensure blob exists locally even if the row arrived via sync.
-      const json = canonicalAppJson(canon);
-      if (Buffer.byteLength(json, "utf8") > APP_INLINE_DOC_BYTES && !this.blobs.has(existing.doc_hash)) {
-        this.blobs.put(existing.doc_hash, json);
-      }
+    if (existing && existing.doc_json) {
       return versionFromRow(existing);
     }
     return this.writeVersionRow({
@@ -618,6 +645,16 @@ export class AppsRepository {
     return canonicalAppDoc({ ...next, id: app.id, revision: doc.revision });
   }
 
+  /** Update an app's origin metadata (e.g., recording an offered newer release while held back). */
+  setOrigin(appId: AppId, origin: AppOrigin | null): AppRecord {
+    this.require(appId);
+    this.ctx.oplog.commit("apps", appId, "patch", {
+      origin_json: origin ? JSON.stringify(origin) : null,
+      updated_at: nowOf(this.ctx),
+    });
+    return this.require(appId);
+  }
+
   /** Undo the most recent change by committing its parent snapshot as a new forward version. */
   undo(appId: AppId): { app: AppRecord; version: AppVersionRecord; doc: AppDoc } {
     const app = this.require(appId);
@@ -634,10 +671,33 @@ export class AppsRepository {
     if (!target || target.version.appId !== appId) throw notFound("app_version", targetVersionId);
     const currentHead = app.headVersionId ? this.getVersion(app.headVersionId) : undefined;
     const nextRevision = (currentHead?.doc.revision ?? target.doc.revision) + 1;
+    let nextOrigin: AppOrigin | null = target.version.origin;
+    if (app.origin && target.version.origin && app.origin.hubAppId === target.version.origin.hubAppId) {
+      const prevHigh = Math.max(app.origin.release, app.origin.heldBackFromRelease ?? 0);
+      if (target.version.origin.release < prevHigh) {
+        nextOrigin = {
+          hubAppId: target.version.origin.hubAppId,
+          release: target.version.origin.release,
+          baseHash: target.version.origin.baseHash,
+          heldBackFromRelease: prevHigh,
+          ...(app.origin.offeredRelease && app.origin.offeredRelease > prevHigh
+            ? { offeredRelease: app.origin.offeredRelease }
+            : {}),
+        };
+      } else {
+        // Moving back up to >= previous release clears hold-back.
+        nextOrigin = {
+          hubAppId: target.version.origin.hubAppId,
+          release: target.version.origin.release,
+          baseHash: target.version.origin.baseHash,
+        };
+      }
+    }
+    // Always enforce recalls and locks on the target snapshot so Go back never brings back a recalled app or part.
     const restoredDoc = this.sanitizeCompanyAppDoc(
       app,
       { ...target.doc, revision: nextRevision },
-      app.origin ?? target.version.origin,
+      nextOrigin ?? app.origin ?? target.version.origin,
     );
     return this.commitVersion({
       appId,
@@ -645,7 +705,7 @@ export class AppsRepository {
       by: "me",
       words: words ?? `Went back to "${target.version.words || targetVersionId}"`,
       parentId: app.headVersionId,
-      origin: app.origin ?? target.version.origin,
+      origin: nextOrigin,
       conflicts: [],
       news: null,
     });
@@ -665,15 +725,15 @@ export class AppsRepository {
    * Always retains: head, published, all `is_base = 1` base snapshots, any version matching
    * current `origin.baseHash`, and active unmerged tips + their immediate parents.
    */
-  pruneVersions(appId: AppId, keep = APP_MAX_VERSIONS): { pruned: number; blobsRemoved: number } {
+  pruneVersions(appId: AppId, keep = APP_MAX_VERSIONS): { pruned: number } {
     const app = this.get(appId, { includeDeleted: true });
-    if (!app) return { pruned: 0, blobsRemoved: 0 };
+    if (!app) return { pruned: 0 };
     const rows = this.ctx.db.all<AppVersionRow>(
       "SELECT * FROM app_versions WHERE app_id = ? ORDER BY at DESC, id DESC",
       appId,
     );
     const nonBase = rows.filter((r) => r.is_base === 0);
-    if (nonBase.length <= keep) return { pruned: 0, blobsRemoved: 0 };
+    if (nonBase.length <= keep) return { pruned: 0 };
 
     const protectedIds = new Set<string>();
     if (app.headVersionId) protectedIds.add(app.headVersionId);
@@ -691,23 +751,15 @@ export class AppsRepository {
     for (const r of nonBase.slice(0, keep)) protectedIds.add(r.id);
 
     const toDelete = nonBase.filter((r) => !protectedIds.has(r.id));
-    if (toDelete.length === 0) return { pruned: 0, blobsRemoved: 0 };
+    if (toDelete.length === 0) return { pruned: 0 };
 
-    const candidateHashes = new Set<string>();
     this.ctx.db.tx(() => {
       for (const r of toDelete) {
-        candidateHashes.add(r.doc_hash);
         this.ctx.db.run("DELETE FROM app_versions WHERE id = ?", r.id);
       }
     });
 
-    // Remove blobs that no remaining app_versions row references anywhere.
-    let blobsRemoved = 0;
-    for (const hash of candidateHashes) {
-      const stillUsed = this.ctx.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM app_versions WHERE doc_hash = ?", hash);
-      if ((stillUsed?.n ?? 0) === 0 && this.blobs.delete(hash)) blobsRemoved++;
-    }
-    return { pruned: toDelete.length, blobsRemoved };
+    return { pruned: toDelete.length };
   }
 
   /**
@@ -780,7 +832,7 @@ export class AppsRepository {
       const tipB = tips[1]!;
       const loadedA = this.getVersion(tipA.id);
       const loadedB = this.getVersion(tipB.id);
-      if (!loadedA || !loadedB) break; // Large doc blob not yet downloaded — retry once blob arrives.
+      if (!loadedA || !loadedB) break;
 
       let docA = loadedA.doc;
       let docB = loadedB.doc;
@@ -863,10 +915,7 @@ export class AppsRepository {
   }): AppVersionRecord {
     const json = canonicalAppJson(input.doc);
     const docHash = hashAppDoc(input.doc);
-    const tooLarge = Buffer.byteLength(json, "utf8") > APP_INLINE_DOC_BYTES;
-    if (tooLarge) {
-      this.blobs.put(docHash, json);
-    }
+    const storedDoc = encodeAppDocForRow(json);
     this.ctx.oplog.commit("app_versions", input.id, "upsert", {
       id: input.id,
       app_id: input.appId,
@@ -877,7 +926,7 @@ export class AppsRepository {
       words: input.words,
       origin_json: input.origin ? JSON.stringify(input.origin) : null,
       doc_hash: docHash,
-      doc_json: tooLarge ? null : json,
+      doc_json: storedDoc,
       is_base: input.isBase ? 1 : 0,
     });
     return {

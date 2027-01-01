@@ -848,6 +848,35 @@ export class ThreadRepository {
     return this.ensureProjectThreadWithResult(projectId).thread;
   }
 
+  /** Ensure a deterministic app page chat thread exists (works even before agent seeding during startup migration). */
+  ensureAppPageThread(id: ThreadId, title: string): Thread {
+    const existing = this.get(id);
+    if (existing) return existing;
+    const helm = this.roles.get(DEFAULT_MAIN_AGENT_ID);
+    const now = nowOf(this.ctx);
+    return this.ctx.db.tx(() => {
+      this.ctx.oplog.commit("threads", id, "upsert", {
+        id,
+        role_id: helm?.id ?? DEFAULT_MAIN_AGENT_ID,
+        task_id: null,
+        project_id: null,
+        title,
+        kind: "side_chat",
+        parent_thread_id: null,
+        branch_from_message_id: null,
+        pinned_pod_id: null,
+        first_pod_id: null,
+        status: "active",
+        auto_archive_on_task_land: 0,
+        unread_count: 0,
+        last_read_at: null,
+        created_at: now,
+        updated_at: now,
+      });
+      return this.require(id);
+    });
+  }
+
   /** `threads.send` (without the run): append a message; side effects on unread counts. */
   reply(threadId: string, input: PostMessageInput): ThreadMessage {
     const thread = this.require(threadId);

@@ -441,6 +441,7 @@ describe("Hub security rules", () => {
     const editorEdit = await call(hub, "PUT", "/api/setup", {
       key: editor.key,
       body: {
+        baseRelease: 1,
         words: "Update handbook",
         items: [
           {
@@ -466,6 +467,7 @@ describe("Hub security rules", () => {
     const editorCreateAdmin = await call(hub, "PUT", "/api/setup", {
       key: editor.key,
       body: {
+        baseRelease: 2,
         words: "Sneak admin item",
         items: [
           {
@@ -734,6 +736,7 @@ describe("Hub security rules", () => {
     const editorTamperUrl = await call(hub, "PUT", "/api/setup", {
       key: editor.key,
       body: {
+        baseRelease: 1,
         words: "Minor tweak",
         items: [
           {
@@ -763,6 +766,7 @@ describe("Hub security rules", () => {
     const editorTamperWildcard = await call(hub, "PUT", "/api/setup", {
       key: editor.key,
       body: {
+        baseRelease: 1,
         words: "Edit locked policy",
         items: [
           {

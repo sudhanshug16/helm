@@ -867,7 +867,7 @@ describe("Computer security rules", () => {
     // Guard against unlisted company caches: every literal `join(<...dataDir>, "<dir>")` in `packages/daemon/src/apps/`
     // (excluding non-cache personal `automations` migration) must be registered in `COMPANY_CACHE_DIRS`.
     const appsDir = resolve(import.meta.dir, "../apps");
-    const nonCacheDirs = new Set(["automations"]);
+    const nonCacheDirs = new Set(["automations", "workspace"]);
     const registered = new Set(COMPANY_CACHE_DIRS);
     const joinRe = /join\([^)]*dataDir\s*,\s*["']([^"']+)["']/g;
     for (const file of readdirSync(appsDir).filter((f) => f.endsWith(".ts") && f !== "company-caches.ts")) {
@@ -1081,9 +1081,8 @@ describe("Sound daemon security boundaries", () => {
     expect(files.length).toBe(1);
     expect(statSync(join(cacheDir, files[0]!)).mode & 0o777).toBe(0o600);
 
-    // 4. AppBlobStore rejects path traversal hashes
-    expect(daemon.core.apps.blobs.get("../../etc/passwd")).toBeUndefined();
-    expect(() => daemon.core.apps.blobs.put("../../evil", "{}")).toThrow();
+    // 4. App documents travel inside their synced row (AppBlobStore deleted; no separate blob files on disk)
+    expect("blobs" in daemon.core.apps).toBe(false);
   });
 
   test("chats.uiAction rejects undeclared actions, owner-only tools, and enforces confirmation on non-read-only tools", async () => {

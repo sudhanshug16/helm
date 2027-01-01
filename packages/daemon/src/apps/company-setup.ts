@@ -9,6 +9,7 @@ import {
   merge,
   sha256Hex,
   staticCheckApp,
+  ulid,
   When,
   type CompanyFirstStep,
   type CompanySetupItemStatus,
@@ -102,6 +103,10 @@ interface CompanySetupPodState {
   history: Record<string, ItemHistorySnapshot[]>;
   /** Deduplication map for failed updates: `${key}:${release}:${errHash}` -> iso timestamp. */
   reportedErrors: Record<string, string>;
+  /** Setup schedule itemIds that leaving/offboarding explicitly turned off so coming back restores only those. */
+  pausedByLeave: { schedules: string[] };
+  /** Stable request ids for in-flight `give` calls so retries never create duplicate setup releases. */
+  pendingGiveRequests: Record<string, { requestId: string; fingerprint: string }>;
 }
 
 export interface CompanySetupDeps {
@@ -186,6 +191,8 @@ function defaultPodState(): CompanySetupPodState {
     agreedCommands: [],
     history: {},
     reportedErrors: {},
+    pausedByLeave: { schedules: [] },
+    pendingGiveRequests: {},
   };
 }
 
@@ -314,6 +321,17 @@ export class CompanySetupEngine {
       agreedCommands: Array.isArray(raw.agreedCommands) ? raw.agreedCommands.filter((x): x is string => typeof x === "string") : [],
       history: isObj(raw.history) ? (raw.history as Record<string, ItemHistorySnapshot[]>) : {},
       reportedErrors: isObj(raw.reportedErrors) ? (raw.reportedErrors as Record<string, string>) : {},
+      pausedByLeave:
+        isObj(raw.pausedByLeave) && Array.isArray((raw.pausedByLeave as { schedules?: unknown }).schedules)
+          ? {
+              schedules: (raw.pausedByLeave as { schedules: unknown[] }).schedules.filter(
+                (x): x is string => typeof x === "string" && x.length > 0,
+              ),
+            }
+          : { schedules: [] },
+      pendingGiveRequests: isObj(raw.pendingGiveRequests)
+        ? (raw.pendingGiveRequests as Record<string, { requestId: string; fingerprint: string }>)
+        : {},
     };
   }
 
@@ -678,8 +696,22 @@ export class CompanySetupEngine {
           continue;
         }
 
+        // Coming back: restore schedules that leaving explicitly turned off (and nothing else),
+        // before 3-way merge runs so it is never mistaken for the person's own edit.
+        let restoredFromLeave = false;
+        if (spec.kind === "schedule" && pod.pausedByLeave.schedules.includes(spec.itemId)) {
+          const trigId = (pod.localIds[key] ?? sourceId("trigger", `company-setup:schedule:${spec.itemId}`)) as TriggerId;
+          const trig = this.deps.triggers.list().find((t) => t.id === trigId);
+          if (trig && !trig.enabled) {
+            this.deps.triggers.save({ id: trig.id, enabled: true });
+            restoredFromLeave = true;
+          }
+          pod.pausedByLeave.schedules = pod.pausedByLeave.schedules.filter((id) => id !== spec.itemId);
+          this.writePodState(pod);
+        }
+
         const itemRes = await this.syncNonAppItem(spec, payload.release, payload.words, pod, opts.signal);
-        if (itemRes.updated) updatedCount++;
+        if (itemRes.updated || restoredFromLeave) updatedCount++;
         if (itemRes.conflictCount > 0) conflictCount += itemRes.conflictCount;
         if (itemRes.news) newsBits.push(itemRes.news);
         this.clearErrorsFor(key);
@@ -762,6 +794,10 @@ export class CompanySetupEngine {
       }
     }
 
+    // Any schedules left in pausedByLeave are no longer in the company setup; clear them now that we synced back in.
+    if (pod.pausedByLeave.schedules.length > 0) {
+      pod.pausedByLeave.schedules = [];
+    }
     pod.lastSyncedRelease = payload.release;
     this.writePodState(pod);
 
@@ -1203,6 +1239,28 @@ export class CompanySetupEngine {
     signal?: AbortSignal,
   ): Promise<{ ok: true; release: number; words: string }> {
     const exported = this.exportLocalItemForCompany(input.kind, input.itemId);
+    const pod = this.readPodState();
+    const key = itemKey(input.kind, exported.itemId);
+    const giveFingerprint = sha256Hex(
+      canonicalJson({
+        kind: input.kind,
+        itemId: exported.itemId,
+        label: exported.label,
+        item: exported.data,
+        who: input.who,
+        role: input.role ?? null,
+        must: input.must,
+        locked: [...input.locked].sort(),
+      }),
+    );
+    const prevGive = pod.pendingGiveRequests[key];
+    const requestId =
+      prevGive && prevGive.fingerprint === giveFingerprint ? prevGive.requestId : `give_${ulid()}`;
+    if (!prevGive || prevGive.fingerprint !== giveFingerprint) {
+      pod.pendingGiveRequests[key] = { requestId, fingerprint: giveFingerprint };
+      this.writePodState(pod);
+    }
+
     const res = await this.deps.hubApps.giveSetupItem(
       {
         kind: input.kind,
@@ -1213,16 +1271,17 @@ export class CompanySetupEngine {
         ...(input.role ? { role: input.role } : {}),
         must: input.must,
         locked: input.locked,
+        requestId,
         ...(input.words ? { words: input.words } : {}),
       },
       signal,
     );
 
     // Record locally in setup_items so the admin's own computer adopts it seamlessly without duplication.
-    const pod = this.readPodState();
-    const key = itemKey(input.kind, exported.itemId);
-    if (exported.localId) pod.localIds[key] = exported.localId;
-    this.writePodState(pod);
+    const latestPod = this.readPodState();
+    delete latestPod.pendingGiveRequests[key];
+    if (exported.localId) latestPod.localIds[key] = exported.localId;
+    this.writePodState(latestPod);
 
     if (input.kind !== "app") {
       this.deps.core.setupItems.upsert({
@@ -1417,8 +1476,9 @@ export class CompanySetupEngine {
       }
     }
 
-    // 3. Stop (disable) company schedules/triggers.
+    // 3. Stop (disable) company schedules/triggers and remember exactly which ones leaving turned off.
     const stoppedSchedules: string[] = [];
+    const pausedSet = new Set(pod.pausedByLeave.schedules);
     const triggersById = new Map(this.deps.triggers.list().map((t) => [t.id, t]));
     for (const rec of this.deps.core.setupItems.list({ kind: "schedule" })) {
       const trigId = (pod.localIds[itemKey("schedule", rec.itemId)] ?? sourceId("trigger", `company-setup:schedule:${rec.itemId}`)) as TriggerId;
@@ -1427,11 +1487,14 @@ export class CompanySetupEngine {
         try {
           this.deps.triggers.save({ id: trig.id, enabled: false });
           stoppedSchedules.push(trig.id);
+          pausedSet.add(rec.itemId);
         } catch {
           // best effort
         }
       }
     }
+    pod.pausedByLeave = { schedules: [...pausedSet] };
+    this.writePodState(pod);
 
     const shared = this.readSharedState();
     shared.role = null;

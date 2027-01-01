@@ -12,7 +12,7 @@ import {
   shareAppLocked,
 } from "../apps-git";
 import { effectiveAppRole, isAdmin, isEditor, principalLabel, principalUser, requireUser, type HubEnv } from "../auth";
-import { gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
+import { extractRequestId, gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import { type HubAppRecord, type HubUser } from "../db";
 import { getCurrentSetupDoc } from "../setup-git";
 
@@ -34,6 +34,7 @@ export function matchesIfNoneMatch(req: Request, etag: string): boolean {
 
 const ShareBodySchema = z.object({
   hubAppId: HubAppIdSchema.optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
   name: z.string().trim().min(1).max(120),
   about: z.string().trim().max(500).default(""),
   icon: z.string().trim().max(40).default(""),
@@ -45,6 +46,7 @@ const ShareBodySchema = z.object({
 
 const InstallBodySchema = z.object({
   release: z.number().int().positive().optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
 });
 
 const WithdrawBodySchema = z.object({
@@ -70,6 +72,7 @@ const TransferBodySchema = z.object({
 
 const RollbackAppBodySchema = z.object({
   release: z.number().int().positive(),
+  requestId: z.string().trim().min(1).max(160).optional(),
   words: z.string().trim().max(500).optional(),
 });
 
@@ -289,8 +292,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     }
 
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const result = await shareAppLocked(ctx, {
         hubAppId,
+        requestId,
         name: body.data.name,
         about: body.data.about,
         icon: body.data.icon,
@@ -335,6 +340,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json({ error: "This app is not available to install." }, 403);
     }
     let release = record.release;
+    let bodyRequestId: string | undefined;
     const rawText = await c.req.text();
     if (rawText.trim()) {
       let raw: unknown;
@@ -345,6 +351,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       }
       const parsed = InstallBodySchema.safeParse(raw);
       if (!parsed.success) return c.json({ error: "invalid request body", issues: parsed.error.issues }, 400);
+      bodyRequestId = parsed.data.requestId;
       if (parsed.data.release !== undefined) {
         if (!ctx.store.getHubAppReleaseMeta(record.id, parsed.data.release)) {
           return c.json({ error: `Release ${parsed.data.release} does not exist.` }, 404);
@@ -352,8 +359,17 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         release = parsed.data.release;
       }
     }
+    const requestId = extractRequestId(c.req.raw, bodyRequestId);
+    if (requestId) {
+      const prev = ctx.store.getIdempotencyRecord(`app.install:${record.id}`, user.id, requestId);
+      if (prev) return c.json(JSON.parse(prev.responseJson));
+    }
     const install = ctx.store.upsertHubInstall(record.id, user.id, release);
-    return c.json({ ok: true, install });
+    const payload = { ok: true, install };
+    if (requestId) {
+      ctx.store.putIdempotencyRecord(`app.install:${record.id}`, user.id, requestId, 200, JSON.stringify(payload));
+    }
+    return c.json(payload);
   });
 
   app.delete("/api/apps/:id/install", ctx.auth.requireAuth(), (c) => {
@@ -469,8 +485,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const principal = c.get("principal");
     const authorUser = principalUser(principal);
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const result = await shareAppLocked(ctx, {
         hubAppId: id,
+        requestId,
         name: record.name,
         about: record.about,
         icon: record.icon,

@@ -1,9 +1,49 @@
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { AppNewsBannerDto, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
+import type { AppNewsBannerDto, AppOrigin, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Feedback, useUi } from "../ui";
 import { displayValue, shortClockTime } from "./types";
+
+/** Quiet banner shown when the person went back from a company release R. */
+export function AppHeldBackBanner({
+  origin,
+  offline,
+  onUpdate,
+}: {
+  origin: AppOrigin;
+  offline: boolean;
+  onUpdate: () => void;
+}) {
+  const c = useThemeColors();
+  const heldBackR = origin.heldBackFromRelease;
+  if (heldBackR === undefined) return null;
+  const offeredR = origin.offeredRelease;
+  const text =
+    offeredR && offeredR > heldBackR
+      ? `You went back from version ${heldBackR}. Version ${offeredR} is available.`
+      : `You went back from version ${heldBackR}.`;
+
+  return (
+    <View
+      accessibilityRole="alert"
+      style={{
+        backgroundColor: c.panel,
+        borderColor: c.line,
+        borderWidth: 1,
+        borderRadius: 12,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+      }}
+    >
+      <Text style={{ flex: 1, color: c.text, fontSize: 13, lineHeight: 18 }}>{text}</Text>
+      <Button size="sm" label="Update" disabled={offline} onPress={onUpdate} />
+    </View>
+  );
+}
 
 function summarizeValue(val: unknown): string {
   if (val === undefined) return "Removed";

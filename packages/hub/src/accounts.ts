@@ -162,4 +162,5 @@ export async function sweepAccounts(ctx: HubContext, now = Date.now()): Promise<
     }
   }
   await stopForgottenPods(ctx, failed);
+  ctx.store.pruneIdempotencyRecords(now);
 }

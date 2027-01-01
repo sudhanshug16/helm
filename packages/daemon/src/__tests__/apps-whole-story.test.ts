@@ -891,4 +891,110 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     const reinstallAttempt = await mayaPod.rpcRaw("apps.install", { hubAppId });
     expect(reinstallAttempt.body.ok).toBe(false);
   }, 60_000);
+
+  test("Go back with held-back release never brings back a recalled part, and a recall passes a held-back app", async () => {
+    const hubDir = mkdtempSync(join(tmpdir(), "helm-a10-heldback-hub-"));
+    cleanups.push(() => rmSync(hubDir, { recursive: true, force: true }));
+    const hub = createHubServer({ dataDir: hubDir, log: () => {} });
+    const hubListening = hub.listen(0, "127.0.0.1");
+    const hubUrl = `http://127.0.0.1:${hubListening.port}`;
+    hub.ctx.publicUrl = hubUrl;
+    cleanups.push(() => hub.close());
+
+    const adminUser = await createHubUser(hub, "dana@held.test", { name: "Dana Admin", role: "admin" });
+    const mayaUser = await createHubUser(hub, "maya@held.test", { name: "Maya Ops", role: "person" });
+
+    const adminPod = await startDaemon({
+      config: { podName: "dana-held" },
+      env: { HUB_URL: hubUrl, HUB_KEY: adminUser.key },
+    });
+    cleanups.push(() => adminPod.stop());
+    await adminPod.rpc("hub.configure", { config: { enabled: true, url: hubUrl }, apiKey: adminUser.key });
+
+    const mayaPod = await startDaemon({
+      config: { podName: "maya-held" },
+      env: { HUB_URL: hubUrl, HUB_KEY: mayaUser.key },
+    });
+    cleanups.push(() => mayaPod.stop());
+    await mayaPod.rpc("hub.configure", { config: { enabled: true, url: hubUrl }, apiKey: mayaUser.key });
+
+    // Release 1 -> Maya installs v1
+    const docV1 = buildLaundryOrdersDoc({ title: "HeldBack Orders", addNotesSection: "Release 1 text." });
+    const created = await adminPod.rpc("apps.create", { name: docV1.name, description: docV1.description, doc: docV1 });
+    const adminAppId = created.summary.id as AppId;
+    const sharedV1 = await adminPod.rpc("apps.share", { appId: adminAppId, audience: "everybody", words: "Release 1" });
+    const hubAppId = sharedV1.hubAppId as string;
+
+    const installed = await mayaPod.rpc("apps.install", { hubAppId });
+    const mayaAppId = installed.summary.id as AppId;
+    const v1VersionId = installed.summary.headVersionId as string;
+
+    // Release 2 -> Maya updates to v2, then clicks "Go back" to v1 (now held back from v2!)
+    const adminV1Cur = await adminPod.rpc("apps.get", { appId: adminAppId });
+    const docV2 = buildLaundryOrdersDoc({ id: adminAppId, title: "HeldBack Orders", addNotesSection: "Release 2 text." });
+    await adminPod.rpc("apps.saveDoc", {
+      appId: adminAppId,
+      baseRevision: adminV1Cur.doc.revision,
+      doc: { ...docV2, id: adminAppId, revision: adminV1Cur.doc.revision },
+      words: "Release 2",
+    });
+    await adminPod.rpc("apps.share", { appId: adminAppId, audience: "everybody", words: "Release 2" });
+    await mayaPod.rpc("apps.updateCheck", {});
+
+    const atV2 = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(atV2.summary.origin.release).toBe(2);
+
+    await mayaPod.rpc("apps.goBack", { appId: mayaAppId, versionId: v1VersionId });
+    const heldBack = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(heldBack.summary.origin.release).toBe(1);
+    expect(heldBack.summary.origin.heldBackFromRelease).toBe(2);
+
+    // Release 3 -> updateCheck offers v3 without silently applying it (Maya stays at v1)
+    const adminV2Cur = await adminPod.rpc("apps.get", { appId: adminAppId });
+    const docV3 = buildLaundryOrdersDoc({ id: adminAppId, title: "HeldBack Orders", addNotesSection: "Release 3 text." });
+    await adminPod.rpc("apps.saveDoc", {
+      appId: adminAppId,
+      baseRevision: adminV2Cur.doc.revision,
+      doc: { ...docV3, id: adminAppId, revision: adminV2Cur.doc.revision },
+      words: "Release 3",
+    });
+    await adminPod.rpc("apps.share", { appId: adminAppId, audience: "everybody", words: "Release 3" });
+    await mayaPod.rpc("apps.updateCheck", {});
+
+    const offered = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(offered.summary.origin.release).toBe(1);
+    expect(offered.summary.origin.heldBackFromRelease).toBe(2);
+    expect(offered.summary.origin.offeredRelease).toBe(3);
+
+    // 1. Part-level recall MUST pass the held-back app immediately!
+    const partRecall = await hubCall(hub, "POST", `/api/apps/${encodeURIComponent(hubAppId)}/recall`, {
+      key: adminUser.key,
+      body: { reason: "Recalled header part", partIds: ["cmp_head0001"] },
+    });
+    expect(partRecall.status).toBe(200);
+    await mayaPod.rpc("apps.updateCheck", {});
+
+    const afterPartRecall = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(afterPartRecall.doc.components["cmp_head0001"]).toBeUndefined();
+    // Still held back on release 1 (didn't silently upgrade to release 3/4)
+    expect(afterPartRecall.summary.origin.release).toBe(1);
+
+    // Calling Go back again to v1VersionId (which originally had cmp_head0001) MUST NOT bring it back!
+    await mayaPod.rpc("apps.goBack", { appId: mayaAppId, versionId: v1VersionId });
+    const afterSecondGoBack = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(afterSecondGoBack.doc.components["cmp_head0001"]).toBeUndefined();
+
+    // 2. Whole-app recall MUST ALSO pass the held-back app immediately!
+    const wholeRecall = await hubCall(hub, "POST", `/api/apps/${encodeURIComponent(hubAppId)}/recall`, {
+      key: adminUser.key,
+      body: { reason: "Emergency shutdown" },
+    });
+    expect(wholeRecall.status).toBe(200);
+    await mayaPod.rpc("apps.updateCheck", {});
+
+    const activeApps = await mayaPod.rpc("apps.list", {});
+    expect(activeApps.items.some((a: { id: string }) => a.id === mayaAppId)).toBe(false);
+    const setupAfter = await mayaPod.rpc("company.setup.status", {});
+    expect(setupAfter.news.some((n: { words: string }) => n.words.includes("An admin turned this off: Emergency shutdown"))).toBe(true);
+  }, 60_000);
 });

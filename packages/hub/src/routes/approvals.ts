@@ -7,7 +7,7 @@ import {
   decideApprovalLocked,
 } from "../apps-git";
 import { principalUser, type HubEnv } from "../auth";
-import { intParam, parseJsonBody, type HubContext } from "../context";
+import { extractRequestId, intParam, parseJsonBody, type HubContext } from "../context";
 import { getCurrentSetupDoc } from "../setup-git";
 
 /**
@@ -19,6 +19,7 @@ const DecideBodySchema = z.object({
   approve: z.boolean(),
   word: z.string().trim().max(500).default(""),
   trustAuthor: z.boolean().optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
 });
 
 function extractApprovalConnections(
@@ -127,30 +128,35 @@ export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
     const decidedBy = actor?.email ?? "The server's admin key";
 
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const result = await decideApprovalLocked(ctx, {
         approvalId: c.req.param("id"),
         approve: body.data.approve,
         word: body.data.word,
         trustAuthor: body.data.trustAuthor,
         decidedBy,
+        actorKey: actor?.id ?? "admin_key",
+        requestId,
       });
-      const author = result.approval.authorId ? ctx.store.getUser(result.approval.authorId) : null;
-      ctx.auth.audit(
-        c,
-        result.state === "live"
-          ? `Approved app ${result.approval.name} (r${result.release})`
-          : `Rejected app ${result.approval.name}`,
-        {
-          user: author,
-          detail: [
-            result.hubAppId,
-            body.data.word || "",
-            body.data.approve && body.data.trustAuthor ? "trusted author" : "",
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        },
-      );
+      if (!result.replayed) {
+        const author = result.approval.authorId ? ctx.store.getUser(result.approval.authorId) : null;
+        ctx.auth.audit(
+          c,
+          result.state === "live"
+            ? `Approved app ${result.approval.name} (r${result.release})`
+            : `Rejected app ${result.approval.name}`,
+          {
+            user: author,
+            detail: [
+              result.hubAppId,
+              body.data.word || "",
+              body.data.approve && body.data.trustAuthor ? "trusted author" : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          },
+        );
+      }
       return c.json({
         ok: true,
         state: result.state,

@@ -1012,7 +1012,7 @@ export const DaemonSystemMethods = {
     "Share an app (or a new version of it) with the company on Helm Hub.",
   ),
   "apps.updateCheck": method(
-    z.object({ appId: AppIdSchema.optional() }).default({}),
+    z.object({ appId: AppIdSchema.optional(), force: z.boolean().optional() }).default({}),
     z.object({ checked: z.number().int().nonnegative(), updated: z.array(AppIdSchema), conflicts: z.array(AppIdSchema) }),
     "Check Helm Hub for newer releases of installed company apps and merge them cleanly.",
   ),

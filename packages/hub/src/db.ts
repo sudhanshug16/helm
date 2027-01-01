@@ -803,6 +803,17 @@ CREATE TABLE hub_setup_release_docs (
   number INTEGER PRIMARY KEY REFERENCES hub_setup_releases(number) ON DELETE CASCADE,
   setup_json TEXT NOT NULL
 );
+
+CREATE TABLE hub_idempotency (
+  scope TEXT NOT NULL,
+  actor_key TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (scope, actor_key, request_id)
+);
+CREATE INDEX idx_hub_idempotency_created ON hub_idempotency(created_at);
 `,
   },
 ];
@@ -3692,5 +3703,42 @@ export class HubStore {
       .query("SELECT * FROM hub_setup_releases ORDER BY number DESC LIMIT ? OFFSET ?")
       .all(limit, offset) as Parameters<HubStore["toHubSetupRelease"]>[0][];
     return rows.map((r) => this.toHubSetupRelease(r));
+  }
+
+  getIdempotencyRecord(
+    scope: string,
+    actorKey: string,
+    requestId: string,
+  ): { statusCode: number; responseJson: string } | null {
+    const row = this.raw
+      .query(
+        "SELECT status_code, response_json FROM hub_idempotency WHERE scope = ? AND actor_key = ? AND request_id = ?",
+      )
+      .get(scope, actorKey, requestId) as { status_code: number; response_json: string } | null;
+    if (!row) return null;
+    return { statusCode: row.status_code, responseJson: row.response_json };
+  }
+
+  putIdempotencyRecord(
+    scope: string,
+    actorKey: string,
+    requestId: string,
+    statusCode: number,
+    responseJson: string,
+    at = nowIso(),
+  ): void {
+    this.raw
+      .query(
+        `INSERT OR IGNORE INTO hub_idempotency (scope, actor_key, request_id, status_code, response_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(scope, actorKey, requestId, statusCode, responseJson, at);
+  }
+
+  /** Remove idempotency records older than 30 days (same retention window as done events). */
+  pruneIdempotencyRecords(now = Date.now(), maxAgeMs = DONE_EVENTS_KEPT_MS): number {
+    const cutoff = new Date(now - maxAgeMs).toISOString();
+    const res = this.raw.query("DELETE FROM hub_idempotency WHERE created_at < ?").run(cutoff);
+    return res.changes;
   }
 }

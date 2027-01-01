@@ -1,26 +1,30 @@
 import { useState } from "react";
 import { HelpCircle, History, RotateCcw, Sparkles, X } from "lucide-react";
-import type { AppNewsBannerDto, Conflict } from "@helm/protocol";
+import type { AppNewsBannerDto, AppOrigin, Conflict } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
 import { describeConflictValue, mapConflictChoice } from "./app-helpers";
 
 export interface NewsAndConflictsProps {
   news: AppNewsBannerDto | null;
+  origin?: AppOrigin | null;
   conflicts: readonly Conflict[];
   /** Shown when a recently updated app errors on first open. */
   showPostUpdateRollback?: boolean;
   onSeeNews(): void;
   onGoBackBeforeUpdate(): Promise<void>;
+  onUpdateFromRollback?(): Promise<void>;
   onDismissNews(): Promise<void>;
   onResolveConflict(conflictId: string, choice: "mine" | "theirs" | "both"): Promise<void>;
 }
 
 export function NewsAndConflicts({
   news,
+  origin,
   conflicts,
   showPostUpdateRollback,
   onSeeNews,
   onGoBackBeforeUpdate,
+  onUpdateFromRollback,
   onDismissNews,
   onResolveConflict,
 }: NewsAndConflictsProps) {
@@ -28,7 +32,9 @@ export function NewsAndConflicts({
   const [error, setError] = useState<string>();
 
   const showNews = Boolean(news && !news.dismissedAt);
-  if (!showNews && conflicts.length === 0 && !showPostUpdateRollback) return null;
+  const heldBackR = origin?.heldBackFromRelease;
+  const offeredR = origin?.offeredRelease;
+  if (!showNews && heldBackR === undefined && conflicts.length === 0 && !showPostUpdateRollback) return null;
 
   const run = async (key: string, fn: () => Promise<void>) => {
     setBusyKey(key);
@@ -81,6 +87,32 @@ export function NewsAndConflicts({
               <X size={12} />
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Quiet line when the person went back from a company version */}
+      {heldBackR !== undefined && (
+        <div
+          role="status"
+          data-app-held-back-banner
+          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-line bg-surface px-3.5 py-2 text-xs text-fg"
+        >
+          <History size={13} className="shrink-0 text-fg-3" />
+          <span className="min-w-0 flex-1 leading-relaxed">
+            You went back from version {heldBackR}.
+            {offeredR && offeredR > heldBackR ? ` Version ${offeredR} is available.` : ""}
+          </span>
+          {onUpdateFromRollback && (
+            <button
+              type="button"
+              disabled={busyKey === "update"}
+              onClick={() => void run("update", onUpdateFromRollback)}
+              className="btn h-7 px-2.5 text-xs"
+            >
+              {busyKey === "update" && <Spinner size={11} />}
+              Update
+            </button>
+          )}
         </div>
       )}
 

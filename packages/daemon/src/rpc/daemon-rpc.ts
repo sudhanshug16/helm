@@ -244,23 +244,37 @@ export const DaemonMethods = {
   }),
   "debug.inspectChat": system(DaemonSystemMethods["debug.inspectChat"], (p, d) => inspectChat(d, p.ref)),
   "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
-  "chats.uis": system(DaemonSystemMethods["chats.uis"], (p, d) => {
+  "chats.uis": system(DaemonSystemMethods["chats.uis"], async (p, d) => {
     const raw = p.ids?.length
       ? d.core.chatUis.listByIds(p.ids).filter((ui) => !p.threadId || ui.threadId === p.threadId)
       : p.threadId
         ? d.core.chatUis.listByThread(p.threadId)
         : [];
+    if (p.includePayloads) {
+      await Promise.all(
+        raw.map((ui) => {
+          const blobId = ui.payload.blob?.attachmentId;
+          if (!blobId || d.attachments.get(blobId)) return Promise.resolve();
+          return d.hubSync.pullAttachmentOnDemand(blobId).catch(() => undefined);
+        }),
+      );
+    }
     const items = p.includePayloads ? raw.map((ui) => resolveChatUiPayload(ui, d.attachments)) : raw;
     return { items };
   }),
-  "chats.uiAction": system(DaemonSystemMethods["chats.uiAction"], (p, d) =>
-    executeChatUiAction(p, {
+  "chats.uiAction": system(DaemonSystemMethods["chats.uiAction"], async (p, d) => {
+    const rawUi = d.core.chatUis.get(p.uiId);
+    const blobId = rawUi?.payload.blob?.attachmentId;
+    if (blobId && !d.attachments.get(blobId)) {
+      await d.hubSync.pullAttachmentOnDemand(blobId).catch(() => undefined);
+    }
+    return executeChatUiAction(p, {
       core: d.core,
       attachments: d.attachments,
       tools: d.tools,
       mcpClients: d.mcpClients,
-    }),
-  ),
+    });
+  }),
   "chats.export": system(DaemonSystemMethods["chats.export"], (p, d) => {
     const thread = d.core.getThread(p.threadId);
     if (!thread || thread.kind === "system_internal") throw new HelmError("not_found", `thread not found: ${p.threadId}`);
@@ -333,8 +347,13 @@ export const DaemonMethods = {
   "apps.goBack": system(DaemonSystemMethods["apps.goBack"], (p, d) => d.apps.store.goBack(p.appId, p.versionId, p.words)),
   "apps.bindSlot": system(DaemonSystemMethods["apps.bindSlot"], (p, d) => d.apps.store.bindSlot(p.appId, p.slot, p.connectionId)),
   "apps.dismissNews": system(DaemonSystemMethods["apps.dismissNews"], (p, d) => d.apps.store.dismissNews(p.appId)),
-  "apps.keep": system(DaemonSystemMethods["apps.keep"], (p, d) => {
+  "apps.keep": system(DaemonSystemMethods["apps.keep"], async (p, d) => {
     if (p.chatUiId) {
+      const rawUi = d.core.chatUis.get(p.chatUiId);
+      const blobId = rawUi?.payload.blob?.attachmentId;
+      if (blobId && !d.attachments.get(blobId)) {
+        await d.hubSync.pullAttachmentOnDemand(blobId).catch(() => undefined);
+      }
       const kept = keepChatUiAsApp(
         { core: d.core, apps: d.apps, attachments: d.attachments, mcpClients: d.mcpClients },
         { chatUiId: p.chatUiId, name: p.name, description: p.description },

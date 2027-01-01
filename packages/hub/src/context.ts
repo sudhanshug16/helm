@@ -120,6 +120,13 @@ export async function withRepoLock<T>(ctx: HubContext, key: string, fn: () => Pr
   }
 }
 
+/** Extract an idempotency request id from a JSON body field or `Idempotency-Key` header. */
+export function extractRequestId(req: Request, bodyRequestId?: string): string | undefined {
+  const raw = bodyRequestId?.trim() || req.headers.get("idempotency-key")?.trim() || "";
+  if (!raw || raw.length > 160) return undefined;
+  return raw;
+}
+
 /** Two addresses on the same server. A key saved for one of them may go to the other; no other address gets it. */
 export const sameServer = (a: string, b: string): boolean => URL.canParse(a) && URL.canParse(b) && new URL(a).origin === new URL(b).origin;
 
