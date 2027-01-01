@@ -920,8 +920,8 @@ export class ClaudeCliRunner {
         if (sent.message) {
           turn.steered.add(sent.message.id);
           this.cutReply(turn, sent.message);
+          turn.partTaken = true;
         }
-        turn.partTaken = true;
         sent.settle(true);
         return;
       }
