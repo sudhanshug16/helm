@@ -322,6 +322,8 @@ export class AgentRuntime {
   private readonly agents = new Map<string, string>();
   /** Ids of steering messages left for a queued run, until a run reads them: another one, if that is stopped before it starts. */
   private readonly unread = new Set<string>();
+  /** By run that this pod has: the messages it is to answer, as this pod knows. See `bringBack`. */
+  private readonly answers = new Map<string, readonly MessageId[]>();
   /** By run of a background chat: the answer it reported last. */
   private readonly reported = new Map<string, string>();
   /** Runs to interrupt, for a message that waits, once their work (and any closing remark) is over. Value: active idle-wait token (0 while work runs). */
@@ -382,6 +384,7 @@ export class AgentRuntime {
   start(): void {
     const { core } = this.deps;
     if (this.unsubscribe) return;
+    for (const run of core.listActiveRuns()) this.bringBack(run);
     this.unsubscribe = core.subscribe((e, remote) => this.onCoreEvent(e, remote));
     this.unsubscribeLive = this.deps.hub.subscribe((frame) => this.onLiveEvent(frame.event));
     core.setSteerHandler(({ thread, message, activeRuns }) => this.steer(thread.id, message, activeRuns));
@@ -468,6 +471,7 @@ export class AgentRuntime {
     const { core } = this.deps;
     if (e.type === "run.started" || e.type === "run.updated" || e.type === "run.finished") {
       const run = e.run;
+      this.bringBack(run);
       if (run.podId !== core.podId) {
         if (this.activeRunIds.includes(run.id)) this.drop(run.id);
         return;
@@ -724,6 +728,7 @@ export class AgentRuntime {
     if (!this.sameAgent(running.id)) return this.interruptForSteer(message, running.id);
     const state = this.states.get(running.id);
     if (state) {
+      this.hasMessage(running.id, message, true);
       state.steer.push(message);
       if (message.authorType === "owner" || message.authorType === "team_member") {
         state.requester = { type: message.authorType, id: message.authorId, name: message.authorName || message.authorId };
@@ -739,13 +744,21 @@ export class AgentRuntime {
       text: steeringLine(message, this.deps.resolveAttachment),
       attachments: message.attachments,
       storeBefore: (part) => void this.storePart(running, part, message.id),
-      waits: () => { left ??= this.queueFor(message, running.agentId); },
+      // It may turn out later that the turn does not take it up yet.
+      waits: () => {
+        this.hasMessage(running.id, message, false);
+        left ??= this.queueFor(message, running.agentId);
+      },
     });
     if (native) {
+      if (!left) this.hasMessage(running.id, message, true);
       void native.catch(() => false).then((taken) => {
         if (left) {
-          if (taken) this.takenUp(left.id, message);
-        } else if (!taken && this.unsubscribe && !this.nextHasRead(message, running.id)) this.interruptForSteer(message, running.id);
+          if (taken && this.unsubscribe) this.takenUp(left.id, running.id, message);
+        } else if (!taken && this.unsubscribe) {
+          this.hasMessage(running.id, message, false);
+          if (!this.nextHasRead(message, running.id)) this.interruptForSteer(message, running.id);
+        }
       });
       return left ? { runId: left.id, waitsFor: this.workOf(running.id, (call) => !call.background) } : { runId: running.id };
     }
@@ -785,7 +798,8 @@ export class AgentRuntime {
   private queueFor(message: ThreadMessage, agent: string | undefined): AgentRun | undefined {
     const { core } = this.deps;
     const { threadId } = message;
-    const queued = this.deps.continuity().inChat(threadId).find((r) => r.status === "queued");
+    // Another pod may have begun with its own already.
+    const queued = this.deps.continuity().inChat(threadId).find((r) => r.status === "queued" && r.podId === core.podId);
     if (queued) {
       this.leaveFor(queued, message);
       return queued;
@@ -798,14 +812,43 @@ export class AgentRuntime {
   }
 
   /** The running turn took `message` up after all, so the queued run has nothing left to do for it. */
-  private takenUp(queuedId: string, message: ThreadMessage): void {
+  private takenUp(queuedId: string, runningId: string, message: ThreadMessage): void {
     const { core } = this.deps;
     this.unread.delete(message.id);
     const queued = core.runs.get(queuedId);
-    if (queued?.status !== "queued") return;
-    const waiting = (queued.waiting ?? []).filter((id) => id !== message.id);
-    if (waiting.length) core.setRunWaiting(queued.id, waiting);
+    if (queued?.status !== "queued" || queued.podId !== core.podId) return;
+    this.hasMessage(runningId, message, true);
+    if (queued.waiting?.some((id) => id !== message.id)) this.hasMessage(queued.id, message, false);
     else core.updateRunStatus(queued.id, "cancelled", { summary: RUN_TAKEN_UP_SUMMARY });
+  }
+
+  /** Say that a run of this pod answers `message`, or not. */
+  private hasMessage(runId: string, { id }: Pick<ThreadMessage, "id">, has: boolean): void {
+    const { core } = this.deps;
+    const run = core.runs.get(runId);
+    if (run?.podId !== core.podId) return;
+    const { waiting = [] } = run;
+    if (waiting.includes(id) !== has) core.setRunWaiting(runId, has ? [...waiting, id] : waiting.filter((other) => other !== id));
+  }
+
+  /**
+   * Bring back messages that came into a run and that nobody will answer with it:
+   * - Another pod went on with the run, and did not know of them when it began.
+   * - The run was stopped from elsewhere before they were written, which this pod heard only later.
+   */
+  private bringBack(run: AgentRun): void {
+    const { core } = this.deps;
+    const here = run.podId === core.podId;
+    const ended = isTerminalRunStatus(run.status);
+    const known = this.answers.get(run.id);
+    if (here && !ended) return void this.answers.set(run.id, run.waiting ?? []);
+    // One that waits there reads what comes until it begins.
+    if (!known || (!here && run.status === "queued")) return;
+    this.answers.delete(run.id);
+    const stopped = run.status === "cancelled" && run.summary !== RUN_INTERRUPTED_SUMMARY && run.summary !== RUN_TAKEN_UP_SUMMARY;
+    const messages = (here ? known : known.filter((id) => !run.waiting?.includes(id))).flatMap((id) => core.threads.getMessage(id) ?? [])
+      .filter((m) => (stopped ? m.createdAt > (run.finishedAt ?? "") : !here));
+    for (const message of messages) this.defer(async () => void this.queueFor(message, run.agentId));
   }
 
   /** The run `endedId` is over, and the one after it started with the chat as it is, `message` included. */
@@ -1237,12 +1280,13 @@ export class AgentRuntime {
         if (!saved) throw new Error("run role no longer exists");
         const modelConfig = await modelForTurn(saved.modelConfig, this.deps.llm);
         if (!(await this.mine(run)) || !ready()) return;
-        const latest = this.turnHistory(run).history;
+        const { history: latest, open } = this.turnHistory(run);
+        // The pod that had it before may know of more messages than this one: it must see which ones are answered here.
+        if (run.epoch > 1) core.setRunWaiting(run.id, [...new Set([...run.waiting ?? [], ...open])]);
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
         if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
         this.agents.set(run.id, this.agentKey(saved));
-        const waiting = this.deps.continuity().waitingBefore(run);
-        const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest), waiting && waitsNote(core, waiting)].filter(Boolean).join("\n\n") || undefined;
+        const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest), ...this.deps.continuity().leftElsewhere(run).map((r) => waitsNote(core, r))].filter(Boolean).join("\n\n") || undefined;
         for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {
@@ -1294,8 +1338,7 @@ export class AgentRuntime {
     if (!(await this.mine(run)) || !ready()) return "gone";
     if (this.deps.continuity().waitsForNewer(run)) return "wait";
     const before = this.deps.continuity().runBefore(run);
-    // One of this pod that is not queued any more had the lock, and is through.
-    if (!before || (before.podId === core.podId && before.status !== "queued")) return "here";
+    if (!before) return "here";
     if (before.podId === core.podId || core.getThread(run.threadId)?.pinnedPodId) return "wait";
     core.moveRun(run.id, { podId: before.podId, epoch: run.epoch + 1 });
     return "gone";
@@ -1358,28 +1401,46 @@ export class AgentRuntime {
   }
 
   /**
-   * The transcript for one turn, and the message that queued it. Each queued run answers the messages that were left for
-   * it, so those of runs still waiting are left out: taking them here would leave those runs with nothing to do, and a
-   * later word would be read before the one it corrects.
+   * The transcript for one turn, the message that queued it, and all it is to answer (`open`). Each run answers the
+   * messages that were left for it, so those of the others are left out (`leftByOthers`): taking them here would leave
+   * those runs with nothing to do, and a later word would be read before the one it corrects.
    * Replies written while this run waited answered none of its messages, so they go before those. What this run wrote
    * before it moved here is its own answer, and stays after them.
    */
-  private turnHistory(run: AgentRun): { history: PromptMessage[]; wake?: PromptMessage } {
+  private turnHistory(run: AgentRun): { history: PromptMessage[]; wake?: PromptMessage; open: MessageId[] } {
     const { core } = this.deps;
     const history = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
-    const isReply = (m: PromptMessage) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId;
     // None: a run queued without a message (a retry) only continues the chat.
-    const leftFor = (r: AgentRun) => history.filter((m) => r.waiting?.includes(m.id) && !isReply(m));
-    const own = new Set(leftFor(run));
+    const own = new Set(history.filter((m) => run.waiting?.includes(m.id) && !this.isReply(m)));
     const [wake] = own;
-    const waiting = this.deps.continuity().going(core.listActiveRuns().filter((r) => r.threadId === run.threadId)).filter((r) => r.id !== run.id && r.status === "queued");
-    const held = new Set(waiting.flatMap(leftFor));
-    const turn = history.filter((m) => own.has(m) || !held.has(m));
-    if (!wake) return { history: turn };
-    const at = turn.indexOf(wake);
-    const lastReply = turn.findLastIndex((m) => isReply(m) && m.runId !== run.id);
+    const active = core.listActiveRuns().filter((r) => r.threadId === run.threadId);
+    const others = (runs: readonly AgentRun[]) => runs.filter((r) => r.id !== run.id);
+    const left = this.leftByOthers(history, run.waiting, others(this.deps.continuity().going(active)));
+    const turn = history.filter((m) => !left.has(m.id));
+    const lastReply = turn.findLastIndex((m) => this.isReply(m) && m.runId !== run.id);
+    const at = wake ? turn.indexOf(wake) : turn.length;
     const unanswered = (m: PromptMessage, i: number) => own.has(m) || i > lastReply || m.runId === run.id || (i > at && this.unread.has(m.id));
-    return { history: [...turn.filter((m, i) => !unanswered(m, i)), ...turn.filter(unanswered)], wake };
+    const theirs = new Set(others(active).flatMap((r) => r.waiting ?? []));
+    const open = turn.filter((m, i) => own.has(m) || (!this.isReply(m) && !theirs.has(m.id) && unanswered(m, i))).map((m) => m.id);
+    if (!wake) return { history: turn, open };
+    return { history: [...turn.filter((m, i) => !unanswered(m, i)), ...turn.filter(unanswered)], wake, open };
+  }
+
+  /** Written in this chat by one of its runs, as opposed to an agent that writes from another chat. */
+  private isReply(m: PromptMessage): boolean {
+    return m.authorType === "agent" && !!m.runId && this.deps.core.runs.get(m.runId)?.threadId === m.threadId;
+  }
+
+  /**
+   * The messages that a run with the messages `own` leaves for `others`: those of runs that wait, or that another pod
+   * works on. And what stands below the first of them and is nobody's, such as one whose run was stopped: the run that
+   * answers that first one reads it, in order.
+   */
+  private leftByOthers(history: readonly PromptMessage[], own: readonly string[] = [], others: readonly AgentRun[]): Set<string> {
+    const theirs = new Set<string>(others.flatMap((r) => (r.status === "queued" || r.podId !== this.deps.core.podId ? r.waiting ?? [] : [])));
+    for (const id of own) theirs.delete(id);
+    const first = history.findIndex((m) => theirs.has(m.id) && !this.isReply(m));
+    return new Set(first < 0 ? [] : history.slice(first).filter((m) => !own.includes(m.id) && !this.isReply(m)).map((m) => m.id));
   }
 
   private hopFor(run: AgentRun, wake: PromptMessage | undefined, history: PromptMessage[]): number {
@@ -1712,17 +1773,18 @@ export class AgentRuntime {
   }
 
   /**
-   * The first of the newest messages that `run` leaves for a queued run. Its reply does not answer them, so it stands
+   * The first of the newest messages that `run` leaves for other runs. Its reply does not answer them, so it stands
    * before them, not below as if it did. A message it took in itself since then is answered: the reply follows that,
    * except for the part written before that message, `next`, came in.
    */
   private firstLeftFor(run: AgentRun, next?: MessageId): MessageId | undefined {
     const { core } = this.deps;
-    const queued = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && r.status === "queued");
-    if (!queued.length) return next;
-    const left = new Set<string | undefined>([...queued.flatMap((r) => r.waiting ?? []), ...this.unread, next]);
-    for (const id of run.waiting ?? []) left.delete(id);
+    const others = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && (r.status === "queued" || r.podId !== core.podId));
+    if (!others.length) return next;
+    const own = core.runs.get(run.id)?.waiting?.filter((id) => id !== next) ?? [];
     const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const left = new Set<string | undefined>([...this.leftByOthers(messages, own, others), ...this.unread, next]);
+    for (const id of own) left.delete(id);
     const read = messages.findLastIndex((m) => !left.has(m.id));
     return messages[read + 1]?.id;
   }

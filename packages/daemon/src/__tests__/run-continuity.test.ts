@@ -327,6 +327,8 @@ describe("a turn goes on on another computer", () => {
     const next = await cloud.rpc("threads.send", { threadId, content: "Anybody?" });
     await until(() => runOn(cloud, next.runId)?.status === "completed");
     expect(runOn(cloud, next.runId)).toMatchObject({ podId: podId(cloud), summary: "from the cloud" });
+    // It knows that the first message is answered on the laptop.
+    expect(cloud.llm.requests.at(-1)!.system).toContain(`was at work on the computer "laptop" and goes on there by itself once that is online. It answers [${transcript(cloud, threadId)[0]!.id}].`);
     openLid(laptop);
     await laptop.rpc("power.woke");
     tool.finish();
@@ -610,6 +612,73 @@ describe("a turn goes on on another computer", () => {
     expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 3 });
   }, 20_000);
 
+  /** The runs that are to answer a message, as `t` knows them. */
+  const answering = (t: TestDaemon, messageId: string) => t.daemon.core.listRuns({ limit: 200 }).items.filter((run) => run.waiting?.some((id) => id === messageId));
+
+  test.each(["a model API", "an agent"])("a message that came into a turn of %s before the lid closed is answered, also when the computer that goes on has not seen it", async (kind) => {
+    const letters: string[] = [];
+    const file = join(work, kind.replaceAll(" ", "-"));
+    const model = kind === "an agent" ? { ...ACP, acpArgs: [...ACP.acpArgs!, "--steer=ext"] } as ModelConfig : API;
+    const [laptop, cloud] = await pair({ model, script: toolThenText }, { script: [{ text: "Sent." }] });
+    slowTool(laptop, letters);
+    const { threadId, runId } = await say(laptop, kind === "an agent" ? `WORK:${file}` : "Write to Ada");
+    await until(atTool(cloud, runId));
+    closeLid(laptop);
+    const { message, ...sent } = await laptop.rpc("threads.send", { threadId, content: "WITH A STAMP" });
+    expect(sent).toMatchObject({ steered: true, runId });
+    await until(() => runOn(cloud, runId)?.status === "completed", 10_000);
+    expect([transcript(cloud, threadId).some((m) => m.id === message.id), runOn(cloud, runId)!.waiting]).toEqual([false, [transcript(cloud, threadId)[0]!.id]]);
+    openLid(laptop);
+    await until(() => runOn(laptop, runId)?.status === "completed");
+    writeFileSync(file, "");
+    await until(() => answering(cloud, message.id).some((run) => run.status === "completed"), 10_000);
+    expect(answering(cloud, message.id)).toHaveLength(1);
+    expect(transcript(cloud, threadId).at(-1)).toMatchObject({ authorType: "agent", runId: answering(cloud, message.id)[0]!.id });
+  }, 30_000);
+
+  test("a Stop from elsewhere does not take a message that was written after it", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText, timing: { silentMs: 4_000 } });
+    const tool = slowTool(laptop, letters);
+    const { threadId, runId } = await say(laptop, "Write to Ada");
+    await until(atTool(cloud, runId));
+    closeLid(laptop);
+    const before = await laptop.rpc("threads.send", { threadId, content: "WITH A STAMP" });
+    await Bun.sleep(5);
+    await cloud.rpc("runs.cancel", { runId });
+    await Bun.sleep(5);
+    const after = await laptop.rpc("threads.send", { threadId, content: "TO BOB INSTEAD" });
+    expect([before, after]).toMatchObject([{ steered: true, runId }, { steered: true, runId }]);
+    cutOff.clear();
+    await until(() => runOn(laptop, runId)!.status === "cancelled");
+    tool.finish();
+    await until(() => answering(cloud, after.message.id).some((run) => run.status === "completed"), 10_000);
+    expect(runOn(laptop, runId)!.status).toBe("cancelled");
+    expect([before, after].map(({ message }) => answering(cloud, message.id).filter((run) => run.id !== runId).length)).toEqual([0, 1]);
+  }, 30_000);
+
+  test("two computers that got messages for one chat and did not know of each other answer one after the other, each its own", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText }, { script: (req) => ({ text: JSON.stringify(req.messages).includes("laptop's own ending") ? "And this." : "Both." }) });
+    const tool = slowTool(laptop, letters);
+    const { id: threadId } = laptop.daemon.core.createThread({ title: "Chat" });
+    await until(() => inSync(laptop, cloud));
+    closeLid(cloud);
+    await until(() => (cloud.daemon.continuity as unknown as { link: { permits: boolean } }).link.permits === false);
+    const first = await cloud.rpc("threads.send", { threadId, content: "FROM THE CLOUD" });
+    await Bun.sleep(5);
+    const second = await laptop.rpc("threads.send", { threadId, content: "Write to Ada" });
+    await until(() => letters.length === 1);
+    openLid(cloud);
+    await until(() => inSync(laptop, cloud) && runOn(laptop, first.runId));
+    await Bun.sleep(1_000);
+    // The one that is at work goes on, and the older one waits for it.
+    expect([runOn(cloud, first.runId)!.status, runOn(cloud, second.runId)!.status, cloud.llm.callCount]).toEqual(["queued", "running", 0]);
+    tool.finish();
+    await until(() => runOn(cloud, first.runId)?.status === "completed");
+    expect(runOn(cloud, first.runId)).toMatchObject({ summary: "And this." });
+  }, 20_000);
+
   test("another computer sees the turn live, also when it comes in the middle", async () => {
     const letters: string[] = [];
     const script: MockScript = async (req, i) => {
@@ -883,6 +952,19 @@ describe("a helmd that is started again", () => {
     await until(() => runOn(again, next.runId)?.status === "completed");
     expect(runOn(again, runId)).toMatchObject({ status: "completed", epoch: 2 });
     inOrder(asked(log) as [string, string]);
+  }, 20_000);
+
+  test("a new message waits for the turn that is about to go on", async () => {
+    const t = await pod("laptop", { script: [{ text: "Now this." }] });
+    const { core } = t.daemon;
+    const chat = core.createThread({ title: "Chat" });
+    // As its row is until the Hub has said that it may go on here.
+    const turn = core.startRun({ agentId: core.getDefaultRoleId()!, threadId: chat.id, status: "running" });
+    const { runId } = await t.rpc("threads.send", { threadId: chat.id, content: "And then?", delivery: "followup" });
+    await Bun.sleep(800);
+    expect(runOn(t, runId)!.status).toBe("queued");
+    core.updateRunStatus(turn.id, "completed");
+    await until(() => runOn(t, runId)?.status === "completed");
   }, 20_000);
 
   test("does not do a turn again of which it cannot tell what it did, as after the update from a Helm that kept nothing", async () => {

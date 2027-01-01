@@ -36,6 +36,8 @@ export class HubLink {
   private answeredAt = 0;
   private yieldedAt = 0;
   private answer?: RunBeatResponse & { at: number };
+  /** This Hub has told what the turns of the other pods did. */
+  private told = false;
   /** What the Hub has of this pod's runs, by `holdKey`. Unknown: it may have been restarted. */
   private got?: Record<string, number>;
   private busy = false;
@@ -111,7 +113,7 @@ export class HubLink {
   }
 
   private enter(hub: RunHub | undefined): void {
-    Object.assign(this, { hub, okAt: Number.NEGATIVE_INFINITY, answer: undefined, got: undefined, failures: 0, retryAt: 0 });
+    Object.assign(this, { hub, okAt: Number.NEGATIVE_INFINITY, answer: undefined, told: false, got: undefined, failures: 0, retryAt: 0 });
     const bound = this.deps.memory.boundHub();
     this.bound = !!hub && bound === hub.id;
     if (hub && bound && !this.bound) this.deps.memory.bindHub(undefined);
@@ -221,6 +223,7 @@ export class HubLink {
       if (!rest.leaving) this.okAt = at;
       this.got = answer.got;
       this.answer = { ...answer, at: this.now };
+      this.told ||= !!checkpoints;
       if (answer.others && !this.bound) {
         this.bind(true);
         // Said at once: until then nobody can go on with what runs here.
@@ -297,6 +300,11 @@ export class HubLink {
   /** The Hub may give away that pod's runs, as far as this pod can tell. */
   gone(podId: string): boolean {
     return this.answers && (this.away(podId) || (!this.word(podId) && this.answer!.listeningMs + this.age >= this.deps.silentMs));
+  }
+
+  /** This pod cannot say yet whether anybody goes on with that pod's runs: the Hub has not told, or just started and has not heard that pod. */
+  unsure(podId: string): boolean {
+    return !!this.hub && !this.failures && (!this.told || (!this.word(podId) && this.answer!.listeningMs + this.age < this.deps.silentMs));
   }
 
   /** The other pods that the Hub heard a moment ago. */

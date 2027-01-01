@@ -203,7 +203,7 @@ export const AgentRun = z.object({
   finishedAt: Timestamp.optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
-  /** While it is queued: the messages left for it, the one it was queued for first. */
+  /** The messages it is to answer, the one it was queued for first: those left for it, and those that came into it since it began. */
   waiting: z.array(MessageId).optional(),
 });
 export type AgentRun = z.infer<typeof AgentRun>;

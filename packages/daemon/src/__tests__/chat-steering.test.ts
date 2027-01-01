@@ -627,6 +627,23 @@ describe("claude CLI: the message goes into the running turn", () => {
   });
 });
 
+test("a waiting message whose turn is stopped is read after the ones before it", async () => {
+  useClaude();
+  const chat = newChat("claude four wait");
+  const r1 = (await send(chat.id, "HANG please")).runId!;
+  await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+  const sent = [];
+  for (const text of ["ONE", "TWO", "THREE", "FOUR"]) sent.push(await send(chat.id, text, { delivery: "followup" }));
+  await t.rpc("runs.cancel", { runId: sent[3]!.runId });
+  const before = claudeCalls().length;
+  await t.rpc("runs.cancel", { runId: r1 });
+  await waitRun(sent[2]!.runId!);
+  const words = (text: string) => ["ONE", "TWO", "THREE", "FOUR"].filter((word) => text.includes(`: ${word}`));
+  expect(claudeCalls().slice(before).map((call) => words(call.stdin))).toEqual([["ONE"], ["TWO"], ["THREE", "FOUR"]]);
+  expect(transcript(chat.id).slice(-7).map((m) => (m.authorType === "agent" ? m.runId : m.content)) as unknown[])
+    .toEqual(["ONE", sent[0]!.runId, "TWO", sent[1]!.runId, "THREE", "FOUR", sent[2]!.runId]);
+});
+
 describe("generic ACP: interrupt + immediate continuation", () => {
   beforeAll(useAcp);
 

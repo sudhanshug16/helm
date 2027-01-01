@@ -429,6 +429,34 @@ describe("who goes on, and who does not", () => {
     expect([taken, works(w, runId), at(B, runId)]).toEqual([false, "C", at(C, runId)]);
   });
 
+  test("a new message goes to the computer that is at work on the chat, also while the Hub cannot say yet that it is there", async () => {
+    for (const started of ["the Hub", "helmd"] as const) {
+      const { w, A, B } = stage({ linked: pair, work: ENDLESS });
+      await w.play(MINUTE);
+      if (started === "the Hub") {
+        w.cut(A.id, "hub");
+        w.hub.restart();
+      }
+      const runId = A.say();
+      await w.play(4 * SECOND);
+      expect(at(B, runId)).toBe("A1 running");
+      if (started === "helmd") await B.restart();
+      expect(at(B, B.say(runId))).toBe("A1 queued");
+    }
+  });
+
+  test("a new message does not run beside a turn that went on elsewhere, when only the Hub has said so yet", async () => {
+    const { w, A, B, C } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    firstInLine(B);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    w.delay = (from, _to, what) => (from === C.id && what === "ops" ? 8 * SECOND : 0);
+    await w.play(20 * SECOND, () => inside(C).theirs.get(runId)?.podId === B.id);
+    expect([at(C, runId), at(C, C.say(runId))]).toEqual(["A1 running", "A1 queued"]);
+  });
+
   test("computers that slept and wake together take nothing from the one that worked all the time", async () => {
     for (const place of places) for (let ms = 46; ms < 56; ms++) {
       const { w, A, B, C } = stage(place);

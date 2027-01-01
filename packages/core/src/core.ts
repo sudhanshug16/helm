@@ -993,7 +993,7 @@ export class HelmCore {
     });
   }
 
-  /** Which messages a queued run is to answer. */
+  /** Which messages a run is to answer. */
   setRunWaiting(runId: string, messageIds: readonly string[]): AgentRun {
     const run = this.runs.setWaiting(runId, messageIds);
     this.emit({ type: "run.updated", run });
