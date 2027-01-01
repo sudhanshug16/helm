@@ -23,7 +23,7 @@ import {
   type StudioOp,
   canonicalAppDoc,
   createBlankApp,
-} from "@helm/protocol";
+} from "../packages/protocol/src/index";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
@@ -598,6 +598,7 @@ async function main() {
       routeDoc.components["cmp_rth01" as ComponentId] = {
         type: "widget",
         kind: "markdown",
+        label: "Route dispatch",
         text: "Assign morning stops before 8:00 AM.",
       };
       routeDoc.pages[routeDoc.homePageId]!.components = ["cmp_rth01" as ComponentId];
@@ -612,60 +613,56 @@ async function main() {
         words: "Optional route planning board for dispatchers.",
       });
 
-      // Publish Company Setup (Orders Desk + Laundry connection + refund-rules skill + first steps)
-      const putSetup = await hubCall(hub, "PUT", "/api/admin/setup", {
+      // Publish Company Setup (Orders Desk + Laundry connection + refund-rules skill + first step)
+      const putSetup = await hubCall(hub, "PUT", "/api/setup", {
         key: adminUser.key,
         body: {
-          message: "BrightFold Laundry company setup",
-          setup: {
-            version: 1,
-            items: [
-              {
-                id: "orders_desk",
-                kind: "app",
-                title: "Orders Desk",
-                audience: "everybody",
-                must: true,
-                locked: [],
-                data: { hubAppId: ordersHubId, mode: "everybody" },
-              },
-              {
-                id: "laundry",
-                kind: "connection",
-                title: "BrightFold Laundry",
-                audience: "everybody",
-                must: true,
-                locked: [],
-                data: { transport: "http", url: laundryUrl, template: "laundry" },
-              },
-              {
-                id: "refund_rules",
-                kind: "skill",
+          words: "BrightFold Laundry company setup",
+          items: [
+            {
+              id: ordersHubId,
+              kind: "app",
+              label: "Orders Desk",
+              who: "everybody",
+              must: true,
+              locked: [],
+              data: { hubAppId: ordersHubId, audience: "everybody" },
+            },
+            {
+              id: "laundry",
+              kind: "connection",
+              label: "BrightFold Laundry",
+              who: "everybody",
+              must: true,
+              locked: [],
+              data: { name: "BrightFold Laundry", transport: "http", url: laundryUrl, template: "laundry" },
+            },
+            {
+              id: "refund-rules",
+              kind: "skill",
+              label: "Refund Rules",
+              who: "everybody",
+              must: false,
+              locked: [],
+              data: {
                 title: "Refund Rules",
-                audience: "everybody",
-                must: false,
-                locked: [],
-                data: { body: "Always confirm order total before issuing a refund." },
+                description: "Always confirm order total before issuing a refund.",
+                body: "Always confirm order total before issuing a refund.",
               },
-              {
-                id: "first_steps",
-                kind: "first_steps",
-                title: "First steps",
-                audience: "everybody",
-                must: false,
-                locked: [],
-                data: {
-                  steps: [
-                    { id: "open_orders", title: "Open Orders Desk", kind: "open_app", appId: ordersHubId },
-                    { id: "check_rush", title: "Review today's rush bags", kind: "note" },
-                  ],
-                },
-              },
-            ],
-          },
+            },
+            {
+              id: "open-orders",
+              kind: "first_step",
+              label: "Open Orders Desk",
+              who: "everybody",
+              must: false,
+              locked: [],
+              data: { title: "Open Orders Desk", kind: "app", refId: ordersHubId },
+            },
+          ],
         },
       });
-      assert(putSetup.status === 200, `PUT /api/admin/setup failed (${putSetup.status})`);
+      assert(putSetup.status === 200, `PUT /api/setup failed (${putSetup.status}): ${JSON.stringify(putSetup.json)}`);
 
       // Sync Maya, Sam, Eli
       for (const pod of [mayaPod, samPod, eliPod]) {
@@ -818,7 +815,7 @@ async function main() {
         };
       });
 
-      await mayaPod.rpc("chats.send", { threadId: rushThreadId, content: "Show me today's rush orders by zone." });
+      await mayaPod.rpc("threads.send", { threadId: rushThreadId, content: "Show me today's rush orders by zone." });
       await waitForRunDone(mayaPod, rushThreadId);
 
       const uis = mayaPod.daemon.core.chatUis.listForThread(rushThreadId as never);
