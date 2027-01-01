@@ -9,6 +9,7 @@ import { ClipsView } from "../views/ClipsView";
 import { DictationSettings } from "../views/DictationSettings";
 import { GeneralSettings } from "../views/SettingsGeneral";
 import { SettingsLayout } from "../views/SettingsView";
+import { SystemUpdates } from "../views/SystemUpdates";
 import { installDom, type TestDom } from "./helpers/dom";
 
 let dom: TestDom, asked: [string, any][], answers: Record<string, unknown>, rpc: [string, any][];
@@ -214,4 +215,56 @@ test("the browser's own settings: one entry, only with the Helm app there, and n
   await click(entry(container)); await settle();
   expect(asked.filter(([method]) => method !== "app.status")).toEqual([["browserSettings.open", {}]]); expect(selected).toEqual([]);
   await act(async () => { useHelmApp.setState({ state: "offline" }); }); expect(entry(container)).toBeNull();
+});
+
+test("Settings › Updates refreshes quietly when stale, never pins the remembered version on Update, and names the returned version", async () => {
+  const before = useHelmStore.getState();
+  const makeStatus = (version: string, checkedAt: string) => ({
+    repo: "sudhanshug16/helm", autoUpdate: false, latestVersion: version, releaseTag: `v${version}`,
+    releaseUrl: `https://github.com/sudhanshug16/helm/releases/tag/v${version}`, checkedAt,
+    desktopPlatforms: ["darwin-arm64"],
+    pods: [{ podId: "pod_1", podName: "Mac", baseUrl: "http://127.0.0.1:4242", daemonVersion: "0.2.23", desktopInstalled: true, desktopVersion: "0.2.23", latestVersion: version, updateAvailable: true, phase: "available", availableComponents: ["daemon", "desktop"] }],
+    clients: [{ clientId: "c1", clientKind: "desktop", version: "0.2.23", platform: "darwin-arm64", canSelfUpdate: true, connectedPodId: "pod_1", connectedAt: checkedAt }],
+  });
+  try {
+    const staleAt = new Date(Date.now() - 10 * 60_000).toISOString();
+    const freshAt = new Date().toISOString();
+    useHelmStore.setState({
+      streamOnline: true,
+      updateClient: { clientId: "c1", clientKind: "desktop", version: "0.2.23", platform: "darwin-arm64", canSelfUpdate: true } as never,
+      updateStatus: makeStatus("0.2.24", staleAt) as never,
+      clientUpdating: undefined,
+      notices: [],
+      callSystem: (async (method: string, params: any) => {
+        rpc.push([method, params]);
+        if (method === "system.update_check") return makeStatus("0.2.25", freshAt);
+        if (method === "system.update_apply") return { started: true, targetVersion: "0.2.26", targets: [], clientCommandsSent: 1 };
+        return {};
+      }) as never,
+    });
+    const staleView = await dom.mount(<SystemUpdates />);
+    await settle();
+    expect(rpc).toContainEqual(["system.update_check", {}]);
+    expect(staleView.container.textContent).toContain("v0.2.25");
+    rpc.length = 0;
+    await click(button(staleView.container, "Update this client"));
+    expect(rpc).toEqual([["system.update_apply", { scope: "client" }]]);
+    expect(useHelmStore.getState().notices.at(-1)?.text).toBe("Update to v0.2.26 started.");
+    await act(async () => { useHelmStore.setState({ clientUpdating: "0.2.26" }); });
+    expect(staleView.container.textContent).toContain("Updating to 0.2.26…");
+    await staleView.unmount();
+
+    // Opening Settings › Updates when the last check is fresh (< 5 min) does not re-check.
+    rpc.length = 0;
+    useHelmStore.setState({ updateStatus: makeStatus("0.2.25", freshAt) as never, clientUpdating: undefined });
+    const freshView = await dom.mount(<SystemUpdates />);
+    await settle();
+    expect(rpc).toEqual([]);
+    await freshView.unmount();
+  } finally {
+    useHelmStore.setState({
+      streamOnline: before.streamOnline, updateClient: before.updateClient, updateStatus: before.updateStatus,
+      clientUpdating: before.clientUpdating, notices: before.notices,
+    });
+  }
 });

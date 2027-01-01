@@ -13,7 +13,7 @@ import type { SearchTarget } from "../src/lib/search-list";
 import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
-import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
+import { isNewerVersion, parseChatDebugUri, parseHubJoinLink, type UpdateApplyResult } from "@helm/protocol";
 import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, session, shell, webContents } from "electron";
 import { execFile } from "node:child_process";
 import { homedir, release } from "node:os";
@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { EVENTS, IPC } from "./channels";
 import { AppLinkClient, type AppCallHandlers } from "./app-link";
 import { ArdiaSetup, ardiaRuns, findArdiaApp, hasArdia, openArdiaCommand, runOpenCommand } from "./ardia-setup";
-import { ArdiaTray, CHECK_FAILED, updateNotice } from "./ardia-tray";
+import { ArdiaTray, CHECK_FAILED, UPDATE_STALE_MS, updateNotice } from "./ardia-tray";
 import { ClipPanel } from "./clip-panel";
 import { ClipsManager } from "./clips";
 import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
@@ -417,6 +417,7 @@ const notices = new Notices({
 const notice = (text: string, at?: HelmPlace) => notices.show(text, at);
 
 let checkingForUpdate = false;
+let quietUpdateCheck = false;
 /** The menu closes on the click, so the answer comes as a notice. */
 async function checkForUpdate(): Promise<void> {
   if (checkingForUpdate) return;
@@ -428,6 +429,39 @@ async function checkForUpdate(): Promise<void> {
   } catch (error) {
     diag.warn("app", "update check failed", { error: error instanceof Error ? error.message : String(error) });
     notice(CHECK_FAILED, { place: "settings", tab: "updates" });
+  } finally {
+    checkingForUpdate = false;
+    tray?.refresh();
+  }
+}
+
+/** Quiet background check on menu open (or timer on Linux) when the last check is stale. */
+function refreshUpdate(): void {
+  if (checkingForUpdate || quietUpdateCheck || update?.installing || engine.facts.state !== "ready") return;
+  quietUpdateCheck = true;
+  void askPage("update.check", { maxAgeMs: UPDATE_STALE_MS }, 40_000)
+    .catch(() => {})
+    .finally(() => { quietUpdateCheck = false; });
+}
+
+/** Always installs the newest release available right now, never a stale remembered one. */
+async function installUpdate(): Promise<void> {
+  if (checkingForUpdate || update?.installing) return;
+  checkingForUpdate = true;
+  tray?.refresh();
+  try {
+    const result = await askPage("update.install", {}, 40_000) as UpdateApplyResult;
+    if (!result.started) {
+      const version = app.getVersion();
+      notice(
+        isNewerVersion(result.targetVersion, version)
+          ? `Helm ${result.targetVersion} is out, but there is no download for this computer yet.`
+          : `Helm ${version} is the newest version.`,
+        { place: "settings", tab: "updates" },
+      );
+    }
+  } catch (error) {
+    notice(`Helm could not update: ${error instanceof Error ? error.message : String(error)}`, { place: "settings", tab: "updates" });
   } finally {
     checkingForUpdate = false;
     tray?.refresh();
@@ -734,8 +768,9 @@ if (!app.requestSingleInstanceLock()) {
       version: app.getVersion(),
       canUpdate: getClientInfo({ version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath }).canSelfUpdate,
       checkingForUpdate: () => checkingForUpdate, checkForUpdate: () => { void checkForUpdate(); },
+      refreshUpdate,
       update: () => update,
-      installUpdate: () => { void askPage("update.install", {}, 30_000).catch((error: unknown) => notice(`Helm could not update: ${error instanceof Error ? error.message : String(error)}`, { place: "settings", tab: "updates" })); },
+      installUpdate: () => { void installUpdate(); },
     });
     appLink = new AppLinkClient({
       url: localUrl(), version: app.getVersion(), platform: process.platform, token: () => readOwnerToken(), key: () => ardia?.key,
