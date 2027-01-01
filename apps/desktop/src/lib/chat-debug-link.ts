@@ -80,7 +80,7 @@ export async function copyChatDebugLink(target: ChatDebugTarget, mode: DebugLink
   const status = await readHubStatus(deps.callSystem);
   if (!hubUsable(status)) {
     if (mode === "hub") {
-      deps.notify("Connect a Helm Hub in Settings → Hub to share debug links across machines.");
+      deps.notify("Connect your company in Settings › Company to share debug links across computers.");
       return { ok: false, error: "hub_not_configured" };
     }
     return put("local", uri, "Copied local debug link (helm://). Connect a Helm Hub to share it across machines.");

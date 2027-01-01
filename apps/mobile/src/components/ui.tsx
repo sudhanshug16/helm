@@ -179,11 +179,56 @@ export function ConnectPodCard() {
   const router = useRouter();
   const s = useUi();
   return (
-    <Panel title="Not connected to a Helm pod">
+    <Panel title="Connect your computer">
+      <Text style={s.muted}>
+        On your computer, open Settings › Computers › Add phone and scan the QR code with your phone&apos;s camera, or paste the link.
+      </Text>
       <View style={s.actions}>
-        <Button label="Pair a pod" tone="primary" onPress={() => router.push("/device")} />
+        <Button label="Connect with QR or link" tone="primary" onPress={() => router.push("/join")} />
+        <Button label="Helm settings" onPress={() => router.push("/device")} />
       </View>
     </Panel>
+  );
+}
+
+/**
+ * Shared offline banner for every mobile screen: says what still works right now,
+ * and always offers "Try again" plus "Saved chats" (and optionally "Switch computer").
+ */
+export function OfflineBanner({
+  computerName,
+  savedAt,
+  whatWorks,
+  onRetry,
+  retrying = false,
+  showSavedChats = false,
+  showSwitchComputer = false,
+}: {
+  computerName?: string;
+  savedAt?: string;
+  whatWorks: string;
+  onRetry?: () => void;
+  retrying?: boolean;
+  showSavedChats?: boolean;
+  showSwitchComputer?: boolean;
+}) {
+  const router = useRouter();
+  const s = useUi();
+  const name = computerName?.trim() || "Your computer";
+  const title = savedAt ? `${name} isn't answering · saved at ${savedAt}` : `${name} isn't answering`;
+  return (
+    <Banner
+      tone="gold"
+      title={title}
+      body={whatWorks}
+      action={
+        <View style={s.actions}>
+          {onRetry ? <Button size="sm" tone="primary" label="Try again" loading={retrying} onPress={onRetry} /> : null}
+          {showSavedChats ? <Button size="sm" label="Saved chats" onPress={() => router.push("/chat")} /> : null}
+          {showSwitchComputer ? <Button size="sm" label="Switch computer" onPress={() => router.push("/pods")} /> : null}
+        </View>
+      }
+    />
   );
 }
 

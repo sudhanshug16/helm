@@ -156,6 +156,9 @@ test("Slack: the page only waits for the plugin's answer, and Disconnect needs n
     expect(container.textContent).not.toMatch(/can't sign in|can't be undone/);
     const connect = container.querySelector("[data-helm-slack-connect]");
     expect(connect?.textContent).toContain("Reconnect Slack");
+    // Only the read-only Ardia host probe may have been sent on mount; clicking Connect must post nothing.
+    expect(posted.filter((m) => m !== "helm-browse?")).toEqual([]);
+    posted.length = 0;
     await click(connect);
     // A page that could start it by itself could be made to.
     expect(posted).toEqual([]);
@@ -247,7 +250,7 @@ test("Settings › Updates refreshes quietly when stale, never pins the remember
     expect(rpc).toContainEqual(["system.update_check", {}]);
     expect(staleView.container.textContent).toContain("v0.2.25");
     rpc.length = 0;
-    await click(button(staleView.container, "Update this client"));
+    await click(button(staleView.container, "Update this app"));
     expect(rpc).toEqual([["system.update_apply", { scope: "client" }]]);
     expect(useHelmStore.getState().notices.at(-1)?.text).toBe("Update to v0.2.26 started.");
     await act(async () => { useHelmStore.setState({ clientUpdating: "0.2.26" }); });

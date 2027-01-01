@@ -485,6 +485,12 @@ export type CompanyFirstStep = z.infer<typeof CompanyFirstStepSchema>;
 
 export const CompanySetupStatusSchema = z.object({
   connected: z.boolean(),
+  /** True when the company server answered the last check; false when configured but currently not answering. */
+  reachable: z.boolean().optional(),
+  /** ISO timestamp of the last successful contact with the company server, when known. */
+  lastContactAt: z.string().nullable().optional(),
+  /** Optional error from the last company server check (formatted plainly in UI). */
+  error: z.string().nullable().optional(),
   companyName: z.string().optional(),
   companyIcon: z.string().optional(),
   role: HubUserRoleSchema.nullable(),

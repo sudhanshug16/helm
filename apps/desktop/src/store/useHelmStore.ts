@@ -1021,6 +1021,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     // A notice, see `onEvent`.
     case "hub.signed_out":
     case "hub.notice":
+    case "mesh.ticket.used":
     case "system.update.client_command":
     // For Helm's browser plugin.
     case "desktop.show_chat":

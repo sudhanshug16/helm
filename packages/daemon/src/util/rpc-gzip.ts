@@ -12,7 +12,7 @@ export const MIN_GZIP_BYTES = 1400;
  * Replies worth compressing: the large lists and pages clients load.
  *
  * This is an allowlist on purpose. Compressed size leaks a little about content (BREACH), so replies whose
- * job is to carry a credential or connection settings (`mesh.join_info`, `browser.pairing`, `mcp.*`,
+ * job is to carry a credential or connection settings (`mesh.ticket.create`, `browser.pairing`, `mcp.*`,
  * `connectors.*`, `hub.*`, `secrets.*`, `debug.*`, `tools.call`, …) are never compressed, and neither is a
  * method added later until someone decides it is safe.
  */

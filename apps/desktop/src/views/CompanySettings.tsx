@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   safeImageSrc,
+  toPlainError,
   type CompanySetupItemStatus,
   type CompanySetupStatus,
   type HubApprovalItem,
@@ -123,7 +124,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
       setStatus(next);
       if (nextHub) setHubStatus(nextHub);
       setUnavailable(false);
-      if (next.connected && (next.role === "admin" || next.role === "editor")) {
+      if (next.connected && next.reachable !== false && (next.role === "admin" || next.role === "editor")) {
         void api.approvalsList().then((r) => setApprovals(r.items), () => {});
         void api.setupReleases({ limit: 20 }).then((r) => setReleases(r.releases), () => {});
       }
@@ -188,6 +189,17 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
   const openQuestions = (status?.items ?? []).flatMap((item) =>
     item.conflicts.map((conflict) => ({ item, conflict })),
   );
+  // One unified reachability state across the whole Company page: never show "Connected" while the server isn't answering.
+  const hubNotAnswering = Boolean(
+    status?.connected && (
+      status.reachable === false ||
+      (hubStatus?.configured && hubStatus.config.enabled && !hubStatus.connected)
+    ),
+  );
+  const lastContactAt = status?.lastContactAt ?? hubStatus?.lastSyncAt ?? status?.syncedAt ?? null;
+  const companyDownPlain = hubNotAnswering
+    ? toPlainError(status?.error || hubStatus?.error || "503", { isHub: true, lastContactAt })
+    : undefined;
 
   const companyName = status?.companyName || hubStatus?.identity?.companyName || undefined;
   const companyIcon = status?.companyIcon || hubStatus?.identity?.companyIcon || undefined;
@@ -216,7 +228,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                 className="btn h-7 px-2.5 text-xs"
               >
                 {busyKey === "sync" ? <Spinner size={12} /> : <RefreshCw size={12} />}
-                Check for updates
+                {hubNotAnswering ? "Try again" : "Check for updates"}
               </button>
             )
           }
@@ -239,6 +251,27 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
               <p className="text-xs text-fg-3">
                 Everything in Helm works on your own. Paste your company invite link below to get your team's apps, tools, and updates.
               </p>
+            </div>
+          ) : companyDownPlain ? (
+            <div role="status" data-company-server-down className="flex flex-col gap-2 px-4 py-3.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} />}
+                {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
+                {status.role && (
+                  <Pill tone={status.role === "admin" ? "info" : "quiet"}>
+                    {roleLabel(status.role)}
+                  </Pill>
+                )}
+                {status.release !== null && <span className="text-fg-2">Version {status.release}</span>}
+                <Pill tone="warn">Offline</Pill>
+              </div>
+              <p className="text-fg-2">{companyDownPlain.message}</p>
+              {companyDownPlain.details && (
+                <details className="text-2xs text-fg-3">
+                  <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+                  <p className="mt-1 break-all font-mono text-fg-3 selectable">{companyDownPlain.details}</p>
+                </details>
+              )}
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-3 px-4 py-3.5 text-xs text-fg-2">
@@ -268,8 +301,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
         </Panel>
       )}
 
-      {/* Join panel when not connected (or when opening a join link) */}
-      {!initial?.hideServerSettings && (
+      {/* Join panel when not connected (or when opening a join link) — never shown while already joined and server is just not answering */}
+      {!initial?.hideServerSettings && !hubNotAnswering && (
         <JoinHubPanel
           api={hubApi}
           status={hubStatus ?? { configured: false, connected: Boolean(status?.connected), url: "", identity: null, lastSyncAt: null, lastEventPollAt: null, queuedEventsProcessed: 0, error: null, config: { url: "", apiKeyRef: "secret:hub_api_key", enabled: false, agentMode: "own_first", proxyDictation: false, syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 } }}
@@ -350,7 +383,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                       <button
                         key={opt.id}
                         type="button"
-                        disabled={busyKey !== undefined}
+                        disabled={busyKey !== undefined || hubNotAnswering}
+                        title={hubNotAnswering ? "Needs your company's server" : undefined}
                         onClick={() =>
                           void run(key, async () => {
                             const res = await api.setupResolveConflict({
@@ -533,7 +567,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || hubNotAnswering}
+                        title={hubNotAnswering ? "Needs your company's server" : undefined}
                         onClick={() =>
                           void run(`approve:${item.id}:yes`, async () => {
                             await api.approvalsDecide({
@@ -556,7 +591,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                       </button>
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || hubNotAnswering}
+                        title={hubNotAnswering ? "Needs your company's server" : undefined}
                         onClick={() =>
                           void run(`approve:${item.id}:no`, async () => {
                             await api.approvalsDecide({
@@ -612,7 +648,8 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                           {item.release > 1 && (
                             <button
                               type="button"
-                              disabled={busyKey === key}
+                              disabled={busyKey === key || hubNotAnswering}
+                              title={hubNotAnswering ? "Needs your company's server" : undefined}
                               onClick={() =>
                                 void run(key, async () => {
                                   const res = await api.setupGoBack({ kind: item.kind as SetupItemKind, itemId: item.itemId });
@@ -653,7 +690,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
 
       {/* This device & your computers (when connected) */}
       {!initial?.hideServerSettings && status?.connected && (
-        <HubAccountPanel key={hubStatus?.identity?.userId ?? "connected"} api={hubApi} />
+        <HubAccountPanel key={hubStatus?.identity?.userId ?? "connected"} api={hubApi} serverDown={hubNotAnswering} />
       )}
 
       {/* Company setup release history (admins & editors) */}
@@ -682,7 +719,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             <span className="ml-auto text-xs font-normal text-fg-3">Manual server connection, cloud computer, and sync settings</span>
           </summary>
           <div className="flex flex-col gap-4 border-t border-line p-4">
-            <HubSettings api={hubApi} mode="advanced" {...(hubStatus ? { initial: { status: hubStatus } } : {})} />
+            <HubSettings api={hubApi} mode="advanced" onStatusChange={setHubStatus} {...(hubStatus ? { initial: { status: hubStatus } } : {})} />
           </div>
         </details>
       )}

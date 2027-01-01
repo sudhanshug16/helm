@@ -61,7 +61,7 @@ fn Lists.update(mut l: Lists, move new: Lists) {
 pub const SETTINGS: [(str, str, str); 13] = [
     ("general", "General", "typing|theme|crash reports|developer mode"), ("habits", "Habits", "always ask|approvals"), ("memory", "Memory", "remember|facts")
     ("quiet", "Quiet Time", "do not disturb|notifications"), ("permissions", "Permissions", "microphone|camera|screen recording|accessibility")
-    ("dictation", "Dictation", "voice|hotkey|ask helm shortcut"), ("pods", "Pods & Mesh", "tailscale|sync"), ("hub", "Company", "helm hub|team|api key")
+    ("dictation", "Dictation", "voice|hotkey|ask helm shortcut"), ("pods", "Computers", "pods|mesh|tailscale|sync"), ("hub", "Company", "helm hub|team|api key")
     ("integrations", "Integrations", "connectors|mcp|slack|github"), ("automations", "Automations", "scripts|background"), ("skills", "Skills", "runbooks"), ("secrets", "Secrets", "api keys|passwords"), ("updates", "Updates", "version|release")
 ]
 priv const PLACES: [(str, str, str, str, str); 8] = [

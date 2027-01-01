@@ -3,7 +3,7 @@ import { Pressable, RefreshControl, ScrollView, Share, Text, View } from "react-
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { HubFleetSyncStatus, WorkspaceFileEntry } from "@helm/protocol";
 import {
-  BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, monoFont, useUi,
+  BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, OfflineBanner, Panel, monoFont, useUi,
 } from "../src/components/ui";
 import { canUseFiles, pickFiles, saveToPhone, uploadToCloud } from "../src/lib/device-files";
 import { freeName, mimeTypeOf } from "../src/lib/file-names";
@@ -31,7 +31,7 @@ async function listFolder(pod: PodClient, dir: string): Promise<WorkspaceFileEnt
 export default function CloudFilesScreen() {
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod } = usePods();
+  const { connection, pod, pods } = usePods();
   const online = connection.state === "online";
 
   const [dir, setDir] = useState("");
@@ -219,7 +219,7 @@ export default function CloudFilesScreen() {
 
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
-      <BackHeader title="Cloud Files" subtitle={dir ? `~/Helm/Cloud/${dir}` : "~/Helm/Cloud (synced with laptop & Cloud Pod)"} />
+      <BackHeader title="Cloud Files" subtitle={dir ? `~/Helm/Cloud/${dir}` : "~/Helm/Cloud (synced across your computers)"} />
       <ScrollView
         contentContainerStyle={s.page}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} />}
@@ -227,7 +227,16 @@ export default function CloudFilesScreen() {
         <Feedback {...feedback} />
 
         {!online ? (
-          <Banner tone="gold" title="Pod offline" body="Join your company with a link, or add a computer, under Pods & Hub." />
+          <OfflineBanner
+            computerName={pods.find((saved) => saved.url === connection.url)?.name}
+            whatWorks="Cloud files load when your computer reconnects. Your saved chats remain readable on this phone."
+            onRetry={() => {
+              setRefreshing(true);
+              void pod.refreshHealth().then(() => loadDir(dir)).finally(() => setRefreshing(false));
+            }}
+            retrying={refreshing}
+            showSavedChats
+          />
         ) : (
           <>
             {fleetStatus && fleetStatus.activeTransfers.length > 0 ? (

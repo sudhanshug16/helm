@@ -156,7 +156,7 @@ describe("Unified apps.* and company.* RPCs", () => {
       expect(res.ok).toBe(false);
       if (!res.ok) {
         expect(res.error.code).toBe("unavailable");
-        expect(res.error.message).toContain("company Hub");
+        expect(res.error.message).toContain("Connect to your company");
       }
     }
   });

@@ -84,15 +84,50 @@ export function normalizePodUrl(value: string): string {
   return url.origin;
 }
 
-export const MESH_JOIN_PREFIX = "helm-mesh:";
+export const PAIR_CODE_PREFIX = "helm-pair:";
 
-/** What a join code carries: where the inviting pod lives and the mesh's shared secret. */
-export const MeshJoinPayload = z.object({
+export const PairTicketKind = z.enum(["phone", "computer"]);
+export type PairTicketKind = z.infer<typeof PairTicketKind>;
+
+export const PairTicketStatus = z.enum(["pending", "used", "cancelled", "expired"]);
+export type PairTicketStatus = z.infer<typeof PairTicketStatus>;
+
+/** What a one-time pairing code carries: where the inviting computer lives and a short-lived single-use ticket (never a long-lived token). */
+export const PairCodePayload = z.object({
   url: z.string().min(1),
-  meshToken: z.string().min(8),
+  ticket: z.string().min(16),
   podName: z.string().optional(),
 });
-export type MeshJoinPayload = z.infer<typeof MeshJoinPayload>;
+export type PairCodePayload = z.infer<typeof PairCodePayload>;
+
+export const PairedDevice = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  kind: PairTicketKind,
+  createdAt: Timestamp,
+  lastUsedAt: Timestamp.optional(),
+});
+export type PairedDevice = z.infer<typeof PairedDevice>;
+
+export const PairExchangeInput = z.object({
+  ticket: z.string().min(1),
+  deviceName: z.string().trim().min(1).max(80).default("Device"),
+  kind: PairTicketKind.optional(),
+});
+export type PairExchangeInput = z.infer<typeof PairExchangeInput>;
+
+export const PairExchangeResult = z.object({
+  podId: PodId,
+  podName: z.string(),
+  advertiseUrl: z.string(),
+  deviceId: z.string(),
+  deviceName: z.string(),
+  kind: PairTicketKind,
+  token: z.string().min(16),
+  /** Only returned over a one-time computer pairing exchange, never for phones and never inside a QR/code. */
+  meshToken: z.string().min(8).optional(),
+});
+export type PairExchangeResult = z.infer<typeof PairExchangeResult>;
 
 function toBase64Url(text: string): string {
   let binary = "";
@@ -106,25 +141,54 @@ function fromBase64Url(value: string): string {
   return new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
 }
 
-/** `helm-mesh:<base64url(JSON({ url, meshToken, podName }))>` — one line, safe to paste anywhere. */
-export function encodeMeshJoinCode(payload: MeshJoinPayload): string {
-  const p = MeshJoinPayload.parse(payload);
-  return `${MESH_JOIN_PREFIX}${toBase64Url(JSON.stringify({ url: normalizePodUrl(p.url), meshToken: p.meshToken, ...(p.podName ? { podName: p.podName } : {}) }))}`;
+/** `helm-pair:<base64url(JSON({ url, ticket, podName }))>` — one-time, short-lived pairing code. */
+export function encodePairCode(payload: PairCodePayload): string {
+  const p = PairCodePayload.parse(payload);
+  return `${PAIR_CODE_PREFIX}${toBase64Url(JSON.stringify({ url: normalizePodUrl(p.url), ticket: p.ticket, ...(p.podName ? { podName: p.podName } : {}) }))}`;
 }
 
-/** Parse a join code (whitespace tolerant). Throws a readable error on anything malformed. */
-export function parseMeshJoinCode(code: string): MeshJoinPayload {
+/** Parse a one-time pairing code (whitespace tolerant). Throws a readable error on anything malformed. */
+export function parsePairCode(code: string): PairCodePayload {
   const trimmed = code.replace(/\s+/g, "");
-  if (!trimmed.startsWith(MESH_JOIN_PREFIX)) throw new Error(`Join codes start with "${MESH_JOIN_PREFIX}".`);
+  if (!trimmed.startsWith(PAIR_CODE_PREFIX)) throw new Error(`Pairing codes start with "${PAIR_CODE_PREFIX}".`);
   let raw: unknown;
   try {
-    raw = JSON.parse(fromBase64Url(trimmed.slice(MESH_JOIN_PREFIX.length)));
+    raw = JSON.parse(fromBase64Url(trimmed.slice(PAIR_CODE_PREFIX.length)));
   } catch {
-    throw new Error("This join code is damaged. Copy it again from the other pod.");
+    throw new Error("This pairing code is damaged. Open Add a computer or Add phone to make a new one.");
   }
-  const parsed = MeshJoinPayload.safeParse(raw);
-  if (!parsed.success) throw new Error("This join code is incomplete. Copy it again from the other pod.");
+  const parsed = PairCodePayload.safeParse(raw);
+  if (!parsed.success) throw new Error("This pairing code is incomplete. Make a new one on your computer.");
   return { ...parsed.data, url: normalizePodUrl(parsed.data.url) };
+}
+
+/** `helm://pair?code=<pairCode>` — QR / deep-link pairing URI carrying only a one-time ticket. */
+export function encodePhonePairUri(payload: PairCodePayload): string {
+  return `helm://pair?code=${encodeURIComponent(encodePairCode(payload))}`;
+}
+
+/**
+ * Parse a direct pairing link (`helm://pair?code=…`, `helm://pair#…`) or raw `helm-pair:…` code.
+ * Returns `undefined` when the input is not a direct pairing code/URI (for example, a company invite URL).
+ */
+export function parsePhonePairInput(raw: string): PairCodePayload | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.replace(/\s+/g, "").startsWith(PAIR_CODE_PREFIX)) {
+    return parsePairCode(trimmed);
+  }
+  if (/^helm:\/\/pair\b/i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new Error("This pairing link is damaged. Scan the QR code again from your computer.");
+    }
+    const code = url.searchParams.get("code") || url.hash.replace(/^#/, "");
+    if (!code) throw new Error("This pairing link is incomplete. Scan the QR code again from your computer.");
+    return parsePairCode(decodeURIComponent(code));
+  }
+  return undefined;
 }
 
 /* ------------------------------------------------------------------------ */

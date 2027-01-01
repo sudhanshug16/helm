@@ -78,7 +78,7 @@ describe("copyChatDebugLink", () => {
     const noHub = fakePod();
     expect(await copyChatDebugLink(target, "hub", noHub.deps)).toMatchObject({ ok: false, error: "hub_not_configured" });
     expect(noHub.copied).toEqual([]);
-    expect(noHub.notices[0]).toContain("Settings → Hub");
+    expect(noHub.notices[0]).toContain("Settings › Company");
 
     const failing = fakePod({ hub: hub(), publish: new Error("boom") });
     expect((await copyChatDebugLink(target, "hub", failing.deps)).ok).toBe(false);
@@ -128,7 +128,7 @@ describe("CopyDebugLinkButton", () => {
     expect(off).toContain('role="menu"');
     for (const label of ["Copy Hub debug link", "Copy local helm:// link", "Copy debug report (Markdown)"]) expect(off).toContain(label);
     expect(off).toMatch(/<button type="button" role="menuitem"[^>]*disabled=""/);
-    expect(off).toContain("Connect a Helm Hub in Settings → Hub");
+    expect(off).toContain("Connect your company in Settings › Company");
 
     const on = renderToStaticMarkup(<CopyDebugLinkButton target={target} defaultOpen hubStatus={hub()} />);
     expect(on).not.toContain('disabled=""');

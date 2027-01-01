@@ -410,7 +410,7 @@ export class SyncManager implements BrowserPeerDirectory {
       throw new MeshPeerError(`Can't reach a Helm pod at ${peer.baseUrl} (${why}). Check the address, that Tailscale is up on both machines (helmd listens on its Tailscale IP by default), or that helmd listens on a reachable interface.`, "unreachable");
     }
     const hbText = await hb.text();
-    if (hb.status === 401) throw new MeshPeerError(`${peer.baseUrl} rejected this pod's mesh token. Use a join code copied from that pod (or its mesh token).`, "unauthorized");
+    if (hb.status === 401) throw new MeshPeerError(`${peer.baseUrl} rejected this pod's mesh token. Connect again with a one-time pairing code from Settings › Computers on that computer.`, "unauthorized");
     if (!hb.ok) throw new MeshPeerError(`${peer.baseUrl} answered heartbeat with HTTP ${hb.status}: ${hbText.slice(0, 200)}`, "protocol");
     let remote: HeartbeatBody;
     try {

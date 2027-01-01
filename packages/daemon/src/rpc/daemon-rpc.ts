@@ -168,7 +168,11 @@ export const DaemonMethods = {
   })),
   "mesh.sync": system(DaemonSystemMethods["mesh.sync"], async (_p, d) => ({ results: await d.mesh.syncNow() })),
   "mesh.sync_status": system(DaemonSystemMethods["mesh.sync_status"], (_p, d) => d.mesh.syncStatus()),
-  "mesh.join_info": system(DaemonSystemMethods["mesh.join_info"], (_p, d) => d.meshJoinInfo()),
+  "mesh.ticket.create": system(DaemonSystemMethods["mesh.ticket.create"], (p, d) => d.createPairingTicket(p.kind)),
+  "mesh.ticket.status": system(DaemonSystemMethods["mesh.ticket.status"], (p, d) => d.getPairingTicketStatus(p.ticketId)),
+  "mesh.ticket.cancel": system(DaemonSystemMethods["mesh.ticket.cancel"], (p, d) => d.cancelPairingTicket(p.ticketId)),
+  "mesh.devices.list": system(DaemonSystemMethods["mesh.devices.list"], (_p, d) => ({ devices: d.listPairedDevices() })),
+  "mesh.devices.remove": system(DaemonSystemMethods["mesh.devices.remove"], (p, d) => d.removePairedDevice(p.id)),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
 

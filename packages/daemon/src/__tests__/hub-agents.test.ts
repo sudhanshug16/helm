@@ -417,7 +417,7 @@ describe("agents on the Hub's accounts", () => {
     expect(await s.say(s.thread("gemini"), "hi")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
     await s.configure({ agentMode: "never" });
     expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Gemini CLI is not signed in on test-pod");
-    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Settings › Helm Hub");
+    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Settings › Company");
     s.login("gemini", "ok");
     expect((await s.say(s.thread("gemini"), "hi")).replies).toEqual(["gemini with its own login"]);
     await s.configure({ agentMode: "hub_first" });

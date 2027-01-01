@@ -14,18 +14,18 @@ helm d
 
 Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to disable Tailscale binding.
 
-## Pairing two pods
+## Pairing two computers
 
-1. On your first machine, copy its join code:
-   - **In Helm:** **Settings → Pods & Mesh → Copy join code**
-   - **API / CLI:** call `mesh.join_info` (returns `helm-mesh:<base64url>`)
+1. On your first machine, create a one-time pairing code (valid 10 minutes, works once):
+   - **In Helm:** **Settings → Computers → Add a computer**
+   - **API / CLI:** call `mesh.ticket.create({ kind: "computer" })` (returns `helm-pair:<base64url>`)
 2. On the second machine (e.g. a headless Linux devbox or second Mac):
    ```sh
-   helm join 'helm-mesh:...'
+   helm join 'helm-pair:...'
    ```
-   Or in Helm on that machine: **Settings → Pods & Mesh → Add pod** and paste the join code.
+   Or in Helm on that machine: **Settings → Computers → Add a computer → Enter a code** and paste the pairing code.
 
-`helm join` adopts the mesh token, heartbeats the peer, and syncs the task graph, threads, memory, and settings live both ways (if `helm d` isn't running yet, it writes `~/.helm/mesh-peers.json` and `~/.helm/credentials.json` so the next `helm d` connects automatically).
+`helm join` exchanges the one-time ticket at `/api/pair/exchange`, adopts the mesh token, heartbeats the peer, and syncs the task graph, threads, memory, and settings live both ways (if `helm d` isn't running yet, it exchanges the ticket and writes `~/.helm/mesh-peers.json` and `~/.helm/credentials.json` so the next `helm d` connects automatically).
 
 ## A turn that outlives its computer
 

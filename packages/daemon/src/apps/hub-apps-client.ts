@@ -118,6 +118,7 @@ export interface HubConnectionSource {
     companyName?: string;
     companyIcon?: string;
   } | null;
+  readonly lastContactAt?: string | null;
   deviceId?(): string;
   /** Optional callback when Hub rejects the key with 401 + `{ code, error }`. */
   onAuthRefused?(message: string): void;
@@ -151,7 +152,7 @@ function refusalMessage(text: string): string | undefined {
   return undefined;
 }
 
-function mapHttpError(status: number, body: string): HelmError {
+function mapHttpError(status: number, body: string, lastContactAt?: string | null): HelmError {
   const refused = status === 401 ? refusalMessage(body) : undefined;
   if (refused) return new HelmError("forbidden", refused);
   if (status === 403) {
@@ -173,17 +174,22 @@ function mapHttpError(status: number, body: string): HelmError {
     detail = redactSecrets(body.slice(0, 200).trim());
   }
   const plainDetail = detail && !looksTechnicalError(detail) ? detail : "";
-  if (status === 400 || status === 422) return new HelmError("bad_request", plainDetail || "Your company Hub could not accept that change.");
-  if (status === 401 || status === 403) return new HelmError("forbidden", plainDetail || "You do not have permission for this on your company Hub.");
-  if (status === 404) return new HelmError("not_found", plainDetail || "Not found on your company Hub.");
+  if (status === 400 || status === 422) return new HelmError("bad_request", plainDetail || "Your company's server could not accept that change.");
+  if (status === 401 || status === 403) return new HelmError("forbidden", plainDetail || "You do not have permission for this in your company.");
+  if (status === 404) return new HelmError("not_found", plainDetail || "Not found on your company's server.");
   if (status === 409) return new HelmError("conflict", plainDetail || "Someone else updated this first. Try again.");
-  return new HelmError("unavailable", plainDetail || toPlainError(detail || `HTTP ${status}`, { subject: "your company Hub", isHub: true }).message);
+  // 502/503/504 and other server-unavailable statuses always use the canonical company-server-down wording.
+  if (status >= 500) {
+    return new HelmError("unavailable", toPlainError(detail || `HTTP ${status}`, { isHub: true, kind: "server_away", lastContactAt }).message);
+  }
+  return new HelmError("unavailable", plainDetail || toPlainError(detail || `HTTP ${status}`, { isHub: true, lastContactAt }).message);
 }
 
 export class HubAppsClient {
   private readonly fetchImpl: typeof fetch;
   private readonly etagCache = new Map<string, EtagEntry>();
   private readonly immutableCache = new Map<string, unknown>();
+  private lastOkAt: string | null = null;
 
   constructor(
     private readonly hub: HubConnectionSource,
@@ -194,6 +200,10 @@ export class HubAppsClient {
 
   get active(): { url: string; apiKey: string } | undefined {
     return this.hub.getActiveConnection();
+  }
+
+  get lastContactAt(): string | null {
+    return this.lastOkAt ?? this.hub.lastContactAt ?? null;
   }
 
   get role(): HubUserRole | null {
@@ -217,7 +227,7 @@ export class HubAppsClient {
 
   private requireConn(): { url: string; apiKey: string } {
     const conn = this.hub.getActiveConnection();
-    if (!conn) throw new HelmError("unavailable", "Connect to your company Hub first.");
+    if (!conn) throw new HelmError("unavailable", "Connect to your company first.");
     return conn;
   }
 
@@ -261,11 +271,12 @@ export class HubAppsClient {
       });
     } catch (e) {
       if (opts.signal?.aborted) throw new HelmError("unavailable", "Cancelled.");
-      const plain = toPlainError(e, { subject: "your company Hub", isHub: true, kind: "server_away" });
+      const plain = toPlainError(e, { isHub: true, kind: "server_away", lastContactAt: this.lastContactAt });
       throw new HelmError("unavailable", plain.message);
     }
 
     if (res.status === 304 && cachedEtag) {
+      this.lastOkAt = new Date().toISOString();
       return structuredClone(cachedEtag.body) as T;
     }
 
@@ -275,14 +286,15 @@ export class HubAppsClient {
         const refused = refusalMessage(text);
         if (refused) this.hub.onAuthRefused?.(refused);
       }
-      throw mapHttpError(res.status, text);
+      throw mapHttpError(res.status, text, this.lastContactAt);
     }
 
+    this.lastOkAt = new Date().toISOString();
     let parsed: unknown;
     try {
       parsed = text ? JSON.parse(text) : {};
     } catch {
-      throw new HelmError("unavailable", "Your company Hub sent an unreadable answer.");
+      throw new HelmError("unavailable", "Your company's server sent an unreadable answer.");
     }
 
     if (method === "GET") {

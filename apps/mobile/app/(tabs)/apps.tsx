@@ -6,7 +6,7 @@ import {
   type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
-  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
+  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, OfflineBanner, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
@@ -456,10 +456,16 @@ export default function AppsScreen() {
           <SegmentedControl options={TABS} value={tab} onChange={setTab} />
 
           {!online ? (
-            <Banner
-              tone="gold"
-              title={savedAt ? `You're offline · saved at ${shortClockTime(savedAt)}` : "You're offline"}
-              body="You can open saved apps to read what was loaded last. Creating or getting new apps waits until your computer reconnects."
+            <OfflineBanner
+              computerName={pods.find((saved) => saved.url === connection.url)?.name}
+              savedAt={savedAt ? shortClockTime(savedAt) : undefined}
+              whatWorks="You can open saved apps to read what was loaded last, or read your saved chats. Creating or getting new apps waits until your computer reconnects."
+              onRetry={() => {
+                setRefreshing(true);
+                void pod.refreshHealth().then(() => load(tab)).finally(() => setRefreshing(false));
+              }}
+              retrying={refreshing}
+              showSavedChats
             />
           ) : null}
 

@@ -291,6 +291,22 @@ function carryForwardSetupConflicts(
  * - Plain-English news & conflict questions
  * - Offline & online `goBack`, `give` (secret-stripped), first-steps checklist, and offboarding purge
  */
+function isErrorNewsEntry(words: string): boolean {
+  const s = words.trim().toLowerCase();
+  if (!s) return true;
+  return (
+    s.includes("unreadable apps catalogue") ||
+    s.includes("service temporarily unavailable") ||
+    s.includes("couldn't reach") ||
+    s.includes("could not reach") ||
+    s.includes("isn't answering") ||
+    s.includes("not answering") ||
+    s.includes("timed out") ||
+    /\bfailed\s*\(\d{3}\)/.test(s) ||
+    /\berror\s*[:(]/.test(s)
+  );
+}
+
 export class CompanySetupEngine {
   constructor(private readonly deps: CompanySetupDeps) {}
 
@@ -306,7 +322,7 @@ export class CompanySetupEngine {
       latestRelease: typeof raw.latestRelease === "number" ? raw.latestRelease : null,
       syncedAt: typeof raw.syncedAt === "string" ? raw.syncedAt : null,
       role: normalizeHubRole(raw.role),
-      news: Array.isArray(raw.news) ? raw.news : [],
+      news: Array.isArray(raw.news) ? raw.news.filter((e) => e && typeof e.words === "string" && !isErrorNewsEntry(e.words)) : [],
       itemMeta: isObj(raw.itemMeta) ? (raw.itemMeta as Record<string, SetupItemMeta>) : {},
     };
   }
@@ -371,7 +387,7 @@ export class CompanySetupEngine {
     }
     this.writePodState(pod);
     const cleaned = scrubPlainWords(plainMessage, 280);
-    this.recordCompanyNews(release, cleaned);
+    // Transient sync/catalogue errors must never be recorded as entries of "What's new".
     this.deps.onNotice?.(cleaned);
     return true;
   }
@@ -484,6 +500,9 @@ export class CompanySetupEngine {
     this.ensureSeededFromLegacyTemplate();
     const shared = this.readSharedState();
     const connected = Boolean(this.deps.hubApps.active);
+    let reachable: boolean | undefined = connected ? true : undefined;
+    let lastContactAt: string | null = this.deps.hubApps.lastContactAt ?? shared.syncedAt;
+    let error: string | null = null;
     let latestRelease = shared.latestRelease;
     let role = this.deps.hubApps.role ?? shared.role;
     let companyName = this.deps.hubApps.companyName ?? shared.companyName;
@@ -492,21 +511,27 @@ export class CompanySetupEngine {
     if (connected) {
       try {
         const latest = await this.deps.hubApps.getLatestSetup(signal);
+        reachable = true;
+        lastContactAt = this.deps.hubApps.lastContactAt ?? new Date().toISOString();
         if (latest) {
           latestRelease = latest.latestRelease ?? latest.release;
           role = normalizeHubRole(latest.role) ?? role;
           if (latest.companyName?.trim()) companyName = latest.companyName.trim();
           if (latest.companyIcon?.trim()) companyIcon = latest.companyIcon.trim();
-          if (companyName !== shared.companyName || companyIcon !== shared.companyIcon) {
-            this.writeSharedState({
-              ...shared,
-              ...(companyName ? { companyName } : {}),
-              ...(companyIcon ? { companyIcon } : {}),
-            });
-          }
         }
-      } catch {
-        // Offline or unreachable: return locally known status cleanly.
+      } catch (err) {
+        // Offline or unreachable: return locally known status cleanly, marked not reachable.
+        reachable = false;
+        lastContactAt = this.deps.hubApps.lastContactAt ?? shared.syncedAt;
+        error = err instanceof Error ? err.message : String(err);
+      }
+      if (companyName !== shared.companyName || companyIcon !== shared.companyIcon || role !== shared.role) {
+        this.writeSharedState({
+          ...shared,
+          ...(companyName ? { companyName } : {}),
+          ...(companyIcon ? { companyIcon } : {}),
+          role,
+        });
       }
     }
 
@@ -535,6 +560,9 @@ export class CompanySetupEngine {
 
     return {
       connected,
+      ...(reachable !== undefined ? { reachable } : {}),
+      lastContactAt,
+      ...(error ? { error } : {}),
       ...(companyName ? { companyName } : {}),
       ...(companyIcon ? { companyIcon } : {}),
       role,

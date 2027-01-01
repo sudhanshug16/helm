@@ -4,7 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { SkillEffort, SkillSlug, slugifySkillName, type Skill } from "@helm/protocol";
 import { MarkdownText } from "../src/components/chat";
 import {
-  BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, monoFont, useUi,
+  BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, OfflineBanner, monoFont, useUi,
 } from "../src/components/ui";
 import { errorText, useHelm } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
@@ -19,7 +19,7 @@ const draftOf = (skill?: Skill): Draft => ({
 export default function SkillsScreen() {
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod, refresh: tick } = useHelm("skill");
+  const { connection, pod, pods, refresh: tick } = useHelm("skill");
   const online = connection.state === "online";
 
   const [skills, setSkills] = useState<Skill[]>();
@@ -153,7 +153,18 @@ export default function SkillsScreen() {
         contentContainerStyle={s.page}
         refreshControl={online ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} /> : undefined}
       >
-        {!connection.url ? <ConnectPodCard /> : !online ? <Banner tone="gold" title="Pod offline" body="Skills load when your pod reconnects." /> : null}
+        {!connection.url ? <ConnectPodCard /> : !online ? (
+          <OfflineBanner
+            computerName={pods.find((saved) => saved.url === connection.url)?.name}
+            whatWorks="Skills load when your computer reconnects. Your saved chats remain readable on this phone."
+            onRetry={() => {
+              setRefreshing(true);
+              void pod.refreshHealth().then(() => load()).finally(() => setRefreshing(false));
+            }}
+            retrying={refreshing}
+            showSavedChats
+          />
+        ) : null}
         {error ? <Banner tone="red" title="Couldn't load skills" body={error} /> : null}
         <Feedback {...feedback} />
         {online ? (
