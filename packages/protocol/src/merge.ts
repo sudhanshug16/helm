@@ -25,6 +25,7 @@ import {
 import { studioFieldBindings, studioInputKeys } from "./apps-catalog";
 import { componentLinks, componentQueryRefs, localLinkTarget, staticCheckApp } from "./apps-validate";
 import { canonicalJson, sha256Hex } from "./canonical";
+import { enforceLocks, hasLockedDescendant, isPathLocked, normalizeLocks } from "./locks";
 
 /**
  * Pure 3-way diff, merge, conflict resolution, and plain-English narration for
@@ -91,7 +92,7 @@ export const ConflictSchema = z.object({
   field: z.string().min(1),
   label: z.string().min(1),
   question: z.string().min(1),
-  options: z.array(ConflictOptionSchema).min(2),
+  options: z.array(ConflictOptionSchema).min(1),
   base: z.unknown().optional(),
   mine: z.unknown().optional(),
   theirs: z.unknown().optional(),
@@ -157,18 +158,6 @@ function makeConflictId(itemKind: SetupItemKind, itemId: string, field: string, 
   return `cnf_${sha256Hex(`${itemKind}|${itemId}|${field}|${theirsHash}`).slice(0, 16)}`;
 }
 
-function isLocked(locks: ReadonlySet<string>, path: string): boolean {
-  if (locks.size === 0) return false;
-  if (locks.has(path)) return true;
-  // Ancestor path lock (e.g. `components.cmp_1.batchAction` locks `.batchAction.confirm.title`).
-  let cur = path;
-  while (cur.includes(".")) {
-    cur = cur.slice(0, cur.lastIndexOf("."));
-    if (locks.has(cur)) return true;
-  }
-  return false;
-}
-
 function buildConflict(input: {
   itemKind: SetupItemKind;
   itemId: string;
@@ -183,21 +172,23 @@ function buildConflict(input: {
 }): Conflict {
   const theirsHash = valueHash(input.theirs);
   const defaultOptions: ConflictOption[] =
-    input.kind === "code_both"
-      ? [
-          { id: "mine", label: "Keep mine" },
-          { id: "theirs", label: "Use the new version" },
-          { id: "combine", label: "Let Helm combine both" },
-        ]
-      : input.kind === "delete_edit"
+    input.kind === "locked"
+      ? [{ id: "theirs", label: "Got it" }]
+      : input.kind === "code_both"
         ? [
-            { id: "mine", label: input.mine === undefined ? "Keep it removed" : "Keep mine" },
-            { id: "theirs", label: input.theirs === undefined ? "Remove it" : "Use the new version" },
-          ]
-        : [
             { id: "mine", label: "Keep mine" },
             { id: "theirs", label: "Use the new version" },
-          ];
+            { id: "combine", label: "Let Helm combine both" },
+          ]
+        : input.kind === "delete_edit"
+          ? [
+              { id: "mine", label: input.mine === undefined ? "Keep it removed" : "Keep mine" },
+              { id: "theirs", label: input.theirs === undefined ? "Remove it" : "Use the new version" },
+            ]
+          : [
+              { id: "mine", label: "Keep mine" },
+              { id: "theirs", label: "Use the new version" },
+            ];
   const defaultQuestion =
     input.kind === "code_both"
       ? `Both you and the update changed the custom view "${input.label}". Which should stay?`
@@ -596,21 +587,21 @@ interface MergeCtx {
 }
 
 function mergeGenericValue(base: unknown, mine: unknown, theirs: unknown, path: string, label: string, ctx: MergeCtx): unknown {
-  const locked = isLocked(ctx.locks, path);
+  const lockOpts = { itemKind: ctx.itemKind };
+  const locked = isPathLocked(ctx.locks, path, lockOpts);
+  const lockedBelow = !locked && hasLockedDescendant(ctx.locks, path, lockOpts);
 
-  // Fast identities (unless locked and mine diverged from theirs)
+  // Fast identities (unless locked or a child path is locked)
   if (eq(mine, theirs)) return structuredClone(mine);
   if (locked) {
-    if (!eq(mine, theirs)) {
-      ctx.conflicts.push(buildConflict({
-        itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: path, label,
-        base, mine, theirs,
-      }));
-    }
+    ctx.conflicts.push(buildConflict({
+      itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: path || "*", label,
+      base, mine, theirs,
+    }));
     return structuredClone(theirs);
   }
-  if (eq(base, theirs)) return structuredClone(mine);
   if (eq(base, mine)) return structuredClone(theirs);
+  if (!lockedBelow && eq(base, theirs)) return structuredClone(mine);
 
   // Both changed differently!
   // 1. Long text -> 3-way line merge
@@ -663,21 +654,38 @@ function mergeGenericValue(base: unknown, mine: unknown, theirs: unknown, path: 
     for (const k of keys) {
       const subPath = path ? `${path}.${k}` : k;
       const bV = base[k], mV = mine[k], tV = theirs[k];
+      const subLocked = isPathLocked(ctx.locks, subPath, lockOpts);
+      const subLockedBelow = !subLocked && hasLockedDescendant(ctx.locks, subPath, lockOpts);
       if (bV === undefined && mV !== undefined && tV === undefined) {
-        out[k] = structuredClone(mV);
+        if (subLocked) {
+          ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: subPath, label: itemLabel(mV, k), base: undefined, mine: mV, theirs: undefined }));
+        } else if (subLockedBelow) {
+          const merged = mergeGenericValue({}, mV, {}, subPath, itemLabel(mV, k), ctx);
+          if (merged !== undefined && !(isObj(merged) && Object.keys(merged).length === 0)) out[k] = merged;
+        } else {
+          out[k] = structuredClone(mV);
+        }
       } else if (bV === undefined && mV === undefined && tV !== undefined) {
         out[k] = structuredClone(tV);
       } else if (bV !== undefined && mV === undefined && tV === undefined) {
         // both deleted
       } else if (bV !== undefined && mV !== undefined && tV === undefined) {
-        if (eq(bV, mV)) {
+        if (subLocked) {
+          ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: subPath, label: itemLabel(mV, k), base: bV, mine: mV, theirs: undefined }));
+        } else if (eq(bV, mV)) {
           // deleted by theirs, untouched by mine
         } else {
           ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "delete_edit", field: subPath, label: itemLabel(mV, k), base: bV, mine: mV, theirs: undefined }));
           out[k] = structuredClone(mV);
         }
       } else if (bV !== undefined && mV === undefined && tV !== undefined) {
-        if (eq(bV, tV)) {
+        if (subLocked) {
+          ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: subPath, label: itemLabel(tV, k), base: bV, mine: undefined, theirs: tV }));
+          out[k] = structuredClone(tV);
+        } else if (subLockedBelow) {
+          const merged = mergeGenericValue(bV, isObj(tV) ? {} : undefined, tV, subPath, itemLabel(tV, k), ctx);
+          if (merged !== undefined) out[k] = merged;
+        } else if (eq(bV, tV)) {
           // deleted by mine, untouched by theirs
         } else {
           ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "delete_edit", field: subPath, label: itemLabel(tV, k), base: bV, mine: undefined, theirs: tV }));
@@ -691,8 +699,25 @@ function mergeGenericValue(base: unknown, mine: unknown, theirs: unknown, path: 
     return out;
   }
 
+  // If a child path is locked and the container shape changed (e.g. mine replaced an object with a scalar),
+  // restore the company's value so no locked descendant can be wiped out.
+  if (lockedBelow) {
+    const enforced = enforceLocks(theirs, mine, ctx.locks, lockOpts);
+    if (enforced.reverted.length > 0) {
+      for (const rev of enforced.reverted) {
+        ctx.conflicts.push(buildConflict({
+          itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked",
+          field: path ? `${path}.${rev.path}` : rev.path,
+          label, base, mine, theirs,
+        }));
+      }
+      return enforced.result;
+    }
+    if (eq(base, theirs)) return structuredClone(mine);
+  }
+
   // Scalar or mismatched types -> conflict, keep mine
-  ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "same_field", field: path, label, base, mine, theirs }));
+  ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "same_field", field: path || "*", label, base, mine, theirs }));
   return structuredClone(mine);
 }
 
@@ -714,22 +739,34 @@ function mergeIdKeyedArray(
     const m = mMap.get(id);
     const t = tMap.get(id);
     const subPath = `${path}.${id}`;
+    const lockOpts = { itemKind: ctx.itemKind };
+    const subLocked = isPathLocked(ctx.locks, subPath, lockOpts);
+    const subLockedBelow = !subLocked && hasLockedDescendant(ctx.locks, subPath, lockOpts);
     if (b && m && t) {
       mergedById.set(id, mergeGenericValue(b, m, t, subPath, itemLabel(m, id), ctx) as Record<string, unknown>);
     } else if (!b && m && !t) {
-      mergedById.set(id, structuredClone(m));
+      if (subLocked) {
+        ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: subPath, label: itemLabel(m, id), base: undefined, mine: m, theirs: undefined }));
+      } else {
+        mergedById.set(id, structuredClone(m));
+      }
     } else if (!b && !m && t) {
       mergedById.set(id, structuredClone(t));
     } else if (!b && m && t) {
       if (eq(m, t)) mergedById.set(id, structuredClone(m));
       else mergedById.set(id, mergeGenericValue({}, m, t, subPath, itemLabel(m, id), ctx) as Record<string, unknown>);
     } else if (b && m && !t) {
-      if (!eq(b, m)) {
+      if (subLocked) {
+        ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: subPath, label: itemLabel(m, id), base: b, mine: m, theirs: undefined }));
+      } else if (!eq(b, m)) {
         ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "delete_edit", field: subPath, label: itemLabel(m, id), base: b, mine: m, theirs: undefined }));
         mergedById.set(id, structuredClone(m));
       }
     } else if (b && !m && t) {
-      if (!eq(b, t)) {
+      if (subLocked || subLockedBelow) {
+        ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "locked", field: subPath, label: itemLabel(t, id), base: b, mine: undefined, theirs: t }));
+        mergedById.set(id, structuredClone(t));
+      } else if (!eq(b, t)) {
         ctx.conflicts.push(buildConflict({ itemKind: ctx.itemKind, itemId: ctx.itemId, kind: "delete_edit", field: subPath, label: itemLabel(t, id), base: b, mine: undefined, theirs: t }));
       }
     }
@@ -850,25 +887,37 @@ function mergeComponentProps(
   ctx: MergeCtx,
 ): StudioComponent {
   const path = `components.${cid}`;
+  const lockOpts = { itemKind: "app" as const };
   if (eq(m, t)) return structuredClone(m);
-  if (isLocked(ctx.locks, path)) {
+  if (isPathLocked(ctx.locks, path, lockOpts)) {
     ctx.conflicts.push(buildConflict({ itemKind: "app", itemId: ctx.itemId, kind: "locked", field: path, label: itemLabel(m, cid), base: b, mine: m, theirs: t }));
     return structuredClone(t);
   }
-  if (eq(b, t)) return structuredClone(m);
+  const lockedBelow = hasLockedDescendant(ctx.locks, path, lockOpts);
   if (eq(b, m)) return structuredClone(t);
+  if (!lockedBelow && eq(b, t)) return structuredClone(m);
 
   // `code` parts: NEVER silent line-by-line JS merging — whole-part conflict when both changed.
   if (b.type === "code" && m.type === "code" && t.type === "code") {
-    ctx.conflicts.push(buildConflict({
-      itemKind: "app", itemId: ctx.itemId, kind: "code_both", field: path, label: m.title || t.title || "custom view",
-      base: b, mine: m, theirs: t,
-    }));
-    return structuredClone(m);
+    if (!eq(b, t)) {
+      ctx.conflicts.push(buildConflict({
+        itemKind: "app", itemId: ctx.itemId, kind: "code_both", field: path, label: m.title || t.title || "custom view",
+        base: b, mine: m, theirs: t,
+      }));
+      return structuredClone(m);
+    }
+    return mergeGenericValue(b, m, t, path, m.title || t.title || "custom view", ctx) as StudioComponent;
   }
 
-  // Incompatible component type or widget kind -> whole-part conflict, keep mine.
+  // Incompatible component type or widget kind -> whole-part conflict, keep mine (unless a child lock requires theirs).
   if (m.type !== t.type || (m.type === "widget" && t.type === "widget" && m.kind !== t.kind)) {
+    if (lockedBelow) {
+      ctx.conflicts.push(buildConflict({
+        itemKind: "app", itemId: ctx.itemId, kind: "locked", field: path, label: itemLabel(t, cid),
+        base: b, mine: m, theirs: t,
+      }));
+      return structuredClone(t);
+    }
     ctx.conflicts.push(buildConflict({
       itemKind: "app", itemId: ctx.itemId, kind: "same_field", field: path, label: itemLabel(m, cid),
       base: b, mine: m, theirs: t,
@@ -1009,8 +1058,31 @@ function mergeAppDoc(baseRaw: AppDoc, mineRaw: AppDoc, theirsRaw: AppDoc, opts: 
   const base = canonicalAppDoc(baseRaw);
   const mine = canonicalAppDoc(mineRaw);
   const theirs = canonicalAppDoc(theirsRaw);
-  const locks = new Set(opts.locks ?? []);
+  const locks = normalizeLocks(opts.locks);
   const ctx: MergeCtx = { itemKind: "app", itemId: opts.itemId ?? mine.id, locks, conflicts: [] };
+
+  // Whole-app lock (`"*"` / `"all"`): company version always wins.
+  if (isPathLocked(locks, "", { itemKind: "app" })) {
+    let result = canonicalAppDoc({ ...theirs, revision: Math.max(mine.revision, theirs.revision) });
+    if (!eq(mine, theirs)) {
+      ctx.conflicts.push(buildConflict({
+        itemKind: "app", itemId: ctx.itemId, kind: "locked", field: "*", label: theirs.name,
+        base, mine, theirs,
+      }));
+    }
+    let remainingConflicts = ctx.conflicts;
+    if (opts.remembered && opts.remembered.length > 0 && remainingConflicts.length > 0) {
+      const applied = apply(result, opts.remembered, remainingConflicts);
+      result = applied.result;
+      remainingConflicts = applied.remaining;
+    }
+    return {
+      result,
+      kept: [],
+      news: changes(mine, result).filter((c) => !c.path.startsWith("revision")),
+      conflicts: remainingConflicts,
+    };
+  }
 
   // Fast exact identities when no locks force override
   if (locks.size === 0) {
@@ -1079,13 +1151,21 @@ function mergeAppDoc(baseRaw: AppDoc, mineRaw: AppDoc, theirsRaw: AppDoc, opts: 
         deletedByTheirsPages.add(pid);
       }
     } else if (bp && !mp && tp) {
-      if (pageWasEdited(base, theirs, pid)) {
+      if (isPathLocked(locks, `pages.${pid}`, { itemKind: "app" }) || hasLockedDescendant(locks, `pages.${pid}`, { itemKind: "app" })) {
         ctx.conflicts.push(buildConflict({
-          itemKind: "app", itemId: ctx.itemId, kind: "delete_edit", field: `pages.${pid}`, label: `${tp.name} page`,
+          itemKind: "app", itemId: ctx.itemId, kind: "locked", field: `pages.${pid}`, label: `${tp.name} page`,
           base: capturePageBundle(base, pid), mine: undefined, theirs: capturePageBundle(theirs, pid),
         }));
+        mergedPages[pid] = { ...structuredClone(tp), components: [] };
+      } else {
+        if (pageWasEdited(base, theirs, pid)) {
+          ctx.conflicts.push(buildConflict({
+            itemKind: "app", itemId: ctx.itemId, kind: "delete_edit", field: `pages.${pid}`, label: `${tp.name} page`,
+            base: capturePageBundle(base, pid), mine: undefined, theirs: capturePageBundle(theirs, pid),
+          }));
+        }
+        deletedByMinePages.add(pid);
       }
-      deletedByMinePages.add(pid);
     }
   }
   if (!mergedPages[homePageId]) {
@@ -1165,7 +1245,13 @@ function mergeAppDoc(baseRaw: AppDoc, mineRaw: AppDoc, theirsRaw: AppDoc, opts: 
         mergedComps[cid] = stripChildrenCopy(mc);
       }
     } else if (bc && !mc && tc) {
-      if (!eq(stripChildrenCopy(bc), stripChildrenCopy(tc)) || (bParents.get(cid) && tParents.get(cid) && parentKey(bParents.get(cid)!.parent) !== parentKey(tParents.get(cid)!.parent))) {
+      if (isPathLocked(locks, `components.${cid}`, { itemKind: "app" }) || hasLockedDescendant(locks, `components.${cid}`, { itemKind: "app" })) {
+        ctx.conflicts.push(buildConflict({
+          itemKind: "app", itemId: ctx.itemId, kind: "locked", field: `components.${cid}`, label: componentLabel(theirs, cid),
+          base: captureSubtreeBundle(base, cid) ?? bc, mine: undefined, theirs: captureSubtreeBundle(theirs, cid) ?? tc,
+        }));
+        mergedComps[cid] = stripChildrenCopy(tc);
+      } else if (!eq(stripChildrenCopy(bc), stripChildrenCopy(tc)) || (bParents.get(cid) && tParents.get(cid) && parentKey(bParents.get(cid)!.parent) !== parentKey(tParents.get(cid)!.parent))) {
         if (!containerHandled.has(cid)) {
           ctx.conflicts.push(buildConflict({
             itemKind: "app", itemId: ctx.itemId, kind: "delete_edit", field: `components.${cid}`, label: componentLabel(theirs, cid),
@@ -1343,6 +1429,20 @@ function mergeAppDoc(baseRaw: AppDoc, mineRaw: AppDoc, theirsRaw: AppDoc, opts: 
   // 7. Dependency integrity repair & conflict reporting (ensures result ALWAYS passes staticCheckApp)
   repairAppDependencies(doc, base, mine, theirs, ctx);
   cleanDanglingPageLinks(doc);
+  if (locks.size > 0) {
+    const enforced = enforceLocks(theirs, doc, locks, { itemKind: "app" });
+    if (enforced.reverted.length > 0) {
+      doc = enforced.result;
+      for (const rev of enforced.reverted) {
+        if (!ctx.conflicts.some((c) => c.kind === "locked" && c.field === rev.path)) {
+          ctx.conflicts.push(buildConflict({
+            itemKind: "app", itemId: ctx.itemId, kind: "locked", field: rev.path, label: rev.path,
+            base: rev.after, mine: rev.before, theirs: rev.after,
+          }));
+        }
+      }
+    }
+  }
   doc = canonicalAppDoc(doc);
 
   // 8. Auto-apply remembered answers so the same question never comes twice.
@@ -1613,7 +1713,7 @@ export function merge<T>(base: T, mine: T, theirs: T, opts: MergeOptions = {}): 
   }
   const itemKind: SetupItemKind = opts.itemKind ?? "fact";
   const itemId = opts.itemId ?? (isObj(mine) && typeof mine.id === "string" ? mine.id : "item");
-  const locks = new Set(opts.locks ?? []);
+  const locks = normalizeLocks(opts.locks);
   const ctx: MergeCtx = { itemKind, itemId, locks, conflicts: [] };
 
   let result = mergeGenericValue(base, mine, theirs, "", itemLabel(mine ?? theirs, itemKind), ctx) as T;
@@ -1655,8 +1755,33 @@ export function apply<T>(
       remaining.push(c);
       continue;
     }
+    if (c.kind === "locked") {
+      // A person's locked change is NEVER kept — not by "mine", "combine", or `{ custom }`.
+      // Only "theirs" acknowledges the notice so the person is told once.
+      if (ans.answer === "theirs") {
+        if (c.field === "*" && c.theirs !== undefined) {
+          next = structuredClone(c.theirs) as T;
+        } else if (c.field !== "*" && c.theirs !== undefined) {
+          if (isAppDocValue(next)) {
+            const candidate = structuredClone(next);
+            applyAppConflictChoice(candidate, c, c.theirs);
+            cleanDanglingPageLinks(candidate);
+            const canon = canonicalAppDoc(candidate);
+            if (AppDocSchema.safeParse(canon).success && staticCheckApp(canon).ok) {
+              next = canon as unknown as T;
+            }
+          } else {
+            next = setAtPath(next, c.field, c.theirs) as T;
+          }
+        }
+        applied.push(ans);
+      } else {
+        remaining.push(c);
+      }
+      continue;
+    }
     if (ans.answer === "mine") {
-      // `mine` is already in `result` (except for `locked`, which stays on `theirs`).
+      // `mine` is already in `result`.
       applied.push(ans);
       continue;
     }
