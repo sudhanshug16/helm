@@ -1580,8 +1580,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int nshow) {
     $keepFile = Join-Path $truncDir "keep-me.txt"
     Set-Content -Path $keepFile -Value "user-file-must-survive"
     $truncExe = Join-Path $truncDir "Helm_1.0.0_x64.exe"
+    # Truncate the last 64 bytes (removes the HLMZ0001 footer + tail of ZIP while keeping the PE stub valid & runnable).
     $origBytes = [System.IO.File]::ReadAllBytes($exe1)
-    [System.IO.File]::WriteAllBytes($truncExe, $origBytes[0..([Math]::Min(131072, $origBytes.Length - 64))])
+    [System.IO.File]::WriteAllBytes($truncExe, $origBytes[0..($origBytes.Length - 65)])
     $truncProc = Start-Process -FilePath $truncExe -ArgumentList @("/S", "/NO-LAUNCH", "/NO-PATH", "/NO-SHORTCUTS") -PassThru -Wait
     if ($truncProc.ExitCode -eq 0) { throw "Truncated installer exited 0 instead of failing!" }
     if (-not (Test-Path $keepFile)) { throw "Truncated installer deleted unrelated file in download folder!" }
