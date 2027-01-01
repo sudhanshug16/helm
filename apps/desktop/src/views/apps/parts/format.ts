@@ -175,22 +175,99 @@ export function formatClockTime(isoOrMs: string | number | undefined, nowMs: num
   return `${formatDateHuman(date, nowMs)}, ${time}`;
 }
 
-export function formatNumber(value: unknown): string {
+export interface ColumnNumberStyle {
+  fractionDigits?: number;
+  currency?: string;
+}
+
+const MONEY_FIELD_RE =
+  /(?:^|[_\s-])(price|amount|total|subtotal|cost|fee|payout|revenue|balance|refund|tip|tax|spend|budget|usd|eur|gbp|dollars?)(?:$|[_\s-])|[$€£]/i;
+
+/**
+ * Inspect a numeric column across visible rows so money and decimals format alike
+ * in the same column (`$22.50`, `$34.00`; or `4.2`, `5.0` when any row has decimals).
+ */
+export function detectColumnNumberStyle(
+  column: StudioColumn,
+  rows: readonly StudioRow[],
+  doc: AppDoc,
+  results: StudioQueryResults,
+): ColumnNumberStyle {
+  const hint = `${column.field} ${column.label}`;
+  const isMoney = MONEY_FIELD_RE.test(hint) && !/(?:count|qty|quantity|bags|items|orders|num|index|id)\b/i.test(hint);
+  let currency: string | undefined;
+  if (isMoney) {
+    if (/€|\beur\b/i.test(hint)) currency = "EUR";
+    else if (/£|\bgbp\b/i.test(hint)) currency = "GBP";
+    else if (/\$|\busd\b|\bdollars?\b/i.test(hint)) currency = "USD";
+    else {
+      // Check row-level `currency` field if present.
+      for (const row of rows.slice(0, 10)) {
+        const rowCur = readField(row, "currency");
+        if (typeof rowCur === "string" && /^[A-Z]{3}$/i.test(rowCur.trim())) {
+          currency = rowCur.trim().toUpperCase();
+          break;
+        }
+      }
+      if (!currency && /(?:total|amount|price|cost|fee|payout|revenue|balance|refund|subtotal|spend)/i.test(hint)) {
+        currency = "USD";
+      }
+    }
+    return { fractionDigits: 2, ...(currency ? { currency } : {}) };
+  }
+
+  let maxDecimals = 0;
+  for (const row of rows.slice(0, 50)) {
+    const raw = cellValue(doc, column, row, results);
+    const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+    if (!Number.isFinite(n)) continue;
+    if (!Number.isInteger(n)) {
+      const frac = String(n).split(".")[1]?.length ?? 0;
+      if (frac > maxDecimals) maxDecimals = Math.min(2, frac);
+    }
+  }
+  return maxDecimals > 0 ? { fractionDigits: maxDecimals } : {};
+}
+
+export function formatNumber(value: unknown, style?: ColumnNumberStyle): string {
   const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
   if (!Number.isFinite(n)) return value === undefined || value === null || value === "" ? EMPTY_MARK : String(value);
+  if (style?.currency) {
+    try {
+      return n.toLocaleString("en-US", {
+        style: "currency",
+        currency: style.currency,
+        minimumFractionDigits: style.fractionDigits ?? 2,
+        maximumFractionDigits: style.fractionDigits ?? 2,
+      });
+    } catch {
+      // Fall through to plain fixed-decimal formatting if unknown currency code.
+    }
+  }
+  if (style?.fractionDigits !== undefined) {
+    return n.toLocaleString("en-US", {
+      minimumFractionDigits: style.fractionDigits,
+      maximumFractionDigits: style.fractionDigits,
+    });
+  }
   return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-export function formatCellText(value: unknown, format: StudioFormat | undefined, nowMs: number = Date.now()): string {
+export function formatCellText(
+  value: unknown,
+  format: StudioFormat | undefined,
+  nowMs: number = Date.now(),
+  numberStyle?: ColumnNumberStyle,
+): string {
   if (value === undefined || value === null || value === "") return EMPTY_MARK;
   if (Array.isArray(value)) {
-    return value.length > 0 ? value.map((v) => formatCellText(v, format, nowMs)).join(", ") : EMPTY_MARK;
+    return value.length > 0 ? value.map((v) => formatCellText(v, format, nowMs, numberStyle)).join(", ") : EMPTY_MARK;
   }
   if (typeof value === "object") return JSON.stringify(value);
   if (typeof value === "boolean") return value ? "Yes" : "No";
   switch (format) {
     case "number":
-      return formatNumber(value);
+      return formatNumber(value, numberStyle);
     case "date":
       return formatDateHuman(value, nowMs);
     case "datetime":

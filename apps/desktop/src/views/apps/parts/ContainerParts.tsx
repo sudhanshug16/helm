@@ -228,9 +228,11 @@ export function ColumnsPart({
       }
     >
       {component.columns.map((col) => (
-        <div key={col.id} className="flex min-w-0 flex-col gap-4">
+        <div key={col.id} className="flex h-full min-w-0 flex-col gap-4">
           {col.children.map((childId, i) => (
-            <Fragment key={childId}>{ctx.renderComponent(childId, i)}</Fragment>
+            <div key={childId} className={allSingleStats ? "h-full" : undefined}>
+              {ctx.renderComponent(childId, i)}
+            </div>
           ))}
         </div>
       ))}

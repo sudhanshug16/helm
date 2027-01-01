@@ -98,12 +98,16 @@ export interface AppPageViewProps {
   siteNames?: Readonly<Record<string, string>>;
   /** Hide the built-in app header if the parent shell supplies its own. */
   hideHeader?: boolean;
+  /** Embed directly inside a parent scroll shell (omits outer scroll `<main>`, duplicate offline/changing banners). */
+  embedded?: boolean;
   /** Optional extra controls placed on the right side of the header (used by A6). */
   headerExtra?: ReactNode;
   /** Optional wrapper around each rendered part (used by A6's Changing mode). */
   wrapPart?: (componentId: ComponentId, component: StudioComponent, body: ReactNode, index: number) => ReactNode;
   /** Shown when a page has zero parts. */
   emptyPage?: ReactNode;
+  /** Optional trailing slot rendered right below the page parts (used by Changing mode's final `+` inserter). */
+  afterPage?: ReactNode;
   /** Called when clicking Back on the root page. */
   onBack?: () => void;
   /** Called when clicking the quiet "Change" button in the header. */
@@ -140,9 +144,11 @@ export function AppPageView(props: AppPageViewProps) {
     appNames,
     siteNames,
     hideHeader = false,
+    embedded = false,
     headerExtra,
     wrapPart,
     emptyPage,
+    afterPage,
     onBack,
     onChangePage,
     onPromotedAutoPage,
@@ -1140,7 +1146,7 @@ export function AppPageView(props: AppPageViewProps) {
       )}
 
       {/* Sticky Offline Banner (always visible regardless of scroll!) */}
-      {isOffline && (
+      {!embedded && isOffline && (
         <OfflineBanner
           {...((pageResult?.fetchedAt ?? previousResult?.fetchedAt) ? { fetchedAt: pageResult?.fetchedAt ?? previousResult?.fetchedAt } : {})}
           now={now}
@@ -1150,7 +1156,7 @@ export function AppPageView(props: AppPageViewProps) {
       )}
 
       {/* Changing mode dry-run notice */}
-      {mode === "changing" && (
+      {!embedded && mode === "changing" && (
         <div
           role="status"
           data-changing-banner
@@ -1180,24 +1186,9 @@ export function AppPageView(props: AppPageViewProps) {
         </div>
       )}
 
-      {/* Scrollable Page Canvas */}
-      <main className="min-h-0 flex-1 overflow-y-auto">
-        <div className={cx("mx-auto flex w-full max-w-[1360px] flex-col gap-5", narrow ? "px-3.5 py-4" : "px-6 py-5")}>
-          {/* Missing / unconsented connection banners */}
-          {pendingConnections.length > 0 && (
-            <div className="flex flex-col gap-2">
-              {pendingConnections.map((match) => (
-                <ConnectionSlotBanner
-                  key={match.slot}
-                  match={match}
-                  {...(onOpenConnections ? { onOpenConnections } : {})}
-                  onBindSlot={handleBindSlot}
-                />
-              ))}
-            </div>
-          )}
-
-          {/* Page parts */}
+      {/* Page Canvas */}
+      {embedded ? (
+        <div className="flex min-w-0 flex-col gap-5">
           {!page ? (
             <div role="status" className="rounded-xl border border-line bg-surface px-5 py-10 text-center text-sm text-fg-2">
               This page isn’t in the app anymore.
@@ -1209,10 +1200,49 @@ export function AppPageView(props: AppPageViewProps) {
               </div>
             )
           ) : (
-            page.components.map((componentId, i) => renderComponent(componentId, i))
+            <>
+              {page.components.map((componentId, i) => renderComponent(componentId, i))}
+              {afterPage}
+            </>
           )}
         </div>
-      </main>
+      ) : (
+        <main className="min-h-0 flex-1 overflow-y-auto">
+          <div className={cx("mx-auto flex w-full max-w-[1360px] flex-col gap-5", narrow ? "px-3.5 py-4" : "px-6 py-5")}>
+            {/* Missing / unconsented connection banners */}
+            {pendingConnections.length > 0 && (
+              <div className="flex flex-col gap-2">
+                {pendingConnections.map((match) => (
+                  <ConnectionSlotBanner
+                    key={match.slot}
+                    match={match}
+                    {...(onOpenConnections ? { onOpenConnections } : {})}
+                    onBindSlot={handleBindSlot}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Page parts */}
+            {!page ? (
+              <div role="status" className="rounded-xl border border-line bg-surface px-5 py-10 text-center text-sm text-fg-2">
+                This page isn’t in the app anymore.
+              </div>
+            ) : page.components.length === 0 ? (
+              emptyPage ?? (
+                <div role="status" className="rounded-xl border border-dashed border-line-2 px-5 py-12 text-center text-sm text-fg-3">
+                  {page.emptyText ?? "Nothing on this page yet."}
+                </div>
+              )
+            ) : (
+              <>
+                {page.components.map((componentId, i) => renderComponent(componentId, i))}
+                {afterPage}
+              </>
+            )}
+          </div>
+        </main>
+      )}
 
       {/* Quiet Toast */}
       {toast && (
@@ -1220,6 +1250,7 @@ export function AppPageView(props: AppPageViewProps) {
           role="status"
           aria-live="polite"
           data-app-toast
+          data-action-notice
           className="fixed bottom-5 left-1/2 z-50 flex max-w-[min(460px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-xl border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-xs font-medium text-fg shadow-pop animate-pop-in"
         >
           <span

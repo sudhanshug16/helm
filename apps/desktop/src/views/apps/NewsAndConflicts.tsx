@@ -111,7 +111,7 @@ export function NewsAndConflicts({
           role="region"
           aria-label="Update questions"
           data-app-question-cards
-          className="flex flex-col gap-2.5 rounded-xl border border-warn/30 bg-surface p-3.5 shadow-card"
+          className="flex flex-col gap-3 rounded-xl border border-warn/30 bg-surface p-4 shadow-card"
         >
           <div className="flex items-center gap-2 text-xs font-medium text-fg">
             <HelpCircle size={14} className="shrink-0 text-warn" />
@@ -129,24 +129,28 @@ export function NewsAndConflicts({
             </p>
           )}
 
-          <div className="flex flex-col gap-2.5">
-            {conflicts.map((item) => {
+          <div className="flex flex-col gap-3">
+            {conflicts.map((item, cIdx) => {
               const busy = busyKey?.startsWith(`q:${item.id}:`);
+              const single = conflicts.length === 1;
               return (
                 <div
                   key={item.id}
                   data-question-card={item.id}
-                  className="flex flex-col gap-2.5 rounded-lg border border-line bg-field p-3"
+                  className={cx(
+                    "flex flex-col gap-2.5",
+                    !single && cIdx > 0 && "border-t border-line pt-3",
+                  )}
                 >
                   <p className="text-sm font-medium text-fg">{item.question}</p>
 
                   {(item.mine !== undefined || item.theirs !== undefined) && (
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      <div className="rounded-lg border border-line bg-surface px-3 py-2">
+                      <div className="rounded-lg border border-line bg-field px-3 py-2">
                         <span className="text-2xs font-medium text-fg-3">Yours</span>
                         <p className="mt-0.5 text-xs text-fg">{describeConflictValue(item.mine)}</p>
                       </div>
-                      <div className="rounded-lg border border-line bg-surface px-3 py-2">
+                      <div className="rounded-lg border border-line bg-field px-3 py-2">
                         <span className="text-2xs font-medium text-fg-3">New from company</span>
                         <p className="mt-0.5 text-xs text-fg">{describeConflictValue(item.theirs)}</p>
                       </div>
@@ -157,6 +161,7 @@ export function NewsAndConflicts({
                     {item.options.map((opt, idx) => {
                       const key = `q:${item.id}:${opt.id}`;
                       const isThisBusy = busyKey === key;
+                      const isSafePrimary = opt.id === "mine" || (!item.options.some((o) => o.id === "mine") && idx === 0);
                       return (
                         <button
                           key={opt.id}
@@ -165,10 +170,10 @@ export function NewsAndConflicts({
                           onClick={() => void run(key, () => onResolveConflict(item.id, mapConflictChoice(opt.id)))}
                           className={cx(
                             "btn h-8 px-3 text-xs",
-                            idx === 0 && "btn-primary",
+                            isSafePrimary && "btn-primary",
                           )}
                         >
-                          {isThisBusy && <Spinner size={12} className={idx === 0 ? "text-primary-ink" : undefined} />}
+                          {isThisBusy && <Spinner size={12} className={isSafePrimary ? "text-primary-ink" : undefined} />}
                           {opt.label}
                         </button>
                       );

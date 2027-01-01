@@ -148,6 +148,7 @@ export function ConfirmActionSheet({
           <section
             aria-label="What Helm will send"
             data-helm-action-summary
+            data-unforgeable-summary
             className="rounded-xl border border-line bg-field p-3.5"
           >
             <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.04em] text-fg-2 uppercase">
@@ -160,25 +161,27 @@ export function ConfirmActionSheet({
               )}
             </div>
 
-            <dl className="grid grid-cols-[minmax(88px,120px)_minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
-              <dt className="text-fg-3">Connection</dt>
-              <dd className="min-w-0 font-medium text-fg selectable">{pending.summary.connection}</dd>
+            <p className="mb-2.5 text-xs leading-relaxed text-fg">
+              <strong className="font-medium">{plainIdentifier(pending.summary.tool)}</strong> via{" "}
+              <strong className="font-medium">{pending.summary.connection}</strong>
+            </p>
 
-              <dt className="text-fg-3">Action</dt>
-              <dd className="min-w-0 text-fg selectable">
-                <span className="block font-medium">{plainIdentifier(pending.summary.tool)}</span>
-                <span className="block font-mono text-[11px] text-fg-3">{pending.summary.tool}</span>
-              </dd>
+            {argEntries.length > 0 && (
+              <dl className="grid grid-cols-[minmax(88px,120px)_minmax(0,1fr)] gap-x-3 gap-y-2 text-xs">
+                {argEntries.map(([key, value]) => (
+                  <div key={key} className="contents">
+                    <dt className="truncate text-fg-3" title={key}>
+                      {plainIdentifier(key)}
+                    </dt>
+                    <dd className="min-w-0 break-words text-fg selectable">{formatSummaryArgValue(value)}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
 
-              {argEntries.map(([key, value]) => (
-                <div key={key} className="contents">
-                  <dt className="truncate text-fg-3" title={key}>
-                    {plainIdentifier(key)}
-                  </dt>
-                  <dd className="min-w-0 break-words text-fg selectable">{formatSummaryArgValue(value)}</dd>
-                </div>
-              ))}
-            </dl>
+            <p className="mt-2.5 border-t border-line pt-2 font-mono text-[11px] text-fg-3 selectable">
+              {pending.summary.connection} · {pending.summary.tool}
+            </p>
           </section>
 
           {pending.uncertainMessage && (

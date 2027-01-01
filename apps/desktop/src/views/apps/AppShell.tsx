@@ -748,10 +748,13 @@ export function AppShell({
               doc={displayDoc}
               pageId={displayPageId}
               pageData={pageData}
+              api={api}
+              origin={summary.origin}
               loading={pageLoading}
               offline={isOffline}
               readOnlyPreview={Boolean(previewVersion)}
               fromCompany={Boolean(summary.origin)}
+              now={now}
               onNavigate={handleNavigate}
               onRefresh={() => void loadPage({ fresh: true })}
               filters={filters}
@@ -767,6 +770,8 @@ export function AppShell({
               onRunAction={(req) => handleRunAction(req)}
               onAskHelmFix={handleAskHelmFix}
               onTellOwner={(detail, cid) => void handleTellOwner(detail, cid)}
+              onOpenConnections={() => useHelmStore.getState().openSettings("integrations")}
+              onOpenOtherApp={onOpenOtherApp}
             />
           </div>
         </main>

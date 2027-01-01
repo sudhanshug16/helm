@@ -685,6 +685,7 @@ export function AppEditor({
               doc={workingDoc}
               pageId={pageId}
               pageData={pageData}
+              origin={summary.origin}
               loading={pageLoading}
               offline={offline}
               editing

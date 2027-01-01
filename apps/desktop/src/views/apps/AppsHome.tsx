@@ -87,7 +87,7 @@ export function AppsHome(props: AppsHomeProps) {
   const matches = (name: string, about: string) =>
     !q || name.toLowerCase().includes(q) || about.toLowerCase().includes(q);
 
-  const { yours, fromCompany, moreFromCompany } = useMemo(() => {
+  const { yours, fromCompany, moreFromCompany, sharedNames } = useMemo(() => {
     const installed = apps ?? [];
     const installedHubIds = new Set(installed.map((a) => a.origin?.hubAppId).filter(Boolean));
     const yoursList = installed.filter((a) => !a.origin && matches(a.name, a.about));
@@ -99,7 +99,16 @@ export function AppsHome(props: AppsHomeProps) {
         && !installedHubIds.has(c.hubAppId)
         && matches(c.name, c.about),
     );
-    return { yours: yoursList, fromCompany: companyList, moreFromCompany: moreList };
+    const personalNameSet = new Set(installed.filter((a) => !a.origin).map((a) => a.name.trim().toLowerCase()));
+    const companyNameSet = new Set([
+      ...installed.filter((a) => Boolean(a.origin)).map((a) => a.name.trim().toLowerCase()),
+      ...(catalogue ?? []).map((c) => c.name.trim().toLowerCase()),
+    ]);
+    const dupNames = new Set<string>();
+    for (const n of personalNameSet) {
+      if (companyNameSet.has(n)) dupNames.add(n);
+    }
+    return { yours: yoursList, fromCompany: companyList, moreFromCompany: moreList, sharedNames: dupNames };
   }, [apps, catalogue, q]);
 
   const submitPrompt = () => {
@@ -180,6 +189,11 @@ export function AppsHome(props: AppsHomeProps) {
           >
             <span className="flex max-w-full items-center gap-2">
               <span className="truncate text-[14px] font-medium text-fg">{app.name}</span>
+              {sharedNames.has(app.name.trim().toLowerCase()) && (
+                <span className="rounded-md border border-line bg-field px-1.5 py-0.5 text-[10.5px] font-medium text-fg-2 shrink-0">
+                  {isCompany ? "Company copy" : "Your own"}
+                </span>
+              )}
               {app.conflictCount > 0 && (
                 <span className="pill pill-warn shrink-0">Question</span>
               )}
@@ -365,16 +379,24 @@ export function AppsHome(props: AppsHomeProps) {
             )}
           </div>
           {props.onCheckUpdates && !offline && (
-            <button
-              type="button"
-              disabled={busy === "updates"}
-              onClick={() => void run("updates", props.onCheckUpdates!)}
-              title="Check for updates"
-              className="btn h-9 shrink-0 px-3 text-xs"
+            <MenuButton
+              label="More app actions"
+              align="right"
+              width={200}
+              buttonClassName="btn h-9 shrink-0 px-2.5 text-xs"
+              button={busy === "updates" ? <Spinner size={13} /> : <Ellipsis size={15} />}
             >
-              {busy === "updates" ? <Spinner size={13} /> : <RefreshCw size={13} />}
-              <span className="hidden sm:inline">Check updates</span>
-            </button>
+              {(close) => (
+                <MenuItem
+                  icon={<RefreshCw size={14} />}
+                  title="Check updates"
+                  onClick={() => {
+                    close();
+                    void run("updates", props.onCheckUpdates!);
+                  }}
+                />
+              )}
+            </MenuButton>
           )}
         </div>
 

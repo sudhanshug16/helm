@@ -17,6 +17,16 @@ const scalarOf = (value: unknown): StudioScalar | undefined =>
     ? value
     : undefined;
 
+/** Pluralize a filter label cleanly for "All …" placeholder options ("Zone" -> "All zones", "Status" -> "All statuses"). */
+function allOptionLabel(label: string): string {
+  const lower = label.trim().toLowerCase();
+  if (!lower) return "All";
+  if (/(?:status|class|address|bus|box|batch|branch|watch|dish)$/.test(lower)) return `All ${lower}es`;
+  if (/[^aeiou]y$/.test(lower)) return `All ${lower.slice(0, -1)}ies`;
+  if (lower.endsWith("s")) return `All ${lower}`;
+  return `All ${lower}s`;
+}
+
 export function FilterPart({
   ctx,
   componentId,
@@ -124,7 +134,7 @@ function FilterField({
             onChange(raw === "" ? undefined : (opt?.value ?? raw), false);
           }}
         >
-          <option value="">{`All ${field.label.toLowerCase()}`}</option>
+          <option value="">{allOptionLabel(field.label)}</option>
           {field.options?.map((opt) => (
             <option key={String(opt.value)} value={String(opt.value)}>
               {opt.label}

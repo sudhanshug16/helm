@@ -920,19 +920,19 @@ describe("Interactive journey & failure recovery (happy-dom)", () => {
 
     // Sticky offline bar with saved clock time
     expect(view.container.querySelector("[data-app-offline-bar]")?.textContent).toContain("You're offline.");
-    // In-place error card with Try again, Ask Helm to fix it, and Tell the owner
+    // In-place error card with Try again, Fix with Helm, and Tell the owner (A5 AppPageView canonical copy)
     const errBox = view.container.querySelector("[data-part-error]")!;
-    expect(errBox.textContent).toContain("Needs a quick update");
+    expect(errBox.textContent).toContain("Needs update");
     expect(errBox.textContent).toContain("Try again");
-    expect(errBox.textContent).toContain("Ask Helm to fix it");
+    expect(errBox.textContent).toContain("Fix with Helm");
     expect(errBox.textContent).toContain("Tell the owner");
 
     // Clicking "Tell the owner" calls apps.flagIssue
     await click(button(errBox, "Tell the owner"));
     expect(calls).toContain(`apps.flagIssue:${doc.id}`);
 
-    // Clicking "Ask Helm to fix it" enters Changing mode with the problem prefilled in chat
-    await click(button(errBox, "Ask Helm to fix it"));
+    // Clicking "Fix with Helm" enters Changing mode with the problem prefilled in chat
+    await click(button(errBox, "Fix with Helm"));
     expect(view.container.querySelector("[data-app-editor]")).toBeTruthy();
   });
 

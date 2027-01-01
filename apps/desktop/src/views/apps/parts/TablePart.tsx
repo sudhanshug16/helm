@@ -42,6 +42,7 @@ import {
   BADGE_CLASSES,
   BADGE_DOT_CLASSES,
   computeColumnWidths,
+  detectColumnNumberStyle,
   EMPTY_MARK,
   formatCellText,
   formatDateTimeHuman,
@@ -50,6 +51,7 @@ import {
   rowDisplayLabel,
   stableRowKey,
   stateBadgeTone,
+  type ColumnNumberStyle,
 } from "./format";
 import { InlineActionErrorBar, PartErrorCard, RefreshHairline, SkeletonBar, StaleDataStrip } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
@@ -164,13 +166,17 @@ export function TablePart({
     return () => cancelAnimationFrame(raf);
   }, [ctx.focusRow, rows, table, viewportHeight]);
 
-  // Compute smart column widths and numeric flags once per rows/columns snapshot.
+  // Compute smart column widths, numeric flags, and consistent decimal/currency styles once per snapshot.
   const colMeta = useMemo(() => {
-    return columns.map((col) => ({
-      column: col,
-      numeric: isNumericColumn(col, rows, ctx.doc, ctx.studioResults),
-      widths: computeColumnWidths(col, rows, ctx.doc, ctx.studioResults, ctx.now),
-    }));
+    return columns.map((col) => {
+      const numeric = isNumericColumn(col, rows, ctx.doc, ctx.studioResults);
+      return {
+        column: col,
+        numeric,
+        numberStyle: numeric ? detectColumnNumberStyle(col, rows, ctx.doc, ctx.studioResults) : undefined,
+        widths: computeColumnWidths(col, rows, ctx.doc, ctx.studioResults, ctx.now),
+      };
+    });
   }, [columns, rows, ctx.doc, ctx.studioResults, ctx.now]);
 
   const sort: StudioSort | undefined = queryId
@@ -626,7 +632,7 @@ export function TablePart({
                               </td>
                             )}
 
-                            {colMeta.map(({ column, numeric, widths }, cIdx) => {
+                            {colMeta.map(({ column, numeric, numberStyle, widths }, cIdx) => {
                               const raw = cellValue(ctx.doc, column, row, ctx.studioResults);
                               const isPrimary = cIdx === 0;
                               return (
@@ -647,6 +653,7 @@ export function TablePart({
                                     rowKey={rowKey}
                                     isPrimary={isPrimary}
                                     numeric={numeric}
+                                    {...(numberStyle ? { numberStyle } : {})}
                                     clickableRow={clickable}
                                   />
                                 </td>
@@ -889,6 +896,7 @@ export function CellValueDisplay({
   now,
   compact,
   numeric,
+  numberStyle,
   isPrimary,
   multiline,
 }: {
@@ -897,6 +905,7 @@ export function CellValueDisplay({
   now: number;
   compact?: boolean;
   numeric?: boolean;
+  numberStyle?: ColumnNumberStyle;
   isPrimary?: boolean;
   multiline?: boolean;
 }) {
@@ -959,7 +968,7 @@ export function CellValueDisplay({
       </span>
     );
   }
-  const text = formatCellText(value, numeric ? "number" : format, now);
+  const text = formatCellText(value, numeric ? "number" : format, now, numberStyle);
   return (
     <span
       className={cx(
@@ -982,6 +991,7 @@ function CellContent({
   rowKey,
   isPrimary,
   numeric,
+  numberStyle,
   clickableRow,
 }: {
   ctx: AppPageContext;
@@ -991,6 +1001,7 @@ function CellContent({
   rowKey: string;
   isPrimary: boolean;
   numeric: boolean;
+  numberStyle?: ColumnNumberStyle;
   clickableRow: boolean;
 }) {
   if (column.link && value !== undefined && value !== null && value !== "") {
@@ -1012,6 +1023,7 @@ function CellContent({
         {...(column.format ? { format: column.format } : {})}
         now={ctx.now}
         numeric={numeric}
+        {...(numberStyle ? { numberStyle } : {})}
         isPrimary={isPrimary}
       />
     </div>

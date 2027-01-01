@@ -401,6 +401,8 @@ function MetricWidget({
 
   if (c.kind === "stat") {
     const compact = ctx.containerWidth > 0 && ctx.containerWidth < 560;
+    // Tile colours only when they carry semantic status meaning (warning, danger, success).
+    const meaningfulTone = tone === "warning" || tone === "danger" || tone === "success" ? tone : "neutral";
     return (
       <div
         role="group"
@@ -408,20 +410,22 @@ function MetricWidget({
         data-app-part="stat"
         data-part-id={componentId}
         className={cx(
-          "flex flex-col gap-1 rounded-xl border border-line bg-surface shadow-card transition-opacity",
+          "flex h-full flex-col justify-between gap-1 rounded-xl border border-line bg-surface shadow-card transition-opacity",
           compact ? "p-2.5" : "p-4",
           source?.refreshing && "opacity-60",
         )}
       >
-        <span className={cx("flex items-center gap-1.5 font-medium text-fg-2", compact ? "truncate text-[11px]" : "text-xs")}>
-          {tone !== "neutral" && <span className={cx("size-1.5 shrink-0 rounded-full", TONE_FILL[tone])} aria-hidden />}
+        <span className={cx("flex items-center gap-1.5 font-medium text-fg-2", compact ? "truncate text-[11px]" : "truncate text-xs")}>
+          {meaningfulTone !== "neutral" && (
+            <span className={cx("size-1.5 shrink-0 rounded-full", TONE_FILL[meaningfulTone])} aria-hidden />
+          )}
           <span className="truncate">{c.label}</span>
         </span>
         <span
           className={cx(
             "font-semibold tracking-[-0.02em] tnum",
             compact ? "text-[20px] leading-6" : "text-[26px] leading-8",
-            tone === "neutral" ? "text-fg" : TONE_TEXT[tone],
+            meaningfulTone === "neutral" ? "text-fg" : TONE_TEXT[meaningfulTone],
           )}
         >
           {num !== undefined ? compactStat(num) : raw !== undefined && raw !== null ? String(raw) : "—"}
