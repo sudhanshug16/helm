@@ -1,7 +1,7 @@
 import type { HelmCore } from "@helm/core";
 import { z } from "zod";
 import type { ConnectorConfig } from "@helm/protocol";
-import type { Logger } from "../../util/log";
+import { errorMessage, type Logger } from "../../util/log";
 import type { EventBus } from "../bus";
 
 /* ========================================================================== */
@@ -181,7 +181,7 @@ export class CronScheduler {
       const now = (this.opts.clock ?? (() => new Date()))().getTime();
       const delay = 60_000 - (now % 60_000) + 50;
       this.timer = setTimeout(() => {
-        void this.tick();
+        void this.tick().catch((e) => this.opts.logger.warn("cron tick failed", { error: errorMessage(e) }));
         schedule();
       }, delay);
     };

@@ -268,7 +268,12 @@ export class SlackConnector {
 
   private setStatus(connector: ConnectorConfig, status: ConnectorStatus, message?: string): void {
     this.status = status;
-    publishConnectorStatus(this.opts.core, connector, status, message);
+    try {
+      publishConnectorStatus(this.opts.core, connector, status, message);
+    } catch (e) {
+      // With a full disk. The socket goes on, and is opened again when it closes.
+      this.opts.logger.warn("slack status could not be stored", { status, error: errorMessage(e) });
+    }
   }
 
   private async openSocket(config: SocketConfig): Promise<void> {
