@@ -241,3 +241,10 @@ export function pickPod({ order, off }: RunPlacement, online: readonly string[],
   const on = online.filter((p) => !off.some((podId) => podId === p));
   return order.map((p) => (p === "here" ? here : p)).find((p) => !!p && on.includes(p)) ?? [...on].sort()[0];
 }
+
+/** Shared words for a turn that waits for the Hub, waits for an offline computer, or moved between computers. */
+export const RUN_CHECKING_TEXT = "Waiting for Helm Hub…";
+export const RUN_CHECKING_WHY = "While it does not answer, another computer may have gone on with this.";
+export const runWaitingText = (computer: string): string => `Waiting for ${computer}`;
+export const runMovedText = ({ from, to, back }: { from?: string; to?: string; back: boolean }): string =>
+  back ? `Back on ${to}` : `Went on on ${to} after ${from} went offline. Something may be left over on ${from}.`;

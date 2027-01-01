@@ -166,9 +166,9 @@ export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCal
 /* Runs                                                                     */
 /* ------------------------------------------------------------------------ */
 
-/** `doing`: what its calls do right now, in words. `waitsFor`: the computer that it waits for. */
-export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor }: { doing?: string; waitsFor?: string } = {}): string {
-  if (waitsFor) return `Waiting for ${waitsFor}`;
+/** `doing`: what its calls do right now, in words. `pause`: why it waits (Hub or offline computer). */
+export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, pause }: { doing?: string; pause?: string } = {}): string {
+  if (pause) return pause;
   switch (run.status) {
     case "queued": return "Queued";
     case "running": return doing ?? "Thinking…";
@@ -180,23 +180,31 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor 
 }
 
 /** Active run status with a live elapsed timer and Stop (`runs.cancel`). */
-export function ActiveRunBar({ run, doing, waitsFor, machineLabel, onCancel, cancelling = false }: {
-  run: AgentRun; doing?: { text: string; since?: string }; waitsFor?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
+export function ActiveRunBar({ run, doing, pause, machineLabel, onCancel, cancelling = false, onContinue, continuing = false }: {
+  run: AgentRun;
+  doing?: { text: string; since?: string };
+  pause?: { checking: boolean; text: string };
+  machineLabel?: string;
+  onCancel?: () => void;
+  cancelling?: boolean;
+  onContinue?: () => void;
+  continuing?: boolean;
 }) {
   const c = useThemeColors();
   const [mountedAt] = useState(() => Date.now());
   const now = useNow(true);
   const started = run.startedAt ? Date.parse(run.startedAt) : mountedAt;
-  const waiting = run.status === "waiting_input" || !!waitsFor;
+  const waiting = run.status === "waiting_input" || !!pause;
   const tone = waiting ? c.gold : run.status === "queued" ? c.muted : c.accent;
   return (
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>
-      <StatusDot color={tone} pulse />
+      <StatusDot color={tone} pulse={!pause || pause.checking} />
       <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
-        {runStatusLabel(run, { doing: doing?.text, waitsFor })}{run.status === "running" && !waitsFor && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
+        {runStatusLabel(run, { doing: doing?.text, pause: pause?.text })}{run.status === "running" && !pause && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
       </Text>
-      {machineLabel && !waitsFor ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
-      <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
+      {pause?.checking && onContinue ? <Button label={continuing ? "Starting…" : "Go on"} size="sm" disabled={continuing} onPress={onContinue} /> : null}
+      {machineLabel && !pause ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
+      {!pause ? <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text> : null}
       {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
     </View>
   );

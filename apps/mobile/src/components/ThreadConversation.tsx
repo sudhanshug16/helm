@@ -7,7 +7,7 @@ import {
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
-import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunWaitsFor, useThreadLive, useThreadPin } from "../lib/helm";
+import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunPause, useThreadLive, useThreadPin } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
@@ -40,7 +40,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const s = useUi();
   const { pod, connection, pods } = useHelm();
   const podNamesById = usePodNames();
-  const waitsFor = useRunWaitsFor();
+  const pauseFor = useRunPause();
   const machineLabelFor = useCallback((podId?: string) => resolveMobilePodLabel(podId, podNamesById, pods), [podNamesById, pods]);
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
@@ -61,6 +61,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     : entries.findLast((entry) => entry.threadId === threadId && entry.state !== "failed" && entry.pinnedPodId !== undefined)?.pinnedPodId;
   const runOn = (chosen === undefined ? pin : chosen) ?? undefined;
   const [cancelling, setCancelling] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
   const pagedOlder = useRef(false);
@@ -152,6 +153,13 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     if (!run || cancelling) return;
     setCancelling(true);
     try { await streamStore.cancelRun(run.id); } catch (failure) { setError(errorText(failure)); } finally { setCancelling(false); }
+  }
+
+  async function continueRun() {
+    const run = threadLive.activeRun;
+    if (!run || continuing) return;
+    setContinuing(true);
+    try { await streamStore.continueRunHere(run.id); } catch (failure) { setError(errorText(failure)); } finally { setContinuing(false); }
   }
 
   async function retry() {
@@ -246,7 +254,8 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
       />
       <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} doing={threadLive.doing} waitsFor={waitsFor(activeRun)} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} doing={threadLive.doing} pause={pauseFor(activeRun)} machineLabel={machineLabelFor(activeRun.podId)}
+            cancelling={cancelling} onCancel={() => void cancelRun()} continuing={continuing} onContinue={() => void continueRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />

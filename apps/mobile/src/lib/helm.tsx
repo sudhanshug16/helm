@@ -12,7 +12,7 @@ import { openDb } from "./open-db";
 import { ChatOutbox, type OutboxEntry } from "./outbox";
 import { PodClient } from "./pod-client";
 import {
-  HelmStreamStore, runWaitsFor, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
+  HelmStreamStore, runPause, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
 } from "./stream-store";
 import { ThemeProvider } from "./theme";
 import { THREAD_LIST_LIMIT } from "./thread-list";
@@ -260,6 +260,7 @@ export function useOutbox(): readonly OutboxEntry[] {
 }
 
 const getAwayPods = () => streamStore.getSnapshot().awayPods;
+const getCheckingRuns = () => streamStore.getSnapshot().checkingRunIds;
 const getPodNames = () => streamStore.getSnapshot().podNamesById;
 
 /** Display names of all known pods (`podId -> name`), kept current by stream summary refreshes. */
@@ -267,11 +268,12 @@ export function usePodNames(): Record<string, string> {
   return useSyncExternalStore(streamStore.subscribe, getPodNames, getPodNames);
 }
 
-/** Says which computer a run waits for, if it is away. */
-export function useRunWaitsFor(): (run: Pick<AgentRun, "podId">) => string | undefined {
+/** Says why a run waits right now: for the Hub (`run.checking`), or for a computer that is away. */
+export function useRunPause(): (run: Pick<AgentRun, "id" | "podId">) => { checking: boolean; text: string } | undefined {
   const away = useSyncExternalStore(streamStore.subscribe, getAwayPods, getAwayPods);
+  const checkingRunIds = useSyncExternalStore(streamStore.subscribe, getCheckingRuns, getCheckingRuns);
   const podNamesById = usePodNames();
-  return useCallback((run) => runWaitsFor(run, { awayPods: away, podNamesById }), [away, podNamesById]);
+  return useCallback((run) => runPause(run, { awayPods: away, checkingRunIds, podNamesById }), [away, checkingRunIds, podNamesById]);
 }
 
 export function useBadges(): Badges {
