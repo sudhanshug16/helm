@@ -623,7 +623,6 @@ export class HelmDaemon {
       reviewerLogin: this.config.github.reviewerLogin,
     });
     this.hubEventRouter = new HubEventRouter({
-      core: this.core,
       events: this.triggerEvents,
       github: this.github,
       slack: this.slack,

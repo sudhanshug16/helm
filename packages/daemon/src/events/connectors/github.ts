@@ -130,7 +130,8 @@ export class GithubConnector {
     const sender = String(((payload.sender ?? {}) as Raw).login ?? "");
     const pr = (payload.pull_request ?? {}) as Raw;
     const tasks = () => this.applyToTasks(name, payload, repo, this.reviewerLogin?.trim().toLowerCase());
-    const chats = () => prs.deliverWebhook(name, payload, delivery, linkedBy(receivedAt));
+    const key = `github:${delivery}`;
+    const chats = () => prs.deliverWebhook(name, payload, delivery, linkedBy(receivedAt), events.chatsOfTriggers(key));
     // A merge ships the task, and that puts its chats away. They are told first.
     const merged = name === "pull_request" && payload.action === "closed" && pr.merged === true;
     if (!merged) tasks();
@@ -140,7 +141,7 @@ export class GithubConnector {
     const selfLogin = (prs.selfLogin ?? (connector && configString(connector, "selfLogin")))?.trim().toLowerCase();
     const selfCaused = Boolean(selfLogin && sender.trim().toLowerCase() === selfLogin);
     events.offer({
-      key: `github:${delivery}`, topic, about: repo, at: receivedAt,
+      key, topic, about: repo, at: receivedAt,
       author: { type: "team_member", id: sender || "github", name: sender || "GitHub" },
       text: `[github ${repo}] ${this.summarize(name, payload)}${typeof about.html_url === "string" ? `\n\n${about.html_url}` : ""}`,
       ...(selfCaused && { selfCaused: true }),

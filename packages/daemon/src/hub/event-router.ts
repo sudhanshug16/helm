@@ -1,11 +1,9 @@
-import type { HelmCore } from "@helm/core";
-import type { HubQueuedEvent, ThreadLink } from "@helm/protocol";
+import type { HubQueuedEvent } from "@helm/protocol";
 import type { GithubConnector } from "../events/connectors/github";
 import type { SlackConnector } from "../events/connectors/slack";
-import { linkedBy, type TriggerEvents } from "../triggers/events";
+import type { TriggerEvents } from "../triggers/events";
 
 export interface HubEventRouterDeps {
-  core: HelmCore;
   events: TriggerEvents;
   github: Pick<GithubConnector, "handleEvent">;
   slack: Pick<SlackConnector, "handleEnvelope">;
@@ -64,18 +62,16 @@ export class HubEventRouter {
   }
 
   private handleGeneric(event: HubQueuedEvent): void {
-    const { core, events } = this.deps;
+    const { events } = this.deps;
     const name = header(event, "x-helm-webhook-name") ?? "webhook";
     const linkKind = header(event, "x-helm-link-kind") ?? "webhook";
     const externalId = header(event, "x-helm-external-id");
-    // A chat can be linked to one thing the webhook is about, or to the whole webhook.
-    const links = [
-      ...(externalId ? core.threadLinks.findWatchedByKind(linkKind, externalId) : []),
-      ...core.threadLinks.findWatchedByKind("webhook", event.webhookId),
-    ].filter(linkedBy(event.receivedAt));
     const happened = { key: `hub:${event.id}`, topic: event.topic, about: name, at: event.receivedAt, text: formatGenericWebhookMessage(event, name, linkKind, externalId) };
-    const told = new Map<string, ThreadLink>(links.map((link) => [link.id, link]));
-    for (const link of told.values()) events.tell(link, { ...happened, author: { type: "system", id: `hub-webhook:${event.webhookId}`, name: `Webhook (${name})` } });
-    events.offer({ ...happened, author: { type: "team_member", id: event.webhookId, name } }, new Set(links.map((link) => link.threadId)));
+    // A chat can be linked to one thing the webhook is about, or to the whole webhook.
+    const told = events.tellLinked(
+      [...(externalId ? [[linkKind, externalId] as const] : []), ["webhook", event.webhookId]],
+      { ...happened, author: { type: "system", id: `hub-webhook:${event.webhookId}`, name: `Webhook (${name})` } }, event.receivedAt,
+    );
+    events.offer({ ...happened, author: { type: "team_member", id: event.webhookId, name } }, told);
   }
 }
