@@ -48,7 +48,7 @@ export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hu
         const got = await run(`${script} || true`);
         check(`${who}: ${what}`, got === "", got);
       };
-      const reaches = (url: string) => settle(async () => !!(await run(`curl -gs -o /dev/null -m 4 '${url}' && echo yes`)));
+      const reaches = (url: string, patience = "-m 4") => settle(async () => !!(await run(`curl -gs -o /dev/null ${patience} '${url}' && echo yes`)));
 
       // Files and processes. The pattern doesn't match itself, in the command that looks.
       await nothing("no file of the other pod is anywhere", `find / -name '${mark}*' -not -path '/proc/*' 2>/dev/null`);
@@ -57,7 +57,7 @@ export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hu
       await nothing("no engine's socket is there", "ls -d /run/podman /run/containers /var/run/docker.sock /run/containerd /run/systemd/private /run/dbus 2>/dev/null");
 
       // The network. What is allowed comes first, or the rest would prove nothing.
-      check(`${who}: the internet and the Hub answer`, (await reaches("https://example.com/")) && (await reaches(`${hub}/healthz`)));
+      check(`${who}: the internet and the Hub answer`, (await reaches("https://example.com/", "-m 15 --retry 3 --retry-all-errors")) && (await reaches(`${hub}/healthz`)));
       const closed = {
         "the other pod": `http://${address}:4242/health`,
         "the other pod's browser": `http://${address.replace(/\d+$/, (last) => String(Number(last) + 1))}:9222/json/version`,
