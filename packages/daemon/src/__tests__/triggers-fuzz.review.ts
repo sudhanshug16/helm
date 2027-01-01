@@ -1165,15 +1165,22 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
             }
           }
 
-          // Check No-Hub Rule: without a Hub, only the home computer starts a time trigger!
+          // Check No-Hub Rule: without a Hub, only the home computer starts a time trigger (epoch 1);
+          // epoch > 1 is only allowed if home handed off because it runs no agents (`off`) or lacked harness sign-in.
           if (scenario.hubMode === "no_hub" && run.triggerId && run.dueAt) {
             const trig = pod.core.getTrigger(run.triggerId);
             if (trig) {
               const home = homeOf(pod.core, trig);
-              if (home !== pod.podId) {
+              const handedOffByHome =
+                run.epoch > 1 &&
+                (pod.core.getRunPlacement().off.includes(home) ||
+                  pod.core.threads
+                    .recentTranscript(run.threadId, 100)
+                    .some((m) => m.authorType === "system" && m.authorId === "helm-continuity" && m.runId === run.id));
+              if (home !== pod.podId && !handedOffByHome) {
                 fail(
                   "NO_HUB_WRONG_POD_STARTED",
-                  `No-Hub: ${pod.name} (${pod.podId}) started due run ${run.id} of ${trig.id}, but homeOf is ${home}`,
+                  `No-Hub: ${pod.name} (${pod.podId}) started due run ${run.id} (ep=${run.epoch}) of ${trig.id}, but homeOf is ${home}`,
                 );
               }
             }
@@ -2180,6 +2187,9 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
     }
   }
 
+  // In No-Hub mode, track the highest dueAt that `home` handled under an older `when` before an unsynced non-home `when` edit arrived.
+  const noHubOldWhenLastDue = new Map<string, number>();
+
   function directSyncPair(from: SimPod, to: SimPod): void {
     if (!from.up || from.cpuFrozen || !to.up || to.cpuFrozen || from.idx === to.idx) return;
     podContext.run(to.podId, () => {
@@ -2191,7 +2201,19 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
         status: "online",
         capabilities: { os: from.alwaysOn ? "linux" : "macos", arch: "arm64" },
       });
+      const beforeWhen = scenario.hubMode === "no_hub"
+        ? new Map(to.core.listTriggers().map((t) => [t.id, { when: JSON.stringify(t.when), lastDue: to.core.runs.lastDue(t.id), home: homeOf(to.core, t) }]))
+        : undefined;
       to.core.pullFrom(from.core);
+      if (beforeWhen) {
+        for (const t of to.core.listTriggers()) {
+          const prev = beforeWhen.get(t.id);
+          if (prev && prev.home === to.podId && prev.when !== JSON.stringify(t.when) && prev.lastDue) {
+            const prevMs = Date.parse(prev.lastDue);
+            noHubOldWhenLastDue.set(t.id, Math.max(noHubOldWhenLastDue.get(t.id) ?? 0, prevMs));
+          }
+        }
+      }
     });
   }
 
@@ -2972,7 +2994,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
     const safeHorizonMs = quiescenceCheckTime - 20_000;
     for (const trig of allTriggers) {
       if (!trig.enabled || trig.deletedAt || trig.when.kind === "event") continue;
-      const sinceMs = Date.parse(trig.since);
+      const sinceMs = Math.max(Date.parse(trig.since), scenario.hubMode === "no_hub" ? (noHubOldWhenLastDue.get(trig.id) ?? 0) : 0);
       if (safeHorizonMs <= sinceMs) continue;
       let expectedDue: Date[];
       try {
@@ -3143,6 +3165,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
       const r = allRuns.find((x) => x.id === runId);
       const thr = refPod.core.getThread(info.threadId);
       if (thr?.pinnedPodId && !ableAwakeIds.has(thr.pinnedPodId)) continue;
+      if (scenario.hubMode === "no_hub" && r && !awakeIds.has(r.podId)) continue;
       if (ableAwakeIds.size === 0) continue;
       if (stopRecords.some((s) => s.runId === runId)) continue;
       if (!r || !isTerminalRunStatus(r.status)) {

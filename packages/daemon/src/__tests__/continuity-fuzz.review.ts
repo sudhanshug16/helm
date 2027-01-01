@@ -403,6 +403,8 @@ interface SentRecord {
   steered: boolean;
   initialRunId?: RunId;
   knownTagsBeforeSend: Set<string>;
+  /** Earlier running runs on this chat whose pod was away with no Hub checkpoint when this message was sent (unclaimable by Rule 1). */
+  leftWithoutCheckpoint: Set<string>;
 }
 
 interface StopRecord {
@@ -1274,6 +1276,11 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
                 if (match) knownTagsBeforeSend.add(match[1]!);
               }
             }
+            const leftWithoutCheckpoint = new Set<string>(
+              pod.core.listActiveRuns()
+                .filter((r) => r.threadId === threadId && r.status === "running" && r.podId !== pod.podId && !hubEverGotCheckpoint.has(r.id) && !pod.continuity.online().includes(r.podId))
+                .map((r) => r.id),
+            );
             const res = pod.core.sendToThread(threadId, {
               authorType: "owner",
               authorId: "owner",
@@ -1292,6 +1299,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
               steered: !!res.steered,
               initialRunId: res.runId,
               knownTagsBeforeSend,
+              leftWithoutCheckpoint,
             });
             log(`  -> sent ${act.msgTag} on ${pod.name} thr=${threadId} run=${res.runId} steered=${res.steered ?? false}`);
           });
@@ -1312,6 +1320,11 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
                   if (match) knownTagsBeforeSend.add(match[1]!);
                 }
               }
+              const leftWithoutCheckpoint = new Set<string>(
+                pod.core.listActiveRuns()
+                  .filter((r) => r.threadId === threadId && r.status === "running" && r.podId !== pod.podId && !hubEverGotCheckpoint.has(r.id) && !pod.continuity.online().includes(r.podId))
+                  .map((r) => r.id),
+              );
               const res = pod.core.sendToThread(threadId, {
                 authorType: "owner",
                 authorId: "owner",
@@ -1330,6 +1343,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
                 steered: !!res.steered,
                 initialRunId: res.runId,
                 knownTagsBeforeSend,
+                leftWithoutCheckpoint,
               });
               log(`  -> burst ${tag} on ${pod.name} thr=${threadId} run=${res.runId} steered=${res.steered ?? false}`);
             });
@@ -1815,6 +1829,9 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
           if (runA?.stays || initRunA?.stays || handedBackA) continue;
           // Rule 3 + lid-open: a run the Hub refused to give away because its computer left the Hub does not hold up the chat.
           if ((a.initialRunId && hubKeptRuns.has(a.initialRunId)) || (runA && hubKeptRuns.has(runA.id))) continue;
+          // Rule 1: a running turn whose computer went offline before any checkpoint reached the Hub cannot be taken over,
+          // so later turns proceed with a leftNote rather than deadlocking the chat until that computer wakes.
+          if ((a.initialRunId && b.leftWithoutCheckpoint.has(a.initialRunId)) || (runA && b.leftWithoutCheckpoint.has(runA.id))) continue;
           if (ansA.msgId !== ansB.msgId && ansA.idx > ansB.idx) {
             fail(
               "WRONG_ANSWER_ORDER",

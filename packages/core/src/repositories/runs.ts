@@ -319,6 +319,14 @@ export class RunRepository {
     return this.ctx.db.get<{ due_at: string | null }>("SELECT MAX(due_at) AS due_at FROM agent_runs WHERE trigger_id = ?", triggerId)?.due_at ?? undefined;
   }
 
+  /** True when a newer multi-miss line of this trigger already covers `dueAt` (e.g. a peer created `dueAt` offline before another pod wrote `Missed N times`). */
+  coveredByMiss(triggerId: string, dueAt: string): boolean {
+    return !!this.ctx.db.get(
+      "SELECT 1 FROM agent_runs WHERE trigger_id = ? AND status = 'skipped' AND due_at > ? AND error LIKE 'Missed % times %' LIMIT 1",
+      triggerId, dueAt,
+    );
+  }
+
   /**
    * The run that acts on a message posted earlier, worked out from the times: with `steer`, one that was active when
    * it was posted, else the first one started since (it read the message from the transcript).

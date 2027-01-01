@@ -1625,3 +1625,30 @@ test("a computer goes on without the Hub only after the Hub has heard that it wi
   time.now += 30_000;
   expect(hubLink.permits).toBe(false);
 });
+
+test("a goodbye after a failed beat sends active checkpoints in its first request", async () => {
+  let fail = true;
+  const { time, bodies, link } = desk(async (answer) => {
+    if (fail) throw new Error("network dropped");
+    return answer;
+  });
+  const of = { runId: "run_01MB6QTA25T4ZCYSVC430ZVR9S", threadId: "thr_01MB6QTA25T4ZCYSVC430ZVR9S", podId: PODS[0], epoch: 1 } as unknown as RunCheckpoint;
+  const record = new RunRecorder(of);
+  let leaving = false;
+  const hubLink = link(PODS[0], () => ({
+    ...SAY_NOTHING,
+    working: [{ runId: of.runId, epoch: 1 }],
+    checkpoints: [record.snapshot()],
+    ...(leaving && { leaving: "sleep" as const }),
+  }));
+  // Prior failure clears `got`.
+  expect(await hubLink.beat({ now: true })).toBe(false);
+  const before = bodies.length;
+  fail = false;
+  leaving = true;
+  time.now += 1_000;
+  expect(await hubLink.beat({ now: true })).toBe(true);
+  const goodbyeBeats = bodies.slice(before);
+  expect(goodbyeBeats[0]?.leaving).toBe("sleep");
+  expect(goodbyeBeats[0]?.checkpoints).toHaveLength(1);
+});

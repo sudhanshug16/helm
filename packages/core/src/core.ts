@@ -1262,7 +1262,10 @@ export class HelmCore {
   stillWanted(run: AgentRun): boolean {
     if (!startedByItself(run)) return true;
     const trigger = this.triggers.get(run.triggerId!);
-    return !!trigger?.enabled && !trigger.deletedAt && !(run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt));
+    if (!trigger?.enabled || trigger.deletedAt) return false;
+    if (run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt)) return false;
+    if (run.dueAt && !run.startedAt && this.runs.coveredByMiss(run.triggerId!, run.dueAt)) return false;
+    return true;
   }
 
   /**
