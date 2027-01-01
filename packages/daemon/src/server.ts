@@ -810,7 +810,10 @@ export class HelmDaemon {
       computers,
       runHub: () => this.runHub(),
       hubSetUp,
-      onLeads: () => this.reloadConnectors(),
+      onLeads: () => {
+        this.reloadConnectors();
+        this.internalEvents.checkPeers();
+      },
       toolProcesses: () => this.cli.processes(),
       files: {
         unsent: () => this.hubSync.unsentFiles(),

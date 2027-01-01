@@ -116,6 +116,8 @@ export interface DeliverGithubPrEventsResult {
   shippedTaskIds: string[];
   updatedLinkIds: string[];
   /** The chats that have the message, also those that had it before. */
+  /** Thread ids that were woken (a turn was started or already exists for this event). */
+  wokenThreadIds: ThreadId[];
   notifiedThreadIds: ThreadId[];
   runIds: string[];
 }
@@ -408,6 +410,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
   const shippedTaskIds = new Set<string>();
   const updatedLinkIds = new Set<string>();
   const notifiedThreadIds = new Set<ThreadId>();
+  const wokenThreadIds = new Set<ThreadId>();
   const runIds: string[] = [];
   let delivered = 0;
   let merged = 0;
@@ -419,7 +422,10 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
     core.threadLinks.markSeen(link.id, [ev.key]);
     delivered++;
     notifiedThreadIds.add(link.threadId);
-    if (runId) runIds.push(runId);
+    if (runId) {
+      wokenThreadIds.add(link.threadId);
+      runIds.push(runId);
+    }
   };
 
   const filterScope = (links: ThreadLink[]): ThreadLink[] =>
@@ -470,8 +476,10 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
 
       // Before the link says that it is merged, after which nobody tells it, and before the task ships, which puts side chats away.
       for (const { link, wasWatched, wasActiveThread } of snapshots) {
-        if (has(link, ev)) notifiedThreadIds.add(link.threadId);
-        else if (wasWatched && wasActiveThread) tell(link, ev, config.wakeOnMerge);
+        if (has(link, ev)) {
+          notifiedThreadIds.add(link.threadId);
+          if (config.wakeOnMerge) wokenThreadIds.add(link.threadId);
+        } else if (wasWatched && wasActiveThread) tell(link, ev, config.wakeOnMerge);
       }
 
       for (const { link } of snapshots) {
@@ -564,6 +572,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
     for (const link of watchedLinks) {
       if (has(link, ev)) {
         notifiedThreadIds.add(link.threadId);
+        if (config.autoWake) wokenThreadIds.add(link.threadId);
         continue;
       }
       if (isSelfOrIgnored) {
@@ -587,6 +596,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
     merged,
     shippedTaskIds: [...shippedTaskIds],
     updatedLinkIds: [...updatedLinkIds],
+    wokenThreadIds: [...wokenThreadIds],
     notifiedThreadIds: [...notifiedThreadIds],
     runIds,
   };
@@ -787,6 +797,11 @@ export class GithubPrWatcher {
       ...(this.lastError ? { lastError: this.lastError } : {}),
       watchedPrCount,
     };
+  }
+
+  /** The owner's own GitHub login, once known from auth/testing. */
+  get selfLogin(): string | undefined {
+    return this.cachedLogin;
   }
 
   /** `only`: the links it is for. */

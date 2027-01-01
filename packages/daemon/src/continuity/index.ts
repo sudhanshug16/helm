@@ -147,6 +147,7 @@ export class RunContinuity {
   private announced?: string;
   /** What `leads` said last. */
   private led?: boolean;
+  private ledHub?: boolean;
   private readonly unsubs: (() => void)[] = [];
   /** Cancels the next tick. */
   private timer?: () => void;
@@ -246,6 +247,7 @@ export class RunContinuity {
     this.link.look();
     core.setRunPlaces({ pick: (thread, { here }) => this.podFor(thread, here), computers: () => this.computers() });
     this.led = this.leads();
+    this.ledHub = this.leads("hub");
     this.recover();
     if (!loop) return;
     this.lastTick = this.now;
@@ -565,8 +567,10 @@ export class RunContinuity {
     if (this.announced !== undefined && this.announced !== state) hub.publish({ type: "run.computers", computers });
     this.announced = state;
     const leads = this.leads();
-    if (leads === this.led) return;
+    const leadsHub = this.leads("hub");
+    if (leads === this.led && leadsHub === this.ledHub) return;
     this.led = leads;
+    this.ledHub = leadsHub;
     this.deps.onLeads?.();
   }
 

@@ -1,10 +1,17 @@
 import { badRequest, MAX_JOINED_MESSAGES, notFound } from "@helm/core";
-import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type PodId, type RunId, type RunOn, type Trigger, type TriggerId, type TriggerInput, type TriggerView } from "@helm/protocol";
+import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type PodId, type RunId, type RunOn, type Trigger, type TriggerId, type TriggerInput, type TriggerView, type When } from "@helm/protocol";
 import { errorMessage } from "../util/log";
 import { homeOf, isThere, TriggerClock, type ClockDeps } from "./clock";
 import type { Desk } from "./desk";
 
 export type { Desk };
+
+function sameWhen(a: When, b: When): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "repeat" && b.kind === "repeat") return a.cron === b.cron && a.timezone === b.timezone;
+  if (a.kind === "once" && b.kind === "once") return a.at === b.at && a.timezone === b.timezone;
+  return a.kind === "event" && b.kind === "event" && a.topic === b.topic && a.about.length === b.about.length && a.about.every((v, i) => v === b.about[i]);
+}
 
 /** The chat that a trigger has for itself carries the id of the trigger, which is how one knows it. */
 const ownThread = (id: TriggerId): ThreadId => ThreadId.parse(`thr_${id.slice("trg_".length)}`);
@@ -45,8 +52,9 @@ export class Triggers {
     const known = input.id && this.require(input.id);
     const when = input.when ?? known?.when;
     if (!when) throw badRequest("Say when.");
-    // A reminder that is over can not be switched on again either.
-    const wrong = (input.when || (input.enabled && !known?.enabled)) && checkWhen(when, core.clock());
+    // A reminder that is over can still be renamed when `when` is unchanged, but cannot be switched back on.
+    const whenChanged = !!input.when && (!known || !sameWhen(input.when, known.when));
+    const wrong = (whenChanged || (input.enabled && !known?.enabled)) && checkWhen(when, core.clock());
     if (wrong) throw badRequest(wrong);
     if (!(input.say ?? known?.say)?.trim() && when.kind !== "event") throw badRequest("Say what Helm should do at that time.");
 

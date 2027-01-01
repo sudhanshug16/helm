@@ -109,7 +109,13 @@ export class TriggerClock {
       who = answer;
       // From here on nothing waits, so nothing changes in between. Everything is read again: the sync may have brought
       // the turn, or a change.
-      for (const { run, why } of this.toEnd(now)) core.skipRun(run.id, why);
+      for (const { run, why } of this.toEnd(now)) {
+        try {
+          core.skipRun(run.id, why);
+        } catch (e) {
+          logger.error("a waiting turn could not be ended", { run: run.id, error: errorMessage(e) });
+        }
+      }
       for (const trigger of this.mine(who)) {
         const due = this.due(trigger, now);
         if (!due.length) continue;

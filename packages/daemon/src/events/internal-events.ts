@@ -81,10 +81,11 @@ export class InternalEvents {
       this.online.set(podId, online);
     }
     for (const [podId, since] of this.gone) {
-      if (now - since < AWAY_MS) continue;
+      // Keep the entry while this computer does not lead (e.g. while the Hub is silent) and look again once it does.
+      if (now - since < AWAY_MS || !leads()) continue;
       this.gone.delete(podId);
       const name = core.podName(podId) ?? podId;
-      if (leads()) this.offer("computer.offline", `pod.offline:${podId}:${Math.floor(since / AWAY_AGAIN_MS)}`, name, `${name} went offline`);
+      this.offer("computer.offline", `pod.offline:${podId}:${Math.floor(since / AWAY_AGAIN_MS)}`, name, `${name} went offline`);
     }
   }
 

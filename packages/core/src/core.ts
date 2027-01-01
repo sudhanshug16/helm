@@ -1177,7 +1177,14 @@ export class HelmCore {
     if (this.runs.get(id) || (!wake && this.threads.getMessage(messageId))) return undefined;
     return this.atomically(() => {
       if (this.threads.require(threadId).status === "archived") this.unarchiveThread(threadId);
-      const said = this.threads.getMessage(messageId) ?? this.replyToThread(threadId, { id: messageId, ...message });
+      let said = this.threads.getMessage(messageId);
+      if (!said) {
+        // Message ids are hashes, not ordered by time: keep each new message strictly after the newest in this chat.
+        const latest = this.threads.recentTranscript(threadId, 1)[0]?.createdAt;
+        const now = this.clock().getTime();
+        const createdAt = new Date(latest ? Math.max(now, Date.parse(latest) + 1) : now).toISOString();
+        said = this.replyToThread(threadId, { id: messageId, createdAt, ...message });
+      }
       if (!wake) return undefined;
       const thread = this.threads.require(said.threadId);
       return this.startRun({ id, agentId: this.resolveThreadWakeRole(thread), threadId: thread.id, taskId: thread.taskId, targetPodId: podId, messageId, ...of });

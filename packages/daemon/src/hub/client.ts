@@ -753,8 +753,6 @@ export class HubClient implements HubAgents, HubLlm {
           logger?.error("a hub event failed too often and is given up", about);
         }
         ids.push(id);
-        // Messages of the same millisecond stand in no order in a chat.
-        await Bun.sleep(2);
       }
       if (!ids.length || (shared && !(await desk.sync())) || this.active()?.url !== base.url) return 0;
       await this.request(base, "/api/events/done", { method: "POST", body: { ids } satisfies HubEventsDoneRequest });

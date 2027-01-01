@@ -4,10 +4,12 @@ import { join } from "node:path";
 import { DEFAULT_MAIN_AGENT_ID, NOBODY, SLACK_TRIGGER_ID, type TriggerId, type When } from "@helm/protocol";
 import { TokenBucket } from "../hub/client";
 import { hmacSha256Hex } from "../util/crypto";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 import { makeMember, startHub } from "./hub-helper";
 
 afterAll(cleanupDirs);
+
+const TIMING = { beatMs: 100, idleBeatMs: 100, silentMs: 900, gapMs: 1_500 };
 
 async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string, config: { syncData?: boolean; maxEventsPerMinute?: number; maxEventsPerBatch?: number } = {}) {
   t.daemon.secrets.set("hub_api_key", apiKey);
@@ -15,6 +17,14 @@ async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string, co
     config: { url: hubUrl, apiKeyRef: "secret:hub_api_key", enabled: true, ...config },
   });
   expect(status.connected).toBe(true);
+  await until(() => t.daemon.desk.decides().then((who) => who === "hub"));
+}
+
+async function meetAtHub(...pods: TestDaemon[]) {
+  await until(() => pods.every((p) => {
+    const online = new Set(p.daemon.core.listPods().computers.filter((c) => c.online).map((c) => c.podId));
+    return pods.every((other) => online.has(other.daemon.core.podId));
+  }));
 }
 
 describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
@@ -22,6 +32,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     const h = await startHub("member@example.com");
     const t = await startDaemon({
       script: [{ text: "Handled Hub event." }],
+      runTiming: TIMING,
       config: { slack: { botUserId: "UHELMBOT", ownerUserId: "UOWNER" } },
     });
 
@@ -282,9 +293,10 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
 
   test("S16, S19: what waited while all were off is read in order, each once; the computer that takes over sees only the new one", async () => {
     const h = await startHub("me@example.com");
-    const [a, b] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    const [a, b] = [await startDaemon({ script: replies(), runTiming: TIMING }), await startDaemon({ script: replies(), runTiming: TIMING })];
     try {
       for (const t of [a, b]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey, { maxEventsPerMinute: 200, maxEventsPerBatch: 50 });
+      await meetAtHub(a, b);
       (a.daemon.hubClient as unknown as { bucket: TokenBucket }).bucket = new TokenBucket(200, Date.now);
       const target = await a.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
       const [all, other] = [watch(a, { topic: "github.issue_comment.*" }), watch(a, { topic: "github.pull_request.*", about: ["acme/*"] })];
@@ -308,9 +320,10 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
 
   test("S17: a computer that dies after it got an event, before it wrote, before the sync, or before it said so, leaves it to the next one: one turn each time", async () => {
     const h = await startHub("me@example.com");
-    const [a, b] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    const [a, b] = [await startDaemon({ script: replies(), runTiming: TIMING }), await startDaemon({ script: replies(), runTiming: TIMING })];
     try {
       for (const t of [a, b]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey);
+      await meetAtHub(a, b);
       const target = await a.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
       const { trigger, said } = watch(a, {});
       const chat = linkPr(a, 3);
@@ -350,7 +363,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
 
   test("tasks and links are brought up to date once, and a chat gets only what came after it was linked", async () => {
     const h = await startHub("me@example.com");
-    const t = await startDaemon({ script: replies() });
+    const t = await startDaemon({ script: replies(), runTiming: TIMING });
     try {
       await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey);
       const target = await t.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
@@ -427,7 +440,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
   test("two people on the same repo each get what their own webhook took in, and nothing of the other's", async () => {
     const h = await startHub("alice@example.com");
     const bobKey = await makeMember(h.hub, { email: "bob@example.com", role: "admin" });
-    const [alice, bob] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    const [alice, bob] = [await startDaemon({ script: replies(), runTiming: TIMING }), await startDaemon({ script: replies(), runTiming: TIMING })];
     try {
       await connectPodToHub(alice, h.hub.ctx.publicUrl, h.memberKey); await connectPodToHub(bob, h.hub.ctx.publicUrl, bobKey);
       const [hers, his] = [await alice.rpc("hub.webhooks.create", { name: "PRs", kind: "github" }), await bob.rpc("hub.webhooks.create", { name: "PRs", kind: "github" })];

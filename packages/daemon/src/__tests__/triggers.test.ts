@@ -80,11 +80,11 @@ test("a reminder is done at its time, by this computer without a Hub, and its ag
     const { core, runtime, triggers } = t.daemon;
     triggers.start();
     const chat = core.createThread({ title: "Bank" });
-    const at = new Date(Date.now() + 600).toISOString();
-    const made = await save(t, { when: { kind: "once", at, timezone: "Asia/Kolkata" }, say: "Remind me to call the bank", threadId: chat.id });
-    expect(made.next).toBe(at);
     const started = Promise.withResolvers<AgentRun>();
     core.subscribe((e) => { if (e.type === "run.started") started.resolve(e.run); });
+    const at = new Date(Date.now() + 1_200).toISOString();
+    const made = await save(t, { when: { kind: "once", at, timezone: "Asia/Kolkata" }, say: "Remind me to call the bank", threadId: chat.id });
+    expect(made.next).toBe(at);
     const run = await started.promise;
     expect(run).toMatchObject({ triggerId: made.id, threadId: chat.id, dueAt: at, podId: core.podId });
     expect(await runtime.waitForRun(run.id)).toMatchObject({ status: "completed" });
@@ -107,6 +107,26 @@ test("who decides: this computer without a Hub, and nobody while one that is set
     expect([desk.hubSetUp(), await desk.decides()]).toEqual([false, "home"]);
     await t.rpc("run.dispatch", { content: "Hi", from: "phone", timezone: "Asia/Kolkata" });
     expect(core.ownerTimezone()).toBe("Asia/Kolkata");
+  } finally {
+    await t.stop();
+  }
+});
+
+test("a reminder that is over can still be renamed when its time is unchanged, but not switched back on", async () => {
+  const t = await startDaemon();
+  try {
+    const { core, triggers } = t.daemon;
+    const chat = core.createThread({ title: "Past" });
+    const past = core.saveTrigger({
+      name: "Old reminder", say: "Check", threadId: chat.id,
+      when: { kind: "once", at: "2020-01-01T09:00:00.000Z", timezone: "UTC" },
+    });
+    const renamed = triggers.save({ id: past.id, name: "Renamed reminder", when: past.when });
+    expect(renamed.name).toBe("Renamed reminder");
+    // Changing to another past time, or switching a disabled past reminder back on, is still refused.
+    expect(() => triggers.save({ id: past.id, when: { kind: "once", at: "2020-01-02T09:00:00.000Z", timezone: "UTC" } })).toThrow(/over/);
+    triggers.save({ id: past.id, enabled: false, when: past.when });
+    expect(() => triggers.save({ id: past.id, enabled: true, when: past.when })).toThrow(/over/);
   } finally {
     await t.stop();
   }

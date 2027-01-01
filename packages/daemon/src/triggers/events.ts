@@ -18,6 +18,8 @@ export interface TriggerEvent {
   text: string;
   /** The turn that caused it. */
   causedBy?: RunId;
+  /** Caused by the owner's own login on an outside service (such as GitHub): limited to 6 turns an hour per trigger so Helm cannot loop on its own comments. */
+  selfCaused?: boolean;
 }
 
 /** What happens in Helm itself starts at most this many turns of one trigger within an hour, so that no circle goes on for long. */
@@ -46,7 +48,7 @@ export class TriggerEvents {
     for (const trigger of core.listTriggers()) {
       if (!trigger.enabled || notIn?.has(trigger.threadId) || Date.parse(event.at) < Date.parse(trigger.since) || !matchesEvent(trigger.when, event)) continue;
       try {
-        if (fromHelm(event.topic) && this.tooMany(trigger)) {
+        if ((fromHelm(event.topic) || event.selfCaused) && this.tooMany(trigger, event)) {
           logger.warn("a trigger started too many turns in an hour; this event starts none", { trigger: trigger.id, topic: event.topic });
           continue;
         }
@@ -91,11 +93,25 @@ export class TriggerEvents {
     return `\n\n(From ${new Intl.DateTimeFormat("en-GB", { dateStyle: "full", timeStyle: "short", timeZone }).format(new Date(at))}, ${timeZone}.)`;
   }
 
-  private tooMany({ id }: Trigger): boolean {
+  private tooMany({ id }: Trigger, event: TriggerEvent): boolean {
     const { core } = this.deps;
     const hour = new Date(core.clock().getTime() - 3_600_000).toISOString();
-    const { n } = core.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM agent_runs WHERE trigger_id = ? AND created_at > ? AND topic LIKE 'helm.%'", id, hour)!;
-    return n >= HELM_TURNS_AN_HOUR;
+    if (fromHelm(event.topic)) {
+      const { n } = core.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM agent_runs WHERE trigger_id = ? AND created_at > ? AND topic LIKE 'helm.%'", id, hour)!;
+      return n >= HELM_TURNS_AN_HOUR;
+    }
+    const prefix = `${event.topic.split(".")[0]}.%`;
+    const who = event.author.id.toLowerCase();
+    const rows = core.db.all<{ waiting_json: string | null }>(
+      "SELECT waiting_json FROM agent_runs WHERE trigger_id = ? AND created_at > ? AND topic LIKE ?",
+      id, hour, prefix,
+    );
+    let count = 0;
+    for (const row of rows) {
+      const ids = row.waiting_json ? (JSON.parse(row.waiting_json) as string[]) : [];
+      if (ids.some((mid) => core.threads.getMessage(mid)?.authorId.toLowerCase() === who)) count++;
+    }
+    return count >= HELM_TURNS_AN_HOUR;
   }
 }
 

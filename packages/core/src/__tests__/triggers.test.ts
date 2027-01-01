@@ -506,3 +506,15 @@ describe("S22: data from before triggers", () => {
     }
   });
 });
+
+test("startOnce keeps messages written in the same millisecond in write order", () => {
+  const { cores: [core], trigger, thread } = pods(1, FAILED) as { cores: [HelmCore] } & ReturnType<typeof pods>;
+  const labels = Array.from({ length: 30 }, (_, n) => `event-${n}`);
+  for (const label of labels) {
+    core.startOnce({
+      threadId: thread.id, key: eventKey(trigger.id, label), triggerId: trigger.id, topic: "github.issue_comment.created", podId: core.podId,
+      message: { content: label, authorType: "team_member", authorId: "alice", authorName: "Alice" },
+    });
+  }
+  expect(core.threads.transcript(thread.id).map((m) => m.content)).toEqual(labels);
+});

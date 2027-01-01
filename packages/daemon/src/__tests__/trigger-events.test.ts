@@ -293,6 +293,29 @@ describe("what happens in Helm itself", () => {
     expect(said(core, trigger)).toEqual(["[helm computer.offline] studio went offline"]);
   });
 
+  test("a peer that goes offline while the Hub is silent is kept and told once the Hub answers, unless it came back", () => {
+    const { first } = pods(1);
+    const { core, desk } = first, trigger = on(core, "helm.computer.offline"), events = lifecycle(first);
+    const stayedOff = { id: newId("pod") as PodId, name: "server", baseUrl: "http://server:4242", capabilities: { os: "linux", arch: "x64" } as const };
+    const cameBack = { id: newId("pod") as PodId, name: "mini", baseUrl: "http://mini:4242", capabilities: { os: "macos", arch: "arm64" } as const };
+    const pass = (ms: number) => { now += ms; events.checkPeers(); };
+    core.registerPod(stayedOff);
+    core.registerPod(cameBack);
+    pass(11_000);
+    // Hub goes silent before either peer crosses the 60s threshold.
+    desk.leads = () => false;
+    pass(90_000);
+    pass(60_000);
+    expect(turns(core, trigger)).toEqual([]);
+    // `mini` comes back before the Hub answers; `server` stays away.
+    core.registerPod(cameBack);
+    pass(10_000);
+    // Hub answers again.
+    desk.leads = () => true;
+    events.checkPeers();
+    expect(said(core, trigger)).toEqual(["[helm computer.offline] server went offline"]);
+  });
+
   test("S20: a trigger for failed turns whose own turn fails starts no other, and two that cause each other stop", () => {
     const { first } = pods(1);
     const { core } = first, failed = on(core, "helm.run.failed"), blocked = on(core, "helm.task.blocked");

@@ -99,7 +99,7 @@ export class GithubConnector {
     private readonly opts: {
       core: HelmCore;
       events: TriggerEvents;
-      prs: Pick<GithubPrWatcher, "deliverWebhook">;
+      prs: Pick<GithubPrWatcher, "deliverWebhook"> & { selfLogin?: string };
       logger: Logger;
       reviewerLogin?: string;
     },
@@ -134,14 +134,17 @@ export class GithubConnector {
     // A merge ships the task, and that puts its chats away. They are told first.
     const merged = name === "pull_request" && payload.action === "closed" && pr.merged === true;
     if (!merged) tasks();
-    const { notifiedThreadIds } = chats();
+    const { wokenThreadIds } = chats();
     if (merged) tasks();
     const about = (payload.comment ?? payload.review ?? payload.pull_request ?? payload.issue ?? {}) as Raw;
+    const selfLogin = (prs.selfLogin ?? (connector && configString(connector, "selfLogin")))?.trim().toLowerCase();
+    const selfCaused = Boolean(selfLogin && sender.trim().toLowerCase() === selfLogin);
     events.offer({
       key: `github:${delivery}`, topic, about: repo, at: receivedAt,
       author: { type: "team_member", id: sender || "github", name: sender || "GitHub" },
       text: `[github ${repo}] ${this.summarize(name, payload)}${typeof about.html_url === "string" ? `\n\n${about.html_url}` : ""}`,
-    }, new Set(notifiedThreadIds));
+      ...(selfCaused && { selfCaused: true }),
+    }, new Set(wokenThreadIds));
   }
 
   private summarize(kind: string, p: Raw): string {

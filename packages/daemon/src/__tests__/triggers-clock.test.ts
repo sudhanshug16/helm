@@ -395,10 +395,12 @@ describe("without a Hub", () => {
     await world.pass(72 * HOUR);
     expect(laptop.runs(made.id)).toHaveLength(1);
     expect(laptop.view(made.id).next).toBeUndefined();
-    expect(() => laptop.save({ id: made.id, when: { kind: "once", at, timezone: "Asia/Kolkata" } })).toThrow("This time is over already.");
+    // Unchanged `when` still allows a rename; changing `when` to another past time or switching it back on is refused.
+    expect(laptop.save({ id: made.id, name: "Bank", when: { kind: "once", at, timezone: "Asia/Kolkata" } }).name).toBe("Bank");
+    const earlier = new Date(Date.parse(at) - 1_000).toISOString();
+    expect(() => laptop.save({ id: made.id, when: { kind: "once", at: earlier, timezone: "Asia/Kolkata" } })).toThrow("This time is over already.");
     laptop.save({ id: made.id, enabled: false });
     expect(() => laptop.save({ id: made.id, enabled: true })).toThrow("This time is over already.");
-    expect(laptop.save({ id: made.id, name: "Bank" }).name).toBe("Bank");
   });
 
   test("S24: a time at 2:30 in Berlin, when the clocks change, on a computer that only knows UTC", async () => {
@@ -424,6 +426,36 @@ describe("without a Hub", () => {
     await world.until("2026-12-07T09:00");
     expect(laptop.runs(made.id)).toHaveLength(1);
     expect(laptop.view(odd.id)).toMatchObject({ inWords: "Every day at 9:00 (Base)", waits: expect.stringContaining("This computer can not read the time") });
+  });
+
+  test("one run that throws in skipRun does not stop other runs from ending or due triggers from starting", async () => {
+    const world = new World(["laptop"], { hub: true });
+    const [laptop] = world.computers as [Computer];
+    const [first, second] = [laptop.save({ name: "First" }), laptop.save({ name: "Second" })];
+    await world.until("2026-12-07T09:01");
+    const [r1, r2] = [laptop.runs(first.id)[0]!, laptop.runs(second.id)[0]!];
+    laptop.save({ id: first.id, enabled: false });
+    laptop.save({ id: second.id, enabled: false });
+    // Put both back as stale NOBODY runs so the clock's toEnd() picks them up together with a third due trigger.
+    const third = laptop.save({ name: "Third", when: { kind: "repeat", cron: "5 10 * * *", timezone: "Europe/Berlin" } });
+    // Re-queue both stale runs directly (since saveTrigger called them off).
+    const stale1 = laptop.core.startOnce({
+      threadId: first.threadId, key: `${first.id}@stale1`, triggerId: first.id, dueAt: "2026-12-07T08:00:00.000Z", podId: NOBODY,
+      message: { content: "x", authorType: "system", authorId: first.id, authorName: first.name },
+    })!;
+    const stale2 = laptop.core.startOnce({
+      threadId: second.threadId, key: `${second.id}@stale2`, triggerId: second.id, dueAt: "2026-12-07T08:00:00.000Z", podId: NOBODY,
+      message: { content: "x", authorType: "system", authorId: second.id, authorName: second.name },
+    })!;
+    expect([r1.id, r2.id]).not.toEqual([stale1.id, stale2.id]);
+    const realSkip = laptop.core.skipRun.bind(laptop.core);
+    laptop.core.skipRun = (id, why) => {
+      if (id === stale1.id) throw new Error("missing task row");
+      return realSkip(id, why);
+    };
+    await world.until("2026-12-07T09:06");
+    expect(laptop.core.runs.require(stale2.id).status).toBe("skipped");
+    expect(laptop.runs(third.id)).toHaveLength(1);
   });
 });
 

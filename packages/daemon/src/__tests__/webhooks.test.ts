@@ -208,6 +208,56 @@ describe("GitHub events", () => {
       await t.daemon.runtime.waitForRun(run.id);
     }
   });
+
+  test("a linked chat with autoWake off does not suppress its own trigger, and owner's own GitHub comments cap at 6 an hour", async () => {
+    const { core, githubPrWatcher } = t.daemon;
+    core.settings.set("integration.github", { enabled: true, autoWake: false, wakeOnMerge: false });
+    const chat = core.createThread({ roleId: core.getDefaultRoleId()!, kind: "side_chat", title: "PR 101" });
+    core.attachThreadLink({ threadId: chat.id, kind: "github_pr", externalId: "acme/web#101", status: "open", watchEnabled: true });
+    const chatTrigger = core.saveTrigger({ name: "Watch PR 101", say: "React", threadId: chat.id, when: { kind: "event", topic: "github.**", about: ["acme/web"] } });
+
+    github("issue_comment", "pr101-c1", {
+      action: "created",
+      repository: { full_name: "acme/web" },
+      sender: { login: "alice" },
+      issue: { number: 101, pull_request: {} },
+      comment: { id: 10101, body: "Needs rebase", user: { login: "alice" } },
+    });
+    expect(core.runs.list({ triggerId: chatTrigger.id }).items).toHaveLength(1);
+    for (const run of core.listActiveRuns().filter((r) => r.threadId === chat.id)) await t.daemon.runtime.waitForRun(run.id);
+
+    // Restore default autoWake so we don't affect later tests.
+    core.settings.set("integration.github", { enabled: true, autoWake: true, wakeOnMerge: true });
+    core.deleteTrigger(chatTrigger.id);
+
+    // Owner's own GitHub login commenting in a loop is capped at 6 turns/hour per trigger; another user is not.
+    (githubPrWatcher as unknown as { cachedLogin?: string }).cachedLogin = "owner-gh";
+    const loopTrigger = core.saveTrigger({
+      name: "Answer PR comments", say: "Reply", threadId: core.createThread({ title: "GH loop" }).id,
+      when: { kind: "event", topic: "github.issue_comment.created", about: ["acme/web"] },
+    });
+    for (let i = 1; i <= 8; i++) {
+      github("issue_comment", `self-${i}`, {
+        action: "created",
+        repository: { full_name: "acme/web" },
+        sender: { login: "owner-gh" },
+        issue: { number: 202, pull_request: {} },
+        comment: { id: 20200 + i, body: `Self reply ${i}`, user: { login: "owner-gh" } },
+      });
+    }
+    expect(core.runs.list({ triggerId: loopTrigger.id }).items).toHaveLength(6);
+    github("issue_comment", "other-1", {
+      action: "created",
+      repository: { full_name: "acme/web" },
+      sender: { login: "teammate" },
+      issue: { number: 202, pull_request: {} },
+      comment: { id: 20299, body: "Real question", user: { login: "teammate" } },
+    });
+    expect(core.runs.list({ triggerId: loopTrigger.id }).items).toHaveLength(7);
+    (githubPrWatcher as unknown as { cachedLogin?: string }).cachedLogin = undefined;
+    core.deleteTrigger(loopTrigger.id);
+    for (const run of core.listActiveRuns()) await t.daemon.runtime.waitForRun(run.id);
+  });
 });
 
 describe("Slack messages", () => {
