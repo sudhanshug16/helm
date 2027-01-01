@@ -267,7 +267,7 @@ void helm_reveal(const uint8_t *path, size_t length) {
     PIDLIST_ABSOLUTE pidl = NULL;
     if (SUCCEEDED(SHParseDisplayName(wp, NULL, &pidl, 0, NULL)) && pidl) {
         SHOpenFolderAndSelectItems(pidl, 0, NULL, 0);
-        CoTaskMemFree(pidl);
+        ILFree(pidl);
     }
     if (com_inited) CoUninitialize();
 }
