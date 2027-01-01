@@ -1,7 +1,8 @@
+import { useEffect, useRef } from "react";
 import { ArrowDownToLine, ArrowUpRight, Download, Laptop, RefreshCw } from "lucide-react";
 import { isNewerVersion, isUpdateActive, type PodUpdateState, type UpdateApplyInput, type UpdatePhase } from "@helm/protocol";
 import { cx, EmptyState, openInHelm, Panel, Pill, ProgressBar, useAction, type Tone } from "../components/ui";
-import { canUpdateClient } from "../lib/desktop-updates";
+import { canUpdateClient, isUpdateStale } from "../lib/desktop-updates";
 import { age } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 
@@ -41,6 +42,19 @@ export function SystemUpdates() {
   const streamOnline = useHelmStore((state) => state.streamOnline);
   const action = useAction();
 
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  const quietChecked = useRef(false);
+  useEffect(() => {
+    if (quietChecked.current || !status) return;
+    if (!isUpdateStale(status.checkedAt) || status.pods.some((pod) => pod.phase === "checking" || isUpdateActive(pod.phase))) return;
+    quietChecked.current = true;
+    void call("system.update_check", {}).then(
+      (updateStatus) => { if (mounted.current) useHelmStore.setState({ updateStatus }); },
+      () => {},
+    );
+  }, [call, status]);
+
   const running = status?.pods.some((pod) => isUpdateActive(pod.phase)) ?? false;
   const hasNetworkUpdate = status && (status.pods.some((pod) => pod.updateAvailable) ||
     status.clients.some((item) => canUpdateClient(status, item)));
@@ -48,7 +62,7 @@ export function SystemUpdates() {
   const canUpdateThisClient = !!(client && status && canUpdateClient(status, client));
   const canUpdateDaemon = connected?.availableComponents?.includes("daemon");
   const apply = (input: UpdateApplyInput) => void action.run(async () => {
-    const result = await call("system.update_apply", { ...input, targetVersion: status?.latestVersion });
+    const result = await call("system.update_apply", input);
     notify(result.started ? `Update to v${result.targetVersion} started.` : "No eligible updates started. Check the pod status below.");
   });
 
@@ -81,8 +95,8 @@ export function SystemUpdates() {
         </span>
       </label>
       <div className="flex flex-wrap items-center gap-2">
-        {canUpdateThisClient && <button type="button" className="btn" disabled={action.busy || !!clientUpdating || !streamOnline}
-          onClick={() => apply({ scope: "client" })}><Laptop size={13} /> {clientUpdating ? `Updating to v${clientUpdating}…` : "Update this client"}</button>}
+        {(canUpdateThisClient || !!clientUpdating) && <button type="button" className="btn" disabled={action.busy || !!clientUpdating || !streamOnline}
+          onClick={() => apply({ scope: "client" })}><Laptop size={13} /> {clientUpdating ? `Updating to ${clientUpdating}…` : "Update this client"}</button>}
         {connected && canUpdateDaemon && <button type="button" className="btn" disabled={action.busy || isUpdateActive(connected.phase)}
           onClick={() => apply({ scope: "daemon" })}>Update connected daemon</button>}
         {hasNetworkUpdate && <button type="button" className="btn btn-primary" disabled={action.busy || running}

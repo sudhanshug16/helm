@@ -8,6 +8,10 @@ pub struct State {
 pub fn State.new() -> State { State {} }
 
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind == "open" {
+        app.tell("updates", "open", "")
+        return
+    }
     if msg.kind == "menu" && msg.data == "login" {
         let on = helm.Mac.login_get() == 0
         if helm.Mac.login_set(if on { 1 } else { 0 }) == 0 { helm.log.warn(app.config, "app", "macOS refused Open at Login", "") }

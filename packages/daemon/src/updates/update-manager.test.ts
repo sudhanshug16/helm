@@ -416,3 +416,68 @@ test("a small Mac app waits for a release that has it, and updates with the helm
     expect(command?.type === "system.update.client_command" && command.command.assets.find(({ platform }) => platform === small.platform)?.name).toBe(components.length ? names[3]! : false);
   }
 });
+
+test("manual apply without targetVersion asks GitHub for the newest release first, falls back to remembered if silent, and keeps explicit targetVersion exact", async () => {
+  const makeRelease = (version: string): Release => {
+    const tag = `v${version}`;
+    const names = [CHECKSUM_NAME, `helmd-${version}-linux-x64.tar.gz`, `Helm_${version}_amd64.AppImage`];
+    return {
+      repo: REPO, version, tag, url: `https://github.com/${REPO}/releases/tag/${tag}`, stable: true,
+      assets: new Map(names.map((name) => [name, { name, url: `https://github.com/${REPO}/releases/download/${tag}/${name}` }])),
+    };
+  };
+  const r11 = makeRelease("1.1.0");
+  const r12 = makeRelease("1.2.0");
+  let currentRelease: () => Promise<Release> = async () => r11;
+  const requested: (string | undefined)[] = [];
+  const { manager, events } = fixture({
+    releases: {
+      release: async (_repo, target) => {
+        requested.push(target);
+        if (target) return target.replace(/^v/, "") === "1.1.0" ? r11 : r12;
+        return currentRelease();
+      },
+      checksums: async () => new Map(),
+    },
+  });
+  manager.registerClient(desktop, {});
+
+  // Remembered 1.1.0, GitHub now has 1.2.0 -> manual apply without targetVersion installs 1.2.0.
+  await manager.check();
+  expect((await manager.status()).latestVersion).toBe("1.1.0");
+  currentRelease = async () => r12;
+  const upgraded = await manager.apply({ scope: "client" }, desktop.clientId);
+  expect(upgraded).toMatchObject({ started: true, targetVersion: "1.2.0", clientCommandsSent: 1 });
+  expect(events.findLast((event) => event.type === "system.update.client_command")).toMatchObject({
+    command: { targetVersion: "1.2.0" },
+  });
+  expect((await manager.status()).latestVersion).toBe("1.2.0");
+
+  // Explicit targetVersion stays exact (installs 1.1.0 even though 1.2.0 is remembered).
+  const pinned = await manager.apply({ scope: "client", targetVersion: "1.1.0" }, desktop.clientId);
+  expect(pinned).toMatchObject({ started: true, targetVersion: "1.1.0", clientCommandsSent: 1 });
+  expect(requested.at(-1)).toBe("1.1.0");
+
+  // Remembered 1.1.0, GitHub silent -> falls back to remembered 1.1.0.
+  const silent = fixture({
+    releases: {
+      release: async () => currentRelease(),
+      checksums: async () => new Map(),
+    },
+  });
+  silent.manager.registerClient(desktop, {});
+  currentRelease = async () => r11;
+  await silent.manager.check();
+  currentRelease = async () => { throw new Error("network down"); };
+  const fallback = await silent.manager.apply({ scope: "client" }, desktop.clientId);
+  expect(fallback).toMatchObject({ started: true, targetVersion: "1.1.0", clientCommandsSent: 1 });
+
+  // No remembered release and GitHub silent -> plain error.
+  const empty = fixture({
+    releases: {
+      release: async () => { throw new Error("network down"); },
+      checksums: async () => new Map(),
+    },
+  });
+  await expect(empty.manager.apply({ scope: "client" })).rejects.toThrow(/no release is remembered.*network down/i);
+});

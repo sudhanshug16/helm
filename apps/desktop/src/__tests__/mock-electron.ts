@@ -5,6 +5,11 @@ export const mockGlobalShortcuts = new Map<string, () => void>();
 /** A mutable stand-in so tests can script macOS TCC status. */
 export const mockSystemPreferences: Record<string, unknown> = {};
 export const mockShell: { openExternal?: (url: string) => Promise<void> } = {};
+export interface MockMenu {
+  template: unknown[];
+  emit: (event: string) => void;
+}
+export const mockTrayMenus: MockMenu[] = [];
 
 let installed = false;
 
@@ -34,16 +39,43 @@ export function installMockElectron(): void {
       unregister: (accel: string) => { mockGlobalShortcuts.delete(accel); },
     },
     screen: {},
-    Menu: class {},
+    Menu: class {
+      static buildFromTemplate(template: unknown[]) {
+        const listeners = new Map<string, (() => void)[]>();
+        const menu = {
+          template,
+          on(event: string, fn: () => void) {
+            const list = listeners.get(event) ?? [];
+            list.push(fn);
+            listeners.set(event, list);
+          },
+          emit(event: string) {
+            for (const fn of listeners.get(event) ?? []) fn();
+          },
+        };
+        mockTrayMenus.push(menu);
+        return menu;
+      }
+    },
     nativeTheme: { shouldUseDarkColors: false, on: () => {} },
     powerSaveBlocker: { start: () => 0, stop: () => {}, isStarted: () => false },
-    Tray: class {},
+    Tray: class {
+      private destroyed = false;
+      setTitle() {}
+      setToolTip() {}
+      setContextMenu() {}
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; }
+    },
     app: { getPath: () => "/tmp", getVersion: () => "0.0.0", isPackaged: false, isReady: () => false, whenReady: () => new Promise(() => {}), on: () => {}, once: () => {}, focus: () => {} },
     session: { fromPartition: () => ({}) },
     ipcMain: { handle: () => {}, on: () => {} },
     webContents: { fromId: () => undefined },
     shell: mockShell,
     systemPreferences: mockSystemPreferences,
-    nativeImage: {},
+    nativeImage: {
+      createFromPath: () => ({ isEmpty: () => true, resize: () => ({}) }),
+      createEmpty: () => ({}),
+    },
   }));
 }

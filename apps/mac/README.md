@@ -415,8 +415,9 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - `src/updates.blood` decides, `src/install.blood` does the slow part, `src/lock.blood` is the lock shared with helmd's updater.
 - The one line in the menu: check, checking, update to, updating. What a check found comes as a notification. An answer of
   helmd's that didn't reach GitHub counts as "could not look"; Electron's app then said "is the newest version".
-- What is new comes from helmd (`system.update_status`): when the link comes up, and every hour. The press on the line starts the
-  update by itself; Electron's app sent it around through helmd.
+- What is new comes from helmd (`system.update_status`): when the link comes up, and every 15 minutes. Opening the menu starts a
+  quiet `system.update_check` when the last check is older than 5 minutes. Pressing "Update to Latest (…)" checks first, then
+  installs the newest release found (or the remembered one if the check fails).
 - Downloads the disk image from Helm's GitHub releases only, through `NSURLSession`, and goes on where a broken connection
   stopped. Checks `SHA256SUMS.txt`, then the signature, swaps the app while holding the lock, puts the old one back if that fails,
   and starts again quietly. Falls back to `gh` for a private repository.

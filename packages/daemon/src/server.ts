@@ -1451,8 +1451,8 @@ export class HelmDaemon {
       if (this.t3Code.activeServer()) void this.t3Code.status().catch(() => undefined);
       this.mesh.start();
       this.autoCorrector.start();
-      const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 30 * 60_000);
-      this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
+      const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 15 * 60_000);
+      this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 15 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
       this.automationCron.start();
       this.pruneAutomationRuns();
