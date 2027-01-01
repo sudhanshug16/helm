@@ -42,7 +42,8 @@ const mode = process.env.MOCK_CLAUDE_MODE ?? "normal";
 const resume = opt("--resume");
 const sid = resume ?? opt("--session-id") ?? "${SESSION}";
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: sid }) + "\n");
-if (resume && (mode === "missing" || resume === "gone")) {
+if (resume && mode === "missing-late") await nextMessage();
+if (resume && (mode.startsWith("missing") || resume === "gone")) {
   process.stderr.write("No conversation found with session ID: " + resume + "\n");
   out({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["No conversation found with session ID: " + resume], startup_failure_reason: "resume_target_not_found", total_cost_usd: 0 });
   process.exit(1);
@@ -63,6 +64,30 @@ if (mode === "hang") {
   setInterval(() => {}, 1000);
 } else if (mode === "silent") {
   setInterval(() => {}, 1000);
+} else if (mode === "background") {
+  out({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "toolu_bg", name: "Bash", input: { command: "serve app", run_in_background: true } }] } });
+  out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1" }] });
+  out({ type: "system", subtype: "task_started", task_id: "b1", tool_use_id: "toolu_bg" });
+  out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_bg", content: "started" }] } });
+  out({ type: "result", subtype: "success", is_error: false, result: "It serves.", total_cost_usd: 0 });
+  await nextMessage();
+} else if (mode === "echo" || mode === "missing-late") {
+  for (let text = stdin; ; ) {
+    out({ type: "assistant", message: { id: "m", content: [{ type: "text", text: "got " + text.split(" ").at(-1) }] } });
+    out({ type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0 });
+    const more = await nextMessage();
+    if (!more) break;
+    out({ ...more, isReplay: true });
+    text = more.message.content[0].text;
+  }
+} else if (mode === "refused-late") {
+  // The login is refused only after a message more; with MOCK_CLAUDE_TOOL, after a command too.
+  if (process.env.MOCK_CLAUDE_TOOL) {
+    out({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "deploy app" } }] } });
+    out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "deployed" }] } });
+  }
+  out({ ...await nextMessage(), isReplay: true });
+  out({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login", total_cost_usd: 0 });
 } else if (mode === "error") {
   out({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login", total_cost_usd: process.env.MOCK_CLAUDE_COST ? total : 0 });
 } else {
@@ -108,6 +133,7 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
   const core = {
     podId: "pod_1",
     runs: { get: (id: string) => runs.get(id) },
+    listActiveRuns: () => [...runs.values()].filter((run) => run.status === "queued" || run.status === "running"),
     updateRunStatus(id: string, status: AgentRun["status"], patch: { summary?: string } = {}) {
       const r = runs.get(id)!;
       runs.set(id, { ...r, status });
@@ -169,6 +195,7 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
     history: [...history],
     system,
     requester: { type: "owner", id: "owner", name: "Owner" } as AcpTurnInput["requester"],
+    store: () => {},
   });
   return { runner, env: cliEnv, events, statuses, tokens, role, thread, say, turn, foreignRun };
 }
@@ -486,6 +513,85 @@ describe("ClaudeCliRunner", () => {
     expect(c[2]!.args).toContain("--append-system-prompt");
     expect(c[2]!.stdin).toContain("hello");
   });
+
+  /** Steers `content` into the run once Claude Code is there, and keeps what the turn stores before it. */
+  const steerInto = async (h: ReturnType<typeof harness>, runId: string, content: string) => {
+    const stored: string[] = [];
+    const sent = await until(() => h.runner.steer(runId, { id: "msg_more", text: content, waits: () => {}, storeBefore: (part) => void stored.push(part.text || part.toolCalls.map((c) => c.id).join()) }), 10_000);
+    return { taken: sent, stored };
+  };
+  /** The computer's login, which the vendor refuses, and the Hub's, with which Claude answers each message. */
+  const withHub = (h: ReturnType<typeof harness>) => {
+    (h.runner as any).opts.access = {
+      launch: async () => ({ via: "own", login: "own", env: h.env, args: [] }),
+      afterRefusedLogin: async () => ({ via: "hub", login: "hub", env: { ...h.env, MOCK_CLAUDE_MODE: "echo" }, args: [] }),
+      explain: async (_harness: unknown, _login: unknown, error: unknown) => error,
+    };
+  };
+
+  test("a turn that starts over with another login gives the new process the messages that came in too", async () => {
+    const h = harness({ MOCK_CLAUDE_MODE: "refused-late" });
+    withHub(h);
+    h.say("one");
+    const input = h.turn();
+    const done = h.runner.runTurn(input);
+    await until(() => calls().length === 1, 10_000);
+    const { taken, stored } = await steerInto(h, input.run.id, "two");
+    expect(await taken).toBe(true);
+    expect(await done).toMatchObject({ stopReason: "end_turn", text: "got two" });
+    expect(stored).toEqual(["got one"]);
+    expect(calls()).toHaveLength(2);
+  }, 20_000);
+
+  test("so does one whose saved session is gone, and it ends", async () => {
+    const h = harness();
+    h.say("hello");
+    await h.runner.runTurn(h.turn());
+    h.env.MOCK_CLAUDE_MODE = "missing-late";
+    h.say("one");
+    const input = h.turn();
+    const done = h.runner.runTurn(input);
+    await until(() => calls().length === 2, 10_000);
+    const { taken } = await steerInto(h, input.run.id, "two");
+    expect(await done).toMatchObject({ stopReason: "end_turn", text: "got two" });
+    expect(await taken).toBe(true);
+  }, 20_000);
+
+  test("a turn that ran a command does not start over, also once a message came in after the command", async () => {
+    const h = harness({ MOCK_CLAUDE_MODE: "refused-late", MOCK_CLAUDE_TOOL: "1" });
+    withHub(h);
+    h.say("deploy it");
+    const input = h.turn();
+    const done = h.runner.runTurn(input);
+    done.catch(() => {});
+    await until(() => h.events.some((e) => e.type === "message.tool_call" && e.toolCall.status === "succeeded"), 10_000);
+    const { stored } = await steerInto(h, input.run.id, "two");
+    await expect(done).rejects.toThrow(/Invalid API key/);
+    expect(stored).toEqual(["toolu_1"]);
+    expect(calls()).toHaveLength(1);
+  }, 20_000);
+
+  test("when the run that was to go on in a process is called off, its command ends, and the chat and Claude hear of it", async () => {
+    const h = harness({ MOCK_CLAUDE_MODE: "background" });
+    h.say("serve it");
+    const stored: string[] = [];
+    const done = h.runner.runTurn({ ...h.turn(), store: (part) => void stored.push(part.text) });
+    await until(() => stored.length, 10_000);
+    expect(stored).toEqual(["It serves."]);
+    const { run } = h.turn();
+    h.runner.passOn("thr_1");
+    expect(await done).toMatchObject({ stopReason: "end_turn", text: "", toolCalls: [] });
+    const { pid } = calls()[0]!;
+    process.kill(pid, 0);
+    run.status = "cancelled";
+    h.runner.cancel(run.id);
+    await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
+    h.env.MOCK_CLAUDE_MODE = "normal";
+    h.say("and now?");
+    const res = await h.runner.runTurn(h.turn());
+    expect(res.toolCalls.map((call) => [call.id, call.status])).toEqual([["toolu_bg", "stopped"], ["toolu_1", "succeeded"]]);
+    expect(calls().at(-1)!.stdin).toContain("- serve app\nNone of it is running any more");
+  }, 20_000);
 
   test("an is_error result fails the turn", async () => {
     const h = harness({ MOCK_CLAUDE_MODE: "error" });

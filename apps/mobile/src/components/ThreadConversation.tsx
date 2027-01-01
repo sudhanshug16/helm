@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import { cutShortText, firstWaitingMessage, runningCommands, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { cutShortText, runningCommands, waitingMessages, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { AttachSheet, RunOnSheet, type Machine } from "./ComposerSheets";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
@@ -154,29 +154,33 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     try { await streamStore.retryThread(threadId); } catch (failure) { setError(errorText(failure)); } finally { setRetrying(false); }
   }
 
-  const { live: liveStream, activeRun, queuedRun, lastRun } = threadLive;
+  const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
   const commands = runningCommands(liveStream?.toolCalls ?? []).length > 0;
   const rows = useMemo<Row[]>(() => {
-    const waitingFrom = activeRun && queuedRun && firstWaitingMessage(messages, [queuedRun], activeRun)?.id;
-    // Newest first: these wait for a later run, so they stand below the reply that goes on.
-    const waiting = waitingFrom ? messages.findIndex((message) => message.id === waitingFrom) + 1 : 0;
+    const later = waitingMessages(activeRun && queuedRuns || [], threadId);
     // A reply can be in several parts, with messages between them: the note is under the last.
     const noted = new Set<string>();
-    const list: Row[] = messages.map((message, index) => {
-      if (index === 0 && waiting > 0) return { kind: "message", key: message.id, message, note: commands ? "Waits while commands run" : "Waits until Helm is done", waits: true };
+    const rows = messages.map((message, index): Row & { kind: "message" } => {
       const ends = message.authorType === "agent" && !(message.runId && noted.has(message.runId));
       if (message.runId) noted.add(message.runId);
       const note = ends ? cutShortText(message.toolCalls, lastRun?.id === message.runId ? lastRun : undefined, messages[index - 1]?.authorType === "owner") : undefined;
       return { kind: "message", key: message.id, message, ...(note && { note }) };
     });
+    // Newest first: what waits for a later run stands below the reply that goes on.
+    const waiting = rows.filter(({ message }) => later.has(message.id));
+    if (waiting[0]) {
+      waiting[0].note = commands ? "Waits while commands run" : "Waits until Helm is done";
+      waiting[0].waits = waiting.some(({ message }) => message.authorType === "owner");
+    }
+    const list: Row[] = [...waiting, ...rows.filter(({ message }) => !later.has(message.id))];
     if (liveStream && !messages.some((message) => message.id === liveStream.messageId)) {
-      list.splice(waiting, 0, { kind: "live", key: `live-${liveStream.messageId}`, live: liveStream });
+      list.splice(waiting.length, 0, { kind: "live", key: `live-${liveStream.messageId}`, live: liveStream });
     }
     for (const entry of entries) {
       if (entry.threadId === threadId && !messages.some((message) => message.id === entry.id)) list.unshift({ kind: "unsent", key: entry.id, entry });
     }
     return list;
-  }, [activeRun, commands, entries, lastRun, liveStream, messages, queuedRun, threadId]);
+  }, [activeRun, commands, entries, lastRun, liveStream, messages, queuedRuns, threadId]);
 
   const failedRun = !activeRun && lastRun?.status === "failed" && lastRun.id !== dismissedRunId ? lastRun : undefined;
 

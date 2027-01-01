@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { firstWaitingMessage, isTerminalRunStatus, isToolCallGoing, runningCallsText, runningCommands, toolCallName, toolCallText, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
+import { isTerminalRunStatus, isToolCallGoing, runningCallsText, runningCommands, toolCallName, toolCallText, waitingMessages, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
@@ -49,14 +49,14 @@ export function useRunNow(run: AgentRun | undefined): { text: string; since?: st
   }, [run, live]);
 }
 
-/** What the running run has going while a message of the owner is queued behind it. Interrupting the run would end it. */
+/** What a message of the owner that is queued behind the running run waits for. Interrupting the run would end it. */
 export function selectMessageWaitsFor(threadId: ThreadId) {
   return (state: HelmState): ToolCall[] => {
     const run = selectLiveRun(threadId)(state);
-    const messages = state.messages[threadId] ?? [];
-    const first = run && firstWaitingMessage(messages, state.runs, run);
-    if (!first || !messages.some((message) => message.authorType === "owner" && message.createdAt >= first.createdAt)) return [];
-    return Object.values(state.streaming).filter((item) => item.runId === run.id).flatMap((item) => Object.values(item.toolCalls ?? {}).filter(isToolCallGoing));
+    const waiting = waitingMessages(state.runs, threadId);
+    if (!run || !waiting.size || !(state.messages[threadId] ?? []).some((message) => message.authorType === "owner" && waiting.has(message.id))) return [];
+    return Object.values(state.streaming).filter((item) => item.runId === run.id)
+      .flatMap((item) => Object.values(item.toolCalls ?? {}).filter((call) => isToolCallGoing(call) && !call.background));
   };
 }
 

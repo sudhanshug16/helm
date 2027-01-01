@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import {
-  cutShortText, firstWaitingMessage, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands,
+  cutShortText, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
   type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -480,16 +480,16 @@ export function isHandoffResult(message: Pick<ThreadMessage, "authorType" | "aut
   return message.authorType === "system" && message.authorId === "helm-handoff";
 }
 
-/** `Background chat "<title>" (<id>) finished.` → the same one-line row a T3 Code run gets. */
+/** `Background chat "<title>" (<id>) finished.` (or `answered.`: its commands go on) → the same one-line row a T3 Code run gets. */
 export function parseHandoffResult(content: string): ParsedT3CodeEvent {
-  const [, title, state] = /^Background chat "(.*)" \(thr_\w+\) (finished|failed)\./.exec(content.trimStart()) ?? [];
+  const [, title, state] = /^Background chat "(.*)" \(thr_\w+\) (finished|answered|failed)\./.exec(content.trimStart()) ?? [];
   const failed = state === "failed";
-  return { summary: `${title || "Background chat"} ${failed ? "failed" : "finished"}`, tone: failed ? "bad" : "ok" };
+  return { summary: `${title || "Background chat"} ${state ?? "finished"}`, tone: failed ? "bad" : "ok" };
 }
 
 /** Extract the child handoff thread id from a `helm-handoff` system message when present. */
 export function parseHandoffThreadId(content: string): ThreadId | undefined {
-  const match = /^Background chat ".*" \((thr_\w+)\) (?:finished|failed)\./.exec(content.trimStart());
+  const match = /^Background chat ".*" \((thr_\w+)\) (?:finished|answered|failed)\./.exec(content.trimStart());
   return match?.[1] as ThreadId | undefined;
 }
 
@@ -1480,7 +1480,7 @@ export function ThreadMessages({
     }));
   }, [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
-  const waitingFrom = useMemo(() => going && firstWaitingMessage(items, allRuns, going)?.id, [items, allRuns, going]);
+  const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 
@@ -1546,11 +1546,11 @@ export function ThreadMessages({
     const cut = id && cutShort.get(id);
     return cut ? <Fragment key={row.key}>{row}<StoppedNote text={cut} /></Fragment> : row;
   };
-  const waitingAt = waitingFrom ? chronologicalEntries.findIndex((item) => item.kind === "timeline" && item.entry.kind === "message" && item.entry.message.id === waitingFrom) : -1;
-  const rows = chronologicalEntries.slice(0, waitingAt < 0 ? undefined : waitingAt).map(toRow);
+  const waits = (item: ChronologicalEntry) => !!waiting && item.kind === "timeline" && item.entry.kind === "message" && waiting.has(item.entry.message.id);
+  const rows = chronologicalEntries.filter((item) => !waits(item)).map(toRow);
   const streamingContinues = !!lastAuthor?.startsWith("agent:");
   // What waits for a later run stands below the reply it waits for.
-  const waitingRows = waitingAt < 0 ? [] : chronologicalEntries.slice(waitingAt).map(toRow);
+  const waitingRows = chronologicalEntries.filter(waits).map(toRow);
 
   const list = <div data-transcript-list className={cx("@container mx-auto flex w-full max-w-[740px] flex-col gap-3 px-4 pb-4", docked ? "pt-6" : "pt-4")}>
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}

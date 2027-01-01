@@ -13,7 +13,7 @@ const threadId = newId("thread") as ThreadId;
 const began = ulidTime(threadId) + 1_000;
 const ids = { running: newId("run", began), queued: newId("run", began + 2_000) };
 const run = (status: "running" | "queued") =>
-  ({ id: ids[status], threadId, status, ...(status === "running" && { startedAt: new Date(began).toISOString() }) }) as unknown as AgentRun;
+  ({ id: ids[status], threadId, status, ...(status === "running" ? { startedAt: new Date(began).toISOString() } : { waiting: ["msg_2"] }) }) as unknown as AgentRun;
 const message = (id: string, authorType: ThreadMessage["authorType"], content: string, at: number) =>
   ({ id, threadId, authorType, content, toolCalls: [], attachments: [], createdAt: new Date(began + at).toISOString() }) as unknown as ThreadMessage;
 /** The store has new messages first. */

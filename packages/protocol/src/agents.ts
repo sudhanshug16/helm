@@ -2,7 +2,7 @@ import { z } from "zod";
 import { SkillEffort, SkillSlug } from "./skills";
 import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
-import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId, ulidTime } from "./ids";
+import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
 import { TaskDomain } from "./work-graph";
 
 /** Direct API providers plus `acp`: a local ACP agent harness (no API key; it brings its own login). */
@@ -145,7 +145,8 @@ export type Thread = z.infer<typeof Thread>;
 /**
  * How a message sent while the thread's agent is running reaches it: `steer` delivers it as soon as that ends nothing
  * the agent has going (into the live turn, or by interrupting a turn that only writes its reply; else it waits, see
- * `waitsFor` of `threads.send`); `followup` queues a run that starts after the active one finishes.
+ * `waitsFor` of `threads.send`); `followup` queues a run that starts after the active one finishes, or once that one has
+ * answered and only has commands in the background, where its harness can pass those on (Claude Code).
  */
 export const MessageDelivery = z.enum(["steer", "followup"]);
 export type MessageDelivery = z.infer<typeof MessageDelivery>;
@@ -197,27 +198,17 @@ export const AgentRun = z.object({
   finishedAt: Timestamp.optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
+  /** While it is queued: the messages left for it, the one it was queued for first. */
+  waiting: z.array(MessageId).optional(),
 });
 export type AgentRun = z.infer<typeof AgentRun>;
 
 /** Summary of a cancelled run that a new message cut short, as opposed to Stop. */
 export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";
 
-/**
- * The first of `messages` (in any order) that waits for a run queued behind the one that is going, `live`. What `live`
- * writes stands before it, as its reply will once it is stored (`AgentRuntime.firstLeftFor`).
- */
-export function firstWaitingMessage<M extends Pick<ThreadMessage, "id" | "runId" | "createdAt">>(
-  messages: readonly M[], runs: readonly Pick<AgentRun, "id" | "threadId" | "status">[],
-  live: Pick<AgentRun, "id" | "threadId">,
-): M | undefined {
-  const queuedAt = Math.min(...runs.filter((run) => run.threadId === live.threadId && run.status === "queued" && run.id !== live.id).map((run) => ulidTime(run.id)));
-  if (!Number.isFinite(queuedAt)) return undefined;
-  // The message that queued a run was posted right before it.
-  let wake: M | undefined;
-  for (const message of messages) {
-    if (message.runId === live.id || Date.parse(message.createdAt) > queuedAt) continue;
-    if (!wake || message.createdAt > wake.createdAt || (message.createdAt === wake.createdAt && message.id > wake.id)) wake = message;
-  }
-  return wake && Date.parse(wake.createdAt) > ulidTime(live.id) ? wake : undefined;
-}
+/** Summary of a queued run that was called off because the run before it took its messages up. */
+export const RUN_TAKEN_UP_SUMMARY = "The run before it took the message up";
+
+/** The messages of a thread that wait for its queued runs. They stand below the reply of the run that is going. */
+export const waitingMessages = (runs: readonly Pick<AgentRun, "threadId" | "status" | "waiting">[], threadId: string): Set<string> =>
+  new Set(runs.flatMap((run) => run.threadId === threadId && run.status === "queued" ? run.waiting ?? [] : []));

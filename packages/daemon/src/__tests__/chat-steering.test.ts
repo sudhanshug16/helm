@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, type RunWork, helmAgentTemplate, newId, workEnded, workGoing } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, type RunWork, RUN_TAKEN_UP_SUMMARY, helmAgentTemplate, newId, workEnded, workGoing } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,7 +24,8 @@ const MOCK_CLAUDE = join(work, "mock-claude.ts");
 
 /**
  * `claude -p` stand-in with stream-json both ways, as Claude Code 2.1.358 does it. HANG streams, then waits for a message or
- * SIGINT. BACKGROUND starts a command in the background that is done once the file named after it exists, and dies with it.
+ * SIGINT; DEAF takes none. BACKGROUND starts a command in the background that is done once the file named after it exists, and
+ * dies with it (THENFAIL: what Claude does about it then fails). BUILD runs one in the foreground, after a while with LATE.
  */
 const MOCK_CLAUDE_SRC = String.raw`
 import { appendFileSync, existsSync } from "node:fs";
@@ -40,7 +41,27 @@ const r = args.indexOf("--resume");
 const sid = i >= 0 ? args[i + 1] : r >= 0 ? args[r + 1] : "11111111-2222-4333-8444-555555555555";
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: sid }) + "\n");
 out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
-if (stdin.includes("HANG")) {
+const say = (text, error) => {
+  out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
+  out({ type: "result", subtype: "success", is_error: !!error, result: error ?? text, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } });
+};
+if (stdin.includes("DEAF")) {
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "A long text" } } });
+  setInterval(() => {}, 1000);
+} else if (stdin.includes("BUILD")) {
+  const [, late, file] = /BUILD( LATE)? (\S+)/.exec(stdin);
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Building." } } });
+  let more;
+  void nextMessage().then((message) => { more = message; });
+  if (late) while (!more) await Bun.sleep(20);
+  out({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_fg", name: "Bash", input: { command: "build app", description: "Build the app" } }] } });
+  while (!existsSync(file)) await Bun.sleep(20);
+  out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_fg", content: "built" }] } });
+  if (more) out({ ...more, isReplay: true });
+  say(more ? "answer to: " + more.message.content[0].text : "Built.");
+  process.exit(0);
+} else if (stdin.includes("HANG")) {
   out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working on it" } } });
   const more = await nextMessage();
   out({ ...more, isReplay: true });
@@ -49,11 +70,6 @@ if (stdin.includes("HANG")) {
   out({ type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0 });
 } else if (stdin.includes("BACKGROUND")) {
   const file = /BACKGROUND (\S+)/.exec(stdin)[1];
-  const say = (text) => {
-    out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
-    out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } });
-    out({ type: "result", subtype: "success", is_error: false, result: text, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } });
-  };
   out({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_bg", name: "Bash", input: { command: "fetch-model big", description: "Download the big model", run_in_background: true } }] } });
   out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1" }] });
   out({ type: "system", subtype: "task_started", task_id: "b1", tool_use_id: "toolu_bg" });
@@ -66,11 +82,13 @@ if (stdin.includes("HANG")) {
     out({ type: "system", subtype: "task_notification", task_id: "b1", tool_use_id: "toolu_bg", status: "completed", summary: "done" });
     out({ type: "system", subtype: "background_tasks_changed", tasks: [] });
     out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
-    say("The download is done.");
+    stdin.includes("THENFAIL") ? say("", "You have hit your limit") : say("The download is done.");
   }, 20);
   for (let more = await nextMessage(); more; more = await nextMessage()) {
     out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
     out({ ...more, isReplay: true });
+    // No answer comes in the millisecond of its question.
+    await Bun.sleep(5);
     say("answer to: " + more.message.content[0].text);
   }
 } else {
@@ -88,7 +106,7 @@ const acpPrompts = (sessionId?: string): string[] =>
     .filter((f) => f.dir === "in" && f.m?.method === "session/prompt" && (!sessionId || f.m.params.sessionId === sessionId))
     .map((f) => (f.m.params.prompt as { text?: string }[]).map((b) => b.text ?? "").join("\n"));
 const acpCancels = (sessionId: string): number => lines(ACP_LOG).filter((f) => f.dir === "in" && f.m?.method === "session/cancel" && f.m.params.sessionId === sessionId).length;
-const claudeCalls = (): { args: string[]; stdin: string }[] => lines(CLAUDE_LOG);
+const claudeCalls = (): { args: string[]; stdin: string; pid: number }[] => lines(CLAUDE_LOG);
 
 let t: TestDaemon;
 const events: HelmStreamEvent[] = [];
@@ -243,7 +261,9 @@ describe("codex app-server: native turn/steer", () => {
     expect((await waitRun(r2.id)).status).toBe("completed");
     await until(() => codexIn("thread/backgroundTerminals/terminate", codexThread).length);
     expect(codexIn("thread/backgroundTerminals/terminate", codexThread)[0].m.params.processId).toBe("4711");
-    expect(workEnded(transcript(chat.id).find((m) => m.runId === r1)!.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+    const [, before, cut] = transcript(chat.id);
+    expect([before!.content, cut!.runId as string]).toEqual(["working", r1]);
+    expect(workEnded(cut!.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
     const text = codexTurnText(codexIn("turn/start", codexThread).at(-1));
     expect(text).toContain("how many GB?");
     expect(text).toContain("- fetch-model big\nNone of it is running any more");
@@ -299,12 +319,120 @@ describe("claude CLI: the message goes into the running turn", () => {
     expect(workGoing(t.daemon.runtime.liveRunSnapshot(chat.id)!.toolCalls)).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
     writeFileSync(file, "");
     expect((await waitRun(r1)).status).toBe("completed");
-    const [, before, , after] = transcript(chat.id);
-    expect(texts(chat.id)).toEqual([`BACKGROUND ${file}`, "Download started.", "how many GB?", `answer to: [${sent.message.id}] Owner (owner): how many GB?\n\nThe download is done.`]);
+    const [, before, , , after] = transcript(chat.id);
+    expect(texts(chat.id)).toEqual([`BACKGROUND ${file}`, "Download started.", "how many GB?", `answer to: [${sent.message.id}] Owner (owner): how many GB?`, "The download is done."]);
     // The command that went on is in the part of the reply in which it ended.
     expect(before!.toolCalls).toEqual([]);
     expect(after!.toolCalls.map((c) => c.status)).toEqual(["succeeded"]);
     expect(run(r1)).toMatchObject({ inputTokens: 3, outputTokens: 3 });
+  });
+
+  /** A chat in which Claude answered and has a command in the background that ends once `file` exists. */
+  const inBackground = async (title: string, extra = "", thread: Record<string, unknown> = {}) => {
+    const chat = t.daemon.core.createThread({ roleId: t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title, ...thread });
+    const file = join(work, title.replaceAll(" ", "-"));
+    const r1 = t.daemon.core.sendToThread(chat.id, { authorType: "system", authorId: "test", content: `BACKGROUND ${file} ${extra}` }).runId!;
+    await until(() => texts(chat.id).includes("Download started."));
+    return { chat, file, r1 };
+  };
+
+  test("an answer is stored when it comes, and stays when the step after the command fails", async () => {
+    const { chat, file, r1 } = await inBackground("claude limit", "THENFAIL");
+    expect(run(r1)).toMatchObject({ status: "running", summary: "Download started." });
+    writeFileSync(file, "");
+    expect(await waitRun(r1)).toMatchObject({ status: "failed", error: expect.stringContaining("hit your limit") });
+    expect(texts(chat.id).slice(1)).toEqual(["Download started."]);
+  });
+
+  test("a run queued behind a command that never ends starts all the same, and has the command", async () => {
+    const { chat, file, r1 } = await inBackground("claude queue");
+    const { length } = claudeCalls();
+    const second = await send(chat.id, "then this", { delivery: "followup" });
+    await until(() => texts(chat.id).some((text) => text.includes("then this") && text.startsWith("answer to:")));
+    expect(run(r1).status).toBe("completed");
+    expect(run(second.runId!).status).toBe("running");
+    const going = () => workGoing(t.daemon.runtime.liveRunSnapshot(chat.id)!.toolCalls);
+    expect(going()).toMatchObject([{ title: "fetch-model big" }]);
+    const third = await send(chat.id, "and that", { delivery: "followup" });
+    await until(() => texts(chat.id).some((text) => text.includes("and that") && text.startsWith("answer to:")));
+    expect(run(second.runId!).status).toBe("completed");
+    expect(going()).toMatchObject([{ title: "fetch-model big" }]);
+    expect(claudeCalls()).toHaveLength(length);
+    writeFileSync(file, "");
+    expect((await waitRun(third.runId!)).status).toBe("completed");
+    expect(transcript(chat.id).map((m) => m.toolCalls.map((c) => c.status)).filter((c) => c.length)).toEqual([["succeeded"]]);
+    expect(transcript(chat.id).find((m) => m.toolCalls.length)!.toolCalls[0]!.background).toBeUndefined();
+    expect(texts(chat.id).at(-1)).toBe("The download is done.");
+    await waitRun((await send(chat.id, "next")).runId!);
+    expect(claudeCalls().at(-1)!.stdin).toContain("next");
+    expect(claudeCalls().at(-1)!.stdin).not.toContain("and that");
+  });
+
+  test("Stop ends a command that the run got from the one before it", async () => {
+    const { chat } = await inBackground("claude queue stop");
+    const runId = (await send(chat.id, "then this", { delivery: "followup" })).runId!;
+    await until(() => texts(chat.id).some((text) => text.includes("then this") && text.startsWith("answer to:")));
+    await t.rpc("runs.cancel", { runId });
+    const saved = await until(() => transcript(chat.id).find((m) => m.toolCalls.length));
+    expect(saved.runId as string).toBe(runId);
+    expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+    await until(() => { try { process.kill(claudeCalls().at(-1)!.pid, 0); return false; } catch { return true; } });
+  });
+
+  test("a background chat whose command goes on reports its answer, once", async () => {
+    const parent = newChat("claude parent");
+    const { file, r1 } = await inBackground("claude worker", "", { parentThreadId: parent.id, handoff: { originRunId: newId("run"), skill: "general", effort: "low" } });
+    const reports = () => texts(parent.id).filter((text) => text.startsWith("Background chat"));
+    await until(() => reports().length);
+    expect(reports()[0]).toMatch(/^Background chat "claude worker" \(thr_\w+\) answered\. Still running there: Download the big model\./);
+    expect(reports()[0]).toEndWith("Download started.");
+    writeFileSync(file, "");
+    await waitRun(r1);
+    await until(() => reports().length === 2);
+    expect(reports()[1]).toMatch(/\) finished\.\n[^]*The download is done\.$/);
+  });
+
+  test("a message during a foreground command says what it waits for, and the turn takes it up after that", async () => {
+    const chat = newChat("claude foreground");
+    const file = join(work, "claude-built");
+    const r1 = (await send(chat.id, `BUILD ${file}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sent = await send(chat.id, "how long?");
+    expect(sent.steered).toBeUndefined();
+    expect(sent.waitsFor).toMatchObject([{ title: "build app", label: "Build the app" }]);
+    expect(run(sent.runId!)).toMatchObject({ status: "queued", waiting: [sent.message.id] });
+    writeFileSync(file, "");
+    expect((await waitRun(r1)).status).toBe("completed");
+    expect(run(sent.runId!)).toMatchObject({ status: "cancelled", summary: RUN_TAKEN_UP_SUMMARY });
+    expect(transcript(chat.id).map((m) => [m.content, m.toolCalls.map((c) => c.status)])).toEqual([
+      [`BUILD ${file}`, []], ["Building.", ["succeeded"]], ["how long?", []], [`answer to: [${sent.message.id}] Owner (owner): how long?`, []],
+    ]);
+  });
+
+  test("so does one whose command starts only after it was sent", async () => {
+    const chat = newChat("claude late");
+    const file = join(work, "claude-built-late");
+    const r1 = (await send(chat.id, `BUILD LATE ${file}`)).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+    const sent = await send(chat.id, "how long?");
+    expect(sent).toMatchObject({ steered: true, runId: r1 });
+    const waits = await until(() => runsOn(chat.id).find((r) => r.status === "queued"));
+    expect(waits.waiting as string[]).toEqual([sent.message.id]);
+    writeFileSync(file, "");
+    expect((await waitRun(r1)).status).toBe("completed");
+    expect(run(waits.id).status).toBe("cancelled");
+  });
+
+  test.each([["during a command", "BUILD /nonexistent/never"], ["while Claude writes", "DEAF"]])("Stop answers a message that Claude has not taken up, %s", async (name, prompt) => {
+    const chat = newChat(`claude stop ${name}`);
+    const r1 = (await send(chat.id, prompt)).runId!;
+    await until(() => prompt === "DEAF" ? events.some((e) => e.type === "message.delta" && e.runId === r1) : toolEvents(r1).length);
+    const sent = await send(chat.id, "how long?");
+    await t.rpc("runs.cancel", { runId: r1 });
+    await until(() => texts(chat.id).at(-1) === "claude answered");
+    expect(claudeCalls().at(-1)!.stdin).toContain(`[${sent.message.id}] Owner (owner): how long?`);
+    await sleep(100);
+    expect(runsOn(chat.id)).toHaveLength(2);
   });
 
   test("Stop ends the background command: the chat says so, and so does the next prompt, once", async () => {
@@ -312,7 +440,7 @@ describe("claude CLI: the message goes into the running turn", () => {
     const r1 = (await send(chat.id, `BACKGROUND ${join(work, "never")}`)).runId!;
     await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
     await t.rpc("runs.cancel", { runId: r1 });
-    const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1));
+    const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1 && m.toolCalls.length));
     expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
     await waitRun((await send(chat.id, "go on")).runId!);
     expect(claudeCalls().at(-1)!.stdin).toContain("- fetch-model big (Download the big model)\nNone of it is running any more");

@@ -159,16 +159,15 @@ test("a run queued behind the one that goes on waits, and takes over when that o
   emit({ type: "run.started", run: next });
   emit({ type: "run.started", run: later });
   const live = () => selectThreadLive(store.getSnapshot(), threadId);
-  expect(live()).toMatchObject({ activeRun: { id: going.id }, queuedRun: { id: next.id }, live: { text: "partial" } });
+  expect(live()).toMatchObject({ activeRun: { id: going.id }, queuedRuns: [{ id: next.id }, { id: later.id }], live: { text: "partial" } });
   emit({ type: "run.finished", run: { ...going, status: "completed" } });
   expect(live().activeRun?.id).toBe(next.id);
-  expect(live().queuedRun).toBeUndefined();
+  expect(live().queuedRuns?.map((run) => run.id)).toEqual([later.id]);
   // One that was called off while it waited is gone, and the run that goes on is not.
   emit({ type: "run.updated", run: { ...next, status: "running" } });
-  emit({ type: "run.started", run: later });
   emit({ type: "run.finished", run: { ...later, status: "cancelled" } });
   expect(live().activeRun?.id).toBe(next.id);
-  expect(live().queuedRun).toBeUndefined();
+  expect(live().queuedRuns).toBeUndefined();
   store.stop();
 });
 

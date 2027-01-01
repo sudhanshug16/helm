@@ -80,6 +80,8 @@ export interface AcpTurnInput {
   /** See {@link PromptInput}. */
   notice?: string;
   requester: ToolContext["requester"];
+  /** Gets what the turn answered while it goes on, for a command in the background. Not part of its result then. */
+  store: (part: ReplyPart) => void;
 }
 
 export interface AcpTurnResult {
@@ -96,6 +98,8 @@ export interface SteerMessage {
   attachments?: Attachment[];
   /** Gets what the turn wrote before this message, once that is complete: the reply goes on below the message. */
   storeBefore: (part: ReplyPart) => void;
+  /** Called when the agent takes it up only after work that goes on now. May be called again. */
+  waits: () => void;
 }
 
 interface Conn {
@@ -185,7 +189,13 @@ export class AcpRunner {
 
   constructor(private readonly opts: AcpRunnerOptions) {
     this.codex = new CodexAppServerRunner(opts);
-    this.claude = new ClaudeCliRunner(opts);
+    this.claude = new ClaudeCliRunner({
+      ...opts,
+      runs: (run) => {
+        const role = opts.core.getRole(run.agentId);
+        return !!role && this.nativeRunnerFor(role) === this.claude;
+      },
+    });
     this.bare = new BareAcpPool({ access: opts.access, clientVersion: opts.clientVersion, logger: opts.logger });
   }
 
@@ -227,6 +237,7 @@ export class AcpRunner {
         if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
         else this.dropSession(e.thread.id);
       }
+      if (e.type === "run.started" && e.run.status === "queued") this.claude.passOn(e.run.threadId);
     });
     this.sweepTimer = setInterval(() => this.sweep(), 60_000);
     (this.sweepTimer as { unref?: () => void }).unref?.();

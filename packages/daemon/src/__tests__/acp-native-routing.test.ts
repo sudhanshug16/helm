@@ -85,6 +85,7 @@ function startTurn(role: AgentRole, content: string, thread?: Thread): { thread:
   const done = runner.runTurn({
     run, role, thread: th, history: core.threads.transcript(th.id), system: "HELM SYSTEM PROMPT",
     requester: { type: "owner", id: "owner", name: "Owner" },
+    store: () => {},
   });
   return { thread: th, runId: run.id, done };
 }

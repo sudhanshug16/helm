@@ -1056,8 +1056,9 @@ WHERE pod_id IS NULL;
 /**
  * v19 — chats where a message cut a turn short. The partial reply was stored below that message, as if it answered it:
  * it takes its place right before it. Calls that were cut off with their run were stored as failed.
+ * Queued runs also name the messages that wait for them from now on.
  */
-const M019_INTERRUPTED_TURNS = (["thread_messages", "task_messages"] as const).map((table) => /* sql */ `
+const M019_INTERRUPTED_TURNS = "ALTER TABLE agent_runs ADD COLUMN waiting_json TEXT;\n" + (["thread_messages", "task_messages"] as const).map((table) => /* sql */ `
 UPDATE ${table} SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', late.at, '-0.001 seconds')
 FROM (
   SELECT m.id, MIN((SELECT MAX(w.created_at) FROM ${table} w

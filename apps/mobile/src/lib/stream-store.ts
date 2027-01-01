@@ -31,8 +31,8 @@ export interface StreamSnapshot {
   streamingByThread: Record<string, LiveStream>;
   /** Non-terminal runs (`queued`, `running`, `waiting_input`) by thread. */
   activeRunsByThread: Record<string, AgentRun>;
-  /** The next run of a thread whose active one still goes on. It waits for that one. */
-  queuedRunsByThread: Record<string, AgentRun>;
+  /** The runs that wait for a thread's active one, the next one first. */
+  queuedRunsByThread: Record<string, AgentRun[]>;
   /** Most recent run seen per thread (terminal or not), so the UI can offer Retry after a failure. */
   lastRunByThread: Record<string, AgentRun>;
   pendingSecrets: SecretRequest[];
@@ -50,8 +50,8 @@ export interface ThreadLive {
   live?: LiveStream;
   activeRun?: AgentRun;
   lastRun?: AgentRun;
-  /** Waits until `activeRun` is done. */
-  queuedRun?: AgentRun;
+  /** Wait until `activeRun` is done. */
+  queuedRuns?: AgentRun[];
   /** What the run does right now, in words (`runningCallsText`), and when the oldest of its commands started. */
   doing?: { text: string; since?: string };
   pendingSecrets: SecretRequest[];
@@ -317,11 +317,12 @@ export class HelmStreamStore {
     const previous = state.lastRunByThread[run.threadId];
     const terminal = TERMINAL.has(run.status);
     const active = state.activeRunsByThread[run.threadId];
-    const queued = state.queuedRunsByThread[run.threadId];
+    const queued = state.queuedRunsByThread[run.threadId] ?? [];
+    const queue = (runs: AgentRun[]) => runs.length ? { ...state.queuedRunsByThread, [run.threadId]: runs } : without(state.queuedRunsByThread, run.threadId);
     // A run behind the one that goes on changes nothing but what waits.
-    if (active && active.id !== run.id && active.status !== "queued" && (run.status === "queued" || (terminal && queued?.id === run.id))) {
-      const next = run.status === "queued" ? (!queued || run.id <= queued.id ? run : queued) : undefined;
-      this.set({ ...state, queuedRunsByThread: next ? { ...state.queuedRunsByThread, [run.threadId]: next } : without(state.queuedRunsByThread, run.threadId) });
+    if (active && active.id !== run.id && active.status !== "queued" && (run.status === "queued" || (terminal && queued.some(({ id }) => id === run.id)))) {
+      const others = queued.filter(({ id }) => id !== run.id);
+      this.set({ ...state, queuedRunsByThread: queue(terminal ? others : [...others, run].sort((a, b) => a.id < b.id ? -1 : 1)) });
       return;
     }
     // A late terminal update for an older run must not hide the newer run that is still active.
@@ -329,8 +330,9 @@ export class HelmStreamStore {
     const activeRunsByThread = !terminal
       ? { ...state.activeRunsByThread, [run.threadId]: run }
       : active && active.id !== run.id ? state.activeRunsByThread
-      : queued ? { ...state.activeRunsByThread, [run.threadId]: queued } : without(state.activeRunsByThread, run.threadId);
-    const queuedRunsByThread = activeRunsByThread[run.threadId]?.id === queued?.id ? without(state.queuedRunsByThread, run.threadId) : state.queuedRunsByThread;
+      : queued[0] ? { ...state.activeRunsByThread, [run.threadId]: queued[0] } : without(state.activeRunsByThread, run.threadId);
+    const began = activeRunsByThread[run.threadId]?.id;
+    const queuedRunsByThread = queued.some(({ id }) => id === began) ? queue(queued.filter(({ id }) => id !== began)) : state.queuedRunsByThread;
     const live = state.streamingByThread[run.threadId];
     const streamingByThread = terminal && (!live || live.runId === run.id)
       ? without(state.streamingByThread, run.threadId)
@@ -517,12 +519,12 @@ export class HelmStreamStore {
     }
     if (runs.status === "fulfilled") {
       const activeRunsByThread: Record<string, AgentRun> = {};
-      const queuedRunsByThread: Record<string, AgentRun> = {};
+      const queuedRunsByThread: Record<string, AgentRun[]> = {};
       // Oldest first, so the first queued run is the next one.
       for (const run of [...runs.value.items].sort((a, b) => a.id < b.id ? -1 : 1)) {
         if (!isActiveRun(run)) continue;
         const current = activeRunsByThread[run.threadId];
-        if (current && run.status === "queued") queuedRunsByThread[run.threadId] ??= run;
+        if (current && run.status === "queued") (queuedRunsByThread[run.threadId] ??= []).push(run);
         else activeRunsByThread[run.threadId] = run;
       }
       // Drop streaming entries whose run ended while events were missed.
@@ -589,7 +591,7 @@ export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): Th
     live,
     activeRun: snapshot.activeRunsByThread[threadId],
     lastRun: snapshot.lastRunByThread[threadId],
-    queuedRun: snapshot.queuedRunsByThread[threadId],
+    queuedRuns: snapshot.queuedRunsByThread[threadId],
     doing,
     pendingSecrets: snapshot.pendingSecrets.filter((request) => request.threadId === threadId),
   };

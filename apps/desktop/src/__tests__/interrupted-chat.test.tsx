@@ -126,11 +126,16 @@ describe("commands that run on", () => {
     const going = newId("run", start), queued = newId("run", start + 60_500);
     const messages = [message("msg_1", "owner", "set it up", -1), message("msg_2", "owner", "how long will it take?", 60)];
     const streaming = { msg_9: live([{ kind: "text", text: "Setting up." }], [], going) };
-    const html = show(messages, [run(going, "running"), run(queued, "queued", { startedAt: undefined })], streaming);
+    const waits = run(queued, "queued", { startedAt: undefined, waiting: ["msg_2" as never] });
+    const html = show(messages, [run(going, "running"), waits], streaming);
     expect(html.indexOf("Setting up.")).toBeLessThan(html.indexOf("how long will it take?"));
     expect(html).toContain("Waits until Helm is done");
-    const busy = show(messages, [run(going, "running"), run(queued, "queued", { startedAt: undefined })], { msg_9: live([tool("fetch"), tool("setup")], [fetching, setup], going) });
+    const busy = show(messages, [run(going, "running"), waits], { msg_9: live([tool("fetch"), tool("setup")], [fetching, setup], going) });
     expect(busy).toContain("Waits while 2 commands run");
+    // One that came later still, and went into the reply that is being written, does not wait.
+    const taken = show([...messages, message("msg_3", "owner", "and how big?", 70)], [run(going, "running"), waits], streaming);
+    expect(taken.indexOf("and how big?")).toBeLessThan(taken.indexOf("Setting up."));
+    expect(taken.indexOf("Setting up.")).toBeLessThan(taken.indexOf("how long will it take?"));
     // Without a queued run, the message went into the reply that is being written.
     const steered = show(messages, [run(going, "running")], streaming);
     expect(steered.indexOf("how long will it take?")).toBeLessThan(steered.indexOf("Setting up."));

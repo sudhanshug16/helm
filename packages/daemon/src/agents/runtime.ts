@@ -39,10 +39,11 @@ import {
   workGoing,
   type RunWork,
   RUN_INTERRUPTED_SUMMARY,
+  RUN_TAKEN_UP_SUMMARY,
 } from "@helm/protocol";
 import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
-import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
+import { endedNotice, messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { hasPromptContent, inlineAttachments, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
@@ -255,8 +256,6 @@ const LIVE_TOOL_BUDGET_CHARS = 100_000;
 
 /** How long a turn must have nothing going before a waiting message interrupts it: its next call can follow at once. */
 const WORK_OVER_MS = 300;
-/** Most ended calls that the next turn is told about. */
-const MAX_ENDED_IN_NOTICE = 20;
 
 /** What a run has streamed so far (any harness), kept only while it is active. */
 interface LiveTrace {
@@ -303,6 +302,8 @@ export class AgentRuntime {
   private readonly hops = new Map<string, number>();
   /** Ids of steering messages left for a queued run, until a run reads them. */
   private readonly unread = new Set<string>();
+  /** By run of a background chat: the answer it reported last. */
+  private readonly reported = new Map<string, string>();
   /** Runs to interrupt, for a message that waits, as soon as only the model's reply is going. */
   private readonly interruptAfterWork = new Set<string>();
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
@@ -410,10 +411,12 @@ export class AgentRuntime {
         this.live.delete(run.id);
         this.acp?.cancel(run.id);
         if (!remote && e.type === "run.finished" && run.status !== "cancelled") this.returnHandoff(run);
+        this.reported.delete(run.id);
       }
     }
   }
 
+  /** Report a background chat's run to the chat that started it: once it is over, and when it answered but goes on. */
   private returnHandoff(run: AgentRun): void {
     const { core } = this.deps;
     const child = core.getThread(run.threadId);
@@ -422,13 +425,17 @@ export class AgentRuntime {
     if (!parent || parent.status !== "active" || parent.roleId !== child.roleId) return;
     const answer = core.listThreadMessages(child.id, { limit: 10 }).items.find((m) =>
       m.runId === run.id && m.authorType === "agent" && m.content.trim());
+    if (run.status !== "failed" && answer && this.reported.get(run.id) === answer.id) return;
+    if (answer) this.reported.set(run.id, answer.id);
+    const goesOn = run.status === "running" ? this.workOf(run.id).map(({ title, label }) => label ?? title).join(", ") : "";
+    const state = run.status === "failed" ? "failed" : run.status === "running" ? "answered" : "finished";
     const content = run.status === "failed" ? "This work is blocked. Open the background chat for details."
       : answer?.content || run.summary || "Finished.";
     // A worker writes for Helm, not for the owner: file the report as a system event and wake the parent
     // chat to act on it (as T3 Code results do), queued behind any run already active there.
     core.sendToThread(parent.id, {
       authorType: "system", authorId: HANDOFF_RESULT_AUTHOR_ID, authorName: "Background chat", delivery: "followup", wake: true,
-      content: `Background chat "${child.title}" (${child.id}) ${run.status === "failed" ? "failed" : "finished"}.\n\nThe owner sees only a collapsed row, so tell them what it means in your own words: check it answers what was asked, lead with the outcome, leave out file paths and steps, and act on or ask for whatever comes next.\n\n${content}`,
+      content: `Background chat "${child.title}" (${child.id}) ${state}.${goesOn && ` Still running there: ${goesOn}. You get another report if it answers again.`}\n\nThe owner sees only a collapsed row, so tell them what it means in your own words: check it answers what was asked, lead with the outcome, leave out file paths and steps, and act on or ask for whatever comes next.\n\n${content}`,
     });
   }
 
@@ -612,7 +619,8 @@ export class AgentRuntime {
    * - direct API: the message joins the live loop; an in-flight LLM response is aborted (its streamed
    *   text is kept) and the loop continues with the message, while running tools finish first.
    * - `codex app-server`, `claude` CLI, and ACP agents that can (OpenCode, Antigravity): into the live turn, whose
-   *   commands go on.
+   *   commands go on. Claude Code takes it up after the tools it waits for. Until then a queued run has the message, so
+   *   the chat shows that it waits, and a stop leaves it to that run.
    * - other ACP agents, or a turn that rejects it: the turn is interrupted (partial output kept) and a continuation run
    *   starts at once with the message. That would end the turn's commands, so while it has any the message waits for them.
    * A run still queued (not started) simply picks the message up from the transcript.
@@ -635,18 +643,21 @@ export class AgentRuntime {
       this.deps.logger.info("steering message injected into direct-API run", { area: "steer", runId: running.id, messageId: message.id });
       return { runId: running.id };
     }
+    let left: AgentRun | undefined;
     const native = this.acp?.steerNative(running.id, {
       id: message.id,
       text: steeringLine(message, this.deps.resolveAttachment),
       attachments: message.attachments,
-      storeBefore: (part) => this.storeBefore(message, running, part),
+      storeBefore: (part) => void this.storePart(running, part, message.id),
+      waits: () => { left ??= this.queueFor(message, running.agentId); },
     });
     if (native) {
-      void native.then(
-        (ok) => { if (!ok) this.interruptForSteer(message, running.id); },
-        () => this.interruptForSteer(message, running.id),
-      );
-      return { runId: running.id };
+      void native.catch(() => false).then((taken) => {
+        if (left) {
+          if (taken) this.takenUp(left.id, message);
+        } else if (!taken && this.unsubscribe && !this.nextHasRead(message, running.id)) this.interruptForSteer(message, running.id);
+      });
+      return left ? { runId: left.id, waitsFor: this.workOf(running.id, (call) => !call.background) } : { runId: running.id };
     }
     return this.interruptForSteer(message, running.id);
   }
@@ -658,22 +669,45 @@ export class AgentRuntime {
    * Stopping the turn ends the work it has going, which only the owner may do: then the continuation run waits for it.
    */
   private interruptForSteer(message: ThreadMessage, runningId: string): { runId: RunId; waitsFor?: RunWork[] } | undefined {
-    const { core, logger } = this.deps;
-    const { threadId } = message;
-    const running = core.runs.get(runningId);
     const waitsFor = this.workOf(runningId);
     if (waitsFor.length) this.interruptAfterWork.add(runningId);
     else this.interrupt(runningId);
-    const waits = waitsFor.length ? { waitsFor } : {};
+    const next = this.queueFor(message, this.deps.core.runs.get(runningId)?.agentId);
+    if (!next) return undefined;
+    this.deps.logger.info(waitsFor.length ? "steering message waits for the active turn's work" : "steering interrupted the active turn", { area: "steer", activeRunId: runningId, runId: next.id, work: waitsFor.length });
+    return { runId: next.id, ...(waitsFor.length ? { waitsFor } : {}) };
+  }
+
+  /** Leave a message for the run that is queued on its thread, or for a new one. */
+  private queueFor(message: ThreadMessage, agent: string | undefined): AgentRun | undefined {
+    const { core } = this.deps;
+    const { threadId } = message;
     const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued");
-    if (queued) return { ...this.leaveFor(queued, message), ...waits };
+    if (queued) {
+      this.leaveFor(queued, message);
+      return queued;
+    }
     const thread = core.getThread(threadId);
-    if (!thread || thread.status !== "active") return undefined;
-    const agentId = running?.agentId ?? core.getDefaultRoleId();
-    if (!agentId) return undefined;
-    const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId });
-    logger.info(waitsFor.length ? "steering message waits for the active turn's work" : "steering interrupted the active turn", { area: "steer", activeRunId: runningId, runId: next.id, work: waitsFor.length });
-    return { ...this.leaveFor(next, message), ...waits };
+    const agentId = agent ?? core.getDefaultRoleId();
+    if (!agentId || thread?.status !== "active") return undefined;
+    this.unread.add(message.id);
+    return core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId, messageId: message.id });
+  }
+
+  /** The running turn took `message` up after all, so the queued run has nothing left to do for it. */
+  private takenUp(queuedId: string, message: ThreadMessage): void {
+    const { core } = this.deps;
+    this.unread.delete(message.id);
+    const queued = core.runs.get(queuedId);
+    if (queued?.status !== "queued") return;
+    const waiting = (queued.waiting ?? []).filter((id) => id !== message.id);
+    if (waiting.length) core.setRunWaiting(queued.id, waiting);
+    else core.updateRunStatus(queued.id, "cancelled", { summary: RUN_TAKEN_UP_SUMMARY });
+  }
+
+  /** The run `endedId` is over, and the one after it started with the chat as it is, `message` included. */
+  private nextHasRead(message: ThreadMessage, endedId: string): boolean {
+    return this.deps.core.listActiveRuns().some((r) => r.threadId === message.threadId && r.id !== endedId && r.status === "running");
   }
 
   private interrupt(runId: string): void {
@@ -699,8 +733,8 @@ export class AgentRuntime {
   }
 
   /** What an active run has going besides its reply. */
-  private workOf(runId: string): RunWork[] {
-    return workGoing([...this.live.get(runId)?.toolCalls.values() ?? []]);
+  private workOf(runId: string, which: (call: ToolCall) => boolean = () => true): RunWork[] {
+    return workGoing([...this.live.get(runId)?.toolCalls.values() ?? []].filter(which));
   }
 
   /** What ended when the turns before this one were stopped, until one went through: the agent thinks it is still running. */
@@ -713,29 +747,36 @@ export class AgentRuntime {
       if (by.status === "completed") break;
       ended.unshift(...workEnded(core.threads.getMessage(m.id)?.toolCalls ?? []));
     }
-    if (!ended.length) return undefined;
-    const lines = ended.slice(-MAX_ENDED_IN_NOTICE).map(({ title, label }) => `- ${title}${label ? ` (${label})` : ""}`);
-    return [
-      "Your turn before this one was stopped, and that ended what it still had running:",
-      ...lines,
-      "None of it is running any more: do not say or assume that it is. Before you start any of it again, look for what it left behind, such as a partial download, and resume from there if that is possible.",
-    ].join("\n");
+    return endedNotice(ended);
   }
 
-  /** Post what a turn wrote before `message` came into it. Its reply goes on below that message. */
-  private storeBefore(message: ThreadMessage, run: AgentRun, part: ReplyPart): void {
+  /** Post a part of the reply of a turn that goes on: what it wrote before the message `next` came into it, or an answer. */
+  private storePart(run: AgentRun, { text, messageId, toolCalls }: ReplyPart, next?: MessageId): ThreadMessage | undefined {
     const role = this.deps.core.getRole(run.agentId);
     const thread = this.deps.core.getThread(run.threadId);
-    if (!role || !thread) return;
+    const content = text.trim() === NO_REPLY ? "" : text;
+    if (!role || !thread || (!content && !toolCalls.length)) return undefined;
     try {
-      this.postReply({ run, role, thread, toolCalls: part.toolCalls }, part.messageId, part.text, part.toolCalls, message.id);
+      return this.postReply({ run, role, thread, toolCalls }, messageId, content, toolCalls, next);
     } catch (e) {
-      this.deps.logger.warn("persisting the reply before a steering message failed", { runId: run.id, error: errorMessage(e) });
+      this.deps.logger.warn("persisting a part of a reply failed", { runId: run.id, error: errorMessage(e) });
+      return undefined;
     }
+  }
+
+  /** The turn answered, and goes on for a command in the background. That can be for ever, so the answer counts now. */
+  private storeAnswer(run: AgentRun, part: ReplyPart): void {
+    const answer = this.storePart(run, part);
+    const now = this.deps.core.runs.get(run.id);
+    if (!answer?.content || now?.status !== "running") return;
+    this.deps.core.updateRunStatus(run.id, "running", { summary: answer.content.split("\n")[0]!.slice(0, 280) });
+    this.defer(async () => this.returnHandoff(now));
   }
 
   private leaveFor(run: AgentRun, message: ThreadMessage): { runId: RunId } {
     this.unread.add(message.id);
+    const { waiting = [] } = this.deps.core.runs.get(run.id) ?? {};
+    if (!waiting.includes(message.id)) this.deps.core.setRunWaiting(run.id, [...waiting, message.id]);
     return { runId: run.id };
   }
 
@@ -1121,6 +1162,7 @@ export class AgentRuntime {
       memoryRev: core.memoryRev,
       notice,
       requester: requesterOf(history),
+      store: (part) => this.storeAnswer(run, part),
     });
     const now = core.runs.get(run.id);
     if (!now) return;
@@ -1156,9 +1198,8 @@ export class AgentRuntime {
     const history = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
     const isReply = (m: PromptMessage) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId;
     const wakeOf = (r: AgentRun) => {
-      const id = core.threads.wakeMessageId(r);
-      const m = history.findLast((m) => m.id === id);
-      // A run queued without a message (a retry) only continues the chat.
+      // None: a run queued without a message (a retry) only continues the chat.
+      const m = r.waiting && history.findLast((m) => m.id === r.waiting![0]);
       return m && !isReply(m) ? m : undefined;
     };
     const wake = wakeOf(run);
@@ -1503,8 +1544,8 @@ export class AgentRuntime {
     const { core } = this.deps;
     const queued = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && r.status === "queued");
     if (!queued.length) return next;
-    const left = new Set<string | undefined>([...queued.map((r) => core.threads.wakeMessageId(r)), ...this.unread, next]);
-    left.delete(core.threads.wakeMessageId(run));
+    const left = new Set<string | undefined>([...queued.flatMap((r) => r.waiting ?? []), ...this.unread, next]);
+    left.delete(run.waiting?.[0]);
     const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
     const read = messages.findLastIndex((m) => !left.has(m.id));
     return messages[read + 1]?.id;

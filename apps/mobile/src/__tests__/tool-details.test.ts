@@ -226,13 +226,16 @@ test("an interrupted reply names what was stopped; a waiting message stands belo
   const base = { agentId: newId("agent"), threadId, podId: newId("pod"), model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
   const going: AgentRun = { ...base, id: newId("run"), status: "running", startedAt: new Date().toISOString() };
   await Bun.sleep(2);
-  say("how long will it take?");
+  const waits = say("how long will it take?");
+  await Bun.sleep(2);
+  // The running turn took this one up.
+  say("and how big?");
   await Bun.sleep(2);
   screen = await openScreen(createElement(ThreadConversation, { threadId }));
   await shows("how long will it take?");
   const messageId = newId("message");
   streamStore.handle({ type: "run.started", run: going });
-  streamStore.handle({ type: "run.started", run: { ...base, id: newId("run"), status: "queued" } });
+  streamStore.handle({ type: "run.started", run: { ...base, id: newId("run"), status: "queued", waiting: [waits.id] } });
   streamStore.handle({ type: "message.delta", threadId, runId: going.id, messageId, delta: "All started." });
   for (const call of [command("fetch", "Download model", "running"), command("setup", "Install runtime", "running")]) streamStore.handle({ type: "message.tool_call", threadId, runId: going.id, messageId, toolCall: call });
   await shows("2 commands running · Download model");
@@ -241,7 +244,9 @@ test("an interrupted reply names what was stopped; a waiting message stands belo
   expect(text).toContain("Waits while commands run");
   // Newest first on this screen.
   expect(text.indexOf("how long will it take?")).toBeLessThan(text.indexOf("All started."));
-  expect(text.indexOf("All started.")).toBeLessThan(text.indexOf("go on"));
+  expect(text.indexOf("Waits while commands run")).toBeLessThan(text.indexOf("All started."));
+  expect(text.indexOf("All started.")).toBeLessThan(text.indexOf("and how big?"));
+  expect(text.indexOf("and how big?")).toBeLessThan(text.indexOf("go on"));
   screen.labelled("Stop and send now")[0]!.press!();
   await waitFor(() => sentOf("runs.cancel").length === 1, "the run to be stopped");
   expect(sentOf("runs.cancel")[0]!.params).toEqual({ runId: going.id });

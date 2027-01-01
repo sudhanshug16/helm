@@ -164,7 +164,7 @@ const roleTemplate = (slug: string, modelConfig: ModelConfig): AgentRoleTemplate
 function turnFor(core: HelmCore, role: AgentRole, thread: Thread, content: string, volatile: string, memoryRev: number): AcpTurnInput {
   core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content, wake: false });
   const run = core.startRun({ agentId: role.id, threadId: thread.id, targetPodId: core.podId });
-  return { run, role, thread, history: core.threads.transcript(thread.id), system: "STABLE SYSTEM", volatile, memoryRev, requester: { type: "owner", id: "owner", name: "Owner" } };
+  return { run, role, thread, history: core.threads.transcript(thread.id), system: "STABLE SYSTEM", volatile, memoryRev, requester: { type: "owner", id: "owner", name: "Owner" }, store: () => {} };
 }
 
 describe("memoryRev injection across multi-turn harness sessions (no session reset)", () => {

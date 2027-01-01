@@ -57,7 +57,7 @@ describe.each(harnesses)("run summary writes (%s)", (name, Runner, toolStart) =>
       if (e.type === "run.updated" && e.run.id === runId) updates.push(e.run.summary ?? "");
     });
     const runner = new Runner({ core, hub: { publish: () => {} }, logger: silentLogger, mcpUrl: () => "", ownerToken: "", clientVersion: "test", env: {} } as unknown as AcpRunnerOptions);
-    const turn = { runId, thread, messageId: "msg_1", text: "", toolCalls: new Map(), toolMeta: new Map(), itemMeta: new Map(), lastSummaryAt: 0, thinking: false };
+    const turn = { runId, thread, messageId: "msg_1", text: "", toolCalls: new Map(), toolMeta: new Map(), itemMeta: new Map(), sent: new Map(), lastSummaryAt: 0, thinking: false };
     let n = 0;
     start = (title) => toolStart(runner, turn, `call_${++n}`, title);
   });

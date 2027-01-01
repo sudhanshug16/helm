@@ -91,6 +91,18 @@ test("the question is answered below it while the download goes on; Stop ends it
   expect(container.querySelector("[data-running-commands]")).toBeNull();
 }, 30_000);
 
+test("a question that the agent took in does not wait, also when a message before it does", async () => {
+  const { container, transcript, send, inOrder, goesOn } = await downloading("prompt");
+  const state = useHelmStore.getState();
+  await state.call("threads.send", { threadId: state.threads.find((thread) => thread.title === "Model")!.id, content: "then write it down", delivery: "followup" });
+  await eventually(() => container.querySelector("[data-waiting-messages]"));
+  await send("how much is left?");
+  await eventually(() => /It has \d+ of 600 parts/.test(transcript()));
+  await goesOn();
+  inOrder("Download started.", "how much is left?", "It has ", "1 command running", "then write it down", "Waits while a command runs");
+  expect(container.querySelector("[data-waiting-messages]")!.textContent).not.toContain("how much is left?");
+}, 30_000);
+
 test("an agent that takes no message in its turn: the question waits, and \"Stop and send now\" ends the download and says so", async () => {
   const { container, transcript, send, inOrder, goesOn, isOver } = await downloading();
   await send("how much is left?");

@@ -650,7 +650,7 @@ export class HelmCore {
     if (input.wake === false) return { message };
     const active = this.listActiveRuns().filter((r) => r.threadId === message.threadId);
     // It waits for the running one to finish its work.
-    const waiting = active.some((r) => r.status === "running") && active.find((r) => r.status === "queued" && this.threads.wakeMessageId(r) === message.id);
+    const waiting = active.some((r) => r.status === "running") && active.find((r) => r.status === "queued" && r.waiting?.includes(message.id));
     if (waiting) return { message, runId: waiting.id };
     const steer = wakeDelivery(input) === "steer" && !input.targetPodId;
     const found = this.runs.forMessage(message, steer);
@@ -690,7 +690,7 @@ export class HelmCore {
         }
       }
     }
-    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId });
+    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId, messageId: message.id });
     return { message, runId: run.id };
   }
 
@@ -915,6 +915,13 @@ export class HelmCore {
       this.emit({ type: "run.started", run });
       return run;
     });
+  }
+
+  /** Which messages a queued run is to answer. */
+  setRunWaiting(runId: string, messageIds: readonly string[]): AgentRun {
+    const run = this.runs.setWaiting(runId, messageIds);
+    this.emit({ type: "run.updated", run });
+    return run;
   }
 
   updateRunTokens(runId: string, delta: TokenUsageDelta): AgentRun {

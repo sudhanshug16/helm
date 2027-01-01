@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  firstWaitingMessage, formatToolCall, lastOutputLine, newId, nonZeroExit, previewToolCall, runningCallsText, toolCallText, toolExitCode, toolRowBudget, ulidTime,
-  type ThreadId, type ToolCall,
+  formatToolCall, lastOutputLine, nonZeroExit, previewToolCall, runningCallsText, toolCallText, toolExitCode, toolRowBudget, waitingMessages,
+  type AgentRun, type ThreadId, type ToolCall,
 } from "../index";
 
 const SCRIPT = `/Users/sam/Code/search/venv/bin/python3 -c 'import sys; sys.path.insert(0, "/Users/sam/Code/search/scripts"); import embed; print(embed.install())'`;
@@ -80,17 +80,10 @@ describe("what a run does now", () => {
   });
 });
 
-test("the message that waits is the one its queued run was started for", () => {
-  const threadId = "thr_x" as ThreadId;
-  // Ids never go back in time, so these start after the ones made so far.
-  const at = ulidTime(newId("thread")) + 1_000;
-  const run = (ms: number, status: "running" | "queued" | "completed") => ({ id: newId("run", at + ms), threadId, status });
-  const message = (ms: number, runId?: string) => ({ id: newId("message"), createdAt: new Date(at + ms).toISOString(), ...(runId && { runId: runId as never }) });
-  const live = run(10, "running"), next = run(5_003, "queued"), last = run(9_003, "queued");
-  const first = message(0), steered = message(3_000), waits = message(5_000), waitsToo = message(9_000);
-  const messages = [first, steered, waits, waitsToo];
-  for (const any of [messages, [...messages].reverse()]) expect(firstWaitingMessage(any, [live, last, next], live)?.id).toBe(waits.id);
-  // Without a run behind the live one, the live one took the messages in.
-  expect(firstWaitingMessage(messages, [live, run(20, "completed")], live)).toBeUndefined();
-  expect(firstWaitingMessage([first], [live, next], live)).toBeUndefined();
+test("the messages that wait are those its thread's queued runs were given", () => {
+  const run = (threadId: string, status: AgentRun["status"], ...waiting: string[]) => ({ threadId, status, waiting }) as Pick<AgentRun, "threadId" | "status" | "waiting">;
+  const runs = [run("thr_x", "running", "msg_1"), run("thr_x", "queued", "msg_2", "msg_4"), run("thr_x", "queued", "msg_5"), run("thr_y", "queued", "msg_6")];
+  // msg_3 came after msg_2, but the run that goes on took it up.
+  expect([...waitingMessages(runs, "thr_x")]).toEqual(["msg_2", "msg_4", "msg_5"]);
+  expect(waitingMessages([{ threadId: "thr_x" as ThreadId, status: "queued" }], "thr_x").size).toBe(0);
 });

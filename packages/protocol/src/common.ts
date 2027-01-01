@@ -43,6 +43,8 @@ export const ToolCall = z.object({
   error: z.string().optional(),
   startedAt: Timestamp.optional(),
   finishedAt: Timestamp.optional(),
+  /** The call returned and its work goes on beside the agent, which takes messages up meanwhile. Only while it runs. */
+  background: z.boolean().optional(),
   /** Values left out of this copy because the reader set a limit (`toolValueBudget`). Never stored. */
   omitted: z.array(ToolValueKey).optional(),
   /** `toolInputLine` of an `omitted` input. Never stored. */

@@ -71,7 +71,7 @@ function startTurn(thread: Thread, content: string, r: AgentRole = role): { runI
   core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content, wake: false });
   const run = core.startRun({ agentId: r.id, threadId: thread.id, targetPodId: core.podId });
   const history = core.threads.transcript(thread.id);
-  const done = runner.runTurn({ run, role: r, thread, history, system: "HELM SYSTEM PROMPT", requester: { type: "owner", id: "owner", name: "Owner" } });
+  const done = runner.runTurn({ run, role: r, thread, history, system: "HELM SYSTEM PROMPT", requester: { type: "owner", id: "owner", name: "Owner" }, store: () => {} });
   return { runId: run.id, done };
 }
 
