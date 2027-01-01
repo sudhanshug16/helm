@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
 
 /** A real Hub on a free port with one member, whose API key a daemon can connect with. */
-export async function startHub(email: string, opts: { maxClipBytes?: number } = {}) {
+export async function startHub(email: string, opts: { maxClipBytes?: number; env?: Record<string, string> } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "helm-hub-e2e-"));
   const hub = createHubServer({ dataDir, env: {}, log: () => {}, ...opts });
   hub.listen(0);

@@ -542,6 +542,24 @@ CREATE INDEX hub_sync_file_versions_sha ON hub_sync_file_versions(sha256);
 CREATE INDEX hub_sync_files_sha ON hub_sync_files(sha256);
 `,
   },
+  {
+    // Turns that go on on another computer (`run-keeper.ts`): the computers that stop when the Hub does not answer, and
+    // turns that were given away while the op that says so is not here yet.
+    version: 18,
+    sql: `
+CREATE TABLE hub_run_pods (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  pod_id TEXT NOT NULL,
+  PRIMARY KEY (user_id, pod_id)
+);
+CREATE TABLE hub_run_claims (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL,
+  claim_json TEXT NOT NULL,
+  PRIMARY KEY (user_id, run_id)
+);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();

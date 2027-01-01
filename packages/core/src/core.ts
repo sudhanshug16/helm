@@ -1189,7 +1189,7 @@ export class HelmCore {
     }
   }
 
-  /** This pod is gone before its heartbeat went stale: it said so, or no witness hears it. */
+  /** This pod is gone before its heartbeat went stale: it said so. */
   podGone(podId: string): void {
     if ((this.mesh.getPod(podId)?.status ?? "offline") === "offline") return;
     this.mesh.setOffline(podId);

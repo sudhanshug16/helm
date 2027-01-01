@@ -27,6 +27,16 @@ Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to disabl
 
 `helm join` adopts the mesh token, heartbeats the peer, and syncs the task graph, threads, memory, and settings live both ways (if `helm d` isn't running yet, it writes `~/.helm/mesh-peers.json` and `~/.helm/credentials.json` so the next `helm d` connects automatically).
 
+## A turn that outlives its computer
+
+When your computers are connected to the same Helm Hub, a turn goes on when its computer goes to sleep: another one continues from the last finished step, and the first one shows the result when it wakes up. **Settings → Pods & Mesh → Which computer works** sets the order, and **Run on** in a chat keeps that chat on one computer.
+
+Only the Hub decides who works on a turn, so that two computers never do the same work:
+
+- A computer that says it goes to sleep frees its turns at once. One that falls silent does so after 45 seconds. A Hub that was just started waits that long first.
+- A computer that gets no answer from the Hub for 30 seconds stops its turns where they are, and the chat says "Waiting for Helm Hub". They go on when the Hub answers. **Go on here** does not wait, and then another computer may be doing the same.
+- A single computer waits for nobody. Without a Hub, or connected only directly, a turn never moves: the chat says which computer it waits for.
+
 ## Opening Helm on another computer's pod
 
 Each of Helm's pages talks to the pod it came from, and waits for that one when it is down. Helm in Ardia is always this computer's pod. To use another one, open its own pages in a browser over Tailscale (`http://100.x.y.z:4242/app/`) and enter the owner token from `helm d --print-token` when it asks.

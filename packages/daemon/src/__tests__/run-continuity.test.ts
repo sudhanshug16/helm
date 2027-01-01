@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,6 @@ import type { RunTiming } from "../continuity";
 import { goOnNote, postEarlierPart, UNKNOWN_RESULT } from "../continuity/earlier-part";
 import { RunRecorder } from "../continuity/recorder";
 import { CheckpointStore } from "../continuity/store";
-import { KNOWN_LATE_MS } from "../continuity/witnesses";
 import type { MockScript } from "../llm/router";
 import { handleRpc } from "../rpc/daemon-rpc";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -87,23 +86,31 @@ async function pod(name: string, opts: PodOptions = {}): Promise<TestDaemon> {
   return t;
 }
 
-/** Laptop and cloud, directly connected and in sync. */
-async function pair(laptop: PodOptions = {}, cloud: PodOptions = {}): Promise<[TestDaemon, TestDaemon]> {
-  const [a, b] = [await pod("laptop", laptop), await pod("cloud", { ...cloud, model: cloud.model ?? laptop.model })];
-  await connect(a, b);
-  return [a, b];
+type Hub = Awaited<ReturnType<typeof startHub>>;
+
+/** A Hub that takes silence for an answer as soon as the computers in these tests do. */
+async function newHub(silentMs = TIMING.silentMs): Promise<Hub> {
+  const hub = await startHub(`${crypto.randomUUID()}@example.com`, { env: { HELM_RUN_TIMING: JSON.stringify({ silentMs }) } });
+  closers.push(hub.stop);
+  return hub;
+}
+const hubUrl = (t: TestDaemon) => new URL(t.daemon.hubClient.getConfig().url!).origin;
+
+async function onHub(hub: Hub, name: string, { files = false, ...opts }: PodOptions & { files?: boolean } = {}): Promise<TestDaemon> {
+  const t = await pod(name, opts);
+  t.daemon.secrets.set("hub_key", hub.memberKey);
+  await t.daemon.hubClient.configure({ url: hub.hub.ctx.publicUrl, apiKeyRef: "secret:hub_key", enabled: true, syncData: true, cloudFolderEnabled: files });
+  return t;
 }
 
-/** With a third computer that reaches both: silence proves nothing to who reaches nobody else. */
-async function three(laptop: PodOptions, cloud: PodOptions): Promise<[TestDaemon, TestDaemon]> {
-  const [a, b] = await pair(laptop, cloud);
-  const c = await pod("desk", { model: laptop.model });
-  await connect(a, c);
-  await connect(b, c);
-  a.daemon.core.setRunPlacement({ order: ["here", podId(b), podId(c)] });
-  await until(() => [b, c].every((t) => t.daemon.core.getRunPlacement().order.length === 3));
-  return [a, b];
+/** Laptop and cloud, which only the Hub connects. Each knows what the other one can run, and stops when the Hub does not answer. */
+async function pair(laptop: PodOptions & { files?: boolean } = {}, cloud: PodOptions & { files?: boolean } = {}): Promise<[TestDaemon, TestDaemon]> {
+  const hub = await newHub(laptop.timing?.silentMs);
+  const pods = [await onHub(hub, "laptop", laptop), await onHub(hub, "cloud", { ...cloud, model: cloud.model ?? laptop.model, timing: cloud.timing ?? laptop.timing })] as const;
+  await until(() => pods.every((t) => !link(t).free && pods.every((other) => t.daemon.core.settings.get(`run_pod.${podId(other)}`, null) && t.daemon.continuity.online().includes(podId(other)))) && inSync(...pods), 8_000);
+  return [...pods];
 }
+const link = (t: TestDaemon) => (t.daemon.continuity as unknown as { link: { free: boolean } }).link;
 
 async function connect(a: TestDaemon, b: TestDaemon): Promise<void> {
   a.daemon.mesh.addPeer(b.url, "manual");
@@ -112,6 +119,9 @@ async function connect(a: TestDaemon, b: TestDaemon): Promise<void> {
   await until(() => inSync(a, b));
 }
 
+/** What `t` knows of a turn of another computer. */
+const known = (t: TestDaemon, runId: string) => (t.daemon.continuity as unknown as { theirs: Map<string, RunCheckpoint> }).theirs.get(runId);
+const atTool = (t: TestDaemon, runId: string) => () => known(t, runId)?.steps.some((s) => s.kind === "tool");
 const inSync = (a: TestDaemon, b: TestDaemon) => JSON.stringify(a.daemon.core.getSyncCursor()) === JSON.stringify(b.daemon.core.getSyncCursor());
 const runOn = (t: TestDaemon, runId: string): AgentRun | undefined => t.daemon.core.runs.get(runId);
 const transcript = (t: TestDaemon, threadId: string): ThreadMessage[] => t.daemon.core.threads.transcript(threadId);
@@ -159,15 +169,15 @@ const lineCount = (file: string) => (existsSync(file) ? readFileSync(file, "utf8
 describe("a turn goes on on another computer", () => {
   test("the owner falls silent in the middle of a tool; once awake it learns this, writes nothing and shows the new work", async () => {
     const letters: string[] = [];
-    const [laptop, cloud] = await three({ script: toolThenText }, { script: [{ text: "Ada has the letter." }] });
+    const [laptop, cloud] = await pair({ script: toolThenText }, { script: [{ text: "Ada has the letter." }] });
     const tool = slowTool(laptop, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada");
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.some((s) => s.kind === "tool"));
     closeLid(laptop);
     const calls = laptop.llm.callCount;
 
     const done = await until(() => { const r = runOn(cloud, runId); return r?.status === "completed" && r; });
-    expect(done).toMatchObject({ id: runId, podId: podId(cloud), epoch: 2, summary: "Ada has the letter." });
+    expect(done).toMatchObject({ id: runId, podId: podId(cloud), epoch: 3, summary: "Ada has the letter." });
     const expected = [
       { by: "owner", pod: podId(laptop), text: "Write to Ada", tools: [] },
       { by: "agent", pod: podId(laptop), text: "Writing to Ada.", tools: [] },
@@ -195,10 +205,10 @@ describe("a turn goes on on another computer", () => {
     const file = join(work, "ticks");
     const [laptop, cloud] = await pair({ model: ACP, timing: { silentMs: 60_000 } }, { timing: { silentMs: 60_000 } });
     const { threadId, runId } = await say(laptop, ticks(200, file));
-    await until(() => lineCount(file) > 3 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await until(() => lineCount(file) > 3 && known(cloud, runId)?.steps.some((s) => s.kind === "tool"));
 
     const news: string[] = [];
-    cloud.daemon.hub.subscribe(({ event }) => { if (event.type === "pod.status" && event.podId === podId(laptop)) news.push(event.status); });
+    cloud.daemon.hub.subscribe(({ event }) => { if (event.type === "run.computers") news.push(event.computers.find((c) => c.podId === podId(laptop))?.online ? "online" : "offline"); });
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
     await Bun.sleep(100);
@@ -221,7 +231,7 @@ describe("a turn goes on on another computer", () => {
   }, 20_000);
 
   test("a computer that slept while a turn waited for its files asks whose it is before it starts", async () => {
-    const [laptop, cloud] = await three({ script: [{ text: "from the laptop" }] }, { script: [{ text: "from the cloud" }] });
+    const [laptop, cloud] = await pair({ script: [{ text: "from the laptop" }] }, { script: [{ text: "from the cloud" }] });
     let arrive!: () => void;
     let waiting = false;
     const files = new Promise<void>((done) => { arrive = done; });
@@ -281,12 +291,36 @@ describe("a turn goes on on another computer", () => {
     expect(await sleeper).toMatchObject({ exitCode: 0, timedOut: false });
   }, 20_000);
 
+  test("without a Hub a turn never moves, and a new message to its chat is answered here", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = [await pod("laptop", { script: toolThenText }), await pod("cloud", { script: [{ text: "from the cloud" }] })];
+    await connect(laptop, cloud);
+    const tool = slowTool(laptop, letters);
+    const { threadId, runId } = await say(laptop, "Write to Ada");
+    await until(() => letters.length === 1);
+    await laptop.daemon.mesh.syncNow();
+    await until(() => runOn(cloud, runId)?.status === "running");
+    await laptop.rpc("power.sleeping");
+    closeLid(laptop);
+    cloud.daemon.core.podGone(podId(laptop));
+    await Bun.sleep(3 * TIMING.silentMs);
+    expect(runOn(cloud, runId)).toMatchObject({ epoch: 1, podId: podId(laptop), status: "running" });
+    const next = await cloud.rpc("threads.send", { threadId, content: "Anybody?" });
+    await until(() => runOn(cloud, next.runId)?.status === "completed");
+    expect(runOn(cloud, next.runId)).toMatchObject({ podId: podId(cloud), summary: "from the cloud" });
+    openLid(laptop);
+    await laptop.rpc("power.woke");
+    tool.finish();
+    await until(() => runOn(laptop, runId)?.status === "completed");
+    expect(runOn(laptop, runId)).toMatchObject({ epoch: 1, podId: podId(laptop) });
+  }, 20_000);
+
   test("a pinned chat waits for its computer", async () => {
     const letters: string[] = [];
     const [laptop, cloud] = await pair({ script: toolThenText });
     const tool = slowTool(laptop, letters);
     const { runId } = await say(laptop, "Write to Ada", { pinnedPodId: podId(laptop) });
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId));
+    await until(() => letters.length === 1 && known(cloud, runId));
     closeLid(laptop);
     await Bun.sleep(1_800);
     expect(runOn(cloud, runId)).toMatchObject({ epoch: 1, podId: podId(laptop), status: "running" });
@@ -330,16 +364,16 @@ describe("a turn goes on on another computer", () => {
     ] });
     slowTool(laptop, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada");
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.some((s) => s.kind === "tool"));
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
 
-    await until(() => runOn(cloud, runId)?.epoch === 3);
+    await until(() => runOn(cloud, runId)?.epoch === 4);
     const note = JSON.stringify(cloud.llm.requests[0]!.messages);
     expect(note).toContain("Something may be left over on");
     expect(note).toContain("We can go on when laptop is online again.");
     expect(note).toContain("UNKNOWN");
-    const waits = { podId: podId(laptop), epoch: 3, status: "queued", stays: true } as const;
+    const waits = { podId: podId(laptop), epoch: 4, status: "queued", stays: true } as const;
     expect(runOn(cloud, runId)).toMatchObject(waits);
     expect(plain(cloud, threadId).at(-1)).toMatchObject({ pod: podId(cloud), text: "We can go on when laptop is online again." });
 
@@ -354,7 +388,7 @@ describe("a turn goes on on another computer", () => {
     cutOff.clear();
     await laptop.rpc("power.woke");
     await until(() => runOn(cloud, runId)?.status === "completed");
-    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 3, summary: "Ada has it: I looked." });
+    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 4, summary: "Ada has it: I looked." });
     await until(() => inSync(laptop, cloud));
     expect(plain(laptop, threadId)).toEqual(plain(cloud, threadId));
     expect(plain(laptop, threadId).filter((m) => m.by === "agent").map((m) => m.text).filter(Boolean))
@@ -370,14 +404,14 @@ describe("a turn goes on on another computer", () => {
     const [laptop, cloud] = await pair({ script: toolThenText }, { script: [{ text: "from the cloud" }] });
     slowTool(laptop, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada", { pinnedPodId: podId(laptop) });
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.some((s) => s.kind === "tool"));
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
     await Bun.sleep(500);
     expect(runOn(cloud, runId)).toMatchObject({ epoch: 1, status: "running" });
     await cloud.rpc("threads.setPod", { threadId, podId: null });
     await until(() => runOn(cloud, runId)?.status === "completed");
-    expect(runOn(cloud, runId)).toMatchObject({ epoch: 2, podId: podId(cloud), summary: "from the cloud" });
+    expect(runOn(cloud, runId)).toMatchObject({ epoch: 3, podId: podId(cloud), summary: "from the cloud" });
   }, 20_000);
 
   test("a turn that comes back to its computer waits for the one that the chat went on with, which can be corrected", async () => {
@@ -395,7 +429,7 @@ describe("a turn goes on on another computer", () => {
     slowTool(laptop, letters);
     const sending = slowTool(cloud, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada");
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.some((s) => s.kind === "tool"));
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
     await until(() => runOn(cloud, runId)?.stays);
@@ -408,7 +442,7 @@ describe("a turn goes on on another computer", () => {
     await laptop.rpc("power.woke");
     await until(() => inSync(laptop, cloud) && laptop.daemon.continuity.online().includes(podId(cloud)));
     await Bun.sleep(1_000);
-    expect(runOn(laptop, runId)).toMatchObject({ status: "queued", podId: podId(laptop), epoch: 3 });
+    expect(runOn(laptop, runId)).toMatchObject({ status: "queued", podId: podId(laptop), epoch: 4 });
     sending.finish();
     await until(() => runOn(cloud, runId)?.status === "completed");
     expect(runOn(cloud, next.runId)).toMatchObject({ status: "completed", summary: "Sent." });
@@ -451,7 +485,7 @@ describe("a turn goes on on another computer", () => {
 
     await off(cloud);
     const { runId } = await say(laptop, "Write to Ada");
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.length);
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.length);
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
     await Bun.sleep(3_000);
@@ -487,10 +521,10 @@ describe("a turn goes on on another computer", () => {
   test("a queued turn of a computer that is gone moves too, and keeps its place behind the one before it", async () => {
     const letters: string[] = [];
     const seen: string[] = [];
-    const [laptop, cloud] = await three({ script: toolThenText }, { script: (req) => { const text = JSON.stringify(req.messages); seen.push(text); return { text: `answer ${seen.length}` }; } });
+    const [laptop, cloud] = await pair({ script: toolThenText }, { script: (req) => { const text = JSON.stringify(req.messages); seen.push(text); return { text: `answer ${seen.length}` }; } });
     slowTool(laptop, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada");
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.length && runOn(cloud, runId)?.status === "running");
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.length && runOn(cloud, runId)?.status === "running");
     // Sent on the cloud pod: it waits on the laptop, where the chat is worked on.
     const second = await cloud.rpc("threads.send", { threadId, content: "And to Bob" });
     expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(laptop), status: "queued" });
@@ -498,7 +532,7 @@ describe("a turn goes on on another computer", () => {
     closeLid(laptop);
     await until(() => runOn(cloud, second.runId)?.status === "completed");
     expect(runOn(cloud, runId)).toMatchObject({ status: "completed", podId: podId(cloud), summary: "answer 1" });
-    expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 2, summary: "answer 2" });
+    expect(runOn(cloud, second.runId)).toMatchObject({ podId: podId(cloud), epoch: 3, summary: "answer 2" });
     expect(seen[1]).toContain("answer 1");
   }, 20_000);
 
@@ -526,12 +560,12 @@ describe("a turn goes on on another computer", () => {
 describe("nobody can say who has the turn", () => {
   test("it is held after sleep, clients hear so, and the owner can go on here", async () => {
     const file = join(work, "alone");
-    const [laptop, cloud] = await pair({ model: ACP, timing: { silentMs: 60_000 } });
+    const [laptop] = await pair({ model: ACP, timing: { silentMs: 60_000 } });
     const events: HelmStreamEvent[] = [];
     laptop.daemon.hub.subscribe(({ event }) => void events.push(event));
     const { runId } = await say(laptop, ticks(12, file));
     await until(() => lineCount(file) > 2);
-    cutOff.add(cloud.url);
+    cutOff.add(hubUrl(laptop));
     (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
     await until(() => laptop.daemon.continuity.holds(runId));
     await Bun.sleep(100);
@@ -550,11 +584,11 @@ describe("nobody can say who has the turn", () => {
 
   test("going on here continues both turns of one harness process, and a turn that came meanwhile", async () => {
     const files = ["left", "right"].map((name) => join(work, name));
-    const [laptop, cloud] = await pair({ model: ACP, timing: { silentMs: 60_000 } });
+    const [laptop] = await pair({ model: ACP, timing: { silentMs: 60_000 } });
     const turns = [await say(laptop, ticks(40, files[0]!)), await say(laptop, ticks(40, files[1]!))];
     await until(() => files.every((file) => lineCount(file) > 2));
     expect(laptop.daemon.runtime.harnessProcesses()).toHaveLength(1);
-    cutOff.add(cloud.url);
+    cutOff.add(hubUrl(laptop));
     (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
     await until(() => turns.every((t) => laptop.daemon.continuity.holds(t.runId)));
     const third = await say(laptop, "Hello");
@@ -570,7 +604,7 @@ describe("nobody can say who has the turn", () => {
     const turns = [await say(laptop, "BREAKS"), await say(laptop, "BREAKS"), await say(laptop, "BREAKS")];
     const [stopped, other, later] = turns as [typeof turns[0], typeof turns[0], typeof turns[0]];
     await until(() => turns.every(({ runId }) => laptop.daemon.runtime.liveMessages().some((m) => m.runId === runId && m.tools.length)));
-    cutOff.add(cloud.url);
+    cutOff.add(hubUrl(laptop));
     (continuity as unknown as { lastTick: number }).lastTick -= 60_000;
     await until(() => turns.every((t) => continuity.holds(t.runId)));
     await Bun.sleep(600);
@@ -582,30 +616,31 @@ describe("nobody can say who has the turn", () => {
     await laptop.rpc("runs.continue_here", { runId: other.runId });
     if (continuity.holds(later.runId)) await laptop.rpc("runs.continue_here", { runId: later.runId });
     for (const { runId, threadId } of [other, later]) {
-      await until(() => runOn(laptop, runId)?.status !== "running" && runOn(laptop, runId)?.status !== "queued");
+      await until(() => runOn(laptop, runId)?.status !== "running" && runOn(laptop, runId)?.status !== "queued", 15_000);
       expect(runOn(laptop, runId)).toMatchObject({ status: "completed", epoch: 2 });
       expect(plain(laptop, threadId).slice(1)).toMatchObject([{ text: "A long report so far.", tools: [[expect.any(String), "succeeded", undefined]] }, { text: "Went on and finished." }]);
     }
 
-    const alone = await say(laptop, "BREAKS");
-    await until(() => laptop.daemon.runtime.liveMessages().some((m) => m.runId === alone.runId && m.tools.length));
     cutOff.clear();
     await until(() => inSync(laptop, cloud));
-    cutOff.add(cloud.url);
+    const alone = await say(laptop, "BREAKS");
+    await until(() => laptop.daemon.runtime.liveMessages().some((m) => m.runId === alone.runId && m.tools.length));
+    await until(() => inSync(laptop, cloud));
+    cutOff.add(hubUrl(laptop));
     (continuity as unknown as { lastTick: number }).lastTick -= 60_000;
     await until(() => continuity.holds(alone.runId));
     await Bun.sleep(600);
     (continuity as unknown as { sleptAt: number }).sleptAt -= 4 * 60_000;
     cutOff.clear();
-    await until(() => runOn(laptop, alone.runId)?.epoch === 2 && runOn(laptop, alone.runId)?.status === "completed");
-  }, 30_000);
+    await until(() => runOn(laptop, alone.runId)?.epoch === 3 && runOn(laptop, alone.runId)?.status === "completed", 15_000);
+  }, 60_000);
 
   test("going on here lets only that turn go on; a command of no turn is never stopped, and standing still takes no time", async () => {
     const script: MockScript = (req) => {
       const file = JSON.stringify(req.messages).match(/TICKS:(\S+?):END/)![1]!;
       return req.messages.at(-1)!.content.some((b) => b.type === "tool_result") ? { text: "done" } : { text: "", toolCalls: [{ id: `cli-${file}`, name: "cli_run", input: { cli: "ticker", args: [file, "10"], timeoutMs: 3_000 } }] };
     };
-    const [laptop, cloud] = await pair({ script, timing: { silentMs: 60_000 } });
+    const [laptop] = await pair({ script, timing: { silentMs: 60_000 } });
     const ticker = join(work, "ticker.sh");
     writeFileSync(ticker, '#!/bin/sh\nfor i in $(seq $2); do echo x >> "$1"; sleep 0.05; done\n', { mode: 0o755 });
     laptop.daemon.cli.register({ name: "ticker", path: ticker });
@@ -614,7 +649,7 @@ describe("nobody can say who has the turn", () => {
     const b = await say(laptop, `TICKS:${two}:END`);
     const owners = laptop.rpc("cli.run", { cli: "ticker", args: [mine, "20"], timeoutMs: 8_000 });
     await until(() => [one, two, mine].every((file) => lineCount(file) > 1));
-    cutOff.add(cloud.url);
+    cutOff.add(hubUrl(laptop));
     (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
     await until(() => [a, b].every((t) => laptop.daemon.continuity.holds(t.runId)));
     await Bun.sleep(100);
@@ -738,25 +773,6 @@ test("what a turn did is on disk step by step, also when the last line was cut o
   expect(existsSync(file)).toBe(false);
 });
 
-test("who was told what, and when, is on disk: to the moment for an old list, and often enough for one that is sent again and again", () => {
-  const dir = join(work, "witnesses");
-  const store = new CheckpointStore(dir);
-  const old = { at: 1_234_567_890_123.004, names: ["a", "b"] };
-  const known = (now: number) => ({ c: { name: "c", okAt: now, alone: false, lists: [old, { at: now, names: ["a", "b", "hub"] }] } });
-  let writes = 0;
-  let before = "";
-  for (let now = old.at + 1; now < old.at + 600_000; now += 2_000) {
-    store.saveWitnesses(known(now));
-    const text = readFileSync(join(dir, "witnesses.json"), "utf8");
-    if (text !== before) writes++;
-    before = text;
-    const { lists } = new CheckpointStore(dir).knownWitnesses().c!;
-    expect(lists[0]).toEqual(old);
-    expect(now - lists[1]!.at).toBeLessThan(KNOWN_LATE_MS);
-  }
-  expect(writes).toBeLessThan(12);
-});
-
 describe("a helmd that is started again", () => {
   let dirs = 0;
   const dir = () => join(work, `pod-${++dirs}`);
@@ -787,9 +803,9 @@ describe("a helmd that is started again", () => {
     const { core } = first.daemon;
     running.splice(running.indexOf(first), 1);
     first.daemon.runtime.stop();
-    for (const epoch of [2, 3, 4, 5]) core.moveRun(runId, { podId: core.podId, epoch });
+    for (let epoch = 2; epoch <= MAX_RUN_EPOCH; epoch++) core.moveRun(runId, { podId: core.podId, epoch });
     await first.daemon.stop({ restarting: true });
-    // Five starts, and the helmd that was working on the fifth died.
+    // The helmd that was working on the last one died.
     const db = await pod("laptop", { dataDir, script: toolThenText });
     slowTool(db, []);
     await until(() => runOn(db, runId)?.status === "running");
@@ -797,7 +813,7 @@ describe("a helmd that is started again", () => {
     await db.daemon.stop({ restarting: true });
     const last = await pod("laptop", { dataDir });
     await until(() => runOn(last, runId)?.status === "failed");
-    expect(runOn(last, runId)).toMatchObject({ epoch: 6, error: "started 5 times without finishing" });
+    expect(runOn(last, runId)).toMatchObject({ error: "started many times without finishing" });
   }, 20_000);
 
   test("a turn of a pod that shuts down is taken at once", async () => {
@@ -805,25 +821,17 @@ describe("a helmd that is started again", () => {
     const [laptop, cloud] = await pair({ script: toolThenText, timing: { silentMs: 60_000 } }, { script: [{ text: "Taken." }], timing: { silentMs: 60_000 } });
     slowTool(laptop, letters);
     const { runId } = await say(laptop, "Write to Ada");
-    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await until(() => letters.length === 1 && known(cloud, runId)?.steps.some((s) => s.kind === "tool"));
     running.splice(running.indexOf(laptop), 1);
     await laptop.stop();
     await until(() => runOn(cloud, runId)?.status === "completed");
-    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 2, summary: "Taken." });
+    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 3, summary: "Taken." });
   }, 20_000);
 });
 
 describe("computers that only the Hub connects", () => {
-  async function onHub(hub: Awaited<ReturnType<typeof startHub>>, name: string, { files = false, ...opts }: PodOptions & { files?: boolean } = {}): Promise<TestDaemon> {
-    const t = await pod(name, opts);
-    t.daemon.secrets.set("hub_key", hub.memberKey);
-    await t.daemon.hubClient.configure({ url: hub.hub.ctx.publicUrl, apiKeyRef: "secret:hub_key", enabled: true, syncData: true, cloudFolderEnabled: files });
-    return t;
-  }
-
   test("messages arrive within 2 s, one of two takes the turn, and the sleeper learns it from the Hub", async () => {
-    const hub = await startHub("continuity@example.com");
-    closers.push(hub.stop);
+    const hub = await newHub();
     const letters: string[] = [];
     const laptop = await onHub(hub, "laptop", { script: toolThenText });
     const others = [await onHub(hub, "cloud", { script: [{ text: "from cloud" }] }), await onHub(hub, "desk", { script: [{ text: "from desk" }] })];
@@ -834,12 +842,12 @@ describe("computers that only the Hub connects", () => {
     const { threadId, runId } = await say(laptop, "Write to Ada");
     await until(() => others.every((t) => runOn(t, runId) && transcript(t, threadId).length));
     expect(Date.now() - sentAt).toBeLessThan(2_000);
-    await until(() => others.every((t) => t.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool")));
+    await until(() => others.every((t) => known(t, runId)?.steps.some((s) => s.kind === "tool")));
     closeLid(laptop);
     await until(() => others.every((t) => runOn(t, runId)?.status === "completed"), 8_000);
     const takers = others.filter((t) => t.llm.requests.some((r) => JSON.stringify(r.messages).includes("helm-go-on")));
     expect(takers).toHaveLength(1);
-    expect(runOn(others[0]!, runId)).toMatchObject({ epoch: 2, podId: podId(takers[0]!) });
+    expect(runOn(others[0]!, runId)).toMatchObject({ epoch: 3, podId: podId(takers[0]!) });
 
     openLid(laptop);
     tool.finish();
@@ -857,8 +865,7 @@ describe("computers that only the Hub connects", () => {
   }, 20_000);
 
   test("a chat kept on the first computer of the owner's order runs there", async () => {
-    const hub = await startHub("placement@example.com");
-    closers.push(hub.stop);
+    const hub = await newHub();
     const phone = await onHub(hub, "phone");
     const cloud = await onHub(hub, "cloud", { script: [{ text: "from the cloud" }] });
     await until(() => phone.daemon.core.settings.get(`run_pod.${podId(cloud)}`, null) && phone.daemon.continuity.online().includes(podId(cloud)), 8_000);
@@ -877,19 +884,9 @@ describe("computers that only the Hub connects", () => {
     expect(listed().computers).toContainEqual({ podId: podId(cloud), online: false });
   }, 20_000);
 
-  /** Two that know what the other one can run. */
-  async function two(laptop: PodOptions & { files?: boolean }, cloud: PodOptions & { files?: boolean }): Promise<[TestDaemon, TestDaemon]> {
-    const hub = await startHub(`${crypto.randomUUID()}@example.com`);
-    closers.push(hub.stop);
-    const pods = [await onHub(hub, "laptop", laptop), await onHub(hub, "cloud", cloud)] as const;
-    await until(() => pods.every((t) => pods.every((other) => t.daemon.core.settings.get(`run_pod.${podId(other)}`, null))), 8_000);
-    return [...pods];
-  }
-  const atTool = (t: TestDaemon, runId: string) => () => t.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool");
-
   test("a file attached on one computer is there when the turn begins on another one, and when it goes on there", async () => {
     const letters: string[] = [];
-    const [laptop, cloud] = await two({ script: toolThenText }, { script: [{ text: "read" }] });
+    const [laptop, cloud] = await pair({ script: toolThenText }, { script: [{ text: "read" }] });
     slowTool(laptop, letters);
     const attach = (text: string) => laptop.daemon.attachments.save({ bytes: new TextEncoder().encode(text), name: "note.txt", mimeType: "text/plain" });
     const asked = () => JSON.stringify(cloud.llm.requests.at(-1)!.messages);
@@ -913,7 +910,7 @@ describe("computers that only the Hub connects", () => {
   test("what a turn wrote into the Cloud folder goes up before its computer leaves; what did not is named", async () => {
     const letters: string[] = [];
     const script: MockScript = (_req, i) => ({ text: "", toolCalls: [{ id: `call-${i}`, name: "send_letter", input: { to: "Ada" } }] });
-    const [laptop, cloud] = await two({ script, files: true }, { script: [{ text: "went on" }], files: true });
+    const [laptop, cloud] = await pair({ script, files: true }, { script: [{ text: "went on" }], files: true });
     slowTool(laptop, letters);
     await laptop.daemon.hubSync.syncNow();
     await cloud.daemon.hubSync.syncNow();
@@ -928,7 +925,7 @@ describe("computers that only the Hub connects", () => {
       await until(awakeFor);
       closeLid(laptop);
       await until(() => runOn(cloud, runId)?.status === "completed", 15_000);
-      expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 2 });
+      expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 3 });
       return JSON.stringify(cloud.llm.requests.at(-1)!.messages);
     };
     const sent = await inTurn(() => writeFileSync(join(mine, "report.md"), "the report"), { awakeFor: () => !laptop.daemon.hubSync.getStatus().syncing });
@@ -955,7 +952,7 @@ describe("computers that only the Hub connects", () => {
       await Bun.sleep(4_000);
       return { text: "done" };
     };
-    const [laptop, cloud] = await two({ script, files: true }, { files: true });
+    const [laptop, cloud] = await pair({ script, files: true }, { files: true });
     await laptop.daemon.hubSync.syncNow();
     laptop.daemon.tools.register({ name: "write_report", title: "Write", description: "Writes.", input: z.object({}), run: async () => { writeFileSync(join(cloudFolder(laptop), "draft.md"), "draft"); return {}; } });
     const { runId } = await say(laptop, "Write it");
@@ -970,7 +967,7 @@ describe("computers that only the Hub connects", () => {
     const ask: MockScript = (_req, i) => (i === 0
       ? { text: "I need a key.", toolCalls: [{ id: "ask-1", name: "helm_request_secret", input: { title: "Key", reason: "To deploy", delivery: "secretRef", fields: [{ name: "key", label: "Key" }] } }] }
       : { text: "Thanks." });
-    const [laptop, cloud] = await two({}, { script: ask });
+    const [laptop, cloud] = await pair({}, { script: ask });
     const events: HelmStreamEvent[] = [];
     laptop.daemon.hub.subscribe(({ event }) => void events.push(event));
     const { runId, threadId } = await say(laptop, "Deploy", { pinnedPodId: podId(cloud) });
@@ -1000,7 +997,7 @@ describe("computers that only the Hub connects", () => {
     const ask: MockScript = (_req, i) => (i === 0
       ? { text: "", toolCalls: [{ id: "ask-1", name: "helm_request_secret", input: { title: "Key", reason: "To deploy", delivery: "secretRef", fields: [{ name: "key", label: "Key" }] } }] }
       : { text: "Thanks." });
-    const [laptop, cloud] = await two({}, { script: ask });
+    const [laptop, cloud] = await pair({}, { script: ask });
     // Another computer answers all the time, and knows nothing of the form.
     const desk = await pod("desk");
     await connect(laptop, desk);
@@ -1009,7 +1006,7 @@ describe("computers that only the Hub connects", () => {
     const card = await until(() => pending()[0], 8_000);
     const events: string[] = [];
     laptop.daemon.hub.subscribe(({ event }) => { if (event.type.startsWith("secret_request.")) events.push(event.type); });
-    const way = `${laptop.url}>${new URL(laptop.daemon.hubClient.getConfig().url!).origin}`;
+    const way = `${laptop.url}>${hubUrl(laptop)}`;
     broken.add(way);
     await Bun.sleep(300);
     expect(pending()).toHaveLength(1);

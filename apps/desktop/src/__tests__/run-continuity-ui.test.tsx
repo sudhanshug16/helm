@@ -210,13 +210,13 @@ inBothThemes("What the chat says about computers", () => {
     expect(lines().at(-1)).toBe("Back on desk");
   });
 
-  test("checking after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {
+  test("waiting for the Hub after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {
     show({ runs: [run()] });
     const calls = fakeTransport({ "runs.continue_here": () => ({}) });
     const { container } = await dom.mount(<ActiveRunBar threadId={threadId} docked />);
     expect(container.querySelector("[data-run-pause]")).toBeNull();
     await receive({ type: "run.checking", runIds: [runId] });
-    expect(text(container, "[data-run-pause=checking]")).toBe("Checking with your other computers…");
+    expect(text(container, "[data-run-pause=checking]")).toBe("Waiting for Helm Hub…");
     await click(button(container, "Go on here"));
     expect(calls).toEqual([{ method: "runs.continue_here", params: { runId } }]);
     await receive({ type: "run.checking", runIds: [] });
@@ -232,7 +232,7 @@ inBothThemes("What the chat says about computers", () => {
     });
     const { container } = await dom.mount(<LiveSessionRail threadId={threadId} />);
     const now = () => [text(container, `[data-session-run="${runId}"] [data-session-now]`), text(container, `[data-session-handoff="${other}"] [data-session-now]`)];
-    expect(now()).toEqual(["Checking with your other computers…", "Waiting for desk"]);
+    expect(now()).toEqual(["Waiting for Helm Hub…", "Waiting for desk"]);
     await receive({ type: "run.checking", runIds: [] });
     await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
     expect(now()).toEqual(["Reading", "Thinking…"]);

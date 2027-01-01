@@ -43,12 +43,8 @@ import {
   APP_KEY_HEADER,
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
-  MESH_RUN_BEAT_PATH,
-  MESH_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
   toolValueBudget,
-  RunBeatRequest,
-  RunClaimRequest,
   type HelmServerFrame,
   type HelmStreamEvent,
   type HubMasterTemplate,
@@ -69,7 +65,7 @@ import { discoverAcpAgents } from "./acp/discover";
 import { runTiming, RunContinuity, type RunTiming } from "./continuity";
 import { Computers, harnessRuns } from "./continuity/computers";
 import { CheckpointStore } from "./continuity/store";
-import { HUB, type Witness } from "./continuity/witnesses";
+import type { RunHub } from "./continuity/hub-link";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
 import { AgentRuntime, isSystemInternalEvent, LIVE_TOOL_BUDGET_CHARS } from "./agents/runtime";
@@ -764,9 +760,8 @@ export class HelmDaemon {
       store: new CheckpointStore(persistent ? join(this.config.dataDir, "runs") : undefined),
       runtime: () => this.runtime,
       computers,
-      targets: () => this.runWitnesses(),
+      runHub: () => this.runHub(),
       toolProcesses: () => this.cli.processes(),
-      watched: () => this.watchers > 0,
       files: {
         unsent: () => this.hubSync.unsentFiles(),
         sync: async () => (this.hubSync.active ? this.hubSync.syncNow() : undefined),
@@ -804,44 +799,24 @@ export class HelmDaemon {
     return handlers;
   }
 
-  /** Who keeps an eye on this pod's running turns: the Hub, and every pod within direct reach. */
-  private runWitnesses(): Witness[] {
-    const post = async (send: Promise<Response>): Promise<unknown> => {
-      const res = await send;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
-    };
-    const out: Witness[] = [];
-    const hub = this.hubClient.getConfig();
-    const conn = hub.enabled && hub.syncData !== false ? this.hubClient.getActiveConnection() : undefined;
-    if (conn) {
-      const paths = { beat: HUB_RUN_BEAT_PATH, claim: HUB_RUN_CLAIM_PATH };
-      out.push({
-        id: HUB,
-        post: (what, body, timeoutMs) => post((this.opts.fetch ?? fetch)(`${conn.url}${paths[what]}`, {
+  /** The Hub that decides which computer works on a turn, while data syncs with it. */
+  private runHub(): RunHub | undefined {
+    const conn = this.hubSync.active ? this.hubClient.getActiveConnection() : undefined;
+    if (!conn) return undefined;
+    const paths = { beat: HUB_RUN_BEAT_PATH, claim: HUB_RUN_CLAIM_PATH };
+    return {
+      id: Bun.hash(`${conn.url} ${conn.apiKey}`).toString(36),
+      post: async (what, body, timeoutMs) => {
+        const res = await (this.opts.fetch ?? fetch)(`${conn.url}${paths[what]}`, {
           method: "POST", signal: AbortSignal.timeout(timeoutMs), body: JSON.stringify(body),
           headers: { "content-type": "application/json", authorization: `Bearer ${conn.apiKey}` },
-        })),
-        sync: () => this.hubSync.syncOps(),
-      });
-    }
-    const paths = { beat: MESH_RUN_BEAT_PATH, claim: MESH_RUN_CLAIM_PATH };
-    const known = new Set<string>([this.core.podId]);
-    for (const { baseUrl, podId } of this.mesh.peerStates()) {
-      if (podId && known.has(podId)) continue; // one pod, two addresses
-      if (podId) known.add(podId);
-      out.push({
-        id: baseUrl,
-        ...(podId && { podId }),
-        post: (what, body, timeoutMs) => post(this.mesh.postToPeer(baseUrl, paths[what], body, timeoutMs)),
-        sync: () => this.mesh.catchUp(baseUrl),
-      });
-    }
-    return out;
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      },
+      sync: () => this.hubSync.syncOps(),
+    };
   }
-
-  /** Sockets that follow this pod's events: somebody looks at its chats. */
-  private watchers = 0;
 
   /** Base URL this pod is reachable at (advertised to peers). */
   get url(): string {
@@ -1665,17 +1640,12 @@ export class HelmDaemon {
       }
       if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
       else if (missed.length) data.backlog = { queue: missed, liveChars: 0 };
-      const unsub = this.hub.subscribe((f, json) => {
+      data.unsub = this.hub.subscribe((f, json) => {
         if (f.event.type === "system.update.client_command" &&
             (!data.client?.canSelfUpdate || data.client.clientKind !== "desktop" ||
              (f.event.command.targetClientIds && !f.event.command.targetClientIds.includes(data.client.clientId)))) return;
         if (matchesTopics(f.event, data.topics)) this.sendLive(ws, data, json());
       });
-      this.watchers++;
-      data.unsub = () => {
-        unsub();
-        this.watchers--;
-      };
       if (data.client) this.updates.registerClient(data.client, ws);
       // Last, so that a socket closed from here has everything above to clean up.
       this.flushBacklog(ws, data);
@@ -2215,7 +2185,6 @@ export class HelmDaemon {
           return c.json({ error: "cursors must be JSON {podId: seq}" }, 400);
         }
       }
-      this.continuity.contact();
       // `remaining` / `totalAvailable` in the reply let pullers page and show progress.
       const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000));
       return compressReply(c.req.raw, signedJson(c, this.mesh.exportOps(cursor, limit, c.req.query("pod"))));
@@ -2237,21 +2206,6 @@ export class HelmDaemon {
       const parsed = HeartbeatBody.safeParse(r.body);
       if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
       return signedJson(c, this.mesh.acceptHeartbeat(parsed.data, "heartbeat", { remoteIp: c.env?.ip }));
-    });
-    app.post(MESH_RUN_BEAT_PATH, async (c) => {
-      const r = await meshBody(c);
-      if (!r.ok) return r.res;
-      const parsed = RunBeatRequest.safeParse(r.body);
-      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
-      const answer = this.continuity.answerBeat(parsed.data);
-      return answer ? signedJson(c, answer) : c.json({ error: "this computer goes to sleep" }, 503);
-    });
-    app.post(MESH_RUN_CLAIM_PATH, async (c) => {
-      const r = await meshBody(c);
-      if (!r.ok) return r.res;
-      const parsed = RunClaimRequest.safeParse(r.body);
-      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
-      return signedJson(c, this.continuity.answerClaim(parsed.data));
     });
     app.post(MESH_SECRETS_PATH, async (c) => {
       const r = await meshBody(c);

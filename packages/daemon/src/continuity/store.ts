@@ -3,11 +3,8 @@ import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, rename
 import { join } from "node:path";
 import { writePrivateJson } from "../config";
 import { markProcesses, type ProcessMark } from "./processes";
-import { KNOWN_LATE_MS, type KnownWitness } from "./witnesses";
 
 const LOST_KEPT_MS = 7 * 24 * 3_600_000;
-/** Times that change with every beat are written this often. The rest of KNOWN_LATE_MS is for a beat after the last look. */
-const WITNESS_TIMES_MS = KNOWN_LATE_MS / 2;
 
 /**
  * What this pod's runs did, on its own disk, so that a restart goes on with them. One file for each run, readable by
@@ -17,7 +14,6 @@ const WITNESS_TIMES_MS = KNOWN_LATE_MS / 2;
 export class CheckpointStore {
   private readonly saved = new Map<string, { of: RunCheckpoint; whole: number; added: number }>();
   private pids = "";
-  private witnesses?: string;
 
   /** Without `dir` nothing is kept (a pod in memory). */
   constructor(private readonly dir?: string) {
@@ -93,19 +89,15 @@ export class CheckpointStore {
     return this.read<ProcessMark[]>("processes.json") ?? [];
   }
 
-  /** Remember who could let somebody else go on with this pod's runs. */
-  saveWitnesses(known: Record<string, KnownWitness>): void {
-    const rough = (at: number) => Math.floor(at / WITNESS_TIMES_MS);
-    const key = JSON.stringify(Object.entries(known).map(([id, w]) => [id, {
-      ...w, okAt: rough(w.okAt), lists: w.lists.map((l, i) => (i < w.lists.length - 1 ? l : { ...l, at: rough(l.at) })),
-    }]));
-    if (!this.dir || this.witnesses === key) return;
-    this.witnesses = key;
-    writePrivateJson(join(this.dir, "witnesses.json"), known);
+  /** The id of the Hub that may give this pod's runs away while this pod does not hear from it. */
+  bindHub(id: string | undefined): void {
+    if (!this.dir) return;
+    if (id) writePrivateJson(join(this.dir, "hub.json"), { id });
+    else rmSync(join(this.dir, "hub.json"), { force: true });
   }
 
-  knownWitnesses(): Record<string, KnownWitness> {
-    return this.read<Record<string, KnownWitness>>("witnesses.json") ?? {};
+  boundHub(): string | undefined {
+    return this.read<{ id: string }>("hub.json")?.id;
   }
 
   private read<T>(name: string): T | undefined {

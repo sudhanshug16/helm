@@ -6,8 +6,7 @@
  *
  *   bun scripts/simulate-handover.ts                  everything on this computer, in temp folders, on random ports
  *   bun scripts/simulate-handover.ts --only=warned,pinned   some of the scenarios (--list names them)
- *   bun scripts/simulate-handover.ts --no-hub         directly connected only
- *   bun scripts/simulate-handover.ts --no-mesh        connected through the Hub only
+ *   bun scripts/simulate-handover.ts --no-mesh        connected through the Hub only, and not directly as well
  *   --helmd=PATH   use this helmd instead of compiling one     --keep   leave the temp folder (its path is printed)
  *
  * Other computers. `--pod=JSON`, up to three times, in the order laptop, cloud, desk; what is not given runs here:
@@ -21,7 +20,7 @@
  *     "read": "docker exec x cat",                           prints a file of it, whose path is added
  *     "dir": "/tmp/sim", "agent": ["/sim/agent", "agent"] }  a folder there, and how to start this file there
  * (`bun build --compile scripts/simulate-handover.ts` makes a file that needs no bun.) Start its helmd with the same
- * HELM_RUN_TIMING. `--hub=JSON`: { "url", "adminKeyEnv", "stop", "cont" }, for a Hub that already runs.
+ * HELM_RUN_TIMING, and the Hub too. `--hub=JSON`: { "url", "adminKeyEnv", "stop", "cont" }, for a Hub that already runs.
  *
  * HELM_RUN_TIMING, SIM_STEP_MS and SIM_WAIT_MS change the pace.
  */
@@ -347,7 +346,7 @@ const WAIT_MS = numberFrom("SIM_WAIT_MS", 15_000);
 const NEWS_MS = Math.min(STEP_MS * 0.6, 2 * TIMING.beatMs);
 
 interface Turn { threadId: string; runId: string; plan: Plan }
-interface World { laptop: Computer; others: Computer[]; all: Computer[]; hub?: { down(): Promise<void>; up(): Promise<void> }; mesh: boolean }
+interface World { laptop: Computer; others: Computer[]; all: Computer[]; hub: { down(): Promise<void>; up(): Promise<void> }; mesh: boolean }
 interface Outcome { by?: string; note?: string; takenMs?: number }
 
 const sharedDir = (pods: readonly Computer[]) => new Set(pods.map((p) => p.dir)).size === 1;
@@ -472,7 +471,7 @@ async function handover(world: World, warned: boolean, plan: Partial<Plan> = {})
   const did = await lid.didSince(turn);
   check(!did.length, `the laptop's agent went on after waking: ${did.join(", ")}`);
   // `desk` is there as well, but comes later in the owner's order.
-  check(outcome.by === `${world.others[0]!.name}, epoch 2`, `the turn went to ${outcome.by}`);
+  check(outcome.by === `${world.others[0]!.name}, epoch 3`, `the turn went to ${outcome.by}`);
   return { ...outcome, takenMs };
 }
 
@@ -514,7 +513,7 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
       await world.laptop.kill();
       await world.laptop.start();
       const outcome = await finishedOnce(world, turn);
-      check(outcome.by === `${world.laptop.name}, epoch 2`, `the turn went to ${outcome.by}`);
+      check(outcome.by === `${world.laptop.name}, epoch 3`, `the turn went to ${outcome.by}`);
       check(!world.laptop.leftovers(), "the old agent still runs");
       return outcome;
     },
@@ -522,29 +521,36 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
   "hub-down": {
     title: "The Hub is down when the lid closes",
     play: async (world) => {
-      if (!world.hub) throw new Skip("no Hub");
       const turn = await begin(world.laptop, {});
       await world.hub.down();
       const lid = await closeLid(world, true);
-      let takenMs: number | undefined;
-      if (world.mesh) {
-        takenMs = await taken(world, turn, lid.closedAt);
-        await doneElsewhere(world, turn);
-      } else {
-        // Nobody can say whether the laptop still works, or who goes first: nobody goes on.
-        await Bun.sleep(TIMING.silentMs + 1_000);
-        check((await run(world.others[0]!, turn)).epoch === 1, "somebody went on without asking anybody");
-      }
+      await Bun.sleep(TIMING.silentMs + 1_000);
+      check((await run(world.others[0]!, turn)).epoch === 1, "somebody went on without asking the Hub");
+      const upAt = Date.now();
       await world.hub.up();
-      if (!world.mesh) {
-        await taken(world, turn, lid.closedAt);
-        await doneElsewhere(world, turn);
-      }
+      const takenMs = await taken(world, turn, upAt);
+      await doneElsewhere(world, turn);
       await lid.open();
       const outcome = await finishedOnce(world, turn);
       const did = await lid.didSince(turn);
       check(!did.length, `the laptop's agent went on after waking: ${did.join(", ")}`);
-      return { ...outcome, takenMs };
+      return { ...outcome, takenMs, note: "counted from when the Hub was back" };
+    },
+  },
+  "hub-away": {
+    title: "The Hub goes away in the middle of a turn, and comes back",
+    play: async (world) => {
+      const turn = await begin(world.laptop, { steps: 5, stepMs: TIMING.silentMs / 2 });
+      await world.hub.down();
+      // Long enough that the laptop stops, and the others must not go on.
+      await Bun.sleep(TIMING.silentMs * 2);
+      const before = (await agentLog(world.laptop, turn)).length;
+      await Bun.sleep(TIMING.silentMs);
+      check((await agentLog(world.laptop, turn)).length === before, "the laptop did not stop");
+      await world.hub.up();
+      const outcome = await finishedOnce(world, turn);
+      check(outcome.by === `${world.laptop.name}, epoch 1`, `the turn went to ${outcome.by}`);
+      return outcome;
     },
   },
   pinned: {
@@ -555,10 +561,8 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
       await Bun.sleep(TIMING.silentMs + 1_000);
       const waiting = await run(world.others[0]!, turn);
       check(waiting.epoch === 1 && waiting.status === "running", `the turn is ${waiting.status}, epoch ${waiting.epoch}`);
-      if (world.mesh) {
-        const { pods } = await rpc(world.others[0]!, "mesh.pods.list");
-        check(pods.find((p: any) => p.id === world.laptop.id)?.status === "offline", "the chat cannot say that it waits: the laptop reads as online");
-      }
+      const { computers } = await rpc(world.others[0]!, "mesh.pods.list");
+      check(computers.find((c: any) => c.podId === world.laptop.id)?.online === false, "the chat cannot say that it waits: the laptop reads as online");
       await lid.open();
       const outcome = await finishedOnce(world, turn);
       check(outcome.by === `${world.laptop.name}, epoch 1`, `the turn went to ${outcome.by}`);
@@ -612,7 +616,7 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
       const outcome = await finishedOnce(world, turn);
       const did = (await agentLog(world.laptop, turn)).filter((l) => l.at > cutAt);
       check(!did.length, `the laptop's agent did more while it was cut off: ${did.map((l) => l.what).join(", ")}`);
-      check(outcome.by === `${world.others[0]!.name}, epoch 2`, `the turn went to ${outcome.by}`);
+      check(outcome.by === `${world.others[0]!.name}, epoch 3`, `the turn went to ${outcome.by}`);
       return { ...outcome, takenMs };
     },
   },
@@ -627,9 +631,8 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
       await lid.open();
       const outcome = await finishedOnce(world, turn);
       const said = (await messages(world.laptop, turn)).filter((m) => m.authorType === "agent" && m.podId === world.others[0]!.id).map((m) => m.content).join("\n");
-      // Only a Hub carries files. Without one the agent is told that this one is not there.
-      check(said.includes(world.hub ? `Read ${secondHand}.` : "The file is not here."), `the other computer said: ${said}`);
-      return { ...outcome, takenMs, ...(!world.hub && { note: "without a Hub the file stays behind, and the agent is told" }) };
+      check(said.includes(`Read ${secondHand}.`), `the other computer said: ${said}`);
+      return { ...outcome, takenMs };
     },
   },
   cancel: { title: "Cancelled from another computer while it works", play: (w) => cancelled(w, false) },
@@ -664,7 +667,7 @@ async function startLocalHub(dir: string) {
   const url = `http://127.0.0.1:${port}`;
   const adminKey = crypto.randomUUID();
   const hub = localProcess("hub", [process.execPath, join(root, "packages/hub/src/cli.ts"), "--port", String(port), "--host", "127.0.0.1", "--data-dir", join(home, "data")],
-    `${url}/healthz`, cleanEnv(home, { HELM_HUB_ADMIN_KEY: adminKey }), home);
+    `${url}/healthz`, cleanEnv(home, { HELM_HUB_ADMIN_KEY: adminKey, HELM_RUN_TIMING: JSON.stringify(TIMING) }), home);
   await hub.start();
   return { url, adminKey, down: hub.kill, up: hub.start };
 }
@@ -679,7 +682,7 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
   }
   const all = await Promise.all(names.map(async (name, i) => (flags.pods[i] ? remoteComputer({ ...flags.pods[i], name: flags.pods[i].name ?? name }) : localComputer(name, helmd!, dir))));
   const given = flags.hub && { url: flags.hub.url.replace(/\/$/, ""), adminKey: process.env[flags.hub.adminKeyEnv] ?? "", down: () => hubCommand(flags.hub!.stop), up: () => hubCommand(flags.hub!.cont) };
-  const [hub] = await Promise.all([given ?? (flags.noHub ? undefined : startLocalHub(dir)), ...all.map((pod, i) => (flags.pods[i] ? undefined : pod.start()))]);
+  const [hub] = await Promise.all([given ?? startLocalHub(dir), ...all.map((pod, i) => (flags.pods[i] ? undefined : pod.start()))]);
   for (const pod of all) pod.id = (await rpc(pod, "mesh.status")).podId;
 
   if (!flags.noMesh) {
@@ -687,15 +690,13 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
     // Everybody meets the first one first, and takes over its token.
     for (const peer of all) for (const pod of all) if (pod !== peer) await rpc(pod, "mesh.add_peer", { url: peer.peerUrl, meshToken });
   }
-  if (hub) {
-    const made = await post(`${hub.url}/api/admin/users`, { email: `sim-${crypto.randomUUID().slice(0, 8)}@example.com` }, hub.adminKey);
-    const key = made.apiKey?.key;
-    if (!key) throw new Error("the Hub made no user");
-    await Promise.all(all.map(async (pod) => {
-      await rpc(pod, "secrets.set", { name: "sim_hub_key", value: key });
-      await rpc(pod, "hub.configure", { config: { url: hub.url, apiKeyRef: "secret:sim_hub_key", enabled: true, syncData: true, cloudFolderEnabled: false, syncIntervalSec: 5 } });
-    }));
-  }
+  const made = await post(`${hub.url}/api/admin/users`, { email: `sim-${crypto.randomUUID().slice(0, 8)}@example.com` }, hub.adminKey);
+  const key = made.apiKey?.key;
+  if (!key) throw new Error("the Hub made no user");
+  await Promise.all(all.map(async (pod) => {
+    await rpc(pod, "secrets.set", { name: "sim_hub_key", value: key });
+    await rpc(pod, "hub.configure", { config: { url: hub.url, apiKeyRef: "secret:sim_hub_key", enabled: true, syncData: true, cloudFolderEnabled: false, syncIntervalSec: 5 } });
+  }));
 
   // The simulated agent instead of whatever these computers have.
   const { roles } = await until("Helm's agent is there", async () => {
@@ -714,7 +715,7 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
   }))).every(Boolean), 30_000);
   // Each says what it can run now, and the others hear it.
   await Bun.sleep(1_000 + 3 * TIMING.idleBeatMs);
-  return { laptop: all[0]!, others: all.slice(1), all, mesh: !flags.noMesh, ...(hub && { hub: { down: hub.down, up: hub.up } }) };
+  return { laptop: all[0]!, others: all.slice(1), all, mesh: !flags.noMesh, hub: { down: hub.down, up: hub.up } };
 }
 
 async function hubCommand(command: string | undefined): Promise<void> {
@@ -722,22 +723,20 @@ async function hubCommand(command: string | undefined): Promise<void> {
   await sh(command);
 }
 
-interface Flags { pods: PodSpec[]; hub?: HubSpec; noHub: boolean; noMesh: boolean; keep: boolean; helmd?: string; only?: string[] }
+interface Flags { pods: PodSpec[]; hub?: HubSpec; noMesh: boolean; keep: boolean; helmd?: string; only?: string[] }
 
 function parseFlags(argv: string[]): Flags {
-  const flags: Flags = { pods: [], noHub: false, noMesh: false, keep: false };
+  const flags: Flags = { pods: [], noMesh: false, keep: false };
   for (const arg of argv) {
     const [name, value = ""] = [arg.split("=")[0]!, arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : ""];
     if (name === "--pod") flags.pods.push(JSON.parse(value) as PodSpec);
     else if (name === "--hub") flags.hub = JSON.parse(value) as HubSpec;
-    else if (name === "--no-hub") flags.noHub = true;
     else if (name === "--no-mesh") flags.noMesh = true;
     else if (name === "--keep") flags.keep = true;
     else if (name === "--helmd") flags.helmd = value;
     else if (name === "--only") flags.only = value.split(",");
     else throw new Error(`Unknown option ${arg}. The top of scripts/simulate-handover.ts lists them.`);
   }
-  if (flags.noHub && flags.noMesh) throw new Error("Without a Hub and without direct connections the computers cannot find each other.");
   for (const name of flags.only ?? []) if (!SCENARIOS[name]) throw new Error(`No scenario ${name}: ${Object.keys(SCENARIOS).join(", ")}`);
   if (flags.pods.length > 3) throw new Error("Three computers at most.");
   return flags;
@@ -761,7 +760,7 @@ async function main(argv: string[]): Promise<number> {
   let failed = 0;
   try {
     const world = await setUp(dir, flags);
-    console.log(`Three computers are ready after ${((Date.now() - started) / 1000).toFixed(1)} s${flags.noHub ? ", without a Hub" : ""}${flags.noMesh ? ", connected through the Hub only" : ""}.\n`);
+    console.log(`Three computers are ready after ${((Date.now() - started) / 1000).toFixed(1)} s${flags.noMesh ? ", connected through the Hub only" : ""}.\n`);
     for (const [name, { title, play }] of Object.entries(SCENARIOS)) {
       if (flags.only && !flags.only.includes(name)) continue;
       const at = Date.now();

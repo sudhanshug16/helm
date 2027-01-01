@@ -1,6 +1,4 @@
 import {
-  decodeHlc,
-  type Hlc,
   AgentRunStatus,
   isTerminalRunStatus,
   MAX_RUN_EPOCH,
@@ -10,7 +8,6 @@ import {
   type AgentRun,
   type EventId,
   type PodId,
-  type RunHolder,
   type RunId,
   type TaskId,
   type ThreadId,
@@ -191,7 +188,7 @@ export class RunRepository {
 
   /**
    * Give a run to `podId`, or start it again on the pod that has it: it is queued there under the higher `epoch`.
-   * After `MAX_RUN_EPOCH` starts without an end it fails instead. `stays`: nobody else may take it from that pod.
+   * Past `MAX_RUN_EPOCH` it fails instead. `stays`: nobody else may take it from that pod.
    */
   move(id: string, { stays = false, ...to }: { podId: PodId; epoch: number; stays?: boolean }): AgentRun {
     return this.ctx.db.tx(() => {
@@ -204,7 +201,7 @@ export class RunRepository {
         // What only that computer has stays there, also when it starts again.
         stays: stays || (run.stays && to.podId === run.podId) ? 1 : 0,
         finished_at: broken ? nowOf(this.ctx) : null,
-        error: broken ? `started ${MAX_RUN_EPOCH} times without finishing` : null,
+        error: broken ? "started many times without finishing" : null,
         summary: null,
       });
     });
@@ -291,27 +288,6 @@ export class RunRepository {
     // A harness that cannot take a message mid-turn cancels the turn and goes on in a new run.
     const row = active.find((r) => r.status !== "cancelled") ?? rows.find((r) => r.created_at >= m.createdAt) ?? active[0];
     return row && { run: runFromRow(row), steered: active.length > 0 };
-  }
-
-  /**
-   * From when on a pod that has a run must have said something, by the ops, so that it is the same on every pod: when
-   * the run began. 0 while another pod sent it there and no op of its own says that it came (`accept`), for then it may
-   * have been gone already. A hold that no op names is a claim, and a pod claims for itself.
-   */
-  heldSince({ runId, epoch, podId }: RunHolder): number {
-    const first = (where = "", ...params: SqlParam[]) =>
-      this.ctx.db.get<{ pod_id: string; hlc: Hlc }>(`SELECT pod_id, hlc FROM op_log WHERE entity_id = ? ${where} ORDER BY hlc LIMIT 1`, runId, ...params);
-    const hold = "AND json_extract(payload_json, '$.fields.epoch') = ? AND json_extract(payload_json, '$.fields.pod_id') = ?";
-    const began = first();
-    if (!began) return 0;
-    const sent = began.pod_id !== podId && !first(`${hold} AND pod_id = ?`, epoch, podId, podId) && !!first(hold, epoch, podId);
-    return sent ? 0 : decodeHlc(began.hlc).wallMs;
-  }
-
-  /** This pod has a run that another one sent here, and says so, once. See `heldSince`. */
-  accept(id: string): void {
-    const run = this.requireHeld(id);
-    if (!this.heldSince({ ...run, runId: run.id })) this.write(run, {});
   }
 
   /** Every non-terminal run (queued, running, waiting for input), oldest first; ties in insertion order. */

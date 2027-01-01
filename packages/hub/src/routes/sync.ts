@@ -26,7 +26,7 @@ import { intParam, parseJsonBody, type HubContext } from "../context";
 /**
  * Hub multi-device data sync relay:
  * - OpLog relay (`GET /api/sync/cursor`, `POST/GET /api/sync/ops`)
- * - Run witness (`POST /api/sync/runs/beat`, `POST /api/sync/runs/claim`): which computer works on which turn, in memory
+ * - Runs (`POST /api/sync/runs/beat`, `POST /api/sync/runs/claim`): which computer works on which turn
  * - AES-256-GCM encrypted secrets relay (`GET /api/sync/key`, `GET/POST /api/sync/secrets`)
  * - Unified workspace + chat-attachment file sync backed by S3 (`HELM_HUB_S3_BUCKET`) or local disk
  * - Per-user storage quota enforcement (default 20 GiB, configurable per user)
@@ -268,7 +268,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, PushOpsSchema);
     if (!body.ok) return body.response;
     const result = ctx.store.syncCloud.insertSyncOps(user.id, body.data.ops);
-    ctx.runWitnesses.learnFromOps(user.id, body.data.ops);
+    ctx.runKeepers.learnFromOps(user.id, body.data.ops);
     return c.json({ ok: true, stored: result.stored, cursor: result.cursor });
   });
 
@@ -304,7 +304,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       const user = requireUser(c);
       if (user instanceof Response) return user;
       c.header("Cache-Control", "no-store");
-      if (ctx.runWitnesses.admit(user.id)) return next();
+      if (ctx.runKeepers.admit(user.id)) return next();
       c.header("Retry-After", "1");
       return c.json({ error: "too many beats" }, 429);
     },
@@ -315,16 +315,14 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = requireUser(c);
     if (user instanceof Response) return user;
     const body = await parseJsonBody(c, RunBeatRequest);
-    if (!body.ok) return body.response;
-    const answer = ctx.runWitnesses.beat(user.id, body.data);
-    return c.json({ ...answer, opsCursor: ctx.store.syncCloud.getOpLogCursor(user.id).cursor });
+    return body.ok ? c.json(ctx.runKeepers.beat(user.id, body.data)) : body.response;
   });
 
   app.post(HUB_RUN_CLAIM_PATH, auth, ...runLimits, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
     const body = await parseJsonBody(c, RunClaimRequest);
-    return body.ok ? c.json(ctx.runWitnesses.claim(user.id, body.data)) : body.response;
+    return body.ok ? c.json(ctx.runKeepers.claim(user.id, body.data)) : body.response;
   });
 
   // -- Encrypted secrets relay ---------------------------------------------

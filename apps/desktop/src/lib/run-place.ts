@@ -24,13 +24,13 @@ export const podAway = (state: Pick<HelmState, "computers" | "connectedPodId">, 
 /** Why nothing happens in this run now, when that is about computers. */
 export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;
-  if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Checking with your other computers…", why: "One of them may have gone on with this while this computer slept." };
+  if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Waiting for Helm Hub…", why: "While it does not answer, another computer may have gone on with this." };
   if (!podAway(state, run.podId)) return undefined;
   const { label } = podMachineLabel(run.podId, state)!;
   const text = `Waiting for ${label}`;
   if (run.stays) return { checking: false, text, why: `The agent needs what is only on ${label}. It goes on there by itself when ${label} is online again. You can write here meanwhile.` };
   const pinned = state.threads.find((thread) => thread.id === run.threadId)?.pinnedPodId === run.podId;
-  return { checking: false, text, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back, or on another computer that can do it.` };
+  return { checking: false, text, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back. With Helm Hub, another computer that can do it goes on instead.` };
 }
 
 /** A live run that went on elsewhere and has not said anything there yet. After that, the transcript itself shows where it moved. */

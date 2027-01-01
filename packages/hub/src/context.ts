@@ -4,7 +4,7 @@ import type { z } from "zod";
 import type { HubAuth } from "./auth";
 import type { HubBlobStore } from "./blob-store";
 import type { HubStore } from "./db";
-import type { RunWitnesses } from "./run-witnesses";
+import type { RunKeepers } from "./run-keeper";
 
 export const HUB_VERSION = "0.1.0";
 
@@ -55,8 +55,8 @@ export interface HubContext {
   blobStore?: HubBlobStore;
   /** Live fleet-wide in-flight transfers per user (`userId -> Map<transferId, { transfer, expiresAt }>`). */
   activeTransfers?: Map<string, Map<string, { transfer: HubActiveTransfer; expiresAt: number }>>;
-  /** What each user's computers work on now, so that one can go on with a turn of another. */
-  runWitnesses: RunWitnesses;
+  /** Decides which of a user's computers works on which turn. */
+  runKeepers: RunKeepers;
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;

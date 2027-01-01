@@ -734,15 +734,6 @@ export class SyncManager implements BrowserPeerDirectory {
     return { handshake: run.handshake, done, progress: () => ({ ...run.progress }) };
   }
 
-  /** Exchange ops with one peer now, quietly. */
-  async catchUp(baseUrl: string): Promise<void> {
-    const peer = this.peers.get(baseUrl);
-    if (!peer) return;
-    // A round that is already going may be past the ops this is about.
-    await peer.running?.done.catch(() => undefined);
-    await this.syncPeer(peer).done;
-  }
-
   /** Sync with every peer now (tests / `mesh.sync` RPC). */
   async syncNow(): Promise<Record<string, MeshSyncStats | { error: string }>> {
     this.registerSelf();

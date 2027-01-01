@@ -98,46 +98,6 @@ describe("merging a run that moved", () => {
   });
 });
 
-test("since when a pod has a run is the same everywhere, also where a later owner's op came first", () => {
-  const { cores: [laptop, server], time, run } = pods(2) as { cores: [HelmCore, HelmCore] } & ReturnType<typeof pods>;
-  time.advance(60_000);
-  server.moveRun(run.id, { podId: server.podId, epoch: 2 });
-  server.moveRun(run.id, { podId: laptop.podId, epoch: 3 });
-  server.setRunPlaces({ pick: () => laptop.podId, computers: () => [] });
-  const sent = server.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: run.threadId });
-  expect(sent.podId).toBe(laptop.podId);
-  const late = new HelmCore({ podId: newId("pod"), clock: time.clock });
-  open.push(late);
-  late.applyRemoteOps(server.exportOpsPage({}).ops.filter((op) => op.podId === server.podId));
-  late.applyRemoteOps(laptop.exportOpsPage({}).ops);
-  laptop.applyRemoteOps(server.exportOpsPage({}).ops);
-  const began = time.clock().getTime() - 61_000;
-  for (const core of [laptop, server, late]) {
-    const since = (podId: PodId, epoch: number, runId = run.id) => core.runs.heldSince({ runId, epoch, podId });
-    // Started, taken, and back where it began.
-    expect([since(laptop.podId, 1), since(server.podId, 2), since(laptop.podId, 3)]).toEqual([began, began, began]);
-    // A claim, which no op names.
-    expect(since(server.podId, 4)).toBe(began);
-    // Sent there by another pod, which cannot know whether the laptop is still there.
-    expect(since(laptop.podId, 1, sent.id)).toBe(0);
-  }
-  // The laptop is there and says so, once; what it has itself needs no word.
-  const ops = laptop.oplog.count();
-  for (const id of [sent.id, sent.id, run.id]) laptop.runs.accept(id);
-  expect(laptop.oplog.count()).toBe(ops + 1);
-  expect(laptop.runs.get(sent.id)).toEqual(sent);
-  expect(() => server.runs.accept(sent.id)).toThrow(/went on elsewhere/);
-  for (const core of [server, late]) core.pullFrom(laptop);
-  for (const core of [laptop, server, late]) {
-    expect(core.runs.heldSince({ runId: sent.id, epoch: 1, podId: laptop.podId })).toBe(began + 61_000);
-    expect(core.runs.get(sent.id)).toEqual(sent);
-  }
-  // That was one hold; the next one it is given is another.
-  server.moveRun(sent.id, { podId: server.podId, epoch: 2 });
-  server.moveRun(sent.id, { podId: laptop.podId, epoch: 3 });
-  expect(server.runs.heldSince({ runId: sent.id, epoch: 3, podId: laptop.podId })).toBe(0);
-});
-
 describe("moveRun", () => {
   test("the run is queued on the new pod under the same id: it starts there, and is only updated elsewhere", () => {
     const { cores: [laptop, server, phone], thread, task, run } = pods(3) as { cores: [HelmCore, HelmCore, HelmCore] } & ReturnType<typeof pods>;

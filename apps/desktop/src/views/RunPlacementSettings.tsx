@@ -34,7 +34,7 @@ export function RunPlacementSettings() {
 
   return <Panel title="Which computer works" icon={ListOrdered}>
     <p className="border-b border-line px-4 py-3 text-xs text-fg-3">
-      In a chat set to Auto, the first computer here that is online takes your message. When it goes to sleep in the middle of a turn, the next one goes on with it.
+      In a chat set to Auto, the first computer here that is online takes your message. When it goes to sleep in the middle of a turn, the next one goes on with it, if Helm Hub connects them.
       A computer that runs no agents never takes a turn: chats you start there go to the next one.
     </p>
     <ol data-run-placement className="flex flex-col">{shown.map((item, index) => {

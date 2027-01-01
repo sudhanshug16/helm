@@ -3,19 +3,20 @@ import {
   isTerminalRunStatus, RunBeatRequest, RunClaimRequest,
   type AgentRun, type MessageId, type ModelConfig, type OpLogEntry, type PodId, type RunCheckpoint,
 } from "@helm/protocol";
-import { RunWitnesses } from "../../../hub/src/run-witnesses";
+import { HubStore } from "../../../hub/src/db";
+import { RunKeepers } from "../../../hub/src/run-keeper";
 import type { AgentRuntime } from "../agents/runtime";
 import { RunContinuity } from "../continuity";
 import type { Clock } from "../continuity/clock";
 import type { Computers } from "../continuity/computers";
+import type { RunHub } from "../continuity/hub-link";
 import { CheckpointStore } from "../continuity/store";
-import type { KnownWitness, Witness } from "../continuity/witnesses";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
 
 /**
  * Computers, a Hub, the network between them and the harness processes on them, in a time of their own. Helm's own code
- * (`RunContinuity`, `RunWitnesses`, `HelmCore` with its op log) is real; only time, network and processes are played.
+ * (`RunContinuity`, `RunKeepers` with its database, `HelmCore` with its op log) is real; only time, network and processes are played.
  * Everything random comes from one seed.
  */
 
@@ -37,18 +38,17 @@ interface Task { at: number; n: number; fn: () => void; on?: Computer; cancelled
 
 export interface WorldOptions {
   pods: number;
-  hub: boolean;
-  /** Which pods reach each other directly. */
+  /** Which pods exchange ops directly, too. */
   linked: (a: number, b: number) => boolean;
   /** One harness process for all turns of a pod, one for each, or none (turns in helmd itself). */
   harness?: (pod: number) => "shared" | "own" | "none";
   able?: (pod: number) => boolean;
   /** The Hub is turned on in Helm's settings there. */
   usesHub?: (pod: Computer) => boolean;
-  /** More happens: helmd is now and then started again in good order, and the owner also writes to chats of other pods, or wants one computer to take all turns. */
-  lively?: boolean;
-  /** How long after its start helmd knows of the pods it reaches directly (found through Tailscale). */
-  findsPeersMs?: () => number;
+  /** The owner also takes computers off the Hub and back. */
+  moody?: boolean;
+  /** No message gets lost for a while on its way. */
+  steady?: boolean;
   /** Steps of a turn, and how long each one takes. */
   work?: { steps: number; stepMs: number };
 }
@@ -57,15 +57,15 @@ export class World {
   now = Date.now();
   readonly start = this.now;
   readonly pods: Computer[];
-  readonly hub?: Hub;
+  readonly hub: Hub;
   /** Broken ways, `from>to`. */
   readonly cuts = new Set<string>();
   readonly trail: string[] = [];
   readonly random: () => number;
   /** Extra time for some answers, by what was asked. */
   delay: (from: string, to: string, what: string) => number = () => 0;
-  /** Who brought each turn to its end, and when. */
-  readonly finished = new Map<string, { pod: Computer; at: number }[]>();
+  /** What the Hub should not have done. */
+  readonly wrong: string[] = [];
   /** Called whenever all events of a moment are done. */
   watch: () => void = () => undefined;
   private tasks: Task[] = [];
@@ -73,7 +73,7 @@ export class World {
 
   constructor(readonly seed: number, readonly opts: WorldOptions) {
     this.random = dice(seed);
-    if (opts.hub) this.hub = new Hub(this);
+    this.hub = new Hub(this);
     this.pods = Array.from({ length: opts.pods }, (_, i) => new Computer(this, i));
     const [first, ...others] = this.pods;
     first!.core.ensureDefaultMainAgent({ modelConfig: MODEL });
@@ -143,11 +143,13 @@ export class World {
       let over = false;
       const end = (fn: () => void) => { if (!over) { over = true; cancel(); fn(); } };
       const cancel = from.clock.after(timeoutMs, () => end(() => failed(new Error("timed out"))));
-      const way = () => this.between(5, 200) + this.delay(me.id, to.id, what) + (this.random() < 0.02 ? this.between(0, 20 * SECOND) : 0);
+      const way = () => this.between(5, 200) + this.delay(me.id, to.id, what) + (!this.opts.steady && this.random() < 0.02 ? this.between(0, 20 * SECOND) : 0);
       const text = JSON.stringify(body);
+      const { life } = to;
       if (!this.open(me.id, to.id) && this.random() < 0.5) return void from.clock.after(way(), () => end(() => failed(new Error("refused"))));
       this.after(way(), () => {
-        if (!this.open(me.id, to.id) || to.asleep) return;
+        // A connection ends with the program it went to.
+        if (!this.open(me.id, to.id) || to.asleep || to.life !== life) return;
         let reply: string | undefined;
         let error = "down";
         try {
@@ -156,7 +158,7 @@ export class World {
           error = String(e);
         }
         this.after(way(), () => {
-          if (this.open(to.id, me.id)) from.clock.after(0, () => end(() => (reply === undefined ? failed(new Error(error)) : done(JSON.parse(reply)))));
+          if (this.open(to.id, me.id) && to.life === life) from.clock.after(0, () => end(() => (reply === undefined ? failed(new Error(error)) : done(JSON.parse(reply)))));
         });
       });
     });
@@ -169,7 +171,7 @@ export class World {
 
   heal(): void {
     this.cuts.clear();
-    if (this.hub) this.hub.asleep = false;
+    this.hub.asleep = false;
     for (const pod of this.pods) {
       pod.wake();
       if (!pod.helmd) pod.boot();
@@ -182,38 +184,48 @@ export class World {
       pod.helmd?.crash();
       pod.core.close();
     }
+    this.hub.store.close();
   }
 }
 
-/** Helm's own Hub code around the witness, and a log that outlives a restart. */
+/** Helm's own Hub code for turns and ops. Its database outlives a restart. */
 export class Hub {
   readonly id = "hub";
   /** Down. */
   asleep = false;
-  private witnesses!: RunWitnesses;
-  private readonly log = new Map<string, OpLogEntry[]>();
+  life = 0;
+  readonly store = new HubStore(":memory:");
+  private keepers!: RunKeepers;
+  private readonly user = this.store.createUser({ email: "me@example.com", name: "Me", role: "member", allowedProviders: [], monthlyTokenLimit: null }).id;
 
   constructor(private readonly world: World) {
     this.restart();
   }
 
   restart(): void {
-    this.witnesses = new RunWitnesses({ getUser: () => ({}) } as never, () => this.world.now);
+    this.life++;
+    this.keepers = new RunKeepers(this.store, () => this.world.now);
   }
 
-  private get cursor(): Record<string, number> {
-    return Object.fromEntries([...this.log].map(([pod, ops]) => [pod, ops.at(-1)!.seq]));
+  /** The Hub's op log says that it ended, in that epoch or later. */
+  private knowsEnd(runId: string, epoch: number): boolean {
+    return !!this.store.raw.query("SELECT 1 FROM hub_sync_ops WHERE entity_id = ? AND json_extract(payload_json, '$.fields.status') = 'completed' AND json_extract(payload_json, '$.fields.epoch') >= ?").get(runId, epoch);
   }
 
   answer(what: string, body: any): unknown {
+    const { syncCloud } = this.store;
     switch (what) {
-      case "beat": return { ...this.witnesses.beat("me", RunBeatRequest.parse(body)), opsCursor: this.cursor };
-      case "claim": return this.witnesses.claim("me", RunClaimRequest.parse(body));
-      case "ops": return { cursor: this.cursor, ops: [...this.log.values()].flatMap((ops) => ops.filter((op) => op.seq > (body.cursor[op.podId] ?? 0))) };
+      case "beat": return this.keepers.beat(this.user, RunBeatRequest.parse(body));
+      case "claim": {
+        const claim = RunClaimRequest.parse(body);
+        const answer = this.keepers.claim(this.user, claim);
+        if (answer.ok && this.knowsEnd(claim.runId, claim.from.epoch)) this.world.wrong.push(`the Hub gave ${claim.runId.slice(-4)} away, which had ended`);
+        return answer;
+      }
+      case "ops": return syncCloud.pullSyncOps(this.user, body.cursor, 2_000);
       default: {
-        const fresh = (body.ops as OpLogEntry[]).filter((op) => op.seq > (this.log.get(op.podId)?.at(-1)?.seq ?? 0));
-        for (const op of fresh) this.log.set(op.podId, [...(this.log.get(op.podId) ?? []), op]);
-        this.witnesses.learnFromOps("me", fresh);
+        syncCloud.insertSyncOps(this.user, body.ops);
+        this.keepers.learnFromOps(this.user, body.ops);
         return {};
       }
     }
@@ -228,6 +240,9 @@ export class Computer {
   asleep = false;
   /** How far its clock is ahead of the real time. */
   clockOff = 0;
+  /** In Helm's settings there. */
+  usesHub = true;
+  life = 0;
   parked: Task[] = [];
   processes: Process[] = [];
   helmd?: Helmd;
@@ -246,15 +261,19 @@ export class Computer {
     this.helmd = new Helmd(this);
   }
 
-  /** kill -9: its harness processes go on. */
+  /** kill -9. Its harness processes end a moment later (`watchOver`). */
   crash(): void {
+    this.life++;
     this.helmd?.crash();
     this.helmd = undefined;
+    const left = this.processes.filter((p) => p.name !== "tool");
+    this.world.after(200, () => left.forEach((p) => p.kill()), this);
   }
 
   async shutDown(opts?: { restarting: boolean }): Promise<void> {
     const { helmd } = this;
     this.helmd = undefined;
+    this.life++;
     helmd?.runtime.stop();
     await helmd?.continuity.stop(opts);
     helmd?.crash();
@@ -293,15 +312,15 @@ export class Computer {
 class Disk extends CheckpointStore {
   private readonly checkpoints = new Map<string, RunCheckpoint>();
   private pidsLeft: number[] = [];
-  private known = "{}";
+  private hub?: string;
   override save(c: RunCheckpoint): void { this.checkpoints.set(c.runId, c); }
   override load(runId: string): RunCheckpoint | undefined { return this.checkpoints.get(runId); }
   override drop(runId: string): void { this.checkpoints.delete(runId); }
   override lost(c: RunCheckpoint): void { this.checkpoints.delete(c.runId); }
   override saveProcesses(pids: readonly number[]): void { this.pidsLeft = [...pids]; }
   override leftProcesses() { return this.pidsLeft.map((pid) => ({ pid, started: "" })); }
-  override saveWitnesses(known: Record<string, KnownWitness>): void { this.known = JSON.stringify(known); }
-  override knownWitnesses(): Record<string, KnownWitness> { return JSON.parse(this.known); }
+  override bindHub(id: string | undefined): void { this.hub = id; }
+  override boundHub(): string | undefined { return this.hub; }
 }
 
 let pids = 1_000_000;
@@ -361,11 +380,10 @@ export class Helmd {
   readonly continuity: RunContinuity;
   readonly runtime: Runtime;
   private dead = false;
-  private readonly knowsPeersAt: number;
+  private readonly unsub: () => void;
 
   constructor(readonly computer: Computer) {
     const { world, core, disk } = computer;
-    this.knowsPeersAt = world.now + (world.opts.findsPeersMs?.() ?? 0);
     this.clock = {
       now: () => world.now + computer.clockOff,
       after: (ms, fn) => {
@@ -380,7 +398,8 @@ export class Helmd {
       core, hub: this.runtime.hub, podName: computer.name, store: disk,
       runtime: () => this.runtime as unknown as AgentRuntime,
       computers: { publish: () => undefined, canRun: (podId: string) => world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true } as unknown as Computers,
-      targets: () => this.targets(), toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => ({ pid: p.pid })), watched: () => false, files: { unsent: async () => [], sync: async () => undefined, has: () => true },
+      runHub: () => (computer.usesHub ? this.hub : undefined),
+      toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => ({ pid: p.pid })), files: { unsent: async () => [], sync: async () => undefined, has: () => true },
       forms: { asks: () => [], answers: () => [], setForeign: () => undefined, receive: () => undefined },
       timing: TIMING, clock: this.clock, logger: { ...silentLogger, info: say, warn: say },
       signals: {
@@ -391,6 +410,14 @@ export class Helmd {
       },
     });
     this.continuity.start(true);
+    // Direct connections know nothing of who works on what: they only carry ops.
+    let soon = false;
+    const exchange = () => { soon = false; for (const pod of world.pods) if (pod !== computer && world.opts.linked(computer.index, pod.index)) void this.exchange(pod).catch(() => undefined); };
+    this.unsub = core.oplog.subscribe((_entry, origin) => {
+      if (origin === "local" && !soon) { soon = true; this.clock.after(300, exchange); }
+    });
+    const again = () => { exchange(); this.clock.after(world.between(5 * SECOND, 15 * SECOND), again); };
+    this.clock.after(SECOND, again);
   }
 
   /** It said that its computer goes to sleep. */
@@ -398,42 +425,30 @@ export class Helmd {
     return !!(this.continuity as unknown as { asleep?: object }).asleep;
   }
 
-  private targets(): Witness[] {
-    const { world, core, index } = this.computer;
-    const to = (id: string, node: Computer | Hub, podId?: string): Witness => ({
-      id, ...(podId && { podId }),
-      post: (what, body, timeoutMs) => world.ask(this, node, what, body, timeoutMs),
-      sync: async () => {
-        const { ops, cursor } = await world.ask(this, node, "ops", { cursor: core.getSyncCursor() }, 15 * SECOND) as { ops: OpLogEntry[]; cursor: Record<string, number> };
-        if (this.dead) throw new Error("gone");
-        core.applyRemoteOps(ops);
-        const mine = core.exportOpsPage(cursor).ops;
-        if (mine.length) await world.ask(this, node, "push", { ops: mine }, 15 * SECOND);
-      },
-    });
-    return [
-      ...(world.hub && (world.opts.usesHub?.(this.computer) ?? true) ? [to("hub", world.hub)] : []),
-      ...(world.now < this.knowsPeersAt ? [] : world.pods).filter((p) => p !== this.computer && world.opts.linked(index, p.index)).map((p) => to(`http://${p.name}`, p, p.id)),
-    ];
+  private readonly hub: RunHub = {
+    id: "hub",
+    post: (what, body, timeoutMs) => this.computer.world.ask(this, this.computer.world.hub, what, body, timeoutMs),
+    sync: () => this.exchange(this.computer.world.hub),
+  };
+
+  private async exchange(node: Computer | Hub): Promise<void> {
+    const { world, core } = this.computer;
+    const { ops, cursor } = await world.ask(this, node, "ops", { cursor: core.getSyncCursor() }, 15 * SECOND) as { ops: OpLogEntry[]; cursor: Record<string, number> };
+    if (this.dead) throw new Error("gone");
+    core.applyRemoteOps(ops);
+    const mine = core.exportOpsPage(cursor).ops;
+    if (mine.length) await world.ask(this, node, "push", { ops: mine }, 15 * SECOND);
   }
 
   answer(what: string, body: any): unknown {
     const { core } = this.computer;
-    switch (what) {
-      case "beat": {
-        const answer = this.continuity.answerBeat(RunBeatRequest.parse(body));
-        if (!answer) throw new Error("503");
-        return answer;
-      }
-      case "claim": return this.continuity.answerClaim(RunClaimRequest.parse(body));
-      case "ops": this.continuity.contact(); return { cursor: core.getSyncCursor(), ops: core.exportOpsPage(body.cursor).ops };
-      default: return void core.applyRemoteOps(body.ops);
-    }
+    return what === "ops" ? { cursor: core.getSyncCursor(), ops: core.exportOpsPage(body.cursor).ops } : void core.applyRemoteOps(body.ops);
   }
 
   crash(): void {
     if (this.dead) return;
     this.dead = true;
+    this.unsub();
     this.runtime.stop();
     for (const unsub of (this.continuity as unknown as { unsubs: (() => void)[] }).unsubs.splice(0)) unsub();
     // These are helmd itself.
@@ -530,7 +545,6 @@ class Runtime {
       if (!this.unsub || !(await this.mine(run))) return;
       this.turns.delete(runId);
       if (isTerminalRunStatus(core.runs.get(runId)!.status)) return;
-      world.finished.set(runId, [...(world.finished.get(runId) ?? []), { pod: computer, at: world.now }]);
       world.note(`${computer.name} finished ${runId.slice(-4)} at epoch ${run.epoch}`);
       core.updateRunStatus(runId, "completed", { epoch: run.epoch, summary: `done by ${computer.name}` });
     };
