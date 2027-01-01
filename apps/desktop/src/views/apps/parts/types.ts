@@ -70,6 +70,7 @@ export interface SourceView {
   error?: {
     kind: AppSourceErrorKind;
     message: string;
+    details?: string;
     schemaDiff?: string;
     canRetry: boolean;
     canFixWithHelm: boolean;
@@ -130,25 +131,27 @@ export function resolveSourceView(
   }
 
   if (cur.status === "error") {
-    const fallbackRows = curRows ?? prevRows;
-    const fallbackFetchedAt = cur.fetchedAt ?? prev?.fetchedAt;
+    const hidePrevious = cur.errorKind === "not_signed_in" || cur.errorKind === "not_allowed";
+    const fallbackRows = hidePrevious ? undefined : (curRows ?? prevRows);
+    const fallbackFetchedAt = hidePrevious ? undefined : (cur.fetchedAt ?? prev?.fetchedAt);
     return {
       queryId,
       firstLoading: false,
       refreshing: loading,
       rows: fallbackRows ?? [],
-      data: cur.data ?? prev?.data,
-      ...(cur.total !== undefined ? { total: cur.total } : prev?.total !== undefined ? { total: prev.total } : {}),
-      ...(cur.scanned !== undefined ? { scanned: cur.scanned } : prev?.scanned !== undefined ? { scanned: prev.scanned } : {}),
-      ...(cur.hasMore !== undefined ? { hasMore: cur.hasMore } : prev?.hasMore !== undefined ? { hasMore: prev.hasMore } : {}),
-      ...(cur.page !== undefined ? { page: cur.page } : prev?.page !== undefined ? { page: prev.page } : {}),
-      ...(cur.pageSize !== undefined ? { pageSize: cur.pageSize } : prev?.pageSize !== undefined ? { pageSize: prev.pageSize } : {}),
+      data: hidePrevious ? undefined : (cur.data ?? prev?.data),
+      ...(!hidePrevious && cur.total !== undefined ? { total: cur.total } : !hidePrevious && prev?.total !== undefined ? { total: prev.total } : {}),
+      ...(!hidePrevious && cur.scanned !== undefined ? { scanned: cur.scanned } : !hidePrevious && prev?.scanned !== undefined ? { scanned: prev.scanned } : {}),
+      ...(!hidePrevious && cur.hasMore !== undefined ? { hasMore: cur.hasMore } : !hidePrevious && prev?.hasMore !== undefined ? { hasMore: prev.hasMore } : {}),
+      ...(!hidePrevious && cur.page !== undefined ? { page: cur.page } : !hidePrevious && prev?.page !== undefined ? { page: prev.page } : {}),
+      ...(!hidePrevious && cur.pageSize !== undefined ? { pageSize: cur.pageSize } : !hidePrevious && prev?.pageSize !== undefined ? { pageSize: prev.pageSize } : {}),
       ...(fallbackFetchedAt ? { fetchedAt: fallbackFetchedAt } : {}),
       stale: Boolean(fallbackRows && fallbackRows.length > 0),
-      cached: Boolean(cur.cached || prev?.cached),
+      cached: Boolean(!hidePrevious && (cur.cached || prev?.cached)),
       error: {
         kind: cur.errorKind ?? "broken",
         message: cur.errorMessage ?? "Couldn’t load this right now.",
+        ...(cur.errorDetails ? { details: cur.errorDetails } : {}),
         ...(cur.schemaDiff ? { schemaDiff: cur.schemaDiff } : {}),
         canRetry: cur.canRetry ?? true,
         canFixWithHelm: cur.canFixWithHelm ?? (cur.errorKind === "changed" || cur.errorKind === "broken"),
@@ -156,6 +159,19 @@ export function resolveSourceView(
       },
     };
   }
+
+  const cachedError =
+    cur.errorKind || cur.errorMessage
+      ? {
+          kind: cur.errorKind ?? "broken",
+          message: cur.errorMessage ?? "Couldn’t refresh right now.",
+          ...(cur.errorDetails ? { details: cur.errorDetails } : {}),
+          ...(cur.schemaDiff ? { schemaDiff: cur.schemaDiff } : {}),
+          canRetry: cur.canRetry ?? true,
+          canFixWithHelm: cur.canFixWithHelm ?? (cur.errorKind === "changed" || cur.errorKind === "broken"),
+          canTellOwner: cur.canTellOwner ?? false,
+        }
+      : undefined;
 
   return {
     queryId,
@@ -171,6 +187,7 @@ export function resolveSourceView(
     ...(cur.fetchedAt ? { fetchedAt: cur.fetchedAt } : {}),
     stale: Boolean(cur.stale),
     cached: Boolean(cur.cached || cur.status === "cached"),
+    ...(cachedError ? { error: cachedError } : {}),
   };
 }
 

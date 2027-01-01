@@ -505,17 +505,40 @@ export class McpClientManager {
   }
 
   /**
-   * Wait for a connection, but let an HTTP caller stop at its own `deadline`. The handshake is
-   * shared, so it keeps running for the other callers, up to its own limit.
+   * Wait for a connection, but let a caller stop at its own `deadline` or `signal`.
+   * The handshake is shared, so it keeps running for other callers up to its own limit.
    */
-  private waitForConnection(id: string, conn: Promise<Connection>, deadline?: number): Promise<Connection> {
-    if (deadline === undefined || this.servers.get(id)?.transport !== "http") return conn;
+  private waitForConnection(
+    id: string,
+    conn: Promise<Connection>,
+    deadline?: number,
+    signal?: AbortSignal,
+  ): Promise<Connection> {
+    if (deadline === undefined && !signal) return conn;
+    if (signal?.aborted) return Promise.reject(new Error(`MCP server '${id}' connection cancelled`));
+    if (deadline !== undefined && Date.now() >= deadline) {
+      return Promise.reject(new Error(`MCP server '${id}' did not respond while connecting (timed out)`));
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`MCP server '${id}' did not respond while connecting (timed out)`)),
-        Math.max(1, deadline - Date.now()),
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error(`MCP server '${id}' connection cancelled`));
+      };
+      const timer = deadline !== undefined
+        ? setTimeout(() => {
+            cleanup();
+            reject(new Error(`MCP server '${id}' did not respond while connecting (timed out)`));
+          }, Math.max(1, deadline - Date.now()))
+        : undefined;
+      signal?.addEventListener("abort", onAbort, { once: true });
+      void conn.then(
+        (c) => { cleanup(); resolve(c); },
+        (e) => { cleanup(); reject(e); },
       );
-      void conn.then(resolve, reject).finally(() => clearTimeout(timer));
     });
   }
 
@@ -530,7 +553,7 @@ export class McpClientManager {
     opts: { signal?: AbortSignal; deadline?: number } = {},
   ): Promise<T> {
     const connPromise = this.connect(id);
-    const conn = await this.waitForConnection(id, connPromise, opts.deadline);
+    const conn = await this.waitForConnection(id, connPromise, opts.deadline, opts.signal);
     try {
       return await op(conn);
     } catch (e) {
@@ -538,23 +561,39 @@ export class McpClientManager {
       this.invalidateIfSame(id, connPromise);
       if (opts.signal?.aborted || (opts.deadline !== undefined && Date.now() >= opts.deadline)) throw e;
       this.logger?.info("mcp session expired; re-initializing", { area: "mcp", serverId: id });
-      const fresh = await this.waitForConnection(id, this.connect(id), opts.deadline);
+      const fresh = await this.waitForConnection(id, this.connect(id), opts.deadline, opts.signal);
       return op(fresh);
     }
   }
 
-  async discoverTools(id: string, opts: { refresh?: boolean } = {}): Promise<McpToolInfo[]> {
+  async discoverTools(
+    id: string,
+    opts: { refresh?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<McpToolInfo[]> {
     if (!opts.refresh && this.toolCache.has(id)) return this.toolCache.get(id)!;
-    const tools = await this.withSessionRetry(id, async (conn) => {
-      const list: McpToolInfo[] = [];
-      let cursor: string | undefined;
-      do {
-        const page = (await conn.request("tools/list", cursor ? { cursor } : {})) as { tools?: McpToolInfo[]; nextCursor?: string };
-        list.push(...(page.tools ?? []));
-        cursor = page.nextCursor;
-      } while (cursor);
-      return list;
-    });
+    const startedAt = Date.now();
+    const deadline = opts.timeoutMs !== undefined ? startedAt + opts.timeoutMs : undefined;
+    const tools = await this.withSessionRetry(
+      id,
+      async (conn) => {
+        const list: McpToolInfo[] = [];
+        let cursor: string | undefined;
+        do {
+          const remaining = deadline !== undefined ? deadline - Date.now() : undefined;
+          if (remaining !== undefined && remaining <= 0) {
+            throw new McpTimeoutError("tools/list");
+          }
+          const page = (await conn.request("tools/list", cursor ? { cursor } : {}, {
+            ...(remaining !== undefined ? { timeoutMs: Math.max(1, remaining) } : {}),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          })) as { tools?: McpToolInfo[]; nextCursor?: string };
+          list.push(...(page.tools ?? []));
+          cursor = page.nextCursor;
+        } while (cursor);
+        return list;
+      },
+      { signal: opts.signal, deadline },
+    );
     this.toolCache.set(id, tools);
     return tools;
   }
@@ -570,9 +609,10 @@ export class McpClientManager {
    */
   warmTools(id: string, retryMs = 5 * 60_000): void {
     if (this.toolCache.has(id) || !this.servers.get(id)?.enabled) return;
+    const now = Date.now();
     const last = this.warmAttempts.get(id);
-    if (last !== undefined && Date.now() - last < retryMs) return;
-    this.warmAttempts.set(id, Date.now());
+    if (last !== undefined && last <= now && now - last < retryMs) return;
+    this.warmAttempts.set(id, now);
     void this.discoverTools(id).catch(() => undefined);
   }
 
