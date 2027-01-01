@@ -60,6 +60,8 @@ export interface AcpRunnerOptions {
   cancelGraceMs?: number;
   /** Local file behind a message attachment, so agents can open it. */
   resolveAttachment?: AttachmentResolver;
+  /** Whether the agent and model chosen now are the ones this run started with. */
+  sameAgent?: (runId: string) => boolean;
 }
 
 export interface AcpTurnInput {
@@ -189,13 +191,7 @@ export class AcpRunner {
 
   constructor(private readonly opts: AcpRunnerOptions) {
     this.codex = new CodexAppServerRunner(opts);
-    this.claude = new ClaudeCliRunner({
-      ...opts,
-      runs: (run) => {
-        const role = opts.core.getRole(run.agentId);
-        return !!role && this.nativeRunnerFor(role) === this.claude;
-      },
-    });
+    this.claude = new ClaudeCliRunner(opts);
     this.bare = new BareAcpPool({ access: opts.access, clientVersion: opts.clientVersion, logger: opts.logger });
   }
 

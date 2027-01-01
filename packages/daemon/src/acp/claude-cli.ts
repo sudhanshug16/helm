@@ -390,6 +390,8 @@ interface Turn {
   /** Tool calls whose command still runs; true once the call itself has returned. */
   tasks: Map<string, boolean>;
   background: number;
+  /** The last of them ended while it worked. After its result, Claude Code does another step for that. */
+  stepToCome: boolean;
   /** It gave a result and has not started anything since. */
   idle: boolean;
   toolCalls: Map<string, ToolCall>;
@@ -409,8 +411,6 @@ const waitsForTools = (turn: Turn): boolean => [...turn.toolCalls.values()].some
 export type ClaudeCliRunnerOptions = AcpRunnerOptions & {
   /** `claude` binary (absolute path or name on PATH). Default: `claude` resolved via PATH + known locations. */
   command?: string;
-  /** Whether `run` will come to this runner. */
-  runs?: (run: AgentRun) => boolean;
 };
 
 /**
@@ -527,7 +527,13 @@ export class ClaudeCliRunner {
   passOn(threadId: string): void {
     const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
     const live = turn?.live;
-    if (!live || turn.cancelled || !turn.idle || !turn.background || turn.sent.size || !this.hasNext(threadId)) return;
+    if (!live || turn.cancelled || !turn.background || !this.hasNext(threadId)) return;
+    if (!this.sameAgent(turn)) {
+      // The run is for another agent or model, so it waits for the commands, and the chat says so.
+      for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
+      return;
+    }
+    if (!turn.idle || !turn.endInput || turn.sent.size) return;
     turn.live = turn.endInput = undefined;
     this.passedOn.set(threadId, live);
     const { settle, result, version } = live;
@@ -536,8 +542,13 @@ export class ClaudeCliRunner {
   }
 
   private hasNext(threadId: string): boolean {
-    const { core, runs } = this.opts;
-    return core.listActiveRuns().some((r) => r.threadId === threadId && r.podId === core.podId && r.status === "queued" && (runs?.(r) ?? true));
+    const { core } = this.opts;
+    return core.listActiveRuns().some((r) => r.threadId === threadId && r.podId === core.podId && r.status === "queued");
+  }
+
+  /** The next run is for the process `turn` has: the owner has not chosen another agent or model since. */
+  private sameAgent(turn: Turn): boolean {
+    return this.opts.sameAgent?.(turn.runId) ?? true;
   }
 
   private env(login: HarnessLaunch): Env {
@@ -601,6 +612,7 @@ export class ClaudeCliRunner {
       steered: new Set(),
       tasks: new Map(),
       background: 0,
+      stepToCome: false,
       idle: false,
       toolCalls: new Map(),
       cancelled: false,
@@ -620,7 +632,7 @@ export class ClaudeCliRunner {
         this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
         turn.text = turn.assistantText = "";
-        turn.streamed = turn.writing = turn.partTaken = turn.partHadTools = turn.idle = false;
+        turn.streamed = turn.writing = turn.partTaken = turn.partHadTools = turn.stepToCome = turn.idle = false;
         turn.background = 0;
         turn.answer = turn.usage = undefined;
         turn.sent.clear();
@@ -806,19 +818,17 @@ export class ClaudeCliRunner {
         for (const ev of parseClaudeStreamLine(line)) {
           if (ev.kind === "init") {
             sawInit = true;
-            live.turn.idle = false;
+            this.onStep(live.turn);
             live.version = ev.version;
             recordSession(ev.sessionId);
           } else if (ev.kind === "result") {
             live.result = ev;
             if (ev.sessionId && sawInit) recordSession(ev.sessionId);
-            this.onResult(live.turn, ev);
+            this.onResult(live, ev);
           } else if (ev.kind === "background") {
+            if (!ev.running && live.turn.background) live.turn.stepToCome = true;
             live.turn.background = ev.running;
-            if (!ev.running) setTimeout(() => {
-              const { idle, sent, background, endInput } = live.turn;
-              if (idle && !sent.size && !background) endInput?.();
-            }, AFTER_BACKGROUND_MS);
+            if (!ev.running) this.endSoon(live);
           } else {
             this.onEvent(live.turn, ev);
           }
@@ -854,8 +864,27 @@ export class ClaudeCliRunner {
     cutReply(turn, text, store, (id) => this.publishToolCall(turn, id));
   }
 
-  /** It answered. The turn ends with that, unless a message or a background command is still there. */
-  private onResult(turn: Turn, res: Result): void {
+  /** End the input unless Claude Code goes on by then. */
+  private endSoon(live: Live): void {
+    setTimeout(() => {
+      const { idle, sent, background, endInput } = live.turn;
+      if (idle && !sent.size && !background) endInput?.();
+    }, AFTER_BACKGROUND_MS);
+  }
+
+  /** Claude Code starts on a message, or on a command that ended. */
+  private onStep(turn: Turn): void {
+    turn.idle = false;
+    if (!turn.sent.size) turn.stepToCome = false;
+    // So what it said before was not its last answer.
+    if (turn.answer === undefined || turn.cancelled) return;
+    this.storePart(turn, turn.answer, turn.store);
+    turn.answer = undefined;
+  }
+
+  /** It answered. The turn ends with that, unless a message or a background command is still there, or one just ended. */
+  private onResult(live: Live, res: Result): void {
+    const { turn } = live;
     turn.idle = true;
     turn.writing = false;
     if (turn.cancelled) return;
@@ -870,11 +899,14 @@ export class ClaudeCliRunner {
     const answer = res.isError ? [writtenText(turn), res.text.trim() || res.errors.join("; ")].filter(Boolean).join("\n\n")
       : (!turn.partTaken && turn.partHadTools && res.text.trim()) || writtenText(turn) || res.text.trim();
     const [next] = turn.sent.values();
-    if (!next && !turn.background && turn.endInput) {
+    // Without `live` it is the process of a run that is over, and waits for the next one.
+    if (!next && !turn.background && !turn.stepToCome && turn.live) {
       turn.answer = answer;
-      return turn.endInput();
+      turn.text = turn.assistantText = "";
+      return turn.endInput?.();
     }
     this.storePart(turn, answer, next?.message?.storeBefore ?? turn.store);
+    if (!turn.background) this.endSoon(live);
     this.passOn(turn.thread.id);
   }
 
@@ -983,7 +1015,10 @@ export class ClaudeCliRunner {
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
   private publishToolCall(turn: Turn, id: string): void {
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
+    let call = turn.toolCalls.get(id);
+    // For another agent the next message waits for it.
+    if (call?.background && !this.sameAgent(turn)) call = { ...call, background: false };
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, call);
   }
 
   private emitText(turn: Turn, text: string): void {

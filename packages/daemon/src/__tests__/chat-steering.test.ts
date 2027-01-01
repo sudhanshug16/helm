@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, type RunWork, RUN_TAKEN_UP_SUMMARY, helmAgentTemplate, newId, workEnded, workGoing } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +25,8 @@ const MOCK_CLAUDE = join(work, "mock-claude.ts");
 /**
  * `claude -p` stand-in with stream-json both ways, as Claude Code 2.1.358 does it. HANG streams, then waits for a message or
  * SIGINT; DEAF takes none. BACKGROUND starts a command in the background that is done once the file named after it exists, and
- * dies with it (THENFAIL: what Claude does about it then fails). BUILD runs one in the foreground, after a while with LATE.
+ * dies with it (THENFAIL: what Claude does about it then fails; TWICE: it was two, with a step for each). A reply to a message
+ * with ENDS, in BACKGROUND or later, is not complete before the command is done. BUILD runs one in the foreground, after a while with LATE.
  */
 const MOCK_CLAUDE_SRC = String.raw`
 import { appendFileSync, existsSync } from "node:fs";
@@ -74,22 +75,39 @@ if (stdin.includes("DEAF")) {
   out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1" }] });
   out({ type: "system", subtype: "task_started", task_id: "b1", tool_use_id: "toolu_bg" });
   out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_bg", content: "Command running in background with ID: b1." }] } });
-  say("Download started.");
   process.on("SIGINT", () => process.exit(0));
-  const timer = setInterval(() => {
-    if (!existsSync(file)) return;
-    clearInterval(timer);
+  const ended = () => {
     out({ type: "system", subtype: "task_notification", task_id: "b1", tool_use_id: "toolu_bg", status: "completed", summary: "done" });
     out({ type: "system", subtype: "background_tasks_changed", tasks: [] });
+  };
+  const step = (text, error) => {
     out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
-    stdin.includes("THENFAIL") ? say("", "You have hit your limit") : say("The download is done.");
+    say(text, error);
+  };
+  let timer;
+  const reply = async (text, to) => {
+    if (!to.includes("ENDS")) return say(text);
+    clearInterval(timer);
+    out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Well. " } } });
+    while (!existsSync(file)) await Bun.sleep(20);
+    ended();
+    say(text);
+    step("The download is done.");
+  };
+  if (!stdin.includes("ENDS")) timer = setInterval(async () => {
+    if (!existsSync(file)) return;
+    clearInterval(timer);
+    ended();
+    stdin.includes("THENFAIL") ? step("", "You have hit your limit") : step("The download is done.");
+    if (stdin.includes("TWICE")) step("The other one too.");
   }, 20);
+  await reply("Download started.", stdin);
   for (let more = await nextMessage(); more; more = await nextMessage()) {
     out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
     out({ ...more, isReplay: true });
     // No answer comes in the millisecond of its question.
     await Bun.sleep(5);
-    say("answer to: " + more.message.content[0].text);
+    await reply("answer to: " + more.message.content[0].text, more.message.content[0].text);
   }
 } else {
   out({ type: "assistant", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "claude answered" }] } });
@@ -133,7 +151,7 @@ const template = (modelConfig: Partial<ModelConfig>): AgentRoleTemplate => ({
 const useRole = (tpl: AgentRoleTemplate): AgentRole => t.daemon.core.upsertRole({ role: tpl }).role;
 const onHarness = (role: AgentRole, harness: string) => expect(t.daemon.runtime.harnessFor(role)).toBe(harness);
 const useCodex = () => onHarness(useRole(template({ acpPreset: "codex-acp", model: "mock-large" })), "codex-app-server");
-const useClaude = () => onHarness(useRole(template({ acpPreset: "claude-acp" })), "claude-cli");
+const useClaude = (model = "default") => onHarness(useRole(template({ acpPreset: "claude-acp", model })), "claude-cli");
 const useAcp = () => onHarness(useRole(template({ acpPreset: "custom", acpCommand: process.execPath, acpArgs: [MOCK_ACP], model: "mock-large" })), "acp");
 const useDirect = () => onHarness(useRole(helmAgentTemplate()), "direct-api:anthropic");
 
@@ -289,7 +307,7 @@ describe("codex app-server: native turn/steer", () => {
 });
 
 describe("claude CLI: the message goes into the running turn", () => {
-  beforeAll(useClaude);
+  beforeEach(() => useClaude());
 
   test("steer reaches the live process: same run, no interrupt, and it is not sent again", async () => {
     const chat = newChat("claude steer");
@@ -332,9 +350,27 @@ describe("claude CLI: the message goes into the running turn", () => {
     const chat = t.daemon.core.createThread({ roleId: t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title, ...thread });
     const file = join(work, title.replaceAll(" ", "-"));
     const r1 = t.daemon.core.sendToThread(chat.id, { authorType: "system", authorId: "test", content: `BACKGROUND ${file} ${extra}` }).runId!;
-    await until(() => texts(chat.id).includes("Download started."));
+    if (!extra.includes("ENDS")) await until(() => texts(chat.id).includes("Download started."));
     return { chat, file, r1 };
   };
+
+  test("a command that ends while Claude answers a question: the answer comes first, once, and what it says about the command last", async () => {
+    const { chat, file, r1 } = await inBackground("claude ends in answer");
+    const sent = await send(chat.id, "is it done? ENDS");
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta === "Well. "));
+    writeFileSync(file, "");
+    expect(await waitRun(r1)).toMatchObject({ status: "completed", summary: "The download is done." });
+    expect(texts(chat.id).slice(1)).toEqual([
+      "Download started.", "is it done? ENDS", `Well. \n\nanswer to: [${sent.message.id}] Owner (owner): is it done? ENDS`, "The download is done.",
+    ]);
+  });
+
+  test("a step that Claude still does after the input ended comes after the answer before it", async () => {
+    const { chat, file, r1 } = await inBackground("claude two steps", "TWICE");
+    writeFileSync(file, "");
+    expect(await waitRun(r1)).toMatchObject({ status: "completed", summary: "The other one too." });
+    expect(texts(chat.id).slice(1)).toEqual(["Download started.", "The download is done.", "The other one too."]);
+  });
 
   test("an answer is stored when it comes, and stays when the step after the command fails", async () => {
     const { chat, file, r1 } = await inBackground("claude limit", "THENFAIL");
@@ -390,6 +426,71 @@ describe("claude CLI: the message goes into the running turn", () => {
     await waitRun(r1);
     await until(() => reports().length === 2);
     expect(reports()[1]).toMatch(/\) finished\.\n[^]*The download is done\.$/);
+  });
+
+  test("a background chat whose command ends while it writes reports the answers in order", async () => {
+    const parent = newChat("claude parent 2");
+    const { file, r1 } = await inBackground("claude worker 2", "ENDS", { parentThreadId: parent.id, handoff: { originRunId: newId("run"), skill: "general", effort: "low" } });
+    writeFileSync(file, "");
+    await waitRun(r1);
+    const reports = () => texts(parent.id).filter((text) => text.startsWith("Background chat"));
+    await until(() => reports().length === 2);
+    expect(reports()[0]).toMatch(/\) answered\.\n[^]*Download started\.$/);
+    expect(reports()[1]).toMatch(/\) finished\.\n[^]*The download is done\.$/);
+  });
+
+  /** The command as the chat has it. */
+  const shown = (runId: string) => toolEvents(runId).at(-1)!.toolCall;
+
+  test.each([["another agent", useAcp], ["another model", () => useClaude("opus")]])("after the owner chose %s, a message waits for the command, and Stop gives it to the new one", async (name, choose) => {
+    const { chat, r1 } = await inBackground(`claude to ${name}`);
+    const { length } = claudeCalls();
+    expect(shown(r1).background).toBe(true);
+    choose();
+    const sent = await send(chat.id, "go on with this");
+    expect(sent.steered).toBeUndefined();
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big", label: "Download the big model" }]);
+    // This is what makes the chat show "Your message waits for: …" with "Stop and send now".
+    expect(shown(r1).background).toBe(false);
+    await sleep(300);
+    expect([run(r1).status, run(sent.runId!).status]).toEqual(["running", "queued"]);
+    expect(texts(chat.id)).not.toContainEqual(expect.stringContaining("answer to:"));
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    const call = claudeCalls().slice(length).find(({ stdin }) => stdin.includes("go on with this"));
+    expect(call?.args.join(" ")).toEqual(choose === useAcp ? undefined : expect.stringContaining("--model opus"));
+    const prompt = call?.stdin ?? acpPrompts().at(-1);
+    expect(prompt).toContain("go on with this");
+    expect(prompt).toContain("- fetch-model big (Download the big model)\nNone of it is running any more");
+  });
+
+  test("a follow-up for another agent waits for the command too, and goes to the agent that is chosen when its turn comes", async () => {
+    const { chat, file, r1 } = await inBackground("claude there and back");
+    const { length } = claudeCalls();
+    useAcp();
+    const followup = await send(chat.id, "then this", { delivery: "followup" });
+    await until(() => shown(r1).background === false);
+    await sleep(300);
+    expect([run(r1).status, run(followup.runId!).status]).toEqual(["running", "queued"]);
+    useClaude();
+    await send(chat.id, "how long?");
+    await until(() => texts(chat.id).some((text) => text.startsWith("answer to:") && text.includes("then this")));
+    expect(run(r1).status).toBe("completed");
+    expect(shown(followup.runId!)).toMatchObject({ status: "running", background: true });
+    expect(claudeCalls()).toHaveLength(length);
+    writeFileSync(file, "");
+    expect((await waitRun(followup.runId!)).status).toBe("completed");
+  });
+
+  test("while Claude only writes, a message for another agent interrupts it", async () => {
+    const chat = newChat("claude to another");
+    const r1 = (await send(chat.id, "HANG please")).runId!;
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1));
+    useAcp();
+    const sent = await send(chat.id, "you do it");
+    expect(run(r1).status).toBe("cancelled");
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    expect(acpPrompts().at(-1)).toContain("you do it");
   });
 
   test("a message during a foreground command says what it waits for, and the turn takes it up after that", async () => {
@@ -610,6 +711,19 @@ describe.each([
     await t.rpc("runs.cancel", { runId: r1 });
     const saved = await until(() => transcript(chat.id).find((m) => m.runId === r1 && m.toolCalls.length));
     expect(workEnded(saved.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+  });
+
+  test("but not a question for another model: that waits for the command", async () => {
+    const chat = newChat(`acp ${steer} model`);
+    const file = join(work, `acp-${steer}-model`);
+    const r1 = (await send(chat.id, `WORK:${file}`)).runId!;
+    await until(() => toolEvents(r1).length);
+    useRole(template({ acpPreset, acpCommand: process.execPath, acpArgs: [MOCK_ACP, `--steer=${steer}`], model: "mock-small" }));
+    const sent = await send(chat.id, "how many GB?");
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big" }]);
+    expect(run(r1).status).toBe("running");
+    writeFileSync(file, "");
+    expect(await waitRun(sent.runId!)).toMatchObject({ status: "completed", model: "mock-small" });
   });
 });
 

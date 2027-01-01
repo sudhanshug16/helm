@@ -38,9 +38,9 @@ test("a message that waits for a command names it, and can be sent by stopping t
   expect(calls).toEqual([["runs.cancel", { runId: running.id }]]);
 });
 
-test("no message of the owner waits, or nothing is going: no row", async () => {
+test("no message of the owner waits, or nothing is going that holds it up: no row", async () => {
   const running = run("running");
-  const cases = [[[running], command("running"), "owner"], [[running, run("queued")], command("succeeded"), "owner"], [[running, run("queued")], command("running"), "system"]] as const;
+  const cases = [[[running, run("queued")], { ...command("running"), background: true }, "owner"], [[running], command("running"), "owner"], [[running, run("queued")], command("succeeded"), "owner"], [[running, run("queued")], command("running"), "system"]] as const;
   for (const [runs, call, by] of cases) {
     useHelmStore.setState({ runs: [...runs], ...sent(by), streaming: { m1: { threadId, runId: running.id, text: "", segments: [], toolCalls: { c1: call } } } });
     const { container } = await dom.mount(<ActiveRunBar threadId={threadId} docked />);

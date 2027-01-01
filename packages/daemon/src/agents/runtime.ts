@@ -300,6 +300,8 @@ export class AgentRuntime {
   private readonly states = new Map<string, RunState>();
   private readonly active = new Set<string>();
   private readonly hops = new Map<string, number>();
+  /** By active run: the agent and model (`agentKey`) the owner had chosen when it started. */
+  private readonly agents = new Map<string, string>();
   /** Ids of steering messages left for a queued run, until a run reads them. */
   private readonly unread = new Set<string>();
   /** By run of a background chat: the answer it reported last. */
@@ -348,10 +350,10 @@ export class AgentRuntime {
         /** What the agent should know about the synced folder in this turn, such as files that are still on their way. */
         turnNotice: () => string | undefined;
       };
-      acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
+      acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment" | "sameAgent">;
     },
   ) {
-    if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger, resolveAttachment: deps.resolveAttachment });
+    if (deps.acp) this.acp = new AcpRunner({ ...deps.acp, core: deps.core, hub: deps.hub, logger: deps.logger, resolveAttachment: deps.resolveAttachment, sameAgent: (runId) => this.sameAgent(runId) });
   }
 
   start(): void {
@@ -623,6 +625,8 @@ export class AgentRuntime {
    *   the chat shows that it waits, and a stop leaves it to that run.
    * - other ACP agents, or a turn that rejects it: the turn is interrupted (partial output kept) and a continuation run
    *   starts at once with the message. That would end the turn's commands, so while it has any the message waits for them.
+   * A message sent after the owner chose another agent or model is for that one, so no harness gets it into the old turn:
+   * it interrupts that turn, or waits for its work.
    * A run still queued (not started) simply picks the message up from the transcript.
    */
   steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId; waitsFor?: RunWork[] } | undefined {
@@ -632,6 +636,7 @@ export class AgentRuntime {
     const running = runs.find((r) => r.status === "running");
     const queued = runs.find((r) => r.status === "queued");
     if (!running) return queued && this.leaveFor(queued, message);
+    if (!this.sameAgent(running.id)) return this.interruptForSteer(message, running.id);
     const state = this.states.get(running.id);
     if (state) {
       state.steer.push(message);
@@ -662,8 +667,21 @@ export class AgentRuntime {
     return this.interruptForSteer(message, running.id);
   }
 
+  /** Which agent and model answer, as the owner chose them. Not the effort: that follows from the message too. */
+  private agentKey(role: AgentRole): string {
+    const { provider, model, baseUrl, acpPreset, acpCommand, acpArgs } = { ...role.modelConfig, ...role.podOverrides?.[this.deps.core.podId] };
+    return JSON.stringify([provider, model, baseUrl, acpPreset, acpCommand, acpArgs]);
+  }
+
+  private sameAgent(runId: string): boolean {
+    const { core } = this.deps;
+    const started = this.agents.get(runId);
+    const role = started && core.getRole(core.runs.get(runId)?.agentId ?? "");
+    return !role || this.agentKey(role) === started;
+  }
+
   /**
-   * Steering on a harness that cannot take input mid-turn: stop the running turn (its streamed text and
+   * Steering on a harness that cannot take input mid-turn, or that is no longer the chosen one: stop the running turn (its streamed text and
    * tool calls are kept) and start a continuation run that the per-thread lock admits as soon as the
    * stopped turn unwinds. Reuses a run already queued on the thread instead of adding another.
    * Stopping the turn ends the work it has going, which only the owner may do: then the continuation run waits for it.
@@ -1091,14 +1109,10 @@ export class AgentRuntime {
       await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
       const run = ready();
       if (!run) return;
-      const saved = core.getRole(run.agentId);
-      const original = saved && { ...saved, modelConfig: await modelForTurn(saved.modelConfig, this.deps.llm) };
       const thread = core.getThread(run.threadId);
-      if (!original || !thread) throw new Error("run role or thread no longer exists");
+      if (!thread || !core.getRole(run.agentId)) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");
       const { history, wake } = this.turnHistory(run);
-      const role = routeChat(original, thread, history);
-      if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
       const hop = this.hopFor(run, wake, history);
       this.hops.set(run.id, hop);
       if (hop > (this.deps.maxHops ?? 6)) {
@@ -1109,8 +1123,15 @@ export class AgentRuntime {
       const release = await this.lockThread(thread.id);
       try {
         await this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined);
+        // Not before its turn came: the owner can choose another agent while it waits.
+        const saved = core.getRole(run.agentId);
+        if (!saved) throw new Error("run role no longer exists");
+        const modelConfig = await modelForTurn(saved.modelConfig, this.deps.llm);
         if (!ready()) return;
         const latest = this.turnHistory(run).history;
+        const role = routeChat({ ...saved, modelConfig }, thread, latest);
+        if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
+        this.agents.set(run.id, this.agentKey(saved));
         const notice = [this.deps.cloudWorkspace?.turnNotice(), this.endedNotice(run, latest)].filter(Boolean).join("\n\n") || undefined;
         for (const m of latest) this.unread.delete(m.id);
         if (role.modelConfig.provider === "acp") {
@@ -1143,6 +1164,7 @@ export class AgentRuntime {
       logger.warn("run failed", { runId, error: errorMessage(e) });
     } finally {
       this.active.delete(runId);
+      this.agents.delete(runId);
       this.deps.cloudWorkspace?.flushAfterTurn();
     }
   }
