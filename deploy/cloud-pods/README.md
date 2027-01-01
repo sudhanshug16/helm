@@ -49,7 +49,7 @@ Sizes are like `4g`, `1.5g` or `2560m`. After a change run `sudo systemctl resta
 - **Many work at once:** an idle pod needs about 50 MB, so the limits together are more than the machine has. All pods together can use the machine's memory less an eighth (at least 1 GB, at most 4), which is for the machine itself, the agent and what you run there. When they reach that, Linux kills in the pods, and nowhere else, in the same order: what agents started in any pod, the largest first, whoever's it is, and only then what helmd started. The pods stay, and the work that was killed fails with exit code 137. If that happens, `journalctl -k | grep -i 'killed process'` shows what was killed, which need not be what took the memory: `sudo podman stats --no-stream` shows how much each pod has now. Take a larger machine or a smaller `HELM_CLOUD_POD_MEMORY`.
 - **Processors** are shared out evenly when there are too few.
 - **Disk.** The pods have a disk of their own, `/srv/helm`, with XFS, which counts what belongs to each person and refuses more, to root in a pod too. So nobody can fill it for the others or the machine's own disk, but all together can, if their limits add up to more than it has. When less than a tenth of it (at most 50 GB) is free, the machine takes no new pods and says so in its log and, at the next check, in the Hub under Cloud Pods. `sudo xfs_quota -xc 'report -ph' /srv/helm` shows who uses what: the small numbers are people, in the order they came, and the large ones containers. What to do when it is full is [below](#when-a-disk-is-full).
-- **`/workspace` on EFS has no limit per person.** EFS grows with what is in it and has no such setting. Nobody can fill it for the others, but somebody can make it expensive: each GB costs money every month. `sudo du -shc /mnt/helm-efs/*` shows who uses it.
+- **`/workspace` on EFS has no limit per person.** EFS grows with what is in it and has no such setting. Nobody can fill it for the others, but somebody can make it expensive: each GB costs money every month. `sudo du -hd1 /mnt/helm-efs` shows who uses it.
 
 ## When a disk is full
 
@@ -63,6 +63,10 @@ Sizes are like `4g`, `1.5g` or `2560m`. After a change run `sudo systemctl resta
 - **`/workspace`, in `/srv/helm/workspaces/<userId>/workspace`, or `/mnt/helm-efs/<userId>/workspace` on AWS:** where agents start when their chat has no other folder. EFS One Zone grows by itself, and files unused for 14 days go to its cheaper Infrequent Access. On EFS, `sudo` can't write here or read helm's private files: EFS sees root in a pod as the nobody it is.
 - **Images and containers, in `/srv/helm/containers`.**
 - **Synced files, on the Hub (S3 with `HELM_HUB_S3_BUCKET`):** Content-addressed blob store on Helm Hub (default **20 GB per user**, editable in Hub Dashboard) keeping laptops (`~/Helm/Cloud`), Cloud Pods (`/workspace`), and Mobile in sync with fleet-wide live transfer status.
+
+## Backup
+
+What to copy: `/srv/helm/pods` without `.reserve`, the `/workspace` folders, `/var/lib/helm-cloud-agent` and `/etc/helm-cloud.env`, with owners as numbers (`rsync -aH --numeric-ids` or `tar --numeric-owner`). Copy from a snapshot of the disk, or while the agent and the pods are stopped (`sudo systemctl stop helm-cloud-agent && sudo podman stop -a`), because a database that is copied while it is in use can be broken. Put files back in the same state and start the agent: it starts the pods, and what you put back counts for each person's limit again. The copy holds everybody's keys and logins, so keep it as safe as the machine.
 
 ## Setting a machine up
 
@@ -105,10 +109,23 @@ An EC2 machine (`m7g.4xlarge`, 16 vCPU, 64 GB, for about 20 people) with a 500 G
 ./deploy/cloud-pods/provision-aws.sh \
   --region us-east-1 \
   --domain us-east-1.pods.noscrubs.dev \
-  --hub-ip 34.232.38.131
+  --hub-ip 34.232.38.131 \
+  --eip <allocation id>
 ```
 
-It prints the command that sets the machine up. The machine is called `helm-pods-<region>` in AWS. Run the script again and it finds that one, and starts it if it was stopped: its address is another one then. A machine from v0.2.18, `helm-cloud-host-<region>`, is left as it is, and costs money until you delete it in AWS. Ubuntu Pro costs extra there, a few percent of the machine's price. When the disk gets full, enlarge the volume in AWS and run `sudo xfs_growfs /srv/helm`: pods go on meanwhile. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
+`--eip` is for an elastic address, which you get once with `aws ec2 allocate-address --region us-east-1`. Your DNS name then stays right when the machine is stopped, gets larger or is replaced. Without it the address is another one after each stop.
+
+It prints the command that sets the machine up. The machine is called `helm-pods-<region>` in AWS. Run the script again and it finds that one, and starts it if it was stopped. A machine from v0.2.18, `helm-cloud-host-<region>`, is left as it is, and costs money until you delete it in AWS. Ubuntu Pro costs extra there, a few percent of the machine's price. When the disk gets full, enlarge the volume in AWS and run `sudo xfs_growfs /srv/helm`: pods go on meanwhile. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
+
+**A bigger machine.** Files, pods and settings stay. Choose a quiet moment, because everybody's agents stop for some minutes, and a type with the same kind of processor (`m7g.8xlarge`, but not `m7i.8xlarge`):
+
+```bash
+aws ec2 stop-instances --region us-east-1 --instance-ids <instance id>
+aws ec2 wait instance-stopped --region us-east-1 --instance-ids <instance id>
+aws ec2 modify-instance-attribute --region us-east-1 --instance-id <instance id> --instance-type Value=m7g.8xlarge
+```
+
+Then run `provision-aws.sh` again with the same options: it starts the machine. Without `--eip`, change the address in DNS. The pods that ran come back by themselves, and the machine takes as many as its new memory has room for, unless `HELM_CLOUD_MAX_PODS` says otherwise.
 
 ## Update
 
@@ -132,4 +149,4 @@ Chromium without a window did every web job we measured, so a pod has no screen.
 
 ## Test
 
-`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it sets a machine up with `setup-host.sh`, starts a Hub, and has them make pods for two people. `smoke-apart.ts` then tries in one pod, as Helm's user and again as root, what must not work: the other pod, the machine, private addresses, the kernel. It also checks the limits, what happens when a disk is full, a pod that was deleted and made again, an agent that is restarted in the middle of that, other rules in the firewall, installing packages, the tools that agents are told of, the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop, a start of the machine and a new image, of which the old one is then removed.
+`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it sets a machine up with `setup-host.sh`, starts a Hub, and has them make pods for two people. `smoke-apart.ts` then tries in one pod, as Helm's user and again as root, what must not work: the other pod, the machine, private addresses, the kernel. It also checks the limits, what happens when a disk is full, a pod that was deleted and made again, files from a backup, an agent that is restarted in the middle of that, other rules in the firewall, installing packages, the tools that agents are told of, the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop, a start of the machine and a new image, of which the old one is then removed.

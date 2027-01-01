@@ -6,7 +6,8 @@
 #
 #   --region NAME      What the Hub calls this place: an AWS region, or any name of letters, digits and hyphens.
 #   --disk DEVICE      An empty disk, partition or LVM volume for everything that is the pods'. Without it, a file takes four
-#                      fifths of what is free on the system's disk now. Only the first time.
+#                      fifths of what is free on the system's disk now. Only the first time. One that this script made for
+#                      another machine is taken with the people's files on it.
 #   --hub IP:PORT      Where pods find the Hub, if that is a private address (office, Tailscale) or this machine: they can
 #                      reach no other private address. "none" takes it back.
 #   --dns "IP IP"      DNS servers for pods, 1.1.1.1 and 9.9.9.9 by default. For a network that only lets its own through.
@@ -24,10 +25,11 @@ SLICE=helmpods.slice # All the pods' containers (the same file).
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 step() { echo "==> $*"; }
-saved() { if [[ -f $SETTINGS ]]; then sed -n "s/^$1=\"\(.*\)\"\$/\1/p" "$SETTINGS"; fi; }
+# People write in it too, so it is read as systemd reads it: with quotes or without, and the last of two lines counts.
+saved() { if [[ -f $SETTINGS ]]; then sed -nE "s/^[[:space:]]*$1=[\"']?(([^\"']*[^\"'[:space:]])?)[\"']?[[:space:]]*\$/\1/p" "$SETTINGS" | tail -n 1; fi; }
 save() {
   touch "$SETTINGS"
-  sed -i "/^$1=/d" "$SETTINGS"
+  sed -i -e "/^[[:space:]]*$1=/d" -e '$a\' "$SETTINGS" # The second ends the last line, if it isn't.
   echo "$1=\"$2\"" >> "$SETTINGS"
 }
 
@@ -40,7 +42,7 @@ DOMAIN=""
 VERSION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,17p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
+    -h|--help) sed -n '2,18p' deploy/cloud-pods/setup-host.sh; exit 0 ;;
     --region) REGION="${2:?}" ;;
     --disk) DISK="${2:?}" ;;
     --hub) HUB="${2:?}" ;;
@@ -64,20 +66,34 @@ IP='([0-9]{1,3}\.){3}[0-9]{1,3}'
 [[ -z $HUB || $HUB =~ ^$IP:[0-9]+$ ]] || fail "--hub is an IPv4 address and a port, for example 100.101.102.103:443."
 [[ $DNS =~ ^$IP(\ $IP)*$ ]] || fail "--dns is one or more IPv4 addresses, for example \"1.1.1.1 9.9.9.9\"."
 [[ $WORKSPACES =~ ^/[A-Za-z0-9/_.-]+$ && $WORKSPACES != "$ROOT" && $WORKSPACES != "$ROOT/pods" ]] || fail "--workspaces is a full path, and not $ROOT or $ROOT/pods."
-# In the wrong place the pods would all start with an empty folder.
+[[ -z $DOMAIN || $DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || fail "--domain is a name, for example office.example.com."
+# In the wrong place the pods would all start with an empty folder, or fill the system's disk, which has no limit per person.
 if findmnt --fstab "$WORKSPACES" >/dev/null && ! mountpoint -q "$WORKSPACES"; then fail "$WORKSPACES is not mounted."; fi
+if [[ $WORKSPACES/ != "$ROOT"/* ]]; then
+  there=$WORKSPACES
+  while [[ ! -e $there ]]; do there=$(dirname "$there"); done
+  [[ $(findmnt -no TARGET --target "$there") != / ]] || fail "$WORKSPACES is on the system's disk. Mount the disk for --workspaces first."
+fi
 VERSION="${VERSION:-$(git -c safe.directory='*' describe --tags 2>/dev/null || saved HELM_CLOUD_VERSION)}"
 [[ -n $VERSION ]] || fail "Say which version of Helm this is, for example --version 0.2.18."
 
 step "Installing what this needs"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q
+# Ubuntu may be busy with its own updates. apt-get can wait for that only when it installs.
+update_lists() {
+  for _ in {1..24}; do if apt-get update -q; then return; fi; sleep 5; done
+  fail "apt-get update does not work, see above."
+}
+update_lists
 # Without fuse-overlayfs: where that is, Podman uses it for good after one start of the machine with a full disk. The folders of all
 # containers would then end with the agent, whenever that restarts.
 apt-get install -qy -o DPkg::Lock::Timeout=300 ca-certificates catatonit curl fuse-overlayfs- nftables podman runc unattended-upgrades xfsprogs
 # Ubuntu's own would start every container with the machine, also one that was stopped, and use Podman before the agent has made sure
 # that there is room for it. The agent does all that is needed, and needs no socket.
-systemctl disable -q --now podman.socket podman.service podman-restart.service podman-auto-update.timer podman-auto-update.service podman-clean-transient.service
+for unit in podman.socket podman.service podman-restart.service podman-auto-update.timer podman-auto-update.service podman-clean-transient.service; do
+  # Ubuntu 24.04 and 26.04 have them all.
+  if systemctl cat "$unit" >/dev/null 2>&1; then systemctl disable -q --now "$unit"; fi
+done
 
 # This one throws away everybody's rules when it starts or stops, so also those that keep pods away from this machine.
 if systemctl is-enabled -q nftables.service 2>/dev/null; then fail "Turn off nftables.service and have your own rules in ufw: it would remove the pods' firewall."; fi
@@ -86,15 +102,22 @@ systemctl mask -q nftables.service
 step "The pods' disk, $ROOT"
 mkdir -p "$ROOT"
 if ! findmnt --fstab "$ROOT" >/dev/null; then
+  # Each step can be cut off, and the next run goes on from there.
   if [[ -n $DISK ]]; then
-    mkfs.xfs -q "$DISK" # It refuses one that has something on it.
+    # It refuses one that has something on it. One with this name was made here before, or for another machine.
+    [[ $(blkid -s LABEL -o value "$DISK") == helm-pods ]] || mkfs.xfs -q -L helm-pods "$DISK"
     WHAT="UUID=$(blkid -s UUID -o value "$DISK")" OPTIONS=pquota,noatime,nofail
   else
     WHAT=/srv/helm.xfs OPTIONS=loop,pquota,noatime,nofail
     # All of it is taken now, so that the system's disk can't be full for it later.
-    [[ -e $WHAT ]] || fallocate -l $(($(df --output=avail -B1M /srv | tail -1) * 4 / 5))M "$WHAT"
-    mkfs.xfs -q "$WHAT"
+    if [[ ! -e $WHAT ]]; then
+      rm -f "$WHAT.new"
+      fallocate -l $(($(df --output=avail -B1M /srv | tail -1) * 4 / 5))M "$WHAT.new"
+      mkfs.xfs -q "$WHAT.new"
+      mv "$WHAT.new" "$WHAT"
+    fi
   fi
+  mountpoint -q "$ROOT" || mount -o "$OPTIONS" "$WHAT" "$ROOT"
   echo "$WHAT $ROOT xfs $OPTIONS 0 0" >> /etc/fstab
   systemctl daemon-reload
 elif [[ -n $DISK ]]; then
@@ -176,6 +199,8 @@ systemctl restart helm-pods-firewall.service
 # count when somebody turns ufw on later. The second network is the one that Podman builds images in.
 if command -v ufw >/dev/null; then
   for network in "$PODS" 10.88.0.0/16; do ufw route allow from "$network" comment "Helm Cloud Pods" >/dev/null; done
+  # Not for an address where the Hub was before.
+  ufw show added | sed -n "s/^ufw \(allow from .*\) comment 'Helm Cloud Pods'\$/\1/p" | while read -r rule; do ufw delete $rule </dev/null >/dev/null; done
   if [[ -n $HUB ]]; then ufw allow proto tcp from "$PODS" to "${HUB%:*}" port "${HUB#*:}" comment "Helm Cloud Pods" >/dev/null; fi
 fi
 
@@ -204,10 +229,11 @@ if [[ -n $DOMAIN ]]; then
     mkdir -p /etc/apt/keyrings
     curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o /etc/apt/keyrings/caddy.asc
     echo "deb [signed-by=/etc/apt/keyrings/caddy.asc] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main" > /etc/apt/sources.list.d/caddy-stable.list
-    apt-get update -q
+    update_lists
     apt-get install -qy -o DPkg::Lock::Timeout=300 caddy
   fi
-  if ! grep -qF "$DOMAIN" /etc/caddy/Caddyfile; then
+  # The whole name, and not in a comment.
+  if ! grep -qE "^([^#]*[^#[:alnum:].-])?${DOMAIN//./\\.}([^[:alnum:].-]|\$)" /etc/caddy/Caddyfile; then
     printf '\n%s {\n\treverse_proxy 127.0.0.1:4444 {\n\t\tflush_interval -1\n\t}\n}\n' "$DOMAIN" >> /etc/caddy/Caddyfile
     systemctl reload-or-restart caddy
   fi

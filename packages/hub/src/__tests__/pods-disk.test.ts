@@ -19,10 +19,13 @@ function setup() {
   const root = tempDir();
   const space = { free: 400 * GIB, total: 500 * GIB };
   const projects: Record<number, { used: number; soft?: number; limit: number; files: number; maxFiles: number }> = {};
+  /** What is in the folder is counted for its project. */
+  const folder = { project: 0, inherits: false, used: 0 };
+  const count = { times: 0, cutOff: false };
   const said: string[] = [];
   const reserve = join(root, ".reserve");
   const machine: MachineCommand = async (...command) => {
-    if (command[0] === "findmnt") return "/srv/helm";
+    if (command[0] === "lsattr") return `${String(folder.project).padStart(5)} -------------------${folder.inherits ? "P" : "-"}-- ${command[2]}`;
     if (command[0] === "fallocate") writeFileSync(reserve, ""), space.free -= Number(command[2]);
     if (command[0] !== "xfs_quota") return "";
     return command.filter((_, i) => command[i - 1] === "-c").map((each) => {
@@ -37,6 +40,14 @@ function setup() {
         if (limit[2]) project.maxFiles = Number(limit[2]);
         return "";
       }
+      const counted = /^project -s -p (\S+) (\d+)$/.exec(each);
+      if (counted) {
+        expect(counted[1]).toBe(join(root, "u", "data"));
+        count.times++;
+        Object.assign(folder, { project: Number(counted[2]), inherits: true });
+        if (count.cutOff) throw new Error("the machine was turned off");
+        (projects[folder.project] ??= { used: 0, limit: 0, files: 0, maxFiles: 0 }).used += folder.used;
+      }
       const files = /^limit -p isoft=0 ihard=(\d+) (\d+)$/.exec(each);
       if (files) projects[Number(files[2])]!.maxFiles = Number(files[1]);
       if (!each.startsWith("report")) return "";
@@ -47,7 +58,7 @@ function setup() {
   };
   const disk = new PodsDisk({ root, limits: { person: "50g", system: "20g" }, machine, space: () => space, log: (line) => said.push(line) });
   const start = (id: number) => disk.prepareFolders({ dirs: [join(root, "u", "data")], uid: process.getuid!(), id });
-  return { disk, space, projects, said, reserve, start };
+  return { disk, space, projects, folder, count, said, reserve, start };
 }
 
 const LIMIT = 50 * GIB / 1024;
@@ -135,4 +146,29 @@ test("an agent that was stopped while it let go of the reserve gives everybody t
   projects[1] = { used: 1000, limit: 1000, files: 1, maxFiles: 1 };
   await disk.keepReserve();
   expect(projects[1].limit).toBe(LIMIT);
+});
+
+test("a folder that somebody put back from a backup counts for its person again, whoever owns it, and is not gone through at each start", async () => {
+  const { disk, projects, folder, count, said, start } = setup();
+  await disk.keepReserve();
+  await start(1);
+  await start(1);
+  expect(count.times).toBe(1);
+
+  // A backup keeps the owner, and not the project. This one is more than one person may have.
+  Object.assign(folder, { project: 0, inherits: false, used: LIMIT });
+  projects[1]!.used = 0;
+  count.cutOff = true;
+  await expect(start(1)).rejects.toThrow("turned off");
+  count.cutOff = false;
+  await start(1);
+  expect(projects[1]).toMatchObject({ used: LIMIT, limit: LIMIT + 64 * 1024 });
+  expect(said.join()).toContain("at their limit of 50g");
+  await start(1);
+  expect(count.times).toBe(3);
+
+  // What comes into it has to count too.
+  folder.inherits = false;
+  await start(1);
+  expect([folder.inherits, count.times]).toEqual([true, 4]);
 });

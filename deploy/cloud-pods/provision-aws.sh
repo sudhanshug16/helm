@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Idempotent AWS EC2 + EFS One Zone + S3 provisioner for a Cloud Pod host. What the machine needs then is in setup-host.sh.
 # Usage:
-#   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.noscrubs.dev --hub-ip 34.232.38.131
+#   ./deploy/cloud-pods/provision-aws.sh --region us-east-1 --domain us-east-1.pods.noscrubs.dev --hub-ip 34.232.38.131 [--eip eipalloc-0123456789abcdef0]
+#   --eip gives the machine this elastic address, also when another machine has it now. Without one the address changes with each stop.
 set -euo pipefail
 
 REGION="us-east-1"
@@ -10,6 +11,7 @@ INSTANCE_TYPE="m7g.4xlarge" # 16 processors and 64 GB, for about 20 people.
 VOLUME_GB="500"              # The pods' own disk. The system has one of 40 GB beside it.
 DOMAIN=""
 HUB_IP="34.232.38.131"
+EIP=""
 KEY_NAME=""
 SSH_CIDR=""
 WITH_EFS="1"
@@ -24,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --volume-gb) VOLUME_GB="$2"; shift 2 ;;
     --domain) DOMAIN="$2"; shift 2 ;;
     --hub-ip) HUB_IP="$2"; shift 2 ;;
+    --eip) EIP="$2"; shift 2 ;;
     --key-name) KEY_NAME="$2"; shift 2 ;;
     --ssh-cidr) SSH_CIDR="$2"; shift 2 ;;
     --efs-id) EFS_ID="$2"; shift 2 ;;
@@ -155,11 +158,10 @@ else
   EFS_DNS=""
 fi
 
-# 5. Resolve latest Ubuntu 24.04 ARM64 AMI (or x86_64 if non-Graviton instance type).
-ARCH="arm64"
-case "$INSTANCE_TYPE" in
-  t3.*|m6i.*|m7i.*|c6i.*|c7i.*) ARCH="amd64" ;;
-esac
+# 5. Resolve latest Ubuntu 24.04 AMI for the instance type's processor.
+ARCH=$(aws ec2 describe-instance-types --region "$REGION" --instance-types "$INSTANCE_TYPE" \
+  --query 'InstanceTypes[0].ProcessorInfo.SupportedArchitectures' --output text)
+if [[ "$ARCH" == *arm64* ]]; then ARCH="arm64"; else ARCH="amd64"; fi
 AMI_ID=$(aws ssm get-parameter --region "$REGION" \
   --name "/aws/service/canonical/ubuntu/server/24.04/stable/current/${ARCH}/hvm/ebs-gp3/ami-id" \
   --query 'Parameter.Value' --output text)
@@ -179,11 +181,14 @@ mkdir -p /opt/helm
 chown ubuntu:ubuntu /opt/helm
 # EFS One Zone for elastic full-POSIX per-user /workspace. The rest is setup-host.sh's.
 if [[ -n "${EFS_DNS}" ]]; then
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y nfs-common
+  # Ubuntu may be busy with its own updates. apt-get can wait for that only when it installs.
+  for _ in {1..24}; do apt-get update && break; sleep 5; done
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=300 nfs-common
   mkdir -p /mnt/helm-efs
   echo "${EFS_DNS}:/ /mnt/helm-efs nfs4 nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,_netdev 0 0" >> /etc/fstab
-  mount /mnt/helm-efs
+  # The name of a new one is not known at once.
+  for _ in {1..24}; do mount /mnt/helm-efs && break; sleep 5; done
+  mountpoint /mnt/helm-efs
 fi
 CLOUDINIT
 )
@@ -225,6 +230,7 @@ if [[ -z "$PODS_VOLUME" || "$PODS_VOLUME" == "None" ]]; then
 fi
 PODS_DISK="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${PODS_VOLUME/-/}"
 
+if [[ -n "$EIP" ]]; then aws ec2 associate-address --region "$REGION" --allocation-id "$EIP" --instance-id "$INSTANCE_ID" >/dev/null; fi
 PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
   --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
 
@@ -242,6 +248,7 @@ echo ""
 echo "Next steps:"
 echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.noscrubs.dev} -> ${PUBLIC_IP} (DNS-only / unproxied)"
 echo "  2. Set the machine up, from a checkout of Helm. To update it run the same again, without --disk and its value:"
-echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"cloud-init status --wait; rm -rf /opt/helm/packages /opt/helm/apps; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION} --disk ${PODS_DISK}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
+echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"cloud-init status --wait --long || [ \\\$? = 2 ] || exit 1; rm -rf /opt/helm/packages /opt/helm/apps; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION} --disk ${PODS_DISK}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
+echo "     It stops at \"status: error\" when something went wrong at the machine's start. /var/log/cloud-init-output.log there says what: put it right, and restart the machine."
 echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in /opt/helm/deploy/hub/.env on helm.noscrubs.dev"
 echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://helm.noscrubs.dev/dashboard#cloud)"

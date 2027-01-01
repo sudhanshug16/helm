@@ -11,7 +11,7 @@ import { AS_SENT, type FetchLike } from "../context";
 import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER, containerNameForUser } from "../routes/cloud";
 import SECCOMP from "../../../../deploy/cloud-pods/seccomp.json";
 import { Containers, runPodman, type ContainerSpec, type PodmanCommand } from "./containers";
-import { bytesOf, diskSpaceOf, PodsDisk, runOnMachine, unlockProfile, type MachineCommand } from "./folders";
+import { bytesOf, diskSpaceOf, mountOf, PodsDisk, runOnMachine, unlockProfile, type MachineCommand } from "./folders";
 
 /**
  * Cloud Pod Agent — runs on each machine that has pods, rented or in an office. deploy/cloud-pods/setup-host.sh sets that up and
@@ -409,7 +409,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     for (const dir of new Set([opts.podsRootDir, workspacesRootDir])) {
       const { free, total } = (opts.diskSpace ?? diskSpaceOf)(dir);
       if (free < Math.min(total / 10, 50 * GIB)) {
-        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods${disk.full ? ", and nobody in a pod can write more there" : ""}. Who uses it: sudo xfs_quota -xc 'report -ph' ${dir}`;
+        const who = dir === opts.podsRootDir ? `xfs_quota -xc 'report -ph' ${mountOf(dir)}` : `du -hd1 ${dir}`;
+        return `the disk with ${dir} has only ${(free / GIB).toFixed(1)} of ${Math.round(total / GIB)} GB left, so this machine takes no new pods${disk.full ? ", and nobody in a pod can write more there" : ""}. Who uses it: sudo ${who}`;
       }
     }
     return undefined;

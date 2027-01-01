@@ -58,8 +58,11 @@ const inspect = async (name: string) => JSON.parse(await $`sudo podman inspect $
 const settingsFile = "/etc/helm-cloud.env";
 
 async function main(): Promise<void> {
-  await $`echo ${`HELM_CLOUD_POD_DISK=${DISK}g\nHELM_CLOUD_POD_SYSTEM_DISK=${SYSTEM_DISK}g`} | sudo tee -a ${settingsFile}`.quiet();
-  await $`sudo ./deploy/cloud-pods/setup-host.sh --region smoke --hub ${own[0]}:4343 --version ${VERSION}`;
+  // Written by hand, so without quotes: setup-host.sh has to find its own in there too.
+  await $`echo ${`HELM_CLOUD_REGION=smoke\nHELM_CLOUD_POD_DISK=${DISK}g\nHELM_CLOUD_POD_SYSTEM_DISK=${SYSTEM_DISK}g`} | sudo tee -a ${settingsFile}`.quiet();
+  const unmounted = await $`sudo ./deploy/cloud-pods/setup-host.sh --workspaces /mnt/helm-efs --version ${VERSION}`.nothrow().quiet();
+  check("a network disk that is not mounted is noticed before anything else", unmounted.exitCode === 1 && unmounted.stderr.includes("/mnt/helm-efs is on the system's disk"), unmounted.stderr.toString());
+  await $`sudo ./deploy/cloud-pods/setup-host.sh --hub ${own[0]}:4343 --version ${VERSION}`;
   check("the machine remembers its version", (await $`grep HELM_CLOUD_VERSION ${settingsFile}`.text()).trim() === `HELM_CLOUD_VERSION="${VERSION}"`);
   await $`sudo podman tag ${IMAGE} helm-cloud-pod:built`;
   await tagPodImage(1);
@@ -260,7 +263,12 @@ async function main(): Promise<void> {
   await agentAnswers();
   await until("the old image is removed", async () => (await $`sudo podman image inspect ${oldImage}`.nothrow().quiet()).exitCode !== 0);
   check("the old image is removed, and no other", (await $`sudo podman image inspect ${IMAGE} helm-cloud-pod:built ${BROWSER_IMAGE}`.nothrow().quiet()).exitCode === 0);
+  // And for files from a backup, which keeps their owners, and not for whom XFS counts them.
+  const files = `/srv/helm/pods/${colleague.userId}`;
+  await $`sudo sh -ec ${`cd ${files}; tar --numeric-owner -cf ../backup.tar data; rm -r data; tar --numeric-owner -xpf ../backup.tar; rm ../backup.tar`}`;
+  check("files from a backup count for nobody", (await $`sudo lsattr -pd ${files}/data`.text()).trim().startsWith("0 "));
   await api(colleague.key, "POST", "/api/cloud/pod/ensure", {});
+  check("until the pod starts, and then for their person again", (await colleague.run(`fallocate -l ${DISK}G /data/big 2>&1; rm -f /data/big`)).includes("No space left"));
   check("a pod that was deleted is made again for the same files, as the same user",
     (await colleague.run("cat /data/kept; stat -c %U /data/kept /workspace /workspace/link")) === "kept\nhelm\nhelm\nhelm" && (await userOf()) === colleagueWas);
   for (let i = 0; i < 6; i++) {

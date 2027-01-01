@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { BROWSER_IMAGE, createCloudAgentServer, memoryForPods, PODS_SLICE, podsThatFit, type CloudAgentOptions } from "../cloud-agent/server";
 import { CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
 import { FakePodman } from "./fake-podman";
@@ -193,13 +193,18 @@ test("who had a pod before the agent was updated keeps the place, also on a full
 test("a machine whose disk is almost full says so and takes no new pods, while the others work on", async () => {
   const disk = { free: 900e9, total: 1000e9 };
   const said: string[] = [];
-  const { call, agent } = setup({ diskSpace: () => disk, log: (line) => said.push(line) });
+  const { root, call, agent } = setup({ diskSpace: () => disk, log: (line) => said.push(line) });
   await call("POST", "/agent/pods/ensure", ENSURE);
   expect((await call("GET", "/agent/health")).body.problem).toBeUndefined();
   disk.free = 20e9;
   expect(await call("POST", "/agent/pods/ensure", { ...ENSURE, userId: "u2" })).toMatchObject({ status: 507, body: { error: expect.stringContaining("has only 18.6 of 931 GB left") } });
   expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
-  expect((await call("GET", "/agent/health")).body.problem).toContain("takes no new pods");
+  const problem = String((await call("GET", "/agent/health")).body.problem);
+  expect(problem).toContain("takes no new pods");
+  // xfs_quota wants the folder where the disk is mounted, and takes none below it.
+  const [, mount] = /sudo xfs_quota -xc 'report -ph' (\S+)$/.exec(problem)!;
+  expect(root).toStartWith(mount!);
+  expect(mount === "/" || statSync(mount!).dev !== statSync(dirname(mount!)).dev).toBe(true);
   await agent.reconcile();
   expect(said.join()).toContain("takes no new pods");
 });
