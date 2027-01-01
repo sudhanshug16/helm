@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, AppWindow, ArrowUpRight, BookOpen, Bot, Brain, Check, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, AppWindow, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -19,7 +19,7 @@ import { MemoryView } from "./MemoryView";
 import { PermissionsSettings } from "./PermissionsSettings";
 import { QuietTimeSettings } from "./QuietTimeSettings";
 import { RunPlacementSettings } from "./RunPlacementSettings";
-import { HubSettings } from "./HubSettings";
+import { CompanySettings } from "./CompanySettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
 import { SkillsSettings } from "./SkillsSettings";
@@ -413,7 +413,7 @@ export const SETTINGS_TABS = [
   { id: "permissions", label: "Permissions", icon: Lock, description: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and recordings to try again. The Helm app does the listening." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, which computer works, mesh sync, and browser routing." },
-  { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, LLM / dictation proxy, shared scripts, and issue reports." },
+  { id: "hub", label: "Company", icon: Building2, description: "What you have from your company, first steps, updates, and connection." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, webhooks, Slack workspaces, and MCP servers." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
@@ -431,7 +431,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
     case "pods": return <><PodsPanel /><RunPlacementSettings /><BrowserControlPanel /></>;
-    case "hub": return <HubSettings />;
+    case "hub": return <CompanySettings />;
     case "integrations": return <IntegrationsSettings />;
     case "skills": return <SkillsSettings />;
     case "harnesses": return <><InternalModelSettings /><HarnessesPanel /><RunsOverview /><CliPanel /></>;
