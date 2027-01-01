@@ -104,8 +104,8 @@ describe("starting on the database of an earlier Hub", () => {
     expect(store.raw.query("SELECT name FROM sqlite_master WHERE name LIKE 'hub_event_c%'").all()).toEqual([]);
   });
 
-  test("a v0.2.25 Hub database (version 17) runs migrations 18 and 19 in order and keeps everything in it", () => {
-    const file = join(tempDir(), "hub-v17.db"), raw = new Database(file, { create: true }), at = "2026-12-20T09:00:00.000Z";
+  test("a v0.2.25 Hub database (version 17) runs migrations 18, 19, and 20 in order and keeps everything in it, carrying over old template and shared repo", async () => {
+    const dir = tempDir(), file = join(dir, "hub.db"), raw = new Database(file, { create: true }), at = "2026-12-20T09:00:00.000Z";
     raw.exec("PRAGMA foreign_keys = ON");
     for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 17)) raw.exec(m.sql);
     raw.exec("PRAGMA user_version = 17");
@@ -116,23 +116,73 @@ describe("starting on the database of an earlier Hub", () => {
     }
     raw.run(`INSERT INTO hub_event_cursors (user_id, device_id, last_ack_seq, updated_at) VALUES ('usr_1', 'laptop', 2, ?)`, [at]);
     raw.run(`INSERT INTO hub_event_claims (event_id, handler, device_id, claimed_at) VALUES ('evt_3', 'hub:unlinked', 'laptop', ?)`, [at]);
+    // Seed a v0.2.25 Master Template row in hub_settings.
+    raw.run(
+      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('master_template', ?, ?)`,
+      [
+        JSON.stringify({
+          version: "1.0.0",
+          name: "Legacy Co",
+          mcpServers: [{ id: "tracker", name: "Tracker", transport: "http", url: "https://tracker.example.test/mcp" }],
+          habits: [{ id: "plain", text: "Write in plain words." }],
+        }),
+        at,
+      ],
+    );
     raw.close();
 
-    const store = new HubStore(file);
-    cleanups.push(() => store.close());
-    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 19 });
+    // Seed a v0.2.25 org/shared.git repo with one shared headless automation.
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const sharedBare = join(dir, "repos", "org", "shared.git");
+    const work = join(dir, "work-shared");
+    mkdirSync(sharedBare, { recursive: true });
+    mkdirSync(join(work, "daily-digest"), { recursive: true });
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "Alice", GIT_AUTHOR_EMAIL: "a@b.test", GIT_COMMITTER_NAME: "Alice", GIT_COMMITTER_EMAIL: "a@b.test" };
+    const runGit = (args: string[], cwd: string) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd, env: gitEnv, stdout: "pipe", stderr: "pipe" });
+      if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
+    };
+    runGit(["init", "--bare", "-b", "main"], sharedBare);
+    runGit(["init", "-b", "main"], work);
+    writeFileSync(
+      join(work, "daily-digest", "automation.json"),
+      JSON.stringify({ id: "daily-digest", name: "Daily Digest", description: "Morning summary", kind: "headless", entryFile: "index.ts" }),
+    );
+    writeFileSync(join(work, "daily-digest", "index.ts"), "export async function run() { return { ok: true }; }\n");
+    runGit(["add", "."], work);
+    runGit(["commit", "-m", "Add daily-digest"], work);
+    runGit(["remote", "add", "origin", sharedBare], work);
+    runGit(["push", "origin", "main"], work);
+
+    const hub = createHubServer({ dataDir: dir, dbPath: file, env: {}, log: () => {} });
+    cleanups.push(() => hub.close());
+    const store = hub.store;
+
+    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 20 });
     expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(store.getUser("usr_1")).toMatchObject({ email: "a@b.test", name: "Alice" });
     expect(store.listWebhooks("usr_1").map((w) => w.id)).toEqual(["whk_1"]);
     expect(store.waitingEvents("usr_1", 10).events.map((e) => e.id)).toEqual(["evt_3"]);
     expect(store.recentEvents("usr_1", 10).map((e) => [e.id, e.doneAt])).toEqual([["evt_3", null], ["evt_2", at], ["evt_1", at]]);
-    // Both migration 18 (`hub_run_*`) and migration 19 (`hub_event_c*` dropped) took effect cleanly.
+    // Migrations 18 (`hub_run_*`), 19 (`hub_event_c*` dropped), and 20 (`hub_apps`, `hub_setup_releases`, `hub_idempotency`) took effect cleanly.
     const tables = (store.raw.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
     expect(tables).toContain("hub_run_pods");
     expect(tables).toContain("hub_runs");
     expect(tables).toContain("hub_run_steps");
+    expect(tables).toContain("hub_apps");
+    expect(tables).toContain("hub_releases");
+    expect(tables).toContain("hub_setup_releases");
+    expect(tables).toContain("hub_idempotency");
     expect(tables).not.toContain("hub_event_claims");
     expect(tables).not.toContain("hub_event_cursors");
+
+    // Old Master Template + org/shared.git were carried over into Company Setup!
+    const setupRes = await call(hub, "GET", "/api/setup", { key: hub.adminKey });
+    expect(setupRes.status).toBe(200);
+    const items = (setupRes.json.items ?? []) as { kind: string; id: string }[];
+    expect(items.some((i) => i.kind === "connection" && i.id === "tracker")).toBe(true);
+    expect(items.some((i) => i.kind === "habit" && i.id === "plain")).toBe(true);
+    expect(items.some((i) => i.kind === "automation" && i.id === "daily-digest")).toBe(true);
   });
 });
 
