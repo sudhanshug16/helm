@@ -72,9 +72,10 @@ try {
 
     $srcRes = Join-Path $srcDir "resources"
     if (Test-Path $srcRes) {
+        $srcResFull = (Get-Item -Path $srcRes).FullName
         $dstRes = Join-Path $InstallDir "resources"
-        Get-ChildItem -Path $srcRes -Recurse -File | ForEach-Object {
-            $rel = $_.FullName.Substring($srcRes.Length).TrimStart('\', '/')
+        Get-ChildItem -Path $srcResFull -Recurse -File | ForEach-Object {
+            $rel = $_.FullName.Substring($srcResFull.Length).TrimStart('\', '/')
             Copy-ReplacingRunning -From $_.FullName -To (Join-Path $dstRes $rel)
         }
     }
