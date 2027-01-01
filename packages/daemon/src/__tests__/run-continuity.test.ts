@@ -1130,4 +1130,53 @@ describe("computers that only the Hub connects", () => {
     await until(() => runOn(laptop, runId)?.status === "completed", 8_000);
     expect(events).toEqual(["secret_request.resolved"]);
   }, 40_000);
+
+  test("quitting sends goodbye to the Hub before a slow Cloud folder upload finishes", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText, timing: { silentMs: 60_000 }, files: true }, { script: [{ text: "Taken." }], timing: { silentMs: 60_000 }, files: true });
+    slowTool(laptop, letters);
+    await laptop.daemon.hubSync.syncNow();
+    const { runId } = await say(laptop, "Write to Ada");
+    await until(() => letters.length === 1 && atTool(cloud, runId)(), 8_000);
+    writeFileSync(join(cloudFolder(laptop), "slow.md"), "still uploading");
+    const realSync = laptop.daemon.hubSync.syncNow.bind(laptop.daemon.hubSync);
+    let releaseUpload!: () => void;
+    laptop.daemon.hubSync.syncNow = () => new Promise((resolve) => { releaseUpload = () => void realSync().then(resolve); });
+    running.splice(running.indexOf(laptop), 1);
+    const stopping = laptop.stop();
+    // Cloud claims the turn right away even while laptop's upload is still blocked and silentMs is 60 s.
+    await until(() => runOn(cloud, runId)?.podId === podId(cloud), 3_000);
+    releaseUpload();
+    await stopping;
+    await until(() => runOn(cloud, runId)?.status === "completed", 8_000);
+    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(cloud), epoch: 3, summary: "Taken." });
+    expect(readFileSync(join(cloudFolder(cloud), "slow.md"), "utf8")).toBe("still uploading");
+  }, 40_000);
+
+  test("waking after a turn moved on while waiting for a secret does not re-show the old form", async () => {
+    const ask: MockScript = (_req, i) => (i === 0
+      ? { text: "", toolCalls: [{ id: "ask-1", name: "helm_request_secret", input: { title: "Key", reason: "To deploy", delivery: "secretRef", fields: [{ name: "key", label: "Key" }] } }] }
+      : { text: "Thanks." });
+    const [laptop, cloud] = await pair({ script: ask }, { script: ask });
+    const cloudForms: { type: string; id: string }[] = [];
+    cloud.daemon.hub.subscribe(({ event }) => {
+      if (event.type === "secret_request.created" || event.type === "secret_request.resolved") {
+        cloudForms.push({ type: event.type, id: event.request.id });
+      }
+    });
+    const { runId } = await say(laptop, "Deploy");
+    const oldCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] })[0], 8_000);
+    await laptop.rpc("power.sleeping");
+    closeLid(laptop);
+    const newCard = await until(() => cloud.daemon.secretRequests.list({ status: ["pending"] }).find((r) => r.id !== oldCard.id), 10_000);
+    // Laptop wakes up before learning the turn moved on: its old form must never reappear on cloud.
+    cutOff.clear();
+    await laptop.rpc("power.woke");
+    await until(() => runOn(laptop, runId)?.podId === podId(cloud), 8_000);
+    await Bun.sleep(600);
+    expect(cloudForms.filter((e) => e.type === "secret_request.created" && e.id === oldCard.id)).toHaveLength(1);
+    const shown = await until(() => laptop.daemon.secretRequests.list({ status: ["pending"] }).find((r) => r.id === newCard.id), 8_000);
+    await laptop.rpc("secrets.requests.submit", { id: shown.id, values: { key: "synthetic-after-wake" } });
+    await until(() => runOn(cloud, runId)?.status === "completed", 8_000);
+  }, 40_000);
 });

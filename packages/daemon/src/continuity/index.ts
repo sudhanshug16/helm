@@ -261,9 +261,13 @@ export class RunContinuity {
     this.signals.kill([...new Set([...this.processes().filter((p) => p.runIds.length).map((p) => p.pid), ...this.frozen])]);
     this.signals.end();
     if (looped && !opts.restarting && this.link.answers) {
-      // Whoever goes on needs them, and nothing writes here any more.
-      await within(this.clock, Promise.all([this.sendFiles(true), within(this.clock, this.syncOps(), LAST_WORDS_MS)]), LAST_FILES_MS);
-      await within(this.clock, this.link.beat({ now: true, timeoutMs: LAST_WORDS_MS }), LAST_WORDS_MS);
+      // Say goodbye first so a quick kill (like quitting the desktop app) does not leave other computers waiting 45 s.
+      await within(this.clock, this.look(), LOOK_MS);
+      const files = this.sendFiles(true);
+      const told = this.unsent.length;
+      await within(this.clock, Promise.all([this.link.beat({ now: true, timeoutMs: LAST_WORDS_MS }), this.syncOps()]), LAST_WORDS_MS);
+      await within(this.clock, files, LAST_FILES_MS);
+      if (told !== this.unsent.length) await within(this.clock, this.link.beat({ now: true, bare: true, timeoutMs: LAST_WORDS_MS }), LAST_WORDS_MS);
     }
     for (const held of this.held.values()) held.decide();
     this.held.clear();
@@ -718,6 +722,7 @@ export class RunContinuity {
       if (done.some((h) => h.said)) this.sayHeld();
     }
     for (const h of mine) h.go?.();
+    if (mine.length && this.deps.forms.asks().some(({ request: { runId } }) => mine.some((h) => h.run.id === runId))) this.nudge();
   }
 
   /** Stop the processes of held runs, with their tools. */
@@ -874,7 +879,7 @@ export class RunContinuity {
       ended: [...this.ended.values()].map(({ at: _, ...ended }) => ended),
       claims: [...this.claims],
       unsent: this.unsent,
-      asks: this.deps.forms.asks(),
+      asks: this.stopped ? [] : this.deps.forms.asks().filter(({ request: { runId } }) => !runId || (!this.held.has(runId) && !this.lost.has(runId))),
       answers: this.deps.forms.answers(),
       checkpoints: [...this.records.values()].map((r) => r.snapshot()),
       have: Object.fromEntries([...this.theirs.values()].map((c) => [holdKey(c), c.rev])),
@@ -907,7 +912,14 @@ export class RunContinuity {
   /** Show what agents on the other computers ask the owner. */
   private hearForms(): void {
     const pods = this.link.others();
-    this.deps.forms.setForeign(pods.flatMap(({ podId, asks = [] }) => asks.map((ask) => ({ podId, ask }))), new Set(pods.map((p) => p.podId)));
+    const owns = (podId: PodId, runId?: string) => {
+      const run = runId ? this.deps.core.runs.get(runId) : undefined;
+      return !run || (run.podId === podId && !isTerminalRunStatus(run.status));
+    };
+    this.deps.forms.setForeign(
+      pods.flatMap(({ podId, asks = [] }) => asks.filter((ask) => owns(podId, ask.request.runId)).map((ask) => ({ podId, ask }))),
+      new Set(pods.map((p) => p.podId)),
+    );
   }
 
   /** The Hub has ops this pod lacks, or the other way round. */
