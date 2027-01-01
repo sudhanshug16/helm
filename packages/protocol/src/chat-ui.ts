@@ -70,6 +70,20 @@ export const ChatUiAppRef = z.object({
 });
 export type ChatUiAppRef = z.infer<typeof ChatUiAppRef>;
 
+/** Tool provenance captured when an inline chat view was built from a read-only MCP tool call. */
+export const ChatUiSourceRef = z.object({
+  server: z.string().trim().min(1).max(64),
+  tool: z.string().trim().min(1).max(128),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+  resultPath: z.string().trim().min(1).max(200).optional(),
+  sampleKeys: z.array(z.string()).max(60).optional(),
+  /** Bounded copy of the tool's recorded answer from the same run, used to prove liveness on Keep. */
+  recordedAnswer: z.unknown().optional(),
+  /** True when the agent explicitly declared this source on `helm_show`. */
+  declared: z.boolean().optional(),
+});
+export type ChatUiSourceRef = z.infer<typeof ChatUiSourceRef>;
+
 /** Pointer to the attachment store when the serialized UI payload exceeded 64 KB. */
 export const ChatUiBlobRef = z.object({
   attachmentId: z.string().min(1),
@@ -86,6 +100,8 @@ export const ChatUiPayload = z.object({
   /** Immutable snapshot of app data at the time the UI was shown. */
   snapshot: z.unknown().optional(),
   snapshotAt: Timestamp.optional(),
+  /** Tool call(s) that produced this view's data so "Keep as app" stays live. */
+  sources: z.array(ChatUiSourceRef).max(8).optional(),
   actions: z.array(ChatUiAction).optional(),
   height: z.number().int().min(CHAT_UI_MIN_HEIGHT).max(CHAT_UI_MAX_HEIGHT).optional(),
   /** For MCP servers that ship their own UI (`_meta.ui.resourceUri`, `ui://`). */
@@ -120,6 +136,7 @@ export const HelmShowInput = z.object({
   html: z.string().optional(),
   data: z.unknown().optional(),
   app: ChatUiAppRef.optional(),
+  sources: z.array(ChatUiSourceRef).max(8).optional(),
   actions: z.array(ChatUiAction).max(CHAT_UI_MAX_ACTIONS).optional(),
   height: z.number().int().optional(),
 });
@@ -270,7 +287,23 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
   }
   const actionNames = new Set(actions?.map((a) => a.name) ?? []);
 
+  let sources: ChatUiSourceRef[] | undefined;
+  if (raw.sources !== undefined) {
+    if (!Array.isArray(raw.sources)) return { ok: false, error: "Set sources to an array of { server, tool, arguments? }." };
+    sources = [];
+    for (let i = 0; i < Math.min(raw.sources.length, 8); i++) {
+      const parsed = ChatUiSourceRef.safeParse(raw.sources[i]);
+      if (parsed.success) {
+        sources.push({
+          ...parsed.data,
+          declared: parsed.data.declared ?? true,
+        });
+      }
+    }
+  }
+
   const payload: ChatUiPayload = {
+    ...(sources?.length && { sources }),
     ...(actions?.length && { actions }),
     ...(height !== undefined && { height }),
   };

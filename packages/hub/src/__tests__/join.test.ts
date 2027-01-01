@@ -89,8 +89,10 @@ describe("the page of an invite link", () => {
     expect((await openPage(hub, link, UA.android)).page.text).toContain('href="download/android"');
     expect((await openPage(hub, link, UA.iphone)).page.text).toContain("no Helm download for iPhone");
     const windows = await openPage(hub, link, UA.windows);
-    expect(windows.text("cli")).toBe(`helmd hub login "${link}"`);
-    expect(windows.page.text).not.toContain('href="download/');
+    expect(windows.text("cli")).toBe(`helm hub login "${link}"`);
+    expect(windows.page.text).toContain('href="download/windows"');
+    expect(windows.page.text).toContain('href="download/windows-zip"');
+    expect(windows.page.text).toContain("SmartScreen");
     const linuxArm = await openPage(hub, link, "Mozilla/5.0 (X11; Linux aarch64)");
     expect(linuxArm.page.text).toContain('href="download/linux-arm64"');
     expect(linuxArm.page.text).toContain('href="download/deb-arm64"');
@@ -118,7 +120,7 @@ describe("downloads", () => {
   const asset = (version: string, name: string) => ({ name, browser_download_url: `https://github.com/sudhanshug16/helm/releases/download/v${version}/${name}` });
   const releases = [
     { draft: true, assets: [asset("0.3.0", "Helm_0.3.0_aarch64.dmg")] },
-    { assets: [asset("0.2.1", "Helm_0.2.1_amd64.AppImage"), asset("0.2.1", "Helm_0.2.1_amd64.AppImage.sha256"), asset("0.2.1", "Helm_0.2.1_aarch64.AppImage"), asset("0.2.1", "Helm_0.2.1_arm64.deb"), asset("0.2.1", "helm-android-0.2.1-sideload.apk")] },
+    { assets: [asset("0.2.1", "Helm_0.2.1_amd64.AppImage"), asset("0.2.1", "Helm_0.2.1_amd64.AppImage.sha256"), asset("0.2.1", "Helm_0.2.1_aarch64.AppImage"), asset("0.2.1", "Helm_0.2.1_arm64.deb"), asset("0.2.1", "Helm_0.2.1_x64.exe"), asset("0.2.1", "Helm_0.2.1_x64.zip"), asset("0.2.1", "helm-android-0.2.1-sideload.apk")] },
     { assets: [asset("0.2.0", "Helm_0.2.0_aarch64.dmg"), asset("0.2.0", "Helm_0.2.0_amd64.AppImage"), { name: "Helm_0.2.0_amd64.deb", browser_download_url: "https://evil.example/x.deb" }] },
   ];
 
@@ -129,8 +131,10 @@ describe("downloads", () => {
     expect(await find("linux")).toEndWith("/v0.2.1/Helm_0.2.1_amd64.AppImage");
     expect(await find("linux-arm64")).toEndWith("/v0.2.1/Helm_0.2.1_aarch64.AppImage");
     expect(await find("deb-arm64")).toEndWith("/v0.2.1/Helm_0.2.1_arm64.deb");
+    expect(await find("windows")).toEndWith("/v0.2.1/Helm_0.2.1_x64.exe");
+    expect(await find("windows-zip")).toEndWith("/v0.2.1/Helm_0.2.1_x64.zip");
     expect(await find("android")).toEndWith("/helm-android-0.2.1-sideload.apk");
-    expect([await find("deb"), await find("windows"), await find("constructor")]).toEqual([RELEASES_PAGE, RELEASES_PAGE, RELEASES_PAGE]);
+    expect([await find("deb"), await find("constructor")]).toEqual([RELEASES_PAGE, RELEASES_PAGE]);
     expect(asked).toBe(1);
   });
 

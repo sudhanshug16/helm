@@ -12,7 +12,7 @@ const REPO = "sudhanshug16/helm";
 const tag = "v0.1.4";
 const assetNames = [
   CHECKSUM_NAME, "helmd-0.1.4-linux-x64.tar.gz", "helmd-0.1.4-darwin-arm64.tar.gz", "helmd-0.1.4-windows-x64.zip",
-  "Helm_0.1.4_aarch64.dmg", "Helm_0.1.4_amd64.AppImage", "Helm_0.1.4_amd64.deb", "Helm_0.1.4_x64-setup.exe",
+  "Helm_0.1.4_aarch64.dmg", "Helm_0.1.4_amd64.AppImage", "Helm_0.1.4_amd64.deb", "Helm_0.1.4_x64.zip", "Helm_0.1.4_x64.exe",
 ];
 const returnedAssets = assetNames.map((name, i) => ({
   name, id: i + 1, browser_download_url: `https://github.com/${REPO}/releases/download/${tag}/${name}`,
@@ -37,10 +37,10 @@ test("selects the exact versioned assets published by the release workflow", asy
   expect(daemonAsset(release, "linux-arm64")).toBeUndefined();
   expect(desktopAsset(release, platformKey("macos", "aarch64"), "app")?.name).toBe(assetNames[4]!);
   expect(desktopAsset(release, platformKey("linux", "x86_64"), "appimage")?.name).toBe(assetNames[5]!);
-  // Older releases also carry an installer for Windows. There is no Windows app any more.
-  expect(desktopAsset(release, platformKey("windows", "x86_64"), "windows")).toBeUndefined();
-  expect(desktopCommandAssets(release).map((asset) => asset.platform)).not.toContain("win32-x64");
+  expect(desktopAsset(release, platformKey("windows", "x86_64"), "windows")?.name).toBe(assetNames[7]!);
+  expect(desktopCommandAssets(release).map((asset) => asset.platform)).toContain("win32-x64");
   expect(desktopCommandAssets(release).map((asset) => asset.name)).not.toContain(assetNames[6]!);
+  expect(desktopCommandAssets(release).map((asset) => asset.name)).not.toContain(assetNames[8]!);
 });
 
 test("selects Helm_<version>_aarch64.dmg for macOS and never treats a second DMG name as macOS", () => {

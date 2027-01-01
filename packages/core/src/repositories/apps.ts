@@ -645,7 +645,7 @@ export class AppsRepository {
     return canonicalAppDoc({ ...next, id: app.id, revision: doc.revision });
   }
 
-  /** Update an app's origin metadata (e.g., recording an offered newer release while held back). */
+  /** Update an app's origin metadata without creating a history entry or news banner. */
   setOrigin(appId: AppId, origin: AppOrigin | null): AppRecord {
     this.require(appId);
     this.ctx.oplog.commit("apps", appId, "patch", {

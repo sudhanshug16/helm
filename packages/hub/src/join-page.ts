@@ -17,9 +17,10 @@ function getHelm(system: System): string {
     case "mac": return `${button("download/mac", "Download for Mac")}<p class="small">For Macs with an Apple chip and macOS 15 or newer. ${all}</p>`;
     case "linux": return `${button("download/linux", "Download for Linux")}<p class="small"><a href="download/deb">Debian and Ubuntu package</a> (installs GTK4 &amp; system libraries automatically) · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
     case "linux-arm64": return `${button("download/linux-arm64", "Download for Linux (ARM64)")}<p class="small"><a href="download/deb-arm64">Debian and Ubuntu package</a> (installs GTK4 &amp; system libraries automatically) · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
+    case "windows": return `${button("download/windows", "Download for Windows")}<p class="small">Windows 10 (2004+) or Windows 11, per-user installer (no administrator rights needed). <a href="download/windows-zip">Portable ZIP</a> · ${all}</p><p class="small">If Windows SmartScreen warns about an unrecognized app, click <strong>More info</strong> and then <strong>Run anyway</strong>.</p><p class="small">From PowerShell or Command Prompt:</p>${copy("cli")}`;
     case "android": return `${button("download/android", "Download for Android")}<p class="small">Android asks once if this browser may install apps.</p>`;
     case "iphone": return `<p>There is no Helm download for iPhone and iPad yet. Open this link on your computer instead.</p>`;
-    default: return `<p>There is no Helm app for ${system === "windows" ? "Windows" : "this system"} yet, only its command line. ${all}</p>${copy("cli")}`;
+    default: return `<p>There is no Helm app for this system yet, only its command line. ${all}</p>${copy("cli")}`;
   }
 }
 
@@ -77,8 +78,8 @@ export function renderJoinPage(hubName: string, system: System, hubIcon = ""): s
     : icon.startsWith("data:image/")
       ? `<img class="co-pic" alt="" src="${esc(icon)}">`
       : `<span class="co-mark" aria-hidden="true">${esc(icon)}</span>`;
-  // On Windows the download holds one program, `helmd.exe`.
-  const get = getHelm(system).replace('<code id="cli">', `<code id="cli" data-program="${system === "windows" ? "helmd" : "helm"}">`);
+  // Helm's Windows installer adds `helm` (shim to `helmd.exe`) to user PATH.
+  const get = getHelm(system).replace('<code id="cli">', '<code id="cli" data-program="helm">');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>Join ${name} on Helm</title><style>
 :root { color-scheme: light dark; --bg: #f6f7f9; --card: #fff; --line: #e2e6ee; --text: #0e1015; --soft: #4b5160; --main: #15171d; --on-main: #fff; }
 @media (prefers-color-scheme: dark) { :root { --bg: #090a0d; --card: #13161d; --line: #2a303a; --text: #f3f4f6; --soft: #a5acb9; --main: #e5e7eb; --on-main: #0b0c10; } }

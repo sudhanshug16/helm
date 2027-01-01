@@ -99,21 +99,52 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     const status = statusParam ? IssueStatusSchema.safeParse(statusParam) : null;
     if (status && !status.success) return c.json({ error: "invalid status" }, 400);
     const limit = Math.max(1, intParam(c.req.query("limit"), 100, 500));
-    const userId = isAdmin(principal) ? c.req.query("userId") || undefined : principalUser(principal)?.id;
-    const issues = ctx.store.listIssues({ userId, status: status?.data, limit });
-    return c.json({ issues: issues.map((i) => IssueReportSchema.parse(i)) });
+    const user = principalUser(principal);
+    let issues: IssueReport[];
+    if (isAdmin(principal)) {
+      const userId = c.req.query("userId") || undefined;
+      issues = ctx.store.listIssues({ userId, status: status?.data, limit });
+    } else if (user) {
+      const ownedAppIds = new Set(
+        ctx.store.listHubApps().filter((a) => a.ownerId === user.id).map((a) => a.id),
+      );
+      if (ownedAppIds.size === 0) {
+        issues = ctx.store.listIssues({ userId: user.id, status: status?.data, limit });
+      } else {
+        const all = ctx.store.listIssues({ status: status?.data, limit: Math.max(limit, 200) });
+        issues = all
+          .filter((i) => i.userId === user.id || (i.automationId && ownedAppIds.has(i.automationId)))
+          .slice(0, limit);
+      }
+    } else {
+      issues = [];
+    }
+    const nameCache = new Map<string, string | undefined>();
+    const withNames = issues.map((i) => {
+      if (!i.userId) return IssueReportSchema.parse(i);
+      if (!nameCache.has(i.userId)) {
+        nameCache.set(i.userId, ctx.store.getUser(i.userId)?.name);
+      }
+      const userName = nameCache.get(i.userId);
+      return IssueReportSchema.parse({ ...i, ...(userName ? { userName } : {}) });
+    });
+    return c.json({ issues: withNames });
   });
 
   app.patch("/api/issues/:id", auth, async (c) => {
     const body = await parseJsonBody(c, IssuePatchSchema);
     if (!body.ok) return body.response;
     const principal = c.get("principal");
+    const user = principalUser(principal);
     const issue = ctx.store.getIssue(c.req.param("id"));
-    if (!issue || (!isAdmin(principal) && issue.userId !== principalUser(principal)?.id)) {
+    const isAppOwner = Boolean(
+      issue?.automationId && user && ctx.store.getHubApp(issue.automationId)?.ownerId === user.id,
+    );
+    if (!issue || (!isAdmin(principal) && !isAppOwner && issue.userId !== user?.id)) {
       return c.json({ error: "issue not found" }, 404);
     }
     const updated = ctx.store.setIssueStatus(issue.id, body.data.status);
-    if (issue.userId !== principalUser(principal)?.id) {
+    if (issue.userId !== user?.id) {
       ctx.auth.audit(c, "Changed an issue report", { user: issue.userId ? ctx.store.getUser(issue.userId) : null, detail: `${issue.title}: ${body.data.status}` });
     }
     return c.json({ issue: IssueReportSchema.parse(updated) });

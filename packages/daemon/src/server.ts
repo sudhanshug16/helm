@@ -47,6 +47,7 @@ import {
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  sanitizeOutboundAppText,
   toolValueBudget,
   type HelmServerFrame,
   type HelmStreamEvent,
@@ -476,6 +477,45 @@ export class HelmDaemon {
         clock: () => this.core.clock(),
         sites: () => this.webApps.listApps().map((app) => app.id),
         identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
+        reportIssueToHub: async (entry) => {
+          const app = this.core.apps.get(entry.appId);
+          const localDoc = this.core.apps.getDoc(entry.appId) ?? undefined;
+          const appName = sanitizeOutboundAppText(app?.name ?? entry.appId, localDoc);
+          const reporter = this.hubClient.identity?.name;
+          const safeTitle = sanitizeOutboundAppText(entry.title, localDoc);
+          const safeDetail = entry.detail ? sanitizeOutboundAppText(entry.detail, localDoc) : undefined;
+          const detailParts = [
+            `App: ${appName}`,
+            ...(reporter ? [`Reported by: ${reporter}`] : []),
+            ...(safeDetail ? [safeDetail] : []),
+          ];
+          const saved = await this.hubClient.createIssue({
+            kind: "automation_bug",
+            severity: "medium",
+            title: safeTitle,
+            description: detailParts.join("\n"),
+            automationId: app?.origin?.hubAppId ?? entry.appId,
+            attachments: entry.componentId || entry.sourceId
+              ? [{
+                  name: "app-context.json",
+                  contentType: "application/json",
+                  content: JSON.stringify({
+                    appId: entry.appId,
+                    ...(app?.origin?.hubAppId ? { hubAppId: app.origin.hubAppId, release: app.origin.release } : {}),
+                    ...(entry.componentId ? { componentId: entry.componentId } : {}),
+                    ...(entry.sourceId ? { sourceId: entry.sourceId } : {}),
+                  }),
+                }]
+              : [],
+          });
+          if (!this.hubClient.isConfigured()) {
+            return { issueId: saved.id, hubStatus: "no_hub" as const };
+          }
+          return {
+            issueId: saved.id,
+            hubStatus: saved.syncedToHub ? ("sent" as const) : ("waiting" as const),
+          };
+        },
       },
     });
     this.appLook = new AppLookService({
@@ -862,10 +902,10 @@ export class HelmDaemon {
       ...(this.opts.which ? { which: this.opts.which } : {}),
       dataDir: this.config.dataDir,
       purgeAppCache: () => this.apps.runtime.purgeCache(),
-      captureScreenshots: async (_appId, doc) => {
+      captureScreenshots: async (appId, shareDoc) => {
         try {
           const preview = await Promise.race([
-            self.appLook.sharePreview({ doc, theme: "light" }),
+            self.appLook.sharePreview({ appId, doc: shareDoc, theme: "light" }),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
           ]);
           return preview?.dataUri ? [preview.dataUri] : [];

@@ -130,6 +130,13 @@ priv const SYSTEM: [str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 /// need the person's too. What was there stays first.
 pub fn search_path(base: str, home: str) -> str {
     let dirs: Vec<str> = []
+    if std.os.target() is .Windows {
+        for d in base.split(";") { add_ci(mut dirs, d) }
+        if !home.is_empty() {
+            for d in [".local\\bin", ".bun\\bin", ".cargo\\bin"] { add_ci(mut dirs, "$home\\$d") }
+        }
+        return std.text.join(dirs, ";")
+    }
     for d in base.split(":") { add(mut dirs, d) }
     for d in PREFIXES { add(mut dirs, d) }
     if !home.is_empty() { for d in AT_HOME { add(mut dirs, "$home/$d") } }
@@ -137,19 +144,32 @@ pub fn search_path(base: str, home: str) -> str {
     std.text.join(dirs, ":")
 }
 priv fn add(mut dirs: Vec<str>, d: str) { if !d.is_empty() && !dirs.contains(d) { dirs.push(d.clone()) } }
+priv fn add_ci(mut dirs: Vec<str>, d: str) {
+    if d.is_empty() { return }
+    if !dirs.any({ x => std.text.eq_ignore_ascii_case(x, d) }) { dirs.push(d.clone()) }
+}
+
+priv fn env_matches(entry: str, name: str) -> bool {
+    if entry.len() <= name.len() || entry.byte(name.len()) != '=' { return false }
+    if std.os.target() is .Windows {
+        std.text.eq_ignore_ascii_case(entry[0..name.len()], name)
+    } else {
+        entry[0..name.len()] == name
+    }
+}
 
 /// `env` with `more` in it, each name once.
 pub fn with_env(env: [str], more: [(str, str)]) -> Vec<str> {
     let out: Vec<str> = []
     for e in env {
-        if !more.any({ m => e.starts_with("${m.0}=") }) { out.push(e.clone()) }
+        if !more.any({ m => env_matches(e, m.0) }) { out.push(e.clone()) }
     }
     for m in more { out.push("${m.0}=${m.1}") }
     out
 }
 
 pub fn env_value(env: [str], name: str) -> str {
-    for e in env { if e.starts_with("$name=") { return e[name.len() + 1..e.len()].clone() } }
+    for e in env { if env_matches(e, name) { return e[name.len() + 1..e.len()].clone() } }
     ""
 }
 
@@ -162,7 +182,10 @@ pub fn helmd_env(c: helm.Config, has_pages: bool) -> Vec<str> needs { std.sys.Fs
     // Helm's interface as plain files, for helmd to serve at /app/.
     if has_pages { more.push(("HELM_WEB_DIR", "${c.resources}/web")) }
     // A test build's helmd stays on this computer and finds nothing of the person's.
-    if c.bundle != helm.RELEASED { for m in [("HELM_TAILSCALE", "0"), ("HOME", "${c.data}/home")] { more.push(m.clone()) } }
+    if c.bundle != helm.RELEASED {
+        for m in [("HELM_TAILSCALE", "0"), ("HOME", "${c.data}/home")] { more.push(m.clone()) }
+        if std.os.target() is .Windows { more.push(("USERPROFILE", "${c.data}/home")) }
+    }
     for m in helm.report.helmd_env(c) { more.push(m.clone()) }
     with_env(c.env, more)
 }
@@ -315,7 +338,8 @@ priv fn Runner.tail(r: Runner, from: u64) -> str needs { std.sys.Fs } {
 
 /// helmd writes straight to a file, so it never waits for the app. Over 5 MB that file starts anew.
 priv fn Runner.start(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, helm.Mac } {
-    let binary = "${r.config.resources}/bin/helmd"
+    let exe = if std.os.target() is .Windows { "helmd.exe" } else { "helmd" }
+    let binary = "${r.config.resources}/bin/$exe"
     if !(std.sys.Fs.exists(binary) ?? false) { return false }
     let log = r.log_path()
     let size = 0u64

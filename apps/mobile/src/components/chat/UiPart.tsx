@@ -74,6 +74,8 @@ export interface MobileUiPartProps {
     confirmed: boolean;
   }) => Promise<MobileUiActionOutcome>;
   onKeepAsApp?: (ui: ChatUi) => Promise<DaemonSystemOutput<"apps.keep">>;
+  onOpenApp?: (appId: string) => void;
+  hideKeepAsApp?: boolean;
   /** Optional WebView component injection (e.g. `react-native-webview` or test stub). */
   WebViewComponent?: ComponentType<SandboxWebViewProps>;
   /** Override boot readiness timeout in ms (defaults to 5000). */
@@ -600,6 +602,8 @@ export function UiPart({
   onDraftMessage,
   onRunAction,
   onKeepAsApp,
+  onOpenApp,
+  hideKeepAsApp,
   WebViewComponent,
   bootTimeoutMs = 5_000,
 }: MobileUiPartProps) {
@@ -697,6 +701,7 @@ export function UiPart({
 
   const keepAsApp = useCallback(async () => {
     setBusy(true);
+    setStatus(undefined);
     try {
       const res = onKeepAsApp
         ? await onKeepAsApp(ui)
@@ -921,11 +926,21 @@ export function UiPart({
         </View>
         <View style={[s.actions, { flexShrink: 0 }]}>
           <Button size="sm" tone="normal" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
-          {keptAppId ? (
-            <Button size="sm" tone="accent" label="Open app" onPress={() => router.push(`/app/${keptAppId}` as Href)} />
-          ) : (
-            <Button size="sm" tone="normal" label="Keep as app" disabled={busy} onPress={() => void keepAsApp()} />
-          )}
+          {!hideKeepAsApp ? (
+            keptAppId ? (
+              <Button
+                size="sm"
+                tone="accent"
+                label="Open app"
+                onPress={() => {
+                  if (onOpenApp) onOpenApp(keptAppId);
+                  else router.push(`/app/${keptAppId}` as Href);
+                }}
+              />
+            ) : (
+              <Button size="sm" tone="normal" label={busy ? "Keeping…" : "Keep as app"} disabled={busy} onPress={() => void keepAsApp()} />
+            )
+          ) : null}
         </View>
       </View>
 

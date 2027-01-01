@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, BookmarkPlus, Check, Maximize2, RefreshCw, RotateCcw, ShieldAlert, FileText } from "lucide-react";
+import { AlertTriangle, BookmarkPlus, ExternalLink, FileText, Maximize2, RefreshCw, RotateCcw, ShieldAlert } from "lucide-react";
 import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MIN_HEIGHT,
@@ -689,16 +689,30 @@ export function UiPart({
             <FileText size={12} />
             <span className="hidden @min-[420px]:inline">{showText ? "View" : "Text"}</span>
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost h-7 px-2 text-xs"
-            disabled={keepBusy}
-            onClick={() => void handleKeepAsApp()}
-            data-ui-keep-as-app
-          >
-            {keepStatus ? <Check size={12} /> : <BookmarkPlus size={12} />}
-            <span>{keepBusy ? "Keeping…" : "Keep as app"}</span>
-          </button>
+          {keepStatus?.appId ? (
+            <button
+              type="button"
+              className="btn btn-primary h-7 px-2.5 text-xs"
+              onClick={() => {
+                useHelmStore.getState().openStudioApp(keepStatus.appId!);
+              }}
+              data-ui-open-app
+            >
+              <ExternalLink size={12} />
+              <span>Open app</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-ghost h-7 px-2 text-xs"
+              disabled={keepBusy}
+              onClick={() => void handleKeepAsApp()}
+              data-ui-keep-as-app
+            >
+              <BookmarkPlus size={12} />
+              <span>{keepBusy ? "Keeping…" : "Keep as app"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-ghost h-7 px-2 text-xs"
@@ -718,20 +732,9 @@ export function UiPart({
         </div>
       )}
 
-      {keepStatus && (
-        <div className="flex items-center justify-between gap-2 border-b border-line bg-info-soft px-3.5 py-2 text-xs text-fg-2" role="status" data-ui-keep-status>
+      {keepStatus && !keepStatus.appId && (
+        <div className="flex items-center justify-between gap-2 border-b border-line bg-bad-soft px-3.5 py-2 text-xs text-bad" role="alert" data-ui-keep-status>
           <span>{keepStatus.text}</span>
-          {keepStatus.appId && (
-            <button
-              type="button"
-              className="btn h-6 px-2 text-2xs"
-              onClick={() => {
-                useHelmStore.getState().openStudioApp(keepStatus.appId!);
-              }}
-            >
-              Open app
-            </button>
-          )}
         </div>
       )}
 
@@ -749,14 +752,27 @@ export function UiPart({
         <Modal title={ui.title} width={1100} onClose={() => setExpanded(false)}>
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                className="btn h-7 px-2.5 text-xs"
-                disabled={keepBusy}
-                onClick={() => void handleKeepAsApp()}
-              >
-                <BookmarkPlus size={12} /> Keep as app
-              </button>
+              {keepStatus?.appId ? (
+                <button
+                  type="button"
+                  className="btn btn-primary h-7 px-2.5 text-xs"
+                  onClick={() => {
+                    setExpanded(false);
+                    useHelmStore.getState().openStudioApp(keepStatus.appId!);
+                  }}
+                >
+                  <ExternalLink size={12} /> Open app
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn h-7 px-2.5 text-xs"
+                  disabled={keepBusy}
+                  onClick={() => void handleKeepAsApp()}
+                >
+                  <BookmarkPlus size={12} /> {keepBusy ? "Keeping…" : "Keep as app"}
+                </button>
+              )}
             </div>
             {blockedDomains.length > 0 && (
               <AlertBlock

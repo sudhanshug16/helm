@@ -804,10 +804,11 @@ export const DaemonSystemMethods = {
       status: z.array(IssueStatusSchema).optional(),
       kind: IssueKindSchema.optional(),
       automationId: z.string().optional(),
+      includeHub: z.boolean().optional(),
       limit: z.number().int().min(1).max(500).default(100),
     }).default({ limit: 100 }),
     z.object({ items: z.array(IssueReportSchema) }),
-    "List issue reports filed from this pod, newest first.",
+    "List issue reports filed from this pod (and optionally open reports from Helm Hub), newest first.",
   ),
   "issues.create": method(
     IssueReportInputSchema,
@@ -1002,7 +1003,7 @@ export const DaemonSystemMethods = {
   ),
   "apps.flagIssue": method(
     z.object({ appId: AppIdSchema, title: z.string().trim().min(1).max(200), detail: z.string().max(4000).optional(), sourceId: z.string().optional(), componentId: ComponentIdSchema.optional() }),
-    z.object({ issueId: z.string(), queuedForHub: z.boolean() }),
+    z.object({ issueId: z.string(), queuedForHub: z.boolean(), hubStatus: z.enum(["sent", "waiting", "no_hub"]).optional() }),
     "Report a broken source or page problem ('Tell the owner' / issue report).",
   ),
   "apps.catalogue": method(
@@ -1026,7 +1027,14 @@ export const DaemonSystemMethods = {
     "Render a synthetic-data preview picture of an app before sharing it with the company (never includes live user records).",
   ),
   "apps.share": method(
-    z.object({ appId: AppIdSchema, name: z.string().trim().min(1).max(120).optional(), about: z.string().max(500).optional(), audience: z.enum(["everybody", "opt_in"]), words: z.string().max(500).optional() }),
+    z.object({
+      appId: AppIdSchema,
+      name: z.string().trim().min(1).max(120).optional(),
+      about: z.string().max(500).optional(),
+      audience: z.enum(["everybody", "opt_in"]),
+      words: z.string().max(500).optional(),
+      frozenParts: z.enum(["omit", "include"]).optional(),
+    }),
     z.object({ hubAppId: HubAppIdSchema, release: z.number().int().nonnegative(), state: z.enum(["waiting", "live"]), message: z.string() }),
     "Share an app (or a new version of it) with the company on Helm Hub.",
   ),

@@ -230,6 +230,8 @@ export interface AppPageContext {
   offline: boolean;
   loading: boolean;
   isCompanyApp: boolean;
+  /** True when the surrounding AppShell header already shows the page-level snapshot stamp + "Make it live". */
+  shellShowsSnapshotBanner?: boolean;
   origin?: AppOrigin | null;
   params: AppPageParams;
   filters: Record<string, Record<string, unknown>>;
@@ -295,7 +297,7 @@ export interface AppPageContext {
   onOpenConnections?(slot?: string): void;
   onBindSlot?(slot: string, connectionId: string): Promise<void>;
   onAskHelmToFix?(ctx: { componentId?: ComponentId; queryId?: string; message: string; schemaDiff?: string }): void;
-  onFlagIssue(input: { title: string; detail?: string; sourceId?: string; componentId?: ComponentId }): Promise<boolean>;
+  onFlagIssue(input: { title: string; detail?: string; sourceId?: string; componentId?: ComponentId }): Promise<boolean | "sent" | "waiting" | "no_hub">;
   onOpenApp?(target: CrossAppTarget): void;
   onOpenSite?(siteId: string): boolean | void;
 

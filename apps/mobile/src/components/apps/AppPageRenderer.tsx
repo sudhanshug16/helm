@@ -22,7 +22,7 @@ import { MediaPart } from "./MediaPart";
 import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
 import { TablePart } from "./TablePart";
 import {
-  badgeToneFor, connectionForSlot, displayValue, formatNumber, humanizeValue, present, sourceRows,
+  badgeToneFor, connectionForSlot, displayValue, formatNumber, formatSnapshotStamp, humanizeValue, present, sourceRows,
   toNumber, toneColor, toneOf, type InputValues, type MobileAppHost,
 } from "./types";
 
@@ -207,6 +207,19 @@ function StatStrip({
     const n = toNumber(raw);
     const ink = toneColor(c, widget.tone);
     const showDot = Boolean(widget.tone && widget.tone !== "neutral");
+    const showPartSnapshot = Boolean(widget.snapshotAt && !widget.query && !host.shellShowsSnapshotBanner);
+    const snapshotLabel = showPartSnapshot ? formatSnapshotStamp(widget.snapshotAt) : undefined;
+    const formattedVal = waitingForConn
+      ? "—"
+      : n !== undefined
+        ? widget.decimals !== undefined
+          ? `${widget.prefix ?? ""}${n.toLocaleString(undefined, { minimumFractionDigits: widget.decimals, maximumFractionDigits: widget.decimals })}`
+          : `${widget.prefix ?? ""}${formatNumber(n)}`
+        : raw !== undefined && raw !== null && raw !== ""
+          ? `${widget.prefix ?? ""}${displayValue(raw)}`
+          : widget.text
+            ? widget.text
+            : "—";
     const ownWidth = Math.max(
       110,
       Math.ceil((widget.label.trim().length * 7.2 + (showDot ? 14 : 0) + 26) * Math.min(scale, 1.35)),
@@ -240,9 +253,12 @@ function StatStrip({
           minimumFontScale={0.75}
           style={{ fontSize: 22, fontWeight: "800", letterSpacing: -0.6, color: waitingForConn ? c.muted : ink, lineHeight: 26, fontVariant: ["tabular-nums"] }}
         >
-          {waitingForConn ? "—" : n === undefined ? displayValue(raw) : formatNumber(n)}
+          {formattedVal}
           {!waitingForConn && widget.unit ? <Text style={{ fontSize: 12, color: c.muted, fontWeight: "600" }}> {widget.unit}</Text> : null}
         </Text>
+        {snapshotLabel ? (
+          <Text numberOfLines={1} style={[s.muted, { fontSize: 11, marginTop: 2 }]}>{snapshotLabel}</Text>
+        ) : null}
       </View>
     );
   };
@@ -860,6 +876,8 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       if (notice) return notice;
       const raw = bound !== undefined ? bound : widget.value;
       const n = toNumber(raw);
+      const showPartSnapshot = Boolean(widget.snapshotAt && !widget.query && !host.shellShowsSnapshotBanner);
+      const snapshotLabel = showPartSnapshot ? formatSnapshotStamp(widget.snapshotAt) : undefined;
       if (widget.kind === "stat") {
         return <StatStrip host={host} items={[{ cid, widget }]} />;
       }
@@ -874,6 +892,7 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
           <View accessibilityRole="progressbar" style={{ height: 8, borderRadius: 4, backgroundColor: c.panelAlt, overflow: "hidden" }}>
             <View style={{ width: `${percent}%`, height: "100%", borderRadius: 4, backgroundColor: toneColor(c, widget.tone ?? "accent") }} />
           </View>
+          {snapshotLabel ? <Text style={[s.muted, { fontSize: 11 }]}>{snapshotLabel}</Text> : null}
         </View>
       );
     }

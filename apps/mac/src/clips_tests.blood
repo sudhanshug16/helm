@@ -66,8 +66,9 @@ priv fn recording(dir: str) -> helm.App needs { helm.Quick, Recorder } {
     let _: Option<()> = try std.sys.write_text("${folder(app.config, app.clips.plan.id)}/raw.mp4", "video")
     app
 }
-priv fn temp() -> str needs { helm.Quick } {
-    let dir = "/tmp/helm-clips-${std.sys.Clock.wall().ns}"
+priv fn temp() -> str needs { helm.Quick, std.sys.Env } {
+    let base = if std.os.target() is .Windows { std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? "C:/Windows/Temp" } else { std.sys.Env.var("TMPDIR") ?? "/tmp" }
+    let dir = "$base/helm-clips-${std.sys.Clock.wall().ns}"
     helm.Mac.private_file("$dir/app/x")
     dir
 }

@@ -17,6 +17,7 @@ import {
   createBlankApp,
   describeLockedNotice,
   newStudioId,
+  semanticHashAppDoc,
   staticCheckApp,
   words,
 } from "@helm/protocol";
@@ -187,6 +188,17 @@ export class AppStoreService {
       };
     }
     const diff = changes(currentDoc, guarded.doc);
+    if (!guarded.notice && semanticHashAppDoc(currentDoc) === semanticHashAppDoc(guarded.doc) && diff.length === 0) {
+      const head = app.headVersionId ? this.core.apps.getVersion(app.headVersionId) : undefined;
+      if (head) {
+        return {
+          ok: true,
+          summary: toAppSummary(app, currentDoc),
+          doc: currentDoc,
+          version: toVersionSummary(head.version),
+        };
+      }
+    }
     const summaryWords = input.words?.trim() || words(diff) || "Updated app";
     const committed = this.core.apps.commitVersion({
       appId: input.appId,
@@ -239,6 +251,17 @@ export class AppStoreService {
       };
     }
     const diff = changes(currentDoc, guarded.doc);
+    if (!guarded.notice && semanticHashAppDoc(currentDoc) === semanticHashAppDoc(guarded.doc) && diff.length === 0) {
+      const head = app.headVersionId ? this.core.apps.getVersion(app.headVersionId) : undefined;
+      if (head) {
+        return {
+          ok: true,
+          summary: toAppSummary(app, currentDoc),
+          doc: currentDoc,
+          version: toVersionSummary(head.version),
+        };
+      }
+    }
     const summaryWords = input.words?.trim() || words(diff) || "Updated app";
     const committed = this.core.apps.commitVersion({
       appId: input.appId,

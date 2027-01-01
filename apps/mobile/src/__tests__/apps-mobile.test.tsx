@@ -26,6 +26,9 @@ const { default: AppInUseScreen } = await import("../../app/app/[id]");
 const { default: CompanySettingsScreen } = await import("../../app/company");
 const { default: DeviceScreen } = await import("../../app/(tabs)/device");
 const { UiPart } = await import("../components/chat/UiPart");
+const { ShareAppSheet } = await import("../components/apps/ShareAppSheet");
+const { AppPageRenderer } = await import("../components/apps/AppPageRenderer");
+import type { MobileAppHost } from "../components/apps/types";
 const { primaryRowLabel, humanizeValue, displayValue, searchPlaceholder, searchA11yLabel, isRealUpdateWords } = await import("../components/apps/types");
 const { saveAppDocCache, saveAppPageCache, saveAppsListCache, saveCompanyStatusCache } = await import("../components/apps/offline-cache");
 const { pod } = await import("../lib/helm");
@@ -896,6 +899,86 @@ test("Company settings screen renders first steps, items, what's new, approvals,
   expect(decided[0]).toMatchObject({ id: "apr_1", approve: true });
 });
 
+test("Mobile mixed kept app shows per-part 'From …' stamp on frozen stats and omits duplicates when whole app is snapshot", async () => {
+  const snapIso = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+  const mixedDoc: AppDoc = {
+    schemaVersion: 1,
+    id: APP_ID,
+    name: "Rush Dispatch Desk",
+    revision: 1,
+    homePageId: "pg_home01",
+    connections: { laundry: { name: "FreshFold", template: "freshfold", why: "Orders" } },
+    pages: {
+      pg_home01: {
+        name: "Home",
+        components: ["cmp_live01", "cmp_froz01"],
+      },
+    },
+    queries: {
+      qry_cnt01: { kind: "aggregate", pageId: "pg_home01", connection: "laundry", resource: "orders", metrics: ["count"] },
+    },
+    components: {
+      cmp_live01: { type: "widget", kind: "stat", label: "Rush orders", query: "qry_cnt01", valueField: "count", value: 4 },
+      cmp_froz01: { type: "widget", kind: "stat", label: "Late rush orders", value: 5, snapshotAt: snapIso },
+    },
+  };
+
+  const baseHost: MobileAppHost = {
+    appId: APP_ID,
+    doc: mixedDoc,
+    isCompanyApp: false,
+    loading: false,
+    offline: false,
+    pageData: {
+      appId: APP_ID,
+      pageId: "pg_home01",
+      docHash: "h1",
+      fetchedAt: NOW,
+      offline: false,
+      connections: [],
+      warnings: [],
+      sources: {
+        qry_cnt01: { queryId: "qry_cnt01", status: "ok", rows: [{ count: 4 }] },
+      },
+    },
+    entry: { pageId: "pg_home01", params: {}, state: {} },
+    params: {},
+    inputs: () => undefined,
+    setInputs: () => undefined,
+    setPage: () => undefined,
+    setSort: () => undefined,
+    resolve: () => ({ kind: "disabled", reason: "none" }),
+    follow: () => undefined,
+    selected: () => [],
+    toggleSelected: () => undefined,
+    clearSelected: () => undefined,
+    runAction: () => undefined,
+    refresh: () => undefined,
+    reset: () => undefined,
+    retrySource: () => undefined,
+    fixWithHelm: () => undefined,
+    tellOwner: () => undefined,
+    bindSlot: async () => undefined,
+    loadRecordHistory: async () => [],
+    loadRecordComments: async () => [],
+    lookupRecords: async () => [],
+  };
+
+  // Mixed app (shellShowsSnapshotBanner = false): frozen stat shows its own "From 2 January, 03:10"
+  screen = await openScreen(createElement(AppPageRenderer, { host: { ...baseHost, shellShowsSnapshotBanner: false } }));
+  await until(() => screen!.text().includes("Rush orders"));
+  expect(screen.text()).toContain("Late rush orders");
+  expect(screen.text()).toContain("From 2 January, 03:10");
+  await screen.close();
+
+  // Whole-app snapshot (shellShowsSnapshotBanner = true): part does NOT duplicate "From 2 January, 03:10"
+  screen = await openScreen(createElement(AppPageRenderer, { host: { ...baseHost, shellShowsSnapshotBanner: true } }));
+  await until(() => screen!.text().includes("Rush orders"));
+  expect(screen.text()).not.toContain("From 2 January, 03:10");
+  await screen.close();
+  screen = undefined;
+});
+
 test("Finding 19: phone Orders page never stutters search placeholder, renders one search box, hides false saved bar on fresh cache, and shows compact stat strip", async () => {
   expect(searchPlaceholder("Search orders")).toBe("Search orders…");
   expect(searchPlaceholder("Orders")).toBe("Search orders…");
@@ -1096,4 +1179,73 @@ test("Chat UiPart turns Keep as app into Open app after keeping", async () => {
   screen.labelled("Keep as app")[0]!.press!();
   await until(() => screen!.labelled("Open app").length === 1);
   expect(screen.labelled("Keep as app").length).toBe(0);
+});
+
+test("ShareAppSheet warns about frozen parts with exact wording and 3 choices (Leave them out, Make them live first, Share them as they are)", async () => {
+  const snapAt = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+  const baseDoc = makeLaundryDoc();
+  const frozenDoc: AppDoc = {
+    ...baseDoc,
+    components: {
+      ...baseDoc.components,
+      cmp_froz1: { type: "widget", kind: "stat", label: "Total value", text: "$1,240", snapshotAt: snapAt },
+      cmp_froz2: { type: "widget", kind: "stat", label: "Late rush orders", value: 5, snapshotAt: snapAt },
+    },
+  };
+  const sharedInputs: { frozenParts?: string }[] = [];
+  let makeLiveCount = 0;
+
+  screen = await openScreen(
+    createElement(ShareAppSheet, {
+      visible: true,
+      doc: frozenDoc,
+      origin: null,
+      offline: false,
+      onShare: async (input) => {
+        sharedInputs.push({ frozenParts: input.frozenParts });
+        return { state: "live" as const, release: 1, message: "Shared" };
+      },
+      onMakeLiveFirst: () => {
+        makeLiveCount++;
+      },
+      onClose: () => {},
+    }),
+  );
+
+  await until(() => screen!.text().includes("Leave them out"));
+  const text = screen.text();
+  expect(text).toContain(
+    "These parts hold numbers and rows saved on 2 January and everybody will see them: Total value, Late rush orders.",
+  );
+  expect(screen.labelled("Leave them out").length).toBe(1);
+  expect(screen.labelled("Make them live first").length).toBe(1);
+  expect(screen.labelled("Share them as they are").length).toBe(1);
+
+  screen.labelled("Make them live first")[0]!.press!();
+  expect(makeLiveCount).toBe(1);
+
+  screen.labelled("Leave them out")[0]!.press!();
+  await until(() => sharedInputs.length === 1);
+  expect(sharedInputs[0]?.frozenParts).toBe("omit");
+
+  screen.labelled("Share them as they are")[0]!.press!();
+  await until(() => sharedInputs.length === 2);
+  expect(sharedInputs[1]?.frozenParts).toBe("include");
+
+  await screen.close();
+
+  // Clean live app without frozen parts must NOT show the frozen warning!
+  screen = await openScreen(
+    createElement(ShareAppSheet, {
+      visible: true,
+      doc: baseDoc,
+      origin: null,
+      offline: false,
+      onShare: async () => ({ state: "live" as const, release: 1, message: "Shared" }),
+      onClose: () => {},
+    }),
+  );
+  await until(() => screen!.text().includes("Share with the company"));
+  expect(screen.text()).not.toContain("everybody will see them");
+  expect(screen.labelled("Leave them out").length).toBe(0);
 });
