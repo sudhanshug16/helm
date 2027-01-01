@@ -983,7 +983,7 @@ static void mark(NSDictionary *what) {
     [overlay->panel makeKeyAndOrderFront:nil];
     [overlay->panel makeFirstResponder:overlay];
     // Only now: without any of Helm's panels the keyboard would go back in between.
-    [composer->panel orderOut:nil];
+    if (composer) [composer->panel orderOut:nil];
 }
 
 static void unmark(void) {

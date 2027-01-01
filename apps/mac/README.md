@@ -29,7 +29,8 @@ main thread     AppKit, in Objective-C (native/)
 core            Blood. Owns all state. Hears one message after the other and never waits
 engine          Blood. The only one that starts, watches and stops helmd (src/engine.blood)
 link            Blood. The WebSocket to helmd (src/link.blood)
-3 slow threads  Blood. Requests, big files, programs that have to end
+3 quick threads Blood. Requests and programs that are over in seconds: Quit's question, settings, the word before the Mac sleeps
+4 long threads  Blood. What may take minutes: sound that becomes words, a download
 ```
 
 Everything the core hears comes through one queue, in one order: a press in the menu, a key, helmd's news, the result of slow
@@ -43,7 +44,9 @@ and WebSocket to this computer, JSON, timers. Objective-C has:
 - **The main thread and everything of AppKit's.** AppKit wants the main thread and never gives it back.
 - **The core's queue** (`HelmPost`, `helm_next`). Objective-C can call an exported Blood function directly, from any thread, but
   such a function can't hold state: Blood has no globals. A queue the core reads needs none, and keeps everything in one order.
-- **One Helm at a time, and making private files.** `std.sys.Fs` takes no file mode; only raw libc does, and that is C anyway.
+- **One Helm at a time, making private files, and who has a port.** `std.sys.Fs` takes no file mode, and there is no file lock; the
+  owner of a port comes from `libproc`.
+- **Ending by a signal** (`kill`, helmd's updater): handed to the core as a logout is.
 
 What Blood wants to be written in a certain way:
 
@@ -72,7 +75,8 @@ what every module needs, in a commit of its own.
 | --- | --- |
 | `app.tell(to, kind, data)` | Tells a module something. It hears it right after this message |
 | `app.after(ms, to, kind, data)`, `app.cancel(to, kind)` | The same later, and not after all |
-| `app.work(to, kind, data)` | Starts slow work |
+| `app.work(to, kind, data)` | Starts work that is over in seconds |
+| `app.work_long(to, kind, data)` | Starts work that may take longer. It never holds up the other kind |
 | `app.menu_changed()` | Your lines are read again |
 | `app.hold(who)`, `app.release(who)` | The app doesn't end while something has to be saved. Hold when you hear `ending`; 25 seconds at most |
 | `helm.link.answer(mut app, id, json)`, `.refuse(mut app, id, why)` | Answers a call for which `call` gave `.Later` |
@@ -134,10 +138,11 @@ macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, 
 
 | Behaviour | State | Not tried, or what is owed |
 | --- | --- | --- |
-| Start, watch, restart and stop the bundled helmd; use one that runs; say why it can't | done | |
+| Start, watch, restart and stop the bundled helmd; use one that runs; say why it can't | done | Another person's program on the port |
 | The link to helmd, and calls from Helm's pages with key, list and limit | done | |
-| One Helm at a time; opening it again | done | |
+| One Helm at a time; opening it again, also as a second copy | done | |
 | Ask before Quit while chats work; save first; logout | done | A real logout |
+| End properly when it is killed by a signal, and the next one waits for that | done | By helmd's updater itself |
 | Open Ardia, a chat, a page | done | not tried with a real Ardia, only with a pretended one |
 | Menu bar item: status line, order of lines, title, tooltip | done | Looked at through `menu.json`, not by opening it |
 | Open at Login | not tried | Only a released build does it |
@@ -169,11 +174,14 @@ macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, 
 | Notifications: showing one, leading to its place | not tried | A test build writes it to a file |
 | Notifications for replies, waiting chats and failed runs | **missing** | `feed` decides when |
 | Updates from the menu: find, download, check, swap, restart, put back | done | not tried: GitHub itself, `gh`, a Developer ID, `/Applications`, coming from the Electron app |
-| "Update entire network" and automatic updates | **missing** | `feed` has to pass on helmd's command |
-| An update waits for a recording | not tried | Waits for `clips` |
+| Automatic updates, "Update entire network", "Update" beside this computer | not tried | helmd does these by itself, past this app: see `updates` |
+| The same, but done by this app when helmd tells it to | **missing** | `feed` has to pass on helmd's command |
+| An update from the menu waits for a recording | not tried | Waits for `clips`. One that helmd puts in only waits until what was recorded is saved |
 | Crash reports with their switch, diagnostics, a cleaned log | done | A real crash of the app; `logs.open`. Hangs and caught errors are no longer reported |
 | Release: build, sign, notarize as an extra file | not tried | The job has never run on GitHub |
 | Remembered microphones, Ask Helm's key, the recorder's last choices | **not carried over** | They are in the hidden page's storage |
+| What the Electron app saved: setup, Open at Login, crash reports off | done | The same folder is used. not tried: with a real one. Clips not sent are in it, too, for `clips` |
+| macOS 13 and 14 | **not supported** | This app needs macOS 15, Electron's 0.2.17 runs on 13: see `updates` |
 | Linux | stays Electron | This app is for Macs with Apple silicon, as the released one is |
 
 ### engine: helmd (`sidecar.ts`, `engine.ts`): done
@@ -181,7 +189,10 @@ macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, 
 - Starts the bundled `helmd` with `HELM_PORT`, `HELM_HOST=auto`, `HELM_WEB_DIR` and a PATH with the person's own tool folders.
 - One that answers already is used, never doubled, and never stopped when the app ends.
 - A port taken by another program, or by something that doesn't answer: nothing is started, the menu says so, and the port is
-  taken as soon as it is free. Who has it comes from `lsof`, and `ps` for cut names.
+  taken as soon as it is free. macOS says who has it, for programs of the same person.
+- A program that only says what helmd says is another program, too. helmd's owner token goes out only while every program on the
+  port is called `helmd` or was started by this app (`helm.helmd.token`). It goes by the name: another program of the same person
+  that is called `helmd` too would get it. A helmd run from a checkout as `bun …` isn't used.
 - Ended by itself: started again after 2, 4, 8 … 60 seconds. More than 3 starts within a minute count as "keeps stopping".
 - Up, but without `/app/` (a helmd from elsewhere or of another version) or not letting the app in within 20 seconds: "Another
   Helm is running".
@@ -196,7 +207,8 @@ macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, 
 - Dials `/ws/desktop` with helmd's owner token, again after 1, 2, 4 … 15 seconds, and at once when helmd has come up. Tells
   whether the plugin is there.
 - Refuses a call without the right key, one that isn't on the list, and more than 40 in 10 seconds. Logs names only.
-- `show_chat`, `show_page`, `show_tab`, with 1.5 seconds to answer.
+- `show_chat`, `show_page`, `show_tab`, with 1.5 seconds to answer. helmd ends the link over a place that isn't in the right form,
+  so such a one is never sent, but opened by its address.
 - `clips.export`, `recorder.open`, `search.open` and `search.more` answer "This version of the Helm app can't do that yet." until their
   module is there.
 
@@ -208,7 +220,7 @@ macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, 
 ### quit (`quit-check.ts`, `main.ts`): done
 
 - Asks before Quit when the app's own helmd works in chats of this computer; handed-on work counts for the chat it came from.
-  Not asked at a logout or an update. It looks for 3 seconds at most. Everyone who holds the app is waited for, then helmd is stopped.
+  Not asked at a logout, an update or a signal. It looks for 4 seconds at most, whatever else is going on. Everyone who holds the app is waited for, then helmd is stopped.
 - Restart, for a key that works only after one (`tell quit restart`): opens the app again with `--helm-quiet`.
 
 ### tray (`ardia-tray.ts`): done, with the lines of the modules that exist; Open at Login not tried
@@ -337,14 +349,21 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - Downloads the disk image from Helm's GitHub releases only, through `NSURLSession`, and goes on where a broken connection
   stopped. Checks `SHA256SUMS.txt`, then the signature, swaps the app while holding the lock, puts the old one back if that fails,
   and starts again quietly. Falls back to `gh` for a private repository.
-- As before, any whole signature will do, also an ad hoc one. An app without any is refused now: it couldn't run anyway.
+- Puts in only an app with this one's id, signed by the developer who signed this one, and of the version that was asked for.
+  Electron's app took any whole signature. A `--release` build without a developer's signature can't update itself.
 - Waits for a recording. Quit during the swap waits for it, and then Helm starts again. Only for `/Applications/Helm.app`.
 - **For `feed`:** end the address of `/ws/events` with `helm.updates.registration(config, pod)`, and tell `updates` the event
   `system.update.client_command` as `command` (its `command` as JSON) and `system.update.status` as `status` (its `status`).
-  Without that, "Update entire network" and automatic updates don't reach this app.
+- **helmd updates this app, too, without asking it.** It counts `/Applications/Helm.app` as part of this computer: with automatic
+  updates on, after "Update entire network", or after "Update" beside this computer it swaps the app itself
+  (`installMacApp` in packages/daemon/src/updates/installer.ts), ends it with SIGTERM and opens the new one. So nothing of the above
+  counts: no line in the menu, no waiting for a recording to end, and it isn't a quiet start, so Ardia comes to the front. What is being
+  recorded is saved (25 seconds at most), and the new one waits for that. **helmd doesn't look at who signed what it puts in.**
 - Left out: progress in percent, which only the hidden page got; locks from before they had owners.
 - A test build updates itself only from `HELM_UPDATE_FROM`, a pretended GitHub on this computer (`try.ts update`).
 - Whoever updates from the Electron app gets this one through the Electron app's updater: the bundle's name, id and place must stay.
+- **Neither that updater nor helmd's looks at the macOS version.** On macOS 13 or 14 the app would be swapped for one that can't be opened,
+  and that Mac would have no Helm. It has to be settled before the switch.
 
 ### report (`sentry.ts`, `telemetry.ts`, `diagnostics.ts`, `process-memory.ts`): done
 
@@ -379,6 +398,9 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 
 The hidden page, its origin rewriting and crash restarts; `helm-mac-panel.mm` (a real `NSPanel` doesn't activate the app);
 the helper processes; IPC channels; preload scripts; writing `pods.json` back (`pods.ts`), which helmd keeps current itself.
+
+The folder stays Electron's, `~/Library/Application Support/@helm/desktop`, so that `ardia.json`, `telemetry.json` and clips that weren't
+sent are still found. Chromium's own files in it are of no use any more; nothing removes them yet.
 
 **Kept in that page's storage, and lost with it unless somebody carries it over:** remembered and named microphones (their ids are
 Chromium's own and mean nothing outside it), Ask Helm's key and choices, and the recorder's last choices.
