@@ -449,7 +449,7 @@ public static class MockHelmd {
                     } else if ((method == "system.update_status" || method == "system.update_check") && !string.IsNullOrEmpty(LatestVersion)) {
                         reply = "{\"result\":{\"repo\":\"example/helm\",\"latestVersion\":\"v" + LatestVersion + "\",\"checkedAt\":\"2027-01-01T00:00:00Z\",\"desktopPlatforms\":[\"win32-x64\"],\"pods\":[{\"phase\":\"available\"}],\"autoUpdate\":false}}";
                     } else if (method == "dictation.get") {
-                        reply = "{\"result\":{\"config\":{\"enabled\":true,\"shortcut\":\"Control+Shift+Space\",\"autoPaste\":true,\"restoreClipboard\":true}}}";
+                        reply = "{\"result\":{\"config\":{\"enabled\":true,\"shortcut\":\"Control+Shift+Space\",\"autoPaste\":true,\"restoreClipboard\":true},\"status\":{\"activeProvider\":\"local-http\"}}}";
                     } else if (method == "dictation.transcribe" || method == "dictation.finalize") {
                         reply = "{\"result\":{\"text\":\"hello from windows dictation\",\"rawText\":\"hello from windows dictation\",\"provider\":\"local-http\",\"polished\":false,\"latencyMs\":12}}";
                     } else if (method == "threads.list") {
