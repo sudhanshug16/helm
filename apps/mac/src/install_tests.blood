@@ -320,13 +320,13 @@ test "Windows update checks SHA-256, downgrade, archive version, signature, and 
             version: "1.0.0", bundle: "dev.helm.windows.test", home: home.clone(), own: "$home/own", arch: "x64"
             env: ["LOCALAPPDATA=$home/Local"]
         }
-        let zip_text = "PK3400"
-        let zip_hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(zip_text)))
+        let zip_bytes: std.Vec<u8> = [80u8, 75, 3, 4, 0, 0]
+        let zip_hash = std.enc.hex_32(std.crypto.sha256(zip_bytes))
         let want = Want { repo: "example/helm", version: "2.0.0", target: target.clone(), sha256: zip_hash.clone() }
 
         // 1. Swapped file (wrong SHA-256 between download and put_in) MUST be rejected and leave old app intact.
         std.sys.Fs.make_dir_all("${stage(c)}")?
-        write("${stage(c)}/${asset_for("2.0.0", "x64")}", "PK3499")
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", [80u8, 75, 3, 4, 9, 9])?
         let swap_err = provide { WinPretend("${stage(c)}/unpacked", "2.0.0", "") } {
             try { put_in(c, want)?; "" } catch { Failed { why } => why }
         }
@@ -335,7 +335,7 @@ test "Windows update checks SHA-256, downgrade, archive version, signature, and 
 
         // 2. Archive containing mismatched/older version MUST be rejected.
         std.sys.Fs.make_dir_all("${stage(c)}")?
-        write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_text)
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_bytes)?
         let ver_err = provide { WinPretend("${stage(c)}/unpacked", "0.9.0", "") } {
             try { put_in(c, want)?; "" } catch { Failed { why } => why }
         }
@@ -344,7 +344,7 @@ test "Windows update checks SHA-256, downgrade, archive version, signature, and 
 
         // 3. Unsigned or mismatched signature replacing signed app MUST be rejected.
         std.sys.Fs.make_dir_all("${stage(c)}")?
-        write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_text)
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_bytes)?
         let sig_fail = provide { WinPretend("${stage(c)}/unpacked", "2.0.0", "The update is unsigned and cannot replace a signed Helm.") } {
             try { put_in(c, want)?; "" } catch { Failed { why } => why }
         }
@@ -354,14 +354,14 @@ test "Windows update checks SHA-256, downgrade, archive version, signature, and 
         // 4. Downgrade attempt (target 0.9.0 when 1.0.0 is installed) MUST not replace old app.
         let down_want = Want { repo: "example/helm", version: "0.9.0", target: target.clone(), sha256: zip_hash.clone() }
         std.sys.Fs.make_dir_all("${stage(c)}")?
-        write("${stage(c)}/${asset_for("0.9.0", "x64")}", zip_text)
+        std.sys.Fs.write("${stage(c)}/${asset_for("0.9.0", "x64")}", zip_bytes)?
         provide { WinPretend("${stage(c)}/unpacked", "0.9.0", "") } { put_in(c, down_want)? }
         assert read(target) == "MZold-helm"
         assert read("$prog/resources/VERSION").trim() == "1.0.0"
 
         // 5. Valid verified upgrade 1.0.0 -> 2.0.0 succeeds.
         std.sys.Fs.make_dir_all("${stage(c)}")?
-        write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_text)
+        std.sys.Fs.write("${stage(c)}/${asset_for("2.0.0", "x64")}", zip_bytes)?
         provide { WinPretend("${stage(c)}/unpacked", "2.0.0", "") } { put_in(c, want)? }
         assert read(target) == "MZnew-helm-2.0.0"
         assert read("$prog/resources/VERSION").trim() == "2.0.0"
