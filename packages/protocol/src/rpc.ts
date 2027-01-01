@@ -1025,12 +1025,12 @@ export const DaemonSystemMethods = {
     "Inspect how an app's connection slots match the person's local connections and available servers.",
   ),
   "apps.recordHistory": method(
-    z.object({ connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), limit: z.number().int().min(1).max(200).default(50) }),
+    z.object({ appId: AppIdSchema.optional(), connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), limit: z.number().int().min(1).max(200).default(50) }),
     z.object({ items: z.array(z.object({ id: z.string(), at: z.string(), by: z.string(), summary: z.string(), details: z.record(z.string(), z.unknown()).optional() })) }),
     "Fetch the change history of a record for a recordHistory part.",
   ),
   "apps.recordComments": method(
-    z.object({ connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), addText: z.string().trim().min(1).max(4000).optional() }),
+    z.object({ appId: AppIdSchema.optional(), connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), addText: z.string().trim().min(1).max(4000).optional() }),
     z.object({ items: z.array(z.object({ id: z.string(), at: z.string(), by: z.string(), text: z.string() })) }),
     "Read (or append to) comments on a record for a recordComments part.",
   ),

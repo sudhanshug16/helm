@@ -27,6 +27,7 @@ import {
   isHubKey,
   mergeHubConfig,
   parseHubJoinLink,
+  redactSecrets,
   requestHubJoin,
   ulid,
   type HubAuditEntry,
@@ -120,24 +121,8 @@ export interface HubClientDeps {
   onDisconnected?: (reason?: string) => void | Promise<void>;
 }
 
-/** Secret-looking substrings scrubbed from issue reports before they are stored or uploaded. */
-const SECRET_PATTERNS: [RegExp, string][] = [
-  [/\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]"],
-  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}/g, "sk-[redacted]"],
-  [/\bhk_[A-Za-z0-9_-]{6,}/g, "hk_[redacted]"],
-  [/\bxoxd-[A-Za-z0-9%+/=_-]{6,}/g, "[redacted]"],
-  [/\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{6,}/g, "[redacted]"],
-  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[redacted]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, "[redacted]"],
-  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[redacted]"],
-  [/((?:api[_-]?key|secret|password|token)["']?\s*[:=]\s*["']?)[^\s"',}]{6,}/gi, "$1[redacted]"],
-];
-
-export function redactSecrets(text: string): string {
-  let out = text;
-  for (const [re, replacement] of SECRET_PATTERNS) out = out.replace(re, replacement);
-  return out;
-}
+/** Shared secret/home-path redaction for issue reports, logs, and error details. */
+export { redactSecrets };
 
 /** A non-2xx hub response; the message is already redacted. */
 class HubHttpError extends Error {

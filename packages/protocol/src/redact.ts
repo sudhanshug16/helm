@@ -8,6 +8,10 @@ import { redactDiagText } from "./diag-log";
 export const CHAT_DEBUG_SENSITIVE_KEY =
   /(^|[_-])?(access[_-]?token|refresh[_-]?token|id[_-]?token|bearer|token|secret|password|passwd|passphrase|authorization|api[_-]?key|apikey|cookie|credential|private[_-]?key|client[_-]?secret|session[_-]?key)s?$/i;
 
+/** Key names whose entire value is redacted when redacting structured log/error objects. */
+export const SENSITIVE_KEY_RE =
+  /(?:token|secret|password|passwd|passphrase|authorization|api[_-]?key|apikey|signature|cookie|credential|private[_-]?key)/i;
+
 const DEBUG_MAX_DEPTH = 8;
 const DEBUG_MAX_ARRAY = 200;
 const DEBUG_MAX_KEYS = 100;
@@ -58,6 +62,96 @@ function redactPemPrivateKeys(text: string): string {
     pos = start + PEM_BEGIN.length;
   }
   return pos === 0 ? text : out + text.slice(pos);
+}
+
+/**
+ * Shared text redaction rules for everything Helm shows, stores, logs, or sends as details:
+ * keys, tokens, Basic/Bearer, JWT, URL credentials & key-like query/fragment values, inline secrets,
+ * PEM private keys, and local home folders.
+ */
+const SECRET_TEXT_PATTERNS: readonly [RegExp, string, string?][] = [
+  // Authorization headers
+  [/\bBearer[ \t]{1,16}[A-Za-z0-9._~+/=-]{6,}/gi, "Bearer [redacted]"],
+  [/\bBasic[ \t]{1,16}[A-Za-z0-9+/=]{6,}/gi, "Basic [redacted]"],
+  [/\b(set-cookie|cookie)[ \t]{0,16}:[ \t]{0,16}[^\r\n]+/gi, "$1: [redacted]"],
+
+  // JWT tokens (header.payload.signature)
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g, "[redacted]", "eyJ"],
+
+  // Provider / platform / Helm API keys
+  [/\bsk-(?:ant-|proj-|live-|test-|svcacct-|or-v1-)?[A-Za-z0-9_-]{8,}/g, "sk-[redacted]", "sk-"],
+  [/\b(hk[a-z]?_)[A-Za-z0-9_-]{6,}/g, "$1[redacted]", "hk"],
+  [/\b(?:hhk|pk|ghp|gho|ghu|ghs|ghr|gsk|xoxb|xoxp|xoxd|xoxa|xoxr|xapp|pat|npm|pypi)_[A-Za-z0-9_-]{8,}/g, "[redacted]", "_"],
+  [/\bgithub_pat_[A-Za-z0-9_]{12,}/g, "[redacted]", "github_pat_"],
+  [/\b(?:xox[a-z]|xapp)-[A-Za-z0-9%+/=_-]{6,}/g, "[redacted]", "x"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]"],
+  [/\bAIza[0-9A-Za-z_-]{16,}/g, "[redacted]", "AIza"],
+
+  // URL credentials (`https://user:pass@host`)
+  [/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, "$1[redacted]@", "://"],
+
+  // Key-like URL query & fragment parameters (`?api_key=`, `&token=`, `?key=`, `#access_token=`, `&sig=`, `&session=`)
+  [
+    /([?&#][a-z0-9_.-]{0,48}(?:key|token|secret|pass(?:word|wd)?|auth|sig(?:nature)?|session|code)[ \t]{0,8}=[ \t]{0,8})[^&\s#"',})]+/gi,
+    "$1[redacted]",
+    "=",
+  ],
+
+  // Key-like inline assignments in logs/JSON/prose (bounded key affix keeps matching strictly O(N))
+  [
+    /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,48}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|token|authorization)["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)(?!\[redacted)[^\s"',}&;)]{6,}/gi,
+    "$1[redacted]",
+  ],
+
+  // Local home folder paths (macOS, Linux, Windows)
+  [/(^|[\s(:`'"=,/])\/Users\/(?!<user>|Shared\b)[^/\s"'`<>:)]+/g, "$1~", "/Users/"],
+  [/(^|[\s(:`'"=,/])\/home\/(?!<user>)[^/\s"'`<>:)]+/g, "$1~", "/home/"],
+  [/(^|[\s(:`'"=,])[A-Za-z]:\\Users\\(?!<user>|Public\b)[^\\\s"'`<>:)]+/gi, "$1~", "\\Users\\"],
+];
+
+/**
+ * Single shared redaction function for everything Helm shows, stores, logs, or sends as details:
+ * API keys, tokens, Basic/Bearer headers, JWTs, key-like query/fragment values, inline secrets,
+ * PEM private keys, and local user home folders.
+ */
+export function redactText(text: string): string {
+  if (!text) return text;
+  let out = redactPemPrivateKeys(text);
+  for (const [re, replacement, hint] of SECRET_TEXT_PATTERNS) {
+    if (hint && !out.includes(hint)) continue;
+    out = out.replace(re, replacement);
+  }
+  return out;
+}
+
+/** Alias kept for clarity at call sites that specifically talk about secret redaction. */
+export const redactSecrets = redactText;
+
+/** Recursively redact strings and sensitive object keys in structured data (logs, reports, details). */
+export function redactValue<T>(value: T, maxDepth = 8): T {
+  const seen = new WeakSet<object>();
+  const walk = (v: unknown, depth: number): unknown => {
+    if (typeof v === "string") return redactText(v);
+    if (v === null || typeof v !== "object" || depth <= 0) return v;
+    if (seen.has(v)) return "[circular]";
+    seen.add(v);
+    if (Array.isArray(v)) {
+      return v.map((item) => walk(item, depth - 1));
+    }
+    if (v instanceof Error) {
+      return redactText(v.message || v.name);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_RE.test(k) && typeof val !== "number" && typeof val !== "boolean" && val !== null) {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = walk(val, depth - 1);
+      }
+    }
+    return out;
+  };
+  return walk(value, maxDepth) as T;
 }
 
 /** {@link redactDiagText} plus cookie headers, quoted credential assignments, AWS ids and PEM keys. */

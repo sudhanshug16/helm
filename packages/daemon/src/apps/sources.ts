@@ -36,6 +36,7 @@ import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from
 import { McpOAuthError, type McpOAuthManager } from "../tools/mcp-oauth";
 import { stripeListResult, stripeResources } from "./stripe";
 import { AppAnswerCache, hashSourceArgs } from "./answer-cache";
+import { AppMcpDoorError, callAppMcpTool } from "./mcp-door";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, detectOutputFieldDrift } from "./schema-watch";
 
 export interface RuntimeMcpClient {
@@ -1360,16 +1361,35 @@ export async function runAppPage(
     let rawResult: McpCallResult;
     try {
       rawResult = await raceWithDeadline(
-        deps.mcp.callTool(connId, call.tool, call.args, {
-          meta: makeMeta(maxRows, remainingMs, remainingCalls),
-          timeoutMs: Math.max(1, Math.floor(remainingMs)),
-          ...(opts.signal ? { signal: opts.signal } : {}),
-        }),
+        callAppMcpTool(
+          {
+            target: { kind: "app", doc, slotBindings, slot: q.connection },
+            tool: call.tool,
+            args: call.args,
+            mode: "read",
+            tools,
+            meta: makeMeta(maxRows, remainingMs, remainingCalls),
+            timeoutMs: Math.max(1, Math.floor(remainingMs)),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          },
+          { core: deps.core, mcp: deps.mcp, mcpOAuth: deps.mcpOAuth },
+        ),
         deadline,
         slotLabel,
         opts.signal,
       );
     } catch (e) {
+      if (e instanceof AppMcpDoorError && e.code === "not_read_only") {
+        return {
+          queryId: qid,
+          status: "error",
+          errorKind: "broken",
+          errorMessage: e.message,
+          canRetry: false,
+          canFixWithHelm: true,
+          canTellOwner,
+        };
+      }
       const err = classifyMcpFailure(slotLabel, e);
       if (err.kind === "server_away") offlineSources++;
       return fallbackWithCache(qid, cacheKey, err);
@@ -1571,16 +1591,35 @@ export async function runAppPage(
     let rawResult: McpCallResult;
     try {
       rawResult = await raceWithDeadline(
-        deps.mcp.callTool(connId, q.tool, args, {
-          meta: makeMeta(pageSize, remainingMs, remainingCalls),
-          timeoutMs: Math.max(1, Math.floor(remainingMs)),
-          ...(opts.signal ? { signal: opts.signal } : {}),
-        }),
+        callAppMcpTool(
+          {
+            target: { kind: "app", doc, slotBindings, slot: q.connection },
+            tool: q.tool,
+            args,
+            mode: "read",
+            tools: [toolDef],
+            meta: makeMeta(pageSize, remainingMs, remainingCalls),
+            timeoutMs: Math.max(1, Math.floor(remainingMs)),
+            ...(opts.signal ? { signal: opts.signal } : {}),
+          },
+          { core: deps.core, mcp: deps.mcp, mcpOAuth: deps.mcpOAuth },
+        ),
         deadline,
         slotLabel,
         opts.signal,
       );
     } catch (e) {
+      if (e instanceof AppMcpDoorError && e.code === "not_read_only") {
+        return {
+          queryId: qid,
+          status: "error",
+          errorKind: "broken",
+          errorMessage: e.message,
+          canRetry: false,
+          canFixWithHelm: true,
+          canTellOwner,
+        };
+      }
       const err = classifyMcpFailure(slotLabel, e);
       if (err.kind === "server_away") offlineSources++;
       return fallbackWithCache(qid, cacheKey, err);
@@ -1882,11 +1921,27 @@ export async function runAppPage(
           throw new Error(`Refused: script sources may only call read-only tools ("${toolName}" can change data).`);
         }
 
-        const raw = await deps.mcp.callTool(connId, toolName, args, {
-          meta: makeMeta(budget.remainingRows, budget.timeoutMs, budget.remainingCalls),
-          timeoutMs: budget.timeoutMs,
-          ...(opts.signal ? { signal: opts.signal } : {}),
-        });
+        let raw: McpCallResult;
+        try {
+          raw = await callAppMcpTool(
+            {
+              target: { kind: "app", doc, slotBindings, slot: slotOrId },
+              tool: toolName,
+              args,
+              mode: "read",
+              tools: cachedAccess.tools,
+              meta: makeMeta(budget.remainingRows, budget.timeoutMs, budget.remainingCalls),
+              timeoutMs: budget.timeoutMs,
+              ...(opts.signal ? { signal: opts.signal } : {}),
+            },
+            { core: deps.core, mcp: deps.mcp, mcpOAuth: deps.mcpOAuth },
+          );
+        } catch (e) {
+          if (e instanceof AppMcpDoorError) {
+            scriptAccessRefused = e.code === "needs_signin" ? "not_signed_in" : "not_allowed";
+          }
+          throw e;
+        }
         const decoded = decodeMcpResult(raw);
         if (raw.isError) {
           const structured = extractStructuredError(decoded);

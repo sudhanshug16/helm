@@ -52,6 +52,7 @@ import {
   formatAdminRecallMessage,
   getActiveAppLocks,
   getWholeAppRecall,
+  recordCompanyAppProvenance,
   rememberAppLocks,
   rememberPartRecalls,
   rememberWholeAppRecall,
@@ -180,6 +181,16 @@ export class AppSyncService {
     releaseNum: number,
   ): void {
     const { deps, setup } = this.requireAttached();
+    const curDoc = deps.core.apps.getDoc(app.id);
+    if (curDoc) {
+      recordCompanyAppProvenance(deps.core, {
+        hubAppId: recall.hubAppId,
+        appId: app.id,
+        release: app.origin?.release ?? releaseNum,
+        baseHash: app.origin?.baseHash ?? hashAppDoc(curDoc),
+        doc: curDoc,
+      });
+    }
     rememberWholeAppRecall(deps.core, recall);
     deps.core.apps.delete(app.id);
     if (deps.purgeAppCache) {
@@ -321,9 +332,9 @@ export class AppSyncService {
       return true;
     }
 
-    const baseDoc = app.origin
-      ? deps.core.apps.getBaseVersion(app.id, hubAppId, app.origin.release)?.doc
-      : undefined;
+    const baseDoc =
+      deps.core.apps.getLatestBaseVersion(app.id, hubAppId)?.doc ??
+      (app.origin ? deps.core.apps.getBaseVersion(app.id, hubAppId, app.origin.release)?.doc : undefined);
     const stripped = stripRecalledPartsFromDoc(curDoc, recalls, baseDoc?.homePageId);
     let candidate = stripped.doc;
     let conflicts = [...app.conflicts];
@@ -490,6 +501,13 @@ export class AppSyncService {
       origin,
     });
     deps.core.apps.putBaseSnapshot(appId, origin, baseDoc, release.words);
+    recordCompanyAppProvenance(deps.core, {
+      hubAppId: input.hubAppId,
+      appId,
+      release: release.release,
+      baseHash: origin.baseHash,
+      doc: baseDoc,
+    });
     await hubApps.recordInstall(input.hubAppId, release.release, signal);
     await this.reportInstalledApps(signal);
 
@@ -659,23 +677,30 @@ export class AppSyncService {
     }
 
     for (const app of allApps) {
-      // Reconcile any unmerged multi-device tips before checking upstream.
-      deps.core.apps.reconcileTips(app.id, deps.core.conflictAnswers);
-      const current = deps.core.apps.get(app.id);
-      if (!current) continue;
-
-      const hubAppId = current.origin?.hubAppId ?? pendingByAppId.get(current.id);
-      if (!hubAppId) continue;
-
-      checked++;
-      const errKey = `app:${current.id}`;
-      const catRecall = recalledByHubId.get(hubAppId) ?? getWholeAppRecall(deps.core, hubAppId);
-      if (catRecall) {
-        this.stopRecalledAppLocally(current, catRecall, current.origin?.release ?? 0);
-        updated.push(current.id);
-        continue;
-      }
+      const preHubAppId = app.origin?.hubAppId ?? pendingByAppId.get(app.id);
+      const errKey = `app:${app.id}`;
       try {
+        // 0. Apply known recalls FIRST, before any tip reconciliation or merging,
+        // so a broken or multi-tip local state can never block a recall.
+        if (preHubAppId) {
+          const catRecall = recalledByHubId.get(preHubAppId) ?? getWholeAppRecall(deps.core, preHubAppId);
+          if (catRecall) {
+            checked++;
+            this.stopRecalledAppLocally(app, catRecall, app.origin?.release ?? 0);
+            updated.push(app.id);
+            continue;
+          }
+        }
+
+        // Reconcile any unmerged multi-device tips before checking upstream.
+        deps.core.apps.reconcileTips(app.id, deps.core.conflictAnswers);
+        const current = deps.core.apps.get(app.id);
+        if (!current) continue;
+
+        const hubAppId = current.origin?.hubAppId ?? pendingByAppId.get(current.id);
+        if (!hubAppId) continue;
+
+        checked++;
         const detail = await hubApps.getAppDetail(hubAppId, signal);
 
         // 1. Recalled app ("must go"): stop at once, keep user's additions readable in history.
@@ -708,6 +733,13 @@ export class AppSyncService {
           rememberAppLocks(deps.core, hubAppId, [...detail.locks, ...rel.locks]);
           rememberPartRecalls(deps.core, hubAppId, [...detail.recalls, ...rel.recalls]);
           deps.core.apps.putBaseSnapshot(current.id, origin, baseDoc, rel.words);
+          recordCompanyAppProvenance(deps.core, {
+            hubAppId,
+            appId: current.id,
+            release: rel.release,
+            baseHash: origin.baseHash,
+            doc: baseDoc,
+          });
           const curDoc = deps.core.apps.getDoc(current.id)!;
           deps.core.apps.commitVersion({
             appId: current.id,
@@ -731,10 +763,44 @@ export class AppSyncService {
         const activeLocks = getActiveAppLocks(deps.core, hubAppId);
 
         // If the person went back from release R, never silently re-apply R or newer releases;
-        // still enforce recalls and locks immediately, and offer R+1 (and higher) until they click Update.
+        // still enforce recalls and locks against the company's NEWEST release immediately,
+        // and offer R+1 (and higher) until they click Update.
         const heldBackR = current.origin.heldBackFromRelease;
         if (heldBackR !== undefined && !input.force) {
-          if (this.enforceActiveRecallsAndLocksOnApp(current, hubAppId, allActiveRecalls, activeLocks, latestRelNum)) {
+          let effectiveLocks = activeLocks;
+          let effectiveRecalls = allActiveRecalls;
+          if (effectiveLocks.length > 0 && !deps.core.apps.getBaseVersion(current.id, hubAppId, latestRelNum)) {
+            const latestRel = await hubApps.getAppRelease(hubAppId, latestRelNum, signal);
+            if (latestRel.recalled || latestRel.state === "recalled") {
+              this.stopRecalledAppLocally(
+                current,
+                { hubAppId, name: latestRel.name || current.name, reason: latestRel.stateReason, at: latestRel.at },
+                latestRel.release,
+              );
+              updated.push(current.id);
+              continue;
+            }
+            effectiveLocks = [...new Set([...effectiveLocks, ...latestRel.locks])];
+            rememberAppLocks(deps.core, hubAppId, effectiveLocks);
+            effectiveRecalls = rememberPartRecalls(deps.core, hubAppId, [...effectiveRecalls, ...latestRel.recalls]);
+            const latestBaseDoc = canonicalAppDoc(AppDocSchema.parse({ ...latestRel.doc, id: current.id }));
+            if (staticCheckApp(latestBaseDoc).ok) {
+              const latestBaseOrigin: AppOrigin = {
+                hubAppId,
+                release: latestRel.release,
+                baseHash: hashAppDoc(latestBaseDoc),
+              };
+              deps.core.apps.putBaseSnapshot(current.id, latestBaseOrigin, latestBaseDoc, latestRel.words);
+              recordCompanyAppProvenance(deps.core, {
+                hubAppId,
+                appId: current.id,
+                release: latestRel.release,
+                baseHash: latestBaseOrigin.baseHash,
+                doc: latestBaseDoc,
+              });
+            }
+          }
+          if (this.enforceActiveRecallsAndLocksOnApp(current, hubAppId, effectiveRecalls, effectiveLocks, latestRelNum)) {
             updated.push(current.id);
           }
           const latestApp = deps.core.apps.get(current.id);
@@ -770,21 +836,21 @@ export class AppSyncService {
         if (res.hasConflicts) conflicts.push(current.id);
       } catch (e) {
         if (e instanceof HubAppRecalledClientError) {
-          this.stopRecalledAppLocally(current, e.recall, current.origin?.release ?? 0);
-          updated.push(current.id);
+          this.stopRecalledAppLocally(app, e.recall, app.origin?.release ?? 0);
+          updated.push(app.id);
           continue;
         }
         const msg = scrubPlainWords(errorMessage(e), 180);
         deps.logger?.warn("app update failed; keeping previous version working", {
           area: "apps-sync",
-          appId: current.id,
-          hubAppId,
+          appId: app.id,
+          hubAppId: preHubAppId,
           error: msg,
         });
         setup.recordErrorOnce(
           errKey,
-          current.origin?.release ?? 0,
-          `Could not update "${current.name}": ${msg}. Your current version is still working.`,
+          app.origin?.release ?? 0,
+          `Could not update "${app.name}": ${msg}. Your current version is still working.`,
         );
       }
     }
@@ -983,6 +1049,13 @@ export class AppSyncService {
 
     // Atomic commit: store base snapshot first (idempotent, never changes head), then commit new head version.
     deps.core.apps.putBaseSnapshot(app.id, newOrigin, theirsDoc, release.words);
+    recordCompanyAppProvenance(deps.core, {
+      hubAppId: release.hubAppId,
+      appId: app.id,
+      release: release.release,
+      baseHash: newOrigin.baseHash,
+      doc: theirsDoc,
+    });
     const committed = deps.core.apps.commitVersion({
       appId: app.id,
       doc: parsedFinal.data,
@@ -1127,6 +1200,13 @@ export class AppSyncService {
         origin,
       });
       deps.core.apps.putBaseSnapshot(appId, origin, baseDoc, rel.words);
+      recordCompanyAppProvenance(deps.core, {
+        hubAppId,
+        appId,
+        release: rel.release,
+        baseHash: origin.baseHash,
+        doc: baseDoc,
+      });
       deps.core.setupItems.upsert({ kind: "app", itemId: spec.itemId, base: { hubAppId, release: rel.release, appId }, release: setupRelease, state: "on", conflicts: [] });
       await hubApps.recordInstall(hubAppId, rel.release, opts.signal);
       return {
@@ -1140,16 +1220,21 @@ export class AppSyncService {
       };
     }
 
-    // Local app exists -> reconcile tips first, then apply newer release if needed.
-    deps.core.apps.reconcileTips(localApp.id, deps.core.conflictAnswers);
-    const current = deps.core.apps.require(localApp.id);
+    // Local app exists -> apply known recalls FIRST before any tip reconciliation or merging.
+    const knownRecall = getWholeAppRecall(deps.core, hubAppId);
+    if (knownRecall) {
+      this.stopRecalledAppLocally(localApp, knownRecall, localApp.origin?.release ?? 0);
+      deps.core.setupItems.upsert({ kind: "app", itemId: spec.itemId, base: { hubAppId, release: 0, appId: localApp.id }, release: setupRelease, state: "removed_upstream", conflicts: [] });
+      return { updated: true, conflict: false, news: formatAdminRecallMessage(knownRecall.reason) };
+    }
+
     let rel: HubAppReleasePayload;
     try {
       rel = await loadRelease();
     } catch (e) {
       if (e instanceof HubAppRecalledClientError) {
-        this.stopRecalledAppLocally(current, e.recall, current.origin?.release ?? 0);
-        deps.core.setupItems.upsert({ kind: "app", itemId: spec.itemId, base: { hubAppId, release: 0, appId: current.id }, release: setupRelease, state: "removed_upstream", conflicts: [] });
+        this.stopRecalledAppLocally(localApp, e.recall, localApp.origin?.release ?? 0);
+        deps.core.setupItems.upsert({ kind: "app", itemId: spec.itemId, base: { hubAppId, release: 0, appId: localApp.id }, release: setupRelease, state: "removed_upstream", conflicts: [] });
         return { updated: true, conflict: false, news: formatAdminRecallMessage(e.recall.reason) };
       }
       throw e;
@@ -1159,27 +1244,45 @@ export class AppSyncService {
     const activeLocks = getActiveAppLocks(deps.core, hubAppId);
     const allRecalls = rememberPartRecalls(deps.core, hubAppId, rel.recalls);
 
-    // If the person went back from release R, respect their rollback during setup sync;
-    // still enforce whole/part recalls and locks immediately, and offer newer releases (R+1) instead of silently applying.
-    if (rel.recalled) {
+    // Whole-app recall ALWAYS wins BEFORE tip reconciliation.
+    if (rel.recalled || rel.state === "recalled" || allRecalls.some((r) => r.kind === "app")) {
+      const reason = rel.stateReason || allRecalls.find((r) => r.kind === "app")?.reason || "Removed by your company.";
       this.stopRecalledAppLocally(
-        current,
-        { hubAppId, name: rel.name || current.name, reason: rel.stateReason || "Removed by your company.", at: rel.at },
+        localApp,
+        { hubAppId, name: rel.name || localApp.name, reason, at: rel.at },
         rel.release,
       );
       deps.core.setupItems.upsert({
         kind: "app",
         itemId: spec.itemId,
-        base: { hubAppId, release: 0, appId: current.id },
+        base: { hubAppId, release: 0, appId: localApp.id },
         release: setupRelease,
         state: "removed_upstream",
         conflicts: [],
       });
-      return { updated: true, conflict: false, news: formatAdminRecallMessage(rel.stateReason) };
+      return { updated: true, conflict: false, news: formatAdminRecallMessage(reason) };
     }
+
+    // Reconcile unmerged multi-device tips only after recalls have been checked.
+    deps.core.apps.reconcileTips(localApp.id, deps.core.conflictAnswers);
+    const current = deps.core.apps.require(localApp.id);
 
     const heldBackR = current.origin?.heldBackFromRelease;
     if (heldBackR !== undefined && current.origin) {
+      if (rel.state === "live" && !deps.core.apps.getBaseVersion(current.id, hubAppId, rel.release)) {
+        const latestBaseDoc = canonicalAppDoc(AppDocSchema.parse({ ...rel.doc, id: current.id }));
+        if (staticCheckApp(latestBaseDoc).ok) {
+          const latestBaseOrigin: AppOrigin = { hubAppId, release: rel.release, baseHash: hashAppDoc(latestBaseDoc) };
+          deps.core.apps.putBaseSnapshot(current.id, latestBaseOrigin, latestBaseDoc, rel.words);
+          recordCompanyAppProvenance(deps.core, {
+            hubAppId,
+            appId: current.id,
+            release: rel.release,
+            baseHash: latestBaseOrigin.baseHash,
+            doc: latestBaseDoc,
+          });
+        }
+      }
       const enforced = this.enforceActiveRecallsAndLocksOnApp(current, hubAppId, allRecalls, activeLocks, rel.release);
       const after = deps.core.apps.get(current.id);
       if (after && after.origin && rel.release > heldBackR && after.origin.offeredRelease !== rel.release) {

@@ -12,12 +12,14 @@ import {
   type AppFormComponent,
   type AppsActionInput,
   type AppsActionResult,
+  canonicalJson,
   HELM_MCP_META_KEY,
   isActionVisibleForRow,
   isRowButtonVisible,
   looksTechnicalError,
   readField,
   renderConfirmText,
+  sha256Hex,
   STUDIO_LIMITS,
   STUDIO_RESERVED_TOOLS,
   type StudioBatchAction,
@@ -29,6 +31,7 @@ import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
 import type { McpOAuthManager } from "../tools/mcp-oauth";
 import { AppAnswerCache, ensurePrivateDir0700, writePrivateFile0600 } from "./answer-cache";
 import { APPS_CACHE_DIR } from "./company-caches";
+import { AppMcpDoorError, callAppMcpTool } from "./mcp-door";
 import { AppSchemaWatch, checkToolArgsAgainstSchema, toolUiMeta, toolUndoableHint } from "./schema-watch";
 import { classifyMcpFailure, extractStructuredError, matchAppConnections, type RuntimeMcpClient } from "./sources";
 
@@ -40,6 +43,9 @@ export interface ActionLedgerEntry {
   requestId: string;
   appId: string;
   actionKey: string;
+  componentId?: string;
+  userId?: string;
+  contentHash?: string;
   connection: string;
   tool: string;
   args: Record<string, unknown>;
@@ -50,6 +56,42 @@ export interface ActionLedgerEntry {
   result?: unknown;
   fieldErrors?: Record<string, string>;
   undoable?: boolean;
+}
+
+export interface ActionLedgerScope {
+  appId: string;
+  actionKey: string;
+  componentId: string;
+  userId: string;
+  contentHash: string;
+}
+
+interface InFlightRecord extends ActionLedgerScope {
+  promise: Promise<AppsActionResult>;
+}
+
+function computeActionContentHash(input: AppsActionInput): string {
+  return sha256Hex(
+    canonicalJson({
+      actionId: input.actionId ?? null,
+      args: input.args ?? {},
+      params: input.params ?? {},
+      row: input.row ?? null,
+      rowIds: input.rowIds ? [...new Set(input.rowIds)].sort() : null,
+    }),
+  );
+}
+
+function scopeMatches(
+  entry: { appId: string; actionKey: string; componentId?: string; userId?: string; contentHash?: string },
+  scope: ActionLedgerScope,
+): boolean {
+  if (entry.appId !== scope.appId) return false;
+  if (entry.actionKey !== scope.actionKey) return false;
+  if ((entry.componentId ?? "") !== scope.componentId) return false;
+  if ((entry.userId ?? "local") !== scope.userId) return false;
+  if (entry.contentHash && entry.contentHash !== scope.contentHash) return false;
+  return true;
 }
 
 /**
@@ -64,7 +106,7 @@ export interface ActionLedgerEntry {
 export class ActionRequestLedger {
   private readonly filePath?: string;
   private readonly entries = new Map<string, ActionLedgerEntry>();
-  private readonly inFlightPromises = new Map<string, Promise<AppsActionResult>>();
+  private readonly inFlightPromises = new Map<string, InFlightRecord>();
   private readonly clock: () => Date;
 
   constructor(opts: { dataDir?: string; clock?: () => Date } = {}) {
@@ -132,15 +174,16 @@ export class ActionRequestLedger {
     return (appId ? all.filter((e) => e.appId === appId) : all).reverse();
   }
 
-  getInFlightPromise(requestId: string): Promise<AppsActionResult> | undefined {
+  getInFlight(requestId: string): InFlightRecord | undefined {
     return this.inFlightPromises.get(requestId);
   }
 
-  setInFlightPromise(requestId: string, promise: Promise<AppsActionResult>): void {
-    this.inFlightPromises.set(requestId, promise);
+  setInFlightPromise(requestId: string, scope: ActionLedgerScope, promise: Promise<AppsActionResult>): void {
+    const rec: InFlightRecord = { ...scope, promise };
+    this.inFlightPromises.set(requestId, rec);
     promise
       .finally(() => {
-        if (this.inFlightPromises.get(requestId) === promise) {
+        if (this.inFlightPromises.get(requestId) === rec) {
           this.inFlightPromises.delete(requestId);
         }
       })
@@ -623,14 +666,39 @@ export async function runAppAction(
   signal?: AbortSignal,
 ): Promise<AppsActionResult> {
   // 0. Check ledger & in-flight deduplication SYNCHRONOUSLY before any `await` (unless dryRun)
-  // so two concurrent double-clicks on the same tick NEVER send an action twice!
+  // so two concurrent double-clicks on the same tick NEVER send an action twice, while a repeat
+  // from another app, button, person, or with different content is refused without leaking results.
+  const scope: ActionLedgerScope = {
+    appId: doc.id,
+    actionKey: input.actionKey,
+    componentId: input.componentId ?? "",
+    userId: deps.identity?.userId() ?? "local",
+    contentHash: computeActionContentHash(input),
+  };
+
   if (!input.dryRun) {
-    const inFlight = deps.ledger.getInFlightPromise(input.requestId);
+    const inFlight = deps.ledger.getInFlight(input.requestId);
     if (inFlight) {
-      return await inFlight;
+      if (!scopeMatches(inFlight, scope)) {
+        return {
+          ok: false,
+          status: "error",
+          requestId: input.requestId,
+          message: "This request id belongs to another action.",
+        };
+      }
+      return await inFlight.promise;
     }
     const existing = deps.ledger.get(input.requestId);
     if (existing) {
+      if (!scopeMatches(existing, scope)) {
+        return {
+          ok: false,
+          status: "error",
+          requestId: input.requestId,
+          message: "This request id belongs to another action.",
+        };
+      }
       const summary = {
         connection: existing.connection,
         tool: existing.tool,
@@ -670,9 +738,9 @@ export async function runAppAction(
     }
   }
 
-  const runPromise = runAppActionInner(doc, slotBindings, input, deps, signal);
+  const runPromise = runAppActionInner(doc, slotBindings, input, scope, deps, signal);
   if (!input.dryRun) {
-    deps.ledger.setInFlightPromise(input.requestId, runPromise);
+    deps.ledger.setInFlightPromise(input.requestId, scope, runPromise);
   }
   return await runPromise;
 }
@@ -681,6 +749,7 @@ async function runAppActionInner(
   doc: AppDoc,
   slotBindings: Readonly<Record<string, string>>,
   input: AppsActionInput,
+  scope: ActionLedgerScope,
   deps: ActionsRuntimeDeps,
   signal?: AbortSignal,
 ): Promise<AppsActionResult> {
@@ -845,8 +914,11 @@ async function runAppActionInner(
   try {
     deps.ledger.markInFlight({
       requestId: input.requestId,
-      appId: doc.id,
-      actionKey: input.actionKey,
+      appId: scope.appId,
+      actionKey: scope.actionKey,
+      componentId: scope.componentId,
+      userId: scope.userId,
+      contentHash: scope.contentHash,
       connection: connLabel,
       tool: toolDef.name,
       args: spec.args,
@@ -877,17 +949,40 @@ async function runAppActionInner(
 
   let rawResult: McpCallResult;
   try {
-    rawResult = await deps.mcp.callTool(connId, toolDef.name, sendArgs, {
-      meta: {
-        idempotencyKey: input.requestId,
-        budget: { maxRows: Math.max(1, spec.selectionCount), timeoutMs: ACTION_TIMEOUT_MS, remainingCalls: 1 },
-        trace,
-        [HELM_MCP_META_KEY]: { ...trace, remainingCalls: 1 },
+    rawResult = await callAppMcpTool(
+      {
+        target: { kind: "app", doc, slotBindings, slot: spec.connectionSlot },
+        tool: toolDef.name,
+        args: sendArgs,
+        mode: "write",
+        confirmed: input.confirmed === true,
+        allowUndoableSkip: !spec.fromCodePart && spec.confirm?.skipIfUndoable === true,
+        tools,
+        meta: {
+          idempotencyKey: input.requestId,
+          budget: { maxRows: Math.max(1, spec.selectionCount), timeoutMs: ACTION_TIMEOUT_MS, remainingCalls: 1 },
+          trace,
+          [HELM_MCP_META_KEY]: { ...trace, remainingCalls: 1 },
+        },
+        timeoutMs: ACTION_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
       },
-      timeoutMs: ACTION_TIMEOUT_MS,
-      ...(signal ? { signal } : {}),
-    });
-  } catch {
+      { core: deps.core, mcp: deps.mcp, mcpOAuth: deps.mcpOAuth },
+    );
+  } catch (e) {
+    if (e instanceof AppMcpDoorError) {
+      deps.ledger.update(input.requestId, {
+        status: "error",
+        message: e.message,
+      });
+      return {
+        ok: false,
+        status: "error",
+        requestId: input.requestId,
+        summary,
+        message: e.message,
+      };
+    }
     // Reply lost / connection dropped / timed out AFTER sending -> UNCERTAIN! Never silently repeat!
     const uncertainMsg =
       `We don't know whether "${spec.label}" worked because the connection dropped before ${connLabel} replied. Check the record before trying again.`;

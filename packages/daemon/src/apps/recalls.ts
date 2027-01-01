@@ -2,6 +2,8 @@ import { type AppRecord, type HelmCore, HelmError } from "@helm/core";
 import {
   type ActionId,
   type AppDoc,
+  type AppId,
+  type AppOrigin,
   type ComponentId,
   type HubAppId,
   type HubAppPartRecall,
@@ -12,11 +14,13 @@ import {
   type StudioComponent,
   type StudioQuery,
   canonicalAppDoc,
+  canonicalAppJson,
   componentDirectChildren,
   describeLockedNotice,
   enforceLocks,
   isContainerComponent,
   pageAllComponentIds,
+  sha256Hex,
 } from "@helm/protocol";
 import { scrubPlainWords } from "./update-words";
 
@@ -26,6 +30,116 @@ export const ACTIVE_APP_RECALLS_KEY = "company.apps.recalls";
 export const ACTIVE_WHOLE_APP_RECALLS_KEY = "company.apps.recalledApps";
 /** Synced per-hubAppId active company lock paths so local editing, undo, and go-back always enforce locks. */
 export const ACTIVE_APP_LOCKS_KEY = "company.apps.locks";
+/** Synced provenance index so copies, kept views, imports, and forks remember which company app they came from. */
+export const COMPANY_APP_PROVENANCE_KEY = "company.apps.provenance";
+
+export interface CompanyAppProvenance {
+  hubAppId: HubAppId;
+  release: number;
+  baseHash: string;
+  sourceAppIds: AppId[];
+  contentHashes: string[];
+  componentIds: ComponentId[];
+  actionIds: ActionId[];
+}
+
+/** Hash an AppDoc independent of its local `id` and `revision` so copies/forks match their origin. */
+export function docContentHash(doc: AppDoc): string {
+  return sha256Hex(canonicalAppJson(canonicalAppDoc({ ...doc, id: "app_00000000" as AppId, revision: 0 })));
+}
+
+export function recordCompanyAppProvenance(
+  core: HelmCore,
+  input: {
+    hubAppId: HubAppId;
+    appId?: AppId;
+    release: number;
+    baseHash: string;
+    doc: AppDoc;
+  },
+): void {
+  const all = core.settings.get<Record<string, CompanyAppProvenance> | null>(COMPANY_APP_PROVENANCE_KEY, null);
+  const next = isObj(all) ? { ...all } : {};
+  const existing = next[input.hubAppId];
+  const contentHash = docContentHash(input.doc);
+  const sourceAppIds = [...new Set([...(existing?.sourceAppIds ?? []), ...(input.appId ? [input.appId] : [])])].slice(-32);
+  const contentHashes = [...new Set([...(existing?.contentHashes ?? []), contentHash])].slice(-40);
+  const componentIds = [...new Set([...(existing?.componentIds ?? []), ...(Object.keys(input.doc.components) as ComponentId[])])].slice(-200);
+  const actionIds = [...new Set([...(existing?.actionIds ?? []), ...(Object.keys(input.doc.actions ?? {}) as ActionId[])])].slice(-200);
+  const highestRelease = Math.max(existing?.release ?? 0, input.release);
+  const latestBaseHash = input.release >= (existing?.release ?? 0) ? input.baseHash : (existing?.baseHash ?? input.baseHash);
+  next[input.hubAppId] = {
+    hubAppId: input.hubAppId,
+    release: highestRelease,
+    baseHash: latestBaseHash,
+    sourceAppIds,
+    contentHashes,
+    componentIds,
+    actionIds,
+  };
+  core.settings.set(COMPANY_APP_PROVENANCE_KEY, next);
+}
+
+/**
+ * Identify whether an incoming `AppDoc` (e.g. a copy, kept view, import, or fork with a fresh `id`)
+ * originated from a company app — either via its previous `id`, content hash, or company part/action IDs.
+ */
+export function findCompanyProvenanceForDoc(
+  core: HelmCore,
+  doc: AppDoc,
+): { hubAppId: HubAppId; origin: AppOrigin; sourceAppId?: AppId } | undefined {
+  // 1. Direct match on an existing or soft-deleted app with the same local id
+  const prior = core.apps.get(doc.id, { includeDeleted: true });
+  if (prior?.origin?.hubAppId) {
+    return { hubAppId: prior.origin.hubAppId, origin: prior.origin, sourceAppId: prior.id };
+  }
+
+  // 2. Match against recorded provenance fingerprints
+  const all = core.settings.get<Record<string, CompanyAppProvenance> | null>(COMPANY_APP_PROVENANCE_KEY, null);
+  if (!isObj(all)) return undefined;
+  const hash = docContentHash(doc);
+  const docCompIds = new Set(Object.keys(doc.components));
+  const docActionIds = new Set(Object.keys(doc.actions ?? {}));
+
+  for (const prov of Object.values(all)) {
+    if (!prov || typeof prov.hubAppId !== "string") continue;
+    const matched =
+      prov.contentHashes.includes(hash) ||
+      prov.sourceAppIds.includes(doc.id) ||
+      (docActionIds.size > 0 && prov.actionIds.some((id) => docActionIds.has(id))) ||
+      (docCompIds.size > 0 && prov.componentIds.some((id) => docCompIds.has(id)));
+    if (matched) {
+      return {
+        hubAppId: prov.hubAppId,
+        origin: {
+          hubAppId: prov.hubAppId,
+          release: prov.release,
+          baseHash: prov.baseHash,
+        },
+        sourceAppId: prov.sourceAppIds.at(-1),
+      };
+    }
+  }
+  return undefined;
+}
+
+/** Find any company base snapshot already stored on this computer for `hubAppId` (even if the original app was deleted). */
+export function findLatestCompanyBaseDoc(
+  core: HelmCore,
+  hubAppId: HubAppId,
+  preferredAppId?: AppId,
+): { origin: AppOrigin; doc: AppDoc } | undefined {
+  if (preferredAppId) {
+    const found = core.apps.getLatestBaseVersion(preferredAppId, hubAppId);
+    if (found?.version.origin) return { origin: found.version.origin, doc: found.doc };
+  }
+  for (const app of core.apps.list({ includeDeleted: true })) {
+    if (app.origin?.hubAppId !== hubAppId) continue;
+    const found = core.apps.getLatestBaseVersion(app.id, hubAppId);
+    if (found?.version.origin) return { origin: found.version.origin, doc: found.doc };
+  }
+  return undefined;
+}
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -279,9 +393,9 @@ export function enforceCompanyAppGuards(
 
   // 2. Strip any recalled parts so undo / goBack / import / edit can never bring them back.
   const partRecalls = getActivePartRecalls(core, hubAppId);
-  const baseDoc = app.origin
-    ? core.apps.getBaseVersion(app.id, hubAppId, app.origin.release)?.doc
-    : undefined;
+  const baseDoc =
+    core.apps.getLatestBaseVersion(app.id, hubAppId)?.doc ??
+    (app.origin ? core.apps.getBaseVersion(app.id, hubAppId, app.origin.release)?.doc : undefined);
   const afterRecalls = stripRecalledPartsFromDoc(candidateDoc, partRecalls, baseDoc?.homePageId);
 
   // 3. Enforce active company locks against the authoritative base release.

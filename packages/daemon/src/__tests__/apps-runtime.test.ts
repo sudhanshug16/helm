@@ -252,7 +252,8 @@ describe("Apps runtime: once-per-press actions & uncertainty", () => {
     env.runtime.actionLedger.markInFlight({
       requestId: reqId,
       appId: doc.id,
-      actionKey: "Send SMS",
+      actionKey: "cmp_btn1",
+      componentId: "cmp_btn1",
       connection: "Suds & Fold",
       tool: "orders_send_sms",
       args: { order_id: 3, message: "On the way" },
