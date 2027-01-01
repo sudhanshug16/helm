@@ -653,12 +653,16 @@ export class RunContinuity {
     if (this.settling || !this.held.size) return;
     this.settling = true;
     const since = this.now;
+    const { core } = this.deps;
     const waits = () => this.held.size > 0 && !this.stopped && !this.asleep;
     void (async () => {
       while (waits()) {
         // The Hub was turned off meanwhile, and nobody else is there.
         if (!this.witnesses.any) return this.release([...this.held.values()]);
         const answers = await this.beat({ now: true, bare: true });
+        if (!waits()) return;
+        // Somebody was just told who the witnesses are now. Once this is in the log, older lists count for nobody (rule 4).
+        if (answers.length) for (const { run } of this.held.values()) if (this.stillAt(run) && !this.lost.has(run.id) && !this.claimant(run)) core.runs.accept(run.id);
         const synced = await Promise.all(answers.map((a) => within(this.clock, a.witness.sync().then(() => true, () => false), SYNC_TIMEOUT_MS)));
         if (!waits()) return;
         // The Hub hears most of the others. A network that comes back in pieces may reach it a little later.

@@ -22,7 +22,8 @@ import { SecretRequest } from "./secret-requests";
  *    only when one says that it leaves.
  * 4. Only a witness that the owner had named to all its others counts for rule 2. What it named before the run began, by
  *    the run's first op, counts neither here nor in rule 3: an old list holds nobody up, and nobody takes a run by it.
- *    Only when somebody else sent the run to it do all its words count: it may have said nothing since.
+ *    Only when somebody else sent the run to it do all its words count: it may have been gone by then. Until it says in
+ *    the log that the run came: it does so as soon as rule 2 makes the run wait and somebody answers.
  *    So whoever lets the owner go on is always asked in rule 3, however the network falls apart. The Hub is always named
  *    while it is set up.
  * 5. A claim asks every witness that answers, in one order for everybody (the Hub first), and needs a yes from all. A
@@ -38,6 +39,8 @@ import { SecretRequest } from "./secret-requests";
  *   Both work until they meet, then rule 1 picks one.
  * - A run ends on a pod that is cut off, before rule 2 stops it. If that pod stays away, its last steps are done again
  *   elsewhere, and the chat has two endings.
+ * - A run was sent to an owner, and the part of the network that takes it, for the owner is silent at everybody it had
+ *   named there before, hears nothing of the part where the owner has it. Both work until they meet.
  * - In the same way, steps that an owner still does after it was cut off, before rule 2 stops it, are in no checkpoint:
  *   whoever goes on may do them again. `goOnNote` tells the agent so.
  */

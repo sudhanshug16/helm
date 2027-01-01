@@ -23,6 +23,7 @@ const PLACES: Record<string, WorldOptions> = {
   "two computers without a Hub": { pods: 2, hub: false, linked: pair, harness: () => "shared" },
   "a chain of four computers without a Hub": { pods: 4, hub: false, linked: (a, b) => Math.abs(a - b) === 1, harness: (i) => (i % 2 ? "own" : "shared") },
   "three computers that hear of the Hub later, one after the other": { pods: 3, hub: true, linked: pair, harness: () => "own", usesHub: ({ index, world: w }) => w.now - w.start > (1 + index) * MINUTE, lively: true },
+  "four computers without a Hub, and the owner writes at any of them": { pods: 4, hub: false, linked: pair, harness: (i) => (i % 2 ? "own" : "none"), lively: true },
   "two computers and a Hub": { pods: 2, hub: true, linked: pair, harness: (i) => (i ? "none" : "shared") },
 };
 
@@ -156,6 +157,11 @@ async function playSeed(seed: number, name: string, options: WorldOptions): Prom
   try {
     const { left, untold } = checkWork(w);
     await w.play(20 * SECOND);
+    if (w.opts.lively && w.random() < 0.6) {
+      const first = w.pods[Math.floor(w.random() * w.pods.length)]!;
+      w.note(`new messages go to ${first.name}`);
+      w.pods[0]!.core.setRunPlacement({ order: [first.id] });
+    }
     for (let i = 0; i < 6; i++) {
       for (const pod of w.pods) if (pod.helmd && !pod.asleep && w.random() < 0.5) w.note(`${pod.name} gets ${pod.say().slice(-4)}`);
       if (w.opts.lively) {
@@ -641,6 +647,57 @@ describe("who may work on", () => {
     A.sleep();
     await w.play(2 * MINUTE);
     expect([at(B, runId), held(B)]).toEqual(["B3 running", 0]);
+  });
+
+  /** C slept before A heard of the Hub, and everybody goes on with A, which B reaches over the Hub only. */
+  async function sentOverTheHub(): Promise<ReturnType<typeof stage>> {
+    let on = false;
+    const all = stage({ linked: (a, b) => a + b === 2 && a !== b, usesHub: ({ index }) => on && index < 2 });
+    const { w, A, C } = all;
+    await w.play(15 * SECOND);
+    void C.helmd!.continuity.sleeping();
+    await w.play(2 * SECOND);
+    C.sleep();
+    await w.play(6 * MINUTE);
+    on = true;
+    await w.play(MINUTE);
+    A.core.setRunPlacement({ order: [A.id] });
+    await w.play(MINUTE);
+    return all;
+  }
+
+  /** B slept after C, so nobody told B that C counts as well. C is back. */
+  async function sentByTheOneThatIsBack(): Promise<ReturnType<typeof stage>> {
+    const all = stage({ hub: false, linked: pair });
+    const { w, A, B, C } = all;
+    await w.play(15 * SECOND);
+    A.core.setRunPlacement({ order: [A.id] });
+    await w.play(5 * SECOND);
+    C.sleep();
+    await w.play(2 * MINUTE);
+    B.sleep();
+    await w.play(MINUTE);
+    C.wake();
+    await w.play(MINUTE);
+    return all;
+  }
+
+  test("a message that another computer sent is no more held up than one written here", async () => {
+    for (const before of [sentOverTheHub, sentByTheOneThatIsBack]) for (const sent of [false, true]) {
+      const { w, A, B, C } = await before();
+      const from = !sent ? A : before === sentOverTheHub ? B : C;
+      const runId = from.say();
+      expect(at(from, runId)).toBe("A1 queued");
+      await w.play(20 * SECOND);
+      expect([before.name, sent, at(A, runId), held(A)]).toEqual([before.name, sent, "A1 running", 0]);
+      // Also after it was stopped for a while.
+      await A.restart();
+      await w.play(MINUTE);
+      expect([before.name, sent, at(A, runId), held(A)]).toEqual([before.name, sent, "A2 running", 0]);
+      await w.play(6 * MINUTE);
+      expect(at(from, runId)).toBe("A2 completed");
+      w.close();
+    }
   });
 
   test("a turn that somebody who sleeps may take stays held after helmd was started again", async () => {

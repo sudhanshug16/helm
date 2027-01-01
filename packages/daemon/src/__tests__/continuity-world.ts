@@ -45,7 +45,7 @@ export interface WorldOptions {
   able?: (pod: number) => boolean;
   /** The Hub is turned on in Helm's settings there. */
   usesHub?: (pod: Computer) => boolean;
-  /** More happens: helmd is now and then started again in good order, and the owner also writes to chats of other pods. */
+  /** More happens: helmd is now and then started again in good order, and the owner also writes to chats of other pods, or wants one computer to take all turns. */
   lively?: boolean;
   /** How long after its start helmd knows of the pods it reaches directly (found through Tailscale). */
   findsPeersMs?: () => number;

@@ -295,15 +295,23 @@ export class RunRepository {
 
   /**
    * From when on a pod that has a run must have said something, by the ops, so that it is the same on every pod: when
-   * the run began. 0 when another pod sent it there, for then it may have been gone already. A hold that no op names
-   * is a claim, and a pod claims for itself.
+   * the run began. 0 while another pod sent it there and no op of its own says that it came (`accept`), for then it may
+   * have been gone already. A hold that no op names is a claim, and a pod claims for itself.
    */
   heldSince({ runId, epoch, podId }: RunHolder): number {
     const first = (where = "", ...params: SqlParam[]) =>
       this.ctx.db.get<{ pod_id: string; hlc: Hlc }>(`SELECT pod_id, hlc FROM op_log WHERE entity_id = ? ${where} ORDER BY hlc LIMIT 1`, runId, ...params);
+    const hold = "AND json_extract(payload_json, '$.fields.epoch') = ? AND json_extract(payload_json, '$.fields.pod_id') = ?";
     const began = first();
-    const given = first("AND json_extract(payload_json, '$.fields.epoch') = ? AND json_extract(payload_json, '$.fields.pod_id') = ?", epoch, podId);
-    return began && (!given || given.pod_id === podId || began.pod_id === podId) ? decodeHlc(began.hlc).wallMs : 0;
+    if (!began) return 0;
+    const sent = began.pod_id !== podId && !first(`${hold} AND pod_id = ?`, epoch, podId, podId) && !!first(hold, epoch, podId);
+    return sent ? 0 : decodeHlc(began.hlc).wallMs;
+  }
+
+  /** This pod has a run that another one sent here, and says so, once. See `heldSince`. */
+  accept(id: string): void {
+    const run = this.requireHeld(id);
+    if (!this.heldSince({ ...run, runId: run.id })) this.write(run, {});
   }
 
   /** Every non-terminal run (queued, running, waiting for input), oldest first; ties in insertion order. */

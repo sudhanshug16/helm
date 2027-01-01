@@ -121,6 +121,21 @@ test("since when a pod has a run is the same everywhere, also where a later owne
     // Sent there by another pod, which cannot know whether the laptop is still there.
     expect(since(laptop.podId, 1, sent.id)).toBe(0);
   }
+  // The laptop is there and says so, once; what it has itself needs no word.
+  const ops = laptop.oplog.count();
+  for (const id of [sent.id, sent.id, run.id]) laptop.runs.accept(id);
+  expect(laptop.oplog.count()).toBe(ops + 1);
+  expect(laptop.runs.get(sent.id)).toEqual(sent);
+  expect(() => server.runs.accept(sent.id)).toThrow(/went on elsewhere/);
+  for (const core of [server, late]) core.pullFrom(laptop);
+  for (const core of [laptop, server, late]) {
+    expect(core.runs.heldSince({ runId: sent.id, epoch: 1, podId: laptop.podId })).toBe(began + 61_000);
+    expect(core.runs.get(sent.id)).toEqual(sent);
+  }
+  // That was one hold; the next one it is given is another.
+  server.moveRun(sent.id, { podId: server.podId, epoch: 2 });
+  server.moveRun(sent.id, { podId: laptop.podId, epoch: 3 });
+  expect(server.runs.heldSince({ runId: sent.id, epoch: 3, podId: laptop.podId })).toBe(0);
 });
 
 describe("moveRun", () => {
