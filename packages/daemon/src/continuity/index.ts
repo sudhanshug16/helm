@@ -416,12 +416,13 @@ export class RunContinuity {
   }
 
   /**
-   * What waits behind a turn that goes on is wanted, however long that turn's computer was away. So is one that never
-   * began and that somebody took from `NOBODY`, or that a trigger started: its id does not say when, and none of them expires.
+   * What waits behind a turn that goes on is wanted, however long that turn's computer was away. So is one that a trigger
+   * started, or that somebody took from another computer or `NOBODY`: its id does not say since when it waits. That it began
+   * before, elsewhere, changes nothing: what it did there is in the chat, and it has not begun where it waits now.
    */
   private freshlyQueued(run: AgentRun): boolean {
     if (run.status !== "queued") return false;
-    return (!run.startedAt && (run.epoch > 1 || !!run.triggerId || !!run.topic)) || this.now - idTime(run.id) < QUEUED_FRESH_MS || !!this.runBefore(run);
+    return run.epoch > 1 || !!run.triggerId || !!run.topic || this.now - idTime(run.id) < QUEUED_FRESH_MS || !!this.runBefore(run);
   }
 
   /** Not a run that some pod left behind long ago: its pod is there, or another one will go on with it. */
