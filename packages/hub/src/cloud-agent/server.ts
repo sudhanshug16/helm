@@ -244,6 +244,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const pods = new Map<string, PodRecord>();
+  /** As they are in the state file: pods from before an update of the agent, which lack something it needs now. They keep their places. */
+  const incomplete = new Map<string, unknown>();
 
   let next = 0;
 
@@ -267,7 +269,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
 
   const persist = () => {
     const tmp = `${stateFile}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ next, pods: [...pods.values()] }, null, 2), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ next, pods: [...pods.values(), ...incomplete.values()] }, null, 2), { mode: 0o600 });
     renameSync(tmp, stateFile);
   };
 
@@ -277,8 +279,13 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       next = state.next;
       for (const raw of state.pods) {
         const rec = PodRecordSchema.safeParse(raw);
-        if (rec.success) pods.set(rec.data.userId, rec.data);
-        else log("skipped a pod in the state file that is not complete; it comes back when its owner uses it");
+        if (rec.success) {
+          pods.set(rec.data.userId, rec.data);
+          continue;
+        }
+        const { userId } = PodRecordSchema.pick({ userId: true }).safeParse(raw).data ?? {};
+        if (userId) incomplete.set(userId, raw);
+        log("skipped a pod in the state file that is not complete; it comes back when its owner uses it");
       }
     } catch (err) {
       log(`could not load state file: ${errorText(err)}`);
@@ -506,7 +513,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       ok: true,
       service: "helm-cloud-agent",
       region: opts.region,
-      podCount: pods.size,
+      podCount: pods.size + incomplete.size,
       maxPods: opts.maxPods,
       podImage,
       problem: diskProblem(),
@@ -534,10 +541,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       return c.json({ error: "invalid body", issues: parsed.error.issues }, 400);
     }
     const input = parsed.data;
-    if (!pods.has(input.userId)) {
-      const problem = pods.size >= opts.maxPods ? `all ${opts.maxPods} places on this machine are taken` : diskProblem();
-      if (problem) return c.json({ error: problem }, 507);
-    }
+    let noRoom: string | undefined;
     try {
       await inTurn(input.userId, async () => {
         const known = pods.get(input.userId);
@@ -546,6 +550,11 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         if (known?.hubApiKey !== input.hubApiKey) {
           awake.delete(input.userId);
           await containers.stop(input.containerName);
+        }
+        // Nothing may be awaited from here until the place is taken: others ask at the same moment.
+        if (!known && !incomplete.has(input.userId)) {
+          noRoom = pods.size + incomplete.size >= opts.maxPods ? `all ${opts.maxPods} places on this machine are taken` : diskProblem();
+          if (noRoom) return;
         }
         const now = new Date().toISOString();
         const rec: PodRecord = {
@@ -557,10 +566,11 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
           updatedAt: now,
         };
         pods.set(input.userId, rec);
+        incomplete.delete(input.userId);
         persist();
         await bringUp(rec);
       });
-      return c.json({ ok: true, region: opts.region });
+      return noRoom ? c.json({ error: noRoom }, 507) : c.json({ ok: true, region: opts.region });
     } catch (err) {
       log(`ensure failed for ${input.userId}: ${errorText(err)}`);
       return c.json({ error: errorText(err) }, 500);
@@ -603,7 +613,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   app.delete("/agent/pods/:userId", async (c) => {
     const userId = c.req.param("userId");
     const withData = c.req.query("data") === "1";
-    if (!pods.has(userId) && !withData) return c.json({ error: "pod not found" }, 404);
+    if (!pods.has(userId) && !incomplete.has(userId) && !withData) return c.json({ error: "pod not found" }, 404);
     try {
       await inTurn(userId, async () => {
         awake.delete(userId);
@@ -614,6 +624,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         if (rec) await containers.removeNetwork(networkOf(rec));
         if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, dirNameOf(userId)), { recursive: true, force: true });
         pods.delete(userId);
+        incomplete.delete(userId);
         persist();
       });
       return c.json({ ok: true, dataDeleted: withData });

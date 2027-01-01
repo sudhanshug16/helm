@@ -19,11 +19,11 @@ export const diskSpaceOf = (dir: string) => {
   return { free: bavail * bsize, total: blocks * bsize };
 };
 
-/** In bytes. */
+/** In whole bytes. */
 export const bytesOf = (size: string): number => {
-  const [, amount, unit] = /^(\d+)([bkmgt]?)$/i.exec(size) ?? [];
+  const [, amount, unit] = /^(\d+(?:\.\d+)?)([bkmgt]?)$/i.exec(size) ?? [];
   if (!amount) throw new Error(`"${size}" is not a size, such as 4g`);
-  return Number(amount) * 1024 ** "bkmgt".indexOf(unit!.toLowerCase() || "b");
+  return Math.floor(Number(amount) * 1024 ** "bkmgt".indexOf(unit!.toLowerCase() || "b"));
 };
 
 /** The most files and folders a person can have: each takes room on the disk that the limit in bytes does not count. */
@@ -68,8 +68,8 @@ export class PodsDisk {
   private turn: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly opts: PodsDiskOptions) {
-    this.personKb = bytesOf(opts.limits.person) / 1024;
-    this.systemKb = bytesOf(opts.limits.system) / 1024;
+    this.personKb = Math.floor(bytesOf(opts.limits.person) / 1024);
+    this.systemKb = Math.floor(bytesOf(opts.limits.system) / 1024);
     this.reserve = join(opts.root, ".reserve");
   }
 

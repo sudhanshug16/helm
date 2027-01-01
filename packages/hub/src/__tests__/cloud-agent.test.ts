@@ -152,10 +152,42 @@ test("a machine takes as many pods as it has room for, which is more than could 
   // What an 8, 16, 32 and 64 GB machine says it has.
   expect([7.6, 15.3, 30.8, 61.8].map((n) => podsThatFit(n * gib, "2560m"))).toEqual([2, 5, 10, 23]);
   expect([4, 16, 64, 128].map((n) => n - memoryForPods(n * gib) / gib)).toEqual([1, 2, 4, 4]);
+  const [, ...told] = readFileSync(join(import.meta.dir, "../../../../deploy/cloud-pods/README.md"), "utf8").match(/: (\d+) on 16 GB, (\d+) on 32 GB, (\d+) on 64 GB/)!;
+  expect(told.map(Number)).toEqual([5, 10, 23]);
+  expect(podsThatFit(16 * gib, "1.5g")).toBe(9);
   expect(() => podsThatFit(gib, "lots")).toThrow("not a size");
   const { call } = setup({ maxPods: 1 });
   expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
   expect(await call("POST", "/agent/pods/ensure", { ...ENSURE, userId: "u2" })).toMatchObject({ status: 507, body: { error: expect.stringContaining("all 1 places") } });
+});
+
+test("people who ask for a pod at the same moment don't get more places than there are", async () => {
+  const { podman, call } = setup({ maxPods: 3 });
+  const ensure = (id: string) => call("POST", "/agent/pods/ensure", { ...ENSURE, userId: id, containerName: `helm-pod-${id}` });
+  await ensure("u1");
+  const asked = await Promise.all(["u2", "u3", "u4", "u5", "u6"].map(ensure));
+  expect(asked.map(({ status }) => status).sort()).toEqual([200, 200, 507, 507, 507]);
+  expect((await call("GET", "/agent/health")).body.podCount).toBe(3);
+  expect(podman.did("run").filter((name) => !name.endsWith("-browser"))).toHaveLength(3);
+});
+
+test("who had a pod before the agent was updated keeps the place, also on a full machine", async () => {
+  const disk = { free: 900e9, total: 1000e9 };
+  const { root, call, make } = setup({ maxPods: 2, diskSpace: () => disk });
+  const ensure = (id: string, on = call) => on("POST", "/agent/pods/ensure", { ...ENSURE, userId: id, containerName: `helm-pod-${id}` });
+  await ensure("u1");
+  await ensure("u2");
+  const file = join(root, "state/pods.json");
+  // As if the new agent needed something that the old one did not write.
+  const state = JSON.parse(readFileSync(file, "utf8"));
+  for (const pod of state.pods) delete pod.browserToken;
+  writeFileSync(file, JSON.stringify(state));
+  disk.free = 20e9;
+  expect((await ensure("u1", make().call)).status).toBe(200);
+  // Another start, after the agent has written its file.
+  const { call: later } = make();
+  expect(await ensure("u3", later)).toMatchObject({ status: 507, body: { error: expect.stringContaining("all 2 places") } });
+  expect((await ensure("u2", later)).status).toBe(200);
 });
 
 test("a machine whose disk is almost full says so and takes no new pods, while the others work on", async () => {
