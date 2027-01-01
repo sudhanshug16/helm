@@ -2078,10 +2078,18 @@ export function stripChatContext(content: string): string {
 
 /** Clean a truncated JSON fragment produced when SQLite FTS slices inside a `<helm_citations>` payload. */
 function cleanTruncatedCitationJson(raw: string): string {
-  if (!/(?:^\s*…?\s*":\s*"|"\s*,\s*"(?:text|comment|author|messageId)"\s*:\s*")/.test(raw)) return raw;
+  // Fast linear-time precheck (prevents backtracking on long whitespace or plain-text inputs).
+  if (!raw.includes('":')) return raw;
+  const trimmed = raw.trimStart();
+  const afterEllipsis = trimmed.startsWith("…") ? trimmed.slice(1).trimStart() : trimmed;
+  const hasLeading = afterEllipsis.startsWith('":"') || afterEllipsis.startsWith('": "');
+  const hasKey = /",\s*"(?:text|comment|author|messageId)"\s*:\s*"/.test(raw);
+  if (!hasLeading && !hasKey) return raw;
   const pieces: string[] = [];
-  const leading = /^\s*…?\s*":\s*"((?:\\.|[^"\\])+)"/.exec(raw);
-  if (leading?.[1]) pieces.push(leading[1]);
+  if (hasLeading) {
+    const leading = /^":\s*"((?:\\.|[^"\\])+)"/.exec(afterEllipsis);
+    if (leading?.[1]) pieces.push(leading[1]);
+  }
   for (const m of raw.matchAll(/"(?:text|comment)"\s*:\s*"((?:\\.|[^"\\])+)(?:"|$)/g)) {
     if (m[1]) pieces.push(m[1]);
   }
