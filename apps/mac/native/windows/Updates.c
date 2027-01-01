@@ -178,7 +178,7 @@ static bool inspect_authenticode(const wchar_t *file_path, SigInfo *out) {
     HCRYPTMSG hMsg = NULL;
     DWORD enc = 0, ctype = 0, ftype = 0;
     if (p_cqo(CERT_QUERY_OBJECT_FILE, file_path,
-              CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBEDDED,
+              CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
               CERT_QUERY_FORMAT_FLAG_BINARY,
               0, &enc, &ctype, &ftype, &hStore, &hMsg, NULL)) {
         out->has_sig = true;
