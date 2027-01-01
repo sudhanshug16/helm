@@ -161,8 +161,9 @@ export class RunKeeper {
   /** What an op says about a run: who had it when the op was written, and maybe that it ended. */
   learnOp(by: RunHolder, status?: AgentRunStatus): void {
     this.learn(by, status);
-    // From now on the log says so, also after a restart.
-    if (by.epoch > 1 && !this.runs.get(by.runId)!.claim) this.deps.memory.drop(by.runId);
+    const run = this.runs.get(by.runId);
+    // From now on the log says who has it, also after a restart.
+    if (by.epoch > 1 && run && !run.claim && sameHold(run.holder, by)) this.deps.memory.drop(by.runId);
   }
 
   /** That pod works on without this Hub (rule 3). If it is back already, its next beat says so. */

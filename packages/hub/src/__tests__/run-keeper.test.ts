@@ -144,6 +144,8 @@ describe("who gets a run", () => {
     expect(beat({ working }).lost).toEqual([{ runId, epoch: 3, podId: server, decided: false }]);
     // The claimer began, and the Hub is started again before the op is here.
     beat({ podId: server, working: [{ runId, epoch: 3 }] });
+    // What the old owner wrote before says nothing about it, however late it comes.
+    learn([op(laptop, runId, "agent_runs", { epoch: 2, pod_id: laptop, status: "running" })]);
     restart();
     expect(beat({ working }).lost).toMatchObject([{ epoch: 3, podId: server }]);
     learn([op(server, runId, "agent_runs", { epoch: 3, pod_id: server, status: "queued" })]);
