@@ -174,7 +174,10 @@ function buildConflict(input: {
   const theirsHash = valueHash(input.theirs);
   const defaultOptions: ConflictOption[] =
     input.kind === "locked"
-      ? [{ id: "theirs", label: "Got it" }]
+      ? [
+          { id: "theirs", label: "Use the company's setting" },
+          { id: "mine", label: "Keep note of my change" },
+        ]
       : input.kind === "code_both"
         ? [
             { id: "mine", label: "Keep mine" },
