@@ -158,7 +158,7 @@ Bun.serve({
     if (method === "threads.create") return Response.json({ result: { thread: { id: params.id } } });
     if (method === "threads.send") return how === "loses" ? new Response("gone", { status: 502 }) : Response.json({ result: { message: { id: params.messageId } } });
     if (method === "threads.message") return Response.json({ result: { message: { id: params.messageId } } });
-    if (method.startsWith("system.update_")) return Response.json({ result: { repo: "example/helm", latestVersion: "9.9.9", autoUpdate: false, desktopPlatforms: ["darwin-arm64"], pods: [{ phase: "available" }], clients: [] } });
+    if (method.startsWith("system.update_")) return Response.json({ result: { repo: "example/helm", latestVersion: "9.9.9", autoUpdate: false, desktopPlatforms: ["darwin-arm64", "darwin-arm64-small"], pods: [{ phase: "available" }], clients: [] } });
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
@@ -250,13 +250,14 @@ const says = (label: string) => until(`the pill says ${label}`, () => pill()?.la
 const clipboard = () => run("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.pasteboardWithName("dev.helm.mac.test").stringForType("public.utf8-plain-text"))']).stdout.trim();
 const helmRuns = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && log().some((line) => line.msg === "hotkey" && line.data.who === "dictation"));
 /** GitHub with one release: the built app as 9.9.9. The connection breaks once, in the middle of the disk image. */
-function github(right = true, id = "dev.helm.mac.test", version = "9.9.9") {
-  const next = join(room, "next/Helm Test.app"), image = join(room, "next.dmg"), name = "Helm_9.9.9_aarch64.dmg";
+function github(right = true, id = "dev.helm.mac.test", version = "9.9.9", small = true) {
+  const next = join(room, "next/Helm Test.app"), image = join(room, "next.dmg"), name = "Helm-Small_9.9.9_aarch64.dmg";
   mkdirSync(join(room, "next"));
   for (const [program, args] of [
     ["cp", ["-c", "-R", built, next]],
     ["plutil", ["-replace", "CFBundleShortVersionString", "-string", version, join(next, "Contents/Info.plist")]],
     ["plutil", ["-replace", "CFBundleIdentifier", "-string", id, join(next, "Contents/Info.plist")]],
+    ...(small ? [] : [["plutil", ["-remove", "HelmSmallApp", join(next, "Contents/Info.plist")]] as const]),
     ["codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", "--entitlements", join(mac, "Helm.entitlements"), next]],
     ["hdiutil", ["create", "-quiet", "-srcfolder", join(room, "next"), "-format", "ULFO", image]],
   ] as const) { const did = run(program, [...args]); if (did.status !== 0) throw new Error(`${program}: ${did.stderr}`); }
@@ -340,7 +341,7 @@ async function record(mode: "both" | "screen" | "camera", transcript = false): P
 /** Something happens in the pretended helmd. */
 const happens = (event: object) => fetch(`${origin}/happens`, { method: "POST", body: JSON.stringify(event) });
 const thread = (letter: string, title: string, unreadCount: number, more: object = {}) => happens({ type: "thread.updated", thread: { id: `thr_01JZZZZZZZZZZZZZZZZZZZZZZ${letter}`, title, kind: "side_chat", status: "active", unreadCount, updatedAt: "2026-12-31T10:00:00.000Z", ...more } });
-const noticed = () => { try { return JSON.parse(read(join(own(), "notice.json"))) as { body: string; at: { chat: string }; unless_front: string }; } catch { return undefined; } };
+const noticed = () => { try { return JSON.parse(read(join(own(), "notice.json"))) as { body: string; at: { chat: string; hash: string }; unless_front: string }; } catch { return undefined; } };
 /** What the search panel shows, its rows as `<section>: <title>`. */
 const search = () => { try { return JSON.parse(read(join(own(), "search.json"))) as { open: boolean; at: string; note: string; x: number; y: number; sections: { title: string; rows: { key: string; title: string; detail: string }[] }[] }; } catch { return undefined; } };
 const rows = () => search()?.sections.flatMap((part) => part.rows.map((row) => `${part.title}: ${row.title}`)) ?? [];
@@ -364,12 +365,24 @@ const parts: Record<string, () => Promise<void>> = {
     await happens({ type: "run.started", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "running" } });
     await happens({ type: "run.finished", run: { id: "run_1", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "completed" } });
     await until("its notification", () => noticed()?.body === "Reply ready · Trip to Oslo", 3000);
+    // An agent waits for the person: said once, by the chat's name alone. A page that shows the chat says so.
+    const asking = (id: string, status: string) => happens({ type: `secret_request.${status === "pending" ? "created" : "resolved"}`, request: { id, title: "Harbour key", status, threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA" } });
+    await asking("s2", "pending");
+    await until("it is said", () => noticed()?.body === "Waiting for you · Trip to Oslo" && !noticed()!.unless_front, 3000);
+    await until("and in the menu, first", () => listed()[1] === "Trip to Oslo", 3000);
+    await asking("s2", "provided");
+    await until("answered, it goes", () => read(join(own(), "notice-gone.txt")) === "chat:thr_01JZZZZZZZZZZZZZZZZZZZZZZA" && !listed().includes("Trip to Oslo"), 3000);
+    check("a page on screen", (await asks("chat.onScreen", { threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", on: true })).ok);
+    await asking("s3", "pending");
+    await until("only when Ardia isn't in front", () => noticed()?.unless_front, 3000);
+    await asking("s3", "provided");
+    check("what is asked for is nowhere", !/Harbour/.test(read(join(own(), "asked.json")) + read(join(own(), "logs/main.jsonl")) + read(join(own(), "notice.json"))));
     // The connection breaks: it goes on where it was.
     const subscribed = () => heard().filter((line) => line.startsWith('{"kind":"subscribe"'));
     check("only what it needs", subscribed().length === 1 && !subscribed()[0]!.includes("delta") && !subscribed()[0]!.includes("sinceSeq"));
     await fetch(`${origin}/breaks`);
     await until("it listens again", () => subscribed().length === 2, 5000);
-    check(`from where it was (${subscribed()[1]})`, subscribed()[1]!.endsWith(',"sinceSeq":5}'));
+    check(`from where it was (${subscribed()[1]})`, subscribed()[1]!.endsWith(',"sinceSeq":9}'));
     await happens({ type: "run.finished", run: { id: "run_2", threadId: "thr_01JZZZZZZZZZZZZZZZZZZZZZZA", status: "failed", error: "no key" } });
     await until("a failure is said", () => noticed()?.body === "Agent run failed: no key", 3000);
     say("feed", "menu", "read");
@@ -524,6 +537,7 @@ const parts: Record<string, () => Promise<void>> = {
       say("clips", "key");
       await until("it is known as sent", () => spools().filter((spool) => spool.status === "uploaded").length === n + 1);
       await until("its link is copied", () => spools().some((spool) => clipboard() === `https://hub.example/${spool.clipId}`) && heard().filter((line) => line === "clips.publishToHub").length === n + 1, 2000);
+      await until("its notification leads to that clip", () => spools().some((spool) => noticed()?.at.hash === `clip=${spool.clipId}` && clipboard().endsWith(spool.clipId)), 2000);
       check(`before the words (${heard()})`, heard().includes("clips.transcribe") && !heard().includes("the words are there"));
     }
     await until("both have their words", () => heard().filter((line) => line === "the words are there").length === 2, 15_000);
@@ -599,6 +613,20 @@ const parts: Record<string, () => Promise<void>> = {
     await until("Helm takes the port", healthy);
     await until("and its link", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
     await until("the clip is sent", async () => (await rpc("clips.list", {})).clips?.length === 1 && spools().every((spool) => spool.status === "uploaded"));
+  },
+  /** helmd dies, and a program that says what helmd says is quicker than the next one. It isn't taken for helmd. */
+  async taken() {
+    start(); await ready();
+    const asked: string[] = [];
+    process.kill(helmdPid()!, "SIGKILL");
+    let poser: ReturnType<typeof Bun.serve> | undefined;
+    for (let i = 0; !poser && i < 200; i++) { try { poser = Bun.serve({ port: PORT, hostname: "127.0.0.1", fetch(request) { asked.push(new URL(request.url).pathname); return Response.json({ service: "helmd", podId: "here" }); } }); } catch { await wait(5); } }
+    try {
+      check("it has the port", poser);
+      await until("the menu says so", () => menu()[0] === "Helm can’t start", 8000);
+      check(`only looks (${asked})`, asked.every((path) => path === "/health"));
+    } finally { await poser?.stop(true); }
+    await until("Helm takes the port", healthy);
   },
   /** The same with one that never answers. */
   async silent() {
@@ -920,6 +948,10 @@ const parts: Record<string, () => Promise<void>> = {
     say("links", "open", "helm://chat/studio/app_1?page=home");
     await until("an App", () => opened().some((url) => url.endsWith("section:apps&bare=1#app=app_1&page=home")));
     check("nothing else", !opened().some((url) => /secret|passwd/.test(url)));
+    const token = "abcdefghijABCDEFGHIJ0123";
+    say("links", "open", `helm://join?link=${encodeURIComponent(`https://hub.example.com/join#${token}`)}`);
+    await until("joining a Hub is asked about in the settings", () => [...opened(), ...heard()].some((line) => line.includes(`section:settings&bare=1#tab=hub&join=https%3A%2F%2Fhub.example.com%2Fjoin%23${token}`)));
+    check("the log has no token", !read(join(own(), "logs/main.jsonl")).includes(token));
     say("notices", "clicked", JSON.stringify({ chat: "thr_01JZZZZZZZZZZZZZZZZZZZZZZZ" }));
     await until("the chat of a notification", () => heard().some((line) => line.includes("show_chat") && line.includes("thr_01JZZZ")), 3000);
 
@@ -1046,7 +1078,7 @@ const parts: Record<string, () => Promise<void>> = {
   /** "Update entire network", or an automatic one: helmd tells every app that listens to its events. */
   told: () => update(undefined, () => {
     const from = "https://github.com/example/helm/releases/download/v9.9.9";
-    return happens({ type: "system.update.client_command", command: { commandId: "c1", targetVersion: "9.9.9", sha256SumsUrl: `${from}/SHA256SUMS.txt`, assets: [{ platform: "darwin-arm64", name: "Helm_9.9.9_aarch64.dmg", url: `${from}/Helm_9.9.9_aarch64.dmg` }] } });
+    return happens({ type: "system.update.client_command", command: { commandId: "c1", targetVersion: "9.9.9", sha256SumsUrl: `${from}/SHA256SUMS.txt`, assets: [["darwin-arm64", "Helm"], ["darwin-arm64-small", "Helm-Small"]].map(([platform, app]) => ({ platform, name: `${app}_9.9.9_aarch64.dmg`, url: `${from}/${app}_9.9.9_aarch64.dmg` })) } });
   }),
   /** An update waits for the end of a recording, and for its way to helmd. */
   async patient() {
@@ -1063,11 +1095,13 @@ const parts: Record<string, () => Promise<void>> = {
   },
   /** A download that isn't what the release says is never put in. */
   tampered: () => refused(/isn't what the release says/, false),
-  /** Nor is somebody else's app, or another version, however right its checksum. */
+  /** Nor is somebody else's app, or another version, or the Electron app, however right its checksum. */
   async foreign() {
     await refused(/signature of the new Helm isn't right/, true, "com.example.somebody-else");
     await end();
     await refused(/another version of Helm/, true, "dev.helm.mac.test", "0.0.1");
+    await end();
+    await refused(/Helm's other Mac app in it/, true, "dev.helm.mac.test", "9.9.9", false);
   },
   /** What a crash left behind is sent at the next start, once, and not when that is turned off. */
   async reports() {

@@ -78,8 +78,9 @@ rm -rf "$out/stage"
 echo "$out/$name.app"
 
 if [ $dmg = 1 ]; then
-  # The name helmd looks for in a release: desktopAssets in packages/daemon/src/updates/release-client.ts.
-  image=$out/Helm_${version}_aarch64.dmg
+  # The name updaters look for: desktopFiles in packages/daemon/src/updates/release-client.ts, `asset` in src/install.blood. Never
+  # `Helm_…`, which is the Electron app's for every updater, install.sh and the Hub's download page.
+  image=$out/Helm-Small_${version}_aarch64.dmg
   mkdir "$out/stage"
   cp -c -R "$out/$name.app" "$out/stage/" 2>/dev/null || cp -R "$out/$name.app" "$out/stage/"
   ln -s /Applications "$out/stage/Applications"
