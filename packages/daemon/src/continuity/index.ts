@@ -385,7 +385,7 @@ export class RunContinuity {
   runBefore({ id, threadId }: { id?: AgentRun["id"]; threadId: string }): AgentRun | undefined {
     const active = this.deps.core.listActiveRuns().filter((run) => run.threadId === threadId);
     const older = id ? active.slice(0, active.findIndex((run) => run.id === id)) : active;
-    return older.findLast((run) => this.waitsOrWorks(run));
+    return this.going(older).at(-1);
   }
 
   /**
@@ -396,24 +396,36 @@ export class RunContinuity {
     if (!stays) return false;
     const { core } = this.deps;
     const active = core.listActiveRuns().filter((run) => run.threadId === threadId);
-    return active.slice(active.findIndex((run) => run.id === id) + 1).some((run) => run.podId !== core.podId && run.status !== "queued" && this.waitsOrWorks(run));
+    const newer = new Set(active.slice(active.findIndex((run) => run.id === id) + 1));
+    return this.going(active).some((run) => newer.has(run) && run.podId !== core.podId && run.status !== "queued");
   }
 
-  /** Nothing in the chat waits for this turn now: its computer is away, or it waits itself (`waitsForNewer`). */
-  aside(run: AgentRun): boolean {
-    return !this.waitsOrWorks(run) || (!!run.stays && run.status === "queued" && run.podId !== this.deps.core.podId);
+  /** The turns of a chat that a new message waits behind or joins: none that was left behind (`going`), or that waits itself (`waitsForNewer`). */
+  inChat(threadId: string, active = this.deps.core.listActiveRuns()): AgentRun[] {
+    return this.going(active.filter((run) => run.threadId === threadId))
+      .filter((run) => !(run.stays && run.status === "queued" && run.podId !== this.deps.core.podId));
   }
 
-  /** What waits behind a turn that goes on is wanted, however long that turn's computer was away. */
-  private freshlyQueued(run: AgentRun): boolean {
-    return run.status === "queued" && (this.now - idTime(run.id) < QUEUED_FRESH_MS || !!this.runBefore(run));
+  /**
+   * Those of `active` that no pod left behind long ago: their pod is there, or another one will go on with them.
+   * `active` is in order and has all earlier turns of its chats. It is walked once, for what is true of a turn hangs on
+   * the ones before it, and there can be many.
+   */
+  going(active: readonly AgentRun[]): AgentRun[] {
+    const online = new Set<string>(this.online());
+    const chats = new Set<string>();
+    return active.filter((run) => {
+      const goes = online.has(run.podId)
+        // Without a Hub no turn moves.
+        || (!run.stays && this.link.hears && !this.kept.has(run.id) && (this.isWanted(run, () => chats.has(run.threadId)) || this.checkpointOf(run) !== undefined));
+      if (goes) chats.add(run.threadId);
+      return goes;
+    });
   }
 
-  /** Not a run that some pod left behind long ago: its pod is there, or another one will go on with it. */
-  waitsOrWorks(run: AgentRun): boolean {
-    if (run.podId === this.deps.core.podId || this.online().includes(run.podId)) return true;
-    // Without a Hub no turn moves.
-    return !run.stays && this.link.hears && !this.kept.has(run.id) && (this.checkpointOf(run) !== undefined || this.freshlyQueued(run));
+  /** A queued turn whose answer is still wanted. What waits behind a turn that goes on is, however long that turn's computer was away. */
+  private isWanted(run: AgentRun, behindOne: () => boolean): boolean {
+    return run.status === "queued" && (this.now - idTime(run.id) < QUEUED_FRESH_MS || behindOne());
   }
 
   /** The pod for a new run of `thread`: where it is worked on, its own computer, or the first in the owner's order that can. */
@@ -480,7 +492,9 @@ export class RunContinuity {
 
   /** An earlier turn of the chat waits for a computer that is away. */
   waitingBefore(run: AgentRun): AgentRun | undefined {
-    return this.deps.core.listActiveRuns().find((r) => r.threadId === run.threadId && r.id !== run.id && r.stays && !this.waitsOrWorks(r));
+    const active = this.deps.core.listActiveRuns().filter((r) => r.threadId === run.threadId);
+    const going = new Set(this.going(active));
+    return active.find((r) => r.id !== run.id && r.stays && !going.has(r));
   }
 
   /** Pods that can take a turn now: this one, the ones the Hub hears, and the ones it reaches directly. */
@@ -829,8 +843,7 @@ export class RunContinuity {
     const { core } = this.deps;
     const online = this.online();
     // One that only waits for its own computer is no reason to hurry, however long that stays away.
-    const goesOn = (run: AgentRun) => online.includes(run.podId) || (core.getThread(run.threadId)?.pinnedPodId !== run.podId && this.waitsOrWorks(run));
-    return core.listActiveRuns().some(goesOn);
+    return this.going(core.listActiveRuns()).some((run) => online.includes(run.podId) || core.getThread(run.threadId)?.pinnedPodId !== run.podId);
   }
 
   /** Beat soon, for news that should not wait. */
@@ -1142,7 +1155,7 @@ export class RunContinuity {
     this.goneSince.set(run.id, since);
     const checkpoint = this.checkpointOf(run);
     // Nobody knows what it did: only its own computer can go on.
-    if (!checkpoint && !this.freshlyQueued(run)) return false;
+    if (!checkpoint && !this.isWanted(run, () => !!this.runBefore(run))) return false;
     if ((thread.pinnedPodId && thread.pinnedPodId !== core.podId) || !computers.canRun(core.podId, role)) return false;
     // The first in the owner's order goes at once, the next ones only if it does not.
     const rank = thread.pinnedPodId ? 0 : this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));

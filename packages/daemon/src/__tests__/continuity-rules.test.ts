@@ -448,6 +448,46 @@ describe("who goes on, and who does not", () => {
     }
   });
 
+  test("many messages that wait for more than a day cost the other computer nothing, and move with the turn before them", async () => {
+    for (const kept of [true, false]) {
+      // B may not work on the chat: it is kept on A, or B cannot run the agent.
+      const { w, A, B } = stage({ pods: 2, work: ENDLESS, able: (i) => kept || i === 0 });
+      const thread = A.core.createThread({ title: "Chat", ...(kept && { pinnedPodId: A.id }) });
+      await w.play(MINUTE);
+      A.sleep();
+      const say = () => B.core.sendToThread(thread.id, { authorType: "system", authorId: "watcher", content: "A comment", delivery: "followup", targetPodId: A.id }).runId!;
+      const waiting = Array.from({ length: 12 }, say);
+      await w.play(MINUTE);
+      B.sleep();
+      await w.play(25 * 60 * MINUTE);
+      B.wake();
+      await w.play(MINUTE);
+      let reads = 0;
+      const list = B.core.listActiveRuns.bind(B.core);
+      B.core.listActiveRuns = () => { reads++; return list(); };
+      const cost = (fn: () => unknown) => { reads = 0; fn(); return reads; };
+      const { continuity } = B.helmd!;
+      const last = B.core.runs.get(waiting.at(-1)!)!;
+      expect(cost(() => continuity.runBefore(last))).toBe(1);
+      expect(cost(() => continuity.inChat(thread.id))).toBe(1);
+      expect(cost(() => (continuity as unknown as { busy: (now: number) => boolean }).busy(continuity.now + MINUTE))).toBe(1);
+      expect(cost(() => B.core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Go" }))).toBeLessThan(10);
+      // Nobody wants the old ones any more, unless one before them goes on.
+      expect(continuity.inChat(thread.id).map((r) => r.id as string).filter((id) => (waiting as string[]).includes(id))).toEqual([]);
+      B.core.listActiveRuns = list;
+    }
+
+    const { w, A, B } = stage({ pods: 2, work: ENDLESS });
+    const runId = await begin(w, A);
+    const next = Array.from({ length: 12 }, () => A.say(runId));
+    await w.play(10 * SECOND);
+    for (const pod of [A, B]) pod.sleep();
+    await w.play(25 * 60 * MINUTE);
+    B.wake();
+    await w.play(5 * MINUTE);
+    expect([runId, ...next].map((id) => at(B, id).slice(0, 1))).toEqual(Array(13).fill("B"));
+  }, 30_000);
+
   test("a turn that was sent to a computer and given away meanwhile is not started there, whoever brings the message", async () => {
     // B writes to the chat of A, which hears this from B directly, and only later from the Hub that C has the turn.
     const { w, A, B, C } = stage({ linked: (a, b) => a + b === 1 });

@@ -646,7 +646,7 @@ export class AgentRuntime {
       return { runId: r.runId, threadId: thread.id, messageId: r.message.id };
     }
     // Retry pressed again because the reply was lost: that run is already there.
-    const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running") && !this.deps.continuity().aside(r)
+    const active = this.deps.continuity().inChat(thread.id).find((r) => (r.status === "queued" || r.status === "running")
       && (!input.targetPodId || r.podId === input.targetPodId));
     if (active) return { runId: active.id, threadId: thread.id };
     const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId });
@@ -701,7 +701,7 @@ export class AgentRuntime {
    */
   steer(threadId: string, message: ThreadMessage, activeRuns?: AgentRun[]): { runId: RunId; waitsFor?: RunWork[] } | undefined {
     const { core } = this.deps;
-    const runs = (activeRuns ?? core.listActiveRuns()).filter((r) => r.threadId === threadId && !this.deps.continuity().aside(r));
+    const runs = this.deps.continuity().inChat(threadId, activeRuns);
     if (!runs.length || runs.some((r) => r.podId !== core.podId || this.deps.continuity().holds(r.id))) return undefined;
     const running = runs.find((r) => r.status === "running");
     const queued = runs.find((r) => r.status === "queued");
@@ -771,7 +771,7 @@ export class AgentRuntime {
   private queueFor(message: ThreadMessage, agent: string | undefined): AgentRun | undefined {
     const { core } = this.deps;
     const { threadId } = message;
-    const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued" && !this.deps.continuity().aside(r));
+    const queued = this.deps.continuity().inChat(threadId).find((r) => r.status === "queued");
     if (queued) {
       this.leaveFor(queued, message);
       return queued;
@@ -1344,8 +1344,7 @@ export class AgentRuntime {
     const leftFor = (r: AgentRun) => history.filter((m) => r.waiting?.includes(m.id) && !isReply(m));
     const own = new Set(leftFor(run));
     const [wake] = own;
-    const waiting = core.listActiveRuns().filter((r) =>
-      r.id !== run.id && r.threadId === run.threadId && r.status === "queued" && this.deps.continuity().waitsOrWorks(r));
+    const waiting = this.deps.continuity().going(core.listActiveRuns().filter((r) => r.threadId === run.threadId)).filter((r) => r.id !== run.id && r.status === "queued");
     const held = new Set(waiting.flatMap(leftFor));
     const turn = history.filter((m) => own.has(m) || !held.has(m));
     if (!wake) return { history: turn };
