@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useHelmApp } from "../lib/helm-app";
@@ -7,9 +7,7 @@ import { ClipsView } from "../views/ClipsView";
 import { PermissionsSettings } from "../views/PermissionsSettings";
 import { installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
-import { installMockElectron } from "./mock-electron";
 
-installMockElectron();
 const { renderState } = storeHarness();
 
 test("ClipsView renders local-first Loom workspace cleanly", () => {
@@ -61,22 +59,5 @@ describe("Settings → Permissions", () => {
   test("without the app it says so", async () => {
     const { container } = await dom.mount(<PermissionsSettings />);
     expect(container.textContent).toContain("Helm app not connected");
-  });
-});
-
-describe("PermissionsManager (Linux Electron)", () => {
-  let tests: number;
-  const make = async () => {
-    const { PermissionsManager } = await import("../../electron/permissions-manager");
-    return new PermissionsManager({ onSendTestNotification: () => { tests++; } });
-  };
-  beforeEach(() => { tests = 0; });
-
-  test("reports Linux permissions and sends a test notification when requested", async () => {
-    const manager = await make();
-    expect(manager.getOsPermissions()).toMatchObject({ microphone: "granted", camera: "granted", screen: "granted", accessibility: "unsupported" });
-    await manager.requestOsPermission("notifications");
-    expect(tests).toBe(1);
-    expect(await manager.openOsPermissionSettings("camera")).toBe(false);
   });
 });

@@ -2,13 +2,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  helmAgentTemplate, newId, nowIso,
+  helmAgentTemplate, newId, nowIso, searchSnippet,
   type AgentId, type AgentRole, type AgentRun, type ChatUi, type ChatUiId, type HelmStreamEvent,
   type MessageId, type MessageOrder, type RunId, type Thread, type ThreadId, type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { Model } from "../../ardia-plugin/src/model";
 import { ChatSurface, describeRunStatus, Transcript } from "../components/chat";
-import { searchHelmd } from "../lib/search-source";
 import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
@@ -226,28 +225,14 @@ describe("C2: unified previews, search, schedules, side size, and Ardia plugin",
     expect(html).not.toContain("data-timeline-minimap");
   });
 
-  test("search strips raw <helm_*> XML and Markdown syntax from snippets", async () => {
-    const call = (async (method: string) => {
-      if (method === "threads.search") {
-        return {
-          items: [{
-            threadId,
-            title: "Invoice check",
-            snippet: "Check [INV-1042](https://billing.example/1042) with `fxDelta` <helm_point_context>\nPointed at: Secret\n</helm_point_context>",
-            updatedAt: "2027-01-02T00:00:00.000Z",
-          }],
-        };
-      }
-      return { items: [], matters: [] };
-    }) as never;
-
-    const results = await searchHelmd({ call, threads: [], tasks: [] }, "INV-1042");
-    const chatHit = results.find((r) => r.key === `chat:${threadId}`)!;
-    expect(chatHit.detail).toContain("INV-1042");
-    expect(chatHit.detail).toContain("fxDelta");
-    expect(chatHit.detail).not.toContain("https://billing.example");
-    expect(chatHit.detail).not.toContain("`");
-    expect(chatHit.detail).not.toContain("<helm_point_context>");
+  test("search strips raw <helm_*> XML and Markdown syntax from snippets", () => {
+    const raw = "Check [INV-1042](https://billing.example/1042) with `fxDelta` <helm_point_context>\nPointed at: Secret\n</helm_point_context>";
+    const detail = searchSnippet(raw, ["INV-1042"], 140);
+    expect(detail).toContain("INV-1042");
+    expect(detail).toContain("fxDelta");
+    expect(detail).not.toContain("https://billing.example");
+    expect(detail).not.toContain("`");
+    expect(detail).not.toContain("<helm_point_context>");
   });
 
   test("describeRunStatus uses canonical plain-English labels", () => {

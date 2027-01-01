@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId, helmAgentTemplate } from "@helm/protocol";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
-import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { copyChatDebugLink, hubUsable } from "../lib/chat-debug-link";
 import { useDeveloperMode } from "../lib/dev-mode";
@@ -189,21 +188,5 @@ describe("helm://chat deep links", () => {
     useHelmStore.setState({ mode: "live", threads: [], notices: [] });
     useHelmStore.getState().openDeepLink(`helm://chat/thread/${THREAD}`);
     expect(useHelmStore.getState().notices.at(-1)?.text).toContain("isn’t on the connected pod");
-  });
-
-  test("Electron main: argv parsing and protocol registration policy", () => {
-    expect(deepLinkFromArgv(["/opt/Helm/helm", "--no-sandbox", `helm://chat/thread/${THREAD}`])).toBe(`helm://chat/thread/${THREAD}`);
-    expect(deepLinkFromArgv(["helm", "helm://evil/x", "https://x"])).toBeUndefined();
-    expect(normalizeDeepLink("helm://chat/studio/app_1")).toBe("helm://chat/studio/app_1");
-    expect(normalizeDeepLink("javascript:alert(1)")).toBeUndefined();
-    expect(normalizeDeepLink(`helm://chat/thread/${"a".repeat(2000)}`)).toBeUndefined();
-
-    const registered: unknown[][] = [];
-    const app = (isPackaged: boolean) => ({ isPackaged, setAsDefaultProtocolClient: (...args: unknown[]) => { registered.push(args); return true; } });
-    expect(registerHelmProtocol(app(false), {}, ["electron", "main.cjs"])).toBe(false);
-    expect(registerHelmProtocol(app(true), {}, ["Helm"])).toBe(true);
-    expect(registerHelmProtocol(app(true), { HELM_REGISTER_PROTOCOL: "0" }, ["Helm"])).toBe(false);
-    expect(registerHelmProtocol(app(false), { HELM_REGISTER_PROTOCOL: "1" }, ["electron", "/repo/main.cjs"], "/bin/electron")).toBe(true);
-    expect(registered).toEqual([["helm"], ["helm", "/bin/electron", ["/repo/main.cjs"]]]);
   });
 });

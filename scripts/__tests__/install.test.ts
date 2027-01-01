@@ -12,7 +12,9 @@ const daemon = "helmd-0.1.0-linux-x64.tar.gz";
 const arm64Daemon = "helmd-0.1.0-linux-arm64.tar.gz";
 const macDaemon = "helmd-0.1.0-darwin-arm64.tar.gz";
 const appImage = "Helm_0.1.0_amd64.AppImage";
+const arm64AppImage = "Helm_0.1.0_aarch64.AppImage";
 const deb = "Helm_0.1.0_amd64.deb";
+const arm64Deb = "Helm_0.1.0_arm64.deb";
 const dmg = "Helm_0.1.0_aarch64.dmg";
 const sums = "SHA256SUMS.txt";
 const executable = "#!/bin/sh\nprintf 'mock helmd\\n'\n";
@@ -309,16 +311,27 @@ describe("Helm installer", () => {
     ]);
   });
 
-  test("supports --cli-only alias, Linux arm64 CLI-only installs, and never clobbers a foreign helm binary", async () => {
+  test("supports --cli-only alias, Linux arm64 desktop and CLI installs, and never clobbers a foreign helm binary", async () => {
     const fixture = releaseFixture();
+    const log = join(fixture.root, "apt-arm64.log");
     fixture.assets.set(arm64Daemon, fixture.assets.get(daemon)!);
+    fixture.assets.set(arm64AppImage, Buffer.from(executable));
+    fixture.assets.set(arm64Deb, Buffer.from("mock arm64 deb"));
     fixture.publish();
 
-    // Linux aarch64 refuses desktop install with a helpful pointer to --cli-only.
-    expect(await fixture.run([], { MOCK_ARCH: "aarch64" })).toMatchObject({
-      exitCode: 1,
-      stderr: expect.stringContaining("--cli-only"),
-    });
+    // Linux aarch64 default install gets helmd + aarch64 AppImage.
+    const armDesktop = await fixture.run([], { MOCK_ARCH: "aarch64" });
+    expect(armDesktop).toMatchObject({ exitCode: 0, stderr: "", stdout: expect.stringContaining("Helm.AppImage") });
+    expect(fixture.requests.some(({ path }) => path === fixture.downloadDir + "/" + arm64AppImage)).toBe(true);
+
+    // Linux aarch64 --deb hands the arm64 .deb to apt-get.
+    fixture.shim("sudo", '[[ $1 == -- ]]; shift; exec "$@"');
+    fixture.shim("apt-get", [
+      '[[ $1 == install && $2 == -y && -f $3 ]]',
+      'printf "%s\n" "${3##*/}" > "$APT_LOG"',
+    ].join("\n"));
+    expect(await fixture.run(["--desktop-only", "--deb"], { MOCK_ARCH: "aarch64", APT_LOG: log })).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(readFileSync(log, "utf8")).toBe(arm64Deb + "\n");
 
     // Linux aarch64 with --cli-only installs helmd + helm symlink cleanly.
     const armRes = await fixture.run(["--cli-only"], { MOCK_ARCH: "aarch64" });

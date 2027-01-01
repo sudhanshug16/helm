@@ -12,7 +12,7 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 
 | Setup | Platforms | What you get | Start here |
 | --- | --- | --- | --- |
-| **Desktop + local daemon** | macOS (Apple Silicon, 15+), Linux (`x86_64` AppImage / `.deb`) | The Helm app with its bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
+| **Desktop + local daemon** | macOS (Apple Silicon, 15+), Linux (`x86_64` & `arm64` AppImage / `.deb`) | One native Blood desktop app with bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
 | **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon), Windows ([`x64`](docs/installation.md#windows-x64)) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
 | **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
 | **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
@@ -20,7 +20,7 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 
 ## Install (macOS & Linux)
 
-Install or update the Helm app and the `helm` / `helmd` CLI (Apple Silicon macOS or `x86_64` Linux):
+Install or update the Helm app (written in Blood for macOS and Linux) and the `helm` / `helmd` CLI (Apple Silicon macOS 15+ or `x86_64` / `arm64` Linux):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
@@ -111,7 +111,7 @@ bun run dev:daemon    # start helm d (@helm/daemon) on http://127.0.0.1:4242 (+ 
 | --- | --- |
 | `bun run dev` | Run every workspace's `dev` script |
 | `bun run dev:daemon` | Run `@helm/daemon` (`helm` / `helmd`) in watch mode |
-| `bun run dev:desktop` | Run Helm's pages in Vite on http://127.0.0.1:1420, against the helmd on port 4242 (`apps/mac/scripts/build.sh` builds the Mac app; `electron:dev` in `apps/desktop` runs the Linux Electron app) |
+| `bun run dev:desktop` | Run Helm's pages in Vite on http://127.0.0.1:1420, against the helmd on port 4242 (`apps/mac/scripts/build.sh` builds the Mac app; `apps/mac/scripts/build-linux.sh` builds the Linux app) |
 | `bun run build` | Build every workspace that defines `build` |
 | `bun run check` | Typecheck all workspaces, then run all tests (logs in `node_modules/.cache/check/`) |
 | `bun run check:changed` | Typecheck all workspaces, then run only tests affected by your changes |
@@ -126,8 +126,8 @@ packages/
   hub/              @helm/hub      — Helm Hub team server, /p/<slug> proxy, OAuth, dashboard
   android-control/  @helm/android-control — Android companion protocol helpers
 apps/
-  mac/              The Helm Mac app (written in Blood + AppKit, bundles `helmd`)
-  desktop/          Helm's pages (React), the Ardia plugin, and the Linux app (Electron, bundles `helmd`)
+  mac/              The Helm desktop app for macOS and Linux (written in Blood + AppKit/GTK4, bundles `helmd`)
+  desktop/          Helm's web interface (React, served by `helmd`) and the Ardia browser plugin
   mobile/           Expo / React Native Android sideload app
 deploy/
   hub/              Docker Compose deployment for self-hosted Helm Hub

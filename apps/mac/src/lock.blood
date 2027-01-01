@@ -29,9 +29,14 @@ pub fn folder(target: str) -> str { "${target[0..target.len() - name(target).len
 /// Waits about five seconds for somebody else.
 pub fn take(target: str) -> Lock needs { helm.lock.Needs } fails { helm.install.Failed } {
     let dir = folder(target)
+    let boot = if std.os.target() is .Linux {
+        (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().clone()
+    } else {
+        helm.install.Tools.run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], [], 30).out.trim().clone()
+    }
     let me = Owner {
         token: "${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}-${std.sys.Clock.now()}", pid: std.sys.Process.pid().to_u64()
-        boot: helm.install.Tools.run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], [], 30).out.trim().clone()
+        boot
     }
     for i in 0..51 {
         try {
@@ -40,7 +45,7 @@ pub fn take(target: str) -> Lock needs { helm.lock.Needs } fails { helm.install.
             let _: Option<()> = try std.sys.Fs.symlink(std.json.encode(me), "$dir/$OWNER")
             break
         } catch { std.sys.IoError { kind, .. } => {
-            if kind != .Exists { fail helm.install.Failed { why: "macOS didn't let Helm be replaced: ${std.text.show(kind)}." } }
+            if kind != .Exists { fail helm.install.Failed { why: "Helm couldn't be replaced: ${std.text.show(kind)}." } }
             if take_over(dir, me) { break }
             if i == 50 { fail helm.install.Failed { why: BUSY.clone() } }
             std.time.sleep(std.time.millis(100))

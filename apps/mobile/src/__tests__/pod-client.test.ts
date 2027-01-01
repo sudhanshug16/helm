@@ -358,37 +358,37 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
   const rpc = installRpc({
     "system.health": () => health,
     "mesh.status": () => ({
-      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", mode: "mesh",
-      peers: [{ baseUrl: "http://100.64.0.20:4242", podId: mbaId, podName: "sudhanshu-mba", failures: 0, source: "tailscale" }],
+      podId: selfId, podName: "cloud-box", advertiseUrl: "https://cloud-box.example", mode: "mesh",
+      peers: [{ baseUrl: "http://100.64.0.20:4242", podId: mbaId, podName: "studio", failures: 0, source: "tailscale" }],
       pods: [
-        podNode({ id: selfId, name: "jalebi", baseUrl: "https://jalebi.example" }),
-        podNode({ id: mbaId, name: "sudhanshu-mba", baseUrl: "http://100.64.0.20:4242" }),
+        podNode({ id: selfId, name: "cloud-box", baseUrl: "https://cloud-box.example" }),
+        podNode({ id: mbaId, name: "studio", baseUrl: "http://100.64.0.20:4242" }),
         podNode({ id: linuxId, name: "linux-box", baseUrl: "http://127.0.0.1:4242", tailscaleIp: "100.64.0.30" }),
         podNode({ id: loopId, name: "loopback-only", baseUrl: "http://127.0.0.1:5252" }),
       ],
     }),
     "mesh.join_info": () => ({
-      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", reachable: true,
+      podId: selfId, podName: "cloud-box", advertiseUrl: "https://cloud-box.example", reachable: true,
       meshToken, joinCode: "helm-mesh:abc", peers: [],
     }),
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  await pod.addPod("https://jalebi.example", "owner-token");
+  await pod.addPod("https://cloud-box.example", "owner-token");
   pod.start();
   // Discovery runs automatically once the pod comes online.
   await waitFor(() => pod.getPods().length === 3);
 
   const [active, mba, linux] = pod.getPods();
-  expect(active).toMatchObject({ url: "https://jalebi.example", podId: selfId, name: "jalebi" });
+  expect(active).toMatchObject({ url: "https://cloud-box.example", podId: selfId, name: "cloud-box" });
   expect(active!.discoveredViaMesh).toBeUndefined();
-  expect(mba).toEqual({ url: "http://100.64.0.20:4242", podId: mbaId, name: "sudhanshu-mba", discoveredViaMesh: true });
+  expect(mba).toEqual({ url: "http://100.64.0.20:4242", podId: mbaId, name: "studio", discoveredViaMesh: true });
   expect(linux).toEqual({ url: "http://100.64.0.30:4242", podId: linuxId, name: "linux-box", discoveredViaMesh: true });
   expect(pod.getPods().some((entry) => entry.url.includes("127.0.0.1"))).toBe(false);
   expect(secure.get(podTokenKey("http://100.64.0.20:4242"))).toBe(meshToken);
   expect(secure.get(podTokenKey("http://100.64.0.30:4242"))).toBe(meshToken);
   // The active pod keeps its own owner token.
-  expect(secure.get(podTokenKey("https://jalebi.example"))).toBe("owner-token");
+  expect(secure.get(podTokenKey("https://cloud-box.example"))).toBe("owner-token");
   noTokenInStorage(meshToken);
   noTokenInStorage("owner-token");
   expect(JSON.parse(storage.get(PODS_LIST_KEY)!)).toHaveLength(3);

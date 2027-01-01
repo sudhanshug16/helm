@@ -39,8 +39,6 @@ permissions:
 env:
   BUN_VERSION: "1.4.3"
   EXPO_NO_TELEMETRY: "1"
-  # electron-builder fetches its own Electron build; the npm postinstall download is never needed here.
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   prepare:
@@ -252,20 +250,31 @@ jobs:
           7z x -y -ohelmd "archives/helmd-$VERSION-windows-x64.zip" > /dev/null # the runner's bash has no unzip
           scripts/release/smoke-helmd.sh helmd/helmd.exe "$VERSION"
 
-  # Linux Desktop (linux-x64) runs on ubuntu-22.04 with Electron. macOS Desktop is built in `release-macos`.
-  release-desktop:
-    name: Desktop (linux-x64)
+  # Helm's Linux app (apps/mac with native/linux), written in Blood: built, tested, and verified on amd64 and arm64.
+  release-linux:
+    name: Desktop (linux-${{ matrix.target }})
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x64
+            appimage_arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            target: arm64
+            appimage_arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     defaults:
       run:
         shell: bash
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      # Optional Sentry source-map upload (all three must be set). SENTRY_AUTH_TOKEN also switches the
-      # renderer / main builds to hidden source maps, which are deleted again before packaging.
+      HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
       SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
       SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
       SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
@@ -282,88 +291,86 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+          key: bun-${{ runner.os }}-${{ matrix.arch }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ matrix.arch }}-${{ env.BUN_VERSION }}-
 
-      - name: Cache Electron & electron-builder downloads
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/electron
-            ~/.cache/electron-builder
-          key: electron-linux-x64-${{ hashFiles('bun.lock', 'apps/desktop/electron-builder.yml') }}
-          restore-keys: electron-linux-x64-
+      - name: Install Linux build and runtime check dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            clang lld libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev libgtk4-layer-shell-dev \
+            libx11-dev dbus sway wtype wl-clipboard ffmpeg pipewire-bin squashfs-tools dpkg-dev binutils
+
+      - uses: ./.github/actions/setup-blood
+
+      - name: Check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          blood test
 
       - name: Install dependencies
-        # Only what Desktop and its helmd sidecar need (skips Expo / React Native: 483 packages, not 1013).
         run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
 
-      # Compiles helmd for linux-x64 as apps/desktop/resources/bin/helmd;
-      # electron-builder ships it via extraResources so Desktop works out of the box.
-      - name: Bundle helmd sidecar
+      - name: Compile helmd and build its pages
         env:
-          HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-        run: bun run --cwd apps/desktop prepare:sidecar -- --target linux-x64
-
-      # Crash & error reporting DSN, baked into main.cjs (HELM_SENTRY_DSN) and the renderer (VITE_SENTRY_DSN).
-      # Both are empty when the SENTRY_DSN secret isn't configured, which leaves reporting off.
-      - name: Build renderer and Electron bundles
-        env:
-          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
           VITE_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-        run: bun run --cwd apps/desktop build
+        run: apps/mac/scripts/prepare-linux.sh --arch ${{ matrix.arch }}
 
-      # Debug-id inject + upload the hidden renderer and main-process source maps for release helm@<version>.
-      - name: Upload source maps to Sentry
-        if: ${{ env.SENTRY_AUTH_TOKEN != '' && env.SENTRY_ORG != '' && env.SENTRY_PROJECT != '' }}
+      # Upload hidden renderer source maps once per release (amd64) when Sentry upload secrets are configured.
+      - name: Upload renderer source maps to Sentry
+        if: ${{ matrix.arch == 'amd64' && env.SENTRY_AUTH_TOKEN != '' && env.SENTRY_ORG != '' && env.SENTRY_PROJECT != '' }}
         working-directory: apps/desktop
         run: |
           set -euo pipefail
           sentry_cli() { bun x @sentry/cli@2.58.6 "$@"; }
           release="helm@${VERSION}"
           sentry_cli releases new "$release"
-          sentry_cli sourcemaps inject dist/assets dist-electron/main.cjs dist-electron/main.cjs.map
-          sentry_cli sourcemaps upload --release "$release" dist/assets dist-electron/main.cjs dist-electron/main.cjs.map
+          sentry_cli sourcemaps inject dist/assets
+          sentry_cli sourcemaps upload --release "$release" dist/assets
           sentry_cli releases finalize "$release"
 
-      # Never ship source maps in the installers (no-op when none were generated).
-      - name: Remove source maps before packaging
+      - name: Ensure no source maps are packaged
         run: |
           set -euo pipefail
-          find apps/desktop/dist -name '*.map' -type f -print -delete
-          find apps/desktop/dist-electron -maxdepth 1 -name '*.map' -type f -print -delete
-          leftover="$(grep -rlE '^//# sourceMappingURL=' apps/desktop/dist/assets apps/desktop/dist-electron/main.cjs 2>/dev/null || true)"
+          find apps/desktop/dist apps/desktop/resources/web -name '*.map' -type f -print -delete
+          leftover="$(grep -rlE '^//# sourceMappingURL=' apps/desktop/resources/web/assets 2>/dev/null || true)"
           if [ -n "$leftover" ]; then
-            echo "::error::Bundles still reference source maps: $leftover"
+            echo "::error::Web bundle still references source maps: $leftover"
             exit 1
           fi
 
-      # Artifact names come from electron-builder.yml and match release-client.ts (Helm_<version>_amd64.AppImage/deb).
-      - name: Build installers
-        working-directory: apps/desktop
+      - name: Start helmd
+        run: scripts/release/smoke-helmd.sh apps/desktop/resources/bin/helmd "$VERSION"
+
+      - name: Build AppImage and .deb
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: |
-          for attempt in 1 2 3; do
-            if bun x electron-builder --publish never --linux AppImage deb --x64 -c.extraMetadata.version="$VERSION"; then
-              exit 0
-            fi
-            echo "::warning::electron-builder attempt $attempt failed"
-            sleep 20
-          done
-          exit 1
+          HELM_SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          HELM_BACKEND_SENTRY_DSN: ${{ secrets.SENTRY_BACKEND_DSN }}
+        run: apps/mac/scripts/build-linux.sh --release --version "$VERSION" --arch ${{ matrix.arch }} --appimage --deb
 
-      - name: Collect installers
+      - name: Run private D-Bus, headless Wayland (sway), and Step 5 checks
         run: |
+          bun apps/mac/scripts/try-linux.ts
+          bun apps/mac/scripts/try-wayland-linux.ts
+          bun apps/mac/scripts/try-step5-linux.ts
+
+      - name: Verify packages and v0.2.25 handover
+        run: |
+          set -euo pipefail
+          appimage="apps/mac/build/linux/Helm_${VERSION}_${{ matrix.appimage_arch }}.AppImage"
+          deb="apps/mac/build/linux/Helm_${VERSION}_${{ matrix.arch }}.deb"
+          apps/mac/scripts/verify-linux.sh "$appimage" "$VERSION" ${{ matrix.arch }}
+          apps/mac/scripts/verify-linux.sh "$deb" "$VERSION" ${{ matrix.arch }}
+          bun apps/mac/scripts/try-handover-linux.ts "$appimage" "$deb" "$VERSION"
+
+      - name: Collect installers and checksums
+        run: |
+          set -euo pipefail
           mkdir -p release-assets
-          out=apps/desktop/release
-          cp "$out/Helm_${VERSION}_amd64.AppImage" "$out/Helm_${VERSION}_amd64.deb" release-assets/
-          ls -la release-assets
-
-      - name: Checksums
-        working-directory: release-assets
-        run: |
+          out=apps/mac/build/linux
+          cp "$out/Helm_${VERSION}_${{ matrix.appimage_arch }}.AppImage" "$out/Helm_${VERSION}_${{ matrix.arch }}.deb" release-assets/
+          cd release-assets
           for f in *; do
             case "$f" in *.sha256) continue ;; esac
             hash=$(sha256sum "$f" | cut -d' ' -f1)
@@ -373,7 +380,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-desktop-linux-x64
+          name: release-desktop-linux-${{ matrix.target }}
           path: release-assets/*
           compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
@@ -638,7 +645,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, verify-windows, release-desktop, release-macos, release-android]
+    needs: [prepare, release-daemon, verify-windows, release-linux, release-macos, release-android]
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

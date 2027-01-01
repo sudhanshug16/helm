@@ -99,7 +99,7 @@ tabs and bookmarks. Each thing shows once, and one that has a tab goes to that t
 person was last. Arrows and Enter choose; Esc, ⌘P again or a click elsewhere close it, and the keyboard is where it was. Web
 search and addresses stay with ⌘L.
 
-- **It is a window of the app** (`apps/mac/native/Search.m` on macOS, `electron/search-panel.ts` on Linux), made at the start and only hidden. A plugin of Ardia 0.2.53 has no
+- **It is a window of the app** (`apps/mac/native/Search.m` on macOS, `apps/mac/native/linux/Search.c` on Linux), made at the start and only hidden. A plugin of Ardia 0.2.53 has no
   text field that can take the keyboard over a web page.
 - **The plugin has the key,** registered while it runs: in `plugin.json` a new shortcut would have Ardia ask for approval again.
   Print keeps its place in Ardia's menu, which still shows ⌘P beside it. ⌘P is Print again in private windows, when the app

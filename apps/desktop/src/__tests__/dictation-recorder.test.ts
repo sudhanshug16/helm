@@ -1,8 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { installMockElectron } from "./mock-electron";
 import { useHelmStore } from "../store/useHelmStore";
-
-installMockElectron();
 
 /* ------------------------------ fakes ------------------------------ */
 
@@ -84,9 +81,6 @@ type Call = { method: string; params: Record<string, unknown> };
 const calls: Call[] = [];
 let handler: (method: string, params: Record<string, unknown>) => Promise<unknown> = async () => ({});
 const constraints: MediaTrackConstraints[] = [];
-const spoolEvents: string[] = [];
-let releaseFinish: (() => void) | undefined;
-let finishGate: Promise<void> = Promise.resolve();
 const inserted: string[] = [];
 /** Microphones opened, in order; `micGate` holds the next ones back (a permission prompt). */
 const opened: FakeStream[] = [];
@@ -112,23 +106,7 @@ const transcribeResult = (text: string, extra: Record<string, unknown> = {}) => 
 
 beforeAll(() => {
   for (const key of ["window", "MediaRecorder", "AudioContext", "FileReader", "navigator"]) saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
-  const bridge = {
-    dictation: {
-      updateHud: () => {},
-      startSpool: async (input: { id: string }) => ({ id: input.id, audioPath: `/spool/${input.id}.webm` }),
-      appendSpoolChunk: async () => { spoolEvents.push("append"); return { bytes: 0 }; },
-      finishSpool: async () => {
-        spoolEvents.push("finish:start");
-        await finishGate;
-        spoolEvents.push("finish:done");
-        return { spool: { audioPath: "/spool/final.webm" }, audioBase64: Buffer.from("from-disk").toString("base64") };
-      },
-      markSpool: async (input: { status: string }) => { spoolEvents.push(`mark:${input.status}`); return undefined; },
-      deleteSpool: async () => ({ ok: true }),
-      insertText: async (input: { text: string }) => { inserted.push(input.text); return { mode: "pasted" }; },
-    },
-  };
-  Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: { helmDesktop: bridge } });
+  Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: {} });
   Object.defineProperty(globalThis, "MediaRecorder", { configurable: true, writable: true, value: FakeRecorder });
   Object.defineProperty(globalThis, "AudioContext", { configurable: true, writable: true, value: FakeAudioContext });
   Object.defineProperty(globalThis, "FileReader", { configurable: true, writable: true, value: FakeFileReader });
@@ -136,6 +114,9 @@ beforeAll(() => {
     configurable: true,
     writable: true,
     value: {
+      clipboard: {
+        writeText: async (text: string) => { inserted.push(text); },
+      },
       mediaDevices: {
         enumerateDevices: async () => [],
         getUserMedia: async ({ audio }: { audio: MediaTrackConstraints }) => { constraints.push(audio);
@@ -165,13 +146,11 @@ afterAll(() => {
 
 beforeEach(() => {
   calls.length = 0;
-  spoolEvents.length = 0;
   inserted.length = 0;
   opened.length = 0;
   micGate = Promise.resolve();
   meterByte = 128;
   withScriptProcessor = true;
-  finishGate = Promise.resolve();
   handler = async (method) => {
     if (method === "dictation.transcribe") return transcribeResult("full recording text");
     if (method === "dictation.finalize") return transcribeResult("finalized text");
@@ -223,11 +202,10 @@ describe("dictation recorder fast stop path", () => {
     expect(recorder.stoppedAt - t0).toBeGreaterThanOrEqual(370);
   });
 
-  test("sends from RAM without waiting on finishSpool; spool marks queue behind it; mono 20kbps capture + prewarm", async () => {
+  test("sends from RAM with mono 20kbps capture + prewarm", async () => {
     const rec = await import("../lib/dictation-recorder");
     rec.setCachedDictationConfig({ provider: "local-http", polish: false, rawCapture: true, autoPaste: true } as never);
     withScriptProcessor = false;
-    finishGate = new Promise((resolve) => { releaseFinish = resolve; });
 
     await rec.startDictation();
     expect(calls[0]?.method).toBe("dictation.prewarm");
@@ -238,33 +216,11 @@ describe("dictation recorder fast stop path", () => {
     recorder.emit("audio");
     await rec.stopDictation({ tailDrainMs: 0 });
 
-    // Transcribed from the in-memory chunks while finishSpool is still blocked.
     const sent = transcribes();
     expect(sent).toHaveLength(1);
     expect(Buffer.from(String(sent[0]!.params.audioBase64), "base64").toString()).toBe("ram-audio");
-    expect(sent[0]!.params).toMatchObject({ mimeType: "audio/webm;codecs=opus", audioPath: expect.stringMatching(/^\/spool\//) });
+    expect(sent[0]!.params).toMatchObject({ mimeType: "audio/webm;codecs=opus" });
     expect(inserted).toEqual(["full recording text"]);
-    expect(spoolEvents).not.toContain("finish:done");
-    expect(spoolEvents).not.toContain("mark:completed");
-    await flush();
-    expect(spoolEvents).toContain("finish:start");
-    expect(spoolEvents).not.toContain("mark:completed");
-
-    releaseFinish!();
-    await flush();
-    expect(spoolEvents.slice(-2)).toEqual(["finish:done", "mark:completed"]);
-  });
-
-  test("falls back to the disk spool readback only when RAM has no chunks", async () => {
-    const rec = await import("../lib/dictation-recorder");
-    rec.setCachedDictationConfig({ provider: "local-http", polish: false, rawCapture: true } as never);
-    withScriptProcessor = false;
-    await rec.startDictation();
-    await rec.stopDictation({ tailDrainMs: 0 });
-    const sent = transcribes();
-    expect(sent).toHaveLength(1);
-    expect(Buffer.from(String(sent[0]!.params.audioBase64), "base64").toString()).toBe("from-disk");
-    expect(sent[0]!.params.audioPath).toBe("/spool/final.webm");
   });
 });
 
@@ -326,7 +282,6 @@ describe("dictation recorder PCM compaction + VAD pause-chunking", () => {
     const finalize = calls.find((c) => c.method === "dictation.finalize")!;
     expect(finalize.params).toMatchObject({
       rawText: "chunk 1. chunk 2.", provider: "gemini", alreadyPolished: true, mimeType: "audio/webm;codecs=opus",
-      audioPath: expect.stringMatching(/^\/spool\//),
     });
     expect(finalize.params.entryId).toEqual(expect.stringMatching(/^dct_/));
     expect(inserted).toEqual(["chunk 1. chunk 2."]);

@@ -2,12 +2,12 @@ import {
   DIAG_LOG_CAP_NOTE, formatDiagEntry, redactDiagEntry, redactDiagText,
   type DiagLogEntry, type PodDiagnosticsBundle,
 } from "@helm/protocol";
-import type { DesktopDiagnosticsBundle } from "./desktop-bridge";
+import type { DesktopDiagnosticsBundle } from "./helm-app";
 import type { CallSystemFn } from "./helm-client";
 import { rendererDiagnosticEntries } from "./renderer-diagnostics";
 
 /**
- * The 1-click redacted Diagnostics bundle: Electron main (`main.jsonl` tail +
+ * The 1-click redacted Diagnostics bundle: the Helm app (`main.jsonl` tail +
  * OS permissions), the renderer's in-memory ring, and the connected pod's
  * `system.diagnostics_bundle` (`helmd.jsonl` tail). Every part is optional so
  * the bundle still builds in a plain browser or with the pod offline, and the

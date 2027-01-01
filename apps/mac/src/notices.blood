@@ -49,7 +49,11 @@ pub fn show(mut app: helm.App, n: Notice) needs { helm.Quick } {
     })
     app.notices.held.insert(n.key(), n.asks)
     // A test build never makes macOS ask. What it would have shown is in its folder.
-    if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.write_text("${app.config.own}/notice.json", shown); return }
+    // On Linux, a private D-Bus test still exercises org.freedesktop.Notifications alongside notice.json.
+    if app.config.bundle != helm.RELEASED {
+        let _: Option<()> = try std.sys.write_text("${app.config.own}/notice.json", shown)
+        if !(std.os.target() is .Linux) { return }
+    }
     Native.show(shown)
 }
 
@@ -65,7 +69,10 @@ pub fn answered(mut app: helm.App, chat: str) needs { helm.Quick } {
 }
 priv fn drop(mut app: helm.App, key: str) needs { helm.Quick } {
     let _ = app.notices.held.remove(key)
-    if app.config.bundle == helm.RELEASED { Native.drop(key) } else { let _: Option<()> = try std.sys.write_text("${app.config.own}/notice-gone.txt", key) }
+    if app.config.bundle == helm.RELEASED { Native.drop(key) } else {
+        let _: Option<()> = try std.sys.write_text("${app.config.own}/notice-gone.txt", key)
+        if std.os.target() is .Linux { Native.drop(key) }
+    }
 }
 
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {

@@ -1,20 +1,15 @@
 /**
  * Renderer crash & error reporting.
  *
- * Initialized only when this build has `VITE_SENTRY_DSN` AND reporting is on
- * (Helm Desktop: the main process's "Crash & error reporting" preference;
- * plain browser: a localStorage preference). In Helm Desktop the
- * `@sentry/electron/renderer` SDK forwards events over IPC to the main
- * process (which adds native crash context); in a plain browser
- * `@sentry/browser` sends them directly. Both SDKs are lazy-loaded, so a build
- * without a DSN never downloads or runs them.
+ * Initialized only when this build has `VITE_SENTRY_DSN` AND reporting is on.
+ * `@sentry/browser` is lazy-loaded, so a build without a DSN never downloads or runs it.
  *
  * Privacy: no Session Replay (ever), no console / DOM breadcrumbs, no trace
  * headers on outgoing requests, and every event / transaction passes the
  * shared scrubber + per-session rate limiter.
  */
 import { createEventRateLimiter, scrubSentryEvent, type EventRateLimiter } from "@helm/protocol";
-import { getDesktopBridge, type DesktopTelemetryStatus } from "./desktop-bridge";
+import type { DesktopTelemetryStatus } from "./helm-app";
 
 export const RENDERER_SENTRY_DSN: string = (import.meta.env?.VITE_SENTRY_DSN ?? "").trim();
 const WEB_PREF_KEY = "helm.telemetry";
@@ -91,34 +86,19 @@ export function rendererSentryOptions(input: {
 /** Integration names never allowed in the renderer. */
 const BLOCKED_INTEGRATIONS = new Set(["Replay", "ReplayCanvas", "Feedback", "BrowserSession", "Console"]);
 
-async function start(status: { release: string; environment: string }, electron: boolean): Promise<void> {
+async function start(status: { release: string; environment: string }): Promise<void> {
   const base = rendererSentryOptions({ release: status.release, environment: status.environment });
-  if (electron) {
-    const Sentry = await import("@sentry/electron/renderer");
-    Sentry.init({
-      ...base,
-      integrations: (defaults) => [
-        ...defaults.filter((integration) => !BLOCKED_INTEGRATIONS.has(integration.name) && integration.name !== "Breadcrumbs"),
-        Sentry.breadcrumbsIntegration({ dom: false }),
-        Sentry.browserTracingIntegration(),
-        // Renderer hang (ANR) detection; no debugger attach for stack capture.
-        Sentry.eventLoopBlockIntegration({ threshold: 5000, captureStackTrace: false }),
-      ],
-    });
-    sdk = Sentry;
-  } else {
-    const Sentry = await import("@sentry/browser");
-    Sentry.init({
-      ...base,
-      dsn: RENDERER_SENTRY_DSN,
-      integrations: (defaults) => [
-        ...defaults.filter((integration) => !BLOCKED_INTEGRATIONS.has(integration.name) && integration.name !== "Breadcrumbs"),
-        Sentry.breadcrumbsIntegration({ dom: false }),
-        Sentry.browserTracingIntegration(),
-      ],
-    });
-    sdk = Sentry;
-  }
+  const Sentry = await import("@sentry/browser");
+  Sentry.init({
+    ...base,
+    dsn: RENDERER_SENTRY_DSN,
+    integrations: (defaults) => [
+      ...defaults.filter((integration) => !BLOCKED_INTEGRATIONS.has(integration.name) && integration.name !== "Breadcrumbs"),
+      Sentry.breadcrumbsIntegration({ dom: false }),
+      Sentry.browserTracingIntegration(),
+    ],
+  });
+  sdk = Sentry;
 }
 
 /**
@@ -130,18 +110,9 @@ export function initRendererSentry(): Promise<boolean> {
   if (!RENDERER_SENTRY_DSN) return Promise.resolve(false);
   initializing ??= (async () => {
     try {
-      const bridge = getDesktopBridge();
-      if (bridge) {
-        if (!bridge.telemetry) return false;
-        const status = await bridge.telemetry.get();
-        enabled = status.active;
-        if (!status.active) return false;
-        await start(status, true);
-      } else {
-        enabled = readWebTelemetryPref();
-        if (!enabled) return false;
-        await start({ release: `helm@${import.meta.env?.VITE_HELM_VERSION || "web"}`, environment: import.meta.env?.PROD ? "production" : "development" }, false);
-      }
+      enabled = readWebTelemetryPref();
+      if (!enabled) return false;
+      await start({ release: `helm@${import.meta.env?.VITE_HELM_VERSION || "web"}`, environment: import.meta.env?.PROD ? "production" : "development" });
       return true;
     } catch (error) {
       console.warn("[helm] crash reporting unavailable:", error instanceof Error ? error.message : error);

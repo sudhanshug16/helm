@@ -10,12 +10,11 @@ PATH=$tests/tools:$PATH
 need() { [[ -n $2 && -e $2 ]] || { echo "$1 is missing. $3" >&2; exit 2; }; }
 # A real binary, never a version manager's shim: with an empty HOME a shim installs every tool again.
 real_bun() { local bun=${BUN:-$(bun -e 'console.log(process.execPath)' 2>/dev/null || true)}; need bun "$bun" "Set BUN to its program." && echo "$bun"; }
-electron_bin() { local found=${ELECTRON:-$(ls "$repo"/node_modules/.bun/electron@*/node_modules/electron/dist/electron 2>/dev/null | tail -1)}; need Electron "$found" "Run bun install in the repo, or set ELECTRON." && echo "$found"; }
 # ready PROGRAM…: what every suite needs, and the programs this one needs besides.
 ready() {
   need Ardia "$ardia" "Unpack its Linux release in $cache/app, or set HELM_ARDIA_BIN."
   need Xvfb "$xvfb" "Install it, or set XVFB."
-  need "Helm's built interface" "$web/index.html" "Run apps/desktop/ardia-tests/tools/app-scratch build${SLOT:+ with SLOT=$SLOT}."
+  need "Helm's built interface" "$web/index.html" "Run bun run --cwd apps/desktop build and copy apps/desktop/dist to $web."
   for program in node python3 curl dbus-run-session "$@"; do need "$program" "$(command -v "$program" || true)" "Install it."; done
 }
 # The made-up web pages of e2e/pages.
