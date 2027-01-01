@@ -33,6 +33,7 @@ import {
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AndroidCommandQueue } from "../android/command-queue";
+import type { AttachmentStore } from "../attachments/store";
 import type { CdpBrowserPod } from "../browser/cdp-browser";
 import type { WebAppsStore } from "../browser/web-apps";
 import type { ArdiaHub } from "../browser/ardia-hub";
@@ -56,6 +57,7 @@ export interface ToolServices {
   ardiaHub: ArdiaHub;
   mcp: McpClientManager;
   cli: CliRunner;
+  attachments: AttachmentStore;
   android: AndroidCommandQueue;
   slack: () => SlackConnector | undefined;
   /** Helm-native Slack tools over the owner's saved Slack sign-in (or the bot token); registers `slack_*`. */
@@ -636,9 +638,11 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_thread_reply",
     title: "Reply in thread",
-    description: "Post a message to a thread without waking its agent.",
-    input: z.object({ threadId: ThreadId, content: z.string().min(1) }),
-    run: async (i, ctx) => ({ message: core.replyToThread(i.threadId, { ...authorOf(core, ctx), content: i.content }) }),
+    description: "Post a message to a thread without waking its agent. `files` shows the owner screenshots and other files of this computer, in this chat too: say in `content` what they are.",
+    input: z.object({ threadId: ThreadId, content: z.string().min(1), files: z.array(z.string()).max(10).optional().describe("Full paths, 25 MB each at most") }),
+    run: async (i, ctx) => ({
+      message: core.replyToThread(i.threadId, { ...authorOf(core, ctx), content: i.content, attachments: i.files?.map((path) => s.attachments.saveFile(path)) }),
+    }),
   });
 
   t({

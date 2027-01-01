@@ -12,6 +12,7 @@ on:
       - "apps/desktop/ardia-plugin/src/shared/**"
       - "deploy/cloud-pods/**"
       - "packages/daemon/scripts/build-binary.ts"
+      - "packages/daemon/src/agents/cloud-pod.ts"
       - "packages/daemon/src/browser/**"
       - "packages/daemon/src/files/**"
       - "packages/daemon/src/hub/client.ts"

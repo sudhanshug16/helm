@@ -66,6 +66,7 @@ import { HarnessAccess } from "./acp/access";
 import { discoverAcpAgents } from "./acp/discover";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
+import { cloudPodSection } from "./agents/cloud-pod";
 import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
@@ -471,7 +472,7 @@ export class HelmDaemon {
       clock: () => this.core.clock(),
       isAnchor: () => this.mesh.isAnchor(),
     });
-    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
+    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined, !!cloudPodSection(env));
     this.android = new AndroidCommandQueue(() => this.core.clock());
 
     this.ardiaHub = new ArdiaHub({
@@ -715,6 +716,7 @@ export class HelmDaemon {
       ardiaHub: this.ardiaHub,
       mcp: this.mcpClients,
       cli: this.cli,
+      attachments: this.attachments,
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
       slackWorkspace: this.slackWorkspace,
@@ -753,6 +755,7 @@ export class HelmDaemon {
       },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),
+      computer: () => cloudPodSection(env),
       hubConnected: () => this.hubClient.isConnected,
       connectorSummary: () => {
         const slack = this.slack.configured;

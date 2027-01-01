@@ -272,6 +272,9 @@ describe("MCP client + CLI discovery", () => {
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trim()).toMatch(/^\d+\.\d+/);
     await expect(cli.run({ cli: "definitely-not-a-cli" })).rejects.toThrow("not installed on this pod");
+    // A runaway build is killed before helmd and its chats. Only Linux has this.
+    cli.register({ name: "sh", path: "/bin/sh" });
+    if (process.platform === "linux") expect((await cli.run({ cli: "sh", args: ["-c", "sleep 0.2; cat /proc/$$/oom_score_adj"] })).stdout).toBe("500\n");
   });
 });
 

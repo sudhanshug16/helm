@@ -24,6 +24,7 @@ const HOME_TOOL_DIRS = [
   ".mise/shims",
   ".local/share/mise/shims",
   ".cargo/bin",
+  "go/bin",
   ".npm-global/bin",
   ".opencode/bin",
 ];

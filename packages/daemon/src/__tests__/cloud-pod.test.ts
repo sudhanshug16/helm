@@ -43,7 +43,7 @@ const env = {
 
 test("helmd knows every setting a pod is given, and there is no way in without a token", () => {
   const src = join(ROOT, "packages/daemon/src");
-  const code = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts") && !file.includes("__tests__")).map((file) => readFileSync(join(src, file), "utf8")).join("\n");
+  const code = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts") && !file.includes("__tests__")).map((file) => readFileSync(join(src, file), "utf8")).join("\n") + read("deploy/cloud-pods/start.sh");
   const names = Object.keys(env).filter((name) => name.startsWith("HELM_"));
   expect(names).toContain("HELM_PUBLIC_BROWSER_TOKEN");
   expect(names.filter((name) => !new RegExp(`\\b${name}\\b`).test(code))).toEqual([]);
@@ -57,6 +57,23 @@ test("the pod runs as a user, with its home on the data volume, and its agents s
   // Agents without a folder of their own work in helmd's.
   expect(image.match(/^WORKDIR (.+)$/gm)).toEqual([`WORKDIR ${imageEnv.HELM_CLOUD_WORKSPACE_DIR}`]);
   expect(image).not.toMatch(/no-sandbox|\|\| true/);
+});
+
+test("an agent in a pod is told what it has there, and to install what is missing; on another computer it isn't", async () => {
+  const pod = await startDaemon({ env: { HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD } }), laptop = await startDaemon({ env: {} });
+  cleanups.push(() => pod.stop(), () => laptop.stop());
+  const [inPod, elsewhere] = [pod, laptop].map(({ daemon: { core, runtime, cli } }) => {
+    (cli as unknown as { missing: unknown }).missing = { at: Date.now(), names: ["kubectl"] };
+    const role = core.roles.list()[0]!;
+    return runtime.systemPrompt(role, core.createThread({ roleId: role.id, title: "x" })).volatile;
+  });
+  expect(inPod).toContain("## This computer: a Cloud Pod");
+  expect(inPod).toContain("the shell: kubectl. Where the job needs one and no MCP server does the same, install it.");
+  expect(elsewhere).not.toContain("Cloud Pod\n");
+  expect(elsewhere).toContain("the shell: kubectl. Do not try them");
+  const run = (t: typeof pod) => t.daemon.cli.run({ cli: "definitely-not-a-cli" });
+  await expect(run(pod)).rejects.toThrow("Install it if the job needs it");
+  await expect(run(laptop)).rejects.toThrow("tell the owner what is missing");
 });
 
 test("the images and the deploy command have every folder they are built from", () => {

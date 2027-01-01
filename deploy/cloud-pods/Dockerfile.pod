@@ -32,17 +32,50 @@ RUN test -n "$HELM_BUILD_VERSION" || { echo "Add --build-arg HELM_BUILD_VERSION=
 FROM node:24-trixie-slim
 # The Cloud Pod Agent removes images with this label once a newer one has their name and no container uses them.
 LABEL helm.image=cloud-pod
+# What nearly every job needs, and is small. Agents are told what there is, and how to install the rest: when you change this, change
+# packages/daemon/src/agents/cloud-pod.ts too. The fonts are here because an open Chromium doesn't see new ones, and without them
+# emoji and all but Latin letters are empty boxes in screenshots.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client unzip \
-  && rm -rf /var/lib/apt/lists/*
+  && apt-get install -y --no-install-recommends \
+    ca-certificates chromium curl git openssh-client unzip \
+    bzip2 fd-find file imagemagick jq less lsof make patch poppler-utils procps ripgrep rsync sqlite3 tree wget xz-utils zip \
+    python-is-python3 python3-openpyxl python3-pip python3-venv \
+    fonts-droid-fallback fonts-liberation fonts-noto-color-emoji fonts-noto-core \
+  && rm -rf /var/lib/apt/lists/* \
+  && ln -s fdfind /usr/bin/fd \
+  # Where Playwright looks for channel "chrome".
+  && install -d /opt/google/chrome && ln -s /usr/bin/chromium /opt/google/chrome/chrome
+
+# Debian's gh is old, and uv it doesn't have.
+ARG GH_VERSION=2.108.0
+ARG UV_VERSION=0.14.0
+RUN set -eu; cd /tmp; \
+  case "$(dpkg --print-architecture)" in \
+    amd64) gh=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e; uv=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;; \
+    arm64) gh=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02; uv=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;; \
+  esac; \
+  curl -fsSL -o gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_$(dpkg --print-architecture).tar.gz"; \
+  curl -fsSL -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-$(uname -m)-unknown-linux-gnu.tar.gz"; \
+  printf '%s  gh.tar.gz\n%s  uv.tar.gz\n' "$gh" "$uv" | sha256sum -c; \
+  tar -xzf gh.tar.gz --no-same-owner --strip-components=2 -C /usr/local/bin --wildcards '*/bin/gh'; \
+  tar -xzf uv.tar.gz --no-same-owner --strip-components=1 -C /usr/local/bin; \
+  rm gh.tar.gz uv.tar.gz; \
+  gh --version; uv --version
 
 ARG CLAUDE_CODE_VERSION=2.1.358
 ARG CODEX_VERSION=0.180.0
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
   && npm cache clean --force \
+  && corepack enable pnpm \
   && claude --version && codex --version
 
 COPY --from=build /app/packages/daemon/dist/bin/helmd /usr/local/bin/helmd
+COPY deploy/cloud-pods/start.sh /usr/local/bin/helm-pod-start
+# helmd contains Bun, so that costs nothing. And Codex starts a login shell, which would forget the PATH below.
+RUN printf '#!/bin/sh\nBUN_BE_BUN=1 exec /usr/local/bin/helmd "$@"\n' >/usr/local/bin/bun \
+  && printf '#!/bin/sh\nBUN_BE_BUN=1 exec /usr/local/bin/helmd x "$@"\n' >/usr/local/bin/bunx \
+  && chmod 755 /usr/local/bin/bun /usr/local/bin/bunx /usr/local/bin/helm-pod-start \
+  && printf 'for dir in go/bin .cargo/bin .bun/bin .local/bin; do\n  if [ -d "$HOME/$dir" ]; then PATH="$HOME/$dir:$PATH"; fi\ndone\nunset dir\n' >/etc/profile.d/helm.sh
 
 # Not root: Claude Code refuses to skip permission prompts as root, and Chromium to start its sandbox. The home folder,
 # with the CLIs' logins and sessions, is on the data volume; ssh finds it through the user's entry, not through $HOME.
@@ -50,7 +83,11 @@ RUN usermod -l helm -d /data/home node && groupmod -n helm node \
   && install -d -o helm -g helm -m 700 /data /workspace
 USER 1000:1000
 
+# What agents install for themselves goes into the home folder, and comes first.
 ENV HOME=/data/home \
+    PATH=/data/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NPM_CONFIG_PREFIX=/data/home/.local \
+    HELM_CLOUD_POD=1 \
     HELM_HOST=0.0.0.0 \
     HELM_PORT=4242 \
     HELM_DATA_DIR=/data \
@@ -69,4 +106,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
 
 # Where helmd starts is where an agent works when its chat has no other folder.
 WORKDIR /workspace
-CMD ["sh", "-c", "mkdir -p \"$HOME\" && exec helmd"]
+CMD ["/usr/local/bin/helm-pod-start"]
