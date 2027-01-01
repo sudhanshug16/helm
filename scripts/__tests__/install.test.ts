@@ -267,6 +267,8 @@ describe("Helm installer", () => {
     const log = join(fixture.root, "mac.log");
     fixture.assets.set(macDaemon, fixture.assets.get(daemon)!);
     fixture.assets.set(dmg, Buffer.from("mock disk image"));
+    // The small app beside it is only put in by hand.
+    fixture.assets.set("Helm-Small_0.1.0_aarch64.dmg", Buffer.from("the small app"));
     fixture.publish();
     fixture.shim("hdiutil", [
       'echo "$1" >> "$MAC_LOG"',

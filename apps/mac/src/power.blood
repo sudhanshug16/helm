@@ -1,0 +1,60 @@
+/// Tells helmd that this Mac goes to sleep or woke up. On sleep, helmd says so to the person's other computers, which go on
+/// with its chats at once; without this they would first have to miss it for a while.
+///
+/// macOS waits for the app, so the sleep is held up until helmd has answered, 2 seconds at most (native/Power.m).
+namespace helm.power
+
+pub shareable extern service Native {
+    /// helmd knows, or can't be told: the Mac may sleep.
+    fn told() = "helm_power_told"
+}
+
+@derive(Copy, Eq) pub enum Say { Nothing, Sleeping, Woke }
+
+pub struct State {
+    /// What helmd is being told. Never two things at once: it holds its agents still from the first until the second.
+    priv telling: Say = .Nothing
+    /// What it has to hear after that.
+    priv next: Say = .Nothing
+    priv tries: u64 = 0
+}
+pub fn State.new() -> State { State {} }
+
+/// Right after waking there may be no helmd for a moment.
+priv const TRIES: u64 = 10
+
+/// `sleep` and `wake` come from macOS.
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "sleep" => { app.cancel("power", "again"); say(mut app, .Sleeping) }
+        "wake" => { app.power.tries = 0; say(mut app, .Woke) }
+        "again" => say(mut app, .Woke)
+        "told" => {
+            let was = app.power.telling
+            let next = app.power.next
+            app.power.telling = .Nothing
+            app.power.next = .Nothing
+            if was == .Sleeping { Native.told() }
+            if next != .Nothing { say(mut app, next); return }
+            // helmd would hold its agents still until it hears this.
+            if was == .Woke && msg.data == "no" {
+                app.power.tries += 1
+                if app.power.tries < TRIES { app.after(1000, "power", "again", "") }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn say(mut app: helm.App, what: Say) needs { helm.Quick } {
+    if app.power.telling != .Nothing { app.power.next = what; return }
+    app.power.telling = what
+    let method = if what == .Sleeping { "power.sleeping" } else { "power.woke" }
+    helm.log.info(app.config, "app", method, "")
+    app.work("power", "told", method)
+}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    if helm.helmd.rpc(config, job.data, "{}", 2000).is_ok() { "yes" } else { "no" }
+}

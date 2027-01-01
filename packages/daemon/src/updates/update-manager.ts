@@ -4,7 +4,7 @@ import {
   type PeerUpdateRequest, type PodUpdateState, type UpdateApplyInput, type UpdateApplyResult,
   type UpdateComponent, type UpdateConfig, type UpdatePhase, type UpdateReason,
 } from "@helm/protocol";
-import { CHECKSUM_NAME, daemonAsset, desktopAssets, desktopCommandAssets, type Release, type ReleaseClient } from "./release-client";
+import { CHECKSUM_NAME, daemonAsset, desktopAsset, desktopCommandAssets, type Release, type ReleaseClient } from "./release-client";
 import { isNewerVersion } from "./semver";
 import type { DesktopInstallation, UpdateInstaller } from "./installer";
 import { errorMessage } from "../util/log";
@@ -44,6 +44,10 @@ type Retry = { count: number; after: number };
 type LocalPhase = Pick<PodUpdateState, "phase" | "detail" | "error" | "progressPercent" | "updatedAt">;
 type UpdateTarget = UpdateApplyResult["targets"][number];
 type PlannedPeer = { url: string; status: PeerUpdateStatus; components: UpdateComponent[]; clients: ConnectedClientInfo[] };
+
+/** The phase of a pod that isn't updating. One that is behind but can't update itself, a Cloud Pod, is not up to date. */
+const restingPhase = (release: Release, pod: Pick<PodUpdateState, "updateAvailable" | "daemonVersion">): UpdatePhase =>
+  pod.updateAvailable ? "available" : isNewerVersion(release.version, pod.daemonVersion) ? "idle" : "up_to_date";
 
 export class UpdateManager {
   private latest?: Release;
@@ -164,7 +168,7 @@ export class UpdateManager {
         if (this.stopped || repo !== this.config().repo) return this.emitSummary();
         this.latest = release;
         this.checkedAt = this.time();
-        if (!this.localJob && !this.restartPending) this.setPhase(this.localState().updateAvailable ? "available" : "up_to_date");
+        if (!this.localJob && !this.restartPending) this.setPhase(restingPhase(release, this.localState()));
       } catch (error) {
         if (!this.stopped && repo === this.config().repo) {
           this.checkedAt = this.time();
@@ -364,17 +368,17 @@ export class UpdateManager {
   ): UpdateComponent[] {
     const result: UpdateComponent[] = [];
     const { pod, platform, desktopKind } = state;
-    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app.
-    if (local && daemon && this.opts.installer.bundledDesktopApp?.()) desktop = true;
-    const supportedDaemon = platform ? !!daemonAsset(release, platform) : pod.availableComponents?.includes("daemon");
+    let supportedDesktop = pod.availableComponents?.includes("desktop") ?? false;
+    if (platform && desktopKind) supportedDesktop = !!desktopAsset(release, platform, desktopKind);
+    let supportedDaemon = platform ? !!daemonAsset(release, platform) : pod.availableComponents?.includes("daemon") ?? false;
+    // A helmd bundled inside the signed Helm.app only updates by replacing the whole app. A release can lack the small one.
+    if (local && daemon && this.opts.installer.bundledDesktopApp?.()) {
+      desktop = true;
+      supportedDaemon &&= supportedDesktop || !pod.desktopInstalled;
+    }
     if (daemon && supportedDaemon && isNewerVersion(release.version, pod.daemonVersion) &&
         (!local || this.canRetry(release, "daemon", reason))) result.push("daemon");
 
-    let supportedDesktop = pod.availableComponents?.includes("desktop") ?? false;
-    if (platform && desktopKind) {
-      const suffixes = desktopKind === "app" ? [".dmg"] : desktopKind === "appimage" ? [".AppImage"] : [];
-      supportedDesktop = desktopAssets(release, platform).some(({ name }) => suffixes.some((suffix) => name.endsWith(suffix)));
-    }
     if (desktop && supportedDesktop && pod.desktopInstalled && (!pod.desktopVersion || isNewerVersion(release.version, pod.desktopVersion)) &&
         (!local || this.canRetry(release, "desktop", reason))) result.push("desktop");
     return result;
@@ -612,7 +616,7 @@ export class UpdateManager {
         availableComponents, updateAvailable: availableComponents.length > 0,
         ...(error ? { phase: "error", error } :
           ["idle", "available", "up_to_date"].includes(pod.phase) && release
-            ? { phase: availableComponents.length ? "available" : "up_to_date" } : {}),
+            ? { phase: restingPhase(release, { ...pod, updateAvailable: availableComponents.length > 0 }) } : {}),
       });
       if (!error) clients.push(...peer.clients);
     }

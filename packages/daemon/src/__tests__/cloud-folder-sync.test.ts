@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import type { HubSyncFileEntry } from "@helm/protocol";
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { CLOUD_FOLDER_MARKER, CloudFolderUnavailableError, scanLocalDirectory, syncDirectoryWithHub } from "../files/cloud-folder-sync";
 import { HubSyncRelay, type HubSyncRelayDeps } from "../hub/sync-relay";
+import { makeMember } from "./hub-helper";
 
 /** The real sync function and transport of two pods, against a real Hub on a port of its own. */
 let root: string, hub: HubServer, conn: { url: string; apiKey: string }, userId: string;
@@ -38,13 +40,8 @@ const putHubBack = () => whileHubIsStopped((data, backup) => {
 });
 
 async function useNewAccount(url: string, email: string) {
-  const made = (await (await fetch(`${url}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email }),
-  })).json()) as { user: { id: string }; apiKey: { key: string } };
-  userId = made.user.id;
-  conn = { url, apiKey: made.apiKey.key };
+  conn = { url, apiKey: await makeMember(hub, { email }) };
+  userId = hub.store.getUserByEmail(email)!.id;
 }
 
 beforeEach(async () => {
@@ -602,6 +599,27 @@ test("a file replaced by a folder while it was edited elsewhere: both stay, and 
     expect(await pod.sync()).toMatchObject({ deleted: 0, problems: [{ message: "Another file or folder here is in its way." }] });
   }
   expect([a.read("report/x.txt"), b.read("report")]).toEqual(["in it", "edited on b"]);
+});
+
+test("a file named .git that an old Helm put on the Hub is left alone there and here", async () => {
+  const { a, b } = await twoPods({ "notes.txt": "n" });
+  const pointer = "gitdir: ../repo/.git/worktrees/app\n";
+  // As an old Helm did, on the Hub and in its own record.
+  await hub.app.request(`/api/sync/files/content?${new URLSearchParams({ namespace: "workspace", path: "app/.git", expectedVersion: "0", sha256: createHash("sha256").update(pointer).digest("hex") })}`, {
+    method: "PUT", headers: { authorization: `Bearer ${conn.apiKey}` }, body: pointer,
+  });
+  const { version, sha256 } = onHub().get("app/.git")!;
+  const record = JSON.parse(readFileSync(join(root, "a.json"), "utf8"));
+  record.files["app/.git"] = { sha256, version, executable: false };
+  writeFileSync(join(root, "a.json"), JSON.stringify(record));
+  a.write("app/.git", "gitdir: somewhere else\n");
+  b.write("app/.git", "gitdir: here\n");
+  for (const pod of [a, b, a]) expect(await pod.sync()).toMatchObject({ uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0, problems: [] });
+  expect([a.read("app/.git"), b.read("app/.git"), onHub().get("app/.git")?.sha256]).toEqual(["gitdir: somewhere else\n", "gitdir: here\n", sha256]);
+  // And a device that doesn't have it doesn't get it.
+  const c = new Pod("c");
+  expect(await c.sync()).toMatchObject({ downloaded: 1, problems: [] });
+  expect(c.files()).toEqual(["notes.txt"]);
 });
 
 describe.skipIf(!caseMakesNoDifference)("names that differ only in upper and lower case", () => {

@@ -54,6 +54,8 @@ export interface StoredCloudPod {
   region: string;
   containerName: string;
   ownerToken: string;
+  /** The pod's own Hub key. */
+  hubApiKey: string;
   status: HubCloudPodStatus;
   lastError: string | null;
   lastSeenAt: string | null;
@@ -110,6 +112,7 @@ interface CloudPodRow {
   region: string;
   container_name: string;
   owner_token: string;
+  hub_api_key: string;
   status: HubCloudPodStatus;
   last_error: string | null;
   last_seen_at: string | null;
@@ -183,6 +186,7 @@ function toCloudPod(r: CloudPodRow): StoredCloudPod {
     region: r.region,
     containerName: r.container_name,
     ownerToken: r.owner_token,
+    hubApiKey: r.hub_api_key,
     status: r.status,
     lastError: r.last_error,
     lastSeenAt: r.last_seen_at,
@@ -227,8 +231,20 @@ export class HubSyncCloudStore {
     return reread?.mesh_token ?? candidate;
   }
 
+  /**
+   * After keys stopped: the mesh gets a token which the devices that had them do not know, and only computers known to
+   * have a key that works keep their place, because the others are sent that token. So one that has not announced itself
+   * since the Hub began to note the key (`key_id` is null) goes too. It is back with its next announce.
+   */
+  renewMesh(userId: string): void {
+    this.db.query(`DELETE FROM hub_mesh_peers WHERE user_id = ?1 AND (key_id IS NULL
+      OR key_id NOT IN (SELECT id FROM hub_api_keys WHERE user_id = ?1 AND revoked_at IS NULL))`).run(userId);
+    this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
+  }
+
   upsertMeshPeer(
     userId: string,
+    keyId: string,
     peer: {
       podId: string;
       podName: string;
@@ -243,9 +259,10 @@ export class HubSyncCloudStore {
     this.db
       .query(
         `INSERT INTO hub_mesh_peers
-           (user_id, pod_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
-         VALUES ($user, $podId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
+           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
+         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
          ON CONFLICT(user_id, pod_id) DO UPDATE SET
+           key_id = excluded.key_id,
            pod_name = CASE WHEN excluded.pod_name <> '' THEN excluded.pod_name ELSE hub_mesh_peers.pod_name END,
            advertise_url = excluded.advertise_url,
            tailscale_ip = excluded.tailscale_ip,
@@ -257,6 +274,7 @@ export class HubSyncCloudStore {
       .run({
         user: userId,
         podId: peer.podId,
+        keyId,
         podName: peer.podName,
         advertiseUrl: peer.advertiseUrl,
         tailscaleIp: peer.tailscaleIp ?? null,
@@ -581,11 +599,20 @@ export class HubSyncCloudStore {
     return [...new Set(rows.map((r) => r.sha256))];
   }
 
-  /** Whether any file, or any kept version of one, of any user still needs this content. */
-  isBlobReferenced(sha256: string): boolean {
+  /** The content of a user's files and of what the Hub kept of them, to be removed with the account. */
+  userBlobs(userId: string): string[] {
+    const rows = this.db
+      .query("SELECT sha256 FROM hub_sync_files WHERE user_id = $user AND sha256 IS NOT NULL UNION SELECT sha256 FROM hub_sync_file_versions WHERE user_id = $user")
+      .all({ user: userId }) as { sha256: string }[];
+    return rows.map((r) => r.sha256);
+  }
+
+  /** Whether any file, or any kept version of one, of any user still needs this content; `except` one user. */
+  isBlobReferenced(sha256: string, except = ""): boolean {
     return this.db
-      .query("SELECT 1 FROM hub_sync_files WHERE sha256 = $sha UNION ALL SELECT 1 FROM hub_sync_file_versions WHERE sha256 = $sha LIMIT 1")
-      .get({ sha: sha256 }) !== null;
+      .query(`SELECT 1 FROM hub_sync_files WHERE sha256 = $sha AND user_id <> $except
+              UNION ALL SELECT 1 FROM hub_sync_file_versions WHERE sha256 = $sha AND user_id <> $except LIMIT 1`)
+      .get({ sha: sha256, except }) !== null;
   }
 
   // -- Multi-region Cloud Pod Hosts ----------------------------------------
@@ -714,6 +741,7 @@ export class HubSyncCloudStore {
     region: string;
     containerName: string;
     ownerToken: string;
+    hubApiKey: string;
     status: HubCloudPodStatus;
     lastError?: string | null;
     lastSeenAt?: string | null;
@@ -723,11 +751,11 @@ export class HubSyncCloudStore {
     const id = existing?.id ?? newHubId("cpod");
     this.db
       .query(
-        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, status, last_error, last_seen_at, created_at, updated_at)
-         VALUES ($id, $user, $host, $region, $container, $token, $status, $err, $seen, $now, $now)
+        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, hub_api_key, status, last_error, last_seen_at, created_at, updated_at)
+         VALUES ($id, $user, $host, $region, $container, $token, $key, $status, $err, $seen, $now, $now)
          ON CONFLICT(user_id) DO UPDATE SET
            host_id = excluded.host_id, region = excluded.region, container_name = excluded.container_name,
-           owner_token = excluded.owner_token, status = excluded.status, last_error = excluded.last_error,
+           owner_token = excluded.owner_token, hub_api_key = excluded.hub_api_key, status = excluded.status, last_error = excluded.last_error,
            last_seen_at = COALESCE(excluded.last_seen_at, hub_cloud_pods.last_seen_at), updated_at = excluded.updated_at`,
       )
       .run({
@@ -737,12 +765,38 @@ export class HubSyncCloudStore {
         region: input.region.trim().toLowerCase(),
         container: input.containerName,
         token: input.ownerToken,
+        key: input.hubApiKey,
         status: input.status,
         err: input.lastError ?? null,
         seen: input.lastSeenAt ?? null,
         now,
       });
+    this.db.query("INSERT INTO hub_cloud_files (user_id, host_id) VALUES (?, ?) ON CONFLICT DO UPDATE SET forgotten_pod = 0").run(input.userId, input.hostId);
     return this.getCloudPodByUser(input.userId)!;
+  }
+
+  /** The hosts that have files of a user, also from a container they no longer have. */
+  hostsWithFiles(userId: string): StoredCloudHost[] {
+    return (this.db.query("SELECT h.* FROM hub_cloud_hosts h JOIN hub_cloud_files f ON f.host_id = h.id WHERE f.user_id = ?").all(userId) as CloudHostRow[]).map(toCloudHost);
+  }
+
+  /** Whether a host may still run a container of a user that the Hub has no record of any more. */
+  setPodForgotten(userId: string, hostId: string, forgotten: boolean): void {
+    this.db.query("UPDATE hub_cloud_files SET forgotten_pod = ? WHERE user_id = ? AND host_id = ?").run(forgotten ? 1 : 0, userId, hostId);
+  }
+
+  forgottenPods(): { userId: string; host: StoredCloudHost }[] {
+    const rows = this.db.query("SELECT f.user_id, h.* FROM hub_cloud_files f JOIN hub_cloud_hosts h ON h.id = f.host_id WHERE f.forgotten_pod = 1").all() as (CloudHostRow & { user_id: string })[];
+    return rows.map((row) => ({ userId: row.user_id, host: toCloudHost(row) }));
+  }
+
+  /** The email addresses of everybody who has files on a host. */
+  filesOnHost(hostId: string): string[] {
+    return (this.db.query("SELECT u.email FROM hub_users u JOIN hub_cloud_files f ON f.user_id = u.id WHERE f.host_id = ? ORDER BY u.email").all(hostId) as { email: string }[]).map((r) => r.email);
+  }
+
+  cloudFilesDeleted(userId: string, hostId: string): void {
+    this.db.query("DELETE FROM hub_cloud_files WHERE user_id = ? AND host_id = ?").run(userId, hostId);
   }
 
   getCloudPodByUser(userId: string): StoredCloudPod | null {

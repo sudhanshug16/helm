@@ -171,6 +171,11 @@ export class StudioService {
     this.jobs = new StudioAskJobs(this.store, opts.clock, this.buildAsk.bind(this), opts.logger, this.live);
   }
 
+  /** Apps being edited and actions being carried out: what would be cut off if helmd stopped now. */
+  get working(): number {
+    return this.jobs.working + this.runningActions.size;
+  }
+
   // ---------------------------------------------------------------------------
   // Apps, drafts, history
   // ---------------------------------------------------------------------------

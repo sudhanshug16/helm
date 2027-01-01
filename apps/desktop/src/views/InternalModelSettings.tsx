@@ -188,7 +188,7 @@ export function InternalModelForm({ config, available, effective, reload, loadin
     <div className="grid gap-3 md:grid-cols-3">
       {cloud && <label className="label">Provider<select className="field" value={provider} onChange={(e) => {
         const next = e.target.value as InternalCloudProvider;
-        update({ provider: next, model: INTERNAL_CLOUD_DEFAULT_MODELS[next], ...(next === "openai-compatible" ? {} : { baseUrl: undefined }) });
+        update({ provider: next, model: INTERNAL_CLOUD_DEFAULT_MODELS[next], apiKeyEnvOrRef: undefined, ...(next === "openai-compatible" ? {} : { baseUrl: undefined }) });
       }}>
         {InternalCloudProvider.options.map((p) => <option key={p} value={p}>{providerLabels[p]} ({INTERNAL_CLOUD_DEFAULT_MODELS[p]})</option>)}
       </select></label>}
@@ -199,7 +199,7 @@ export function InternalModelForm({ config, available, effective, reload, loadin
         <option value="">Backend default</option>
         {efforts.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}</select></label>
       {cloud && <label className="label">Credential<input className="field font-mono text-sm" spellCheck={false} value={draft.apiKeyEnvOrRef ?? ""}
-        onChange={(e) => update({ apiKeyEnvOrRef: e.target.value || undefined })} placeholder={credentialHint(provider) || "env:VAR or secret:name"} /></label>}
+        onChange={(e) => update({ apiKeyEnvOrRef: e.target.value || undefined })} placeholder={credentialHint(provider, draft.baseUrl)} /></label>}
       {cloud && <label className="label">Base URL<input className="field font-mono text-sm" type="url" value={draft.baseUrl ?? ""} required={provider === "openai-compatible"}
         onChange={(e) => update({ baseUrl: e.target.value || undefined })} placeholder={provider === "openai-compatible" ? "https://proxy.example/v1" : "provider default"} /></label>}
     </div>

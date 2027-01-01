@@ -1,0 +1,31 @@
+namespace helm.link
+
+test "a key fits only when it is the same, and none never fits" {
+    assert same_key("abc", "abc")
+    assert !same_key("abd", "abc")
+    assert !same_key("ab", "abc")
+    assert !same_key("", "")
+}
+
+test "nothing that starts a recording is on the list" {
+    assert known_call("app.status")
+    assert known_call("recorder.open")
+    for m in ["dictation.start", "recorder.start", "screen.capture", "App.status", ""] { assert !known_call(m) }
+}
+
+test "a place helmd would end the link over is never asked for" {
+    let app = helm.App.new(helm.Config { port: 4242 })
+    app.link.up = true
+    show(mut app, .Chat("thr_01JZZZZZZZZZZZZZZZZZZZZZZZ"), "ardia", "shown 1")
+    show(mut app, .Page("/app/?popout=section:apps&bare=1#app=app_1"), "ardia", "shown 2")
+    show(mut app, .Page("/app/?popout=section:agents&bare=1"), "ardia", "shown 3")
+    show(mut app, .Tab("tab-1"), "search", "shown 4")
+    assert app.take_frames().len() == 4
+    for id in ["foo", "", "thr_1", "thr_01jzzzzzzzzzzzzzzzzzzzzzzz", "thr_01JZZZZZZZZZZZZZZZZZZZZZZI", "app_01JZZZZZZZZZZZZZZZZZZZZZZZ", "thr_ééééééééééééé"] { show(mut app, .Chat(id.clone()), "ardia", "shown") }
+    for path in ["", "/app/", "/app/zz", "/app/?popout=section:&bare=1", "/app/?popout=section:agents&bare=12", "/app/?popout=section:agents&bare=1#a b", "/app/?popout=section:Agents&bare=1"] { show(mut app, .Page(path.clone()), "ardia", "shown") }
+    show(mut app, .Tab(""), "search", "shown")
+    assert app.take_frames().is_empty()
+    // And nobody waits for it: it is opened by its address.
+    let .Some(m) = app.next() else { assert false; return }
+    assert m.to == "ardia" && m.data == "no"
+}

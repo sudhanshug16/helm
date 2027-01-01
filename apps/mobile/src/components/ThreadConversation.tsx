@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import type { MessageId, PodId, ThreadId, ThreadMessage } from "@helm/protocol";
+import { cutShortText, runningCommands, waitingMessages, type MessageId, type PodId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { AttachSheet, RunOnSheet } from "./ComposerSheets";
 import {
-  ActiveRunBar, LiveMessageBubble, MessageBubble, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
+  ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
@@ -13,7 +13,7 @@ import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
 import { mergeMessages, messageDetails, messagePage } from "../lib/tool-preview";
 
-type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage };
+type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage; note?: string; waits?: boolean };
 
 /** What the button of an unsent message does now. Offline, a waiting one can only wait. */
 function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
@@ -84,7 +84,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     if (!live) return;
     let active = true;
     void pod.rpc("threads.messages", messagePage(threadId)).then((page) => {
-      chats.savePage(threadId, page.items);
+      chats.savePage(threadId, page.items); // Shown also when the phone has no room for it.
       if (!active) return;
       setMessages((current) => mergeMessages(current, page.items));
       if (!pagedOlder.current) setCursor(page.nextCursor);
@@ -161,20 +161,34 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     try { await streamStore.retryThread(threadId); } catch (failure) { setError(errorText(failure)); } finally { setRetrying(false); }
   }
 
-  const liveStream = threadLive.live;
+  const { live: liveStream, activeRun, queuedRuns, lastRun } = threadLive;
+  const commands = runningCommands(liveStream?.toolCalls ?? []).length > 0;
   const rows = useMemo<Row[]>(() => {
-    const list: Row[] = messages.map((message) => ({ kind: "message", key: message.id, message }));
+    const later = waitingMessages(activeRun && queuedRuns || [], threadId);
+    // A reply can be in several parts, with messages between them: the note is under the last.
+    const noted = new Set<string>();
+    const rows = messages.map((message, index): Row & { kind: "message" } => {
+      const ends = message.authorType === "agent" && !(message.runId && noted.has(message.runId));
+      if (message.runId) noted.add(message.runId);
+      const note = ends ? cutShortText(message.toolCalls, lastRun?.id === message.runId ? lastRun : undefined, messages[index - 1]?.authorType === "owner") : undefined;
+      return { kind: "message", key: message.id, message, ...(note && { note }) };
+    });
+    // Newest first: what waits for a later run stands below the reply that goes on.
+    const waiting = rows.filter(({ message }) => later.has(message.id));
+    if (waiting[0]) {
+      waiting[0].note = commands ? "Waits while commands run" : "Waits until Helm is done";
+      waiting[0].waits = waiting.some(({ message }) => message.authorType === "owner");
+    }
+    const list: Row[] = [...waiting, ...rows.filter(({ message }) => !later.has(message.id))];
     if (liveStream && !messages.some((message) => message.id === liveStream.messageId)) {
-      list.unshift({ kind: "live", key: `live-${liveStream.messageId}`, live: liveStream });
+      list.splice(waiting.length, 0, { kind: "live", key: `live-${liveStream.messageId}`, live: liveStream });
     }
     for (const entry of entries) {
       if (entry.threadId === threadId && !messages.some((message) => message.id === entry.id)) list.unshift({ kind: "unsent", key: entry.id, entry });
     }
     return list;
-  }, [entries, liveStream, messages, threadId]);
+  }, [activeRun, commands, entries, lastRun, liveStream, messages, queuedRuns, threadId]);
 
-  const activeRun = threadLive.activeRun;
-  const lastRun = threadLive.lastRun;
   const failedRun = !activeRun && lastRun?.status === "failed" && lastRun.id !== dismissedRunId ? lastRun : undefined;
 
   const bottomOfHistory = threadLive.pendingSecrets.length > 0 ? (
@@ -222,14 +236,17 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
           ? <UnsentMessage entry={item.entry} retryLabel={retryLabel(item.entry, live)} onRetry={() => outbox.retry(item.entry.id)} onDiscard={() => outbox.discard(item.entry.id)} />
           : item.kind === "live"
           ? <LiveMessageBubble live={item.live} roleName={roleName} />
-          : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined}
-              machineLabel={machineLabelFor(item.message.podId)} onLoadDetails={loadDetails} />}
+          : <View>
+              <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined}
+                machineLabel={machineLabelFor(item.message.podId)} onLoadDetails={loadDetails} />
+              {item.note ? <MessageNote text={item.note} mine={item.message.authorType !== "agent"} onSendNow={item.waits ? () => void cancelRun() : undefined} busy={cancelling} /> : null}
+            </View>}
         initialNumToRender={16}
         windowSize={11}
       />
       <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} activeToolName={threadLive.activeToolName} waitsFor={waitsFor(activeRun)} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} doing={threadLive.doing} waitsFor={waitsFor(activeRun)} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
@@ -244,7 +261,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         onSend={send}
         disabled={readOnly || connection.state === "unpaired"}
         offline={!live}
-        placeholder={roleName ? `Message ${roleName}` : "Message"}
+        placeholder={commands ? "Message… commands go on" : roleName ? `Message ${roleName}` : "Message"}
         files={files}
         onRemoveFile={(file) => setFiles((current) => current.filter((other) => other !== file))}
         onAttach={canUseFiles ? () => setSheet("attach") : undefined}

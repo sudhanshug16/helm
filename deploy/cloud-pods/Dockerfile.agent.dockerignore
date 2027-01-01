@@ -1,0 +1,14 @@
+# Build-context allowlist for Dockerfile.agent (context = repo root).
+*
+!package.json
+!bun.lock
+!tsconfig.base.json
+!packages/protocol
+!packages/hub
+!deploy/cloud-pods/seccomp.json
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Hono } from "hono";
-import { isAdmin, principalLabel, type HubEnv } from "../auth";
+import { isAdmin, principalLabel, principalUser, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 
 /**
@@ -9,6 +9,9 @@ import type { HubContext } from "../context";
  *
  *   /git/users/<userId>.git/*   — a user's personal automations repo
  *   /git/org/shared.git/*       — the org's shared automations repo
+ *
+ * Everybody pulls the org's repo, and only admins push to it: what is in it runs on everybody's computers. A personal
+ * repo is for its user alone, also when an admin asks, for the same reason.
  *
  * Auth is HTTP Basic (any username; password = a Hub API key or the admin
  * key). The protocol itself is delegated to `git http-backend` (CGI).
@@ -151,17 +154,19 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const principal = ctx.auth.resolveRequest(c.req.raw);
     if (!principal) return challenge();
+    c.set("principal", principal);
 
     const push = isPushRequest(rest, url.search.slice(1));
     let repoPath: string;
     if (target.kind === "user") {
-      if (!ctx.store.getUser(target.userId)) return c.json({ error: "unknown repository" }, 404);
-      const owner = principal.kind === "user" && principal.user.id === target.userId;
-      if (!owner && !isAdmin(principal)) return c.json({ error: "forbidden" }, 403);
+      if (principalUser(principal)?.id !== target.userId) return c.json({ error: "forbidden" }, 403);
       repoPath = userRepoPath(ctx, target.userId);
     } else {
-      if (push && !ctx.orgRepoWritable && !isAdmin(principal)) return c.json({ error: "org repo is read-only for members" }, 403);
+      if (push && !isAdmin(principal)) return c.json({ error: "only admins can push to the shared automations" }, 403);
       repoPath = orgRepoPath(ctx);
+      if (push && c.req.method === "POST") {
+        ctx.auth.audit(c, "Pushed to the shared automations");
+      }
     }
     ensureBareRepo(repoPath);
 
@@ -187,18 +192,25 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const proc = Bun.spawn(["git", "http-backend"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 
-    // Pump the request body into the CGI's stdin concurrently with reading stdout.
+    // Pump the request body into the CGI's stdin concurrently with reading stdout. When the key stops meanwhile, or an
+    // admin who pushes to the org's repo no longer is one, git sees the end of a push that is not complete, and changes nothing.
+    const allowed = () => {
+      const now = ctx.auth.resolveRequest(req);
+      return now !== null && (target.kind === "user" || !push || isAdmin(now));
+    };
+    const incoming = req.method !== "GET" && req.method !== "HEAD" ? req.body?.getReader() : undefined;
+    const forget = principal.kind === "user" ? ctx.auth.whenStopped(principal.keyId, () => void incoming?.cancel().catch(() => undefined)) : () => {};
     const pump = (async () => {
       try {
-        if (req.body && req.method !== "GET" && req.method !== "HEAD") {
-          for await (const chunk of req.body) {
-            proc.stdin.write(chunk);
-            await proc.stdin.flush();
-          }
+        for (let chunk = await incoming?.read(); chunk && !chunk.done && allowed(); chunk = await incoming?.read()) {
+          proc.stdin.write(chunk.value);
+          await proc.stdin.flush();
         }
       } catch {
         // client went away; let git see EOF
       } finally {
+        forget();
+        void incoming?.cancel().catch(() => undefined);
         try {
           await proc.stdin.end();
         } catch {

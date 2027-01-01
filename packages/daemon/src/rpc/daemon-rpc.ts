@@ -2,6 +2,7 @@ import { dispatchRpc, HelmError, type RpcContext } from "@helm/core";
 import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
+import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
@@ -109,19 +110,19 @@ export const DaemonMethods = {
   ),
 
   "browser.status": system(DaemonSystemMethods["browser.status"], async (_p, d) => {
-    const [cdp, playwright] = await Promise.all([d.cdpBrowser.detect(), d.playwright.detect()]);
+    const { available } = await d.cdpBrowser.detect();
     return {
       podId: d.core.podId,
       capabilities: d.browser.localCapabilities(),
       ardia: d.ardiaHub.status(),
       tabs: d.ardiaHub.tabs(),
-      managed: { available: cdp.available || playwright, running: d.cdpBrowser.running || d.playwright.running },
+      managed: { available, running: d.cdpBrowser.running },
       peers: d.mesh.browserPeers(),
     };
   }),
   "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], async (p, d) => {
     d.ardiaHub.stopAll(p.reason);
-    await Promise.all([d.cdpBrowser.stopAll(p.reason), d.playwright.close(p.reason)]);
+    await Promise.all([d.cdpBrowser.stopAll(p.reason), d.publicBrowser?.stopAll(p.reason)]);
     return { ok: true as const };
   }),
   "browser.apps.list": system(DaemonSystemMethods["browser.apps.list"], (_p, d) => ({ apps: d.webApps.listApps() })),
@@ -191,6 +192,12 @@ export const DaemonMethods = {
   }),
   "agents.internal_model.set": system(DaemonSystemMethods["agents.internal_model.set"], (p, d) => ({ config: d.runtime.setInternalModel(p.config) })),
 
+  "agents.stand_in": system(DaemonSystemMethods["agents.stand_in"], async (p, d) => {
+    const saved = d.core.getRole(p.id)?.modelConfig;
+    const model = saved && await modelForTurn(saved, d.llm);
+    return { model: model && model !== saved ? model : null };
+  }),
+
   "integrations.t3_code.get": system(DaemonSystemMethods["integrations.t3_code.get"], async (p, d) => ({
     config: d.t3Code.getConfig(), status: await d.t3Code.status(p.refresh),
   })),
@@ -254,14 +261,19 @@ export const DaemonMethods = {
   "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {
-    const status = await d.hubClient.configure(p.config);
+    const status = await d.hubClient.configure(p.config, p.apiKey);
     if (status.configured && status.config.enabled) {
       void d.hubSync.announceMesh().catch(() => undefined);
     }
     return status;
   }),
-  "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config)),
+  "hub.account": system(DaemonSystemMethods["hub.account"], (_p, d) => d.hubClient.account()),
+  "hub.devices.signOut": system(DaemonSystemMethods["hub.devices.signOut"], (p, d) => d.hubClient.signOutDevice(p.id)),
+  "hub.devices.invite": system(DaemonSystemMethods["hub.devices.invite"], (_p, d) => d.hubClient.inviteDevice()),
+  "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config, p.apiKey)),
   "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),
+  "hub.invite": system(DaemonSystemMethods["hub.invite"], (p, d) => d.hubClient.readJoinLink(p.link)),
+  "hub.join": system(DaemonSystemMethods["hub.join"], (p, d) => d.hubJoin(p.link, p.agreed)),
   "hub.template.get": system(DaemonSystemMethods["hub.template.get"], (_p, d) => d.hubTemplateGet()),
   "hub.template.apply": system(DaemonSystemMethods["hub.template.apply"], async (p, d) => ({ result: await d.hubTemplateApply(p) })),
   "hub.template.export": system(DaemonSystemMethods["hub.template.export"], (p, d) => d.hubTemplateExport(p)),

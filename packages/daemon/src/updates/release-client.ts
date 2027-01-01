@@ -29,24 +29,25 @@ export function daemonAsset(release: Release, platform: string): ReleaseAsset | 
   return release.assets.get(`helmd-${release.version}-${suffix}`);
 }
 
-const desktopSuffixes: Record<string, readonly string[]> = {
-  "darwin-arm64": ["aarch64.dmg"],
-  "darwin-x64": ["x64.dmg"],
-  "linux-x64": ["amd64.AppImage", "amd64.deb"],
-  "linux-arm64": ["aarch64.AppImage", "arm64.deb"],
+/** Which app is installed. `small`: the Mac app without Electron (apps/mac), which only updates to itself. */
+export type DesktopKind = "app" | "small" | "appimage" | "deb" | "windows";
+/** The files of the apps that can update themselves, as `<name>_<version>_<rest>`. A .deb is apt's. */
+const desktopFiles: Record<string, Partial<Record<DesktopKind, readonly [name: string, rest: string]>>> = {
+  "darwin-arm64": { app: ["Helm", "aarch64.dmg"], small: ["Helm-Small", "aarch64.dmg"] },
+  "darwin-x64": { app: ["Helm", "x64.dmg"] },
+  "linux-x64": { appimage: ["Helm", "amd64.AppImage"] },
+  "linux-arm64": { appimage: ["Helm", "aarch64.AppImage"] },
 };
-export function desktopAssets(release: Release, platform: string): ReleaseAsset[] {
-  return (desktopSuffixes[platform] ?? []).flatMap((suffix) => {
-    const asset = release.assets.get(`Helm_${release.version}_${suffix}`);
-    return asset ? [asset] : [];
-  });
+export function desktopAsset(release: Release, platform: string, kind: DesktopKind): ReleaseAsset | undefined {
+  const file = desktopFiles[platform]?.[kind];
+  return file && release.assets.get(`${file[0]}_${release.version}_${file[1]}`);
 }
+/** For the apps themselves. The small one goes by a platform of its own, `darwin-arm64-small`, so that neither takes the other's file. */
 export function desktopCommandAssets(release: Release) {
-  return Object.keys(desktopSuffixes).flatMap((platform) =>
-    desktopAssets(release, platform)
-      .filter(({ name }) => /\.(?:dmg|AppImage)$/.test(name))
-      .map(({ name, url }) => ({ platform, name, url })),
-  );
+  return Object.entries(desktopFiles).flatMap(([platform, kinds]) => (Object.keys(kinds) as DesktopKind[]).flatMap((kind) => {
+    const asset = desktopAsset(release, platform, kind);
+    return asset ? [{ platform: kind === "small" ? `${platform}-small` : platform, name: asset.name, url: asset.url }] : [];
+  }));
 }
 
 export function parseSha256Sums(text: string): Map<string, string> {

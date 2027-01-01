@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   DaemonSystemMethods, nowIso, PeerUpdateRequest, type ClientUpdateRegistration, type HelmStreamEvent,
-  type PeerUpdateStatus, type UpdateApplyResult,
+  PeerUpdateStatus, type UpdateApplyResult,
 } from "@helm/protocol";
 import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until } from "../__tests__/helpers";
 import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody, verifyBody } from "../mesh/sync-manager";
 import { CHECKSUM_NAME, type Release } from "./release-client";
+import { UpdateInstaller } from "./installer";
 import { UpdateManager } from "./update-manager";
 
 const VERSION = "0.2.0";
@@ -216,6 +217,24 @@ test("an older target cannot downgrade the daemon or any Desktop client", async 
   expect(operations).toEqual([]);
 });
 
+test("a Cloud Pod's helmd comes with its image: no update is offered or sent, and it isn't called up to date when it is behind", async () => {
+  const installer = new UpdateInstaller({} as never, { platform: "linux", arch: "x64", env: { HELM_SELF_UPDATE: "0" } });
+  const self = fixture({ installer }).manager;
+  expect((await self.check()).pods).toMatchObject([{ podId: "pod_a", phase: "idle", updateAvailable: false }]);
+  const peer = PeerUpdateStatus.parse({ ...(await self.localStatus()), clients: [] });
+
+  const { manager } = fixture({
+    pod: () => ({ podId: "laptop", podName: "Laptop", baseUrl: "http://laptop:4242", daemonVersion: VERSION }),
+    peers: () => [{ baseUrl: peer.pod.baseUrl, podId: peer.pod.podId }],
+    readPeer: async () => peer,
+  });
+  const cloud = async () => (await manager.check()).pods.find(({ podId }) => podId === "pod_a");
+  expect(await cloud()).toMatchObject({ phase: "idle", updateAvailable: false, latestVersion: VERSION });
+  expect((await manager.apply({ scope: "mesh", includeDesktop: false })).targets).toEqual([]);
+  peer.pod.daemonVersion = VERSION;
+  expect(await cloud()).toMatchObject({ phase: "up_to_date" });
+});
+
 test("a computer that still has the old Windows app is offered helmd.exe only, without an error", async () => {
   const names = [...ASSETS, `helmd-${VERSION}-windows-x64.zip`];
   const sent: PeerUpdateRequest[] = [];
@@ -372,4 +391,28 @@ test("a daemon-only update of a helmd bundled in Helm.app updates the app first 
   await until(() => second.events.some((event) => event.type === "system.update.status" && "phase" in event.status &&
     event.status.phase === "error" && event.status.error === "disk full"));
   expect(failing.ops).toEqual(["desktop"]);
+});
+
+test("a small Mac app waits for a release that has it, and updates with the helmd inside it then", async () => {
+  const names = [CHECKSUM_NAME, `helmd-${VERSION}-darwin-arm64.tar.gz`, `Helm_${VERSION}_aarch64.dmg`, `Helm-Small_${VERSION}_aarch64.dmg`];
+  const made = (some: string[]): Release => ({ ...release, assets: new Map(some.map((name) => [name, { name, url: urls(name) }])) });
+  const small: ClientUpdateRegistration = { ...desktop, clientId: "app-pod_a", platform: "darwin-arm64-small" };
+  for (const [assets, components] of [[names.slice(0, 3), []], [names, ["daemon", "desktop"]]] as const) {
+    const { manager, events } = fixture({
+      releases: { release: async () => made([...assets]), checksums: async () => new Map() },
+      installer: {
+        platform: "darwin-arm64", bundledDesktopApp: () => "/Applications/Helm.app",
+        desktop: async () => ({ path: "/Applications/Helm.app", version: "0.1.0", kind: "small" }),
+        desktopAsset: () => undefined, installDesktop: async () => {}, installDaemon: async () => async () => {},
+      },
+    });
+    manager.registerClient(small, {});
+    const status = await manager.check();
+    expect(status.pods[0]).toMatchObject({ availableComponents: components, updateAvailable: components.length > 0, phase: components.length ? "available" : "idle" });
+    expect(status.desktopPlatforms).toEqual(components.length ? ["darwin-arm64", "darwin-arm64-small"] : ["darwin-arm64"]);
+    // The app that is asked to update itself gets its own file, or isn't asked.
+    await manager.apply({ scope: "client" });
+    const command = events.findLast((event) => event.type === "system.update.client_command");
+    expect(command?.type === "system.update.client_command" && command.command.assets.find(({ platform }) => platform === small.platform)?.name).toBe(components.length ? names[3]! : false);
+  }
 });

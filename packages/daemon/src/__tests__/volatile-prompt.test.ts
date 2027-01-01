@@ -10,7 +10,7 @@ import { AcpRunner, type AcpTurnInput } from "../acp/runner";
 import { joinSystemPrompt } from "../agents/runtime";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
-import { cleanupDirs, startDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, ownAccess } from "./helpers";
 
 const MOCK_CODEX = join(import.meta.dir, "fixtures", "mock-codex-app-server.ts");
 const MOCK_ACP = join(import.meta.dir, "fixtures", "mock-acp-agent.ts");
@@ -164,7 +164,7 @@ const roleTemplate = (slug: string, modelConfig: ModelConfig): AgentRoleTemplate
 function turnFor(core: HelmCore, role: AgentRole, thread: Thread, content: string, volatile: string, memoryRev: number): AcpTurnInput {
   core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content, wake: false });
   const run = core.startRun({ agentId: role.id, threadId: thread.id, targetPodId: core.podId });
-  return { run, role, thread, history: core.threads.transcript(thread.id), system: "STABLE SYSTEM", volatile, memoryRev, requester: { type: "owner", id: "owner", name: "Owner" } };
+  return { run, role, thread, history: core.threads.transcript(thread.id), system: "STABLE SYSTEM", volatile, memoryRev, requester: { type: "owner", id: "owner", name: "Owner" }, store: () => {} };
 }
 
 describe("memoryRev injection across multi-turn harness sessions (no session reset)", () => {
@@ -176,12 +176,12 @@ describe("memoryRev injection across multi-turn harness sessions (no session res
   beforeAll(() => {
     codex = new CodexAppServerRunner({
       core, hub, logger: silentLogger, mcpUrl: () => "http://127.0.0.1:9/mcp", ownerToken: "t", clientVersion: "test",
-      env: { PATH: process.env.PATH, HOME: work, MOCK_CODEX_LOG: CODEX_LOG }, command: process.execPath, args: [MOCK_CODEX],
+      access: ownAccess({ PATH: process.env.PATH, HOME: work, MOCK_CODEX_LOG: CODEX_LOG }), command: process.execPath, args: [MOCK_CODEX],
     });
     codex.start();
     acpRunner = new AcpRunner({
       core, hub, logger: silentLogger, mcpUrl: () => "http://127.0.0.1:9/mcp", ownerToken: "t", clientVersion: "test",
-      env: { PATH: process.env.PATH, HOME: work, MOCK_ACP_LOG: ACP_LOG },
+      access: ownAccess({ PATH: process.env.PATH, HOME: work, MOCK_ACP_LOG: ACP_LOG }),
     });
     acpRunner.start();
   });

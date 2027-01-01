@@ -1,3 +1,4 @@
+import type { HubTemplateCommand } from "./hub-join";
 import { z } from "zod";
 import { HubWebhookId } from "./ids";
 import { ThreadLinkKind } from "./thread-links";
@@ -14,6 +15,15 @@ import { ThreadLinkKind } from "./thread-links";
 export const HUB_SETTING_KEY = "integration.hub";
 /** Default secret reference for the hub API key (never stored inline). */
 export const DEFAULT_HUB_API_KEY_REF = "secret:hub_api_key";
+/** A key to a Hub, of a person (`hk_`) or of its server (`hka_`). It opens the whole account and goes to that Hub only. */
+export const isHubKey = (key: string): boolean => /^hka?_/.test(key.trim());
+
+/**
+ * Whether the agents Helm runs on this computer may use the Hub's AI accounts: only where the computer has no working
+ * login of its own, before its own login, or never. Kept per computer, never synced.
+ */
+export const HubAgentModeSchema = z.enum(["own_first", "hub_first", "never"]);
+export type HubAgentMode = z.infer<typeof HubAgentModeSchema>;
 
 export const HubConfigSchema = z.object({
   /** Hub base URL (e.g. `https://hub.example.com`); empty when not configured. */
@@ -21,8 +31,7 @@ export const HubConfigSchema = z.object({
   /** Secret reference (`secret:` / `env:`) to the hub API key. */
   apiKeyRef: z.string().trim().min(1).default(DEFAULT_HUB_API_KEY_REF),
   enabled: z.boolean().default(false),
-  /** Route LLM calls through the hub's provider proxy (central keys + accounting). */
-  proxyLlm: z.boolean().default(false),
+  agentMode: HubAgentModeSchema.default("own_first"),
   /** Route dictation transcription through the hub's proxy. */
   proxyDictation: z.boolean().default(false),
   syncIntervalSec: z.number().int().positive().default(30),
@@ -47,7 +56,7 @@ export const HubConfigPatchSchema = z.object({
   url: z.string().trim().optional(),
   apiKeyRef: z.string().trim().min(1).optional(),
   enabled: z.boolean().optional(),
-  proxyLlm: z.boolean().optional(),
+  agentMode: HubAgentModeSchema.optional(),
   proxyDictation: z.boolean().optional(),
   syncIntervalSec: z.number().int().positive().optional(),
   eventPollIntervalSec: z.number().int().positive().optional(),
@@ -79,6 +88,8 @@ export type HubRole = z.infer<typeof HubRoleSchema>;
 
 /** Who this pod is on the hub, returned by the hub's `whoami`. */
 export const HubIdentitySchema = z.object({
+  /** Made once by each Hub: one Hub can have many addresses. */
+  hubId: z.string().min(1),
   userId: z.string().min(1),
   email: z.string(),
   name: z.string(),
@@ -99,6 +110,33 @@ export const HubIdentitySchema = z.object({
   hubVersion: z.string().optional(),
 });
 export type HubIdentity = z.infer<typeof HubIdentitySchema>;
+
+/** One key of a user: the device that has it, or their cloud container. The key itself is shown only when it is made. */
+export const HubDeviceSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.enum(["device", "cloud"]),
+  /** The first characters of the key. */
+  prefix: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  /** The one that asks. */
+  current: z.boolean().optional(),
+});
+export type HubDevice = z.infer<typeof HubDeviceSchema>;
+
+/** Something done to an account, or by an admin. `actor` and `user` are email addresses, `action` is a plain sentence. */
+export const HubAuditEntrySchema = z.object({
+  seq: z.number().int(),
+  at: z.string(),
+  actorId: z.string().nullable(),
+  actor: z.string(),
+  action: z.string(),
+  userId: z.string().nullable(),
+  user: z.string().nullable(),
+  detail: z.string(),
+});
+export type HubAuditEntry = z.infer<typeof HubAuditEntrySchema>;
 
 export const HubStatusSchema = z.object({
   configured: z.boolean(),
@@ -145,7 +183,7 @@ export const HubClipUploadMetaSchema = z.object({
   durationMs: z.number().int().nonnegative().default(0),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
-  mimeType: z.string().trim().min(1).max(100).default("video/webm"),
+  mimeType: z.string().trim().max(100).regex(/^video\/(webm|mp4|quicktime)\s*(;|$)/i, "a clip is a webm, mp4 or quicktime video").default("video/webm"),
   trimStartMs: z.number().int().nonnegative().default(0),
   trimEndMs: z.number().int().nonnegative().optional(),
 });
@@ -581,6 +619,11 @@ export const HubTemplateMemorySchema = z.object({
 }).meta(ui("Memory", "Shared facts and notes every pod starts with."));
 export type HubTemplateMemory = z.infer<typeof HubTemplateMemorySchema>;
 
+export const HubTemplateHabitSchema = z.object({
+  id: itemId("Stable habit id.", "plain-language"),
+  text: z.string().trim().min(1).max(1000).meta(ui("Habit", undefined, { widget: "textarea", placeholder: "Write to customers in plain language, without jargon." })),
+}).meta(ui("Habit", undefined, { itemLabel: "Habit", summaryFields: ["text"] }));
+
 export const HubTemplateDictationSchema = z.object({
   defaultProvider: z.string().trim().min(1).optional().meta(ui("Transcription provider", "Only fills pods still on `auto`.", {
     placeholder: "auto", suggestions: ["sarvam", "groq", "openai", "gemini"],
@@ -590,7 +633,7 @@ export const HubTemplateDictationSchema = z.object({
   })),
   defaultPolishModel: z.string().trim().min(1).max(120).optional().meta(ui("Polish model", "Only fills pods without a polish model.", { placeholder: "gpt-4.1-mini" })),
   /** Route dictation through the hub's transcription proxy (only turned on when the pod hasn't). */
-  proxyViaHub: z.boolean().optional().meta(ui("Proxy dictation via Hub", "Turn on Hub transcription proxying (and LLM proxying unless `Proxy LLM via Hub` says otherwise).")),
+  proxyViaHub: z.boolean().optional().meta(ui("Proxy dictation via Hub", "Turn on Hub transcription proxying.")),
   dictionaryWords: z.array(z.string().trim().min(1).max(80)).default([])
     .meta(ui("Dictionary words", "Names, repos and product terms dictation should spell right. Paste a list to add many.", { placeholder: "Kubernetes" })),
   snippets: z.array(z.object({
@@ -627,13 +670,13 @@ export const HubMasterTemplateSchema = z.object({
   name: z.string().trim().min(1).max(120).default("Workspace Template").meta(ui("Name", undefined, { placeholder: "Workspace Template" })),
   description: z.string().max(2000).optional().meta(ui("Description", "Shown to teammates in Settings → Helm Hub.", { widget: "textarea" })),
   updatedAt: z.string().optional().meta(ui("Updated at", "Stamped by the Hub on save.", { readOnly: true })),
-  /** Route direct-API LLM requests through the hub proxy (built-in `/p/<slug>` providers or vendor keys). Defaults to `dictation.proxyViaHub` when unset; only turned on once per pod. */
-  proxyLlm: z.boolean().optional().meta(ui("Proxy LLM via Hub", "Route direct-API LLM calls through the Hub proxy. Unset = follow `Proxy dictation via Hub`.")),
   webApps: z.array(HubTemplateWebAppSchema).default([]).meta(ui("Web Apps", "Sidebar web apps every teammate gets.", { itemLabel: "Web App", summaryFields: ["name", "url"] })),
   routingRules: z.array(HubTemplateRoutingRuleSchema).default([]).meta(ui("Routing Rules", "Which inbound events wake Helm.", { itemLabel: "Routing Rule", summaryFields: ["name", "source", "pattern"] })),
   mcpServers: z.array(HubTemplateMcpServerSchema).default([]).meta(ui("MCP Servers", "Tools every pod registers; credentials stay per-teammate.", { itemLabel: "MCP Server", summaryFields: ["name", "transport", "url", "command"] })),
   recommendedHarnesses: z.array(HubTemplateHarnessSchema).default([]).meta(ui("Recommended Harnesses", "CLIs and coding harnesses checked on each device.", { itemLabel: "Harness", summaryFields: ["name", "command"] })),
   memory: HubTemplateMemorySchema.default({ facts: [], workingBlocks: [] }),
+  /** Skills travel as notes titled `guide:<name>`; habits are the short rules every agent follows. */
+  habits: z.array(HubTemplateHabitSchema).default([]).meta(ui("Habits", "How the company works, in plain sentences. Every teammate's agents follow them.", { itemLabel: "Habit", summaryFields: ["text"] })),
   dictation: HubTemplateDictationSchema.default({ dictionaryWords: [], snippets: [] }),
   /** Shared automation ids every teammate should have pinned. */
   pinnedSharedAutomations: z.array(z.string().trim().min(1)).default([]).meta(ui("Pinned shared scripts", "Shared scripted app / Automation ids every teammate should have.", { placeholder: "deactivation-alert" })),
@@ -641,6 +684,15 @@ export const HubMasterTemplateSchema = z.object({
 }).meta(ui("Master Template", "Everything a new teammate's pod should start with."));
 export type HubMasterTemplate = z.infer<typeof HubMasterTemplateSchema>;
 export type HubMasterTemplateInput = z.input<typeof HubMasterTemplateSchema>;
+
+/** Characters that could hide or reorder a part of a command where it is shown. */
+const visible = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+
+/** The commands a template puts on every computer that takes it, each as one line. */
+export const templateCommands = (template: Pick<HubMasterTemplate, "mcpServers"> | null): HubTemplateCommand[] =>
+  (template?.mcpServers ?? []).filter((server) => server.transport === "stdio" && server.command).map(({ name, command, args = [] }) => ({
+    name: visible(name), command: visible( [command!, ...args].map((part) => /^[\w@%+=:,./~$-]+$/.test(part) ? part : JSON.stringify(part)).join(" ")),
+  }));
 
 let masterTemplateJsonSchema: Record<string, unknown> | undefined;
 
@@ -660,7 +712,6 @@ export const HubTemplateExportIncludeSchema = z.object({
   mcpServers: z.boolean().optional(),
   memory: z.boolean().optional(),
   dictation: z.boolean().optional(),
-  proxyLlm: z.boolean().optional(),
   proxyDictation: z.boolean().optional(),
   onboardingSteps: z.boolean().optional(),
 });
@@ -703,6 +754,7 @@ export const HubTemplateApplyResultSchema = z.object({
   addedRoutingRules: z.number().int().nonnegative(),
   addedMcpServers: z.number().int().nonnegative(),
   addedMemoryItems: z.number().int().nonnegative(),
+  addedHabits: z.number().int().nonnegative(),
   addedDictionaryWords: z.number().int().nonnegative(),
   addedSnippets: z.number().int().nonnegative(),
   /** Template items skipped because they already exist, were customized, or were removed by the user. */
@@ -736,6 +788,26 @@ export const isValidProviderSlug = (slug: string): boolean => HUB_PROVIDER_SLUG_
 
 export const HubProviderProtocolSchema = z.enum(["anthropic", "openai-responses", "gemini", "openai"]);
 export type HubProviderProtocol = z.infer<typeof HubProviderProtocolSchema>;
+
+/** What pays for a request: a subscription someone signed in to, or a company API key. */
+export const HubAccountKindSchema = z.enum(["subscription", "api_key"]);
+export type HubAccountKind = z.infer<typeof HubAccountKindSchema>;
+
+/** Which kinds of account a user's requests may use. */
+export const HubAccountAccessSchema = z.enum(["any", ...HubAccountKindSchema.options]);
+export type HubAccountAccess = z.infer<typeof HubAccountAccessSchema>;
+
+/** Provider types that hold API keys next to subscriptions. */
+export const HUB_API_KEY_PROVIDER_TYPES: readonly HubProviderType[] = ["claude", "codex"];
+
+/** Whether the asking user can use a provider now and, when not, why in words for the chat. */
+export const HubProviderAccessSchema = z.object({
+  state: z.enum(["ready", "paused", "no_account", "busy", "budget_used"]),
+  message: z.string(),
+  /** When it works again by itself, if that is known. */
+  resetAt: z.string().nullable(),
+});
+export type HubProviderAccess = z.infer<typeof HubProviderAccessSchema>;
 
 /** Wire protocol served at `/p/<slug>` for a given provider type. */
 export function hubProviderProtocol(type: HubProviderType): HubProviderProtocol {
@@ -777,6 +849,8 @@ export const HubProviderConfigSchema = z.object({
   clientVariant: z.enum(["consumer", "unified"]).optional(),
   oauthClientId: z.string().trim().optional(),
   oauthClientSecret: z.string().optional(),
+  /** `claude` / `codex`: the kind of account used first; the other one takes over when none of it is left. */
+  firstKind: HubAccountKindSchema.optional(),
 });
 export type HubProviderConfig = z.infer<typeof HubProviderConfigSchema>;
 
@@ -824,6 +898,7 @@ export type ProviderQuotaSnapshot = z.infer<typeof ProviderQuotaSnapshotSchema>;
 export const HubProviderAccountSummarySchema = z.object({
   id: z.string().min(1),
   providerId: z.string().min(1),
+  kind: HubAccountKindSchema,
   label: z.string(),
   email: z.string().nullable(),
   accountId: z.string().nullable(),
@@ -849,6 +924,7 @@ export const HubProviderConfigSummarySchema = z.object({
   clientVariant: z.string().optional(),
   oauthClientId: z.string().optional(),
   hasOAuthClientSecret: z.boolean().optional(),
+  firstKind: HubAccountKindSchema.optional(),
 });
 export type HubProviderConfigSummary = z.infer<typeof HubProviderConfigSummarySchema>;
 
@@ -866,10 +942,20 @@ export const HubProviderSummarySchema = z.object({
   accountCount: tokenCount,
   activeAccountCount: tokenCount,
   accounts: z.array(HubProviderAccountSummarySchema).optional(),
+  /** For the user who asks; absent for the admin key. */
+  access: HubProviderAccessSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type HubProviderSummary = z.infer<typeof HubProviderSummarySchema>;
+
+/** `GET /api/providers`. */
+export const HubProviderListSchema = z.object({
+  items: z.array(HubProviderSummarySchema),
+  /** Vendors behind `/proxy/llm/<vendor>` the asking user may use. */
+  vendors: z.array(z.string()),
+});
+export type HubProviderList = z.infer<typeof HubProviderListSchema>;
 
 /** Live spend vs. limit for one user budget window (rolling 5h, rolling 7d, or calendar month). */
 export const HubUserBudgetWindowSchema = z.object({

@@ -205,7 +205,8 @@ describe("AgentRuntime.complete (cloud, schema, fallback)", () => {
     expect(req.tools).toEqual([]);
     expect(req.system).toBe("SYS");
     expect(req.messages).toEqual([{ role: "user", content: [{ type: "text", text: "USER" }] }]);
-    expect(req.config).toMatchObject({ provider: "anthropic", model: "claude-haiku-5-5", apiKeyEnvOrRef: "env:ANTHROPIC_API_KEY" });
+    // The only vendor with a key on this computer. The router finds the key by the vendor's name.
+    expect(req.config).toMatchObject({ provider: "anthropic", model: "claude-haiku-5-5" });
     expect(req.responseFormat?.name).toBe("memory_writer");
     expect(req.responseFormat?.schema).toMatchObject({ type: "object" });
   });

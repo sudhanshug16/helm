@@ -85,6 +85,8 @@ export interface HubSyncRelayDeps {
   podName?: string;
   env?: Record<string, string | undefined>;
   fetch?: typeof fetch;
+  /** Shorter limits for requests, for tests. */
+  limitScale?: number;
   logger?: Logger;
   onOpsApplied?: (count: number) => void;
   /** Tells clients to reload after a pull their events do not cover (as `MeshSyncManager` does). */
@@ -93,7 +95,8 @@ export interface HubSyncRelayDeps {
   mesh?: HubMeshSyncHooks;
 }
 
-const SYNC_KEY_SECRET_NAME = "hub_sync_key";
+/** The Hub whose account this computer's mesh token belongs to. */
+const MESH_HUB_KEY = "local.hub.meshHub";
 const HUB_SYNC_INTERVAL_MS = 15_000;
 /**
  * Files sync in lanes by size, one file at a time in each, so that a report never waits for a video. The first lane is what `syncNow` waits for;
@@ -116,6 +119,10 @@ const MAX_LISTED_FILES = 5;
 const ATTACHMENTS_WAIT_MS = 60_000;
 /** A file attached to a message this new may not have left its machine yet. */
 const NEW_MESSAGE_MS = 30_000;
+/** How long a turn takes the Hub's word that it doesn't have a file. When one comes after all, the next sync brings it. */
+const ABSENT_MS = 10 * 60_000;
+/** How many attachments a turn asks for at once. */
+const ATTACHMENTS_AT_ONCE = 4;
 /** The longest that chats wait for the files attached to their messages. After that they go first, and the files go on uploading. */
 const ATTACHMENTS_FIRST_MS = 5_000;
 /** How many attachments go ahead of one page of chats, the newest first. The rest follows with the other files. */
@@ -158,6 +165,23 @@ type HubRecordsResult = Pick<HubSyncRunResult, "opLog" | "secrets">;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** A request ends when nothing of it moved for this long. Its own size comes on top: a line of 50 KB/s, and a Hub that stores 5 MB/s. */
+const REQUEST_IDLE_MS = 15_000;
+const FILE_IDLE_MS = 30_000;
+const REPORT_IDLE_MS = 5_000;
+const LINE_BYTES_PER_MS = 50;
+const STORE_BYTES_PER_MS = 5_000;
+
+/** Nobody waits for a request longer than its limit. */
+interface Limit {
+  signal: AbortSignal;
+  /** Something came or went: the time starts again, for `ms` or as before. */
+  moved(ms?: number): void;
+  /** It goes on when the connection may be gone (`dropRequests`): a large file, which nobody waits for, would start over. */
+  keep(): void;
+  end(): void;
+}
+
 export class HubSyncRelay {
   private readonly fetchImpl: typeof fetch;
   private timer?: ReturnType<typeof setInterval>;
@@ -175,7 +199,7 @@ export class HubSyncRelay {
   /** The pass over the records that starts once `recordsInflight` ends, for callers that asked during it. */
   private recordsNext?: Promise<HubRecordsResult>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
-  private syncKeyCache?: string;
+  private syncKey?: { url: string; apiKey: string; value: string };
 
   private lastSyncedAt: string | null = null;
   private lastOpSyncAt: string | null = null;
@@ -192,12 +216,33 @@ export class HubSyncRelay {
   private readonly expected = new Map<string, number>();
   /** Uploads under way, so that no file goes up twice at the same time. */
   private readonly uploads = new Map<string, Promise<HubSyncFileEntry>>();
+  /** Attachments that a Hub didn't have, by its address and their id, and when it said so. */
+  private readonly absent = new Map<string, number>();
   private decision: HubCloudFolderStatus["decision"] = null;
   /** Paths deleted through Helm since the last sync: these need no confirmation. */
   private readonly deletedPaths = new Set<string>();
 
   constructor(private readonly deps: HubSyncRelayDeps) {
     this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private readonly requests = new Set<AbortController>();
+
+  private limit(idleMs: number): Limit {
+    const control = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const moved = (ms = idleMs) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => control.abort(new Error("Helm Hub did not answer in time")), ms * (this.deps.limitScale ?? 1));
+    };
+    this.requests.add(control);
+    moved();
+    return { signal: control.signal, moved, keep: () => this.requests.delete(control), end: () => { clearTimeout(timer); this.requests.delete(control); } };
+  }
+
+  /** The computer woke up or is on another network: what was asked before may never be answered. The next sync asks again. */
+  dropRequests(): void {
+    for (const control of this.requests) control.abort(new Error("the connection to Helm Hub may be gone"));
   }
 
   private get podName(): string {
@@ -317,6 +362,9 @@ export class HubSyncRelay {
     const hooks = this.deps.mesh;
     if (!hooks) return null;
     const self = hooks.getSelfInfo();
+    // On another Hub the old account's token stays out, or the new account would take it over and both share one mesh.
+    const meshHub = this.deps.core.settings.get<string | null>(MESH_HUB_KEY, null);
+    const ownToken = !meshHub || meshHub === conn.url;
     const { status, data } = await this.hubJson<unknown>(conn, "/api/mesh/announce", {
       method: "POST",
       body: {
@@ -327,13 +375,14 @@ export class HubSyncRelay {
         os: self.os,
         arch: self.arch,
         version: self.version,
-        ...(self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
+        ...(ownToken && self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
       },
       allowStatus: [404, 405],
     });
     if (status === 404 || status === 405) return null;
     const parsed = HubMeshDirectoryResponseSchema.parse(data);
     await hooks.applyDirectory(parsed);
+    if (meshHub !== conn.url) this.deps.core.settings.set(MESH_HUB_KEY, conn.url);
     return parsed;
   }
 
@@ -419,11 +468,13 @@ export class HubSyncRelay {
    * message so new that its upload may not have begun.
    */
   async fetchAttachments(messages: readonly Pick<ThreadMessage, "attachments" | "createdAt">[], timeoutMs = ATTACHMENTS_WAIT_MS): Promise<void> {
-    if (!this.active) return;
+    const conn = this.deps.hubClient.getActiveConnection();
+    if (!this.active || !conn) return;
     const store = new AttachmentStore(this.deps.attachmentsDir);
+    const key = (id: string) => `${conn.url} ${id}`;
     let missing = messages.toReversed().flatMap(({ attachments, createdAt }) => attachments.flatMap((attachment) => {
       const id = uploadedAttachmentId(attachment);
-      return id && !store.get(id) ? [{ id, createdAt }] : [];
+      return id && !store.get(id) && Date.now() - (this.absent.get(key(id)) ?? 0) > ABSENT_MS ? [{ id, createdAt }] : [];
     }));
     if (!missing.length) return;
     const until = Date.now() + timeoutMs;
@@ -431,14 +482,19 @@ export class HubSyncRelay {
       while (Date.now() < until) {
         // Asked before the download, so that an upload which ends in between is not missed.
         const { activeTransfers } = await this.getFleetStatus();
-        const coming: typeof missing = [];
-        for (const file of missing) {
-          if (Date.now() >= until) return;
-          if (store.get(file.id) || (await this.pullAttachmentOnDemand(file.id))) continue;
-          const isUploading = activeTransfers.some((t) => t.namespace === "attachments" && t.direction === "upload" && t.path.startsWith(`${file.id}.`));
-          if (isUploading || Date.now() - Date.parse(file.createdAt) < NEW_MESSAGE_MS) coming.push(file);
-        }
-        missing = coming;
+        const coming = new Set<(typeof missing)[number]>();
+        const queue = [...missing];
+        await Promise.all(Array.from({ length: ATTACHMENTS_AT_ONCE }, async () => {
+          for (let file; Date.now() < until && (file = queue.shift());) {
+            const { id, createdAt } = file;
+            const answer = store.get(id) ? "saved" : await this.pullAttachmentOnDemand(id);
+            if (answer === "saved") continue;
+            const isUploading = activeTransfers.some((t) => t.namespace === "attachments" && t.direction === "upload" && t.path.startsWith(`${id}.`));
+            if (isUploading || Date.now() - Date.parse(createdAt) < NEW_MESSAGE_MS) coming.add(file);
+            else if (answer === "absent") this.absent.set(key(id), Date.now());
+          }
+        }));
+        missing = missing.filter((file) => coming.has(file));
         if (!missing.length) return;
         await sleep(400);
       }
@@ -573,9 +629,11 @@ export class HubSyncRelay {
       state: "active" | "completed" | "failed";
     },
   ): Promise<void> {
+    const limit = this.limit(REPORT_IDLE_MS);
     try {
       await this.fetchImpl(`${conn.url}/api/sync/transfers`, {
         method: "POST",
+        signal: limit.signal,
         headers: {
           authorization: `Bearer ${conn.apiKey}`,
           "content-type": "application/json",
@@ -588,6 +646,8 @@ export class HubSyncRelay {
       });
     } catch {
       /* best-effort telemetry; never fail the file transfer itself */
+    } finally {
+      limit.end();
     }
   }
 
@@ -596,15 +656,29 @@ export class HubSyncRelay {
     path: string,
     opts: { method?: string; body?: unknown; allowStatus?: number[] } = {},
   ): Promise<{ status: number; data: T }> {
-    const res = await this.fetchImpl(`${conn.url}${path}`, {
-      method: opts.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${conn.apiKey}`,
-        ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
-    const text = await res.text();
+    const body = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const limit = this.limit(REQUEST_IDLE_MS + (body?.length ?? 0) / LINE_BYTES_PER_MS);
+    let res: Response;
+    let text = "";
+    try {
+      res = await this.fetchImpl(`${conn.url}${path}`, {
+        method: opts.method ?? "GET",
+        signal: limit.signal,
+        headers: {
+          authorization: `Bearer ${conn.apiKey}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        body,
+      });
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body ?? []) {
+        limit.moved(REQUEST_IDLE_MS);
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      limit.end();
+    }
     let parsed: unknown = {};
     try {
       parsed = text ? JSON.parse(text) : {};
@@ -618,23 +692,12 @@ export class HubSyncRelay {
     return { status: res.status, data: parsed as T };
   }
 
+  /** What the secrets of the account are encrypted with. Never stored, because another account has another one. */
   private async ensureSyncKey(conn: { url: string; apiKey: string }): Promise<string> {
-    if (this.syncKeyCache) return this.syncKeyCache;
-    const env = this.deps.env ?? process.env;
-    const fromEnv = env.HELM_SYNC_KEY?.trim();
-    if (fromEnv) {
-      this.syncKeyCache = fromEnv;
-      return fromEnv;
-    }
-    const stored = this.deps.secrets.resolveRef(`secret:${SYNC_KEY_SECRET_NAME}`);
-    if (stored) {
-      this.syncKeyCache = stored;
-      return stored;
-    }
+    if (this.syncKey?.url === conn.url && this.syncKey.apiKey === conn.apiKey) return this.syncKey.value;
     const { data } = await this.hubJson<{ syncKey?: string }>(conn, "/api/sync/key");
     if (!data.syncKey) throw new Error("Hub did not return a per-user syncKey");
-    this.deps.secrets.set(SYNC_KEY_SECRET_NAME, data.syncKey);
-    this.syncKeyCache = data.syncKey;
+    this.syncKey = { ...conn, value: data.syncKey };
     return data.syncKey;
   }
 
@@ -817,12 +880,18 @@ export class HubSyncRelay {
             podId,
           });
           const chunks = readFileChunks(file.absPath, file.sizeBytes);
+          const limit = this.limit(FILE_IDLE_MS);
+          if (file.sizeBytes > LANES_UP_TO[0]!) limit.keep();
           let readError: unknown;
           const body = new ReadableStream<Uint8Array>({
             async pull(controller) {
               try {
                 const next = await chunks.next();
-                if (next.done) return controller.close();
+                if (next.done) {
+                  limit.moved(FILE_IDLE_MS + file.sizeBytes / STORE_BYTES_PER_MS);
+                  return controller.close();
+                }
+                limit.moved();
                 progress(next.value.byteLength);
                 controller.enqueue(next.value);
               } catch (err) {
@@ -833,19 +902,23 @@ export class HubSyncRelay {
             async cancel() { await chunks.return(undefined); },
           });
           let res: Response;
+          let answer: FileAnswer;
           try {
             res = await this.fetchFile(`${conn.url}/api/sync/files/content?${qs}`, {
               method: "PUT",
+              signal: limit.signal,
               headers: { authorization: `Bearer ${conn.apiKey}`, "content-type": "application/octet-stream", "content-length": String(file.sizeBytes) },
               body,
               duplex: "half",
             } as RequestInit);
+            answer = (await res.json().catch(() => ({}))) as FileAnswer;
+            limit.signal.throwIfAborted();
           } catch (err) {
             throw readError ?? err;
           } finally {
+            limit.end();
             await chunks.return(undefined);
           }
-          const answer = (await res.json().catch(() => ({}))) as FileAnswer;
           if (!res.ok) throw refusal(res, answer);
           if (typeof answer.usedBytes === "number") this.usedBytes = answer.usedBytes;
           if (typeof answer.quotaBytes === "number") this.quotaBytes = answer.quotaBytes;
@@ -853,20 +926,24 @@ export class HubSyncRelay {
         })),
       downloadFile: (namespace, relPath, receive) =>
         this.withTransfer(conn, { namespace, path: relPath, direction: "download", totalBytes: 0 }, async (progress) => {
-          const res = await this.fetchFile(`${conn.url}/api/sync/files/content?${new URLSearchParams({ namespace, path: relPath })}`, {
-            headers: { authorization: `Bearer ${conn.apiKey}` },
-          });
-          if (res.status === 404) return null;
-          if (!res.ok) throw refusal(res, (await res.json().catch(() => ({}))) as FileAnswer);
-          const content = res.body;
-          const total = Number(res.headers.get("content-length")) || 0;
-          const chunks = async function* () {
-            for await (const chunk of content ?? []) { // an empty file has no body
-              progress(chunk.byteLength, total);
-              yield chunk;
-            }
-          };
+          const limit = this.limit(FILE_IDLE_MS);
+          let content: Response["body"] = null;
           try {
+            const res = await this.fetchFile(`${conn.url}/api/sync/files/content?${new URLSearchParams({ namespace, path: relPath })}`, {
+              headers: { authorization: `Bearer ${conn.apiKey}` }, signal: limit.signal,
+            });
+            if (res.status === 404) return null;
+            if (!res.ok) throw refusal(res, (await res.json().catch(() => ({}))) as FileAnswer);
+            content = res.body;
+            const total = Number(res.headers.get("content-length")) || 0;
+            if (total > LANES_UP_TO[0]!) limit.keep();
+            const chunks = async function* () {
+              for await (const chunk of content ?? []) { // an empty file has no body
+                limit.moved();
+                progress(chunk.byteLength, total);
+                yield chunk;
+              }
+            };
             const received = await receive({
               sha256: res.headers.get("x-helm-file-sha256") ?? "",
               mtimeMs: Number(res.headers.get("x-helm-file-mtime")),
@@ -876,15 +953,22 @@ export class HubSyncRelay {
             if (namespace === "workspace") this.expected.delete(relPath);
             return received;
           } finally {
+            limit.end();
             await content?.cancel().catch(() => undefined);
           }
         }),
       deleteFile: async (namespace, relPath, expectedVersion) => {
         const qs = new URLSearchParams({ namespace, path: relPath, expectedVersion: String(expectedVersion), podId });
-        const res = await this.fetchFile(`${conn.url}/api/sync/files/entry?${qs}`, { method: "DELETE", headers: { authorization: `Bearer ${conn.apiKey}` } });
-        const answer = (await res.json().catch(() => ({}))) as FileAnswer;
-        if (!res.ok) throw refusal(res, answer);
-        return answer.entry!;
+        const limit = this.limit(REQUEST_IDLE_MS);
+        try {
+          const res = await this.fetchFile(`${conn.url}/api/sync/files/entry?${qs}`, { method: "DELETE", headers: { authorization: `Bearer ${conn.apiKey}` }, signal: limit.signal });
+          const answer = (await res.json().catch(() => ({}))) as FileAnswer;
+          limit.signal.throwIfAborted();
+          if (!res.ok) throw refusal(res, answer);
+          return answer.entry!;
+        } finally {
+          limit.end();
+        }
       },
     };
   }
@@ -938,27 +1022,27 @@ export class HubSyncRelay {
    * On-demand attachment pull: if a pod receives a message referencing an attachment uploaded
    * on another device before the next periodic sync tick, pull `<id>.meta.json` and its payload from Hub!
    */
-  async pullAttachmentOnDemand(attachmentId: string): Promise<boolean> {
+  async pullAttachmentOnDemand(attachmentId: string): Promise<"saved" | "absent" | "failed"> {
     const conn = this.deps.hubClient.getActiveConnection();
-    if (!conn) return false;
+    if (!conn) return "failed";
     const transport = this.fileTransport(conn);
     try {
       const metaName = `${attachmentId}.meta.json`;
       const metaBytes = await transport.downloadFile("attachments", metaName, async (_file, chunks) => Buffer.concat(await Array.fromAsync(chunks)));
-      if (!metaBytes) return false;
+      if (!metaBytes) return "absent";
       const meta = JSON.parse(metaBytes.toString("utf8")) as { file?: string };
-      if (!meta.file || meta.file.includes("/") || meta.file.includes("..")) return false;
+      if (!meta.file || meta.file.includes("/") || meta.file.includes("..")) return "failed";
       mkdirSync(this.deps.attachmentsDir, { recursive: true, mode: 0o700 });
       const payload = join(this.deps.attachmentsDir, meta.file);
       const saved = await transport.downloadFile("attachments", meta.file, async ({ sha256 }, chunks) => {
         await saveFile(payload, chunks, { sha256, mode: 0o600 });
         return true;
       });
-      if (!saved) return false;
+      if (!saved) return "absent";
       writeFileSync(join(this.deps.attachmentsDir, metaName), metaBytes, { mode: 0o600 });
-      return existsSync(payload);
+      return "saved";
     } catch {
-      return false;
+      return "failed";
     }
   }
 

@@ -1,0 +1,500 @@
+/// Keeps this computer's helmd running for as long as the app does. Ardia's pages come from it, so when it can't run, only
+/// the app can say so.
+///
+/// It has a thread of its own, the only one that starts, watches and stops helmd: there is never a question of who does what
+/// in which order. The core gives it orders and hears `facts` when something changed.
+namespace helm.engine
+
+@derive(Copy, Eq)
+pub enum Phase { Starting, Ready, Failed }
+
+/// Why helmd isn't there for Helm.
+@derive(Copy, Eq)
+pub enum Reason {
+    None
+    /// Another program has the port.
+    PortTaken
+    /// A helmd has the port and doesn't answer.
+    Stuck
+    /// This app has no helmd in it.
+    Missing
+    /// helmd runs, but doesn't let this app in.
+    Refused
+    /// helmd runs, but can't show Helm's pages: one started by something else, from another version.
+    NoPages
+    /// It ended, and will be started again.
+    Stopped
+}
+
+@derive(Eq)
+pub struct Facts {
+    pub phase: Phase = .Starting
+    pub reason: Reason = .None
+    /// The program that has the port.
+    pub holder: str = ""
+    /// The app started this helmd, and stops it when it ends.
+    pub owned: bool = false
+}
+
+/// The core's side.
+pub struct State {
+    pub facts: Facts = Facts {}
+}
+pub fn State.new() -> State { State {} }
+
+pub enum Order {
+    /// From the start, without the waits that repeated failures built up: the person asked.
+    Again
+    /// Stop whatever helmd has the port, and start this app's.
+    Restart
+    /// The app's own link to helmd came up or went down.
+    Link(bool)
+    /// The app ends.
+    Stop
+}
+
+/// `facts` comes from the engine's thread. `again` (Try Again) and `restart` (Restart Engine) are for the setup window.
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "facts" => {
+            let next = read(msg.data)
+            // Nothing new, but somebody pressed a button in the setup window and waits for an answer.
+            if next == app.engine.facts { app.tell("setup", "engine-looked", ""); return }
+            app.engine.facts = next
+            app.menu_changed()
+            if app.engine.facts.phase == .Ready && !app.link.up { app.dial() }
+            // For whoever waits for helmd, or has to tell the person: setup, ardia, updates.
+            app.tell("*", "engine", msg.data)
+        }
+        "again" => app.order(.Again)
+        "restart" => app.order(.Restart)
+        _ => {}
+    }
+}
+
+/// `phase reason owned holder`, as it goes from the thread to the core and to everyone who hears `engine`.
+pub fn write(f: Facts) -> str { "${phase_word(f.phase)} ${reason_word(f.reason)} ${f.owned} ${f.holder}" }
+pub fn read(text: str) -> Facts {
+    let w = text.split(" ")
+    if w.len() < 4 { return Facts {} }
+    let reason = Reason.None
+    for r in REASONS { if reason_word(r) == w[1] { reason = r } }
+    let at = w[0].len() + w[1].len() + w[2].len() + 3
+    Facts {
+        phase: match w[0] { "ready" => .Ready, "failed" => .Failed, _ => .Starting }
+        reason
+        owned: w[2] == "true"
+        holder: text[at..text.len()].clone()
+    }
+}
+priv const REASONS: [Reason; 7] = [.None, .PortTaken, .Stuck, .Missing, .Refused, .NoPages, .Stopped]
+pub fn phase_word(p: Phase) -> str { match p { .Starting => "starting", .Ready => "ready", .Failed => "failed" } }
+/// The same words the setup window knew before (`setup-state.ts`).
+pub fn reason_word(r: Reason) -> str {
+    match r {
+        .None => "none", .PortTaken => "portTaken", .Stuck => "stuck", .Missing => "missing"
+        .Refused => "refused", .NoPages => "noPages", .Stopped => "stopped"
+    }
+}
+
+// --- What is on the port ------------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Port {
+    Healthy
+    /// Nothing listens.
+    Free
+    /// Something listens and doesn't answer.
+    Silent
+    /// An HTTP server that isn't helmd, or no HTTP at all.
+    Other
+}
+
+/// Two seconds are enough for a helmd that is busy for a moment.
+pub fn probe(port: u16) -> Port needs { http.Client } {
+    let got = helm.helmd.send(port, "/health", "", "", 2000) catch {
+        helm.helmd.Fault.Refused => return .Free
+        helm.helmd.Fault.Silent => return .Silent
+        helm.helmd.Fault.Garbled => return .Other
+    }
+    if helm.helmd.is_health(got) { .Healthy } else { .Other }
+}
+
+// --- helmd's own process ------------------------------------------------------------------------------------------------
+
+priv const PREFIXES: [str; 4] = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"]
+priv const AT_HOME: [str; 8] = [".local/bin", ".bun/bin", ".volta/bin", ".mise/shims", ".local/share/mise/shims", ".asdf/shims", ".cargo/bin", ".npm-global/bin"]
+priv const SYSTEM: [str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+/// An app opened from Finder has only the system's folders in its PATH. helmd and all it starts (agents, git, gh, node)
+/// need the person's too. What was there stays first.
+pub fn search_path(base: str, home: str) -> str {
+    let dirs: Vec<str> = []
+    for d in base.split(":") { add(mut dirs, d) }
+    for d in PREFIXES { add(mut dirs, d) }
+    if !home.is_empty() { for d in AT_HOME { add(mut dirs, "$home/$d") } }
+    for d in SYSTEM { add(mut dirs, d) }
+    std.text.join(dirs, ":")
+}
+priv fn add(mut dirs: Vec<str>, d: str) { if !d.is_empty() && !dirs.contains(d) { dirs.push(d.clone()) } }
+
+/// `env` with `more` in it, each name once.
+pub fn with_env(env: [str], more: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in env {
+        if !more.any({ m => e.starts_with("${m.0}=") }) { out.push(e.clone()) }
+    }
+    for m in more { out.push("${m.0}=${m.1}") }
+    out
+}
+
+pub fn env_value(env: [str], name: str) -> str {
+    for e in env { if e.starts_with("$name=") { return e[name.len() + 1..e.len()].clone() } }
+    ""
+}
+
+/// What helmd gets to know from the app.
+pub fn helmd_env(c: helm.Config, has_pages: bool) -> Vec<str> needs { std.sys.Fs } {
+    let more: Vec<(str, str)> = [
+        ("HELM_PORT", "${c.port}"), ("HELM_HOST", "auto"), ("HELM_DATA_DIR", c.data.clone())
+        ("PATH", search_path(env_value(c.env, "PATH"), c.home))
+    ]
+    // Helm's interface as plain files, for helmd to serve at /app/.
+    if has_pages { more.push(("HELM_WEB_DIR", "${c.resources}/web")) }
+    // A test build's helmd stays on this computer and finds nothing of the person's.
+    if c.bundle != helm.RELEASED { for m in [("HELM_TAILSCALE", "0"), ("HOME", "${c.data}/home")] { more.push(m.clone()) } }
+    for m in helm.report.helmd_env(c) { more.push(m.clone()) }
+    with_env(c.env, more)
+}
+
+/// The last lines of helmd's log that look like an error, for the app's own log.
+pub fn error_lines(tail: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in tail.lines() {
+        let l = std.text.ascii_lower_str(line)
+        let bad = false
+        for word in ["\"lvl\":\"error\"", "\"lvl\":\"warn\"", "error", "panic", "fatal", "exception", "eaddrinuse", "eacces"] { if l.contains(word) { bad = true } }
+        if bad { out.push(helm.cut(line.trim(), 400)) }
+    }
+    if out.len() > 5 { out.slice(out.len() - 5, out.len()) } else { out }
+}
+
+priv linear struct Child {
+    proc: std.sys.IoChild
+    /// How long helmd's log was before: only what came after is about this run.
+    log_from: u64
+    since: u64
+}
+
+// --- The thread ---------------------------------------------------------------------------------------------------------
+
+/// Shorter in tests.
+pub struct Times {
+    pub start_ms: u64 = 10_000
+    pub poll_ms: u64 = 120
+    pub stop_ms: u64 = 2_500
+    pub free_ms: u64 = 3_000
+    pub watch_ms: u64 = 5_000
+    pub retry_ms: u64 = 2_000
+    pub most_ms: u64 = 60_000
+    /// How long helmd may take to let the app in.
+    pub link_ms: u64 = 20_000
+}
+
+priv linear struct Runner {
+    config: helm.Config
+    times: Times
+    orders: std.sync.Receiver<Order>
+    child: Option<Child>
+    facts: Facts
+    failures: u64
+    linked: bool
+    link_lost: u64
+    /// Silences in a row of a helmd that worked.
+    misses: u64
+    running: bool
+    /// The app ends. Nothing is started any more.
+    closing: bool
+    again: bool
+    restart: bool
+    /// When a helmd was started, in the last minute.
+    starts: Vec<u64>
+}
+
+/// What one look found, before it is judged.
+priv struct Found { port: Port, holder: Option<helm.helmd.Holder>, missing: bool }
+
+layer helm.engine.Needs = { helm.helmd.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client, helm.Core, helm.Mac }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Takes in the orders that came meanwhile, without waiting.
+priv fn Runner.listen(mut r: Runner) needs { std.sys.Clock } {
+    loop {
+        match r.orders.try_recv() {
+            .Ok(order) => r.take(order)
+            .Err(.Empty) => break
+            .Err(.Closed) => { r.closing = true; break }
+        }
+    }
+}
+
+priv fn Runner.take(mut r: Runner, order: Order) needs { std.sys.Clock } {
+    match order {
+        .Again => { r.failures = 0; r.starts.clear(); r.again = true }
+        .Restart => { r.failures = 0; r.starts.clear(); r.restart = true }
+        .Link(up) => {
+            if up != r.linked {
+                r.linked = up
+                // A helmd that just died needs a moment until it is seen to have.
+                if !up { r.link_lost = now_ms(); std.time.sleep(std.time.millis(200)) }
+                // Down is the first sign of a crash. While it keeps failing, the longer waits stand.
+                if up || r.facts.phase == .Ready { r.again = true }
+            }
+        }
+        .Stop => r.closing = true
+    }
+}
+
+/// Waits at most `ms`, or until an order makes a look worth it.
+priv fn Runner.rest(mut r: Runner, ms: u64) needs { std.sys.Clock } {
+    let until = now_ms() + ms
+    loop {
+        if r.closing || r.again || r.restart { return }
+        let now = now_ms()
+        if now >= until { return }
+        match r.orders.recv_timeout((until - now) * 1_000_000) {
+            .Ok(order) => r.take(order)
+            .Err(.Timeout) => return
+            .Err(.Closed) => r.closing = true
+        }
+    }
+}
+
+priv fn Runner.log(r: Runner, level: str, msg: str, data: str) needs { std.sys.Fs, std.sys.Clock } { helm.log.write(r.config, level, "sidecar", msg, data) }
+
+/// Whether this app's helmd runs. One that ended is let go of, and its last words are kept in the log.
+priv fn Runner.alive(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(c) = std.mem.replace(mut r.child, .None) else { return false }
+    let Child { proc, log_from, since } = move c
+    let ended = proc.try_wait() catch { std.sys.IoError { .. } => .None }
+    let .Some(exit) = ended else {
+        put(mut r.child, Child { proc: move proc, log_from, since })
+        return true
+    }
+    let _ = (move proc).close_exit() catch { std.sys.IoError { .. } => exit }
+    // Whoever has the port from now on has to be looked at again.
+    r.running = false
+    let clean = exit is .Code { code: 0 } || exit is .Signal { number: 15 }
+    let lines = if clean { [] } else { error_lines(r.tail(log_from)) }
+    r.log(if clean { "info" } else { "error" }, "helmd exited", "{\"exit\":${helm.quote("$exit")},\"uptimeMs\":${now_ms() - since},\"stderr\":${std.json.encode(lines)}}")
+    false
+}
+
+/// Into a place that is empty.
+priv fn put(mut place: Option<Child>, move c: Child) needs { std.sys.Process } {
+    if std.mem.replace(mut place, .Some(move c)) is .Some(old) { let Child { proc, .. } = move old; (move proc).abort() }
+}
+
+priv fn Runner.log_path(r: Runner) -> str { "${r.config.data}/logs/helmd-desktop.log" }
+
+/// The last two kilobytes of helmd's log, from `from` on.
+priv fn Runner.tail(r: Runner, from: u64) -> str needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(r.log_path(), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        // Emptied since: all of it is new.
+        let first = if from > size { 0 } else { from }
+        let start = std.num.max(first, if size > 2048 { size - 2048 } else { 0 })
+        let out = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, start, size - start, mut out)?
+        std.text.from_utf8_lossy(out)
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// helmd writes straight to a file, so it never waits for the app. Over 5 MB that file starts anew.
+priv fn Runner.start(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, helm.Mac } {
+    let binary = "${r.config.resources}/bin/helmd"
+    if !(std.sys.Fs.exists(binary) ?? false) { return false }
+    let log = r.log_path()
+    let size = 0u64
+    helm.Mac.private_file(log)
+    try {
+        size = std.sys.Fs.stat(log)?.len
+    } catch { std.sys.IoError { .. } => {} }
+    let append = size <= 5_242_880
+    let c = std.sys.command(binary)
+    c.env = .Some(helmd_env(r.config, std.sys.Fs.exists("${r.config.resources}/web/index.html") ?? false))
+    let how = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true
+    }
+    match try std.sys.spawn_io(c, how) {
+        .Ok(proc) => {
+            let now = now_ms()
+            r.log("info", "helmd spawned", "{\"pid\":${proc.pid()},\"port\":${r.config.port}}")
+            put(mut r.child, Child { proc: move proc, log_from: if append { size } else { 0 }, since: now })
+            r.starts.push(now)
+        }
+        .Err(e) => r.log("error", "helmd spawn failed", "{\"error\":${helm.quote("$e")}}")
+    }
+    true
+}
+
+/// helmd up, or the reason why not. Never a second one beside one that has the port.
+priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
+    let own = r.alive()
+    let port = probe(r.config.port)
+    let h: Option<helm.helmd.Holder> = .None
+    if port == .Healthy {
+        // Anybody can say what helmd says. Nobody else can take the port from this app's own while that runs; one that something
+        // else started can have ended since the last look.
+        if own { return Found { port, holder: .None, missing: false } }
+        h = helm.helmd.holder(r.config.port)
+        if h is .Some(known) { if known.trusted { return Found { port, holder: .None, missing: false } } }
+        port = .Other
+    }
+    if port == .Other || (port == .Silent && !own) {
+        if h.is_none() { h = helm.helmd.holder(r.config.port) }
+        r.log("warn", "port blocked, not spawning helmd", "{\"port\":${r.config.port},\"state\":${helm.quote("$port")}}")
+        return Found { port, holder: h, missing: false }
+    }
+    if r.closing { return Found { port, holder: .None, missing: false } }
+    // One that is still starting is waited for, not started twice.
+    if !own && !r.start() { return Found { port, holder: .None, missing: true } }
+    let until = now_ms() + r.times.start_ms
+    loop {
+        r.listen()
+        if r.closing { return Found { port: .Free, holder: .None, missing: false } }
+        let port = probe(r.config.port)
+        if port == .Healthy {
+            // Somebody else's program can have been quicker.
+            if helm.helmd.holder(r.config.port) is .Some(other) && !other.trusted { return Found { port: .Other, holder: .Some(other), missing: false } }
+            return Found { port, holder: .None, missing: false }
+        }
+        if !r.alive() { return Found { port: .Free, holder: .None, missing: false } }
+        if now_ms() >= until {
+            r.log("warn", "helmd start timed out", "{\"state\":${helm.quote("$port")}}")
+            return Found { port, holder: if port == .Free { .None } else { helm.helmd.holder(r.config.port) }, missing: false }
+        }
+        std.time.sleep(std.time.millis(r.times.poll_ms.to_i64()))
+    }
+}
+
+/// Asks this app's helmd to end, and makes it after a while.
+priv fn Runner.stop_own(mut r: Runner) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !r.alive() { return }
+    let .Some(c) = std.mem.replace(mut r.child, .None) else { return }
+    let Child { proc, log_from: _, since: _ } = move c
+    let _: Option<()> = try std.sys.Process.kill(proc.pid().to_u64(), std.os.SIGTERM)
+    let ended = proc.wait_within(r.times.stop_ms * 1_000_000) catch { std.sys.IoError { .. } => .None }
+    if ended.is_some() { let _: Option<std.sys.Exit> = try (move proc).close_exit() } else { (move proc).abort() }
+}
+
+priv fn gone(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { code } => code != std.os.EPERM }
+}
+
+/// The same for a helmd the app didn't start.
+priv fn Runner.stop_other(r: Runner, pid: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for step in [(std.os.SIGTERM, r.times.stop_ms), (std.sys.SIGKILL, 1000u64)] {
+        let _: Option<()> = try std.sys.Process.kill(pid, step.0)
+        let until = now_ms() + step.1
+        while now_ms() < until { if gone(pid) { return true }; std.time.sleep(std.time.millis(50)) }
+    }
+    gone(pid)
+}
+
+/// Stops whatever helmd has the port, then starts this app's. A program that isn't helmd is never touched, nor one that can't
+/// be told.
+priv fn Runner.force(mut r: Runner) -> Found needs { helm.engine.Needs } {
+    let own = r.alive()
+    let own_pid = if r.child is .Some(c) { c.proc.pid().to_u64() } else { 0 }
+    let h = helm.helmd.holder(r.config.port)
+    if h is .Some(other) {
+        if other.pid != own_pid {
+            if !helm.helmd.is_helmd(other.command) {
+                r.log("warn", "restart refused: another program has the port", "{\"pid\":${other.pid}}")
+                return Found { port: probe(r.config.port), holder: h, missing: false }
+            }
+            r.log("info", "restart: stopping the helmd that has the port", "{\"pid\":${other.pid}}")
+            if !r.stop_other(other.pid) { return Found { port: .Silent, holder: h, missing: false } }
+        }
+    }
+    if own { r.stop_own() }
+    let until = now_ms() + r.times.free_ms
+    while probe(r.config.port) != .Free && now_ms() < until { std.time.sleep(std.time.millis(r.times.poll_ms.to_i64())) }
+    r.ensure()
+}
+
+/// What a look means for the person.
+pub fn reason_of(port: Port, holder: str, missing: bool) -> Reason {
+    if port == .Other { return .PortTaken }
+    if port == .Silent { return if holder.is_empty() || helm.helmd.is_helmd(holder) { .Stuck } else { .PortTaken } }
+    if missing { .Missing } else { .Stopped }
+}
+
+/// The wait before the next look, after `failures` in a row. A helmd that crashes is started again, each time after a longer
+/// wait. Someone else's port is only looked at.
+pub fn wait_after(failures: u64, reason: Reason, t: Times) -> u64 {
+    let most = if reason == .Stopped { t.most_ms } else { std.num.min(t.most_ms, 10_000) }
+    let ms = t.retry_ms
+    for _ in 1..failures { if ms < most { ms = ms * 2 } }
+    std.num.min(ms, most)
+}
+
+priv fn Runner.judge(mut r: Runner, found: Found) -> Facts needs { helm.engine.Needs } {
+    let owned = r.child.is_some()
+    let now = now_ms()
+    if found.port != .Healthy {
+        r.running = false
+        let who = if found.holder is .Some(h) { h.command.clone() } else { "" }
+        return Facts { phase: .Failed, reason: reason_of(found.port, who, found.missing), holder: who, owned }
+    }
+    r.listen()
+    // The link has its time from when helmd is there.
+    if !r.running { r.running = true; if !r.linked { r.link_lost = now } }
+    r.starts.retain { at => now - at < 60_000 }
+    // It comes up and dies, again and again.
+    if r.starts.len() > 3 { return Facts { phase: .Failed, reason: .Stopped, owned } }
+    let page = helm.helmd.send(r.config.port, "/app/", "", "", 3000) catch { _ => helm.helmd.Answer { status: 0, body: "" } }
+    if page.status != 200 { return Facts { phase: .Failed, reason: .NoPages, owned } }
+    if !r.linked && now > r.link_lost + r.times.link_ms { return Facts { phase: .Failed, reason: .Refused, owned } }
+    Facts { phase: .Ready, owned }
+}
+
+/// The thread's whole life.
+pub fn run(config: helm.Config, times: Times, move orders: std.sync.Receiver<Order>) needs { helm.engine.Needs } {
+    let r = Runner {
+        config: config.clone(), times: times.clone(), orders: move orders, child: .None, facts: Facts {}, failures: 0, linked: false
+        link_lost: now_ms(), misses: 0, running: false, closing: false, again: false, restart: false, starts: []
+    }
+    while !r.closing {
+        let force = r.restart
+        let asked = force || r.again
+        r.again = false
+        r.restart = false
+        let found = if force { r.force() } else { r.ensure() }
+        if r.closing { break }
+        let next = r.judge(found)
+        // A helmd that is busy for a moment isn't a broken one. Only the third silence in a row counts.
+        if r.facts.phase == .Ready && (next.reason == .NoPages || next.reason == .Stuck) {
+            r.misses += 1
+            if r.misses < 3 { r.rest(r.times.retry_ms); continue }
+        }
+        r.misses = 0
+        r.failures = if next.phase == .Failed { r.failures + 1 } else { 0 }
+        let wait = if next.phase == .Failed { wait_after(r.failures, next.reason, r.times) } else { r.times.watch_ms }
+        if next != r.facts {
+            r.log(if next.phase == .Failed { "warn" } else { "info" }, "engine", "{\"state\":${helm.quote(phase_word(next.phase))},\"reason\":${helm.quote(reason_word(next.reason))}}")
+            r.facts = next
+        } else if !asked { r.rest(wait); continue }
+        helm.Core.post("engine", "facts", write(r.facts))
+        r.rest(wait)
+    }
+    r.stop_own()
+    helm.Core.post("quit", "stopped", "")
+    let Runner { orders, child, .. } = move r
+    orders.release()
+    if move child is .Some(c) { let Child { proc, .. } = move c; (move proc).abort() }
+}

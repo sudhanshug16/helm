@@ -1,4 +1,4 @@
-import type { AgentRun, HelmStreamEvent, MessageId, ThreadId, ToolCall } from "@helm/protocol";
+import { isToolCallGoing, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ThreadId, type ToolCall, type ToolCallStatus } from "@helm/protocol";
 
 /** Largest serialized input / output carried by one live `message.tool_call` frame. */
 export const LIVE_TOOL_FIELD_CHARS = 16_000;
@@ -56,18 +56,36 @@ export function publishToolCall(hub: ToolCallHub, target: ToolCallStreamTarget, 
   }
 }
 
-/** Error recorded on a tool call that was still in flight when its run was cancelled. */
-export const CANCELLED_TOOL_CALL_ERROR = "Cancelled: the run was stopped before this call finished.";
-
 /**
- * Settle the tool calls of a cancelled run for persistence. Finished calls (`succeeded` / `failed` /
- * `blocked`) keep their outcome; calls still `pending` / `running` become `failed` with a
- * cancellation note and a finish time, so the transcript never shows a spinner for a dead run.
- * (`ToolCallStatus` has no `cancelled` member; reusing `failed` keeps every client schema valid.)
+ * Settle the tool calls of a cancelled run for persistence. Finished calls keep their outcome; calls still
+ * `pending` / `running` become `stopped` with a finish time, so the transcript never shows a spinner for a dead run.
  */
 export function finalizeCancelledToolCalls(calls: ToolCall[], at = new Date().toISOString()): ToolCall[] {
-  return calls.map((c) =>
-    c.status === "pending" || c.status === "running"
-      ? { ...c, status: "failed", error: c.error ?? CANCELLED_TOOL_CALL_ERROR, finishedAt: c.finishedAt ?? at }
-      : c);
+  return calls.map((c) => isToolCallGoing(c) ? { ...c, status: "stopped", finishedAt: c.finishedAt ?? at } : c);
+}
+
+/** What a turn wrote before a message came into it. */
+export interface ReplyPart {
+  text: string;
+  messageId: MessageId;
+  toolCalls: ToolCall[];
+}
+
+/**
+ * End a live reply where a message came in: `store` gets its text and its finished calls. What still runs goes on, and is
+ * announced again with `publish`, under a new message id, as does what the turn writes from now on.
+ */
+export function cutReply(turn: { messageId: MessageId; toolCalls: Map<string, ToolCall> }, text: string, store: (part: ReplyPart) => void, publish: (id: string) => void): void {
+  const toolCalls = [...turn.toolCalls.values()].filter((call) => !isToolCallGoing(call));
+  if (!text && !toolCalls.length) return;
+  const { messageId } = turn;
+  turn.messageId = newId("message") as MessageId;
+  for (const call of toolCalls) turn.toolCalls.delete(call.id);
+  store({ text, messageId, toolCalls });
+  for (const id of turn.toolCalls.keys()) publish(id);
+}
+
+/** A harness reports the calls it cut off for a cancelled turn as failed. They did not fail. */
+export function statusAfterCancel(status: ToolCallStatus, prev: ToolCallStatus | undefined): ToolCallStatus {
+  return status === "failed" && prev !== "failed" ? "stopped" : status;
 }

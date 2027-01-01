@@ -23,6 +23,7 @@
 import {
   ACP_DEFAULT_MODEL,
   newId,
+  toolCallText,
   type AcpModelOption,
   type AgentRole,
   type AgentRun,
@@ -36,17 +37,18 @@ import type { Subprocess } from "bun";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
 import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
+import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch, StartedWorkError, type HarnessLaunch } from "./access";
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
@@ -168,6 +170,8 @@ interface PendingRequest {
   reject: (e: Error) => void;
 }
 
+const APP_SERVER_ARGS = ["app-server", "--stdio"];
+
 /** A spawned `codex app-server` speaking JSON-RPC 2.0 as newline-delimited JSON on stdin/stdout. */
 export class CodexAppServerProcess {
   private readonly proc: Subprocess<"pipe", "pipe", "pipe">;
@@ -179,7 +183,7 @@ export class CodexAppServerProcess {
   readonly exited: Promise<number | null>;
 
   constructor(private readonly opts: CodexAppServerProcessOptions) {
-    const args = opts.args ?? ["app-server", "--stdio"];
+    const args = opts.args ?? APP_SERVER_ARGS;
     try {
       this.proc = Bun.spawn([opts.command, ...args], {
         cwd: opts.cwd,
@@ -255,7 +259,8 @@ export class CodexAppServerProcess {
       "initialize",
       {
         clientInfo: { name: "helm", title: "Helm", version: clientVersion },
-        capabilities: { experimentalApi: false, requestAttestation: false, optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATIONS] },
+        // For `thread/backgroundTerminals/terminate`.
+        capabilities: { experimentalApi: true, requestAttestation: false, optOutNotificationMethods: [...CODEX_OPT_OUT_NOTIFICATIONS] },
       },
       { timeoutMs },
     );
@@ -475,11 +480,25 @@ export async function probeCodexAppServerModels(opts: CodexProbeOptions): Promis
   }
 }
 
+/** Whether Codex can reach a model with the login or provider of its own config; `undefined` when it cannot say. */
+export async function codexSignedIn(opts: { command: string; env: Env; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const proc = new CodexAppServerProcess({ command: opts.command, cwd: tmpdir(), env: opts.env });
+  try {
+    await proc.initialize(opts.clientVersion, timeoutMs);
+    const res = await proc.request<{ account?: unknown; requiresOpenaiAuth?: unknown }>("account/read", {}, { timeoutMs });
+    // Another provider in the person's config.toml needs no OpenAI account.
+    return typeof res?.requiresOpenaiAuth === "boolean" ? !!res.account || !res.requiresOpenaiAuth : undefined;
+  } finally {
+    proc.kill();
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Turn runner                                                                */
 /* -------------------------------------------------------------------------- */
 
-/** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Contains `TOKEN` so Codex's default shell env policy keeps it out of agent commands. */
+/** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Kept out of the commands the agent runs (`hideFromCodexCommands`). */
 export const CODEX_MCP_TOKEN_ENV = "HELM_CODEX_MCP_TOKEN";
 
 export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
@@ -492,6 +511,8 @@ export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
 }
 
 interface Conn {
+  /** Login the process was started with. */
+  login: HarnessLaunch;
   proc: CodexAppServerProcess;
   init: CodexInitializeResponse;
   /** Codex thread id → active Helm turn. */
@@ -517,9 +538,12 @@ interface ItemMeta {
   title: string;
   target: string;
   input?: unknown;
+  /** Of a command, to end it with. */
+  processId?: string;
 }
 
 interface Turn {
+  conn: Conn;
   runId: string;
   thread: Thread;
   requester: ToolContext["requester"];
@@ -529,6 +553,12 @@ interface Turn {
   messageId: MessageId;
   /** Agent message text per item id, in arrival order. */
   messages: Map<string, string>;
+  /** The agent message it is in the middle of. */
+  writing?: string;
+  /** A message that came in meanwhile: the reply is cut before it once that text is complete. */
+  cutFor?: SteerMessage;
+  /** Agent messages that went into a part of the reply that is stored. */
+  stored: Set<string>;
   toolCalls: Map<string, ToolCall>;
   itemMeta: Map<string, ItemMeta>;
   cancelled: boolean;
@@ -547,6 +577,7 @@ interface Turn {
 
 /** An in-flight `completeInternal` turn on its own ephemeral Codex thread. */
 interface InternalTurn {
+  conn: Conn;
   codexThreadId: string;
   turnId?: string;
   messages: Map<string, string>;
@@ -658,7 +689,19 @@ export class CodexAppServerRunner {
   async completeInternal(req: CodexInternalRequest): Promise<InternalCompletionResult> {
     if (!this.available()) throw new InternalBackendUnavailableError("Codex: `codex` was not found on PATH");
     if (req.signal.aborted) throw abortError(req.signal);
-    const conn = await this.connection();
+    let login = await this.opts.access.launch("codex-acp");
+    try {
+      return await this.internalTurn(req, await this.connection(login));
+    } catch (e) {
+      if (req.signal.aborted || e instanceof InternalToolUseError) throw e;
+      const next = isLoginError(e) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      if (!next) throw await this.opts.access.explain("codex-acp", login, e);
+      login = next;
+      return this.internalTurn(req, await this.connection(login));
+    }
+  }
+
+  private async internalTurn(req: CodexInternalRequest, conn: Conn): Promise<InternalCompletionResult> {
     if (!this.internalCwd) {
       this.internalCwd = mkdtempSync(join(tmpdir(), "helm-internal-codex-"));
     }
@@ -683,7 +726,7 @@ export class CodexAppServerRunner {
       fail = reject;
     });
     completed.catch(() => {});
-    const turn: InternalTurn = { codexThreadId, messages: new Map(), done, fail };
+    const turn: InternalTurn = { conn, codexThreadId, messages: new Map(), done, fail };
     this.internal.set(codexThreadId, turn);
     const onAbort = () => {
       this.interruptInternal(conn, turn);
@@ -729,6 +772,7 @@ export class CodexAppServerRunner {
       this.internal.delete(codexThreadId);
       if (conn.proc.alive) conn.proc.request("thread/unsubscribe", { threadId: codexThreadId }, { timeoutMs: 10_000 }).catch(() => {});
       conn.lastUsed = Date.now();
+      this.retire(conn);
     }
   }
 
@@ -826,15 +870,17 @@ export class CodexAppServerRunner {
    * ending, not steerable such as review / compact, or the expected turn id no longer matches).
    * `undefined` when the run has no started turn here.
    */
-  steer(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
+  steer(runId: string, message: SteerMessage): Promise<boolean> | undefined {
     const turn = this.turnsByRun.get(runId);
-    const conn = this.conn;
+    const conn = turn?.conn;
     if (!turn || turn.cancelled || !turn.turnId || !conn?.proc.alive) return undefined;
     const params = {
       threadId: turn.codexThreadId,
-      input: codexInput(message.text, message.imagePaths),
+      input: codexInput(message.text, promptImagePaths([message], this.opts.resolveAttachment)),
       expectedTurnId: turn.turnId,
     };
+    turn.cutFor ??= message;
+    if (!turn.writing) this.cutReply(turn);
     return conn.proc.request<{ turnId?: string }>("turn/steer", params, { timeoutMs: 30_000 }).then(
       () => {
         turn.steered.add(message.id);
@@ -842,14 +888,16 @@ export class CodexAppServerRunner {
         return true;
       },
       (e) => {
-        this.opts.logger.info("codex turn/steer rejected; interrupting instead", { area: "steer", runId, error: errorMessage(e) });
+        this.opts.logger.info("codex turn/steer rejected", { area: "steer", runId, error: errorMessage(e) });
         return false;
       },
     );
   }
 
   processes(): { pid: number; runIds: string[] }[] {
-    return this.conn?.proc.alive ? [{ pid: this.conn.proc.pid, runIds: [...this.conn.turns.values()].map((t) => t.runId) }] : [];
+    // One with an older login lives on until its turns are over.
+    const conns = new Set([this.conn, ...[...this.turnsByRun.values()].map((t) => t.conn)]);
+    return [...conns].flatMap((c) => (c?.proc.alive ? [{ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }] : []));
   }
 
   /** Kill the app-server of a run's turn and everything it started. */
@@ -857,18 +905,28 @@ export class CodexAppServerRunner {
     const turn = this.turnsByRun.get(runId);
     if (!turn) return;
     this.releaseTurn(turn);
-    if (this.conn?.turns.get(turn.codexThreadId) === turn) killTrees([this.conn.proc.pid]);
+    if (turn.conn.proc.alive) killTrees([turn.conn.proc.pid]);
   }
 
-  /** Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. */
+  /**
+   * Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. Codex leaves the turn's
+   * commands running when it is interrupted, so they are ended one by one.
+   */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
     if (!turn || turn.cancelled) return false;
     this.releaseTurn(turn);
-    const conn = this.conn;
-    this.interrupt(turn);
+    const { conn } = turn;
+    const commands = [...turn.itemMeta].flatMap(([id, { processId }]) => processId && turn.toolCalls.get(id)?.status === "running" ? [processId] : []);
+    void this.interrupt(turn).then(() => {
+      for (const processId of commands) {
+        conn.proc.request("thread/backgroundTerminals/terminate", { threadId: turn.codexThreadId, processId }, { timeoutMs: 30_000 }).catch((e) => {
+          this.opts.logger.warn("codex did not end a command of a stopped turn", { runId, error: errorMessage(e) });
+        });
+      }
+    });
     const timer = setTimeout(() => {
-      if (this.turnsByRun.get(runId) === turn && conn?.proc.alive) {
+      if (this.turnsByRun.get(runId) === turn && conn.proc.alive) {
         this.opts.logger.warn("codex app-server ignored turn/interrupt; killing it", { runId, pid: conn.proc.pid });
         conn.proc.kill();
       }
@@ -888,7 +946,30 @@ export class CodexAppServerRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
-    const session = await this.ensureSession(input);
+    let login = await this.opts.access.launch("codex-acp");
+    const resumed = this.hasSession(input.thread.id);
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      const message = errorMessage(e);
+      const next = !(e instanceof StartedWorkError) && isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      const foreign = !(e instanceof StartedWorkError) && resumed && isForeignHistoryError(message);
+      if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e);
+      this.opts.logger.info(next ? "own Codex login refused; starting over on Helm Hub" : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
+      if (next) login = next;
+      this.dropSession(input.thread.id);
+    }
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      throw await this.opts.access.explain("codex-acp", login, e);
+    }
+  }
+
+  private async turnOn(input: AcpTurnInput, login: HarnessLaunch, messageId: MessageId): Promise<AcpTurnResult> {
+    const { core } = this.opts;
+    const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
+    const session = await this.ensureSession(input, login);
     const conn = session.conn;
     let complete!: (t: CodexTurn) => void;
     let fail!: (e: Error) => void;
@@ -898,6 +979,7 @@ export class CodexAppServerRunner {
     });
     completed.catch(() => {});
     const turn: Turn = {
+      conn,
       runId: input.run.id,
       thread: input.thread,
       requester: input.requester,
@@ -905,6 +987,7 @@ export class CodexAppServerRunner {
       interruptPending: false,
       messageId,
       messages: new Map(),
+      stored: new Set(),
       toolCalls: new Map(),
       itemMeta: new Map(),
       cancelled: false,
@@ -924,8 +1007,8 @@ export class CodexAppServerRunner {
     const partial = (): AcpTurnResult => {
       const text = this.turnText(turn);
       session.interrupted = true;
-      if (text || turn.toolCalls.size) markSeen(session, input.history, turn.steered);
-      return { text, messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+      if (text || turn.toolCalls.size || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
+      return { text, messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       const params = this.turnStartParams(session, input);
@@ -934,7 +1017,7 @@ export class CodexAppServerRunner {
       const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
       if (res?.turn?.id) {
         turn.turnId = res.turn.id;
-        if (turn.interruptPending) this.interrupt(turn);
+        if (turn.interruptPending) void this.interrupt(turn);
       }
       const done = await turn.completed;
       const toolCalls = [...turn.toolCalls.values()];
@@ -943,12 +1026,13 @@ export class CodexAppServerRunner {
       if (done.status === "failed") {
         session.interrupted = true;
         const msg = done.error?.message || turn.lastError || "turn failed";
-        throw new Error(`Codex: ${msg}${/(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
+        const Failure = turn.toolCalls.size || turn.messages.size || turn.stored.size ? StartedWorkError : Error;
+        throw new Failure(`Codex: ${msg}${login.via === "own" && /(log ?in|sign ?in|auth|401|unauthori[sz]ed)/i.test(msg) ? " (run `codex login` in a terminal)" : ""}`);
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
       markSeen(session, input.history, turn.steered);
-      return { text: this.turnText(turn), messageId, toolCalls, stopReason: "end_turn" };
+      return { text: this.turnText(turn), messageId: turn.messageId, toolCalls, stopReason: "end_turn" };
     } catch (e) {
       if (turn.cancelled) return partial();
       session.interrupted = true;
@@ -959,6 +1043,7 @@ export class CodexAppServerRunner {
       if (conn.turns.get(session.codexThreadId) === turn) conn.turns.delete(session.codexThreadId);
       this.turnsByRun.delete(input.run.id);
       session.lastUsed = conn.lastUsed = Date.now();
+      this.retire(conn);
     }
   }
 
@@ -988,6 +1073,17 @@ export class CodexAppServerRunner {
     return { text: memory ? `${memory}\n\n${body}` : body, imagePaths: promptImagePaths(messages, resolveAttachment) };
   }
 
+  /** Put what the turn wrote so far before the message that came in, and the rest of the reply below it. */
+  private cutReply(turn: Turn): void {
+    const message = turn.cutFor;
+    turn.cutFor = turn.writing = undefined;
+    if (!message || turn.cancelled) return;
+    const text = this.turnText(turn);
+    for (const id of turn.messages.keys()) turn.stored.add(id);
+    turn.messages.clear();
+    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
+  }
+
   private turnText(turn: Turn): string {
     return [...turn.messages.values()].map((t) => t.trim()).filter(Boolean).join("\n\n").trim();
   }
@@ -1012,15 +1108,15 @@ export class CodexAppServerRunner {
     }
   }
 
-  private interrupt(turn: Turn): void {
-    const conn = this.conn;
-    if (!conn?.proc.alive) return;
+  private async interrupt(turn: Turn): Promise<void> {
+    const { conn } = turn;
+    if (!conn.proc.alive) return;
     if (!turn.turnId) {
       turn.interruptPending = true;
       return;
     }
     turn.interruptPending = false;
-    conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch((e) => {
+    await conn.proc.request("turn/interrupt", { threadId: turn.codexThreadId, turnId: turn.turnId }, { timeoutMs: 30_000 }).catch((e) => {
       this.opts.logger.debug("codex turn/interrupt failed", { runId: turn.runId, error: errorMessage(e) });
     });
   }
@@ -1029,12 +1125,6 @@ export class CodexAppServerRunner {
 
   private timeout(): number {
     return this.opts.requestTimeoutMs ?? 120_000;
-  }
-
-  private env(): Env {
-    const env = stripHelmSecrets(this.opts.env ?? process.env);
-    env[CODEX_MCP_TOKEN_ENV] = this.opts.ownerToken;
-    return env;
   }
 
   private command(env: Env): string {
@@ -1048,12 +1138,12 @@ export class CodexAppServerRunner {
     return cfg.acpCwd ?? process.cwd();
   }
 
-  private async ensureSession(input: AcpTurnInput): Promise<Session> {
+  private async ensureSession(input: AcpTurnInput, login: HarnessLaunch): Promise<Session> {
     const cwd = this.cwdFor(input.role);
-    const key = JSON.stringify([cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
+    const key = JSON.stringify([cwd, login.login, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key === key && existing.conn.proc.alive && existing.conn === this.conn) return existing;
-    const conn = await this.connection();
+    if (existing && existing.key === key && existing.conn.proc.alive && existing.conn === this.conn && sameLaunch(existing.conn.login, login)) return existing;
+    const conn = await this.connection(login);
     if (existing && existing.key === key) {
       // The app-server restarted: rejoin the persisted Codex thread, sending only messages it has not seen.
       try {
@@ -1114,25 +1204,36 @@ export class CodexAppServerRunner {
     return session;
   }
 
-  private connection(): Promise<Conn> {
-    if (this.conn?.proc.alive) return Promise.resolve(this.conn);
-    if (this.connecting) return this.connecting;
-    const p = this.spawn().finally(() => {
+  /** The running process when it has this login, else a new one. */
+  private async connection(login: HarnessLaunch): Promise<Conn> {
+    // Another caller may be starting one right now, for this login or another.
+    while (this.connecting) await this.connecting.catch(() => undefined);
+    const old = this.conn;
+    if (old?.proc.alive && sameLaunch(old.login, login)) return old;
+    this.conn = undefined;
+    if (old) this.retire(old);
+    const p = this.spawn(login).finally(() => {
       if (this.connecting === p) this.connecting = undefined;
     });
     this.connecting = p;
     return p;
   }
 
-  private async spawn(): Promise<Conn> {
+  /** Stop a process that another login replaced, once its last turn is over. */
+  private retire(conn: Conn): void {
+    if (conn === this.conn || conn.turns.size || [...this.internal.values()].some((t) => t.conn === conn)) return;
+    conn.proc.kill();
+  }
+
+  private async spawn(login: HarnessLaunch): Promise<Conn> {
     const { logger, clientVersion } = this.opts;
-    const env = this.env();
+    const env = { ...login.env, [CODEX_MCP_TOKEN_ENV]: this.opts.ownerToken };
     const command = this.command(env);
     let conn!: Conn;
     const spawnedAt = Date.now();
     const proc = new CodexAppServerProcess({
       command,
-      ...(this.opts.args ? { args: this.opts.args } : {}),
+      args: [...(this.opts.args ?? APP_SERVER_ARGS), ...hideFromCodexCommands(CODEX_MCP_TOKEN_ENV), ...login.args],
       cwd: process.cwd(),
       env,
       onRequest: (method, params) => this.onServerRequest(conn, method, params),
@@ -1142,7 +1243,7 @@ export class CodexAppServerRunner {
         logger.info("codex app-server exited", { area: "harness", harness: "codex", command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
       },
     });
-    conn = { proc, init: { userAgent: "", codexHome: "", platformFamily: "", platformOs: "" }, turns: new Map(), lastUsed: Date.now() };
+    conn = { login, proc, init: { userAgent: "", codexHome: "", platformFamily: "", platformOs: "" }, turns: new Map(), lastUsed: Date.now() };
     try {
       conn.init = await proc.initialize(clientVersion, this.timeout());
     } catch (e) {
@@ -1161,7 +1262,7 @@ export class CodexAppServerRunner {
     const err = new Error(`codex app-server exited${conn.proc.stderrSummary()}`);
     for (const turn of conn.turns.values()) turn.fail(err);
     conn.turns.clear();
-    for (const t of this.internal.values()) t.fail(err);
+    for (const t of this.internal.values()) if (t.conn === conn) t.fail(err);
   }
 
   private sweep(): void {
@@ -1193,7 +1294,7 @@ export class CodexAppServerRunner {
       case "turn/started":
         if (!turn.turnId && p.turn?.id) {
           turn.turnId = String(p.turn.id);
-          if (turn.interruptPending) this.interrupt(turn);
+          if (turn.interruptPending) void this.interrupt(turn);
         }
         return;
       case "turn/completed": {
@@ -1238,6 +1339,8 @@ export class CodexAppServerRunner {
   private appendAgentText(turn: Turn, itemId: string, delta: string): void {
     if (!delta) return;
     turn.thinking = false;
+    if (turn.writing !== itemId) this.cutReply(turn);
+    turn.writing = itemId;
     const prior = turn.messages.get(itemId);
     let out = delta;
     if (prior === undefined) {
@@ -1253,7 +1356,7 @@ export class CodexAppServerRunner {
   private onAgentMessageCompleted(turn: Turn, item: CodexThreadItem): void {
     const text = typeof item.text === "string" ? item.text : "";
     const streamed = turn.messages.get(item.id);
-    if (!text) return;
+    if (!text || turn.stored.has(item.id)) return;
     if (streamed === undefined || !streamed.trim()) {
       this.appendAgentText(turn, item.id, text);
       turn.messages.set(item.id, text);
@@ -1266,7 +1369,10 @@ export class CodexAppServerRunner {
     if (!item || typeof item.type !== "string" || !item.id) return;
     switch (item.type) {
       case "agentMessage":
-        if (completed) this.onAgentMessageCompleted(turn, item);
+        if (completed) {
+          this.onAgentMessageCompleted(turn, item);
+          this.cutReply(turn);
+        }
         return;
       case "reasoning":
         if (!completed && !turn.thinking) {
@@ -1283,10 +1389,11 @@ export class CodexAppServerRunner {
     const d = describeItem(item);
     if (!d) return;
     turn.thinking = false;
-    turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input });
+    turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input, ...(typeof item.processId === "string" && { processId: item.processId }) });
     const prev = turn.toolCalls.get(item.id);
-    const status: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
-    const done = status === "succeeded" || status === "failed" || (completed && status === "blocked");
+    const reported: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
+    const status = turn.cancelled ? statusAfterCancel(reported, prev?.status) : reported;
+    const done = status === "succeeded" || status === "failed" || status === "stopped" || (completed && status === "blocked");
     turn.toolCalls.set(item.id, {
       ...prev,
       id: item.id,
@@ -1299,7 +1406,7 @@ export class CodexAppServerRunner {
       ...(done ? { finishedAt: new Date().toISOString() } : {}),
     });
     this.publishToolCall(turn, item.id);
-    if (!completed) this.telemetry(turn, `⚙ ${d.title}`, true);
+    if (!completed) this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(item.id)!, status: "running" }), true);
   }
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */

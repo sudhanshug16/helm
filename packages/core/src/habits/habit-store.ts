@@ -1,6 +1,7 @@
 import { HabitUpsertInput, newId, type HabitId, type UserHabit } from "@helm/protocol";
 import type { CoreContext } from "../repositories/context";
 import { nowOf } from "../repositories/context";
+import { sourceId } from "../util/canonical";
 import { notFound } from "../util/errors";
 import { compact, opt } from "../util/rows";
 
@@ -67,6 +68,18 @@ export class HabitStore {
     });
     this.changed(habit);
     return habit;
+  }
+
+  /** A habit copied from `source`, such as the company's template. Two computers of one person get the same one. */
+  seed(source: string, contextSummary: string): void {
+    const id = sourceId("habit", source);
+    if (this.get(id)) return;
+    const now = nowOf(this.ctx);
+    this.ctx.oplog.commit("user_habits", id, "upsert", {
+      id, ...PLAIN_TEXT, context_summary: contextSummary, archived_at: null, evidence_count: 0, evidence_refs_json: "[]", last_confirmed_at: null, created_at: now, updated_at: now,
+    }, { seed: true });
+    const habit = this.get(id);
+    if (habit) this.changed(habit);
   }
 
   delete(id: string): void {

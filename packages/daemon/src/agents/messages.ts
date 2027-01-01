@@ -9,6 +9,8 @@ export interface AgentMessageInput {
   toolCalls?: ToolCall[];
   /** The pod that did this, when another one stores it. */
   podId?: PodId;
+  /** The message it takes its place right before. */
+  before?: MessageId;
 }
 
 /**

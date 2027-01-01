@@ -217,19 +217,19 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
   test("DictationSettings offers a one-click Right Option (⌥) preset and tap prompt on macOS", () => {
     const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      value: { platform: "MacIntel", userAgent: "Macintosh" },
-    });
+    const renderOn = (navigator: { platform: string; userAgent: string }) => {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: navigator });
+      return renderToStaticMarkup(<DictationSettings />);
+    };
     try {
-      const html = renderToStaticMarkup(<DictationSettings />);
+      const html = renderOn({ platform: "MacIntel", userAgent: "Macintosh" });
       expect(html).toContain("Right Option (⌥)");
       expect(html).toContain("tap to toggle, hold to talk");
+      const linuxHtml = renderOn({ platform: "Linux x86_64", userAgent: "X11; Linux x86_64" });
+      expect(linuxHtml).not.toContain("Right Option (⌥)");
     } finally {
       if (original) Object.defineProperty(globalThis, "navigator", original);
     }
-    const linuxHtml = renderToStaticMarkup(<DictationSettings />);
-    expect(linuxHtml).not.toContain("Right Option (⌥)");
 
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain("Press any shortcut or tap Right Option (⌥) — Esc to cancel");
@@ -685,5 +685,29 @@ describe("DictationSettings after a failed settings load", () => {
     await type(inputWith(again.container, "Replacement text"), "Regards");
     await press(inputWith(again.container, "Replacement text"), "Enter");
     expect(stored.snippets).toEqual([{ trigger: "my link", replacement: "https://example.com" }, { trigger: "sig", replacement: "Regards" }]);
+  }, 20_000);
+
+  test("a custom polish address has its own key, saved without changing the dictation engine", async () => {
+    let config = DictationConfig.parse({});
+    const writes: { method: string; params: unknown }[] = [];
+    useHelmStore.setState({
+      callSystem: (async (method: string, params: unknown) => {
+        if (method === "dictation.get") return { config, status: null, history: [] };
+        if (method === "secrets.set" || method === "dictation.set") {
+          writes.push({ method, params });
+          return { ref: "secret:dictation_polish_api_key/https/polish.other.example" };
+        }
+        throw new Error("Pod is unreachable");
+      }) as never,
+    });
+    const without = await dom.mount(<DictationSettings />);
+    expect(inputWith(without.container, "dictation_polish_api_key")).toBeUndefined();
+    await dom.cleanup();
+
+    config = DictationConfig.parse({ polishBaseUrl: "https://polish.other.example/v1" });
+    const { container } = await dom.mount(<DictationSettings />);
+    await type(inputWith(container, "dictation_polish_api_key"), "own-polish-key");
+    await press(inputWith(container, "dictation_polish_api_key"), "Enter");
+    expect(writes).toEqual([{ method: "secrets.set", params: { name: "dictation_polish_api_key/https/polish.other.example", value: "own-polish-key" } }]);
   }, 20_000);
 });

@@ -1,7 +1,7 @@
 # Helm Hub (standalone with built-in /p/<slug> providers).
 #
 #   cp .env.example .env   # then fill in your public URL and optional vendor keys
-#   docker compose up -d --build
+#   HELM_BUILD_VERSION=$(git describe --tags) docker compose up -d --build
 #
 # See README.md for connecting OAuth providers (/p/<slug>) and onboarding users.
 
@@ -12,6 +12,8 @@ services:
     build:
       context: ../..
       dockerfile: packages/hub/Dockerfile
+      args:
+        HELM_BUILD_VERSION: ${HELM_BUILD_VERSION:-}
     image: helm-hub:local
     init: true
     restart: unless-stopped

@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { DEFAULT_MAIN_AGENT_ID, HUB_EVENT_HANDLERS, newId, type HubQueuedEvent, type HubWebhookId } from "@helm/protocol";
 import { HubClient, HUB_LAST_EVENT_SEQ_KEY } from "../hub/client";
 import { HubEventRouter } from "../hub/event-router";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
-import { startHub } from "./hub-helper";
+import { makeMember, startHub } from "./hub-helper";
 
 afterAll(cleanupDirs);
 
@@ -371,10 +373,39 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     }
   });
 
+  test("this computer signs in with an invite link: its key is in no answer, and the link works once", async () => {
+    const h = await startHub("alice@example.com");
+    const t = await startDaemon({ script: replies() });
+    try {
+      const link = async () => ((await (await fetch(`${h.hub.ctx.publicUrl}/api/me/invites`, { method: "POST", headers: { authorization: `Bearer ${h.memberKey}` } })).json()) as { invite: { url: string } }).invite.url;
+      const refused = async (link: string) => JSON.stringify((await t.rpcRaw("hub.join", { link })).body);
+      expect(await refused(h.hub.ctx.publicUrl)).toContain("not an invite link");
+      const first = await link();
+      const status = await t.rpc("hub.join", { link: first });
+      expect(status).toMatchObject({ connected: true, identity: { email: "alice@example.com" } });
+      const key = t.daemon.secrets.resolveRef("secret:hub_api_key")!;
+      expect(key).toStartWith("hk_");
+      expect(JSON.stringify([status, await t.rpc("hub.account", {})])).not.toContain(key);
+      expect(await refused(first)).toContain("already used");
+
+      const { devices } = await t.rpc("hub.account", {});
+      expect(devices.find((d: { current?: boolean }) => d.current)?.label).toBe(t.daemon.config.podName);
+      // `helm hub login` later does not replace the key this computer has, but gives one to a computer that has none.
+      const dir = t.daemon.config.dataDir, file = join(dir, "hub-cli.json");
+      writeFileSync(file, JSON.stringify({ url: h.hub.ctx.publicUrl, apiKey: "hk_from_cli", account: { hubId: status.identity.hubId, email: "alice@example.com" } }));
+      expect(t.daemon.hubClient.bootstrapFromCliCredentials(dir, t.daemon.secrets)).toBe(false);
+      t.daemon.secrets.delete("hub_api_key");
+      expect(t.daemon.hubClient.bootstrapFromCliCredentials(dir, t.daemon.secrets)).toBe(true);
+      expect(t.daemon.secrets.resolveRef("secret:hub_api_key")).toBe("hk_from_cli");
+    } finally {
+      await t.stop();
+      await h.stop();
+    }
+  });
+
   test("two people on the same repo each get what their own webhook took in, and nothing of the other's", async () => {
     const h = await startHub("alice@example.com");
-    const made = await fetch(`${h.hub.ctx.publicUrl}/api/admin/users`, { method: "POST", headers: { authorization: `Bearer ${h.hub.adminKey}`, "content-type": "application/json" }, body: JSON.stringify({ email: "bob@example.com", role: "admin" }) });
-    const bobKey = ((await made.json()) as { apiKey: { key: string } }).apiKey.key;
+    const bobKey = await makeMember(h.hub, { email: "bob@example.com", role: "admin" });
     const [alice, bob] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
     try {
       await connectPodToHub(alice, h.hub.ctx.publicUrl, h.memberKey); await connectPodToHub(bob, h.hub.ctx.publicUrl, bobKey);
@@ -409,6 +440,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         if (u.pathname === "/api/me") {
           return new Response(
             JSON.stringify({
+              hubId: "hub_1",
               userId: "u1",
               email: "a@b.c",
               name: "A",
@@ -440,7 +472,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
 
       const client = new HubClient({
         core,
-        secrets: { resolveRef: () => "hk_test" },
+        secrets: { resolveRef: () => "hk_test", set: () => {} },
         fetch: mockFetch,
         onEvent: async (ev) => {
           if (ev.id === "evt_11" && fail11) {

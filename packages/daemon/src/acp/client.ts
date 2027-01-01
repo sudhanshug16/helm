@@ -31,6 +31,7 @@ export interface AcpInitializeResult {
     [k: string]: unknown;
   };
   authMethods?: { id: string; name: string; description?: string | null }[];
+  _meta?: { steering?: { supported?: boolean }; [k: string]: unknown } | null;
   agentInfo?: { name: string; title?: string; version?: string };
 }
 
@@ -153,6 +154,9 @@ interface Pending {
   reject: (e: Error) => void;
 }
 
+/** Gemini CLI asks for a Google sign-in on its own stdout and then waits for a key press, in the middle of a request. */
+const SIGN_IN_PROMPT = /Do you want to continue\? \[Y\/n\]|Enter the authorization code/;
+
 /**
  * A spawned ACP agent process speaking JSON-RPC 2.0 as newline-delimited
  * JSON over stdin/stdout (the ACP stdio transport). Requests are matched to
@@ -268,6 +272,11 @@ export class AcpProcess {
           buf = buf.slice(nl + 1);
           if (line) this.onLine(line);
         }
+        if (!buf.trimStart().startsWith("{") && SIGN_IN_PROMPT.test(buf)) {
+          for (const p of this.pending.values()) p.reject(new AcpRpcError(ACP_ERRORS.authRequired, `ACP ${p.method}: Not logged in`));
+          this.kill();
+          return;
+        }
       }
       if (buf.trim()) this.onLine(buf.trim());
     } catch {
@@ -349,5 +358,8 @@ export const acp = {
   setConfigOption: (p: AcpProcess, sessionId: string, configId: string, value: string) =>
     p.request<{ configOptions?: AcpConfigOption[] }>("session/set_config_option", { sessionId, configId, value }, { timeoutMs: 30_000 }),
   prompt: (p: AcpProcess, sessionId: string, prompt: AcpContentBlock[]) => p.request<AcpPromptResult>("session/prompt", { sessionId, prompt }),
+  /** An extension that agents announce in `_meta.steering`, as OpenCode does: a message for the running turn. */
+  steer: (p: AcpProcess, sessionId: string, prompt: AcpContentBlock[]) =>
+    p.request<{ outcome?: "injected" | "promptRequired" }>("_session/steering", { sessionId, prompt }, { timeoutMs: 30_000 }),
   cancel: (p: AcpProcess, sessionId: string) => p.notify("session/cancel", { sessionId }),
 };

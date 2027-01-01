@@ -227,7 +227,7 @@ export default function CloudFilesScreen() {
         <Feedback {...feedback} />
 
         {!online ? (
-          <Banner tone="gold" title="Pod offline" body="Connect your Cloud Pod (Pods & Hub → Connect Cloud Pod) to browse and transfer files." />
+          <Banner tone="gold" title="Pod offline" body="Join your company with a link, or add a computer, under Pods & Hub." />
         ) : (
           <>
             {fleetStatus && fleetStatus.activeTransfers.length > 0 ? (

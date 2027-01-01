@@ -5,7 +5,7 @@
  * `codex app-server generate-ts` (codex-cli 0.176.0). Every inbound frame is
  * appended to $MOCK_CODEX_LOG. Prompt keywords drive turn behavior:
  * PLAIN:<reply> (text only, no tools), APPROVE_CMD, APPROVE_FILE, SLOW (waits for `turn/interrupt`, or a
- * `turn/steer` that it answers with `steered: <text>`; SLOW NOSTEER rejects steering), FAIL;
+ * `turn/steer` that it answers with `steered: <text>`; SLOW NOSTEER rejects steering, SLOW COMMAND has one running), FAIL;
  * anything else streams a reply with reasoning, a command item, a plan, and usage.
  */
 import { appendFileSync } from "node:fs";
@@ -90,6 +90,8 @@ async function runTurn(threadId: string, turnId: string, text: string): Promise<
   }
   if (text.includes("SLOW")) {
     say("working", ["work", "ing"]);
+    // Like codex-cli 0.180.0, an interrupt leaves it running: only `thread/backgroundTerminals/terminate` ends it.
+    if (text.includes("COMMAND")) started(item("commandExecution", { command: "fetch-model big", cwd: "/repo", status: "inProgress", commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null, processId: "4711", source: "agent", pluginId: null, scriptPath: null }));
     const steerable = !text.includes("NOSTEER");
     const steered = await new Promise<string | undefined>((resolve) => (t.active = {
       id: turnId,
@@ -199,6 +201,8 @@ async function handle(m: Msg): Promise<void> {
       t.active.steer(text);
       return;
     }
+    case "thread/backgroundTerminals/terminate":
+      return reply({ terminated: true });
     case "turn/interrupt": {
       const t = threads.get(params?.threadId);
       if (!t?.active || t.active.id !== params.turnId) return fail(-32600, "no active turn to interrupt");

@@ -32,7 +32,8 @@ import { attachmentMimeType } from "../attachments/store";
  */
 export const CLOUD_FOLDER_MARKER = ".helm-cloud-folder";
 
-const IGNORED_BASENAMES = new Set([
+/** Names of files and folders that are never synced, with all that is in them. */
+const IGNORED_NAMES = new Set([
   CLOUD_FOLDER_MARKER,
   ".DS_Store",
   "Icon\r",
@@ -42,9 +43,13 @@ const IGNORED_BASENAMES = new Set([
   ".Trashes",
   ".fseventsd",
   ".helm-sync-state.json",
+  ".git", // also a file, in a worktree or a submodule
+  "node_modules",
+  ".Trash",
 ]);
 
-const IGNORED_DIR_SEGMENTS = new Set([".git", "node_modules", ".Trash"]);
+/** What Linux turns an open file into that is deleted or replaced on a network disk, such as a Cloud Pod's `/workspace`, until it is closed. */
+const NFS_LEFTOVER_RE = /^\.nfs[0-9a-f]{24}$/;
 
 /** Reserved NTFS device basenames (case-insensitive, with or without extension). */
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
@@ -59,14 +64,8 @@ export function defaultCloudFolderPath(env: Record<string, string | undefined> =
 /** True when a POSIX relative path should never be synced (OS junk, temp files, VCS dirs). */
 export function shouldIgnoreSyncPath(relPosix: string): boolean {
   const parts = relPosix.split("/").filter(Boolean);
-  if (parts.length === 0) return true;
-  for (let i = 0; i < parts.length; i++) {
-    const seg = parts[i]!;
-    if (i < parts.length - 1 && IGNORED_DIR_SEGMENTS.has(seg)) return true;
-    if (IGNORED_BASENAMES.has(seg)) return true;
-    if (seg.startsWith("._") || seg.endsWith(".tmp") || seg.endsWith(".helm.tmp") || seg.endsWith(".crdownload")) return true;
-  }
-  return false;
+  return parts.length === 0 || parts.some((name) =>
+    IGNORED_NAMES.has(name) || NFS_LEFTOVER_RE.test(name) || name.startsWith("._") || name.endsWith(".tmp") || name.endsWith(".crdownload"));
 }
 
 /** Canonicalize a relative path to POSIX `/` form, returning `null` if unsafe (`..`, absolute, control chars). */
@@ -334,7 +333,7 @@ export async function scanLocalDirectory(
         if (st && Date.now() - st.mtimeMs > LEFTOVER_MS && Date.now() - st.ctimeMs > LEFTOVER_MS) rmSync(abs, { force: true });
         continue;
       }
-      if (shouldIgnoreSyncPath(rel) || IGNORED_DIR_SEGMENTS.has(entry.name)) continue;
+      if (shouldIgnoreSyncPath(rel)) continue;
       try {
         if (normalizeRelativePosixPath(rel) !== rel) {
           scan.skipped.set(rel, "Its name can't be used on every device.");

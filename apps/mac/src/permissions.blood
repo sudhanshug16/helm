@@ -1,0 +1,122 @@
+/// What macOS lets Helm use: reading it, asking for it, the way to its place in System Settings.
+///
+/// Another module asks with `helm.permissions.ask(mut app, "microphone", "dictation", "asked")` and hears `asked`, with the
+/// name of the permission as data, once the person has answered. Then, or at any time, `helm.permissions.now()` says what is
+/// allowed. Reading never makes macOS ask.
+namespace helm.permissions
+
+pub shareable extern service Native {
+    /// 0: not asked yet, 1: restricted, 2: denied, 3: granted, 4: unknown. As AVFoundation counts.
+    fn media(kind: [u8]) -> i32 = "helm_permissions_media"
+    fn screen() -> i32 = "helm_permissions_screen"
+    fn accessibility() -> i32 = "helm_permissions_accessibility"
+    /// The same numbers. Waits a moment for macOS.
+    fn notifications() -> i32 = "helm_permissions_notifications"
+    /// Makes macOS ask. `asked` follows with the same `kind`, when the person has answered or macOS doesn't wait for that.
+    fn ask(kind: [u8]) = "helm_permissions_ask"
+    fn open(url: [u8]) -> i32 = "helm_permissions_open"
+}
+
+/// What the setup window asks for.
+@derive(Copy)
+pub struct Granted { pub accessibility: bool = false, pub microphone: bool = false, pub screen: bool = false }
+pub fn Granted.all(g: Granted) -> bool { g.accessibility && g.microphone && g.screen }
+
+/// `granted`, `denied`, `restricted`, `not-determined` or `unknown` each, as `OsPermissionsSnapshot` in the pages has it.
+@derive(std.Json)
+pub struct Status {
+    pub platform: str = "darwin"
+    pub microphone: str
+    pub camera: str
+    pub screen: str
+    pub accessibility: bool
+    pub notifications: str
+    @std.Json(rename: "checkedAt") pub checked_at: str
+}
+
+priv struct Waiting { kind: str, to: str, back: str }
+pub struct State { priv waiting: Vec<Waiting> = [] }
+pub fn State.new() -> State { State {} }
+
+pub fn word(n: i32) -> str { match n { 0 => "not-determined", 1 => "restricted", 2 => "denied", 3 => "granted", _ => "unknown" } }
+
+pub fn now() -> Granted needs { Native } { Granted { accessibility: Native.accessibility() == 1, microphone: Native.media("microphone") == 3, screen: Native.screen() == 1 } }
+/// `microphone` or `camera`.
+pub fn media(kind: str) -> str needs { Native } { word(Native.media(kind)) }
+
+/// All of it, for a page or a report. It waits, so only in `work`.
+pub fn status() -> Status needs { Native, std.sys.Clock } {
+    Status {
+        microphone: media("microphone"), camera: media("camera")
+        // macOS doesn't say whether it was ever asked for.
+        screen: if Native.screen() == 1 { "granted" } else { "denied" }
+        accessibility: Native.accessibility() == 1, notifications: word(Native.notifications())
+        checked_at: std.time.format_rfc3339(std.sys.Clock.wall())
+    }
+}
+
+pub fn known(kind: str) -> bool { !settings_url(kind).is_empty() }
+
+/// Asks for one, or leads to where it can be changed. `to` hears `back` when that is over. Asked for twice, macOS asks once.
+pub fn ask(mut app: helm.App, kind: str, to: str, back: str) needs { helm.Quick } {
+    let asked = app.permissions.waiting.any({ w => w.kind == kind })
+    app.permissions.waiting.push(Waiting { kind: kind.clone(), to: to.clone(), back: back.clone() })
+    if asked { return }
+    match kind {
+        "microphone" | "camera" => {
+            // Once somebody said no, macOS never asks again.
+            match media(kind) { "not-determined" => Native.ask(kind), "granted" => done(mut app, kind), _ => { let _ = settings(app, kind); done(mut app, kind) } }
+        }
+        // Asking also puts Helm on the lists in System Settings, where the switch is.
+        "screen" | "accessibility" => Native.ask(kind)
+        // The first one makes macOS ask.
+        "notifications" => { helm.notices.show(mut app, helm.notices.Notice { text: "Notifications from Helm look like this." }); done(mut app, kind) }
+        _ => done(mut app, kind)
+    }
+}
+
+priv fn done(mut app: helm.App, kind: str) needs { helm.Quick } {
+    helm.log.info(app.config, "permissions", "OS permission requested", "{\"kind\":${helm.quote(kind)}}")
+    let all = std.mem.take(mut app.permissions.waiting)
+    for w in all {
+        if w.kind == kind { app.tell(w.to, w.back, kind) }
+        else { app.permissions.waiting.push(Waiting { kind: w.kind.clone(), to: w.to.clone(), back: w.back.clone() }) }
+    }
+}
+
+/// Opens the place in System Settings.
+pub fn settings(app: helm.App, kind: str) -> bool needs { helm.Quick } {
+    let place = settings_url(kind)
+    let opened = !place.is_empty() && Native.open(place) == 1
+    helm.log.write(app.config, if opened { "info" } else { "warn" }, "permissions", if opened { "opened OS privacy settings" } else { "could not open OS privacy settings" }, "{\"kind\":${helm.quote(kind)}}")
+    opened
+}
+pub fn settings_url(kind: str) -> str {
+    let privacy = "x-apple.systempreferences:com.apple.preference.security?Privacy_"
+    match kind {
+        "microphone" => "${privacy}Microphone", "camera" => "${privacy}Camera", "screen" => "${privacy}ScreenCapture"
+        "accessibility" => "${privacy}Accessibility", "notifications" => "x-apple.systempreferences:com.apple.preference.notifications", _ => ""
+    }
+}
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind == "asked" {
+        if (msg.data == "screen" && !now().screen) || msg.data == "accessibility" { let _ = settings(app, msg.data) }
+        done(mut app, msg.data)
+    } else if msg.kind.starts_with("answer ") {
+        // A page waits for this one.
+        app.work("permissions", "status ${msg.kind[7..msg.kind.len()]}", "")
+    } else if msg.kind.starts_with("status ") { helm.link.answer(mut app, msg.kind[7..msg.kind.len()], msg.data) }
+}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { std.json.encode(status()) }
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    if call.method == "permissions.get" { app.work("permissions", "status ${call.id}", ""); return .Later }
+    let kind = std.json.Cursor.new(call.params).str_or("kind", "") ?? ""
+    if !known(kind) { return .No("Helm doesn't know that permission.") }
+    if call.method == "permissions.openSettings" { return .Now("${settings(app, kind)}") }
+    ask(mut app, kind, "permissions", "answer ${call.id}")
+    .Later
+}

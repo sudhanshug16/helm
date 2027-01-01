@@ -164,7 +164,7 @@ export const ChatDebugLiveRunSchema = z.object({
   text: z.string().default(""),
   /** Tool calls streamed during the current run, including the one currently in flight. */
   toolCalls: z.array(ChatDebugToolCallSchema).default([]),
-  /** The live run summary (`⚙ Bash: git status`), as shown in the run bar. */
+  /** The live run summary (`Running git status`), as shown in the run bar. */
   summary: z.string().optional(),
   harness: z.string().optional(),
   session: z.object({ sessionId: z.string().optional(), pid: z.number().int().optional() }).optional(),

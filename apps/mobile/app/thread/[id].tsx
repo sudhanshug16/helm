@@ -42,7 +42,7 @@ export default function ThreadScreen() {
   const roleName = role?.name;
   const title = thread?.title?.trim() || (roleName ? `${roleName} · New chat` : "Chat");
   const run = threadLive.activeRun;
-  const subtitle = [roleName, run ? runStatusLabel(run, { activeToolName: threadLive.activeToolName, waitsFor: waitsFor(run) }) : undefined, thread?.status === "archived" ? "Archived" : undefined]
+  const subtitle = [roleName, run ? runStatusLabel(run, { doing: threadLive.doing?.text, waitsFor: waitsFor(run) }) : undefined, thread?.status === "archived" ? "Archived" : undefined]
     .filter(Boolean).join(" · ");
 
   async function toggleArchive() {

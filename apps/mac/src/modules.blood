@@ -1,0 +1,66 @@
+/// Every module, once. Nobody has to touch this file to work on one: a file for each is there already.
+namespace helm.modules
+
+/// Everybody hears `*`; anything else goes to one module.
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    let all = msg.to == "*"
+    if all || msg.to == "engine" { helm.engine.hear(mut app, msg) }
+    if all || msg.to == "link" { helm.link.hear(mut app, msg) }
+    if all || msg.to == "ardia" { helm.ardia.hear(mut app, msg) }
+    if all || msg.to == "setup" { helm.setup.hear(mut app, msg) }
+    if all || msg.to == "permissions" { helm.permissions.hear(mut app, msg) }
+    if all || msg.to == "power" { helm.power.hear(mut app, msg) }
+    if all || msg.to == "hotkeys" { helm.hotkeys.hear(mut app, msg) }
+    if all || msg.to == "dictation" { helm.dictation.hear(mut app, msg) }
+    if all || msg.to == "point" { helm.point.hear(mut app, msg) }
+    if all || msg.to == "clips" { helm.clips.hear(mut app, msg) }
+    if all || msg.to == "search" { helm.search.hear(mut app, msg) }
+    if all || msg.to == "feed" { helm.feed.hear(mut app, msg) }
+    if all || msg.to == "notices" { helm.notices.hear(mut app, msg) }
+    if all || msg.to == "updates" { helm.updates.hear(mut app, msg) }
+    if all || msg.to == "report" { helm.report.hear(mut app, msg) }
+    if all || msg.to == "cli" { helm.cli.hear(mut app, msg) }
+    if all || msg.to == "links" { helm.links.hear(mut app, msg) }
+    if all || msg.to == "tray" { helm.tray.hear(mut app, msg) }
+    if all || msg.to == "quit" { helm.quit.hear(mut app, msg) }
+}
+
+/// Slow work, on its own thread. What comes back is a message to the same module, of the same kind.
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client, std.sys.Net } {
+    match job.to {
+        "quit" => helm.quit.work(config)
+        "setup" => helm.setup.work(config, job)
+        "permissions" => helm.permissions.work(config, job)
+        "power" => helm.power.work(config, job)
+        "dictation" => helm.dictation.work(config, job)
+        "point" => helm.point.work(config, job)
+        "clips" => helm.clips.work(config, job)
+        "search" => helm.search.work(config, job)
+        "feed" => helm.feed.work(config, job)
+        "updates" => helm.updates.work(config, job)
+        "report" => helm.report.work(config, job)
+        "cli" => helm.cli.work(config, job)
+        "links" => helm.links.work(config, job)
+        _ => ""
+    }
+}
+
+/// Whose call it is. `helm.link` has checked the key, the limit and the list before.
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    match call.method {
+        "app.status" => .Now("{\"version\":${helm.quote(app.config.version)},\"platform\":\"darwin\",\"installed\":${app.setup.ardia_found},\"connected\":${app.link.browser}}")
+        "browserSettings.open" => helm.links.call(mut app, call)
+        "permissions.get" | "permissions.request" | "permissions.openSettings" => helm.permissions.call(mut app, call)
+        "hotkeys.pause" => helm.hotkeys.call(mut app, call)
+        "dictation.sync" | "dictation.hotkey" | "recordings.list" | "recordings.retry" | "recordings.delete" => helm.dictation.call(mut app, call)
+        "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget" => helm.dictation.call(mut app, call)
+        "pointAsk.get" | "pointAsk.set" | "pointAsk.start" => helm.point.call(mut app, call)
+        "recorder.open" | "clips.export" => helm.clips.call(mut app, call)
+        "search.open" | "search.more" => helm.search.call(mut app, call)
+        "chat.onScreen" => helm.feed.call(mut app, call)
+        "cli.status" | "cli.install" => helm.cli.call(mut app, call)
+        "logs.open" | "telemetry.get" | "telemetry.set" | "diagnostics.get" => helm.report.call(mut app, call)
+        "cloudFolder.open" => helm.links.call(mut app, call)
+        _ => .No("Unknown call.")
+    }
+}

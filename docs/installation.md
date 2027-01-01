@@ -42,6 +42,10 @@ Options:
 - **Desktop app only:** `... | bash -s -- --desktop-only`
 - **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
 
+### The small Mac app, to try
+
+Every release also has `Helm-Small_<version>_aarch64.dmg`: the same Helm without Electron, about a quarter of the size, for Apple silicon and macOS 15 or newer. To try it, quit Helm and drag this one over the one in Applications. To go back, do the same with `Helm_<version>_aarch64.dmg`, or run `install.sh`. Both use the same data, and each only updates to itself. More in [apps/mac](../apps/mac/README.md#trying-it-and-going-back).
+
 ### If you have Helm's Chrome extension
 
 Helm has none any more: agents use Ardia's tabs and helmd's own Chromium. An installed one no longer connects and its popup says so. Remove it in `chrome://extensions`, then delete `~/.local/share/helm/chrome-extension` if the installer put it there.
@@ -162,7 +166,7 @@ The official repository `sudhanshug16/helm` is public and requires no GitHub tok
   - `helm update --version v0.1.126` — pin or roll back to a specific tag (`--force` reinstalls the current version)
   - On macOS when `helm` is symlinked into `/Applications/Helm.app`, `helm update` updates the full signed `Helm.app` bundle rather than modifying files inside it, keeping macOS code signing intact.
   - Standalone updates preserve the sibling `helm -> helmd` symlink without touching a foreign Kubernetes `helm` binary, and remind you if a running local `helmd` needs a restart.
-- **Updates from Helm:** When a newer version is there, the menu bar item offers it. Open **Settings → Updates** in Helm to see every pod and client version across your mesh, update one device or all of them, or enable synced **Auto-update**. All downloads are verified against `SHA256SUMS.txt` before replacing files.
+- **Updates from Helm:** When a newer version is there, the menu bar item offers it. Open **Settings → Updates** in Helm to see every pod and client version across your mesh, update one device or all of them, or enable synced **Auto-update**. All downloads are verified against `SHA256SUMS.txt` before replacing files. A Mac app is also only replaced by one with the same signature, in the version that was asked for.
 - **Linux `.deb`:** Update via `apt` or re-run `install.sh --deb`.
 - **Crash & error reporting:** Release builds report scrubbed errors to Sentry when `SENTRY_DSN` is configured at build time (tokens, prompts, transcripts, request bodies, IPs, and usernames are stripped; Session Replay is never enabled). Turn it off in **Settings → General → Privacy** or set `HELM_TELEMETRY=0` / `DO_NOT_TRACK=1`.
 

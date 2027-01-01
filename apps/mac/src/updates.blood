@@ -1,0 +1,255 @@
+/// Helm's own updates: the one line in the menu, what a check found, and when a new version may go in (`electron/updater.ts`,
+/// `ardia-tray.ts`, `src/lib/desktop-updates.ts`). helmd knows which version is the newest; `helm.install` does the slow part.
+namespace helm.updates
+
+@derive(Copy, Eq)
+priv enum Step {
+    None
+    Downloading
+    /// It is here, and waits for a recording to end.
+    Waiting
+    /// The app doesn't end now.
+    Installing
+}
+
+pub struct State {
+    /// The newest version this app can put in, and where from.
+    priv found: helm.install.Want = helm.install.Want {}
+    priv checking: bool = false
+    priv step: Step = .None
+    /// The one on its way.
+    priv want: helm.install.Want = helm.install.Want {}
+    priv ending: bool = false
+}
+pub fn State.new() -> State { State {} }
+
+/// helmd looks at GitHub by itself, and tells whoever listens to it. This is for the time nobody does.
+priv const LOOK_MS: u64 = 3_600_000
+/// Its own, so that helmd never hands it the Electron app's file (`desktopCommandAssets`).
+priv const PLATFORM: str = "darwin-arm64-small"
+
+/// The app an update takes the place of. Empty: this one can't be updated from here.
+pub fn target(c: helm.Config) -> str {
+    let real = c.bundle == helm.RELEASED && c.path == "/Applications/Helm.app"
+    let trial = c.bundle != helm.RELEASED && !helm.engine.env_value(c.env, "HELM_UPDATE_FROM").is_empty()
+    if real || trial { c.path.clone() } else { "" }
+}
+
+/// No recording may begin now: a restart follows.
+pub fn under_way(app: helm.App) -> bool { app.updates.step == .Installing }
+
+/// What helmd wants to know from an app that listens to its events, as the end of the address (`ClientUpdateRegistration`).
+/// Only then "Update entire network" and automatic updates reach this app. `pod`: helmd's id, from its `/health`.
+pub fn registration(c: helm.Config, pod: str) -> str {
+    let version = ""
+    std.url.encode_component(mut version, c.version)
+    "clientId=app-$pod&clientKind=desktop&clientVersion=$version&clientPlatform=$PLATFORM&canSelfUpdate=${!target(c).is_empty()}"
+}
+
+/// `status` and `command` are helmd's events `system.update.status` and `system.update.client_command`, for whoever hears them.
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if target(app.config).is_empty() { return }
+    match msg.kind {
+        "started" => app.work("updates", "tidy", "")
+        "link" => if msg.data == "up" { app.tell("updates", "look", "") }
+        "look" => { app.work_long("updates", "status", ""); app.after(LOOK_MS, "updates", "look", "") }
+        "status" => take(mut app, msg.data)
+        "menu" => match msg.data {
+            "check" => if !app.updates.checking {
+                app.updates.checking = true
+                app.menu_changed()
+                app.work_long("updates", "check", "")
+            }
+            "install" => begin(mut app, app.updates.found.clone())
+            _ => {}
+        }
+        // The menu closes on the click, so the answer comes as a notification.
+        "check" => {
+            app.updates.checking = false
+            app.menu_changed()
+            if msg.data.is_empty() { helm.log.warn(app.config, "app", "update check failed", "") }
+            take(mut app, msg.data)
+            say(mut app, answer(msg.data, app.config.version))
+        }
+        "command" => match command(msg.data) {
+            .Ok(want) => begin(mut app, want)
+            .Err(why) => failed(mut app, why)
+        }
+        "ending" => app.updates.ending = true
+        "download" => {
+            if app.updates.step != .Downloading { return }
+            if !msg.data.is_empty() { failed(mut app, msg.data); return }
+            app.updates.step = .Waiting
+            app.tell("updates", "go", "")
+        }
+        // A restart must not cut a recording short.
+        "go" => {
+            if app.updates.step != .Waiting { return }
+            if app.updates.ending { helm.log.info(app.config, "app", "Helm is quitting; the update was not installed", ""); app.updates.step = .None; return }
+            if helm.clips.busy(app) { app.after(500, "updates", "go", ""); return }
+            app.updates.step = .Installing
+            app.hold("updates")
+            helm.log.info(app.config, "app", "installing the update", "{\"version\":${helm.quote(app.updates.want.version)}}")
+            app.work_long("updates", "install", job(app.updates.want))
+        }
+        "install" => {
+            if msg.data.is_empty() {
+                helm.log.info(app.config, "app", "update installed", "{\"version\":${helm.quote(app.updates.want.version)}}")
+                // Before the end is told: a release while the app ends lets it go on at once.
+                app.release("updates")
+                app.tell("quit", "updated", "")
+                return
+            }
+            failed(mut app, msg.data)
+            app.release("updates")
+        }
+        _ => {}
+    }
+}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind: for `download` and `install`
+/// what went wrong.
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    match job.kind {
+        "status" => helm.helmd.rpc(config, "system.update_status", "{}", 35_000).unwrap_or("")
+        // helmd itself gives up after half a minute.
+        "check" => helm.helmd.rpc(config, "system.update_check", "{}", 40_000).unwrap_or("")
+        _ => provide { helm.install.Tools.Live } {
+            let w = job.data.split(" ")
+            let want = helm.install.Want { repo: w[0].clone(), version: if w.len() > 1 { w[1].clone() } else { "" }, target: target(config) }
+            try {
+                match job.kind {
+                    "download" => helm.install.download(config, want)?
+                    "install" => helm.install.put_in(config, want)?
+                    _ => helm.install.tidy(config)
+                }
+                ""
+            } catch { helm.install.Failed { why } => why }
+        }
+    }
+}
+/// Neither a repository nor a version has a space in it.
+priv fn job(want: helm.install.Want) -> str { "${want.repo} ${want.version}" }
+
+priv fn begin(mut app: helm.App, want: helm.install.Want) needs { helm.Quick } {
+    // A second click, or helmd says it twice.
+    if app.updates.step != .None || app.updates.ending || !is_newer(want.version, app.config.version) { return }
+    app.updates.step = .Downloading
+    app.updates.want = want.clone()
+    app.menu_changed()
+    helm.log.info(app.config, "app", "downloading an update", "{\"version\":${helm.quote(want.version)}}")
+    app.work_long("updates", "download", job(want))
+}
+
+priv fn failed(mut app: helm.App, why: str) needs { helm.Quick } {
+    app.updates.step = .None
+    app.menu_changed()
+    helm.log.warn(app.config, "app", "update failed", "{\"error\":${helm.quote(why)}}")
+    say(mut app, "Helm could not update. $why")
+}
+
+/// A click leads to Settings › Updates, and never installs by itself.
+priv fn say(mut app: helm.App, text: str) needs { helm.Quick } {
+    helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), section: "settings", hash: "tab=updates" })
+}
+
+/// The one line about updates. None in an app that can't put one in.
+pub fn menu(app: helm.App) -> Vec<helm.Item> {
+    let u = app.updates
+    if target(app.config).is_empty() { return [] }
+    if u.step != .None { return [helm.Item.read("Updating to ${u.want.version}…")] }
+    if !u.found.version.is_empty() { return [helm.Item.press("updates", "install", "Update to ${u.found.version}")] }
+    [if u.checking { helm.Item.read("Checking for Updates…") } else { helm.Item.press("updates", "check", "Check for Updates…") }]
+}
+
+// --- What helmd says ----------------------------------------------------------------------------------------------------
+
+/// What helmd knows about all of a person's Helms (`MeshUpdateStatus`), as far as this app needs it.
+@derive(std.Json)
+priv struct Status {
+    repo: str = ""
+    @std.Json(rename: "latestVersion") latest: str = ""
+    @std.Json(rename: "desktopPlatforms") platforms: Option<Vec<str>> = .None
+    pods: Vec<Pod> = []
+}
+@derive(std.Json) priv struct Pod { phase: str = "" }
+
+/// None for a state of only one pod, which comes as the same event and says nothing about this app.
+priv fn status(json: str) -> Option<Status> {
+    let s = std.json.decode<Status>(json) catch { std.json.Bad { .. } => return .None }
+    if is_repo(s.repo) { .Some(s) } else { .None }
+}
+priv fn fits(s: Status) -> bool { if s.platforms is .Some(all) { all.contains(PLATFORM) } else { true } }
+
+priv fn take(mut app: helm.App, json: str) {
+    let .Some(s) = status(json) else { return }
+    let new = is_newer(s.latest, app.config.version) && fits(s)
+    app.updates.found = if new { helm.install.Want { repo: s.repo.clone(), version: bare(s.latest) } } else { helm.install.Want {} }
+    app.menu_changed()
+}
+
+/// What a check found, in words.
+pub fn answer(json: str, version: str) -> str {
+    let none = "Helm could not look for an update. Is this computer online? You can try again from Helm's menu."
+    let .Some(s) = status(json) else { return none }
+    if is_newer(s.latest, version) {
+        let latest = bare(s.latest)
+        return if fits(s) { "Helm $latest is out. You can update from Helm's menu or in its settings." } else { "Helm $latest is out, but there is no download for this computer yet." }
+    }
+    // helmd answers also when it couldn't reach GitHub. This computer is the first in its list.
+    if s.latest.is_empty() || (s.pods.len() > 0 && s.pods[0].phase == "error") { return none }
+    "Helm $version is the newest version."
+}
+
+@derive(std.Json) priv struct File { platform: str = "", name: str = "", url: str = "" }
+@derive(std.Json)
+priv struct Command {
+    @std.Json(rename: "targetVersion") version: str = ""
+    @std.Json(rename: "sha256SumsUrl") sums: str = ""
+    assets: Vec<File> = []
+}
+/// helmd's `UpdateClientCommand`, when it is about a release this app can put in.
+pub fn command(json: str) -> Result<helm.install.Want, str> {
+    let c = std.json.decode<Command>(json) catch { std.json.Bad { .. } => return .Err("Helm didn't understand its engine.") }
+    let version = bare(c.version)
+    for f in c.assets {
+        if f.platform != PLATFORM { continue }
+        if f.name != helm.install.asset(version) { return .Err("The release's file isn't for this app.") }
+        let (one, two) = (repo_of(f.url, f.name, version), repo_of(c.sums, helm.install.SUMS, version))
+        if one.is_empty() || one != two { return .Err("The release isn't one of Helm's on GitHub.") }
+        return .Ok(helm.install.Want { repo: one, version })
+    }
+    .Err("The release has no download for this computer.")
+}
+
+/// `owner/repo` of `https://github.com/<owner>/<repo>/releases/download/v<version>/<name>`, or empty for any other address.
+pub fn repo_of(url: str, name: str, version: str) -> str {
+    let p = url.replace("%2B", "+").replace("%2b", "+").split("/")
+    if p.len() != 9 || p[0] != "https:" || !p[1].is_empty() || p[2] != "github.com" || p[5] != "releases" || p[6] != "download" { return "" }
+    let repo = std.text.ascii_lower_str("${p[3]}/${p[4]}")
+    if p[7] != "v$version" || p[8] != name || !is_repo(repo) { "" } else { repo }
+}
+priv fn is_repo(repo: str) -> bool {
+    let p = repo.split("/")
+    if p.len() != 2 || p[0].is_empty() || p[1].is_empty() || p[1] == "." || p[1] == ".." { return false }
+    for i in 0..2 {
+        for k in 0..p[i].len() {
+            let b = p[i].byte(k)
+            let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+            if !plain && (i == 0 || (b != '_' && b != '.')) { return false }
+        }
+    }
+    true
+}
+
+// --- Versions -----------------------------------------------------------------------------------------------------------
+
+/// Without the `v` of a tag.
+priv fn bare(version: str) -> str { if version.starts_with("v") { version[1..version.len()].clone() } else { version.clone() } }
+
+/// What can't be read as a version is never newer, and never new enough.
+pub fn is_newer(one: str, than: str) -> bool { order(one, than) is .Some(o) && o == .Greater }
+pub fn is_at_least(one: str, than: str) -> bool { order(one, than) is .Some(o) && o != .Less }
+priv fn order(a: str, b: str) -> Option<Ordering> {
+    try { .Some(semver.Version.parse(bare(a))?.cmp_precedence(semver.Version.parse(bare(b))?)) } catch { semver.Error { .. } => .None }
+}

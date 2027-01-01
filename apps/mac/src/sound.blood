@@ -1,0 +1,163 @@
+/// Sound made ready to send: 16 kHz, one channel, 16 bits. Silence goes out and speech gets faster, so that there is less to
+/// send and to write down (`src/lib/dictation-audio.ts`).
+namespace helm.sound
+
+pub const RATE: u64 = 16_000
+/// 20 ms.
+priv const FRAME: u64 = 320
+/// How long a WAV file's own beginning is.
+pub const HEAD: u64 = 44
+
+pub fn ms(samples: u64) -> u64 { samples * 1000 / RATE }
+
+/// How loud it is, 0 to 1.
+pub fn loudness(pcm: [i16]) -> f64 {
+    if pcm.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for v in pcm { let x = v.to_f64() / 32_768.0; sum += x * x }
+    std.f64.sqrt(sum / pcm.len().to_f64())
+}
+
+pub struct Compact {
+    pub pcm: Vec<i16>
+    /// How much of the original was speech.
+    pub speech_ms: u64
+}
+
+/// Without long silences, and a third faster.
+pub fn compact(pcm: [i16]) -> Compact {
+    let t = trim(pcm)
+    Compact { pcm: faster(t.pcm), speech_ms: t.speech_ms }
+}
+
+/// Speech is what is three times as loud as the quietest tenth, within bounds.
+priv fn threshold(loud: [f64]) -> f64 {
+    let sorted = loud.to_vec()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    std.f64.max(0.006, std.f64.min(0.02, sorted[sorted.len() / 10] * 3.0))
+}
+
+/// Keeps 80 ms before the first word and after the last, and 160 ms of a silence that lasts longer than 280.
+pub fn trim(pcm: [i16]) -> Compact {
+    let n = pcm.len()
+    let frames = (n + FRAME - 1) / FRAME
+    if frames == 0 { return Compact { pcm: [], speech_ms: 0 } }
+    let loud: Vec<f64> = []
+    for f in 0..frames { loud.push(loudness(pcm[f * FRAME..std.num.min(n, (f + 1) * FRAME)])) }
+    let least = threshold(loud)
+    let first = frames
+    let last = 0u64
+    let speech = 0u64
+    for f in 0..frames {
+        if loud[f] < least { continue }
+        if first == frames { first = f }
+        last = f
+        speech += 1
+    }
+    if speech == 0 { return Compact { pcm: [], speech_ms: 0 } }
+    let out: Vec<i16> = []
+    let (pad, half) = (RATE * 80 / 1000, RATE * 80 / 1000)
+    let from = if first * FRAME > pad { first * FRAME - pad } else { 0 }
+    let f = first
+    while f <= last {
+        if loud[f] >= least { f += 1; continue }
+        // Ends at a loud frame, as the last one is.
+        let g = f
+        while loud[g] < least { g += 1 }
+        if g - f > 14 {
+            add(mut out, pcm[from..f * FRAME + half])
+            from = g * FRAME - half
+        }
+        f = g
+    }
+    add(mut out, pcm[from..std.num.min(n, (last + 1) * FRAME + pad)])
+    Compact { pcm: out, speech_ms: speech * 20 }
+}
+priv fn add(mut out: Vec<i16>, more: [i16]) { for v in more { out.push(v) } }
+
+/// 1.35 times as fast at the same pitch: pieces of 24 ms are laid half over each other, each moved by up to 4 ms to where it
+/// goes on best from the one before (WSOLA). Under 1.2 seconds it stays as it is.
+pub fn faster(pcm: [i16]) -> Vec<i16> {
+    let len = pcm.len()
+    if len < RATE * 12 / 10 { return pcm.to_vec() }
+    let n = 384u64
+    let hop = n / 2
+    let step = hop.to_f64() * 1.35
+    let play = 64u64
+    let most = len - n
+    let window: Vec<f64> = []
+    for i in 0..n { window.push(0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / n.to_f64())) }
+    let frames = (most.to_f64() / step).to_u64() + 1
+    let sum: Vec<f64> = Vec.filled((frames - 1) * hop + n, 0.0)
+    let weight: Vec<f64> = Vec.filled((frames - 1) * hop + n, 0.0)
+    let before = 0u64
+    for k in 0..frames {
+        let wanted = std.num.min(most, std.f64.round(k.to_f64() * step).to_u64())
+        let at = wanted
+        if k > 0 {
+            let target = pcm[std.num.min(most, before + hop)..std.num.min(most, before + hop) + n]
+            let best = std.i64.MIN
+            let lo = if wanted > play { wanted - play } else { 0 }
+            for c in lo..=std.num.min(most, wanted + play) {
+                let like = alike(pcm[c..c + n], target)
+                if like > best { best = like; at = c }
+            }
+        }
+        for i in 0..n {
+            sum[k * hop + i] += pcm[at + i].to_f64() * window[i]
+            weight[k * hop + i] += window[i]
+        }
+        before = at
+    }
+    let out: Vec<i16> = Vec.with_capacity(sum.len())
+    for i in 0..sum.len() {
+        let v = if weight[i] > 0.001 { sum[i] / weight[i] } else { sum[i] }
+        out.push(std.f64.round(v).to_i16())
+    }
+    out
+}
+
+/// Every other sample tells enough.
+priv fn alike(a: [i16], b: [i16]) -> i64 {
+    let sum = 0i64
+    let i = 0u64
+    while i < a.len() { sum += a[i].to_i64() * b[i].to_i64(); i += 2 }
+    sum
+}
+
+/// The beginning of a WAV file with that many samples.
+pub fn head(samples: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size = std.num.min(samples * 2, 4_000_000_000).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(16_000)
+    out.push_u32_le(32_000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    out
+}
+
+pub fn wav(pcm: [i16]) -> Vec<u8> {
+    let out = head(pcm.len())
+    for v in pcm { out.push_u16_le((v.to_i32() & 0xFFFF).to_u16()) }
+    out
+}
+
+/// Two bytes a sample, the low one first.
+pub fn samples(bytes: [u8]) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity(bytes.len() / 2)
+    let i = 0u64
+    while i + 1 < bytes.len() {
+        let v = bytes[i].to_i32() | (bytes[i + 1].to_i32() << 8)
+        out.push((if v > 32_767 { v - 65_536 } else { v }).to_i16())
+        i += 2
+    }
+    out
+}

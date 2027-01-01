@@ -30,7 +30,7 @@ const role = { ...helmAgentTemplate(), id: "agt_00000000000000000000000001", cre
 
 const pod = (id: PodId, name: string, status: PodNode["status"] = "online"): PodNode => ({
   id, name, baseUrl: `http://${name}.test:4242`, status, isAnchor: false, lastHeartbeatAt: nowIso(), version: "0.1.0",
-  capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, os: "macos", arch: "arm64", labels: [] },
+  capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "macos", arch: "arm64", labels: [] },
 });
 const chat = (over: Partial<Thread> = {}) => ({
   id: threadId, roleId: role.id, kind: "side_chat", title: "Trip", status: "active", unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso(), ...over,
@@ -74,7 +74,7 @@ inBothThemes("Run on", () => {
     expect(container.textContent).toContain("Another computer goes on when this one sleeps.");
 
     await click(container.querySelectorAll<HTMLElement>('[role="menuitemradio"]')[2]!);
-    expect(calls).toEqual([{ method: "threads.setPod", params: { threadId, podId: desk } }]);
+    expect(calls.filter((call) => call.method === "threads.setPod")).toEqual([{ method: "threads.setPod", params: { threadId, podId: desk } }]);
     await click(button(container, "Run on: desk (offline)"));
     expect(items(container)[2]).toBe("deskOffline ✓");
     expect(text(container, '[role="menu"]')).toContain("This chat runs only on desk. When that computer sleeps, the chat waits for it.");

@@ -1,6 +1,9 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
-import type { AgentRun, Attachment, MessageId, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
+import {
+  formatToolCall, lastOutputLine, nonZeroExit, runningCommands,
+  type AgentRun, type Attachment, type MessageId, type SecretRequest, type ThreadMessage, type ToolCall,
+} from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
 import { canUseFiles, saveToPhone } from "../lib/device-files";
 import { joinDictatedText } from "../lib/dictation";
@@ -55,16 +58,26 @@ function toolColor(c: ThemeColors, status: ToolCall["status"]) {
     case "failed": return c.red;
     case "blocked": return c.gold;
     case "running": return c.accent;
+    case "stopped": return c.muted;
     default: return c.gold;
   }
 }
 
 const toolStatusLabel: Record<ToolCall["status"], string> = {
-  pending: "Starting", running: "Running", succeeded: "Done", failed: "Failed", blocked: "Not allowed",
+  pending: "Starting", running: "Running", succeeded: "Done", failed: "Failed", blocked: "Not allowed", stopped: "Stopped",
 };
+
+/** How a call ended. A command that ran says its exit code; 1 of a search that found nothing is no alarm. */
+function toolOutcome(c: ThemeColors, call: ToolCall): { label: string; color: string } {
+  const exit = nonZeroExit(call);
+  return exit ? { label: `Exit ${exit.code}`, color: exit.harmless ? c.muted : c.gold } : { label: toolStatusLabel[call.status], color: toolColor(c, call.status) };
+}
 
 function ToolCallRow({ call, onLoadDetails }: { call: ToolCall; onLoadDetails?: () => Promise<void> }) {
   const c = useThemeColors();
+  const { verb, detail, label } = formatToolCall(call);
+  const outcome = toolOutcome(c, call);
+  const said = (call.status === "running" && lastOutputLine(call)) || detail;
   const [open, setOpen] = useState(false);
   const live = call.status === "running" || call.status === "pending";
   const now = useNow(live && Boolean(call.startedAt));
@@ -75,19 +88,22 @@ function ToolCallRow({ call, onLoadDetails }: { call: ToolCall; onLoadDetails?: 
   return (
     <Pressable
       accessibilityRole="button" accessibilityState={{ expanded: open }}
-      accessibilityLabel={`${call.tool}, ${toolStatusLabel[call.status]}`}
+      accessibilityLabel={`${label ?? [verb, detail].filter(Boolean).join(" ")}, ${outcome.label}`}
       onPress={() => setOpen((value) => !value)}
       style={({ pressed }) => ({ paddingVertical: 6, paddingHorizontal: 10, borderRadius: 10, backgroundColor: pressed ? c.panelAlt : "transparent", gap: 6 })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <StatusDot color={toolColor(c, call.status)} pulse={live} />
-        <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontFamily: monoFont, fontSize: 12.5 }}>{call.tool}</Text>
-        {call.status !== "succeeded" && <Text style={{ color: toolColor(c, call.status), fontSize: 11, fontWeight: "700" }}>{toolStatusLabel[call.status]}</Text>}
+        <StatusDot color={outcome.color} pulse={live} />
+        <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 12.5 }}>
+          <Text style={{ fontWeight: "600" }}>{label ?? verb}</Text>{said ? <Text style={{ color: c.muted, fontFamily: monoFont, fontSize: 11.5 }}>{`  ${said}`}</Text> : null}
+        </Text>
+        {outcome.label !== toolStatusLabel.succeeded && call.status !== "running" && <Text style={{ color: outcome.color, fontSize: 11, fontWeight: "700" }}>{outcome.label}</Text>}
         {Number.isFinite(duration) && <Text style={{ color: c.muted, fontSize: 11 }}>{formatDuration(duration)}</Text>}
         <Text style={{ color: c.muted, fontSize: 11 }}>{open ? "▾" : "▸"}</Text>
       </View>
       {open && (
         <View style={{ gap: 6 }}>
+          <Text style={{ color: c.muted, fontSize: 11 }}>{call.tool}</Text>
           {input ? <PreviewBox label="Input" text={input} /> : null}
           {output ? <PreviewBox label={call.error ? "Error" : "Output"} text={output} tone={call.error ? c.red : undefined} /> : null}
           {missing && onLoadDetails ? <MissingDetails onLoad={onLoadDetails} /> : null}
@@ -150,11 +166,12 @@ export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCal
 /* Runs                                                                     */
 /* ------------------------------------------------------------------------ */
 
-export function runStatusLabel(run: Pick<AgentRun, "status">, { activeToolName, waitsFor }: { activeToolName?: string; waitsFor?: string } = {}): string {
+/** `doing`: what its calls do right now, in words. `waitsFor`: the computer that it waits for. */
+export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor }: { doing?: string; waitsFor?: string } = {}): string {
   if (waitsFor) return `Waiting for ${waitsFor}`;
   switch (run.status) {
     case "queued": return "Queued";
-    case "running": return activeToolName ? `Running ${activeToolName}…` : "Thinking…";
+    case "running": return doing ?? "Thinking…";
     case "waiting_input": return "Waiting for input";
     case "completed": return "Completed";
     case "failed": return "Failed";
@@ -163,8 +180,8 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, { activeToolName, 
 }
 
 /** Active run status with a live elapsed timer and Stop (`runs.cancel`). */
-export function ActiveRunBar({ run, activeToolName, waitsFor, machineLabel, onCancel, cancelling = false }: {
-  run: AgentRun; activeToolName?: string; waitsFor?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
+export function ActiveRunBar({ run, doing, waitsFor, machineLabel, onCancel, cancelling = false }: {
+  run: AgentRun; doing?: { text: string; since?: string }; waitsFor?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
 }) {
   const c = useThemeColors();
   const [mountedAt] = useState(() => Date.now());
@@ -175,7 +192,9 @@ export function ActiveRunBar({ run, activeToolName, waitsFor, machineLabel, onCa
   return (
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>
       <StatusDot color={tone} pulse />
-      <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>{runStatusLabel(run, { activeToolName, waitsFor })}</Text>
+      <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
+        {runStatusLabel(run, { doing: doing?.text, waitsFor })}{run.status === "running" && !waitsFor && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
+      </Text>
       {machineLabel && !waitsFor ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
       <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
       {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
@@ -317,6 +336,17 @@ function AttachmentChip({ attachment }: { attachment: Pick<Attachment, "kind" | 
   );
 }
 
+/** Says under a message what became of it: cut short, or waiting for the run that goes on. */
+export function MessageNote({ text, mine = false, onSendNow, busy = false }: { text: string; mine?: boolean; onSendNow?: () => void; busy?: boolean }) {
+  const c = useThemeColors();
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: mine ? "flex-end" : "flex-start", gap: 8, marginTop: 4, paddingHorizontal: 4 }}>
+      <Text selectable style={{ color: mine ? c.muted : c.gold, fontSize: 12, lineHeight: 17, flexShrink: 1 }}>{text}</Text>
+      {onSendNow && <Button label="Stop and send now" size="sm" disabled={busy} onPress={onSendNow} />}
+    </View>
+  );
+}
+
 /** One message bubble (owner right, agent left, system centered) with markdown, tool calls and attachments. */
 export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, machineLabel, onLoadDetails }: {
   message: { id: string } & Pick<ThreadMessage, "authorType" | "authorName" | "content" | "createdAt"> & Partial<Pick<ThreadMessage, "attachments" | "toolCalls">>;
@@ -332,6 +362,9 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
   const [expanded, setExpanded] = useState(false);
   const attachments = message.attachments ?? [];
   const toolCalls = message.toolCalls ?? [];
+  // Commands that go on beside a live reply stand under it, not in front of every word it adds.
+  const background = streaming && message.content ? runningCommands(toolCalls) : [];
+  const before = background.length ? toolCalls.filter((call) => !background.includes(call)) : toolCalls;
   if (message.authorType === "system") {
     // T3 Code results and background reports are written for Helm: show the headline, the rest on tap.
     const { headline, details } = splitSystemNote(message.content);
@@ -365,9 +398,15 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
           paddingHorizontal: 12, paddingVertical: 10,
         }}
       >
-        {toolCalls.length > 0 && <ToolCallGroup toolCalls={toolCalls} onLoadDetails={onLoadDetails && (() => onLoadDetails(message.id as MessageId))} />}
+        {before.length > 0 && <ToolCallGroup toolCalls={before} onLoadDetails={onLoadDetails && (() => onLoadDetails(message.id as MessageId))} />}
         {message.content ? <MarkdownText text={message.content} /> : streaming && !toolCalls.length ? <TypingDots /> : null}
-        {streaming && message.content ? <Text style={{ color: c.accent, fontSize: 14 }}>▍</Text> : null}
+        {streaming && message.content && !background.length ? <Text style={{ color: c.accent, fontSize: 14 }}>▍</Text> : null}
+        {background.length > 0 && (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: c.muted, fontSize: 12 }}>{background.length === 1 ? "1 command running" : `${background.length} commands running`}</Text>
+            <ToolCallGroup toolCalls={background} />
+          </View>
+        )}
         {attachments.length > 0 && (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {attachments.map((attachment) => <AttachmentChip key={attachment.id} attachment={attachment} />)}

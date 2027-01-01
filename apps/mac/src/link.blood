@@ -1,0 +1,175 @@
+/// The app's side of the link to its own helmd (docs/ardia/app-link.md): answers the few calls Helm's pages in Ardia may
+/// make, and asks for a chat, a page or a tab to be shown there.
+///
+/// The socket has a thread of its own (`helm.socket`). It tells the core `up`, `down` and `frame`, and sends what the core gives it.
+namespace helm.link
+
+priv struct Show { id: str, to: str, kind: str }
+
+pub struct State {
+    /// helmd let the app in.
+    pub up: bool = false
+    /// Helm's plugin runs in Ardia, and talks to helmd.
+    pub browser: bool = false
+    /// When calls came, in the last ten seconds.
+    priv recent: Vec<u64> = []
+    priv shows: Vec<Show> = []
+    priv count: u64 = 0
+}
+pub fn State.new() -> State { State {} }
+
+priv const CALLS: u64 = 40
+priv const WINDOW_MS: u64 = 10_000
+/// The plugin answers well within this, or isn't there.
+priv const SHOW_MS: u64 = 1_500
+
+/// One of helmd's frames. Which fields there are depends on `type`.
+@derive(std.Json)
+priv struct Frame {
+    @std.Json(rename: "type") kind: str
+    id: str = ""
+    method: str = ""
+    key: str = ""
+    connected: bool = false
+}
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "up" => { app.link.up = true; app.order(.Link(true)); app.tell("*", "link", "up") }
+        "down" => {
+            let was = app.link.up
+            app.link.up = false
+            app.order(.Link(false))
+            set_browser(mut app, false)
+            if was { app.tell("*", "link", "down") }
+        }
+        "frame" => take(mut app, msg.data)
+        // Nobody showed it in time.
+        _ if msg.kind.starts_with("late ") => shown(mut app, msg.kind[5..msg.kind.len()], "no")
+        _ => {}
+    }
+}
+
+priv fn set_browser(mut app: helm.App, on: bool) {
+    if app.link.browser == on { return }
+    app.link.browser = on
+    app.menu_changed()
+    app.tell("*", "browser", if on { "yes" } else { "no" })
+}
+
+priv fn take(mut app: helm.App, text: str) needs { helm.Quick } {
+    let f: Frame = std.json.decode<Frame>(text) catch { std.json.Bad { .. } => return }
+    match f.kind {
+        "browser" => set_browser(mut app, f.connected)
+        "shown" => shown(mut app, f.id, "yes")
+        "call" => {
+            let known = known_call(f.method)
+            if !in_time(mut app) { refuse(mut app, f.id, "Too many requests. Try again in a moment."); return }
+            if !same_key(f.key, app.ardia.key()) {
+                helm.log.warn(app.config, "app", "browser call refused: wrong key", "{\"method\":${helm.quote(if known { f.method } else { "unknown" })}}")
+                refuse(mut app, f.id, "Add Helm to Ardia again from the Helm app.")
+                return
+            }
+            if !known { refuse(mut app, f.id, "Unknown call."); return }
+            helm.log.info(app.config, "app", "browser call", "{\"method\":${helm.quote(f.method)}}")
+            let params = try { helm.helmd.raw(std.json.Cursor.new(text).field("params")?) } catch { std.json.Bad { .. } => "{}" }
+            match helm.modules.call(mut app, helm.Call { id: f.id.clone(), method: f.method.clone(), params }) {
+                .Now(json) => answer(mut app, f.id, json)
+                .No(why) => refuse(mut app, f.id, why)
+                .Later => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The calls a page may make. The same list as `DESKTOP_CALLS` in packages/protocol/src/desktop-link.ts, and the app's own
+/// check of it: never one that starts a microphone or a capture, or that opens what the caller names.
+pub const KNOWN: [str; 30] = [
+    "app.status", "permissions.get", "permissions.request", "permissions.openSettings", "dictation.sync", "dictation.hotkey"
+    "hotkeys.pause", "recordings.list", "recordings.retry", "recordings.delete", "microphone.get", "microphone.set"
+    "microphone.name", "microphone.forget", "pointAsk.get", "pointAsk.set", "pointAsk.start", "recorder.open", "clips.export"
+    "cli.status", "cli.install", "logs.open", "telemetry.get", "telemetry.set", "diagnostics.get", "cloudFolder.open"
+    "browserSettings.open", "chat.onScreen", "search.open", "search.more"
+]
+pub fn known_call(method: str) -> bool { for m in KNOWN { if m == method { return true } }; false }
+
+/// At most 40 calls in ten seconds.
+priv fn in_time(mut app: helm.App) -> bool {
+    let now = app.now
+    app.link.recent.retain { at => now - at < WINDOW_MS }
+    if app.link.recent.len() >= CALLS { return false }
+    app.link.recent.push(now)
+    true
+}
+
+/// Every byte is looked at, so how long it takes tells nothing about where the two differ.
+pub fn same_key(given: str, own: str) -> bool {
+    if own.is_empty() || given.len() != own.len() { return false }
+    let diff: u8 = 0
+    for i in 0..own.len() { diff = diff | (given.byte(i) ^ own.byte(i)) }
+    diff == 0
+}
+
+pub fn answer(mut app: helm.App, id: str, json: str) { app.send("{\"type\":\"result\",\"id\":${helm.quote(id)},\"ok\":true,\"result\":$json}") }
+pub fn refuse(mut app: helm.App, id: str, why: str) { app.send("{\"type\":\"result\",\"id\":${helm.quote(id)},\"ok\":false,\"error\":${helm.quote(helm.cut(why, 1000))}}") }
+
+pub enum Place {
+    Chat(str)
+    /// The part of one of Helm's addresses after the host.
+    Page(str)
+    /// A tab or bookmark, by the id the plugin gave with `search.open`.
+    Tab(str)
+}
+
+/// helmd ends the link over a place it doesn't know the form of (`DesktopLinkUp` in packages/protocol/src/desktop-link.ts), and
+/// addresses come from outside. What can't be asked for is opened by its address instead.
+pub fn is_allowed(what: Place) -> bool {
+    match what {
+        .Chat(id) => is_thread(id)
+        .Page(path) => is_page(path)
+        .Tab(id) => !id.is_empty() && id.len() <= 100
+    }
+}
+/// `thr_` and a ULID.
+priv fn is_thread(id: str) -> bool {
+    if id.len() != 30 || !id.starts_with("thr_") { return false }
+    helm.clips.is_ulid(id, 4)
+}
+/// `/app/?popout=section:<name>&bare=1`, and `#…` or nothing.
+priv fn is_page(path: str) -> bool {
+    let start = "/app/?popout=section:"
+    if path.len() > 500 || !path.starts_with(start) { return false }
+    let at = start.len()
+    while at < path.len() && path.byte(at) >= 'a' && path.byte(at) <= 'z' { at += 1 }
+    let rest = path[at..path.len()]
+    if at == start.len() || !(rest == "&bare=1" || rest.starts_with("&bare=1#")) { return false }
+    for i in 0..path.len() { if path.byte(i) <= ' ' || path.byte(i) > '~' { return false } }
+    true
+}
+
+/// Asks Ardia's plugin to show something. `to` hears `kind` with "yes" once it has, or "no".
+pub fn show(mut app: helm.App, what: Place, to: str, kind: str) {
+    if !app.link.up || !is_allowed(what) { app.tell(to, kind, "no"); return }
+    app.link.count += 1
+    let id = "show_${app.link.count}"
+    let (name, field, value) = match what {
+        .Chat(v) => ("show_chat", "threadId", v.clone())
+        .Page(v) => ("show_page", "path", v.clone())
+        .Tab(v) => ("show_tab", "tab", v.clone())
+    }
+    app.link.shows.push(Show { id: id.clone(), to: to.clone(), kind: kind.clone() })
+    app.after(SHOW_MS, "link", "late $id", "")
+    app.send("{\"type\":\"$name\",\"id\":\"$id\",\"$field\":${helm.quote(value)}}")
+}
+
+priv fn shown(mut app: helm.App, id: str, said: str) {
+    for i in 0..app.link.shows.len() {
+        if app.link.shows[i].id == id {
+            let s = app.link.shows.remove(i) catch { NotFound {} => return }
+            app.cancel("link", "late $id")
+            app.tell(s.to, s.kind, said)
+            return
+        }
+    }
+}

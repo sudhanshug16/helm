@@ -2,7 +2,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { openScreen } from "./helpers/screen";
 import { createElement } from "react";
-import type { ThreadId, ThreadMessage, ToolCall } from "@helm/protocol";
+import { newId, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import type { HelmCore } from "../../../../packages/core/src/index";
 import { TOOL_BUDGET_CHARS } from "../lib/tool-preview";
 
@@ -85,32 +85,33 @@ async function openChat(kind: "side_chat" | "task_thread" = "side_chat") {
   const filler = Array.from({ length: Math.floor(TOOL_BUDGET_CHARS / each) }, (_, i): ToolCall => ({ id: `new-${i}`, tool: "new", input: null, output: "x".repeat(1_000), status: "succeeded" }));
   post([...filler, { id: "rest", tool: "rest", input: "y".repeat(TOOL_BUDGET_CHARS % each), status: "succeeded" }]);
   screen = await openScreen(createElement(ThreadConversation, { threadId: thread.id as ThreadId }));
-  await shows("old.first");
+  await shows("Old first");
   return { old };
 }
-const row = (tool: string, status = "Done") => screen.labelled(`${tool}, ${status}`)[0]!;
+/** A row is named after the call in words, with its arguments once they are loaded. */
+const row = (words: string, status = "Done") => screen.labelled(words, `, ${status}`)[0]!;
 
 test("a closed row needs no values; opening one loads its whole message once", async () => {
   await openChat();
-  expect(row("old.first").textContent).toBe("old.first▸");
-  expect(row("old.second", "Failed").textContent).toBe("old.secondFailed▸");
+  expect(row("Old first").textContent).toBe("Old first  old input A▸");
+  expect(row("Old second", "Failed").textContent).toBe("Old second  old input BFailed▸");
   expect(sentOf("threads.message")).toEqual([]);
   let release!: () => void;
   respond = async (method, _params, send) => {
     if (method === "threads.message") await new Promise<void>((done) => { release = done; });
     return send();
   };
-  row("old.first").press!();
-  row("old.second", "Failed").press!();
+  row("Old first").press!();
+  row("Old second", "Failed").press!();
   await waitFor(() => screen.text().split("Loading details…").length === 3 && Boolean(release), "both rows to load");
   // Nothing of the failed call may pass for its result before the error is there.
-  expect(row("old.second", "Failed").textContent).not.toContain("partial");
+  expect(row("Old second", "Failed").textContent).not.toContain("partial");
   release();
   await shows("old output A");
   await shows("old error B");
-  row("old.first").press!();
+  row("Old first").press!();
   await waitFor(() => !screen.text().includes("old output A"), "the row to close");
-  row("old.first").press!();
+  row("Old first").press!();
   await shows("old output A");
   expect(screen.text()).not.toContain("Loading details…");
   expect(sentOf("threads.message")).toHaveLength(1);
@@ -118,17 +119,17 @@ test("a closed row needs no values; opening one loads its whole message once", a
 
 test("rows within the budget open without a request, and task chats load theirs too", async () => {
   await openChat("task_thread");
-  screen.labelled("new, Done")[0]!.press!();
+  screen.labelled("New, Done")[0]!.press!();
   await shows("xxx");
   expect(sentOf("threads.message")).toEqual([]);
-  row("old.first").press!();
+  row("Old first").press!();
   await shows("old output A");
 });
 
 test("a failed load says so and can be retried", async () => {
   await openChat();
   respond = (method, _params, send) => method === "threads.message" ? Promise.reject(new Error("Network request failed")) : send();
-  row("old.first").press!();
+  row("Old first").press!();
   await shows("Could not load details: Network request failed");
   respond = (_method, _params, send) => send();
   screen.labelled("Retry")[0]!.press!();
@@ -140,7 +141,7 @@ test("a load cut off by a dropped connection finishes by itself once the pod is 
   await openChat();
   let down = true;
   respond = (_method, _params, send) => down ? Promise.reject(new Error("Network request failed")) : send();
-  row("old.first").press!();
+  row("Old first").press!();
   await shows("Could not load details");
   await pod.refreshHealth();
   await shows("Offline. Details load when the pod reconnects.");
@@ -151,19 +152,19 @@ test("a load cut off by a dropped connection finishes by itself once the pod is 
 
 test("an open row keeps its values when the page is loaded again and when an event replaces the message", async () => {
   const { old } = await openChat();
-  row("old.first").press!();
+  row("Old first").press!();
   await shows("old output A");
   const pages = sentOf("threads.messages").length;
   sockets.at(-1)!.close(); // The chat loads its page again whenever the event stream comes or goes.
   await waitFor(() => sentOf("threads.messages").length > pages, "the page to load again");
   await Bun.sleep(100);
-  expect(row("old.first").textContent).toContain("old output A");
+  expect(row("Old first").textContent).toContain("old output A");
   expect(sentOf("threads.message")).toHaveLength(1);
   const [first, second] = calls("old");
   (pod as unknown as { emit(event: unknown): void }).emit({ type: "message.created", message: { ...old, toolCalls: [first!, { ...second!, input: null, error: undefined, output: undefined, omitted: ["input", "error"] }] } });
   await Bun.sleep(20);
-  expect(row("old.first").textContent).toContain("old output A");
-  row("old.second", "Failed").press!();
+  expect(row("Old first").textContent).toContain("old output A");
+  row("Old second", "Failed").press!();
   await shows("old error B");
   expect(sentOf("threads.message")).toHaveLength(1);
 });
@@ -181,7 +182,7 @@ test("a pod that predates the budget sends every value, and no row needs a reque
   globalThis.fetch = ((input: string, init: RequestInit) => { const body = JSON.parse(String(init.body)); if (body.method === "threads.messages") lastId = body.id; return outer(input, init); }) as typeof fetch;
   try {
     await openChat();
-    row("old.first").press!();
+    row("Old first").press!();
     await shows("old output A");
     expect(sentOf("threads.message")).toEqual([]);
   } finally { globalThis.fetch = outer; }
@@ -209,4 +210,61 @@ test("a reply that reached the pod in one large pull shows in the open chat", as
     streamStore.stop();
     cloud.close();
   }
+});
+
+test("an interrupted reply names what was stopped; a waiting message stands below the reply that goes on, and can go first", async () => {
+  const { core } = daemon.daemon;
+  const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
+  const command = (id: string, toolSummary: string, status: ToolCall["status"]): ToolCall => ({ id, tool: "acp.execute", status, input: { title: `/opt/bin/${id} --all`, input: { CommandLine: `/opt/bin/${id} --all`, toolSummary } } });
+  const say = (content: string) => core.replyToThread(threadId, { content, authorType: "owner", authorId: "owner" });
+  say("set it up");
+  await Bun.sleep(2);
+  core.replyToThread(threadId, { content: "Downloading.", authorType: "agent", authorId: "agt", toolCalls: [command("fetch", "Download model", "stopped")] });
+  await Bun.sleep(2);
+  say("go on");
+  await Bun.sleep(2);
+  const base = { agentId: newId("agent"), threadId, podId: newId("pod"), epoch: 1, model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0 };
+  const going: AgentRun = { ...base, id: newId("run"), status: "running", startedAt: new Date().toISOString() };
+  await Bun.sleep(2);
+  const waits = say("how long will it take?");
+  await Bun.sleep(2);
+  // The running turn took this one up.
+  say("and how big?");
+  await Bun.sleep(2);
+  screen = await openScreen(createElement(ThreadConversation, { threadId }));
+  await shows("how long will it take?");
+  const messageId = newId("message");
+  streamStore.handle({ type: "run.started", run: going });
+  streamStore.handle({ type: "run.started", run: { ...base, id: newId("run"), status: "queued", waiting: [waits.id] } });
+  streamStore.handle({ type: "message.delta", threadId, runId: going.id, messageId, delta: "All started." });
+  for (const call of [command("fetch", "Download model", "running"), command("setup", "Install runtime", "running")]) streamStore.handle({ type: "message.tool_call", threadId, runId: going.id, messageId, toolCall: call });
+  await shows("2 commands running · Download model");
+  const text = screen.text();
+  expect(text).toContain("Stopped before it was finished. Stopped with it: Download model.");
+  expect(text).toContain("Waits while commands run");
+  // Newest first on this screen.
+  expect(text.indexOf("how long will it take?")).toBeLessThan(text.indexOf("All started."));
+  expect(text.indexOf("Waits while commands run")).toBeLessThan(text.indexOf("All started."));
+  expect(text.indexOf("All started.")).toBeLessThan(text.indexOf("and how big?"));
+  expect(text.indexOf("and how big?")).toBeLessThan(text.indexOf("go on"));
+  screen.labelled("Stop and send now")[0]!.press!();
+  await waitFor(() => sentOf("runs.cancel").length === 1, "the run to be stopped");
+  expect(sentOf("runs.cancel")[0]!.params).toEqual({ runId: going.id });
+  // The pod does not know this run. Its answer has to arrive before the screen closes.
+  await shows("run not found");
+});
+
+test("a reply in two parts, with a question between them, says only under the last part that it was stopped", async () => {
+  const { core } = daemon.daemon;
+  const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
+  const run: AgentRun = { id: newId("run"), agentId: newId("agent"), threadId, podId: newId("pod"), epoch: 1, model: "x", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, status: "cancelled" };
+  for (const [authorType, content] of [["owner", "download it"], ["agent", "Download started."], ["owner", "how much is left?"], ["agent", "Half of it."]] as const) {
+    await Bun.sleep(2);
+    core.replyToThread(threadId, { content, authorType, authorId: authorType, ...(authorType === "agent" && { runId: run.id }) });
+  }
+  screen = await openScreen(createElement(ThreadConversation, { threadId }));
+  await shows("Half of it.");
+  streamStore.handle({ type: "run.finished", run });
+  await shows("Stopped before it was finished.");
+  expect(screen.text().split("Stopped before it was finished.")).toHaveLength(2);
 });

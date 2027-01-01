@@ -1,0 +1,124 @@
+/// Talking to this computer's helmd over plain HTTP. All of it waits, so only work and the engine's own thread may use it.
+namespace helm.helmd
+
+pub shareable extern service Native {
+    fn listeners(port: i64, mut out: [u8]) -> i64 = "helm_helmd_listeners"
+}
+
+pub struct Answer {
+    pub status: u16
+    pub body: str
+}
+
+/// Why there was no answer. The difference decides what the person is told: see `helm.engine`.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Nothing listens on the port.
+    Refused
+    /// Something took the call and never answered.
+    Silent
+    /// Something answered, but not with HTTP, or with far too much.
+    Garbled
+}
+
+/// The most a page of helmd's may be here. Nothing the app asks for is near it.
+priv const MOST: u64 = 16_777_216
+
+/// `body` empty: GET, else POST with JSON.
+pub fn send(port: u16, path: str, token: str, body: str, timeout_ms: u64) -> Answer needs { http.Client } fails { Fault } {
+    let url = "http://127.0.0.1:$port$path"
+    let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+    let req = req.with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: timeout_ms }).with_max_response_bytes(MOST)
+    let req = if token.is_empty() { move req } else { (move req).with_bearer(token) catch { _ => fail .Garbled } }
+    let got = http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => fail match kind {
+            .Timeout { .. } | .Cancelled | .Transport { .. } => Fault.Silent
+            .Connect { .. } | .Dns { .. } => Fault.Refused
+            _ => Fault.Garbled
+        }
+        http.ClientError.Response { .. } => fail .Garbled
+    }
+    Answer { status: got.status, body: got.text() catch { _ => fail .Garbled } }
+}
+
+/// One of helmd's calls: its `result` as JSON, or what went wrong.
+pub fn rpc(config: helm.Config, method: str, params: str, timeout_ms: u64) -> Result<str, str> needs { http.Client, std.sys.Fs, Native } {
+    let body = "{\"id\":\"app\",\"method\":${helm.quote(method)},\"params\":$params}"
+    let .Some(token) = token(config) else { return .Err("Helm's engine didn't answer.") }
+    let got = send(config.port, "/api/rpc", token, body, timeout_ms) catch { _ => return .Err("Helm's engine didn't answer.") }
+    let c = std.json.Cursor.new(got.body)
+    if (try c.get_field("result")) is .Ok(.Some(result)) { return .Ok(raw(result)) }
+    let why = try { c.field("error")?.str_or("message", "")? } catch { std.json.Bad { .. } => "" }
+    .Err(if why.is_empty() { "Helm's engine couldn't do that (${got.status})." } else { why })
+}
+
+/// The JSON a cursor is at, as text.
+pub fn raw(c: std.json.Cursor) -> str {
+    let bytes = c.raw() catch { std.json.Bad { .. } => return "null" }
+    std.text.from_utf8_slice(bytes) ?? "null"
+}
+
+/// helmd's owner token, for the one request that follows. It opens everything helmd has, so it is given out only while helmd has
+/// the port: another program could take that first, and say what helmd says at `/health`. Without a token nothing else may be sent
+/// there either, no recording, picture or question: it would go to that program. Read each time: helmd makes it at its first
+/// start. Never logged.
+pub fn token(config: helm.Config) -> Option<str> needs { std.sys.Fs, Native } { token_for(config, holder(config.port)) }
+pub fn token_for(config: helm.Config, who: Option<Holder>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(h) = who else { return .None }
+    if !h.trusted { return .None }
+    let text = std.sys.Fs.read_text("${config.data}/credentials.json") catch { _ => return .None }
+    let token = std.json.Cursor.new(text).str_or("ownerToken", "") ?? ""
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Whether helmd itself has the port and answers.
+pub fn is_there(config: helm.Config) -> bool needs { http.Client, std.sys.Fs, Native } {
+    if token(config).is_none() { return false }
+    let a = send(config.port, "/health", "", "", 1000) catch { _ => return false }
+    is_health(a)
+}
+
+/// Whether `body` is what helmd says at `/health`.
+pub fn is_health(a: Answer) -> bool {
+    a.status == 200 && (std.json.Cursor.new(a.body).str_or("service", "") ?? "") == "helmd"
+}
+
+// --- Who has the port ---------------------------------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct Holder {
+    pub pid: u64
+    pub command: str = ""
+    /// It is a helmd, or what this app started as one.
+    pub trusted: bool = false
+}
+
+/// `/Applications/Helm.app/…/helmd` and `helmd`, nothing else.
+pub fn is_helmd(command: str) -> bool {
+    let c = command.trim()
+    let last = 0u64
+    for i in 0..c.len() { if c.byte(i) == '/' { last = i + 1 } }
+    std.text.eq_ignore_ascii_case(c[last..c.len()], "helmd")
+}
+
+/// The program that answers at 127.0.0.1:`port`. None when nobody does, or somebody else's program, which macOS doesn't show.
+pub fn holder(port: u16) -> Option<Holder> needs { Native } {
+    let room: Vec<u8> = Vec.filled(65_536, 0)
+    let n = Native.listeners(port.to_i64(), mut room)
+    if n <= 0 || n > 65_536 { return .None }
+    read_holders(std.text.from_utf8_lossy(room[0..n.to_u64()]))
+}
+
+/// From the lines of `listeners`. Two programs can have one port, in different ways: one that isn't helmd counts first.
+pub fn read_holders(lines: str) -> Option<Holder> {
+    let found: Option<Holder> = .None
+    for line in lines.lines() {
+        let w = line.split(" ")
+        if w.len() < 3 { continue }
+        let command = line[w[0].len() + w[1].len() + 2..line.len()].clone()
+        let h = Holder { pid: std.num.parse_u64(w[0]) ?? 0, trusted: w[1] == "yes" || is_helmd(command), command }
+        if !h.trusted { return .Some(h) }
+        if found.is_none() { found = .Some(h) }
+    }
+    found
+}

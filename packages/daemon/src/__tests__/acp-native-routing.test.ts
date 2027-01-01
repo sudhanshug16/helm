@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { AcpRunner, type AcpTurnResult } from "../acp/runner";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
-import { until } from "./helpers";
+import { ownAccess, until } from "./helpers";
 
 /**
  * `AcpRunner` routes `codex-acp` / `claude-acp` roles to the installed native
@@ -30,13 +30,17 @@ const CODEX_LOG = join(work, "codex.log");
 const ACP_LOG = join(work, "acp.log");
 const CLAUDE_LOG = join(work, "claude.log");
 const MOCK_CLAUDE = join(work, "mock-claude.ts");
+const ENV = { PATH: BIN, HOME: work, MOCK_CODEX_LOG: CODEX_LOG, MOCK_ACP_LOG: ACP_LOG, MOCK_CLAUDE_LOG: CLAUDE_LOG };
 
 /** Minimal `claude -p --output-format stream-json` stand-in: logs each call; HANG waits for SIGINT. */
 const MOCK_CLAUDE_SRC = String.raw`
 import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 const args = process.argv.slice(2);
 if (args[0] === "--version") { console.log("2.1.341 (Claude Code)"); process.exit(0); }
-const stdin = await new Response(Bun.stdin.stream()).text();
+const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const nextMessage = async () => { const { value, done } = await input.next(); return done ? undefined : JSON.parse(value); };
+const stdin = (await nextMessage()).message.content[0].text;
 appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, stdin, pid: process.pid }) + "\n");
 const i = args.indexOf("--session-id");
 const sid = i >= 0 ? args[i + 1] : "11111111-2222-4333-8444-555555555555";
@@ -81,6 +85,7 @@ function startTurn(role: AgentRole, content: string, thread?: Thread): { thread:
   const done = runner.runTurn({
     run, role, thread: th, history: core.threads.transcript(th.id), system: "HELM SYSTEM PROMPT",
     requester: { type: "owner", id: "owner", name: "Owner" },
+    store: () => {},
   });
   return { thread: th, runId: run.id, done };
 }
@@ -102,7 +107,8 @@ beforeAll(() => {
     mcpUrl: () => "http://127.0.0.1:9/mcp",
     ownerToken: "owner-secret",
     clientVersion: "9.9.9-test",
-    env: { PATH: BIN, HOME: work, MOCK_CODEX_LOG: CODEX_LOG, MOCK_ACP_LOG: ACP_LOG, MOCK_CLAUDE_LOG: CLAUDE_LOG },
+    env: ENV,
+    access: ownAccess(ENV),
     cancelGraceMs: 3000,
   });
   runner.start();

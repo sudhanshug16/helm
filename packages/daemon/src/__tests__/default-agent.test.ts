@@ -2,8 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ACP_DEFAULT_MODEL, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, type AcpAgentInfo, helmAgentTemplate } from "@helm/protocol";
-import { chooseMainAgentModel } from "../agents/default-agent";
+import { ACP_DEFAULT_MODEL, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_FLAGSHIP_MODEL, DEFAULT_MAIN_AGENT_ID, type AcpAgentInfo, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
+import { chooseMainAgentModel, modelForTurn } from "../agents/default-agent";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -133,4 +133,19 @@ describe("chooseMainAgentModel", () => {
     expect(chooseMainAgentModel(npx, binDir())).toEqual(DEFAULT_FLAGSHIP_MODEL);
     expect(chooseMainAgentModel([], binDir())).toEqual(DEFAULT_FLAGSHIP_MODEL);
   });
+});
+
+test("modelForTurn: only Helm's own first pick gives way, to the first vendor that can answer", async () => {
+  const pick = async (reach: Record<string, "now" | "later">, config: ModelConfig = DEFAULT_FLAGSHIP_MODEL) =>
+    modelForTurn(config, { reach: async ({ provider }) => reach[provider] ?? "never" });
+  expect(await pick({ anthropic: "now", openai: "now" })).toBe(DEFAULT_FLAGSHIP_MODEL);
+  expect(await pick({ openai: "now", gemini: "now" })).toEqual({ provider: "openai", model: "gpt-6.2-sol", effort: "high", maxTokens: 64_000 });
+  expect(await pick({ anthropic: "later", gemini: "now" })).toMatchObject({ provider: "gemini" });
+  expect(await pick({ gemini: "now" }, { ...DEFAULT_FLAGSHIP_MODEL, effort: "max" })).toMatchObject({ provider: "gemini", effort: "high" });
+  // Nobody can answer now: the one that could later says why not.
+  expect(await pick({ gemini: "later" })).toMatchObject({ provider: "gemini" });
+  expect(await pick({})).toBe(DEFAULT_FLAGSHIP_MODEL);
+  for (const chosen of [{ ...DEFAULT_FLAGSHIP_MODEL, model: "claude-sonnet-5-5" }, { ...DEFAULT_FLAGSHIP_MODEL, baseUrl: "https://own.example" }, { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" }] as ModelConfig[]) {
+    expect(await pick({ openai: "now" }, chosen)).toBe(chosen);
+  }
 });

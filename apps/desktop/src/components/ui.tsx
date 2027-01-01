@@ -404,7 +404,7 @@ type FailedSendAttempt = {
  * Markdown keyboard shortcuts (bold, italic, code, lists, links, URL paste) always work.
  */
 export function Composer({
-  placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef,
+  placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, commandsRunning = 0, draftKey, inputRef, uploadFile, attachRef,
   onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
@@ -412,6 +412,8 @@ export function Composer({
   seed?: ComposerSeed;
   /** The thread has a non-terminal run: sends steer it by default (or queue with Follow-up). */
   running?: boolean;
+  /** Commands that run has going. Sending a message does not stop them, which the composer says. */
+  commandsRunning?: number;
   /** Keeps the unsent text under this key (see `lib/drafts`) across navigation; without it the text is local. */
   draftKey?: string;
   /** The message field, for callers that move focus into it. */
@@ -597,6 +599,7 @@ export function Composer({
       },
     });
   };
+  const goOn = commandsRunning === 1 ? "the running command goes on" : `the ${commandsRunning} running commands go on`;
   const listeningHere = dictatingHere && dictationPhase === "listening";
   const transcribingHere = dictatingHere && (dictationPhase === "transcribing" || dictationPhase === "polishing");
   return <form onSubmit={submit} data-composer onPaste={onPaste} {...drop.handlers}
@@ -666,7 +669,7 @@ export function Composer({
       </div>
     )}
     <textarea ref={area} aria-label={placeholder} rows={1} value={value} autoFocus={autoFocus}
-      placeholder={running && !disabled ? (followup ? "Queue a follow-up for after this run…" : `Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)`) : placeholder}
+      placeholder={running && !disabled ? (followup ? "Queue a follow-up for after this run…" : commandsRunning ? `Message Helm… ${goOn}` : `Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)`) : placeholder}
       onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
@@ -678,10 +681,10 @@ export function Composer({
       }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
-      <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">{running && !disabled
-        ? <><Kbd>↵</Kbd> {followup ? "queue" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
+      <span className="flex min-w-0 flex-1 basis-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">{running && !disabled
+        ? <><Kbd>↵</Kbd> {followup ? "queue" : commandsRunning ? "send, commands go on" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
         : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>}</span>
-      <div className="ml-auto flex shrink-0 items-center gap-1">
+      <div className="ml-auto flex min-w-0 items-center gap-1 [&>button]:shrink-0">
         {actions}
         {uploadFile && <>
           <input ref={picker} type="file" multiple hidden tabIndex={-1} aria-hidden data-attach-input
@@ -705,6 +708,7 @@ export function Composer({
             busy={action.busy}
             uploading={uploading}
             followupShortcut={FOLLOWUP_SHORTCUT}
+            note={commandsRunning ? goOn : undefined}
             onCloseMenu={() => area.current?.focus({ preventScroll: true })}
           />
         ) : (

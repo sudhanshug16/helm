@@ -131,10 +131,16 @@ const plain = (t: TestDaemon, threadId: string) =>
 
 /** The lid is closed: nothing in or out. In-process work goes on, which a real computer would not do. */
 const closeLid = (t: TestDaemon) => cutOff.add(t.url);
+/** What was a moment ago is a minute ago: nothing ran here meanwhile. */
+function slept(t: TestDaemon): void {
+  const inside = t.daemon.continuity as unknown as { lastTick: number; link: { okAt: number } };
+  inside.lastTick -= 60_000;
+  inside.link.okAt -= 60_000;
+}
 /** The lid is open again, and the timer of its helmd comes late. */
 function openLid(t: TestDaemon): void {
   cutOff.delete(t.url);
-  (t.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+  slept(t);
 }
 
 async function say(t: TestDaemon, content: string, thread: { pinnedPodId?: PodId } = {}): Promise<{ threadId: string; runId: string }> {
@@ -515,7 +521,7 @@ describe("a turn goes on on another computer", () => {
     await Bun.sleep(200);
     expect(lineCount(file)).toBe(lines);
     // Like any stopped turn, it keeps what it had written.
-    expect(plain(cloud, threadId).at(-1)).toMatchObject({ pod: podId(laptop), text: "Running it.", tools: [["sh-1", "failed", expect.any(String)]] });
+    expect(plain(cloud, threadId).at(-1)).toMatchObject({ pod: podId(laptop), text: "Running it.", tools: [["sh-1", "stopped", undefined]] });
   }, 20_000);
 
   test("a queued turn of a computer that is gone moves too, and keeps its place behind the one before it", async () => {
@@ -566,7 +572,7 @@ describe("nobody can say who has the turn", () => {
     const { runId } = await say(laptop, ticks(12, file));
     await until(() => lineCount(file) > 2);
     cutOff.add(hubUrl(laptop));
-    (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+    slept(laptop);
     await until(() => laptop.daemon.continuity.holds(runId));
     await Bun.sleep(100);
     const lines = lineCount(file);
@@ -589,7 +595,7 @@ describe("nobody can say who has the turn", () => {
     await until(() => files.every((file) => lineCount(file) > 2));
     expect(laptop.daemon.runtime.harnessProcesses()).toHaveLength(1);
     cutOff.add(hubUrl(laptop));
-    (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+    slept(laptop);
     await until(() => turns.every((t) => laptop.daemon.continuity.holds(t.runId)));
     const third = await say(laptop, "Hello");
     await until(() => laptop.daemon.continuity.holds(third.runId));
@@ -605,7 +611,7 @@ describe("nobody can say who has the turn", () => {
     const [stopped, other, later] = turns as [typeof turns[0], typeof turns[0], typeof turns[0]];
     await until(() => turns.every(({ runId }) => laptop.daemon.runtime.liveMessages().some((m) => m.runId === runId && m.tools.length)));
     cutOff.add(hubUrl(laptop));
-    (continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+    slept(laptop);
     await until(() => turns.every((t) => continuity.holds(t.runId)));
     await Bun.sleep(600);
     // As if that had been four minutes ago.
@@ -627,7 +633,7 @@ describe("nobody can say who has the turn", () => {
     await until(() => laptop.daemon.runtime.liveMessages().some((m) => m.runId === alone.runId && m.tools.length));
     await until(() => inSync(laptop, cloud));
     cutOff.add(hubUrl(laptop));
-    (continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+    slept(laptop);
     await until(() => continuity.holds(alone.runId));
     await Bun.sleep(600);
     (continuity as unknown as { sleptAt: number }).sleptAt -= 4 * 60_000;
@@ -650,7 +656,7 @@ describe("nobody can say who has the turn", () => {
     const owners = laptop.rpc("cli.run", { cli: "ticker", args: [mine, "20"], timeoutMs: 8_000 });
     await until(() => [one, two, mine].every((file) => lineCount(file) > 1));
     cutOff.add(hubUrl(laptop));
-    (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+    slept(laptop);
     await until(() => [a, b].every((t) => laptop.daemon.continuity.holds(t.runId)));
     await Bun.sleep(100);
     const stood = [one, two].map(lineCount);

@@ -185,7 +185,7 @@ export async function runUpdateCli(args: string[], deps: UpdateCliDeps = {}): Pr
     const bundledApp = installer.bundledDesktopApp();
     if (bundledApp) {
       const desktop = await installer.desktop();
-      if (!desktop || desktop.kind !== "app" || desktop.path !== bundledApp) {
+      if (!desktop || desktop.path !== bundledApp) {
         errOut(
           `helm update: helm is bundled inside ${bundledApp}. Update it from Helm's Settings -> Updates in Ardia, or re-run scripts/install.sh so macOS code signing stays intact.`,
         );
@@ -219,6 +219,10 @@ export async function runUpdateCli(args: string[], deps: UpdateCliDeps = {}): Pr
       throw error;
     }
 
+    if (!installer.platform) {
+      errOut("helm update: this is a Cloud Pod. Its helmd comes with the image that its host runs, see deploy/cloud-pods/README.md.");
+      return 1;
+    }
     const asset = daemonAsset(release, installer.platform);
     if (!asset) {
       errOut(

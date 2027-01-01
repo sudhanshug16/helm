@@ -88,6 +88,14 @@ export class MeshPeerStore {
     return removed;
   }
 
+  /** Remove peers without remembering it: they come back when Helm Hub lists them again. */
+  drop(urls: ReadonlySet<string>): void {
+    const kept = this.data.peers.filter((p) => !urls.has(p.url));
+    if (kept.length === this.data.peers.length) return;
+    this.data.peers = kept;
+    this.save();
+  }
+
   /** Remove matching peers and remember them as forgotten. Returns removed URLs. */
   remove(match: { url?: string; podId?: string }): string[] {
     const url = match.url ? trim(match.url) : undefined;

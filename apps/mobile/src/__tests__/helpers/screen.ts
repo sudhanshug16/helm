@@ -40,7 +40,8 @@ export async function openScreen(node: ReactNode) {
   root.render(node);
   return {
     text: () => element.textContent ?? "",
-    labelled: (label: string) => [...element.querySelectorAll<Pressable>(`[aria-label="${label}"]`)],
+    /** With `end`: whose label starts with `label` and ends with that. */
+    labelled: (label: string, end?: string) => [...element.querySelectorAll<Pressable>(end === undefined ? `[aria-label="${label}"]` : `[aria-label^="${label}"][aria-label$="${end}"]`)],
     async close() {
       root.unmount();
       await new Promise((done) => setTimeout(done, 5));

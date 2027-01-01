@@ -1,0 +1,30 @@
+/// The app's own log, `logs/main.jsonl` in its folder: one JSON object a line, as `DiagLogEntry` in the protocol has it. Never
+/// a key, a token, what somebody said or wrote, or a whole address: `helm.clean` takes out what slips through.
+namespace helm.log
+
+priv const MOST: u64 = 5_242_880
+priv const LONGEST_LINE: u64 = 16_384
+
+/// `data`: a JSON object, or empty. From any thread.
+pub fn write(config: helm.Config, level: str, area: str, msg: str, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let clean = if data.is_empty() { "" } else { helm.clean.json(data) }
+    let more = if clean.is_empty() || clean == "null" { "" } else if clean.len() > LONGEST_LINE { ",\"data\":{\"truncated\":true}" } else { ",\"data\":$clean" }
+    let words = helm.cut(helm.clean.text(msg), 1000)
+    let line = "{\"ts\":${helm.quote(ts)},\"level\":${helm.quote(level)},\"area\":${helm.quote(area)},\"msg\":${helm.quote(words)}$more}\n"
+    let dir = "${config.own}/logs"
+    let path = "$dir/main.jsonl"
+    // A log that can't be written must not stop the app.
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let full = std.sys.Fs.size(fd)? > MOST
+        std.sys.Fs.write_all(fd, line)?
+        if full { std.sys.Fs.rename(path, "$dir/main.prev.jsonl")? }
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn info(config: helm.Config, area: str, msg: str, data: str) needs { std.sys.Fs, std.sys.Clock } { write(config, "info", area, msg, data) }
+pub fn warn(config: helm.Config, area: str, msg: str, data: str) needs { std.sys.Fs, std.sys.Clock } { write(config, "warn", area, msg, data) }
+pub fn error(config: helm.Config, area: str, msg: str, data: str) needs { std.sys.Fs, std.sys.Clock } { write(config, "error", area, msg, data) }

@@ -1,0 +1,15 @@
+# Build-context allowlist for Dockerfile.pod (context = repo root).
+*
+!package.json
+!bun.lock
+!tsconfig.base.json
+!packages/protocol
+!packages/core
+!packages/daemon
+!apps/desktop/ardia-plugin/src/shared
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*

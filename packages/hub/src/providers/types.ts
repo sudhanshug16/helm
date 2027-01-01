@@ -73,6 +73,8 @@ export interface UpstreamForwardPlan {
   unwrapAntigravitySse?: boolean;
   unwrapAntigravityJson?: boolean;
   bufferCodexSseToJson?: boolean;
+  /** The Hub asked for the usage event and the client did not (`askForUsage`). */
+  hideUsage?: boolean;
   /** When set, upstream returns `:fetchAvailableModels` which should be adapted to Gemini or OpenAI model-list JSON. */
   adaptAntigravityModelsList?: "gemini" | "openai";
   /** When set, upstream returns ChatGPT Codex `/backend-api/codex/models` which should be adapted to OpenAI model-list JSON. */

@@ -36,14 +36,21 @@ export type McpOAuthApi = ReturnType<typeof mcpOAuthApi>;
 export function hubAutomationsApi(callSystem: CallSystemFn) {
   return {
     hubStatus: (signal?: AbortSignal) => callSystem("hub.status", {}, signal),
-    hubConfigure: (patch: Params<"hub.configure">["config"], signal?: AbortSignal) => callSystem("hub.configure", { config: patch }, signal),
+    hubConfigure: (patch: Params<"hub.configure">["config"], apiKey?: string) => callSystem("hub.configure", { config: patch, ...(apiKey && { apiKey }) }),
+    /** The person's devices, and what was done to their account. */
+    hubAccount: (signal?: AbortSignal) => callSystem("hub.account", {}, signal),
+    hubSignOutDevice: (id: string, signal?: AbortSignal) => callSystem("hub.devices.signOut", { id }, signal),
+    /** A link that signs in another phone or computer of this person. */
+    hubInviteDevice: (signal?: AbortSignal) => callSystem("hub.devices.invite", {}, signal),
     hubTest: (input: Params<"hub.test"> = {}, signal?: AbortSignal) => callSystem("hub.test", input, signal),
+    /** Who a join link is for; reading it does not use it up. */
+    hubInvite: (link: string, signal?: AbortSignal) => callSystem("hub.invite", { link }, signal),
+    hubJoin: (link: string, agreed: string[]) => callSystem("hub.join", { link, agreed }),
     hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
     /** The org's Master Template from Helm Hub plus this pod's live onboarding checklist. */
     hubTemplateGet: (signal?: AbortSignal) => callSystem("hub.template.get", {}, signal),
     /** Apply (or preview with `dryRun`) the Hub Master Template; only adds what is missing. */
-    hubTemplateApply: (dryRun?: boolean, signal?: AbortSignal) =>
-      callSystem("hub.template.apply", dryRun === undefined ? {} : { dryRun }, signal),
+    hubTemplateApply: (input: { dryRun?: boolean; agreed?: string[] } = {}) => callSystem("hub.template.apply", input),
     /** Snapshot this pod into a Master Template (credential values become per-teammate `requiredSecrets`). */
     hubTemplateExport: (input: Params<"hub.template.export"> = {}, signal?: AbortSignal) => callSystem("hub.template.export", input, signal),
     /** Publish a Master Template to Helm Hub (Hub admins only). */
@@ -127,7 +134,7 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   "mesh.add_peer": 60_000, "mesh.sync": 60_000,
   "acp.models": 30_000, "acp.discover": 30_000,
   "automations.run": 90_000, "automations.renderUi": 90_000, "automations.runUiAction": 90_000, "automations.publish": 90_000,
-  "hub.test": 30_000, "hub.configure": 30_000, "hub.syncNow": 30_000,
+  "hub.invite": 30_000, "hub.join": 90_000, "hub.test": 30_000, "hub.configure": 30_000, "hub.syncNow": 30_000,
   "hub.template.get": 30_000, "hub.template.apply": 30_000, "hub.template.publish": 30_000,
   "mcp.oauth.start": 30_000, "mcp.oauth.refresh": 30_000, "mcp.oauth.disconnect": 30_000,
   // Uploads every report not on the Hub yet, one after another.

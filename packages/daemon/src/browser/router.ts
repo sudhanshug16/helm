@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { BrowserAction, newId, type BrowserActionResult, type BrowserCapability, type PodId } from "@helm/protocol";
+import { BrowserAction, newId, type BrowserActionResult, type BrowserCapability, type PodBrowserTab, type PodId } from "@helm/protocol";
 import type { Logger } from "../util/log";
 import { BrowserError, type ArdiaHub } from "./ardia-hub";
 import type { CdpBrowserPod } from "./cdp-browser";
-import type { PlaywrightPod } from "./playwright-pod";
+import { BLOOD_NOTE } from "./public-page";
 
-export const BrowserMode = z.enum(["user-chrome", "managed-pod", "auto"]);
+export const BrowserMode = z.enum(["user-chrome", "managed-pod", "public", "auto"]);
 export type BrowserMode = z.infer<typeof BrowserMode>;
 
 export const BrowserRouteRequest = z.object({
@@ -24,11 +24,23 @@ export type BrowserRouteRequest = z.input<typeof BrowserRouteRequest>;
 export interface BrowserRouteResult extends BrowserActionResult {
   podId: string;
   via: BrowserCapability;
+  /** Which of the pod's own browsers did it. */
+  engine?: CdpBrowserPod["engine"];
+  /** For the agent: Blood shows this page badly, and what to do about it. */
+  note?: string;
   tabId?: number;
   /** Pods tried before success (failover trail). */
   attempts: { podId: string; via?: BrowserCapability; error: string }[];
   /** The tab is under human control; the agent should wait or ask the owner. */
   humanTakeover?: boolean;
+}
+
+export interface PodTabOpened {
+  tab: PodBrowserTab;
+  tabs: PodBrowserTab[];
+  engine: CdpBrowserPod["engine"];
+  /** For the agent: which browser this is and, when Blood should have had the page, why it doesn't. */
+  note?: string;
 }
 
 export interface BrowserPeer {
@@ -54,12 +66,17 @@ const isStopped = (error: unknown): boolean => error instanceof BrowserError && 
  * terminal, non-failover outcome — the human is driving that tab.
  */
 export class BrowserRouter {
+  /** The pod's own browser that got the last page. With mode auto, an action without a tabId is meant for that page. */
+  private lastOpened?: CdpBrowserPod;
+
   constructor(
     private readonly opts: {
       podId: PodId;
       hub: ArdiaHub;
-      playwright: PlaywrightPod;
-      cdpBrowser?: CdpBrowserPod;
+      /** Chromium. */
+      cdpBrowser: CdpBrowserPod;
+      /** Blood Browser, for signed-out public pages. */
+      publicBrowser?: CdpBrowserPod;
       peers: () => BrowserPeerDirectory | undefined;
       logger: Logger;
     },
@@ -69,14 +86,62 @@ export class BrowserRouter {
   localCapabilities(): BrowserCapability[] {
     const caps: BrowserCapability[] = [];
     if (this.opts.hub.connected) caps.push("chrome_extension");
-    if (this.opts.cdpBrowser?.available || this.opts.playwright.available) caps.push("managed_playwright");
+    if (this.opts.cdpBrowser.available || this.opts.publicBrowser) caps.push("managed_playwright");
     return caps;
+  }
+
+  /** Closes a tab of the pod's own, whichever browser it is in. */
+  closePodTab(tabId: number): Promise<{ ok: boolean; tabs: PodBrowserTab[] }> {
+    const { cdpBrowser, publicBrowser } = this.opts;
+    return (publicBrowser?.hasTab(tabId) ? publicBrowser : cdpBrowser).closeTab(tabId);
+  }
+
+  hasPodTab(tabId: number): boolean {
+    return this.opts.cdpBrowser.hasTab(tabId) || !!this.opts.publicBrowser?.hasTab(tabId);
+  }
+
+  /**
+   * Opens a page in one of the pod's own browsers. Blood Browser gets every address, unless Chromium is asked for with
+   * `managed-pod`, a pinned tab or a saved Web App. Only here can Chromium take over, with a tab of its own, when Blood
+   * can't show the page: a tab that is open never changes browsers.
+   */
+  async openPodTab(input: { url?: string; appId?: string; pinned?: boolean; activate?: boolean; mode: BrowserMode }): Promise<PodTabOpened> {
+    const { mode, ...tab } = input;
+    const { cdpBrowser, publicBrowser } = this.opts;
+    const forBlood = mode !== "managed-pod" && tab.url && !tab.appId && !tab.pinned;
+    let why: string | undefined;
+    if (forBlood && publicBrowser) {
+      let tabId: number | undefined;
+      try {
+        ({ tab: { tabId } } = await publicBrowser.openTab(tab));
+        why = await publicBrowser.checkPublicPage(tabId);
+        if (!why) {
+          this.lastOpened = publicBrowser;
+          return { ...(await publicBrowser.updateTab({ tabId })), engine: publicBrowser.engine, note: BLOOD_NOTE };
+        }
+      } catch (e) {
+        if (isStopped(e)) throw e;
+        why = (e as Error).message;
+      }
+      if (tabId !== undefined) await publicBrowser.closeTab(tabId).catch(() => undefined);
+    } else if (mode === "public") {
+      why = publicBrowser ? "Web Apps and pinned tabs don't open there" : "this computer doesn't have it";
+    }
+    try {
+      const note = why && `Opened in the pod's Chromium, not in Blood Browser: ${why}. This is a new tab with Chromium's own cookies; nothing was carried over.`;
+      const opened = await cdpBrowser.openTab(tab);
+      this.lastOpened = cdpBrowser;
+      return { ...opened, engine: cdpBrowser.engine, ...(note && { note }) };
+    } catch (e) {
+      if (!why || isStopped(e)) throw e;
+      throw new BrowserError(`${(e as Error).message}. Blood Browser didn't show the page either: ${why}`, "unavailable");
+    }
   }
 
   /** Only for the browser the person uses: nobody sees the pod's own. */
   requestTakeover(tabId: number, reason: string): void {
-    const { hub, cdpBrowser, playwright } = this.opts;
-    if (!hub.tabs().some((tab) => tab.tabId === tabId) && (cdpBrowser?.hasTab(tabId) || playwright.hasTab(tabId))) {
+    const { hub } = this.opts;
+    if (!hub.tabs().some((tab) => tab.tabId === tabId) && this.hasPodTab(tabId)) {
       throw new BrowserError(`Tab ${tabId} is in the pod's own browser, which the person can't see. Open the page with mode "user-chrome" and ask for help there.`, "unavailable");
     }
     hub.requestTakeover(tabId, reason);
@@ -84,7 +149,7 @@ export class BrowserRouter {
 
   private wanted(mode: BrowserMode): BrowserCapability[] {
     if (mode === "user-chrome") return ["chrome_extension"];
-    if (mode === "managed-pod") return ["managed_playwright"];
+    if (mode === "managed-pod" || mode === "public") return ["managed_playwright"];
     return ["chrome_extension", "managed_playwright"];
   }
 
@@ -99,9 +164,8 @@ export class BrowserRouter {
       return this.forward(peer, req, attempts);
     }
 
-    const { cdpBrowser, playwright } = this.opts;
     const wanted: BrowserCapability[] = req.tabId !== undefined && req.mode === "auto"
-      ? [cdpBrowser?.hasTab(req.tabId) || playwright.hasTab(req.tabId) ? "managed_playwright" : "chrome_extension"]
+      ? [this.hasPodTab(req.tabId) ? "managed_playwright" : "chrome_extension"]
       : this.wanted(req.mode);
     for (const cap of wanted) {
       try {
@@ -155,24 +219,18 @@ export class BrowserRouter {
       }, tab.sessionId);
       return { ...result, podId: this.opts.podId, via: "chrome_extension", tabId: tab.tabId };
     }
-    const { cdpBrowser, playwright } = this.opts;
-    const input = { requestId: newId("browserAction"), tabId: req.tabId, action: req.action, timeoutMs: req.timeoutMs };
-    let cdpFailure: unknown;
-    if (cdpBrowser && (req.tabId === undefined ? (await cdpBrowser.detect()).available : cdpBrowser.hasTab(req.tabId))) {
-      try {
-        const result = await cdpBrowser.action(input);
-        return { ...result, podId: this.opts.podId, via: "managed_playwright" };
-      } catch (error) {
-        if (req.tabId !== undefined || cdpBrowser.running || isStopped(error)) throw error;
-        cdpFailure = error;
-      }
-    }
-    if (req.tabId !== undefined && !playwright.hasTab(req.tabId)) throw new BrowserError(`No managed tab ${req.tabId}`, "no_tab");
-    if (!(await playwright.detect())) {
-      throw cdpFailure ?? new BrowserError("Managed browser unavailable on this pod", "unavailable");
-    }
-    const result = await playwright.action(input);
-    return { ...result, podId: this.opts.podId, via: "managed_playwright" };
+    const { cdpBrowser, publicBrowser } = this.opts;
+    const inBlood = req.tabId !== undefined ? publicBrowser?.hasTab(req.tabId)
+      : req.mode === "public" || (req.mode === "auto" && !!publicBrowser?.hasTab() && this.lastOpened === publicBrowser);
+    const browser = inBlood ? publicBrowser : cdpBrowser;
+    if (!browser) throw new BrowserError("Blood Browser is not on this pod", "unavailable");
+    if (!(await browser.detect()).available) throw new BrowserError("Managed browser unavailable on this pod", "unavailable");
+    const result = await browser.action({ requestId: newId("browserAction"), tabId: req.tabId, action: req.action, timeoutMs: req.timeoutMs });
+    const why = inBlood && result.ok && req.action.kind === "navigate" ? await browser.checkPublicPage(result.tabId) : undefined;
+    return {
+      ...result, podId: this.opts.podId, via: "managed_playwright", engine: browser.engine,
+      ...(why && { note: `Blood Browser can't show this page: ${why}. Open it again with helm_browser_open, mode managed-pod: that is Chromium, with its own cookies.` }),
+    };
   }
 
   private async forward(peer: BrowserPeer, req: z.output<typeof BrowserRouteRequest>, attempts: BrowserRouteResult["attempts"]): Promise<BrowserRouteResult> {

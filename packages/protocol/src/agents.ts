@@ -144,9 +144,10 @@ export const Thread = z
 export type Thread = z.infer<typeof Thread>;
 
 /**
- * How a message sent while the thread's agent is running reaches it: `steer` delivers it to the active
- * run now (injected into the live turn, or the turn is interrupted and continued with it); `followup`
- * queues a run that starts after the active one finishes.
+ * How a message sent while the thread's agent is running reaches it: `steer` delivers it as soon as that ends nothing
+ * the agent has going (into the live turn, or by interrupting a turn that only writes its reply; else it waits, see
+ * `waitsFor` of `threads.send`); `followup` queues a run that starts after the active one finishes, or once that one has
+ * answered and only has commands in the background, where its harness can pass those on (Claude Code).
  */
 export const MessageDelivery = z.enum(["steer", "followup"]);
 export type MessageDelivery = z.infer<typeof MessageDelivery>;
@@ -202,5 +203,17 @@ export const AgentRun = z.object({
   finishedAt: Timestamp.optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
+  /** While it is queued: the messages left for it, the one it was queued for first. */
+  waiting: z.array(MessageId).optional(),
 });
 export type AgentRun = z.infer<typeof AgentRun>;
+
+/** Summary of a cancelled run that a new message cut short, as opposed to Stop. */
+export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";
+
+/** Summary of a queued run that was called off because the run before it took its messages up. */
+export const RUN_TAKEN_UP_SUMMARY = "The run before it took the message up";
+
+/** The messages of a thread that wait for its queued runs. They stand below the reply of the run that is going. */
+export const waitingMessages = (runs: readonly Pick<AgentRun, "threadId" | "status" | "waiting">[], threadId: string): Set<string> =>
+  new Set(runs.flatMap((run) => run.threadId === threadId && run.status === "queued" ? run.waiting ?? [] : []));

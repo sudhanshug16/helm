@@ -8,7 +8,7 @@ import {
   type ChatDebugSnapshot,
 } from "@helm/protocol";
 import { Hono, type Context } from "hono";
-import { isAdmin, principalUser, requireUser, type HubEnv } from "../auth";
+import { isAdmin, principalUser, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 import { nowIso, type HubDebugSnapshotRecord } from "../db";
 import { escapeHtml, newShareToken, SHARE_TOKEN_RE } from "./clips";
@@ -133,6 +133,8 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
     const declared = Number(c.req.header("content-length") ?? "0");
     if (Number.isFinite(declared) && declared > CHAT_DEBUG_MAX_BYTES) return c.json({ error: `debug snapshot too large (max ${CHAT_DEBUG_MAX_BYTES} bytes)` }, 413);
     const body = await c.req.text();
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     if (Buffer.byteLength(body, "utf8") > CHAT_DEBUG_MAX_BYTES) return c.json({ error: `debug snapshot too large (max ${CHAT_DEBUG_MAX_BYTES} bytes)` }, 413);
     let json: unknown;
     try {
@@ -176,6 +178,7 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
     const record = SHARE_TOKEN_RE.test(token) ? ctx.store.getDebugSnapshot(token) : null;
     if (!record || (!isAdmin(principal) && record.userId !== principalUser(principal)?.id)) return c.json({ error: "debug snapshot not found" }, 404);
     ctx.store.deleteDebugSnapshot(token);
+    if (record.userId !== principalUser(principal)?.id) ctx.auth.audit(c, "Deleted a chat's debug link", { user: ctx.store.getUser(record.userId) });
     return c.json({ deleted: true });
   });
 

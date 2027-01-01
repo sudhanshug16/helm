@@ -7,6 +7,7 @@ import {
   type AgentId,
   type AgentRun,
   type EventId,
+  type MessageId,
   type PodId,
   type RunId,
   type TaskId,
@@ -38,6 +39,7 @@ interface RunRow {
   finished_at: string | null;
   summary: string | null;
   error: string | null;
+  waiting_json: string | null;
   created_at: string;
 }
 
@@ -61,6 +63,7 @@ const runFromRow = (r: RunRow): AgentRun =>
     finishedAt: opt(r.finished_at),
     summary: opt(r.summary),
     error: opt(r.error),
+    waiting: r.waiting_json ? JSON.parse(r.waiting_json) as MessageId[] : undefined,
   });
 
 export interface NewRunInput {
@@ -72,6 +75,8 @@ export interface NewRunInput {
   podId: PodId;
   /** `queued` (default) or `running` (stamps startedAt). */
   status?: "queued" | "running";
+  /** The message it is queued for. */
+  messageId?: string;
 }
 
 /** The epoch in which the writer got the run. A write from an older one is refused, also when the run came back to this pod. */
@@ -161,9 +166,15 @@ export class RunRepository {
       finished_at: null,
       summary: null,
       error: null,
+      waiting_json: input.messageId ? JSON.stringify([input.messageId]) : null,
       created_at: now,
     });
     return this.get(id) as AgentRun;
+  }
+
+  setWaiting(id: string, messageIds: readonly string[]): AgentRun {
+    this.ctx.oplog.commit("agent_runs", id, "patch", { waiting_json: JSON.stringify(messageIds) });
+    return this.require(id);
   }
 
   setRoutedModel(id: string, model: string): void {

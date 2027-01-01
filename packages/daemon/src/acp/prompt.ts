@@ -1,5 +1,5 @@
 import type { PromptMessage } from "@helm/core";
-import { toolInputLine, type AgentRole, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { toolInputLine, type AgentRole, type RunWork, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { hasPromptContent, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 
 /** What the prompt helpers need from core: which thread and pod a run belongs to, thread lineage, and stored tool calls. */
@@ -191,6 +191,20 @@ export function promptTurn(
     lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
   }
   return { lines, messages: msgs };
+}
+
+/** Most ended calls that the next turn is told about. */
+const MAX_ENDED_IN_NOTICE = 20;
+
+/** Tells an agent what ended although it thinks it is still running. */
+export function endedNotice(ended: readonly RunWork[]): string | undefined {
+  if (!ended.length) return undefined;
+  const lines = ended.slice(-MAX_ENDED_IN_NOTICE).map(({ title, label }) => `- ${title}${label ? ` (${label})` : ""}`);
+  return [
+    "Your turn before this one was stopped, and that ended what it still had running:",
+    ...lines,
+    "None of it is running any more: do not say or assume that it is. Before you start any of it again, look for what it left behind, such as a partial download, and resume from there if that is possible.",
+  ].join("\n");
 }
 
 /** What a harness session remembers about the volatile (memory / context) prompt it last received. */

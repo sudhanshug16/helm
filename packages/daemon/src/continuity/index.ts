@@ -156,6 +156,7 @@ export class RunContinuity {
   private pushTimer?: () => void;
   private filesTimer?: () => void;
   private lastTick: number;
+  private network?: string;
   private lastBeat = 0;
   /** When something was last said in a chat or a run began, moved or ended. */
   private lastNews = 0;
@@ -194,6 +195,10 @@ export class RunContinuity {
     /** Processes that tools started, next to the harnesses, and the run each one works for. None: somebody else started it. */
     toolProcesses: () => { pid: number; runId?: string }[];
     files: SyncedFiles;
+    /** The addresses of this computer, to notice that it is on another network. */
+    network?: () => string;
+    /** What was asked of the Hub before may never be answered. */
+    dropRequests?: () => void;
     forms: Pick<SecretRequestManager, "asks" | "answers" | "setForeign" | "receive">;
     timing: RunTiming;
     clock?: Clock;
@@ -312,6 +317,11 @@ export class RunContinuity {
   /** The run is held still right now. */
   holds(runId: string): boolean {
     return this.held.has(runId);
+  }
+
+  /** The Hub did not answer the last time it was asked: nothing should wait for it that can do without. */
+  get hubSilent(): boolean {
+    return this.link.silent;
   }
 
   /** The computer slept after `at`. */
@@ -589,7 +599,8 @@ export class RunContinuity {
 
   private afterSleep(): void {
     this.sleptAt = this.now;
-    this.link.woke();
+    this.link.retry();
+    this.deps.dropRequests?.();
     this.holdAll();
     this.deps.runtime().dropStreams();
     this.nudge();
@@ -687,12 +698,14 @@ export class RunContinuity {
   /** Stop the processes of held runs, with their tools. */
   private freeze(): void {
     if (!this.held.size) return;
-    const working = this.processes().filter((p) => p.runIds.some((id) => this.held.has(id)));
-    for (const id of working.flatMap((p) => p.runIds)) {
+    const working = () => this.processes().filter((p) => p.runIds.some((id) => this.held.has(id)));
+    // First the turns that share a process with one of them, for those may have tools elsewhere.
+    for (const id of working().flatMap((p) => p.runIds)) {
       const run = this.deps.core.runs.get(id);
       if (run) this.hold(run);
     }
-    const pids = working.map((p) => p.pid).filter((pid) => !this.frozen.has(pid));
+    const pids = working().map((p) => p.pid).filter((pid) => !this.frozen.has(pid));
+    if (!pids.length) return;
     // Written down first: whoever finds them after a crash must be able to kill them.
     this.save();
     for (const pid of pids) this.frozen.add(pid);
@@ -744,7 +757,10 @@ export class RunContinuity {
   private tick(): void {
     const { now } = this;
     this.noticeSleep();
+    this.noticeNetwork();
     this.noticeCut();
+    // A harness that was just being started for a turn that is held by now.
+    this.freeze();
     this.lastTick = now;
     if (this.asleep && ++this.asleep.ticks * this.tickMs > WOKE_ANYWAY_MS) this.woke();
     if (now - this.lastHousekeeping > HOUSEKEEPING_MS) {
@@ -767,6 +783,17 @@ export class RunContinuity {
     }
     this.deps.logger.info("the computer slept", { area: "continuity", ms: late });
     this.afterSleep();
+  }
+
+  /** Another network: connections from before are dead, and nothing says so. */
+  private noticeNetwork(): void {
+    const network = this.deps.network?.();
+    const before = this.network;
+    this.network = network;
+    if (before === undefined || before === network) return;
+    this.deps.dropRequests?.();
+    this.link.retry();
+    this.nudge();
   }
 
   private busy(now: number): boolean {

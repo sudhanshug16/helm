@@ -3,6 +3,7 @@ import {
   isSyncActive,
   PodCapabilities,
   type BrowserCapability,
+  type PodHarness,
   type MeshPeerState,
   type MeshSyncStats,
   type OpLogEntry,
@@ -200,6 +201,8 @@ export class SyncManager implements BrowserPeerDirectory {
       port: number;
       intervalMs: number;
       browserCapabilities: () => BrowserCapability[];
+      /** Harnesses this pod can run now. */
+      harnesses?: () => PodHarness[];
       logger: Logger;
       fetch?: typeof fetch;
       onAnchorChanged?: () => void;
@@ -288,6 +291,7 @@ export class SyncManager implements BrowserPeerDirectory {
       ...(this.tailscaleIp ? { tailscaleIp: this.tailscaleIp } : {}),
       capabilities: PodCapabilities.parse({
         browsers: this.opts.browserCapabilities(),
+        harnesses: this.opts.harnesses?.() ?? [],
         os: localOs(),
         arch: localArch(),
         hasAndroidControl: false,

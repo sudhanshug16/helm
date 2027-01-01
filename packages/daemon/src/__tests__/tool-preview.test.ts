@@ -36,7 +36,7 @@ test("with a budget, the newest messages keep their tool values and threads.mess
     expect(newest!.toolCalls).toEqual(cut);
     for (const message of older) {
       const [log, query] = message.toolCalls;
-      expect(log).toEqual({ id: "c1", tool: "bash", input: log!.input, status: "succeeded", omitted: log!.omitted });
+      expect(log).toEqual({ id: "c1", tool: "bash", input: log!.input, status: "succeeded", omitted: log!.omitted, ...(log!.input === null && { inputLine: "command: cat log" }) });
       expect(log!.omitted).toContain("output");
       expect(query!.output).toBeUndefined();
       const { message: loaded } = await t.rpc("threads.message", { threadId, messageId: message.id, toolPreviewChars: 100 });
@@ -56,7 +56,8 @@ test("a page and one message stay small however many tool calls they hold", asyn
   }
   const page = await t.rpc("threads.messages", { threadId, limit: 40, toolPreviewChars: 1202, toolBudgetChars: 100_000 });
   expect(page.items[0].toolCalls[0].omitted).toBeUndefined();
-  expect(JSON.stringify(page).length).toBeLessThan(300_000);
+  // Of a call whose values are left out, its row still has one line.
+  expect(JSON.stringify(page).length).toBeLessThan(310_000);
   const { message } = await t.rpc("threads.message", { threadId, messageId: page.items.at(-1).id, toolPreviewChars: 1202 });
   expect(message.toolCalls.every((call: ToolCall) => !call.omitted)).toBe(true);
   expect(JSON.stringify(message).length).toBeLessThan(170_000);

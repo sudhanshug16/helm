@@ -1,4 +1,5 @@
-import type { ModelProvider } from "@helm/protocol";
+import { isHubKey, type HubAgentMode, type InternalCloudProvider, type ModelProvider } from "@helm/protocol";
+import { isLoginError } from "../acp/access";
 import type { SecretStore } from "../secrets";
 import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
 import { AnthropicProvider } from "./providers/anthropic";
@@ -15,16 +16,40 @@ export interface LlmRouterOptions {
   fetch?: typeof fetch;
   /** Replace or add providers by id (tests register a `MockLlmProvider` as `anthropic`). */
   providers?: Partial<Record<ModelProvider | string, LlmProvider>>;
-  /**
-   * Helm Hub LLM proxy: when it returns an override for a provider, requests whose model
-   * config has no explicit `baseUrl` go to the hub proxy with the hub API key.
-   */
-  getHubProxyOverride?: (provider: HubProxiedLlmProvider) => { baseUrl: string; apiKey: string } | undefined;
+  /** Helm Hub, for requests whose model config names no `baseUrl` of its own. */
+  hub?: HubLlm;
 }
 
-/** Providers the Helm Hub LLM proxy can stand in for. */
+/** Vendors whose API Helm Hub can stand in for. */
 export type HubProxiedLlmProvider = "anthropic" | "openai" | "gemini" | "openrouter";
+/** `absent`: the Hub has nothing of the kind for this person. Without it, what it has can't be used right now. */
+export type HubLlmRoute = { ready: true; baseUrl: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true };
+
+export interface HubLlm {
+  agentMode(): HubAgentMode;
+  /** From the Hub's last answer; `undefined` when no Hub is connected. */
+  llmRoute(provider: HubProxiedLlmProvider): HubLlmRoute | undefined;
+  /** Ask the Hub again, unless its last answer is younger than this. */
+  refreshLlm(maxAgeMs: number): Promise<void>;
+  /** A key of the person's Hub account, whatever it looks like. */
+  isHubKey(value: string): boolean;
+}
+
+/** The credential of one request: this computer's own, the Hub, or why there is none. */
+type Credential = { apiKey?: string | undefined; baseUrl?: string; viaHub?: boolean; missing?: string };
+
 const HUB_PROXIED: ReadonlySet<string> = new Set<HubProxiedLlmProvider>(["anthropic", "openai", "gemini", "openrouter"]);
+
+/** Where a vendor's key is looked for when the model config names none (secret first, then env). */
+const CLOUD_CREDENTIAL_REFS: Readonly<Record<Exclude<InternalCloudProvider, "openai-compatible">, string[]>> = {
+  openai: ["secret:openai_api_key", "env:OPENAI_API_KEY"],
+  anthropic: ["secret:anthropic_api_key", "env:ANTHROPIC_API_KEY"],
+  gemini: ["secret:gemini_api_key", "env:GEMINI_API_KEY"],
+  openrouter: ["secret:openrouter_api_key", "env:OPENROUTER_API_KEY"],
+};
+
+/** An own key the vendor refused is left alone this long. A new key is tried at once. */
+const REFUSED_MS = 10 * 60_000;
 
 /**
  * Flagship-first model router: one `complete()` for every provider, native
@@ -35,6 +60,8 @@ export class LlmRouter {
   private readonly providers = new Map<string, LlmProvider>();
   private readonly pricing: Record<string, Price>;
   private readonly fetchImpl: typeof fetch;
+  /** Own keys the vendor refused, and until when they are left alone. */
+  private readonly refused = new Map<string, number>();
 
   constructor(private readonly opts: LlmRouterOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -57,39 +84,83 @@ export class LlmRouter {
     }
     const provider = this.providers.get(req.config.provider);
     if (!provider) throw new LlmError(`no provider registered for ${req.config.provider}`);
-    const proxy = this.hubProxy(req);
-    if (proxy) req = { ...req, config: { ...req.config, baseUrl: proxy.baseUrl } };
-    let apiKey: string | undefined = proxy?.apiKey;
-    if (!proxy) {
-      try {
-        apiKey = this.opts.secrets.resolveRef(req.config.apiKeyEnvOrRef);
-      } catch (e) {
-        throw new LlmError((e as Error).message, undefined, req.config.provider);
+    if (this.mayUseHub(req.config)) await this.opts.hub?.refreshLlm(10_000);
+    const cred = this.credential(req.config);
+    if (cred.missing) throw new LlmError(cred.missing, undefined, req.config.provider);
+    let res;
+    try {
+      res = await provider.complete(cred.baseUrl ? { ...req, config: { ...req.config, baseUrl: cred.baseUrl } } : req, { apiKey: cred.apiKey, fetch: this.fetchImpl });
+    } catch (e) {
+      if (req.signal?.aborted) throw e;
+      if (!cred.viaHub) {
+        if (!cred.apiKey || !isLoginError(e)) throw e;
+        this.refused.set(cred.apiKey, Date.now() + REFUSED_MS);
+        if (!this.mayUseHub(req.config)) throw e;
+        await this.opts.hub?.refreshLlm(10_000);
+        if (this.credential(req.config).viaHub) return this.complete(req);
+        throw e;
       }
+      // The Hub knows better than a status code why it stopped the request.
+      await this.opts.hub?.refreshLlm(0);
+      const now = this.opts.hub?.llmRoute(req.config.provider as HubProxiedLlmProvider);
+      const reason = now?.ready ? now.unreachable : now?.message;
+      throw reason ? new LlmError(reason, undefined, req.config.provider) : e;
     }
-    const res = await provider.complete(req, { apiKey, fetch: this.fetchImpl });
     return { ...res, costUsd: estimateCostUsd(res.model || req.config.model, res.usage, this.pricing) };
   }
 
   /**
    * Whether `config` can be served without a network probe: a registered provider plus a resolvable
-   * credential (or the Hub proxy, or an `openai-compatible` base URL that may need no key).
+   * credential (its own or the Hub's, or an `openai-compatible` base URL that may need no key).
    */
   canServe(config: LlmRequest["config"]): boolean {
     if (!this.providers.has(config.provider) || config.provider === "acp") return false;
-    if (this.hubProxy({ config, system: "", messages: [], tools: [] })) return true;
     if (config.provider === "openai-compatible" && config.baseUrl) return true;
-    try {
-      return !!this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
-    } catch {
-      return false;
-    }
+    const cred = this.credential(config);
+    return !cred.missing && !!cred.apiKey;
   }
 
-  /** Hub proxy override for this request, unless the model pins its own `baseUrl`. */
-  private hubProxy(req: LlmRequest): { baseUrl: string; apiKey: string } | undefined {
-    if (!this.opts.getHubProxyOverride || req.config.baseUrl || !HUB_PROXIED.has(req.config.provider)) return undefined;
-    return this.opts.getHubProxyOverride(req.config.provider as HubProxiedLlmProvider);
+  /** Whether `config` is answered now, may be later (the Hub has it, but not at the moment, or did not say yet), or never. */
+  async reach(config: LlmRequest["config"]): Promise<"now" | "later" | "never"> {
+    const viaHub = this.mayUseHub(config);
+    if (viaHub) await this.opts.hub?.refreshLlm(10_000);
+    if (this.canServe(config)) return "now";
+    const route = viaHub ? this.opts.hub?.llmRoute(config.provider as HubProxiedLlmProvider) : undefined;
+    return route && !route.ready && !route.absent ? "later" : "never";
+  }
+
+  /** The Hub comes into question: its kind of API, no address of its own, and no own key that goes first. */
+  private mayUseHub(config: LlmRequest["config"]): boolean {
+    const mode = this.opts.hub?.agentMode() ?? "never";
+    if (mode === "never" || config.baseUrl || !HUB_PROXIED.has(config.provider)) return false;
+    const { apiKey } = this.ownKey(config);
+    return mode === "hub_first" || !apiKey || (this.refused.get(apiKey) ?? 0) > Date.now();
+  }
+
+  private ownKey(config: LlmRequest["config"]): Credential {
+    if (config.apiKeyEnvOrRef) {
+      try {
+        const apiKey = this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
+        return { apiKey: config.baseUrl ? apiKey : this.vendorKey(apiKey) };
+      } catch (e) {
+        return { missing: (e as Error).message };
+      }
+    }
+    // A key found by the vendor's name only ever goes to that vendor, not to an address in the config.
+    const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as keyof typeof CLOUD_CREDENTIAL_REFS] ?? []);
+    return { apiKey: refs.map((ref) => this.vendorKey(this.opts.secrets.resolveRef(ref))).find((key) => key) };
+  }
+
+  /** `helm hub setup` puts the person's Hub key in OPENAI_API_KEY and GEMINI_API_KEY. It opens their account, and is not for a vendor. */
+  private vendorKey(key: string | undefined): string | undefined {
+    return key && (this.opts.hub ? this.opts.hub.isHubKey(key) : isHubKey(key)) ? undefined : key;
+  }
+
+  private credential(config: LlmRequest["config"]): Credential {
+    const own = this.ownKey(config);
+    const route = this.mayUseHub(config) ? this.opts.hub?.llmRoute(config.provider as HubProxiedLlmProvider) : undefined;
+    if (route?.ready) return { apiKey: route.apiKey, baseUrl: route.baseUrl, viaHub: true };
+    return route && !own.apiKey ? { missing: route.message } : own;
   }
 }
 

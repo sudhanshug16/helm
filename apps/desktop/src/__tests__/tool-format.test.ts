@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatToolCall } from "../lib/tool-format";
+import { formatToolCall } from "@helm/protocol";
 
 describe("formatToolCall", () => {
   test("unwraps acp.execute + MCP Tool envelopes from full objects and truncated inputLine", () => {

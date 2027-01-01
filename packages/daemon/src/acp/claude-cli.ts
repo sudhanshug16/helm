@@ -8,13 +8,18 @@
  * `claude --help` (Claude Code 2.1.x):
  *
  *   claude -p --output-format stream-json --verbose --include-partial-messages
+ *          --input-format stream-json --replay-user-messages
  *          --mcp-config <file> --allowedTools mcp__helm
  *          --permission-mode bypassPermissions
  *          [--model <m>] [--effort low|medium|high|xhigh|max]
  *          [--session-id <uuid> --append-system-prompt <system>] | [--resume <session>]
  *
- * The prompt goes over stdin (default `--input-format text`), so long and
- * multiline prompts never hit argv limits. Helm's `/mcp` endpoint is passed
+ * The prompt goes over stdin, so long and multiline prompts never hit argv
+ * limits. stdin stays open while the turn or a background command runs:
+ * Claude Code takes further messages up between two steps, without an
+ * interrupt, and repeats each one on stdout when it does. A background command
+ * can go on for ever, so a run queued behind the turn takes the process over
+ * once only such commands go on. Helm's `/mcp` endpoint is passed
  * as an HTTP MCP server with bearer + `X-Helm-Thread` header
  * in a 0600 temp file removed after the turn.
  */
@@ -22,7 +27,10 @@ import {
   ACP_DEFAULT_MODEL,
   DIRECT_PROVIDER_MODELS,
   isNewerVersion,
+  isToolCallGoing,
   newId,
+  toolCallText,
+  workEnded,
   ReasoningEffort,
   type AcpModelOption,
   type AcpModelsResult,
@@ -37,16 +45,17 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
 import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
+import { isForeignHistoryError, isLoginError, type HarnessLaunch } from "./access";
 import { findExecutable, type Env } from "./presets";
-import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import { endedNotice, markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
+import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
 
@@ -64,6 +73,10 @@ export const CLAUDE_CLI_MODEL_ALIASES: readonly AcpModelOption[] = [
 export const CLAUDE_ATTACHMENT_NOTE = "[system] Use your Read tool on these local paths to inspect attached images/files.";
 
 const STDERR_TAIL = 4000;
+/** How long after the last background command ended Claude Code may take to start the turn that deals with it. */
+const AFTER_BACKGROUND_MS = 1_000;
+/** How long a message may wait for a tool that started after it was sent before the chat says so. */
+const WAITS_MS = 1_000;
 /** Last Claude Code whose resumed `-p` runs report only their own cost; newer ones report the whole session's. */
 const LAST_PER_CALL_COST_VERSION = "2.1.276";
 
@@ -84,6 +97,13 @@ export type ClaudeStreamEvent =
   | { kind: "assistant_text"; text: string; messageId?: string }
   | { kind: "tool_use"; id: string; name: string; input?: unknown }
   | { kind: "tool_result"; toolUseId: string; isError: boolean; output: unknown }
+  /** A message from stdin is in the conversation now. */
+  | { kind: "taken"; uuid: string }
+  /** The command (or subagent) of a tool call started. Its result can come before it ends: then it is in the background. */
+  | { kind: "task_started"; toolUseId: string }
+  | { kind: "task_ended"; toolUseId: string; ok: boolean; summary?: string }
+  /** How many commands and subagents run in the background. */
+  | { kind: "background"; running: number }
   | {
       kind: "result";
       subtype: string;
@@ -119,6 +139,11 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent[] {
   if (m.parent_tool_use_id) return [];
   switch (m.type) {
     case "system": {
+      if (m.subtype === "task_started" && str(m.tool_use_id)) return [{ kind: "task_started", toolUseId: m.tool_use_id }];
+      if (m.subtype === "task_notification" && str(m.tool_use_id)) {
+        return [{ kind: "task_ended", toolUseId: m.tool_use_id, ok: m.status === "completed", ...(str(m.summary) ? { summary: m.summary } : {}) }];
+      }
+      if (m.subtype === "background_tasks_changed") return [{ kind: "background", running: Array.isArray(m.tasks) ? m.tasks.length : 0 }];
       if (m.subtype !== "init" || !str(m.session_id)) return [];
       return [{ kind: "init", sessionId: m.session_id, ...(str(m.model) ? { model: m.model } : {}), ...(str(m.claude_code_version) ? { version: m.claude_code_version } : {}) }];
     }
@@ -142,6 +167,8 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent[] {
       return [];
     }
     case "assistant": {
+      // Claude Code's own words about an error, not the model's: the result carries them too.
+      if (m.message?.model === "<synthetic>") return [];
       const content = Array.isArray(m.message?.content) ? m.message.content : [];
       const out: ClaudeStreamEvent[] = [];
       const text = content
@@ -157,6 +184,7 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent[] {
       return out;
     }
     case "user": {
+      if (m.isReplay === true) return str(m.uuid) ? [{ kind: "taken", uuid: m.uuid }] : [];
       const content = Array.isArray(m.message?.content) ? m.message.content : [];
       return content
         .filter((b: any) => b?.type === "tool_result" && str(b.tool_use_id))
@@ -234,18 +262,6 @@ export function claudeToolKind(name: string): string {
   }
 }
 
-/** One-line run summary for a tool use (`⚙ Bash: git status`). */
-function toolTitle(name: string, input: unknown): string {
-  if (input && typeof input === "object") {
-    const r = input as Record<string, unknown>;
-    for (const k of ["command", "file_path", "path", "pattern", "url", "query", "description"]) {
-      const v = r[k];
-      if (typeof v === "string" && v) return `${name}: ${v}`.slice(0, 200);
-    }
-  }
-  return name;
-}
-
 function mapStopReason(subtype: string, stopReason?: string): AcpStopReason {
   if (subtype === "error_max_turns") return "max_turn_requests";
   if (stopReason === "max_tokens") return "max_tokens";
@@ -276,7 +292,7 @@ export interface ClaudeCliArgsInput {
 }
 
 export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
-  const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"];
+  const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--replay-user-messages"];
   // Variadic options (`--mcp-config`, `--allowedTools`) are always followed by another flag.
   args.push("--mcp-config", a.mcpConfigPath, "--allowedTools", "mcp__helm");
   args.push(...claudePermissionArgs());
@@ -312,6 +328,38 @@ function turnCostUsd(session: Session | undefined, total: number | undefined, ve
   return total - baseline;
 }
 
+type Result = Extract<ClaudeStreamEvent, { kind: "result" }>;
+
+/** `passedOn`: the process goes on, for the next run. */
+type Attempt = { result?: Result; exit: string; stderr: string; resumeMissing: boolean; version?: string; passedOn?: boolean };
+
+/** A `claude` process, and the turn it works on. */
+interface Live {
+  child: ChildProcess;
+  turn: Turn;
+  result?: Result;
+  version?: string;
+  /** Ends the attempt of `turn`. */
+  settle: (attempt: Attempt) => void;
+  /** It was told to end. */
+  ended?: boolean;
+}
+
+/** A message on the process's stdin. Without `message`: the prompt of a run that took the process over. */
+interface Sent {
+  message?: SteerMessage;
+  settle: (taken: boolean) => void;
+}
+type Given = Sent & { message: SteerMessage };
+
+/** What a failed attempt says went wrong; `undefined` when it finished. */
+function attemptError(a: Attempt): string | undefined {
+  const res = a.result;
+  if (!res) return `Claude Code exited (${a.exit}) without a result${a.stderr ? `: ${a.stderr.trim().slice(-1000)}` : ""}`;
+  if (!res.isError && (res.subtype === "success" || res.subtype === "error_max_turns")) return undefined;
+  return `Claude Code failed: ${res.errors.join("; ") || res.text || res.subtype}`.slice(0, 1000);
+}
+
 interface Turn {
   runId: string;
   thread: AcpTurnInput["thread"];
@@ -320,13 +368,45 @@ interface Turn {
   text: string;
   assistantText: string;
   streamed: boolean;
+  /** It is in the middle of a text. */
+  writing: boolean;
+  /** What to keep of the text, from the result the turn ends with. Those before it are stored as they come. */
+  answer?: string;
+  /** Stores an answer while the turn goes on. */
+  store: AcpTurnInput["store"];
+  /** It took a message up since the last result. */
+  partTaken: boolean;
+  /** A tool ran since the last result. */
+  partHadTools: boolean;
+  usage?: Required<ClaudeUsage>;
+  /** Ends the turn's input; Claude Code exits once it is done. */
+  endInput?: () => void;
+  /** Messages for this turn that Claude Code has not taken up yet, by the uuid they were sent with. */
+  sent: Map<string, Sent>;
+  /** Every message that came in for this turn: a process that starts it over needs them again. */
+  given: Given[];
+  /** Thread messages it took up. */
+  steered: Set<string>;
+  /** Tool calls whose command still runs; true once the call itself has returned. */
+  tasks: Map<string, boolean>;
+  background: number;
+  /** The last of them ended while it worked. After its result, Claude Code does another step for that. */
+  stepToCome: boolean;
+  /** It gave a result and has not started anything since. */
+  idle: boolean;
   toolCalls: Map<string, ToolCall>;
   cancelled: boolean;
   abort: AbortController;
-  child?: ChildProcess;
+  live?: Live;
   lastSummaryAt: number;
   thinking: boolean;
 }
+
+/** All the text a turn wrote since its reply was last cut. */
+const writtenText = (turn: Turn): string => (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
+
+/** Claude Code takes a message up only once the tools it waits for are done. Background commands do not hold it. */
+const waitsForTools = (turn: Turn): boolean => [...turn.toolCalls.values()].some((call) => isToolCallGoing(call) && !call.background);
 
 export type ClaudeCliRunnerOptions = AcpRunnerOptions & {
   /** `claude` binary (absolute path or name on PATH). Default: `claude` resolved via PATH + known locations. */
@@ -342,6 +422,8 @@ export type ClaudeCliRunnerOptions = AcpRunnerOptions & {
 export class ClaudeCliRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
+  /** By thread: processes whose run is over, for the next run to go on in. */
+  private readonly passedOn = new Map<string, Live>();
 
   constructor(private readonly opts: ClaudeCliRunnerOptions) {}
 
@@ -351,7 +433,23 @@ export class ClaudeCliRunner {
       turn.abort.abort();
     }
     killTrees(this.processes().map((p) => p.pid));
+    this.passedOn.clear();
     this.sessions.clear();
+  }
+
+  /** SIGINT, so that it ends its commands too, then SIGKILL after the grace period. */
+  private end(live: Live): void {
+    const { child } = live;
+    live.ended = true;
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGINT");
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        this.opts.logger.warn("claude ignored SIGINT; killing it", { runId: live.turn.runId, pid: child.pid });
+        child.kill("SIGKILL");
+      }
+    }, this.opts.cancelGraceMs ?? 5_000);
+    (timer as { unref?: () => void }).unref?.();
   }
 
   hasSession(threadId: string): boolean {
@@ -365,6 +463,8 @@ export class ClaudeCliRunner {
 
   dropSession(threadId: string): void {
     this.sessions.delete(threadId);
+    const live = this.passedOn.get(threadId);
+    if (live) this.end(live);
   }
 
   toolContextFor(threadId: string): Partial<ToolContext> | undefined {
@@ -378,43 +478,104 @@ export class ClaudeCliRunner {
     };
   }
 
+  /** Every process, with the run it works for. One that goes on for the next turn works for that. */
   processes(): { pid: number; runIds: string[] }[] {
-    return [...this.turnsByRun.values()].flatMap((t) => (t.child?.pid ? [{ pid: t.child.pid, runIds: [t.runId] }] : []));
+    const of = ({ child }: Live, runId?: string) => (child.pid && child.exitCode === null && child.signalCode === null ? [{ pid: child.pid, runIds: runId ? [runId] : [] }] : []);
+    return [...[...this.turnsByRun.values()].flatMap((t) => (t.live ? of(t.live, t.runId) : [])), ...[...this.passedOn].flatMap(([threadId, live]) => of(live, this.next(threadId)?.id))];
   }
 
-  /** Kill the turn's process and everything it started. */
+  /** Kill the process of a run and everything it started, also one that it was to take over. */
   abandon(runId: string): void {
     const turn = this.turnsByRun.get(runId);
-    if (!turn) return;
-    turn.cancelled = true;
-    turn.abort.abort();
-    if (turn.child?.pid) killTrees([turn.child.pid]);
+    const threadId = this.opts.core.runs.get(runId)?.threadId;
+    const passed = threadId && [runId, undefined].includes(this.next(threadId)?.id) ? this.passedOn.get(threadId) : undefined;
+    const live = turn?.live ?? passed;
+    if (turn) {
+      turn.cancelled = true;
+      turn.abort.abort();
+    }
+    if (live) live.ended = true;
+    if (live?.child.pid) killTrees([live.child.pid]);
   }
 
-  /** SIGINT the turn's `claude` process, SIGKILL after the grace period; the turn resolves `cancelled`. */
+  /** Hand a message to the running turn. Claude Code takes it up after the tools it is waiting for; commands go on. */
+  steer(runId: string, message: SteerMessage): Promise<boolean> | undefined {
+    const turn = this.turnsByRun.get(runId);
+    if (!turn || turn.cancelled || !turn.endInput || !turn.live?.child.stdin?.writable) return undefined;
+    return new Promise((settle) => {
+      const sent = { message, settle };
+      turn.given.push(sent);
+      this.give(turn, sent);
+      // Else it is cut when it takes the message up: below its text, or below the tools that are done by then.
+      if (waitsForTools(turn)) message.waits();
+      else if (!turn.writing) this.cutReply(turn, message);
+      this.opts.logger.info("message sent into the claude turn", { area: "steer", runId, messageId: message.id });
+    });
+  }
+
+  private give(turn: Turn, sent: Given): void {
+    const uuid = randomUUID();
+    const { text, attachments } = sent.message;
+    const files = attachments?.some((a) => this.opts.resolveAttachment?.(a));
+    turn.sent.set(uuid, sent);
+    turn.idle = false;
+    turn.live?.child.stdin?.write(userLine(files ? `${text}\n\n${CLAUDE_ATTACHMENT_NOTE}` : text, uuid));
+  }
+
+  /** Stop the turn and its `claude` process; the turn resolves `cancelled`. */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
-    if (!turn || turn.cancelled) return false;
+    if (!turn) {
+      // The run that was to take a process over will not. Nobody could see or stop its commands then.
+      const threadId = this.passedOn.size ? this.opts.core.runs.get(runId)?.threadId : undefined;
+      const live = threadId && this.passedOn.get(threadId);
+      if (live && !this.hasNext(threadId)) this.end(live);
+      return false;
+    }
+    if (turn.cancelled) return false;
     turn.cancelled = true;
     turn.abort.abort();
-    const child = turn.child;
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGINT");
-      const timer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          this.opts.logger.warn("claude ignored SIGINT; killing it", { runId, pid: child.pid });
-          child.kill("SIGKILL");
-        }
-      }, this.opts.cancelGraceMs ?? 5_000);
-      (timer as { unref?: () => void }).unref?.();
-    }
+    if (turn.live) this.end(turn.live);
     return true;
   }
 
-  private env(): Env {
-    const env = { ...(this.opts.env ?? process.env) };
-    // Never leak Helm's own credentials into third-party agent processes.
-    for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
+  /**
+   * Once a thread's turn has answered and only background commands go on, the run queued behind it takes the process over,
+   * with those commands. They can go on for ever, and ending them is for the owner.
+   */
+  passOn(threadId: string): void {
+    const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
+    const live = turn?.live;
+    if (!live || turn.cancelled || !turn.background || !this.hasNext(threadId)) return;
+    if (!this.sameAgent(turn)) {
+      // The run is for another agent or model, so it waits for the commands, and the chat says so.
+      for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
+      return;
+    }
+    if (!turn.idle || !turn.endInput || turn.sent.size) return;
+    turn.live = turn.endInput = undefined;
+    this.passedOn.set(threadId, live);
+    const { settle, result, version } = live;
+    live.settle = () => {};
+    settle({ ...(result ? { result } : {}), exit: "", stderr: "", resumeMissing: false, ...(version ? { version } : {}), passedOn: true });
+  }
+
+  private hasNext(threadId: string): boolean {
+    return !!this.next(threadId);
+  }
+
+  private next(threadId: string): AgentRun | undefined {
+    const { core } = this.opts;
+    return core.listActiveRuns().find((r) => r.threadId === threadId && r.podId === core.podId && r.status === "queued");
+  }
+
+  /** The next run is for the process `turn` has: the owner has not chosen another agent or model since. */
+  private sameAgent(turn: Turn): boolean {
+    return this.opts.sameAgent?.(turn.runId) ?? true;
+  }
+
+  private env(login: HarnessLaunch): Env {
+    const env = { ...login.env };
     // Chats often resume after the default 5-minute prompt cache has expired. Claude Code ranks this below its
     // other cache TTL controls, so those still win: https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself
     if (env.ENABLE_PROMPT_CACHING_1H === undefined) env.ENABLE_PROMPT_CACHING_1H = "1";
@@ -437,13 +598,24 @@ export class ClaudeCliRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
-    const env = this.env();
-    const command = this.resolveCommand(env);
+    let login = await this.opts.access.launch("claude-acp");
+    const command = this.resolveCommand(login.env);
     const config = { ...input.role.modelConfig, ...input.role.podOverrides?.[core.podId] };
     const cwd = config.acpCwd ?? process.cwd();
-    const key = JSON.stringify([command, cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
+    // The login is part of it: a session made with another one is not resumed, the thread is sent again instead.
+    const keyFor = (l: HarnessLaunch) => JSON.stringify([command, cwd, l.login, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key !== key) this.dropSession(input.thread.id);
+    const passed = this.passedOn.get(input.thread.id);
+    const goOnIn = passed?.ended ? undefined : passed;
+    // It ended between the two runs: say what ended with it, in the chat and to Claude.
+    const ended = passed?.ended ? finalizeCancelledToolCalls([...passed.turn.toolCalls.values()].filter(isToolCallGoing)) : [];
+    if (ended.length) input = { ...input, notice: [input.notice, endedNotice(workEnded(ended))].filter(Boolean).join("\n\n") };
+    const over = !stillRuns(core, input.run);
+    // Else it is for the run after this one.
+    if (!over || ended.length) this.passedOn.delete(input.thread.id);
+    if (over) return cancelled(ended);
+    // One that goes on keeps the prompt and the login it has: a new process would end its commands.
+    if (!goOnIn && existing && existing.key !== keyFor(login)) this.dropSession(input.thread.id);
 
     const turn: Turn = {
       runId: input.run.id,
@@ -453,13 +625,23 @@ export class ClaudeCliRunner {
       text: "",
       assistantText: "",
       streamed: false,
+      writing: false,
+      store: input.store,
+      partTaken: false,
+      partHadTools: false,
+      sent: new Map(),
+      given: [],
+      steered: new Set(),
+      tasks: new Map(),
+      background: 0,
+      stepToCome: false,
+      idle: false,
       toolCalls: new Map(),
       cancelled: false,
       abort: new AbortController(),
       lastSummaryAt: 0,
       thinking: false,
     };
-    if (!stillRuns(core, input.run)) return cancelled();
     this.turnsByRun.set(input.run.id, turn);
 
     const dir = mkdtempSync(join(tmpdir(), "helm-claude-"));
@@ -467,56 +649,74 @@ export class ClaudeCliRunner {
     try {
       writeFileSync(mcpConfigPath, JSON.stringify(this.mcpConfig(input)), { mode: 0o600 });
       chmodSync(mcpConfigPath, 0o600);
-      let attempt = await this.attempt(turn, input, { command, cwd, env, key, mcpConfigPath, config });
-      if (attempt.resumeMissing && !turn.cancelled) {
-        // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
-        this.opts.logger.info("claude session not found; starting a fresh one", { threadId: input.thread.id });
+      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), key: keyFor(login), mcpConfigPath, config });
+      const startOver = (reason: string) => {
+        this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
-        attempt = await this.attempt(turn, input, { command, cwd, env, key, mcpConfigPath, config });
+        turn.text = turn.assistantText = "";
+        turn.streamed = turn.writing = turn.partTaken = turn.partHadTools = turn.stepToCome = turn.idle = false;
+        turn.background = 0;
+        turn.answer = turn.usage = undefined;
+        turn.sent.clear();
+        turn.steered.clear();
+        return run();
+      };
+      const resumed = this.hasSession(input.thread.id);
+      let attempt = await (goOnIn ? this.goOn(goOnIn, turn, input) : run());
+      // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
+      if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
+      const refused = attemptError(attempt);
+      // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
+      if (refused && !turn.cancelled && !turn.toolCalls.size && turn.messageId === messageId) {
+        const next = isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
+        if (next) {
+          login = next;
+          if (!turn.cancelled) attempt = await startOver("own Claude login refused");
+        } else if (resumed && isForeignHistoryError(refused)) attempt = await startOver("claude session belongs to another login");
       }
-      const toolCalls = [...turn.toolCalls.values()];
+      // The next run has the calls that go on.
+      const toolCalls = attempt.passedOn ? ended : [...ended, ...turn.toolCalls.values()];
       if (turn.cancelled) {
         // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
-        const text = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
+        const text = turn.answer ?? writtenText(turn);
         const s = this.sessions.get(input.thread.id);
         if (s) {
           s.interrupted = true;
-          if (text || toolCalls.length) markSeen(s, input.history);
+          if (text || turn.toolCalls.size || turn.messageId !== messageId) markSeen(s, input.history, turn.steered);
         }
-        return { text, messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
+        return { text, messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
       }
+      const failure = attemptError(attempt);
       const res = attempt.result;
-      if (!res) {
-        throw new Error(`Claude Code exited (${attempt.exit}) without a result${attempt.stderr ? `: ${attempt.stderr.trim().slice(-1000)}` : ""}`);
-      }
+      if (!res) throw await this.opts.access.explain("claude-acp", login, new Error(failure));
       const session = this.sessions.get(input.thread.id);
       const costUsd = turnCostUsd(session, res.costUsd, attempt.version);
-      if (res.usage || costUsd) {
-        const u = res.usage ?? {};
+      const u = turn.usage;
+      if (u || costUsd) {
         core.updateRunTokens(input.run.id, {
           epoch: input.run.epoch,
-          inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
-          outputTokens: u.output_tokens ?? 0,
-          cachedTokens: u.cache_read_input_tokens ?? 0,
+          inputTokens: (u?.input_tokens ?? 0) + (u?.cache_creation_input_tokens ?? 0),
+          outputTokens: u?.output_tokens ?? 0,
+          cachedTokens: u?.cache_read_input_tokens ?? 0,
           costUsd,
         });
       }
-      if (res.isError || (res.subtype !== "success" && res.subtype !== "error_max_turns")) {
+      if (failure) {
         if (session) session.interrupted = true;
-        const detail = res.errors.join("; ") || res.text || res.subtype;
-        throw new Error(`Claude Code failed: ${detail}`.slice(0, 1000));
+        throw await this.opts.access.explain("claude-acp", login, new Error(failure));
       }
       if (session) {
-        markSeen(session, input.history);
+        markSeen(session, input.history, turn.steered);
         session.interrupted = false;
       }
-      // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"),
-      // already streamed live; keeping it would bury the answer.
-      const all = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
-      const text = (toolCalls.length && res.text.trim()) || all || res.text.trim();
-      return { text, messageId, toolCalls, stopReason: mapStopReason(res.subtype, res.stopReason) };
+      // Unless the next run has it, Claude Code is gone, and whatever it still had in the background with it.
+      return { text: turn.answer ?? "", messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: mapStopReason(res.subtype, res.stopReason) };
     } finally {
       turn.abort.abort();
+      // After the run's own end is stored: a message it never took up needs another run then.
+      setTimeout(() => {
+        for (const { settle } of turn.sent.values()) settle(false);
+      });
       this.turnsByRun.delete(input.run.id);
       rmSync(dir, { recursive: true, force: true });
     }
@@ -537,11 +737,47 @@ export class ClaudeCliRunner {
     };
   }
 
+  /** The prompt for this turn. Memory / context changes ride on it in the same Claude session (never a reset). */
+  private prompt(input: AcpTurnInput, session: Session | undefined, volatile: VolatileCursor): string {
+    const base = buildClaudePrompt(input, session ?? newCursor(), this.opts.core, this.opts.resolveAttachment);
+    const memory = volatileBlock(input, volatile, !session);
+    return memory ? `${memory}\n\n${base}` : base;
+  }
+
+  /** Run `turn` in the process the run before it passed on, with the commands that go on there. */
+  private goOn(live: Live, turn: Turn, input: AcpTurnInput): Promise<Attempt> {
+    const session = this.sessions.get(input.thread.id);
+    const { text, assistantText, streamed, writing, partHadTools, tasks, background, toolCalls } = live.turn;
+    Object.assign(turn, { text, assistantText, streamed, writing, partHadTools, tasks, background, toolCalls });
+    live.turn = turn;
+    live.result = undefined;
+    if (session) {
+      session.pid = live.child.pid ?? session.pid;
+      session.runs.add(turn.runId);
+    }
+    this.takeInput(live);
+    this.opts.logger.info("claude turn goes on in the process of the one before", { area: "harness", harness: "claude", pid: live.child.pid });
+    for (const id of toolCalls.keys()) this.publishToolCall(turn, id);
+    const uuid = randomUUID();
+    turn.sent.set(uuid, { settle: () => {} });
+    live.child.stdin?.write(userLine(this.prompt(input, session, session ?? {}), uuid));
+    return new Promise((resolve) => (live.settle = resolve));
+  }
+
+  private takeInput(live: Live): void {
+    const { turn, child } = live;
+    turn.live = live;
+    turn.endInput = () => {
+      turn.endInput = undefined;
+      child.stdin?.end();
+    };
+  }
+
   private attempt(
     turn: Turn,
     input: AcpTurnInput,
     l: { command: string; cwd: string; env: Env; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
-  ): Promise<{ result?: Extract<ClaudeStreamEvent, { kind: "result" }>; exit: string; stderr: string; resumeMissing: boolean; version?: string }> {
+  ): Promise<Attempt> {
     const existing = this.sessions.get(input.thread.id);
     const fresh = !existing;
     const newSessionId = fresh ? randomUUID() : undefined;
@@ -551,31 +787,26 @@ export class ClaudeCliRunner {
       effort: l.config.effort,
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
     });
-    const base = buildClaudePrompt(input, existing ?? newCursor(), this.opts.core, this.opts.resolveAttachment);
-    // Memory / context changes ride on the next prompt of the same Claude session (never a reset).
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
-    const memory = volatileBlock(input, volatile, fresh);
-    const prompt = memory ? `${memory}\n\n${base}` : base;
+    const prompt = this.prompt(input, existing, volatile);
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"], ...OWN_GROUP });
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
-    turn.child = child;
+    const live: Live = { child, turn, settle: () => {} };
     let stderr = "";
-    let result: Extract<ClaudeStreamEvent, { kind: "result" }> | undefined;
     let sawInit = false;
-    let version: string | undefined;
     const recordSession = (sessionId: string) => {
       const s = this.sessions.get(input.thread.id);
       if (s && s.claudeSessionId === sessionId) {
         s.pid = child.pid ?? s.pid;
         s.lastMemoryRev = volatile.lastMemoryRev;
         s.lastVolatileHash = volatile.lastVolatileHash;
-        s.runs.add(turn.runId);
+        s.runs.add(live.turn.runId);
         return;
       }
       // A resumed session can come back under a new id: it still knows what `existing` did.
       const { seen, runs } = existing ?? newCursor();
-      runs.add(turn.runId);
+      runs.add(live.turn.runId);
       this.sessions.set(input.thread.id, {
         seen,
         runs,
@@ -589,10 +820,10 @@ export class ClaudeCliRunner {
     };
 
     return new Promise((resolve, reject) => {
-      let settled = false;
+      live.settle = resolve;
+      let failed = false;
       child.on("error", (e) => {
-        if (settled) return;
-        settled = true;
+        failed = true;
         this.opts.logger.warn("claude failed to start", { area: "harness", harness: "claude", command: l.command, error: errorMessage(e) });
         reject(new Error(`failed to start Claude Code (${l.command}): ${errorMessage(e)}`));
       });
@@ -602,28 +833,37 @@ export class ClaudeCliRunner {
       child.stdin?.on("error", () => {
         // child exited before reading stdin; reported via exit / result
       });
-      child.stdin?.end(prompt);
+      child.stdin?.write(userLine(prompt));
+      this.takeInput(live);
+      for (const sent of turn.given) this.give(turn, sent);
       const rl = createInterface({ input: child.stdout! });
       rl.on("line", (line) => {
         for (const ev of parseClaudeStreamLine(line)) {
           if (ev.kind === "init") {
             sawInit = true;
-            version = ev.version;
+            this.onStep(live.turn);
+            live.version = ev.version;
             recordSession(ev.sessionId);
           } else if (ev.kind === "result") {
-            result = ev;
+            live.result = ev;
             if (ev.sessionId && sawInit) recordSession(ev.sessionId);
+            this.onResult(live, ev);
+          } else if (ev.kind === "background") {
+            if (!ev.running && live.turn.background) live.turn.stepToCome = true;
+            live.turn.background = ev.running;
+            if (!ev.running) this.endSoon(live);
           } else {
-            this.onEvent(turn, ev);
+            this.onEvent(live.turn, ev);
           }
         }
       });
       const closed = new Promise<void>((r) => rl.once("close", () => r()));
       child.once("close", async (code, signal) => {
         await closed;
-        if (turn.child === child) turn.child = undefined;
-        if (settled) return;
-        settled = true;
+        live.ended = true;
+        if (live.turn.live === live) live.turn.live = live.turn.endInput = undefined;
+        if (failed) return;
+        const { result, version } = live;
         this.opts.logger[code === 0 || signal ? "info" : "warn"]("claude turn exited", {
           area: "harness", harness: "claude", code, signal, durationMs: Date.now() - spawnedAt, gotResult: !!result,
           ...(code !== 0 && !signal ? { stderr: stderr.slice(-500) } : {}),
@@ -631,14 +871,96 @@ export class ClaudeCliRunner {
         const resumeMissing = !fresh && !sawInit &&
           (result?.startupFailureReason === "resume_target_not_found" || /No conversation found/i.test(stderr) ||
             !!result?.errors.some((e) => /No conversation found/i.test(e)));
-        resolve({ ...(result ? { result } : {}), exit: signal ? `signal ${signal}` : `code ${code}`, stderr, resumeMissing, ...(version ? { version } : {}) });
+        live.settle({ ...(result ? { result } : {}), exit: signal ? `signal ${signal}` : `code ${code}`, stderr, resumeMissing, ...(version ? { version } : {}) });
       });
     });
+  }
+
+  /** `message` comes into the turn here: what it wrote so far stands before it, and the rest of the reply below. */
+  private cutReply(turn: Turn, message: SteerMessage): void {
+    this.storePart(turn, writtenText(turn), message.storeBefore);
+  }
+
+  private storePart(turn: Turn, text: string, store: AcpTurnInput["store"]): void {
+    turn.text = turn.assistantText = "";
+    turn.writing = turn.partTaken = turn.partHadTools = false;
+    cutReply(turn, text, store, (id) => this.publishToolCall(turn, id));
+  }
+
+  /** End the input unless Claude Code goes on by then. */
+  private endSoon(live: Live): void {
+    setTimeout(() => {
+      const { idle, sent, background, endInput } = live.turn;
+      if (idle && !sent.size && !background) endInput?.();
+    }, AFTER_BACKGROUND_MS);
+  }
+
+  /** Claude Code starts on a message, or on a command that ended. */
+  private onStep(turn: Turn): void {
+    turn.idle = false;
+    if (!turn.sent.size) turn.stepToCome = false;
+    // So what it said before was not its last answer.
+    if (turn.answer === undefined || turn.cancelled) return;
+    this.storePart(turn, turn.answer, turn.store);
+    turn.answer = undefined;
+  }
+
+  /** It answered. The turn ends with that, unless a message or a background command is still there, or one just ended. */
+  private onResult(live: Live, res: Result): void {
+    const { turn } = live;
+    turn.idle = true;
+    turn.writing = false;
+    if (turn.cancelled) return;
+    if (res.usage) {
+      const sum = (key: keyof ClaudeUsage) => (turn.usage?.[key] ?? 0) + (res.usage?.[key] ?? 0);
+      turn.usage = { input_tokens: sum("input_tokens"), output_tokens: sum("output_tokens"), cache_creation_input_tokens: sum("cache_creation_input_tokens"), cache_read_input_tokens: sum("cache_read_input_tokens") };
+    }
+    // The turn fails with it.
+    if (res.isError && !turn.background) return turn.endInput?.();
+    // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"), already streamed
+    // live; keeping it would bury the answer. But what it wrote since it took a message up can answer that message.
+    const answer = res.isError ? [writtenText(turn), res.text.trim() || res.errors.join("; ")].filter(Boolean).join("\n\n")
+      : (!turn.partTaken && turn.partHadTools && res.text.trim()) || writtenText(turn) || res.text.trim();
+    const [next] = turn.sent.values();
+    // Without `live` it is the process of a run that is over, and waits for the next one.
+    if (!next && !turn.background && !turn.stepToCome && turn.live) {
+      turn.answer = answer;
+      turn.text = turn.assistantText = "";
+      return turn.endInput?.();
+    }
+    this.storePart(turn, answer, next?.message?.storeBefore ?? turn.store);
+    if (!turn.background) this.endSoon(live);
+    this.passOn(turn.thread.id);
   }
 
   private onEvent(turn: Turn, ev: ClaudeStreamEvent): void {
     if (turn.cancelled) return;
     switch (ev.kind) {
+      case "taken": {
+        const sent = turn.sent.get(ev.uuid);
+        if (!sent) return;
+        turn.sent.delete(ev.uuid);
+        if (sent.message) {
+          turn.steered.add(sent.message.id);
+          this.cutReply(turn, sent.message);
+        }
+        turn.partTaken = true;
+        sent.settle(true);
+        return;
+      }
+      case "task_started":
+        turn.tasks.set(ev.toolUseId, false);
+        return;
+      case "task_ended": {
+        const returned = turn.tasks.get(ev.toolUseId);
+        const call = turn.toolCalls.get(ev.toolUseId);
+        turn.tasks.delete(ev.toolUseId);
+        if (!returned || !call) return;
+        const { background: _, ...done } = call;
+        turn.toolCalls.set(ev.toolUseId, { ...done, status: ev.ok ? "succeeded" : "failed", finishedAt: new Date().toISOString(), ...(!ev.ok && { error: ev.summary ?? "The background command failed." }) });
+        this.publishToolCall(turn, ev.toolUseId);
+        return;
+      }
       case "text_start": {
         turn.thinking = false;
         // Separate text blocks split by tool calls, like a chat transcript.
@@ -647,10 +969,11 @@ export class ClaudeCliRunner {
       }
       case "text_delta":
         turn.thinking = false;
-        turn.streamed = true;
+        turn.streamed = turn.writing = true;
         this.emitText(turn, ev.text);
         return;
       case "assistant_text":
+        turn.writing = false;
         turn.assistantText += (turn.assistantText && !turn.assistantText.endsWith("\n") ? "\n\n" : "") + ev.text;
         // Without --include-partial-messages support, surface the whole block at once.
         if (!turn.streamed) {
@@ -666,9 +989,14 @@ export class ClaudeCliRunner {
         return;
       case "tool_use": {
         turn.thinking = false;
+        turn.partHadTools = true;
+        turn.writing = false;
         const prev = turn.toolCalls.get(ev.id);
         const prevInput = (prev?.input as { input?: unknown } | undefined)?.input;
         const input = ev.input !== undefined ? ev.input : prevInput;
+        if (!prev && turn.sent.size) setTimeout(() => {
+          if (this.turnsByRun.get(turn.runId) === turn && !turn.cancelled && waitsForTools(turn)) for (const { message } of turn.sent.values()) message?.waits();
+        }, WAITS_MS);
         turn.toolCalls.set(ev.id, {
           ...prev,
           id: ev.id,
@@ -680,21 +1008,24 @@ export class ClaudeCliRunner {
         this.publishToolCall(turn, ev.id);
         // content_block_start arrives first (no input yet); the full assistant message repeats it with input.
         if (!prev || (ev.input !== undefined && prevInput === undefined)) {
-          this.telemetry(turn, `⚙ ${toolTitle(ev.name, ev.input)}`, true);
+          this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(ev.id)!, status: "running" }), true);
         }
         return;
       }
       case "tool_result": {
         const prev = turn.toolCalls.get(ev.toolUseId);
         const now = new Date().toISOString();
+        // The call returned, but its command goes on in the background.
+        const goesOn = !ev.isError && turn.tasks.has(ev.toolUseId);
+        if (goesOn) turn.tasks.set(ev.toolUseId, true);
         turn.toolCalls.set(ev.toolUseId, {
           ...prev,
           id: ev.toolUseId,
           tool: prev?.tool ?? "acp.other",
           input: prev?.input ?? { title: "tool" },
-          status: ev.isError ? "failed" : "succeeded",
+          status: goesOn ? "running" : ev.isError ? "failed" : "succeeded",
           startedAt: prev?.startedAt ?? now,
-          finishedAt: now,
+          ...(goesOn ? { background: true } : { finishedAt: now }),
           ...(ev.isError ? { error: typeof ev.output === "string" ? ev.output.slice(0, 1000) : "tool failed" } : { output: ev.output }),
         });
         this.publishToolCall(turn, ev.toolUseId);
@@ -707,7 +1038,10 @@ export class ClaudeCliRunner {
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
   private publishToolCall(turn: Turn, id: string): void {
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
+    let call = turn.toolCalls.get(id);
+    // For another agent the next message waits for it.
+    if (call?.background && !this.sameAgent(turn)) call = { ...call, background: false };
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, call);
   }
 
   private emitText(turn: Turn, text: string): void {
@@ -733,7 +1067,11 @@ export function helmSystemPrompt(system: string): string {
   ].join("\n");
 }
 
-/** stdin prompt: the whole thread on a fresh session, else only what the Claude session has not taken in (see `promptTurn`). */
+/** One message on the CLI's stdin. */
+const userLine = (text: string, uuid: string = randomUUID()): string =>
+  `${JSON.stringify({ type: "user", uuid, message: { role: "user", content: [{ type: "text", text }] }, parent_tool_use_id: null })}\n`;
+
+/** The prompt: the whole thread on a fresh session, else only what the Claude session has not taken in (see `promptTurn`). */
 export function buildClaudePrompt(
   input: Pick<AcpTurnInput, "history" | "role" | "thread" | "notice">,
   cursor: SessionCursor,

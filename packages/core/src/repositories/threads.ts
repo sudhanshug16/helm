@@ -184,6 +184,8 @@ export interface PostMessageInput {
   createdAt?: string;
   /** The pod whose work this is, when another one writes it down: the pod that went on with a run stores what the first one did. */
   podId?: PodId;
+  /** The message it takes its place right before, in the same thread. For a reply to what came before that one. */
+  before?: MessageId;
 }
 
 export interface PostTaskMessageInput extends PostMessageInput {
@@ -330,34 +332,22 @@ export class ThreadRepository {
   }
 
   /**
-   * The message a run was queued for: the last one its thread got, on the pod that queued it, before the run. The op
-   * log has that order. Times and ids do not: two events share a millisecond, and clients choose ids on their own clock.
-   */
-  wakeMessageId(run: { id: string; threadId: string }): string | undefined {
-    const table = this.require(run.threadId).kind === "task_thread" ? "task_messages" : "thread_messages";
-    return this.ctx.db.get<{ id: string }>(
-      `SELECT m.id FROM ${table} m
-       JOIN op_log r ON r.entity_id = ? AND r.kind = 'upsert'
-       JOIN op_log o ON o.entity_id = m.id AND o.kind = 'append' AND o.pod_id = r.pod_id AND o.pod_seq < r.pod_seq
-       WHERE m.thread_id = ? ORDER BY o.pod_seq DESC LIMIT 1`,
-      run.id, run.threadId,
-    )?.id;
-  }
-
-  /**
-   * Up to `limit` messages that follow `afterId` in `transcript()` order, without attachments or tool calls.
+   * Up to `limit` messages this pod got after `afterId`, in that order, without attachments or tool calls. Not in
+   * `transcript()` order: a late reply, or a message from another pod, can take its place before ones already read.
    * No `afterId` starts at the beginning; one that is not in this thread falls back to every message with a greater id.
    */
   transcriptAfter(threadId: string, afterId: string | undefined, limit: number): TranscriptText[] {
     const table = this.require(threadId).kind === "task_thread" ? "task_messages" : "thread_messages";
     const at = afterId === undefined
       ? undefined
-      : this.ctx.db.get<{ created_at: string }>(`SELECT created_at FROM ${table} WHERE id = ? AND thread_id = ?`, afterId, threadId)?.created_at;
-    const after = afterId === undefined ? "" : at === undefined ? "AND id > ?" : "AND (created_at, id) > (?, ?)";
-    const params = afterId === undefined ? [] : at === undefined ? [afterId] : [at, afterId];
+      : this.ctx.db.get<{ seq: number }>(
+          `SELECT o.seq FROM ${table} m JOIN op_log o ON o.entity_id = m.id WHERE m.id = ? AND m.thread_id = ? ORDER BY o.seq LIMIT 1`, afterId, threadId)?.seq;
+    const after = afterId === undefined ? "" : at === undefined ? "AND m.id > ?" : "AND o.seq > ?";
+    const params = afterId === undefined ? [] : [at ?? afterId];
     return this.ctx.db.all<TranscriptText>(
-      `SELECT id, author_type AS authorType, author_id AS authorId, author_name AS authorName, content, created_at AS createdAt
-       FROM ${table} WHERE thread_id = ? ${after} ORDER BY created_at, id LIMIT ?`,
+      `SELECT m.id, m.author_type AS authorType, m.author_id AS authorId, m.author_name AS authorName, m.content, m.created_at AS createdAt
+       FROM ${table} m JOIN op_log o ON o.entity_id = m.id AND o.kind = 'append'
+       WHERE m.thread_id = ? ${after} ORDER BY o.seq LIMIT ?`,
       threadId,
       ...params,
       limit,
@@ -627,7 +617,7 @@ export class ThreadRepository {
         run_id: input.runId ?? null,
         pod_id: input.podId,
         copied_from_message_id: null,
-        created_at: at,
+        created_at: this.placeBefore("thread_messages", id, input.before) ?? at,
       });
       this.touch(thread, input.authorType, at);
       return this.getMessage(id) as ThreadMessage;
@@ -656,7 +646,7 @@ export class ThreadRepository {
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
         pod_id: input.podId,
-        created_at: at,
+        created_at: this.placeBefore("task_messages", id, input.before) ?? at,
       });
       this.touch(thread, input.authorType, at);
       if (countsAsUnread(input.authorType)) {
@@ -668,6 +658,19 @@ export class ThreadRepository {
       }
       return taskMessageFromRow(this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id) as TaskMessageRow);
     });
+  }
+
+  /**
+   * The time that puts message `id` right before message `next`: messages stand in the order of their times, then ids.
+   * None when another message came in the same millisecond as `next`, or there is no such message.
+   */
+  private placeBefore(table: "thread_messages" | "task_messages", id: MessageId, next: MessageId | undefined): string | undefined {
+    const after = next && this.getMessage(next);
+    if (!after) return undefined;
+    const at = new Date(Date.parse(after.createdAt) - 1).toISOString();
+    const between = this.ctx.db.get(`SELECT 1 FROM ${table} WHERE thread_id = ? AND (created_at, id) > (?, ?) AND (created_at, id) < (?, ?) LIMIT 1`,
+      after.threadId, at, id, after.createdAt, after.id);
+    return between ? undefined : at;
   }
 
   private nextMessageId(assigned?: MessageId): MessageId {

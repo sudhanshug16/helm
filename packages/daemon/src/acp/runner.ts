@@ -3,8 +3,10 @@ import {
   ACP_DEFAULT_MODEL,
   isTerminalRunStatus,
   newId,
+  toolCallText,
   type AgentRole,
   type AgentRun,
+  type Attachment,
   type MessageId,
   type Thread,
   type ToolCall,
@@ -12,7 +14,7 @@ import {
 } from "@helm/protocol";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCancel, type ReplyPart } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
@@ -29,12 +31,15 @@ import {
   type AcpMcpServer,
   type AcpNewSessionResult,
   type AcpPermissionOutcome,
+  type AcpPromptResult,
   type AcpRequestPermissionParams,
   type AcpSessionNotification,
   type AcpStopReason,
   type AcpToolCallFields,
+  type AcpUsage,
 } from "./client";
 import { BareAcpPool, InternalBackendUnavailableError, type BareAcpLaunchConfig, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
+import { isLoginError, sameLaunch, StartedWorkError, type HarnessAccess, type HarnessLaunch } from "./access";
 import { ClaudeCliRunner } from "./claude-cli";
 import { CodexAppServerRunner, type CodexInternalRequest } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
@@ -50,10 +55,14 @@ export interface AcpRunnerOptions {
   ownerToken: string;
   clientVersion: string;
   env?: Env;
+  /** Which login each harness runs with: the computer's own or Helm Hub. */
+  access: HarnessAccess;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
   /** Local file behind a message attachment, so agents can open it. */
   resolveAttachment?: AttachmentResolver;
+  /** Whether the agent and model chosen now are the ones this run started with. */
+  sameAgent?: (runId: string) => boolean;
 }
 
 export interface AcpTurnInput {
@@ -76,6 +85,8 @@ export interface AcpTurnInput {
   requester: ToolContext["requester"];
   /** What the run did before it moved here or was started again (`goOnNote`); the last thing the harness reads. */
   goOn?: string;
+  /** Gets what the turn answered while it goes on, for a command in the background. Not part of its result then. */
+  store: (part: ReplyPart) => void;
 }
 
 export interface AcpTurnResult {
@@ -85,9 +96,21 @@ export interface AcpTurnResult {
   stopReason: AcpStopReason;
 }
 
+/** A thread message for a turn that is running. */
+export interface SteerMessage {
+  id: string;
+  text: string;
+  attachments?: Attachment[];
+  /** Gets what the turn wrote before this message, once that is complete: the reply goes on below the message. */
+  storeBefore: (part: ReplyPart) => void;
+  /** Called when the agent takes it up only after work that goes on now. May be called again. */
+  waits: () => void;
+}
+
 interface Conn {
   key: string;
   launch: AcpLaunch;
+  login: HarnessLaunch;
   proc: AcpProcess;
   init: AcpInitializeResult;
   sessions: Set<string>;
@@ -118,6 +141,7 @@ interface Turn {
   runId: string;
   thread: Thread;
   requester: ToolContext["requester"];
+  /** A new one each time the reply is cut for a message that came in. */
   messageId: MessageId;
   text: string;
   toolCalls: Map<string, ToolCall>;
@@ -129,10 +153,13 @@ interface Turn {
   thinking: boolean;
   /** A tool call happened since the last text chunk: the next chunk starts a new paragraph. */
   hadToolSinceText: boolean;
+  /** Thread messages that went into this turn while it ran. */
+  steered: Set<string>;
+  /** Prompts sent while this turn ran, which the agent carries it on with. `undefined`: it refused the prompt. */
+  next: Promise<AcpPromptResult | undefined>[];
 }
 
 const MAX_PREVIEW = 4000;
-const connectionKey = (launch: AcpLaunch): string => JSON.stringify([launch.command, launch.args, launch.cwd]);
 
 /**
  * Runs Helm agent turns through local ACP harnesses. One agent process per
@@ -168,7 +195,7 @@ export class AcpRunner {
   constructor(private readonly opts: AcpRunnerOptions) {
     this.codex = new CodexAppServerRunner(opts);
     this.claude = new ClaudeCliRunner(opts);
-    this.bare = new BareAcpPool({ env: opts.env ?? process.env, clientVersion: opts.clientVersion, logger: opts.logger });
+    this.bare = new BareAcpPool({ access: opts.access, clientVersion: opts.clientVersion, logger: opts.logger });
   }
 
   /* --------------------------- internal one-shots --------------------------- */
@@ -209,6 +236,7 @@ export class AcpRunner {
         if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
         else this.dropSession(e.thread.id);
       }
+      if (e.type === "run.started" && e.run.status === "queued") this.claude.passOn(e.run.threadId);
     });
     this.sweepTimer = setInterval(() => this.sweep(), 60_000);
     (this.sweepTimer as { unref?: () => void }).unref?.();
@@ -321,7 +349,9 @@ export class AcpRunner {
   processFor(role: AgentRole): number | undefined {
     const native = this.nativeRunnerFor(role);
     if (native) return native === this.codex ? this.codex.processes()[0]?.pid : undefined;
-    return this.conns.get(connectionKey(resolveAcpLaunch({ ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] }, this.env())))?.proc.pid;
+    // With whatever login: which one the turn will get is known only when it starts.
+    const { command, args, cwd } = resolveAcpLaunch({ ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] }, this.opts.env ?? process.env);
+    return [...this.conns.values()].find(({ launch }) => launch.command === command && launch.cwd === cwd && args.every((arg, i) => launch.args[i] === arg))?.proc.pid;
   }
 
   /** Other runs in the harness process of `runId`. */
@@ -341,13 +371,42 @@ export class AcpRunner {
   }
 
   /**
-   * Native mid-turn steering: deliver a message into the run's live turn without stopping it. Only
-   * `codex app-server` supports this (`turn/steer`); resolves false when Codex rejected it. Returns
-   * `undefined` when the run has no live turn that can take input (Claude CLI, generic ACP, or a
-   * Codex turn not started yet): the caller interrupts and continues instead.
+   * Native mid-turn steering: deliver a message into the run's live turn without stopping it or its commands. Resolves
+   * false when the harness rejected it. Returns `undefined` when the run has no live turn that can take input (an ACP
+   * agent without steering, or a turn not started yet): the caller interrupts and continues instead.
    */
-  steerNative(runId: string, message: { id: string; text: string; imagePaths?: string[] }): Promise<boolean> | undefined {
-    return this.codex.steer(runId, message);
+  steerNative(runId: string, message: SteerMessage): Promise<boolean> | undefined {
+    return this.codex.steer(runId, message) ?? this.claude.steer(runId, message) ?? this.steerAcp(runId, message);
+  }
+
+  private steerAcp(runId: string, message: SteerMessage): Promise<boolean> | undefined {
+    const turn = this.turnsByRun.get(runId);
+    const session = turn && this.sessions.get(turn.thread.id);
+    if (!turn || turn.cancelled || !session?.conn.proc.alive) return undefined;
+    const { proc, init, launch } = session.conn;
+    const prompt: AcpContentBlock[] = [{ type: "text", text: message.text }, ...this.imageBlocks(session.conn, [message])];
+    let taken: Promise<boolean>;
+    if (init._meta?.steering?.supported) {
+      taken = acp.steer(proc, session.sessionId, prompt).then((res) => res?.outcome === "injected");
+    } else if (launch.preset === "antigravity-acp") {
+      // A second prompt joins the running turn: the first one ends at once, and commands go on under the second.
+      // Other agents must not get one. Gemini CLI, for example, cancels the turn for it.
+      const next = acp.prompt(proc, session.sessionId, prompt);
+      turn.next.push(next.catch(() => undefined));
+      taken = next.then(() => true);
+    } else return undefined;
+    turn.steered.add(message.id);
+    const text = turn.text.trim();
+    turn.text = "";
+    cutReply(turn, text, message.storeBefore, (id) => this.publishToolCall(turn, id));
+    return taken.catch((e) => {
+      this.opts.logger.info("acp agent rejected a message for its running turn", { area: "steer", runId, error: errorMessage(e) });
+      return false;
+    }).then((ok) => {
+      // A stopped turn is over for this message too: the next one brings it.
+      if (!ok) turn.steered.delete(message.id);
+      return ok || turn.cancelled;
+    });
   }
 
   /* --------------------------------- turns --------------------------------- */
@@ -399,7 +458,26 @@ export class AcpRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
-    const session = await this.ensureSession(input);
+    const preset = this.harnessPreset(input.role);
+    let login = await this.opts.access.launch(preset);
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      const next = preset && preset !== "custom" && !(e instanceof StartedWorkError) && isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined;
+      if (!next) throw await this.opts.access.explain(preset, login, e);
+      login = next;
+      this.dropAcpSession(input.thread.id);
+    }
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      throw await this.opts.access.explain(preset, login, e);
+    }
+  }
+
+  private async turnOn(input: AcpTurnInput, login: HarnessLaunch, messageId: MessageId): Promise<AcpTurnResult> {
+    const { core } = this.opts;
+    const session = await this.openSession(input, login);
     const conn = session.conn;
     const turn: Turn = {
       runId: input.run.id,
@@ -415,8 +493,10 @@ export class AcpRunner {
       lastSummaryAt: 0,
       thinking: false,
       hadToolSinceText: false,
+      steered: new Set(),
+      next: [],
     };
-    if (!stillRuns(core, input.run)) return cancelled();
+    if (!stillRuns(core, input.run)) return { text: "", messageId, toolCalls: [], stopReason: "cancelled" };
     conn.turns.set(session.sessionId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const prompt = this.buildPrompt(session, input);
@@ -427,31 +507,36 @@ export class AcpRunner {
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       session.interrupted = true;
-      if (turn.text.trim() || turn.toolCalls.size) markSeen(session, input.history);
-      return { text: turn.text.trim(), messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
+      if (turn.text.trim() || turn.toolCalls.size || turn.messageId !== messageId) markSeen(session, input.history, turn.steered);
+      return { text: turn.text.trim(), messageId: turn.messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
-      const res = await acp.prompt(conn.proc, session.sessionId, prompt);
+      let res = await acp.prompt(conn.proc, session.sessionId, prompt);
+      const results = [res];
+      for (let next = turn.next.shift(); next && !turn.cancelled; next = turn.next.shift()) {
+        const more = await next;
+        if (more) results.push(res = more);
+      }
       if (turn.cancelled || res?.stopReason === "cancelled") return partial();
-      markSeen(session, input.history);
-      const usage = res?.usage ?? undefined;
+      markSeen(session, input.history, turn.steered);
       const costUsd = Math.max(0, session.lastCostUsd - startCost);
-      if (usage || costUsd) {
+      if (costUsd || results.some((r) => r?.usage)) {
+        const sum = (key: keyof AcpUsage) => results.reduce((n, r) => n + (r?.usage?.[key] ?? 0), 0);
         core.updateRunTokens(input.run.id, {
           epoch: input.run.epoch,
-          inputTokens: (usage?.inputTokens ?? 0) + (usage?.cachedWriteTokens ?? 0),
-          outputTokens: (usage?.outputTokens ?? 0) + (usage?.thoughtTokens ?? 0),
-          cachedTokens: usage?.cachedReadTokens ?? 0,
+          inputTokens: sum("inputTokens") + sum("cachedWriteTokens"),
+          outputTokens: sum("outputTokens") + sum("thoughtTokens"),
+          cachedTokens: sum("cachedReadTokens"),
           costUsd,
         });
       }
       const stopReason: AcpStopReason = res?.stopReason ?? "end_turn";
-      return { text: turn.text.trim(), messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
+      return { text: turn.text.trim(), messageId: turn.messageId, toolCalls: [...turn.toolCalls.values()], stopReason };
     } catch (e) {
       if (turn.cancelled) return partial();
       session.interrupted = true;
       if (!conn.proc.alive) this.dropAcpSession(input.thread.id);
-      throw e;
+      throw turn.text || turn.toolCalls.size || turn.messageId !== messageId ? new StartedWorkError(errorMessage(e)) : e;
     } finally {
       turn.abort.abort();
       conn.turns.delete(session.sessionId);
@@ -484,29 +569,32 @@ export class AcpRunner {
       if (memory) blocks.push({ type: "text", text: memory });
       blocks.push({ type: "text", text: lines.join("\n\n") });
     }
-    // The text names each file's path as well, for agents that cannot take images.
-    if (session.conn.init.agentCapabilities?.promptCapabilities?.image !== false) {
-      for (const image of promptImages(messages, resolveAttachment)) blocks.push({ type: "image", ...image });
-    }
+    blocks.push(...this.imageBlocks(session.conn, messages));
     return blocks;
+  }
+
+  /** The text names each file's path as well, for agents that cannot take images. */
+  private imageBlocks(conn: Conn, messages: readonly { attachments?: Attachment[] }[]): AcpContentBlock[] {
+    if (conn.init.agentCapabilities?.promptCapabilities?.image === false) return [];
+    return promptImages(messages, this.opts.resolveAttachment).map((image) => ({ type: "image", ...image }));
   }
 
   /* ------------------------------- sessions -------------------------------- */
 
-  private env(): Env {
-    const env = { ...(this.opts.env ?? process.env) };
-    // Never leak Helm's own credentials into third-party agent processes.
-    for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
-    return env;
+  /** The preset whose login a role uses; an own command brings its own login. */
+  private harnessPreset(role: AgentRole): AgentRole["modelConfig"]["acpPreset"] {
+    const config = { ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] };
+    return config.acpCommand ? undefined : config.acpPreset;
   }
 
-  private async ensureSession(input: AcpTurnInput): Promise<Session> {
-    const env = this.env();
-    const launch = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, env);
+  private async openSession(input: AcpTurnInput, login: HarnessLaunch): Promise<Session> {
+    const resolved = resolveAcpLaunch({ ...input.role.modelConfig, ...input.role.podOverrides?.[this.opts.core.podId] }, login.env);
+    const launch = { ...resolved, args: [...resolved.args, ...login.args] };
     const key = JSON.stringify([
       launch.command,
       launch.args,
       launch.cwd,
+      login.login,
       input.role.id,
       input.role.systemInstructions,
       input.role.allowedTools,
@@ -514,13 +602,13 @@ export class AcpRunner {
       promptKey(input.system),
     ]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key === key && existing.conn.proc.alive) {
+    if (existing && existing.key === key && existing.conn.proc.alive && sameLaunch(existing.conn.login, login)) {
       if (existing.model === input.role.modelConfig.model && existing.effort === input.role.modelConfig.effort) return existing;
       if (await this.trySwitchSessionModel(existing, input.role)) return existing;
     }
     if (existing) this.dropAcpSession(input.thread.id);
 
-    const conn = await this.connection(launch, env);
+    const conn = await this.connection(launch, login);
     let res: AcpNewSessionResult;
     try {
       res = await acp.newSession(conn.proc, launch.cwd, this.mcpServersFor(conn, input.thread));
@@ -642,18 +730,18 @@ export class AcpRunner {
     ];
   }
 
-  private connection(launch: AcpLaunch, env: Env): Promise<Conn> {
-    const key = connectionKey(launch);
+  private connection(launch: AcpLaunch, login: HarnessLaunch): Promise<Conn> {
+    const key = JSON.stringify([launch.command, launch.args, launch.cwd, login.login, login.key]);
     const live = this.conns.get(key);
     if (live?.proc.alive) return Promise.resolve(live);
     const pending = this.connecting.get(key);
     if (pending) return pending;
-    const p = this.spawn(key, launch, env).finally(() => this.connecting.delete(key));
+    const p = this.spawn(key, launch, login).finally(() => this.connecting.delete(key));
     this.connecting.set(key, p);
     return p;
   }
 
-  private async spawn(key: string, launch: AcpLaunch, env: Env): Promise<Conn> {
+  private async spawn(key: string, launch: AcpLaunch, login: HarnessLaunch): Promise<Conn> {
     const { logger, clientVersion } = this.opts;
     let conn!: Conn;
     const spawnedAt = Date.now();
@@ -661,7 +749,7 @@ export class AcpRunner {
       command: launch.command,
       args: launch.args,
       cwd: launch.cwd,
-      env,
+      env: login.env,
       handlers: {
         request: (method, params) => this.onAgentRequest(conn, method, params),
         notification: (method, params) => {
@@ -674,7 +762,7 @@ export class AcpRunner {
         logger.info("acp agent exited", { area: "harness", harness: "acp", command: launch.command, code, durationMs: Date.now() - spawnedAt, stderr: stderr.slice(-500) });
       },
     });
-    conn = { key, launch, proc, init: { protocolVersion: 0 }, sessions: new Set(), turns: new Map(), lastUsed: Date.now() };
+    conn = { key, launch, login, proc, init: { protocolVersion: 0 }, sessions: new Set(), turns: new Map(), lastUsed: Date.now() };
     try {
       conn.init = await acp.initialize(proc, clientVersion);
     } catch (e) {
@@ -747,6 +835,8 @@ export class AcpRunner {
         const id = String(u.toolCallId ?? "");
         if (!id) return;
         const prevMeta = turn.toolMeta.get(id);
+        // It finished in a part of the reply that is stored.
+        if (prevMeta && !turn.toolCalls.has(id)) return;
         const meta: ToolMeta = {
           kind: u.kind ?? prevMeta?.kind ?? "other",
           title: u.title ?? prevMeta?.title ?? u.kind ?? "tool",
@@ -754,8 +844,12 @@ export class AcpRunner {
         };
         turn.toolMeta.set(id, meta);
         const prev = turn.toolCalls.get(id);
-        const status = u.status ? mapToolStatus(u.status) : (prev?.status ?? "pending");
-        const done = status === "succeeded" || status === "failed";
+        const reported = u.status ? mapToolStatus(u.status) : (prev?.status ?? "pending");
+        const status = turn.cancelled ? statusAfterCancel(reported, prev?.status) : reported;
+        const done = status === "succeeded" || status === "failed" || status === "stopped";
+        // What a call wrote so far comes as content; its result can come as both. Only the end of it is news while it runs.
+        const written = u.rawOutput === undefined && (!done || prev?.output === undefined) ? contentText(u.content) : undefined;
+        const output = written === undefined ? preview(u.rawOutput) : done ? preview(written) : written.slice(-LIVE_OUTPUT_CHARS);
         turn.toolCalls.set(id, {
           ...prev,
           id,
@@ -763,11 +857,11 @@ export class AcpRunner {
           input: { title: meta.title, ...(meta.rawInput !== undefined ? { input: preview(meta.rawInput) } : {}) },
           status: prev?.status === "blocked" && !u.status ? "blocked" : status,
           startedAt: prev?.startedAt ?? new Date().toISOString(),
-          ...(u.rawOutput !== undefined ? { output: preview(u.rawOutput) } : {}),
+          ...(output !== undefined ? { output } : {}),
           ...(done ? { finishedAt: new Date().toISOString() } : {}),
         });
         this.publishToolCall(turn, id);
-        if (u.sessionUpdate === "tool_call") this.telemetry(turn, `⚙ ${meta.title}`, true);
+        if (u.sessionUpdate === "tool_call") this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(id)!, status: "running" }), true);
         return;
       }
       case "plan": {
@@ -894,6 +988,18 @@ export function updateRunSummary(core: HelmCore, turn: { runId: string; lastSumm
   } catch {
     // run finished concurrently
   }
+}
+
+/** Characters of a running call's output that are kept. */
+const LIVE_OUTPUT_CHARS = 2_000;
+
+/** The text in a tool call's content blocks. Diffs and terminals are left out. */
+function contentText(content: AcpToolCallFields["content"]): string | undefined {
+  const text = (content ?? []).flatMap((item) => {
+    const block = (item as { content?: { type?: string; text?: unknown } } | null)?.content;
+    return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
+  }).join("\n");
+  return text || undefined;
 }
 
 function mapToolStatus(s: string): ToolCallStatus {

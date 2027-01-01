@@ -203,14 +203,19 @@ export class HubLink {
     }
   }
 
-  /** The network may be back with the computer: ask at once. */
-  woke(): void {
+  /** Something changed since the last failure: ask at once. */
+  retry(): void {
     this.retryAt = 0;
   }
 
   /** Rule 2. */
   get permits(): boolean {
     return this.free || this.now - this.okAt < this.scaled(OWNER_STOPS_MS);
+  }
+
+  /** It did not answer the last time it was asked. */
+  get silent(): boolean {
+    return !!this.hub && this.failures > 0;
   }
 
   /** The Hub answered a moment ago. */

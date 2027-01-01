@@ -65,6 +65,8 @@ How an ACP run works (`src/acp`):
 | `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
 | `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
 | `GITHUB_WEBHOOK_SECRET`, `HELM_GITHUB_REVIEWER_LOGIN` | GitHub off. Set the reviewer's GitHub login to let its authenticated comments update the automated review gate. |
+| `HELM_PUBLIC_BROWSER_URL`, `HELM_PUBLIC_BROWSER_TOKEN` | no Blood Browser: public pages open in Chromium. The CDP address (`ws://…`) of one and the token it wants; both or neither. |
+| `HELM_PLAYWRIGHT`, `HELM_PLAYWRIGHT_IDLE_MS` | helmd's own Chromium is on and stays open once used. `0` turns it off; a time closes it after that long without use. |
 | `HELM_WEB_DIR` | no pages. The Helm app sets it to the folder with Helm's built interface, which helmd serves at `/app/`. |
 | `HELM_MODEL_PRICING` | JSON overrides for the USD/MTok table |
 
@@ -76,7 +78,7 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 
 | Route | Auth | Contract |
 |---|---|---|
-| `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs, browser, peers, anchor |
+| `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs and other work, browser, peers, anchor |
 | `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below. Large lists and pages are gzipped for callers on other machines that accept it (`src/util/rpc-gzip.ts`). |
 | `GET /app/` | none; the page signs in like any other client | Helm's interface, when `HELM_WEB_DIR` is set |
 | `GET /ws/events` (Helm's pages and the Ardia plugin), `GET /ws` (phone) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
@@ -115,7 +117,7 @@ Daemon RPC methods:
   - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. In Helm: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
   - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.
-- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the person's own browser (Ardia, through Helm's plugin), `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in Ardia. `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
+- **Browser** (`src/browser`) has these modes: `user-chrome` uses the person's own browser (Ardia, through Helm's plugin), `managed-pod` an installed Chrome or Chromium that helmd starts, `public` Blood Browser for signed-out public pages, and `auto` picks. A page Blood Browser can't show opens in Chromium, by the rule in `public-page.ts`, and the agent is told; a tab that is open never changes browsers. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in Ardia. `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
 
 ## Client contract notes
 

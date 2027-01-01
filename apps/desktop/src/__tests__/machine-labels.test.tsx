@@ -16,7 +16,7 @@ const podNode = (id: PodId, name: string, baseUrl: string): PodNode => ({
   id,
   name,
   baseUrl,
-  capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, os: "macos", arch: "arm64", labels: [] },
+  capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "macos", arch: "arm64", labels: [] },
   status: "online",
   isAnchor: false,
   lastHeartbeatAt: nowIso(),

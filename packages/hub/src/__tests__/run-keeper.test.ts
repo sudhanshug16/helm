@@ -293,10 +293,10 @@ describe("what the Hub keeps for each user", () => {
     const { store, users: [alice, bob], time, beat } = keeper();
     const see = (user: string) => beat({ podId: server }, user).checkpoints.length;
     for (const user of [alice, bob]) beat({ checkpoints: [checkpoint()] }, user);
-    store.updateUser(alice, { disabled: true });
+    store.setUserDisabled(alice, true, null);
     time.now += 60_000;
     expect(see(bob)).toBe(1);
-    store.updateUser(alice, { disabled: false });
+    store.setUserDisabled(alice, false, null);
     expect(see(alice)).toBe(0);
     time.now += 25 * 3_600_000;
     expect(see(bob)).toBe(0);
@@ -377,7 +377,7 @@ describe("over the network", () => {
     expect(await send("hk_wrong")).toEqual([401, 401]);
     expect(await send(hub.adminKey)).toEqual([403, 403]);
     expect(await send(alice.key)).toEqual([200, 200]);
-    hub.store.updateUser(alice.userId, { disabled: true });
+    hub.store.setUserDisabled(alice.userId, true, null);
     expect(await send(alice.key)).toEqual([401, 401]);
     expect(await send(bob.key)).toEqual([200, 200]);
   });

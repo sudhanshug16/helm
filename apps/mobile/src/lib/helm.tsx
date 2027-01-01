@@ -32,6 +32,17 @@ let initialized: Promise<void> | undefined;
 export { pod, bridge, chats, chatSync, outbox, streamStore, dictation };
 export const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong";
 
+/** Pause Android forwarding while the active pod changes, then re-point it at the new pod. */
+export async function changePod(task: () => Promise<unknown>) {
+  await bridge.pauseForwarding();
+  try {
+    await task();
+  } finally {
+    await bridge.syncForwarding().catch(() => undefined);
+    bridge.setForeground(AppState.currentState === "active");
+  }
+}
+
 /* ------------------------------------------------------------------------ */
 /* Launch reasons (Quick Settings tile / voice keyboard)                    */
 /* ------------------------------------------------------------------------ */

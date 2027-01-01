@@ -157,8 +157,8 @@ test("an open chat follows its own thread and ignores text streaming into others
   const [chat] = await mount(() => {
     const [threadId, setThreadId] = useState<string>(mine.threadId);
     open = setThreadId;
-    const { live, activeRun, lastRun, activeToolName, pendingSecrets } = useThreadLive(threadId);
-    return <>{[live?.text, activeRun?.status, lastRun?.status, activeToolName, pendingSecrets.length].map(String).join(" ")}</>;
+    const { live, activeRun, lastRun, doing, pendingSecrets } = useThreadLive(threadId);
+    return <>{[live?.text, activeRun?.status, lastRun?.status, doing?.text, pendingSecrets.length].map(String).join(" ")}</>;
   });
   const token = (run: typeof mine, delta: string) => act(async () => streamStore.handle({
     type: "message.delta", threadId: run.threadId, runId: run.id, messageId: messageId(run), delta,
@@ -174,7 +174,7 @@ test("an open chat follows its own thread and ignores text streaming into others
   await token(mine, "Hello");
   await act(async () => streamStore.handle({ type: "message.tool_call", threadId: mine.threadId, runId: mine.id, messageId: messageId(mine), toolCall: toolCallFixture() }));
   await act(async () => streamStore.handle({ type: "secret_request.created", request: secretFixture({ threadId: mine.threadId }) }));
-  expect(chat.text()).toBe("Hello running running shell 1");
+  expect(chat.text()).toBe("Hello running running Running ls 1");
   chat.renders();
   await token(other, "x");
   expect(chat.renders()).toBe(0);
@@ -182,7 +182,7 @@ test("an open chat follows its own thread and ignores text streaming into others
   await act(async () => open(other.threadId));
   expect(chat.text()).toBe("xxxxxxxxxxx undefined undefined undefined 0");
   await act(async () => open(mine.threadId));
-  expect(chat.text()).toBe("Hello running running shell 1");
+  expect(chat.text()).toBe("Hello running running Running ls 1");
   await act(() => pod.selectPod("https://spare.example"));
   expect(chat.text()).toBe("undefined undefined undefined undefined 0");
 });

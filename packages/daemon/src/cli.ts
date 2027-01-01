@@ -94,6 +94,7 @@ let daemon: Awaited<ReturnType<typeof createHelmDaemon>>;
 try {
   daemon = await createHelmDaemon({
     config: overrides,
+    probeHarnesses: true,
     ...(reporter.active
       ? {
           reportError: (error: unknown, context: { method: string; path: string }) => {

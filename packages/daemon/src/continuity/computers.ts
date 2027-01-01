@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import { ACP_PRESETS, type AcpPreset, type AgentRole, type ModelConfig } from "@helm/protocol";
+import { ACP_PRESETS, type AcpPreset, type AgentRole, type ModelConfig, type PodHarness } from "@helm/protocol";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -104,10 +104,12 @@ const COMMON_HARNESSES = [
 /** The program behind a preset. Its adapter through `npx` does not count: without the program nobody is signed in. */
 const PROGRAMS: Partial<Record<AcpPreset, string>> = { "claude-acp": "claude", "codex-acp": "codex" };
 
-/** Whether this pod can run a turn with `config`. */
-export function harnessRuns(config: ModelConfig, on: { env: Env; llm: Pick<LlmRouter, "canServe"> }): boolean {
+/** Whether this pod can run a turn with `config`. `harnesses`: what it found out about them, once it did. */
+export function harnessRuns(config: ModelConfig, on: { env: Env; llm: Pick<LlmRouter, "canServe">; harnesses?: readonly PodHarness[] }): boolean {
   if (config.provider !== "acp") return on.llm.canServe(config);
   const preset = config.acpPreset ?? "custom";
+  // Installed is not enough: somebody has to be signed in.
+  if (on.harnesses && !config.acpCommand && preset !== "custom") return on.harnesses.some((h) => h.preset === preset);
   const programs = config.acpCommand ? [config.acpCommand] : preset === "custom" ? [] : [PROGRAMS[preset], ACP_PRESETS[preset].command];
   return programs.some((program) => program && findExecutable(program, on.env));
 }

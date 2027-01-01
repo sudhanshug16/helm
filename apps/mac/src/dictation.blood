@@ -1,0 +1,882 @@
+/// Dictation: the key, the microphone, recordings kept safe, and the text into the app in front (`electron/dictation.ts`,
+/// `src/lib/dictation-recorder.ts`). A tap of the key begins or ends one, holding it is push-to-talk, Escape throws it away.
+///
+/// `step` turns one message into the next state and into what native or another module has to do (`Do`), so all of it can be
+/// tested without a microphone. `native/Dictation.m` listens, draws the pill (`pill.blood`) and pastes. The sound is on disk while
+/// somebody talks (`recordings.blood`), and `transcribe.blood` has helmd write it down.
+///
+/// Another module gets the words with `app.tell("dictation", "ask", "point")`: it hears `said` with them. It is told whether that
+/// can be offered with `dictation`: "yes" or "no".
+namespace helm.dictation
+
+pub shareable extern service Native {
+    /// `{usual, all: [{deviceId, label}]}`, without asking for anything. `usual` is the one macOS uses, when it has one.
+    fn mics(mut out: [u8]) -> i64 = "helm_dictation_mics"
+    /// Whether Helm may listen, as AVFoundation counts: 0 not asked yet, 1 and 2 no, 3 yes.
+    fn may() -> i32 = "helm_dictation_may"
+    /// Listens to that microphone, or goes over to it. `mic` follows: `{n, ok, id, label, why}`, with the one now in use.
+    fn listen(n: u64, id: [u8]) = "helm_dictation_listen"
+    /// Lets go of the microphone. `closed` follows with `n`, once all sound is there.
+    fn quiet(n: u64) = "helm_dictation_quiet"
+    /// Takes the sound that came since: 16 kHz, one channel, 16 bits. `sound` says that there is some.
+    fn sound(mut out: [u8]) -> i64 = "helm_dictation_sound"
+    /// The app that gets what is typed.
+    fn front(mut out: [u8]) -> i64 = "helm_dictation_front"
+    fn screens(mut out: [u8]) -> i64 = "helm_dictation_screens"
+    /// Shows the pill like this, as JSON. Empty: takes it away.
+    fn pill(view: [u8]) = "helm_dictation_pill"
+    /// `{text, paste, back}`. `inserted` follows with `pasted`, `copied` or `denied`.
+    fn insert(json: [u8]) = "helm_dictation_insert"
+    /// The display stays on.
+    fn awake(on: i32) = "helm_dictation_awake"
+    /// Makes a WAV file into a small M4A. 1 when it worked. Waits.
+    fn pack(from: [u8], to: [u8], head: u64) -> i32 = "helm_dictation_pack"
+}
+
+// --- State ---------------------------------------------------------------------------------------------------------------
+
+/// What helmd's settings say.
+@derive(std.Json, Eq)
+pub struct Config {
+    pub enabled: bool = true
+    pub shortcut: str = "RightOption"
+    pub provider: str = "auto"
+    /// The engine that `auto` means now.
+    pub engine: str = ""
+    pub polish: bool = true
+    @std.Json(rename: "autoPaste") pub paste: bool = true
+    @std.Json(rename: "restoreClipboard") pub back: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Idle
+    /// macOS asks the person about the microphone.
+    Asks
+    Opens
+    Listens
+    /// The key was pressed again. The last word may still be on its way.
+    Drains
+    Closes
+    Writes
+}
+
+/// Speech between two pauses, on its way to words.
+priv struct Part { done: bool = false, ok: bool = false, said: helm.transcribe.Said = helm.transcribe.Said {} }
+
+/// One dictation.
+priv struct Take {
+    id: str = ""
+    app: str = ""
+    /// The module that wants the words. Empty: they go into the app in front.
+    to: str = ""
+    mic: helm.mics.Mic = helm.mics.Mic {}
+    began: u64 = 0
+    ms: u64 = 0
+    /// None: the disk doesn't want it, and all of it stays in `fresh`.
+    file: Option<helm.recordings.Meta> = .None
+    /// Bytes on disk, and those that aren't yet.
+    had: u64 = 0
+    fresh: Vec<u8> = []
+    written_at: u64 = 0
+    level: f64 = 0.0
+    heard: bool = false
+    spoke_at: u64 = 0
+    /// Not looked at yet: less than a block.
+    left: Vec<i16> = []
+    /// Where the next piece begins, and what is in it.
+    from: u64 = 0
+    speech_ms: u64 = 0
+    silent_ms: u64 = 0
+    pieces: bool = false
+    raw_only: bool = false
+    parts: Vec<Part> = []
+    note: str = ""
+    note_until: u64 = 0
+    /// Goes over to another microphone, because this one is gone, or somebody picked it.
+    switching: bool = false
+    gone: bool = false
+    picked: helm.mics.Mic = helm.mics.Mic {}
+    before: Option<helm.mics.Mic> = .None
+    /// Stays in the list until something else happens.
+    wrong: str = ""
+    again: bool = false
+}
+priv fn Take.samples(t: Take) -> u64 { (t.had + t.fresh.len()) / 2 }
+
+/// Something outside of the state.
+@derive(Eq)
+pub enum Do {
+    Listen { n: u64, id: str }
+    Quiet { n: u64 }
+    Escape { on: bool }
+    Awake { on: bool }
+    Insert { json: str }
+    Ask
+    /// The key as the settings have it, and an answer to whoever waits for that.
+    Key
+    /// The pill as the state says.
+    Pill
+    Log { good: bool, msg: str, data: str }
+    /// For the person. `tab`: the page of the settings that helps.
+    Notice { text: str, tab: str }
+}
+
+pub struct State {
+    pub config: Option<Config> = .None
+    priv saved: helm.mics.Saved = helm.mics.Saved {}
+    /// Picked in the pill, until Helm ends.
+    priv now: Option<helm.mics.Mic> = .None
+    /// As they were when something last happened.
+    priv mics: Vec<helm.mics.Mic> = []
+    priv may: i32 = 0
+    priv front: str = ""
+    priv screens: helm.pill.Screens = helm.pill.Screens {}
+
+    priv stage: Stage = .Idle
+    priv take: Take = Take {}
+    /// Counts what native is asked, so that an old answer is known.
+    priv count: u64 = 0
+    priv syncs: u64 = 0
+    /// Calls that wait for the settings.
+    priv waiting: Vec<str> = []
+    priv retrying: Vec<str> = []
+
+    priv seen: bool = false
+    priv phase: str = ""
+    priv label: str = ""
+    priv at: helm.pill.Point = helm.pill.Point { x: 0, y: 0 }
+    priv dragged: Option<helm.pill.Place> = .None
+    priv open: bool = false
+    priv todo: Vec<Do> = []
+}
+pub fn State.new() -> State { State {} }
+
+/// The last word is often still on its way when the key is pressed. Less when it was quiet already.
+priv const DRAIN_MS: u64 = 380
+priv const SHORT_DRAIN_MS: u64 = 80
+priv const QUIET_MS: u64 = 180
+priv const SPEECH: f64 = 0.015
+priv const TICK_MS: u64 = 65
+priv const WRITE_MS: u64 = 2_000
+priv const NOTE_MS: u64 = 3_500
+/// 80 ms, looked at as one.
+priv const BLOCK: u64 = 1_280
+/// So much speech, then so much silence, is a piece.
+priv const PIECE_MS: u64 = 3_500
+priv const PAUSE_MS: u64 = 650
+priv const MOST_PIECES: u64 = 20
+priv const LEAST_PIECE_MS: u64 = 400
+priv const LEAST_TAIL_MS: u64 = 150
+/// Longer than two minutes, the recording is sent as it is.
+priv const LONG: u64 = 1_920_000
+priv const DONE_MS: u64 = 1_400
+priv const ERROR_MS: u64 = 3_200
+
+// --- Messages ------------------------------------------------------------------------------------------------------------
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "started" => { app.dictation.saved = helm.mics.load(app.config); app.dictation.dragged = load_place(app.config) }
+        "key" | "ask" | "asked" | "mic" | "devices" | "gone" | "pill" => look(mut app)
+        "sound" | "closed" | "ending" => { let bytes = take_sound(); heard(mut app, bytes) }
+        "menu" => { fix(mut app); return }
+        "allowed" => { helm.hotkeys.retry(mut app); return }
+        _ => {}
+    }
+    step(mut app, msg)
+    act(mut app)
+}
+
+priv fn text_of(ask: |mut [u8]| -> i64 from { ask }) -> str {
+    let room: Vec<u8> = Vec.filled(65_536, 0)
+    let n = ask(mut room)
+    if n <= 0 || n > 65_536 { return "" }
+    std.text.from_utf8_slice(room[0..n.to_u64()]) ?? ""
+}
+priv fn connected() -> Vec<helm.mics.Mic> needs { Native } {
+    let json = text_of({ mut out => Native.mics(mut out) })
+    helm.mics.read(json)
+}
+priv fn look(mut app: helm.App) needs { Native } {
+    app.dictation.mics = connected()
+    app.dictation.may = Native.may()
+    app.dictation.front = text_of({ mut out => Native.front(mut out) })
+    let json = text_of({ mut out => Native.screens(mut out) })
+    app.dictation.screens = std.json.decode<helm.pill.Screens>(json) catch { std.json.Bad { .. } => helm.pill.Screens {} }
+}
+priv fn take_sound() -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = []
+    let room: Vec<u8> = Vec.filled(65_536, 0)
+    loop {
+        let n = Native.sound(mut room)
+        if n <= 0 { return out }
+        out.append_copy(room[0..n.to_u64()].to_vec())
+    }
+}
+
+priv fn act(mut app: helm.App) needs { helm.Quick } {
+    for d in std.mem.take(mut app.dictation.todo) {
+        match d {
+            .Listen { n, id } => Native.listen(n, id)
+            .Quiet { n } => Native.quiet(n)
+            .Escape { on } => helm.hotkeys.escape(mut app, "dictation", on)
+            .Awake { on } => Native.awake(if on { 1 } else { 0 })
+            .Insert { json } => Native.insert(json)
+            .Ask => helm.permissions.ask(mut app, "microphone", "dictation", "asked")
+            .Key => want_key(mut app)
+            .Pill => show(app)
+            .Log { good, msg, data } => helm.log.write(app.config, if good { "info" } else { "warn" }, "dictation", msg, data)
+            .Notice { text, tab } => helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), section: if tab.is_empty() { "" } else { "settings" }, hash: if tab.is_empty() { "" } else { "tab=$tab" } })
+        }
+    }
+}
+priv fn show(app: helm.App) needs { helm.Quick } {
+    let json = if app.dictation.seen { std.json.encode(view(app)) } else { "" }
+    Native.pill(json)
+    // So that a test can see it. Looking at the screen would take Screen Recording.
+    if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.Fs.write_atomic("${app.config.own}/pill.json", json) }
+}
+
+priv fn load_place(c: helm.Config) -> Option<helm.pill.Place> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${helm.recordings.folder(c)}/.hud-position") catch { _ => return .None }
+    let p = std.json.decode<helm.pill.Place>(text) catch { std.json.Bad { .. } => return .None }
+    .Some(p)
+}
+
+/// What happens next. Changes only the state and the recording on disk.
+pub fn step(mut app: helm.App, msg: helm.Msg) needs { std.sys.Fs, std.sys.Clock } {
+    match msg.kind {
+        "link" => if msg.data == "up" { ask_config(mut app) }
+        "sync" => ask_config(mut app)
+        "config" => configured(mut app, msg.data)
+        "key" => { let name = app.dictation.front.clone(); press(mut app, msg.data, "", name) }
+        "ask" => press(mut app, "toggle", msg.data, "Point & Ask")
+        "asked" => if app.dictation.stage == .Asks { if app.dictation.may == 3 { open(mut app) } else { denied(mut app) } }
+        "mic" => mic_said(mut app, msg.data)
+        "tick" => tick(mut app)
+        "escape" => if app.dictation.stage == .Listens { throw_away(mut app) }
+        "gone" => lost(mut app)
+        "devices" => devices(mut app)
+        "drained" => if app.dictation.stage == .Drains {
+            app.dictation.stage = .Closes
+            app.dictation.take.ms = app.now - app.dictation.take.began
+            app.dictation.count += 1
+            let n = app.dictation.count
+            act_later(mut app, .Quiet { n })
+            // Whatever is wrong with the microphone, what was said is there.
+            app.after(4_000, "dictation", "closed", "$n")
+        }
+        "closed" => if app.dictation.stage == .Closes && msg.data == "${app.dictation.count}" { app.cancel("dictation", "closed"); closed(mut app) }
+        "piece" => piece_done(mut app, msg.data)
+        "whole" => whole_done(mut app, msg.data)
+        "retry" => retried(mut app, msg.data)
+        "inserted" => if app.dictation.stage == .Writes { inserted(mut app, msg.data) }
+        "hide" => { app.dictation.seen = false; app.dictation.open = false; act_later(mut app, .Pill) }
+        "pill" => pressed(mut app, msg.data)
+        "ending" => ending(mut app)
+        _ => {}
+    }
+}
+priv fn act_later(mut app: helm.App, move d: Do) { app.dictation.todo.push(d) }
+priv fn log(mut app: helm.App, good: bool, msg: str, data: str) { act_later(mut app, .Log { good, msg: msg.clone(), data: data.clone() }) }
+priv fn notice(mut app: helm.App, text: str, tab: str) { act_later(mut app, .Notice { text: text.clone(), tab: tab.clone() }) }
+
+// --- The key and the settings --------------------------------------------------------------------------------------------
+
+/// Reads the settings again. The call `id` hears whether the key works then.
+pub fn sync(mut app: helm.App, id: str) { app.dictation.waiting.push(id.clone()); ask_config(mut app) }
+
+/// An older answer must not undo a newer choice, so only the last one counts.
+priv fn ask_config(mut app: helm.App) {
+    app.dictation.syncs += 1
+    app.work("dictation", "config", "${app.dictation.syncs}")
+}
+priv fn configured(mut app: helm.App, data: str) {
+    let w = data.find(" ") catch { NotFound {} => data.len() }
+    if data[0..w] != "${app.dictation.syncs}" { return }
+    // Without helmd the last known key stays.
+    if w < data.len() { if (try std.json.decode<Config>(data[w + 1..data.len()])) is .Ok(c) { app.dictation.config = .Some(c) } }
+    act_later(mut app, .Key)
+}
+
+priv fn want_key(mut app: helm.App) needs { helm.Quick } {
+    let answer = "null"
+    if app.dictation.config is .Some(c) {
+        helm.hotkeys.want(mut app, "dictation", if c.enabled { c.shortcut.clone() } else { "" })
+        app.tell("point", "dictation", if c.enabled { "yes" } else { "no" })
+        let k = helm.hotkeys.state_of(app, "dictation")
+        let ok = !c.enabled || c.shortcut.is_empty() || k.state == .On
+        let why = if ok { "" } else { ",\"error\":${helm.quote(k.error)},\"errorCode\":${helm.quote(k.code)}" }
+        answer = "{\"ok\":$ok,\"registered\":${k.state == .On},\"shortcut\":${helm.quote(c.shortcut)}$why}"
+    }
+    for id in std.mem.take(mut app.dictation.waiting) { helm.link.answer(mut app, id, answer) }
+}
+
+pub fn menu(app: helm.App) -> Vec<helm.Item> {
+    let k = helm.hotkeys.state_of(app, "dictation")
+    let why = problem(k.shortcut, k.state)
+    if why.is_empty() { [] } else { [helm.Item.press("dictation", "fix", why)] }
+}
+/// One line for a key that doesn't work, which a press on it helps with.
+pub fn problem(shortcut: str, state: helm.hotkeys.Health) -> str {
+    let label = helm.hotkeys.label(shortcut)
+    let key = match label.find(" (") catch { NotFound {} => label.len() } { n => label[0..n].clone() }
+    match state {
+        .Permission => "$key Needs Accessibility…"
+        .Restart => "Restart Helm to Use $key"
+        .Failed => if helm.hotkeys.is_lone_modifier(shortcut) { "$key Stopped Working. Try Again" } else { "$key Is Used by Another App…" }
+        .Unusable => "$key Can't Be Used Here. Choose Another…"
+        .On | .Off => ""
+    }
+}
+priv fn fix(mut app: helm.App) needs { helm.Quick } {
+    let k = helm.hotkeys.state_of(app, "dictation")
+    match k.state {
+        .Permission => helm.permissions.ask(mut app, "accessibility", "dictation", "allowed")
+        .Restart => app.tell("quit", "restart", "")
+        .Failed if helm.hotkeys.is_lone_modifier(k.shortcut) => helm.hotkeys.retry(mut app)
+        _ => helm.ardia.open_page(mut app, "settings", "tab=dictation")
+    }
+}
+
+// --- From the key to the first sound -------------------------------------------------------------------------------------
+
+/// `toggle`, or `start` and `stop` around a key that is held.
+priv fn press(mut app: helm.App, what: str, to: str, name: str) {
+    match app.dictation.stage {
+        .Asks | .Opens => if what != "start" { give_up(mut app) }
+        .Listens => if what != "start" { stop(mut app, false) }
+        .Idle => {
+            if what == "stop" { return }
+            // Without helmd nothing can be written down. Said at once, not after someone has talked for a minute.
+            if !app.link.up && app.engine.facts.phase != .Ready { notice(mut app, "Dictation needs Helm's engine, which isn't running.", ""); return }
+            begin(mut app, to, name)
+        }
+        _ => {}
+    }
+}
+
+priv fn begin(mut app: helm.App, to: str, name: str) {
+    app.dictation.take = Take { app: name.clone(), to: to.clone() }
+    // helmd opens its line to the engine while the person talks.
+    app.work("dictation", "prewarm", "")
+    if app.dictation.config.is_none() { ask_config(mut app) }
+    let p = helm.mics.pick(app.dictation.mics, app.dictation.saved, app.dictation.now)
+    if !p.for_now { app.dictation.now = .None }
+    if !p.for_now && p.missing is .Some(k) {
+        fail_start(mut app, "Preferred mic disconnected", "Preferred microphone \"${k.mic.label}\" (${k.name}) is disconnected. Pick another one, or Automatic, in Settings → Dictation.")
+        return
+    }
+    app.dictation.take.mic = p.mic ?? helm.mics.Mic {}
+    match app.dictation.may {
+        3 => open(mut app)
+        0 => { app.dictation.stage = .Asks; act_later(mut app, .Ask) }
+        _ => denied(mut app)
+    }
+}
+priv fn denied(mut app: helm.App) { fail_start(mut app, "Microphone access denied", "Microphone permission needed. Allow it for Helm in Settings → Permissions.") }
+
+priv fn open(mut app: helm.App) { app.dictation.stage = .Opens; let id = app.dictation.take.mic.id.clone(); listen(mut app, id) }
+priv fn listen(mut app: helm.App, id: str) {
+    app.dictation.count += 1
+    let n = app.dictation.count
+    act_later(mut app, .Listen { n, id: id.clone() })
+}
+
+/// Pressed again before the microphone was there.
+priv fn give_up(mut app: helm.App) { quiet(mut app); app.dictation.stage = .Idle; hide(mut app) }
+/// What comes from the microphone after this is nobody's.
+priv fn quiet(mut app: helm.App) { app.dictation.count += 1; let n = app.dictation.count; act_later(mut app, .Quiet { n }) }
+
+priv fn fail_start(mut app: helm.App, label: str, text: str) {
+    app.dictation.take.ms = 0
+    log(mut app, false, "could not start", "{\"why\":${helm.quote(label)}}")
+    over(mut app, "error", label)
+    notice(mut app, text, "dictation")
+}
+
+@derive(std.Json)
+priv struct Opened { n: u64 = 0, ok: bool = false, id: str = "", label: str = "", why: str = "" }
+
+priv fn mic_said(mut app: helm.App, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    let o = std.json.decode<Opened>(data) catch { std.json.Bad { .. } => return }
+    if o.n != app.dictation.count { return }
+    if app.dictation.stage == .Listens { switched(mut app, o); return }
+    if app.dictation.stage != .Opens { return }
+    if !o.ok {
+        match o.why {
+            "denied" => denied(mut app)
+            // Unplugged this very moment: whatever macOS uses instead.
+            "gone" if !app.dictation.take.mic.id.is_empty() => { app.dictation.take.mic = helm.mics.Mic {}; open(mut app) }
+            "gone" => fail_start(mut app, "Microphone unavailable", "Helm found no microphone.")
+            _ => fail_start(mut app, "Microphone unavailable", "The microphone could not be opened: ${o.why}")
+        }
+        return
+    }
+    let now = app.now
+    let id = "dct_${std.text.fmt_hex_u64((std.sys.Clock.wall().ns / 1_000_000).to_u64(), 11)}_${app.dictation.count}"
+    let file = helm.recordings.start(app.config, id, app.dictation.take.app)
+    let config = app.dictation.config ?? Config {}
+    let kept = file.is_some()
+    let t = Take {
+        id: id.clone(), app: app.dictation.take.app.clone(), to: app.dictation.take.to.clone(), mic: helm.mics.Mic { id: o.id.clone(), label: helm.mics.name(o.label) }
+        began: now, written_at: now, file, pieces: kept && in_pieces(config), raw_only: polished_at_the_end(config)
+    }
+    app.dictation.take = t
+    app.dictation.stage = .Listens
+    log(mut app, kept, "recording started", "{\"spoolId\":${helm.quote(id)},\"kept\":$kept}")
+    act_later(mut app, .Escape { on: true })
+    act_later(mut app, .Awake { on: true })
+    app.cancel("dictation", "hide")
+    app.dictation.at = helm.pill.place(app.dictation.screens, app.dictation.dragged)
+    app.dictation.open = false
+    pill(mut app, "listening", "Listening")
+    app.after(TICK_MS, "dictation", "tick", "")
+}
+
+/// Engines on this computer gain nothing from pieces, and may do only one at a time.
+pub fn in_pieces(c: Config) -> bool { let e = engine_of(c); e != "local-cli" && e != "local-http" }
+/// Gemini polishes while it listens. For all others the pieces are polished as one text at the end.
+pub fn polished_at_the_end(c: Config) -> bool { c.polish && engine_of(c) != "gemini" }
+priv fn engine_of(c: Config) -> str { if c.provider == "auto" || c.provider.is_empty() { c.engine.clone() } else { c.provider.clone() } }
+
+// --- While somebody talks ------------------------------------------------------------------------------------------------
+
+pub fn heard(mut app: helm.App, bytes: [u8]) {
+    if bytes.len() < 2 { return }
+    let stage = app.dictation.stage
+    if stage != .Listens && stage != .Drains && stage != .Closes { return }
+    let now = app.now
+    let pcm = helm.sound.samples(bytes)
+    app.dictation.take.fresh.append_copy(bytes.to_vec())
+    let last = helm.sound.loudness(pcm[if pcm.len() > 320 { pcm.len() - 320 } else { 0 }..pcm.len()])
+    app.dictation.take.level = std.f64.min(1.0, last * 4.5)
+    app.dictation.take.heard = true
+    if last >= SPEECH { app.dictation.take.spoke_at = now }
+    let block = std.mem.take(mut app.dictation.take.left)
+    block.append_copy(pcm)
+    let at = 0u64
+    while block.len() - at >= BLOCK {
+        if helm.sound.loudness(block[at..at + BLOCK]) >= SPEECH { app.dictation.take.speech_ms += 80; app.dictation.take.silent_ms = 0 }
+        else { app.dictation.take.silent_ms += 80 }
+        at += BLOCK
+    }
+    app.dictation.take.left = block[at..block.len()].to_vec()
+}
+
+priv fn tick(mut app: helm.App) needs { std.sys.Fs, std.sys.Clock } {
+    if app.dictation.stage != .Listens { return }
+    app.after(TICK_MS, "dictation", "tick", "")
+    if app.now - app.dictation.take.written_at >= WRITE_MS { write(mut app) }
+    if app.dictation.take.pieces && app.dictation.take.speech_ms >= PIECE_MS && app.dictation.take.silent_ms >= PAUSE_MS && app.dictation.take.parts.len() < MOST_PIECES
+        && app.dictation.take.samples() <= LONG { piece(mut app, LEAST_PIECE_MS) }
+    if !app.dictation.take.note.is_empty() && app.now > app.dictation.take.note_until { app.dictation.take.note = "" }
+    pill(mut app, "listening", if app.dictation.take.note.is_empty() { "Listening" } else { app.dictation.take.note.clone() })
+}
+
+/// All that came goes to disk. What the disk doesn't take is tried again with the next.
+priv fn write(mut app: helm.App) needs { std.sys.Fs, std.sys.Clock } {
+    app.dictation.take.written_at = app.now
+    let .Some(m) = app.dictation.take.file.clone() else { return }
+    if app.dictation.take.fresh.is_empty() { return }
+    if !helm.recordings.add(m, app.dictation.take.had, app.dictation.take.fresh) {
+        log(mut app, false, "could not write the recording", "")
+        return
+    }
+    app.dictation.take.had += app.dictation.take.fresh.len()
+    app.dictation.take.fresh.clear()
+    m.bytes = helm.sound.HEAD + app.dictation.take.had
+    m.ms = std.num.max(m.ms, helm.sound.ms(app.dictation.take.had / 2))
+    let _ = helm.recordings.write(app.config, m)
+    app.dictation.take.file = .Some(m)
+}
+
+/// What was said since the last pause is written down already.
+priv fn piece(mut app: helm.App, least: u64) needs { std.sys.Fs, std.sys.Clock } {
+    write(mut app)
+    let to = app.dictation.take.samples()
+    let from = app.dictation.take.from
+    app.dictation.take.speech_ms = 0
+    app.dictation.take.silent_ms = 0
+    // The slow thread reads it from disk.
+    if !app.dictation.take.fresh.is_empty() { app.dictation.take.pieces = false; return }
+    if to <= from { return }
+    app.dictation.take.from = to
+    let p = helm.transcribe.Piece { id: app.dictation.take.id.clone(), n: app.dictation.take.parts.len(), from, to, least, raw_only: app.dictation.take.raw_only, app: app.dictation.take.app.clone() }
+    app.dictation.take.parts.push(Part {})
+    app.work_long("dictation", "piece", std.json.encode(p))
+}
+priv fn piece_done(mut app: helm.App, data: str) {
+    let h = std.json.decode<helm.transcribe.Heard>(data) catch { std.json.Bad { .. } => return }
+    if h.id != app.dictation.take.id || h.n >= app.dictation.take.parts.len() { return }
+    app.dictation.take.parts[h.n] = Part { done: true, ok: h.ok, said: h.said }
+    if app.dictation.stage == .Writes { send_when_ready(mut app) }
+}
+
+priv fn throw_away(mut app: helm.App) needs { std.sys.Fs } {
+    quiet(mut app)
+    let id = app.dictation.take.id.clone()
+    helm.recordings.delete(app.config, id)
+    log(mut app, true, "recording cancelled", "{\"spoolId\":${helm.quote(id)}}")
+    app.dictation.stage = .Idle
+    app.dictation.take = Take {}
+    rest(mut app)
+    hide(mut app)
+}
+/// Escape and the display are everybody's again.
+priv fn rest(mut app: helm.App) { act_later(mut app, .Escape { on: false }); act_later(mut app, .Awake { on: false }) }
+
+// --- Microphones ---------------------------------------------------------------------------------------------------------
+
+priv fn remark(mut app: helm.App, text: str) { app.dictation.take.note = text.clone(); app.dictation.take.note_until = app.now + NOTE_MS }
+
+/// Something was pressed in the pill, or it was moved.
+priv fn pressed(mut app: helm.App, data: str) needs { std.sys.Fs } {
+    if data == "mics" { app.dictation.open = !app.dictation.open && app.dictation.stage == .Listens && app.dictation.mics.len() > 0 }
+    else if data == "close" { app.dictation.open = false }
+    else if data.starts_with("pick ") { app.dictation.open = false; pick(mut app, data[5..data.len()]) }
+    else if data.starts_with("moved ") { moved(mut app, data[6..data.len()]) }
+    act_later(mut app, .Pill)
+}
+
+priv fn moved(mut app: helm.App, to: str) needs { std.sys.Fs } {
+    let w = to.split(" ")
+    if w.len() < 2 { return }
+    app.dictation.at = helm.pill.Point { x: std.num.parse_i64(w[0]) ?? app.dictation.at.x, y: std.num.parse_i64(w[1]) ?? app.dictation.at.y }
+    let p = helm.pill.remember(app.dictation.screens, app.dictation.at)
+    app.dictation.dragged = .Some(p)
+    let _: Option<()> = try std.sys.write_text("${helm.recordings.folder(app.config)}/.hud-position", std.json.encode(p))
+}
+
+/// Empty: the usual one again. While somebody talks, the recording goes on with it.
+priv fn pick(mut app: helm.App, id: str) {
+    let before = app.dictation.now.clone()
+    app.dictation.now = .None
+    for m in app.dictation.mics { if m.id == id { app.dictation.now = .Some(m.clone()) } }
+    let p = helm.mics.pick(app.dictation.mics, app.dictation.saved, app.dictation.now)
+    if !p.for_now { app.dictation.now = .None }
+    app.dictation.take.wrong = ""
+    if app.dictation.stage != .Listens { return }
+    log(mut app, true, "pill mic selected", "{\"temporary\":${p.for_now}}")
+    go_over(mut app, p.mic ?? helm.mics.Mic {}, false, before)
+}
+priv fn go_over(mut app: helm.App, to: helm.mics.Mic, gone: bool, before: Option<helm.mics.Mic>) {
+    if to.id == app.dictation.take.mic.id && !app.dictation.take.switching { return }
+    app.dictation.take.switching = true
+    app.dictation.take.gone = gone
+    app.dictation.take.picked = to.clone()
+    app.dictation.take.before = before.clone()
+    listen(mut app, to.id)
+}
+
+priv fn switched(mut app: helm.App, o: Opened) {
+    if !app.dictation.take.switching { return }
+    app.dictation.take.switching = false
+    // Also when it went wrong: the one it was, or none.
+    app.dictation.take.mic = helm.mics.Mic { id: o.id.clone(), label: helm.mics.name(o.label) }
+    let now = app.dictation.take.mic.label.clone()
+    if o.ok {
+        log(mut app, true, "mic switched mid-recording", "{\"gone\":${app.dictation.take.gone}}")
+        if app.dictation.take.gone {
+            remark(mut app, "Mic disconnected · using $now")
+            notice(mut app, "Microphone disconnected — switched to $now. Still recording.", "")
+        }
+        return
+    }
+    log(mut app, false, "mic switch failed", "{\"why\":${helm.quote(o.why)}}")
+    if o.id.is_empty() { finish_without(mut app); return }
+    let wanted = helm.mics.name(app.dictation.take.picked.label)
+    app.dictation.now = app.dictation.take.before.clone()
+    remark(mut app, "Couldn't open $wanted · still on $now")
+    app.dictation.take.wrong = "Couldn't open $wanted"
+}
+
+/// The microphone in use is gone. Another one goes on in the same recording, or it ends here and is kept.
+priv fn lost(mut app: helm.App) {
+    if app.dictation.stage != .Listens { return }
+    let was = app.dictation.take.mic.id.clone()
+    app.dictation.mics.retain { m => m.id != was }
+    let p = helm.mics.pick(app.dictation.mics, app.dictation.saved, app.dictation.now)
+    if !p.for_now { app.dictation.now = .None }
+    let next = p.mic ?? (if app.dictation.mics.len() > 0 { app.dictation.mics[0].clone() } else { helm.mics.Mic {} })
+    if next.id.is_empty() { finish_without(mut app); return }
+    go_over(mut app, next, true, .None)
+}
+priv fn finish_without(mut app: helm.App) {
+    notice(mut app, "Microphone disconnected — finishing & saving your recording.", "")
+    stop(mut app, true)
+}
+
+/// One was plugged in or out. When it is the one in use, `gone` comes too.
+priv fn devices(mut app: helm.App) {
+    let p = helm.mics.pick(app.dictation.mics, app.dictation.saved, app.dictation.now)
+    if !p.for_now { app.dictation.now = .None }
+    if app.dictation.mics.is_empty() { app.dictation.open = false }
+    if app.dictation.stage == .Listens { act_later(mut app, .Pill) }
+}
+
+// --- From the last sound to the words ------------------------------------------------------------------------------------
+
+/// How long the microphone stays open after the key.
+priv fn drain(t: Take, now: u64) -> u64 { if t.heard && now - t.spoke_at >= QUIET_MS { SHORT_DRAIN_MS } else { DRAIN_MS } }
+
+priv fn stop(mut app: helm.App, at_once: bool) {
+    app.dictation.stage = .Drains
+    app.dictation.open = false
+    app.dictation.take.ms = app.now - app.dictation.take.began
+    app.cancel("dictation", "tick")
+    act_later(mut app, .Escape { on: false })
+    pill(mut app, "busy", "Finishing…")
+    if at_once { app.tell("dictation", "drained", "") } else { let ms = drain(app.dictation.take, app.now); app.after(ms, "dictation", "drained", "") }
+}
+
+priv fn closed(mut app: helm.App) needs { std.sys.Fs, std.sys.Clock } {
+    app.dictation.stage = .Writes
+    let ms = app.dictation.take.ms
+    let id = app.dictation.take.id.clone()
+    log(mut app, true, "recording stopped", "{\"spoolId\":${helm.quote(id)},\"durationMs\":$ms,\"samples\":${app.dictation.take.samples()}}")
+    if app.dictation.take.samples() == 0 {
+        // Nothing came from the microphone at all.
+        helm.recordings.delete(app.config, id)
+        over(mut app, "done", "No speech detected")
+        return
+    }
+    let polish = (app.dictation.config ?? Config {}).polish
+    pill(mut app, "busy", if polish { "Transcribing & polishing…" } else { "Transcribing…" })
+    let tail = app.dictation.take.pieces && app.dictation.take.parts.len() > 0 && app.dictation.take.samples() <= LONG
+    if tail { piece(mut app, LEAST_TAIL_MS) }
+    write(mut app)
+    helm.recordings.finish(app.config, id, { mut m => m.status = "pending"; m.ms = ms })
+    send_when_ready(mut app)
+}
+
+/// Once all pieces are back, or at once when there are none.
+priv fn send_when_ready(mut app: helm.App) {
+    if app.dictation.take.parts.any({ p => !p.done }) { return }
+    let t = helm.transcribe.Task {
+        id: app.dictation.take.id.clone(), app: app.dictation.take.app.clone(), ms: app.dictation.take.ms, samples: app.dictation.take.samples()
+        path: match app.dictation.take.file { .Some(m) => m.path.clone(), .None => "" }
+        rest: if app.dictation.take.fresh.is_empty() { "" } else { std.enc.base64_str(app.dictation.take.fresh, .Standard) }
+    }
+    if app.dictation.take.samples() > LONG { t.whole = true }
+    else if app.dictation.take.parts.len() > 0 {
+        join(app.dictation.take.parts, mut t)
+        if t.provider.is_empty() || !app.dictation.take.pieces { t.words = ""; t.whole = true; log(mut app, false, "chunk pre-transcription failed; transcribing full recording", "{\"chunks\":${app.dictation.take.parts.len()}}") }
+    }
+    app.work_long("dictation", "whole", std.json.encode(t))
+}
+/// The words of all pieces, in order. No provider: one of them went wrong.
+priv fn join(parts: [Part], mut t: helm.transcribe.Task) {
+    t.polished = parts.all { p => p.said.polished || p.said.provider.is_empty() }
+    let words: Vec<str> = []
+    for p in parts {
+        if !p.ok { t.provider = ""; return }
+        if t.provider.is_empty() && helm.transcribe.is_engine(p.said.provider) { t.provider = p.said.provider.clone() }
+        let text = (if t.polished { p.said.text } else { p.said.raw }).trim()
+        if !text.is_empty() { words.push(text) }
+    }
+    t.words = std.text.join(words, " ")
+}
+
+priv fn whole_done(mut app: helm.App, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    let d = std.json.decode<helm.transcribe.Done>(data) catch { std.json.Bad { .. } => return }
+    if app.dictation.stage != .Writes || d.id != app.dictation.take.id { return }
+    keep(app.config, d)
+    if !d.ok { went_wrong(mut app, d.error); return }
+    log(mut app, true, "transcribed", "{\"durationMs\":${app.dictation.take.ms},\"audioBytes\":${d.bytes},\"roundTripMs\":${d.took},\"route\":\"${d.route}\",\"chunks\":${app.dictation.take.parts.len()},\"provider\":${helm.quote(d.said.provider)},\"polished\":${d.said.polished},\"latencyMs\":${d.said.latency},\"textChars\":${d.said.text.len()}}")
+    if d.said.text.trim().is_empty() { over(mut app, "done", "No speech detected"); return }
+    if !app.dictation.take.to.is_empty() {
+        let to = app.dictation.take.to.clone()
+        app.tell(to, "said", d.said.text)
+        over(mut app, "done", "Inserted")
+        return
+    }
+    let c = app.dictation.config ?? Config {}
+    act_later(mut app, .Insert { json: "{\"text\":${helm.quote(d.said.text)},\"paste\":${c.paste},\"back\":${c.back}}" })
+}
+
+/// The recording says what became of it, and the large file goes when there is a small one.
+priv fn keep(config: helm.Config, d: helm.transcribe.Done) needs { std.sys.Fs, std.sys.Clock } {
+    let large = helm.recordings.sound(config, d.id)
+    helm.recordings.finish(config, d.id, { mut m =>
+        if !d.path.is_empty() && d.path != m.path { m.path = d.path.clone(); m.mime = d.mime.clone(); m.bytes = helm.recordings.size(d.path) }
+        m.status = if d.ok { "completed" } else { "failed" }
+        m.error = d.error.clone()
+        if d.ok { m.text = d.said.text.clone(); m.raw = d.said.raw.clone() }
+    })
+    if !d.path.is_empty() && d.path != large { helm.recordings.remove(large) }
+}
+
+priv fn went_wrong(mut app: helm.App, why: str) {
+    log(mut app, false, "transcription failed", "{\"durationMs\":${app.dictation.take.ms},\"error\":${helm.quote(helm.cut(why, 300))}}")
+    let kept = app.dictation.take.file.is_some() && app.dictation.take.fresh.is_empty()
+    over(mut app, "error", if kept { "Saved locally · Retry in Dictation" } else { "Transcription failed" })
+    notice(mut app, if kept { "Dictation saved safely to disk ($why). Retry anytime in Settings → Dictation or ask an agent." } else { "Dictation failed: $why" }, "dictation")
+}
+
+priv fn inserted(mut app: helm.App, how: str) {
+    log(mut app, how == "pasted" || how == "copied", "insert text", "{\"mode\":${helm.quote(how)}}")
+    match how {
+        "pasted" => over(mut app, "done", "Pasted")
+        "denied" => {
+            over(mut app, "done", "Copied · Enable Accessibility to paste")
+            notice(mut app, "Transcript copied. Allow Accessibility in Settings → Permissions for auto-paste.", "permissions")
+        }
+        _ => over(mut app, "done", "Copied to clipboard")
+    }
+}
+
+/// The pill says how it went for a moment, and the next one can begin.
+priv fn over(mut app: helm.App, phase: str, label: str) {
+    app.dictation.stage = .Idle
+    rest(mut app)
+    if !app.dictation.seen { app.dictation.at = helm.pill.place(app.dictation.screens, app.dictation.dragged) }
+    pill(mut app, phase, label)
+    app.after(if phase == "error" { ERROR_MS } else { DONE_MS }, "dictation", "hide", "")
+}
+
+/// The app ends. What was said so far stays on disk, and can be tried again.
+priv fn ending(mut app: helm.App) needs { std.sys.Fs, std.sys.Clock } {
+    let stage = app.dictation.stage
+    if stage == .Idle { return }
+    if stage != .Writes { quiet(mut app) }
+    if stage == .Listens || stage == .Drains || stage == .Closes {
+        write(mut app)
+        let ms = app.now - app.dictation.take.began
+        helm.recordings.finish(app.config, app.dictation.take.id, { mut m => m.status = "pending"; m.ms = ms })
+    }
+    app.dictation.stage = .Idle
+    rest(mut app)
+    hide(mut app)
+}
+
+// --- The pill ------------------------------------------------------------------------------------------------------------
+
+priv fn pill(mut app: helm.App, phase: str, label: str) {
+    app.dictation.seen = true
+    app.dictation.phase = phase.clone()
+    app.dictation.label = label.clone()
+    act_later(mut app, .Pill)
+}
+priv fn hide(mut app: helm.App) { app.cancel("dictation", "hide"); app.dictation.seen = false; app.dictation.open = false; act_later(mut app, .Pill) }
+
+pub fn view(app: helm.App) -> helm.pill.View {
+    let d = app.dictation
+    let v = helm.pill.View { x: d.at.x, y: d.at.y, phase: d.phase.clone(), label: d.label.clone() }
+    match d.phase {
+        "listening" => { v.time = helm.pill.clock(app.now - d.take.began); v.level = std.f64.max(0.05, d.take.level) }
+        "busy" => v.time = helm.pill.clock(d.take.ms)
+        _ => {}
+    }
+    if d.phase != "listening" || d.mics.is_empty() { return v }
+    let p = helm.mics.pick(d.mics, d.saved, d.now)
+    let usual = match p.usual { .Some(m) => m.id.clone(), .None => "" }
+    v.for_now = match d.now { .Some(m) => m.id == d.take.mic.id, .None => false }
+    v.switching = d.take.switching
+    let name = if d.take.mic.label.is_empty() { "System default" } else { d.take.mic.label }
+    v.mic = "${if v.for_now { "Temporary mic: " } else { "Microphone: " }}$name${if v.switching { " (switching…)" } else { "" }}"
+    for m in d.mics {
+        let on = m.id == d.take.mic.id
+        v.rows.push(helm.pill.Row { id: if m.id == usual { "" } else { m.id.clone() }, label: m.label.clone(), on, tag: if on && v.for_now { "Temp" } else if m.id == usual { "Default" } else { "" } })
+    }
+    v.note = d.take.wrong.clone()
+    if d.open {
+        v.list = helm.pill.list_height(d.mics.len(), v.for_now || !v.note.is_empty())
+        v.up = helm.pill.goes_up(d.screens, d.at, v.list)
+    }
+    v
+}
+
+// --- Slow work -----------------------------------------------------------------------------------------------------------
+
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    match job.kind {
+        "config" => "${job.data}${read_config(config)}"
+        "prewarm" => { let _ = helm.helmd.rpc(config, "dictation.prewarm", "{}", 6_500); "" }
+        "piece" => helm.transcribe.piece(config, job.data)
+        "whole" => helm.transcribe.whole(config, job.data)
+        "retry" => {
+            let .Some(m) = helm.recordings.read(config, job.data) else { return std.json.encode(helm.transcribe.Done { id: job.data.clone(), error: "That recording is no longer here." }) }
+            helm.transcribe.whole(config, std.json.encode(helm.transcribe.Task { id: m.id.clone(), app: m.app.clone(), ms: m.ms, path: m.path.clone(), mime: m.mime.clone(), whole: true }))
+        }
+        _ => ""
+    }
+}
+
+/// Only what the app needs of it: the rest is what somebody dictated lately. Empty when helmd doesn't answer.
+priv fn read_config(config: helm.Config) -> str needs { helm.Quick, http.Client } {
+    match helm.helmd.rpc(config, "dictation.get", "{}", 6_500) { .Ok(json) => " ${std.json.encode(parse_config(json))}", .Err(_) => "" }
+}
+pub fn parse_config(json: str) -> Config {
+    try {
+        let c = std.json.Cursor.new(json)
+        let own = c.field("config")?.decode<Config>()?
+        own.engine = c.field("status")?.str_or("activeProvider", "")?
+        own
+    } catch { std.json.Bad { .. } => Config {} }
+}
+
+// --- Calls from Helm's pages ---------------------------------------------------------------------------------------------
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    match call.method {
+        "dictation.sync" => { sync(mut app, call.id); .Later }
+        "dictation.hotkey" => {
+            let k = helm.hotkeys.state_of(app, "dictation")
+            let why = if k.error.is_empty() { "" } else { ",\"error\":${helm.quote(k.error)}" }
+            .Now("{\"shortcut\":${helm.quote(k.shortcut)},\"state\":\"${helm.hotkeys.word(k.state)}\"$why}")
+        }
+        "recordings.list" => .Now(list(app))
+        "recordings.retry" | "recordings.delete" => {
+            let id = std.json.Cursor.new(call.params).str_or("id", "") ?? ""
+            if app.dictation.retrying.contains(id) { return .No("Helm is already transcribing that recording.") }
+            if !open_ones(app).any({ m => m.id == id }) { return .No("That recording is no longer here.") }
+            if call.method == "recordings.delete" { helm.recordings.delete(app.config, id) }
+            else {
+                // It can outlast the call, so the list tells how it went. The words reach the page only through helmd's history.
+                retry(mut app, id)
+            }
+            .Now("{\"ok\":true}")
+        }
+        _ => {
+            let mics = connected()
+            if call.method != "microphone.get" {
+                let made = "prof_${std.sys.Clock.wall().ns / 1_000_000}"
+                if helm.mics.change(mut app.dictation.saved, mics, call.method, call.params, made) is .Some(why) { return .No(why) }
+                // One picked in the pill would hide this choice.
+                app.dictation.now = .None
+                if !helm.mics.save(app.config, app.dictation.saved) { helm.log.warn(app.config, "dictation", "could not save the microphone", "") }
+            }
+            .Now(helm.mics.answer(mics, app.dictation.saved))
+        }
+    }
+}
+
+/// Without words, and without the one being made.
+priv fn open_ones(app: helm.App) -> Vec<helm.recordings.Meta> needs { std.sys.Fs } {
+    let busy = if app.dictation.stage == .Idle { "" } else { app.dictation.take.id.clone() }
+    helm.recordings.all(app.config).filter { m => m.status != "completed" && m.id != busy }
+}
+/// Time, length and reason, never sound or words.
+pub fn list(app: helm.App) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for m in open_ones(app) {
+        let why = if m.error.is_empty() { "" } else { ",\"error\":${helm.quote(helm.cut(m.error, 300))}" }
+        let busy = if app.dictation.retrying.contains(m.id) { ",\"busy\":true" } else { "" }
+        out.push("{\"id\":${helm.quote(m.id)},\"createdAt\":${helm.quote(m.created)},\"durationMs\":${m.ms},\"status\":${helm.quote(m.status)}$why$busy}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+/// One after the other, so that what somebody says now doesn't wait for old ones.
+priv fn retry(mut app: helm.App, id: str) {
+    app.dictation.retrying.push(id.clone())
+    if app.dictation.retrying.len() == 1 { app.work_long("dictation", "retry", id) }
+}
+priv fn retried(mut app: helm.App, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    let d = std.json.decode<helm.transcribe.Done>(data) catch { std.json.Bad { .. } => return }
+    app.dictation.retrying.retain { r => r != d.id }
+    if app.dictation.retrying.len() > 0 { let next = app.dictation.retrying[0].clone(); app.work_long("dictation", "retry", next) }
+    keep(app.config, d)
+    log(mut app, d.ok, "recording tried again", "{\"spoolId\":${helm.quote(d.id)},\"ok\":${d.ok}}")
+}

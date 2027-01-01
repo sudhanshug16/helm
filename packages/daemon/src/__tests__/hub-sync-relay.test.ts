@@ -3,15 +3,16 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
-import { PlaywrightPod } from "../browser/playwright-pod";
 import {
   normalizeRelativePosixPath,
   resolveSafeLocalPath,
+  shouldIgnoreSyncPath,
   toLocalRelativeSegments,
 } from "../files/cloud-folder-sync";
 import { HelmDaemon } from "../server";
 import { createLogger } from "../util/log";
 import { until } from "./helpers";
+import { makeMember } from "./hub-helper";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -44,54 +45,9 @@ describe("Cross-platform Windows/POSIX path safety", () => {
   });
 });
 
-describe("PlaywrightPod lazy idle shutdown", () => {
-  test("closes idle Chromium context automatically and relaunches lazily on next action", async () => {
-    let launches = 0;
-    let closes = 0;
-    const fakePage = {
-      keyboard: { press: async () => {} },
-      goto: async () => {},
-      url: () => "https://example.com",
-      title: async () => "Example",
-      locator: () => ({ click: async () => {}, hover: async () => {}, fill: async () => {}, press: async () => {}, count: async () => 1 }),
-      evaluate: async () => "aria",
-      screenshot: async () => new Uint8Array([1, 2, 3]),
-      isClosed: () => false,
-    };
-    const fakeLoader = async () => ({
-      chromium: {
-        launchPersistentContext: async () => {
-          launches += 1;
-          return {
-            newPage: async () => fakePage,
-            close: async () => { closes += 1; },
-          };
-        },
-      },
-    });
-    const pod = new PlaywrightPod({
-      profileDir: tempDir("helm-pw-idle-"),
-      headless: true,
-      enabled: true,
-      logger: createLogger("silent"),
-      loader: fakeLoader,
-      idleTimeoutMs: 60,
-    });
-
-    await pod.openTab("https://example.com");
-    expect(pod.running).toBe(true);
-    expect(launches).toBe(1);
-
-    await new Promise((r) => setTimeout(r, 140));
-    expect(pod.running).toBe(false);
-    expect(closes).toBe(1);
-
-    // Next action lazily relaunches Chromium.
-    await pod.openTab("https://example.com");
-    expect(pod.running).toBe(true);
-    expect(launches).toBe(2);
-    await pod.close();
-  });
+test("what a network disk leaves of a deleted file that is still open is not synced", () => {
+  expect(shouldIgnoreSyncPath("notes/.nfs00000000005a31c200000007")).toBe(true);
+  expect(shouldIgnoreSyncPath("notes/.nfsrc")).toBe(false);
 });
 
 /** Two pods of one account on a local Hub; each may have its own `fetch`. */
@@ -99,16 +55,11 @@ async function twoPods(targetFetch?: typeof fetch, sourceFetch?: typeof fetch) {
   const hub = createHubServer({ dataDir: tempDir("helm-hub-reload-"), dbPath: ":memory:" });
   const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
   cleanups.push(() => hub.close());
-  const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email: "dev@example.com", name: "Dev" }),
-  });
-  const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+  const apiKey = await makeMember(hub, { email: "dev@example.com", name: "Dev" });
   const pod = async (podFetch?: typeof fetch) => {
     const daemon = new HelmDaemon({
       config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-reload-"), tailscale: false, enablePlaywright: false },
-      env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
+      env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
       background: false,
       logger: createLogger("silent"),
       fetch: podFetch,
@@ -119,6 +70,69 @@ async function twoPods(targetFetch?: typeof fetch, sourceFetch?: typeof fetch) {
   };
   return { source: await pod(sourceFetch), target: await pod(targetFetch) };
 }
+
+describe("a request whose answer never comes", () => {
+  /** Of the requests that `hangs` names, the next one is never answered; it ends only when its sender gives up. */
+  function swallows() {
+    const state = { hangs: undefined as string | undefined, swallowed: 0, body: false };
+    const podFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!state.hangs || !url.includes(state.hangs)) return fetch(input, init);
+      state.hangs = undefined;
+      state.swallowed++;
+      const gaveUp = new Promise<never>((_, failed) => init?.signal?.addEventListener("abort", () => failed(init.signal!.reason), { once: true }));
+      if (!state.body) return gaveUp;
+      return new Response(new ReadableStream({ start: (c) => { c.enqueue(new TextEncoder().encode("{")); void gaveUp.catch((e) => c.error(e)); } }));
+    }) as typeof fetch;
+    return { state, podFetch };
+  }
+  const limits = (daemon: HelmDaemon, scale: number) => { (daemon.hubSync as unknown as { deps: { limitScale?: number } }).deps.limitScale = scale; };
+
+  for (const path of ["/api/sync/ops", "/api/sync/cursor", "/api/sync/files/manifest", "/api/sync/secrets"]) for (const body of [false, true]) {
+    test(`${path}${body ? ", which stops in the middle," : ""} holds up nothing for long`, async () => {
+      const { state, podFetch } = swallows();
+      const { source, target } = await twoPods(podFetch);
+      limits(target, 0.01); // 150 ms instead of 15 s
+      Object.assign(state, { hangs: path, body });
+      const first = target.hubSync.syncNow().catch(() => undefined);
+      await until(() => state.swallowed === 1);
+      const thread = source.core.createThread({ title: "Written meanwhile" });
+      await source.hubSync.syncNow();
+      const startedAt = Date.now();
+      await first;
+      await target.hubSync.prepareForAgentTurn();
+      expect(target.core.getThread(thread.id)?.title).toBe("Written meanwhile");
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+    });
+  }
+
+  test("what was asked before the computer slept is dropped, and the sync after it goes through", async () => {
+    const { state, podFetch } = swallows();
+    const { source, target } = await twoPods(podFetch);
+    state.hangs = "/api/sync/ops";
+    const first = target.hubSync.syncOps().then(() => "done", () => "dropped");
+    await until(() => state.swallowed === 1);
+    const thread = source.core.createThread({ title: "Written meanwhile" });
+    await source.hubSync.syncNow();
+    target.hubSync.dropRequests();
+    expect(await first).toBe("dropped");
+    await target.hubSync.syncOps();
+    expect(target.core.getThread(thread.id)?.title).toBe("Written meanwhile");
+  });
+
+  test("a file that stops coming is given up, and comes with the next sync", async () => {
+    const { state, podFetch } = swallows();
+    const { source, target } = await twoPods(podFetch);
+    limits(target, 0.01);
+    writeFileSync(join(source.hubSync.getCloudFolderPath(), "report.md"), "the report");
+    await source.hubSync.syncNow();
+    Object.assign(state, { hangs: "/api/sync/files/content", body: true });
+    await target.hubSync.syncNow();
+    expect(state.swallowed).toBe(1);
+    await target.hubSync.syncNow();
+    expect(readFileSync(join(target.hubSync.getCloudFolderPath(), "report.md"), "utf8")).toBe("the report");
+  });
+});
 
 describe("ops pulled from Helm Hub", () => {
   test("a turn, and the flush after one, have their messages synced while a sync is moving files", async () => {
@@ -202,12 +216,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     cleanups.push(() => hub.close());
     const hubUrl = `http://127.0.0.1:${hubSrv.port}`;
 
-    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email: "dev@noscrubs.io", name: "Dev" }),
-    });
-    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+    const apiKey = { key: await makeMember(hub, { email: "dev@example.com", name: "Dev" }) };
 
     const wsA = tempDir("helm-cloud-ws-a-");
     const wsB = tempDir("helm-cloud-ws-b-");
@@ -253,7 +262,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
 
     // Verify Hub stored secrets strictly encrypted (plaintext never present in Hub DB!).
     const rawSec = hub.store.syncCloud.getSyncSecrets(
-      hub.store.getUserByEmail("dev@noscrubs.io")!.id,
+      hub.store.getUserByEmail("dev@example.com")!.id,
     );
     expect(rawSec).not.toBeNull();
     expect(JSON.stringify(rawSec!.envelope)).not.toContain("sk_live_super_secret_123");
@@ -305,7 +314,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     expect((await files("DELETE", "entry?path=many")).status).toBe(200);
     await podB.hubSync.syncNow().then(() => podB.hubSync.syncNow());
     expect(podB.hubSync.getStatus()).toMatchObject({ decision: null, lastError: null, problems: [] });
-    expect(hub.store.syncCloud.listSyncFiles(hub.store.getUserByEmail("dev@noscrubs.io")!.id, "workspace", false).filter((f) => f.path.startsWith("many/"))).toEqual([]);
+    expect(hub.store.syncCloud.listSyncFiles(hub.store.getUserByEmail("dev@example.com")!.id, "workspace", false).filter((f) => f.path.startsWith("many/"))).toEqual([]);
 
     // The same files gone without Helm: Settings shows it, and asks.
     for (let i = 0; i < 12; i++) writeFileSync(join(wsB, `loose${i}.txt`), String(i));
@@ -384,15 +393,11 @@ async function podWithHeldUpload(path: string) {
   const hub = createHubServer({ dataDir: tempDir("helm-hub-held-"), dbPath: ":memory:" });
   const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
   cleanups.push(() => hub.close());
-  const made = (await (await fetch(`${hubUrl}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email: "owner@example.com" }),
-  })).json()) as { user: { id: string }; apiKey: { key: string } };
+  const apiKey = await makeMember(hub, { email: "owner@example.com" }), userId = hub.store.getUserByEmail("owner@example.com")!.id;
   const dir = tempDir("helm-cloud-held-");
   const pod = new HelmDaemon({
     config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-held-"), tailscale: false, enablePlaywright: false },
-    env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: made.apiKey.key, HELM_CLOUD_WORKSPACE_DIR: dir },
+    env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey, HELM_CLOUD_WORKSPACE_DIR: dir },
     background: false,
     seedMainAgent: false,
     logger: createLogger("silent"),
@@ -412,8 +417,8 @@ async function podWithHeldUpload(path: string) {
     }
     return real(input, init);
   };
-  const onHub = (namespace: "workspace" | "attachments") => hub.store.syncCloud.listSyncFiles(made.user.id, namespace, false).map((f) => f.path).sort();
-  return { pod, dir, conn: { url: hubUrl, apiKey: made.apiKey.key }, relay, onHub, started: started.promise, release: released.resolve };
+  const onHub = (namespace: "workspace" | "attachments") => hub.store.syncCloud.listSyncFiles(userId, namespace, false).map((f) => f.path).sort();
+  return { pod, dir, conn: { url: hubUrl, apiKey }, relay, onHub, started: started.promise, release: released.resolve };
 }
 
 describe("what an agent's turn waits for", () => {
@@ -586,6 +591,42 @@ describe("what a message or a turn needs from another machine", () => {
     const startedAt = Date.now();
     await target.hubSync.fetchAttachments([{ createdAt: "2026-01-01T00:00:00.000Z", attachments: [{ id: "a", kind: "file", name: "gone.pdf", url: "/api/attachments/att_0123456789" }] }]);
     expect(Date.now() - startedAt).toBeLessThan(5_000);
+  }, 40_000);
+
+  test("a chat with many files the Hub doesn't have: they are asked for together, and not again on the next turn", async () => {
+    const asked: string[] = [];
+    let open = 0, most = 0, offline = true;
+    const { source, target } = await twoPods((async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if ((init?.method ?? "GET") !== "GET" || url.pathname !== "/api/sync/files/content") return fetch(input, init);
+      asked.push(url.searchParams.get("path")!);
+      if (offline) throw new Error("no network");
+      most = Math.max(most, ++open);
+      await Bun.sleep(20);
+      return fetch(input, init).finally(() => { open--; });
+    }) as typeof fetch);
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    const files = Array.from({ length: 12 }, (_, i) => attach(source, `report-${i}.pdf`, 1024));
+    say(source, thread, files);
+    const messages = source.core.threads.transcript(thread.id).map((message) => ({ ...message, createdAt: "2026-01-01T00:00:00.000Z" }));
+    const turn = async () => {
+      asked.length = 0;
+      await target.hubSync.fetchAttachments(messages);
+      return asked.length;
+    };
+    expect(await turn()).toBe(12);
+    offline = false;
+    expect(await turn()).toBe(12); // Nothing was known after the first one.
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(4);
+    expect(await turn()).toBe(0);
+
+    // One that arrives on the Hub after all comes with the next sync.
+    await source.hubSync.syncNow();
+    await settled(source);
+    await target.hubSync.syncNow();
+    await settled(target);
+    expect(files.every((file) => target.attachments.resolve(file))).toBe(true);
   }, 40_000);
 
   test("the agent is told of a large file that is still to be downloaded, until it is here", async () => {
