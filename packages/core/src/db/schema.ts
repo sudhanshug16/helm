@@ -1182,6 +1182,69 @@ export const MIGRATIONS: readonly Migration[] = [
       DROP TABLE IF EXISTS event_inbox;
     `,
   },
+  // Version 22 belongs to xd/chat-1 (chat_uis and message order_json); leave 22 free until xd/chat-1 is merged.
+  {
+    version: 23,
+    name: "apps, version history, conflict answers, and company setup items",
+    sql: /* sql */ `
+      CREATE TABLE IF NOT EXISTS apps (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        icon TEXT NOT NULL DEFAULT '',
+        about TEXT NOT NULL DEFAULT '',
+        head_version_id TEXT,
+        published_version_id TEXT,
+        published_at TEXT,
+        origin_json TEXT,
+        conflicts_json TEXT NOT NULL DEFAULT '[]',
+        slot_bindings_json TEXT NOT NULL DEFAULT '{}',
+        news_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_apps_active ON apps(updated_at DESC) WHERE deleted_at IS NULL;
+
+      CREATE TABLE IF NOT EXISTS app_versions (
+        id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        parent_id TEXT,
+        parent2_id TEXT,
+        at TEXT NOT NULL,
+        by TEXT NOT NULL CHECK (by IN ('me', 'helm', 'company')),
+        words TEXT NOT NULL DEFAULT '',
+        origin_json TEXT,
+        doc_hash TEXT NOT NULL,
+        doc_json TEXT,
+        is_base INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_app_versions_app ON app_versions(app_id, at DESC);
+      CREATE INDEX IF NOT EXISTS idx_app_versions_hash ON app_versions(app_id, doc_hash);
+
+      CREATE TABLE IF NOT EXISTS conflict_answers (
+        id TEXT PRIMARY KEY,
+        item_kind TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        field TEXT NOT NULL,
+        theirs_hash TEXT NOT NULL,
+        answer_json TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_conflict_answers_item ON conflict_answers(item_kind, item_id);
+
+      CREATE TABLE IF NOT EXISTS setup_items (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        base_json TEXT NOT NULL,
+        release INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'on' CHECK (state IN ('on', 'removed_here', 'removed_upstream', 'conflict')),
+        conflict_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_setup_items_kind_state ON setup_items(kind, state);
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

@@ -57,6 +57,10 @@ export const SYNCED_TABLES = {
   skills: "id",
   user_habits: "id",
   triggers: "id",
+  apps: "id",
+  app_versions: "id",
+  conflict_answers: "id",
+  setup_items: "id",
 } as const;
 export type SyncedTable = keyof typeof SYNCED_TABLES;
 

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 import {
+  type AppId,
   DEFAULT_AGENT_SETTING_KEY,
   DEFAULT_MAIN_AGENT_ID,
   DICTATION_HISTORY_SETTING_KEY,
@@ -71,6 +73,8 @@ import { EventRepository } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
 import { IssueReportsRepository } from "./repositories/issues";
 import { AutomationKvRepository, AutomationRunsRepository } from "./repositories/automations";
+import { FileAppBlobStore, MemoryAppBlobStore, type AppBlobStore } from "./repositories/app-blobs";
+import { AppsRepository, ConflictAnswersRepository, SetupItemsRepository } from "./repositories/apps";
 import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
 import { ProjectRepository } from "./repositories/projects";
 import { SkillStore } from "./skills/skill-store";
@@ -148,6 +152,8 @@ export interface HelmCoreOptions {
   clock?: Clock;
   /** Pods without a heartbeat for this long are reported offline (default 60s). */
   podOfflineAfterMs?: number;
+  /** Content-addressed blob store for large AppDocs (>16 KB); defaults to `<dbDir>/app-blobs` or in-memory. */
+  appBlobs?: AppBlobStore;
 }
 
 const POD_ID_META = "pod_id";
@@ -192,6 +198,10 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   matter_links: "reload",
   user_habits: "reload",
   triggers: "events",
+  apps: "reload",
+  app_versions: "reload",
+  conflict_answers: "reload",
+  setup_items: "reload",
 };
 
 /** Open tabs shared by older versions, which still write and sync them. Read only for the name of a pod that left before `mesh.pod.*` existed. */
@@ -258,6 +268,14 @@ export class HelmCore {
   readonly skills: SkillStore;
   /** User Habits: the owner's standing preferences in plain English. */
   readonly habits: HabitStore;
+  /** Content-addressed blob store for large AppDocs (>16 KB). */
+  readonly appBlobs: AppBlobStore;
+  /** Unified Helm Apps and version history (synced). */
+  readonly apps: AppsRepository;
+  /** Remembered answers to merge conflicts (synced). */
+  readonly conflictAnswers: ConflictAnswersRepository;
+  /** Company setup items tracking base releases and local state (synced). */
+  readonly setupItems: SetupItemsRepository;
 
   private readonly startedAt: number;
   private readonly listeners = new Set<(e: HelmStreamEvent, remote: boolean) => void>();
@@ -310,6 +328,10 @@ export class HelmCore {
       if ("deleted" in change) this.emit({ type: "habit.deleted", habitId: change.deleted });
       else this.emit({ type: "habit.updated", habit: change });
     });
+    this.appBlobs = opts.appBlobs ?? (opts.path && opts.path !== ":memory:" ? new FileAppBlobStore(join(dirname(opts.path), "app-blobs")) : new MemoryAppBlobStore());
+    this.apps = new AppsRepository(ctx, this.appBlobs);
+    this.conflictAnswers = new ConflictAnswersRepository(ctx);
+    this.setupItems = new SetupItemsRepository(ctx);
     this.retireApprovals();
     // No-op on a fresh pod. Built-in skills are seeded at daemon boot (`HelmDaemon`) or with `seedDefaults`,
     // so a bare core still starts with an empty op log.
@@ -1517,8 +1539,12 @@ export class HelmCore {
     const read = (table: SyncedTable, id: string) =>
       this.db.get<ProjectedRow>(`SELECT * FROM ${table} WHERE ${SYNCED_TABLES[table]} = ?`, id);
     let memoryChanged = false;
+    const touchedAppVersionIds = new Set<string>();
+    const touchedAppIds = new Set<AppId>();
     const result = this.oplog.applyRemoteOps(ops, (table, id) => {
       if (!memoryChanged && (table.startsWith("matter") || table === "user_habits")) memoryChanged = true;
+      if (table === "app_versions") touchedAppVersionIds.add(id);
+      if (table === "apps") touchedAppIds.add(id as AppId);
       if (changes.has(id)) return;
       // Once a reload is due, only tables with events matter. Until then watch every table: an op that
       // waited for its dependencies can land with this batch.
@@ -1526,6 +1552,16 @@ export class HelmCore {
         changes.set(id, { table, before: read(table, id) });
       }
     });
+
+    if (touchedAppVersionIds.size > 0) {
+      for (const vid of touchedAppVersionIds) {
+        const row = this.db.get<{ app_id: string }>("SELECT app_id FROM app_versions WHERE id = ?", vid);
+        if (row?.app_id) touchedAppIds.add(row.app_id as AppId);
+      }
+    }
+    for (const appId of touchedAppIds) {
+      this.apps.reconcileTips(appId, this.conflictAnswers);
+    }
 
     if (memoryChanged) this.bumpMemoryRev();
     const events: HelmStreamEvent[] = [];
