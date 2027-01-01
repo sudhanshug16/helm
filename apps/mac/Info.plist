@@ -36,6 +36,6 @@
   <key>NSMicrophoneUsageDescription</key><string>Helm listens only while you dictate or record a clip.</string>
   <key>NSCameraUsageDescription</key><string>Helm shows you in a clip when you record with the camera.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Helm records this Mac's sound in a clip when you turn it on.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Helm Dictation uses Apple Events to paste dictated text into your active app.</string>
+  <key>NSAppleEventsUsageDescription</key><string>An agent or a tool that works for you in Helm wants to control another app.</string>
 </dict>
 </plist>

@@ -18,6 +18,7 @@ Package {
         macos: Link {
             c_sources: [
                 "native/App.m"
+                "native/Helmd.m"
                 "native/Tray.m"
                 "native/Login.m"
                 "native/Setup.m"

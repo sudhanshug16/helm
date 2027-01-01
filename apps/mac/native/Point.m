@@ -990,6 +990,8 @@ static void unmark(void) {
     PointOverlay *old = overlay;
     overlay = nil;
     [old->panel orderOut:nil];
+    // The panel has the overlay as its view and the overlay has the panel: neither would ever go.
+    old->panel.contentView = nil;
 }
 
 /// The overlay goes first, as with it the pointer and the screen are free again.

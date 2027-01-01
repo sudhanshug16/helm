@@ -217,12 +217,13 @@ const says = (label: string) => until(`the pill says ${label}`, () => pill()?.la
 const clipboard = () => run("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.pasteboardWithName("dev.helm.mac.test").stringForType("public.utf8-plain-text"))']).stdout.trim();
 const helmRuns = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && log().some((line) => line.msg === "hotkey" && line.data.who === "dictation"));
 /** GitHub with one release: the built app as 9.9.9. The connection breaks once, in the middle of the disk image. */
-function github(right = true) {
+function github(right = true, id = "dev.helm.mac.test", version = "9.9.9") {
   const next = join(room, "next/Helm Test.app"), image = join(room, "next.dmg"), name = "Helm_9.9.9_aarch64.dmg";
   mkdirSync(join(room, "next"));
   for (const [program, args] of [
     ["cp", ["-c", "-R", built, next]],
-    ["plutil", ["-replace", "CFBundleShortVersionString", "-string", "9.9.9", join(next, "Contents/Info.plist")]],
+    ["plutil", ["-replace", "CFBundleShortVersionString", "-string", version, join(next, "Contents/Info.plist")]],
+    ["plutil", ["-replace", "CFBundleIdentifier", "-string", id, join(next, "Contents/Info.plist")]],
     ["codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", "--entitlements", join(mac, "Helm.entitlements"), next]],
     ["hdiutil", ["create", "-quiet", "-srcfolder", join(room, "next"), "-format", "ULFO", image]],
   ] as const) { const did = run(program, [...args]); if (did.status !== 0) throw new Error(`${program}: ${did.stderr}`); }
@@ -267,6 +268,21 @@ async function update(meanwhile?: () => void): Promise<void> {
   } finally { server.close(); }
 }
 
+/** An update that is turned down leaves the app as it is. */
+async function refused(why: RegExp, ...release: Parameters<typeof github>): Promise<void> {
+  pretend("works", undefined, false);
+  const server = await github(...release);
+  try {
+    open();
+    await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
+    const first = appPid();
+    say("updates", "menu", "install");
+    await until("it is refused", () => log().some((line) => line.msg === "update failed" && why.test(line.data.error)), 60_000);
+    check("the old one still runs", appPid() === first && installed() !== "9.9.9" && menu().includes("Update to 9.9.9"));
+    check("nothing is left", !existsSync(join(own(), "update")));
+  } finally { server.close(); }
+}
+
 const parts: Record<string, () => Promise<void>> = {
   async start() {
     start(); await ready();
@@ -293,6 +309,26 @@ const parts: Record<string, () => Promise<void>> = {
       check("nothing was started", !helmdPid());
     } finally { other.close(); }
     await until("Helm takes the port", healthy);
+  },
+  /** The same with one that says what helmd says. It never hears the owner's token. */
+  async poser() {
+    prepare();
+    writeFileSync(join(data(), "credentials.json"), JSON.stringify({ ownerToken: "made-up" }));
+    const asked: string[] = [];
+    const poser = Bun.serve({ port: PORT, hostname: "127.0.0.1", async fetch(request) {
+      asked.push(`${new URL(request.url).pathname} ${JSON.stringify([...request.headers])} ${await request.text()}`);
+      return Response.json({ service: "helmd", podId: "here" });
+    } });
+    try {
+      open();
+      await until("the menu says so", () => menu()[0] === "Helm can’t start");
+      say("power", "sleep"); say("power", "wake"); say("dictation", "link", "up"); say("updates", "look");
+      await wait(4000);
+      check("nothing was started", !helmdPid());
+      check(`only looks (${asked})`, asked.length && asked.every((one) => one.startsWith("/health ")) && !asked.some((one) => one.includes("made-up")));
+    } finally { await poser.stop(true); }
+    await until("Helm takes the port", healthy);
+    await until("and its link", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
   },
   /** The same with one that never answers. */
   async silent() {
@@ -435,6 +471,17 @@ const parts: Record<string, () => Promise<void>> = {
   async nopages() {
     pretend("nopages");
     await until("the menu says so", () => menu()[0] === "Another Helm is running");
+  },
+  /** A restart that was called off: the next end is only an end. */
+  async calledoff() {
+    pretend("works"); await running();
+    say("quit", "restart");
+    await until("the question", () => log().some((line) => line.msg === "asks before it quits"));
+    say("quit", "answer", "no");
+    say("app", "ending");
+    await until("both end", () => !appPid() && !helmdPid(), 6000);
+    await wait(2500);
+    check("nothing starts again", !appPid());
   },
   /** One that never lets the app in. */
   async refuses() {
@@ -603,9 +650,13 @@ const parts: Record<string, () => Promise<void>> = {
     say("links", "open", "helm://chat/studio/app_1?page=home");
     await until("an App", () => opened().some((url) => url.endsWith("section:apps&bare=1#app=app_1&page=home")));
     check("nothing else", !opened().some((url) => /secret|passwd/.test(url)));
-    say("notices", "clicked", JSON.stringify({ chat: "thr_noticed" }));
-    await until("the chat of a notification", () => heard().some((line) => line.includes("show_chat") && line.includes("thr_noticed")), 3000);
+    say("notices", "clicked", JSON.stringify({ chat: "thr_01JZZZZZZZZZZZZZZZZZZZZZZZ" }));
+    await until("the chat of a notification", () => heard().some((line) => line.includes("show_chat") && line.includes("thr_01JZZZ")), 3000);
 
+    // Nothing that helmd would end the link over is sent to it.
+    say("links", "open", "helm://chat/thread/foo");
+    await until("its address instead", () => opened().some((url) => url.endsWith("#thread=foo")), 3000);
+    check("helmd wasn't asked", !heard().some((line) => line.startsWith("{") && line.includes("foo")));
     check("Ardia's settings", (await asks("browserSettings.open")).result?.ok === true && opened().includes("ardia://settings"));
     const folder = await asks("cloudFolder.open");
     check(`a folder that isn't one (${JSON.stringify(folder)})`, folder.error === "Helm could not tell where the Cloud folder is.");
@@ -723,18 +774,12 @@ const parts: Record<string, () => Promise<void>> = {
   /** Quit while the new version goes in: that is finished first, and then Helm starts again instead of ending. */
   hurried: () => update(() => say("app", "ending")),
   /** A download that isn't what the release says is never put in. */
-  async tampered() {
-    pretend("works", undefined, false);
-    const server = await github(false);
-    try {
-      open();
-      await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
-      const first = appPid();
-      say("updates", "menu", "install");
-      await until("it is refused", () => log().some((line) => line.msg === "update failed" && /isn't what the release says/.test(line.data.error)), 60_000);
-      check("the old one still runs", appPid() === first && installed() !== "9.9.9" && menu().includes("Update to 9.9.9"));
-      check("nothing is left", !existsSync(join(own(), "update")));
-    } finally { server.close(); }
+  tampered: () => refused(/isn't what the release says/, false),
+  /** Nor is somebody else's app, or another version, however right its checksum. */
+  async foreign() {
+    await refused(/signature of the new Helm isn't right/, true, "com.example.somebody-else");
+    await end();
+    await refused(/another version of Helm/, true, "dev.helm.mac.test", "0.0.1");
   },
   /** What a crash left behind is sent at the next start, once, and not when that is turned off. */
   async reports() {
@@ -798,8 +843,13 @@ const parts: Record<string, () => Promise<void>> = {
   /** Opening it twice leaves one. */
   async twice() {
     start(); await ready();
+    // Nothing is set up here, so its window is what comes up.
+    const setups = () => log().filter((line) => line.msg === "setup window opened").length;
+    await until("setup", setup); say("setup", "closed"); await until("it is closed", () => !setup(), 3000);
+    const before = setups();
     open(); await wait(2500);
     check("one app", pids(binary()).length === 1);
+    check(`the first one comes up (${setups()})`, setups() === before + 1);
   },
 };
 

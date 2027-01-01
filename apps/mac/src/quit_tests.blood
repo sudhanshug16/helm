@@ -28,3 +28,19 @@ test "Quit waits for helmd's answer only so long, and never behind a recording t
     let .Some(m) = app.next() else { assert false; return }
     assert m.to == "quit" && m.kind == "unknown"
 }
+
+test "a restart that was called off doesn't come back with the next end" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", port: 4342 })
+        ask(mut app, true)
+        assert app.quit.again
+        app.quit.step = .Runs
+        forget(mut app)
+        assert !app.quit.again
+        // The new version is in place: that starts again however Helm ends.
+        app.quit.again = true
+        app.quit.step = .Ends
+        forget(mut app)
+        assert app.quit.again
+    }
+}

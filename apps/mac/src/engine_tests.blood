@@ -1,21 +1,5 @@
 namespace helm.engine
 
-test "lsof's answer names the first process that listens" {
-    let .Some(h) = parse_lsof("p1234\nchelmd\nf12\np99\ncother\n") else { assert false; return }
-    assert h.pid == 1234
-    assert h.command == "helmd"
-    assert parse_lsof("").is_none()
-    assert parse_lsof("cnobody\n").is_none()
-}
-
-test "only a program called helmd counts as one" {
-    assert is_helmd("/Applications/Helm.app/Contents/Resources/bin/helmd")
-    assert is_helmd("helmd\n")
-    assert !is_helmd("helmd-other")
-    assert !is_helmd("/opt/helmd/node")
-    assert !is_helmd("")
-}
-
 test "helmd finds the person's tools, and what was in PATH stays first" {
     let path = search_path("/usr/bin:/bin:/usr/bin", "/Users/a")
     assert path.starts_with("/usr/bin:/bin:/opt/homebrew/bin:")

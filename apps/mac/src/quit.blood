@@ -25,7 +25,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "menu" | "quit" => ask(mut app, false)
         "restart" => ask(mut app, true)
         // From macOS, as at a logout, or an update that is in place: never held up by a question.
-        "ending" => end(mut app)
+        "ending" => { forget(mut app); end(mut app) }
         // The new version is in place, and is what starts again.
         "updated" => { app.quit.again = true; end(mut app) }
         "chats" => {
@@ -68,6 +68,9 @@ priv fn ask(mut app: helm.App, again: bool) {
     } else { app.tell("quit", "chats", "0") }
 }
 
+/// A restart that was asked for and not agreed to isn't one.
+priv fn forget(mut app: helm.App) { if app.quit.step == .Runs || app.quit.step == .Asks { app.quit.again = false } }
+
 priv fn end(mut app: helm.App) needs { helm.Quick } {
     if app.quit.step == .Ends || app.quit.step == .Gone { return }
     app.quit.step = .Ends
@@ -86,7 +89,7 @@ pub fn question(chats: u64) -> str {
 }
 
 /// How many chats this computer's helmd is working on. One that doesn't answer has none to lose.
-pub fn work(config: helm.Config) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } {
+pub fn work(config: helm.Config) -> str needs { http.Client, helm.helmd.Native, std.sys.Fs, std.sys.Clock } {
     // Somebody waits in front of the menu: what isn't known by then doesn't count.
     let until = std.sys.Clock.now() + 3_000_000_000
     let health = helm.helmd.send(config.port, "/health", "", "", 1000) catch { _ => return "0" }

@@ -42,7 +42,7 @@ pub fn look(link: str, binary: str) -> Found needs { std.sys.Fs } {
     // A plain file isn't one of ours.
     let to = std.sys.Fs.read_link(link) catch { std.sys.IoError { .. } => return .Foreign }
     if !binary.is_empty() && to == binary { return .Same }
-    if helm.engine.is_helmd(to) { .Helm } else { .Foreign }
+    if helm.helmd.is_helmd(to) { .Helm } else { .Foreign }
 }
 
 /// `DesktopCliInstallStatus` in the pages.

@@ -224,7 +224,7 @@ priv fn mounted(c: helm.Config, want: Want, mount: str) needs { helm.install.Nee
     defer unmount(mount)
     let lock = helm.lock.take(want.target)?
     defer helm.lock.release(lock, want.target)
-    swap(want, mount, lock.dir)?
+    swap(c, want, mount, lock.dir)?
 }
 priv fn unmount(mount: str) needs { Tools } {
     if Tools.run("/usr/bin/hdiutil", ["detach", mount.clone()], [], 60).code != 0 {
@@ -232,17 +232,38 @@ priv fn unmount(mount: str) needs { Tools } {
     }
 }
 
-priv fn swap(want: Want, mount: str, lock: str) needs { helm.install.Needs } fails { Failed } {
-    let there = must("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", "${want.target}/Contents/Info.plist"], 30)?
-    if helm.updates.is_at_least(there.trim(), want.version) { return }
+priv fn swap(c: helm.Config, want: Want, mount: str, lock: str) needs { helm.install.Needs } fails { Failed } {
+    if helm.updates.is_at_least(version_of(want.target)?, want.version) { return }
     let new = "$lock/Helm.app"
     let _ = must("/usr/bin/ditto", ["$mount/${helm.lock.name(want.target)}", new.clone()], 600)?
+    if version_of(new)? != want.version { fail Failed { why: "The release's disk image has another version of Helm in it." } }
+    let right = requirement(c, team_of(want.target)?)?
+    let sign = Tools.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=$right", new.clone()], [], 600)
+    if sign.code != 0 { fail Failed { why: "The signature of the new Helm isn't right: ${words(sign.err)}" } }
     // Nothing else is taken off. It fails when there was no quarantine.
     let _ = Tools.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", new.clone()], [], 600)
-    // Any whole signature will do, also an ad hoc one. A changed or unsigned app won't.
-    let sign = Tools.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", new.clone()], [], 600)
-    if sign.code != 0 { fail Failed { why: "The signature of the new Helm isn't right: ${words(sign.err)}" } }
     exchange(new, want.target, "$lock/${helm.lock.PREVIOUS}")?
+}
+
+priv fn version_of(app: str) -> str needs { Tools } fails { Failed } {
+    must("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", "$app/Contents/Info.plist"], 30)?.trim().clone()
+}
+/// Who signed an app: Apple's id of that developer, or empty for a build that nobody put a name to.
+priv fn team_of(app: str) -> str needs { Tools } fails { Failed } {
+    let said = Tools.run("/usr/bin/codesign", ["-dv", app.clone()], [], 60)
+    if said.code != 0 { fail Failed { why: "Helm's own signature can't be read: ${words(said.err)}" } }
+    for line in said.err.lines() {
+        if line.starts_with("TeamIdentifier=") { let team = line[15..line.len()].trim(); return if team == "not set" { "" } else { team.clone() } }
+    }
+    ""
+}
+/// What macOS checks the new app for: this app's id, signed by whoever signed the one that is here. The checksum comes from the same
+/// place as the download, so nothing else says that it is Helm's. Only a test build goes without a name, as it has none itself.
+pub fn requirement(c: helm.Config, team: str) -> str fails { Failed } {
+    let id = "identifier \"${c.bundle}\""
+    if !team.is_empty() { return "$id and anchor apple generic and certificate leaf[subject.OU] = \"$team\"" }
+    if c.bundle == helm.RELEASED { fail Failed { why: "This Helm was built without a developer's signature, so it can't tell whether an update is Helm's." } }
+    id
 }
 
 /// Between the two renames nothing else is done, and when the second fails the old app goes back.

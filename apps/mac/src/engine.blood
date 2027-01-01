@@ -120,50 +120,6 @@ pub fn probe(port: u16) -> Port needs { http.Client } {
     if helm.helmd.is_health(got) { .Healthy } else { .Other }
 }
 
-pub struct Holder { pub pid: u64, pub command: str = "" }
-
-/// `/Applications/Helm.app/…/helmd` and `helmd`, nothing else.
-pub fn is_helmd(command: str) -> bool {
-    let c = command.trim()
-    let last = 0u64
-    for i in 0..c.len() { if c.byte(i) == '/' { last = i + 1 } }
-    std.text.eq_ignore_ascii_case(c[last..c.len()], "helmd")
-}
-
-/// What `lsof -Fpc` printed: `p<pid>` and `c<command>`, one a line. The first process counts.
-pub fn parse_lsof(out: str) -> Option<Holder> {
-    let found: Option<Holder> = .None
-    for line in out.lines() {
-        if line.starts_with("p") {
-            if found.is_some() { break }
-            let pid = std.num.parse_u64(line[1..line.len()].trim()) ?? 0
-            if pid > 0 { found = .Some(Holder { pid }) }
-        } else if line.starts_with("c") {
-            if found is .Some(h) { if h.command.is_empty() { found = .Some(Holder { pid: h.pid, command: line[1..line.len()].trim() }) } }
-        }
-    }
-    found
-}
-
-/// Runs a small program for at most two seconds and gives what it printed. lsof fails and still prints what it could see.
-priv fn ask(program: str, args: [str]) -> str needs { std.sys.Process } {
-    let c = std.sys.command(program)
-    for a in args { c.args.push(a.clone()) }
-    std.sys.timeout(mut c, 2_000_000_000)
-    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => return "" }
-    out.stdout
-}
-
-priv fn holder(port: u16) -> Option<Holder> needs { std.sys.Process } {
-    let found = parse_lsof(ask("/usr/sbin/lsof", ["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fpc"]))
-    let .Some(h) = found else { return .None }
-    if is_helmd(h.command) { return .Some(h) }
-    // lsof cuts long names.
-    let full = ask("/bin/ps", ["-o", "comm=", "-p", "${h.pid}"]).trim()
-    if full.is_empty() || (!is_helmd(full) && !h.command.is_empty()) { return .Some(h) }
-    .Some(Holder { pid: h.pid, command: full })
-}
-
 // --- helmd's own process ------------------------------------------------------------------------------------------------
 
 priv const PREFIXES: [str; 4] = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"]
@@ -266,9 +222,9 @@ priv linear struct Runner {
 }
 
 /// What one look found, before it is judged.
-priv struct Found { port: Port, holder: Option<Holder>, missing: bool }
+priv struct Found { port: Port, holder: Option<helm.helmd.Holder>, missing: bool }
 
-layer helm.engine.Needs = { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client, helm.Core, helm.Mac }
+layer helm.engine.Needs = { helm.helmd.Native, std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client, helm.Core, helm.Mac }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -387,9 +343,16 @@ priv fn Runner.start(mut r: Runner) -> bool needs { std.sys.Process, std.sys.Fs,
 priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
     let own = r.alive()
     let port = probe(r.config.port)
-    if port == .Healthy { return Found { port, holder: .None, missing: false } }
+    let h: Option<helm.helmd.Holder> = .None
+    if port == .Healthy {
+        // Anybody can say what helmd says. Nobody else can take the port from one that runs.
+        if own || r.running { return Found { port, holder: .None, missing: false } }
+        h = helm.helmd.holder(r.config.port)
+        if h is .Some(known) { if known.trusted { return Found { port, holder: .None, missing: false } } }
+        port = .Other
+    }
     if port == .Other || (port == .Silent && !own) {
-        let h = holder(r.config.port)
+        if h.is_none() { h = helm.helmd.holder(r.config.port) }
         r.log("warn", "port blocked, not spawning helmd", "{\"port\":${r.config.port},\"state\":${helm.quote("$port")}}")
         return Found { port, holder: h, missing: false }
     }
@@ -405,7 +368,7 @@ priv fn Runner.ensure(mut r: Runner) -> Found needs { helm.engine.Needs } {
         if !r.alive() { return Found { port: .Free, holder: .None, missing: false } }
         if now_ms() >= until {
             r.log("warn", "helmd start timed out", "{\"state\":${helm.quote("$port")}}")
-            return Found { port, holder: if port == .Free { .None } else { holder(r.config.port) }, missing: false }
+            return Found { port, holder: if port == .Free { .None } else { helm.helmd.holder(r.config.port) }, missing: false }
         }
         std.time.sleep(std.time.millis(r.times.poll_ms.to_i64()))
     }
@@ -440,10 +403,10 @@ priv fn Runner.stop_other(r: Runner, pid: u64) -> bool needs { std.sys.Process, 
 priv fn Runner.force(mut r: Runner) -> Found needs { helm.engine.Needs } {
     let own = r.alive()
     let own_pid = if r.child is .Some(c) { c.proc.pid().to_u64() } else { 0 }
-    let h = holder(r.config.port)
+    let h = helm.helmd.holder(r.config.port)
     if h is .Some(other) {
         if other.pid != own_pid {
-            if !is_helmd(other.command) {
+            if !helm.helmd.is_helmd(other.command) {
                 r.log("warn", "restart refused: another program has the port", "{\"pid\":${other.pid}}")
                 return Found { port: probe(r.config.port), holder: h, missing: false }
             }
@@ -460,7 +423,7 @@ priv fn Runner.force(mut r: Runner) -> Found needs { helm.engine.Needs } {
 /// What a look means for the person.
 pub fn reason_of(port: Port, holder: str, missing: bool) -> Reason {
     if port == .Other { return .PortTaken }
-    if port == .Silent { return if holder.is_empty() || is_helmd(holder) { .Stuck } else { .PortTaken } }
+    if port == .Silent { return if holder.is_empty() || helm.helmd.is_helmd(holder) { .Stuck } else { .PortTaken } }
     if missing { .Missing } else { .Stopped }
 }
 

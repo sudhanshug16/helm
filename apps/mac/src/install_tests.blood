@@ -14,12 +14,18 @@ layer Pretend(dir: str, how: str): Tools needs { std.sys.Fs } {
         let p = program.split("/")
         let step = match p[p.len() - 1] {
             "hdiutil" => if args[1] == "-force" { "force" } else { args[0].clone() }
-            "codesign" => "codesign", "PlistBuddy" => "plist", "ditto" => "ditto", "xattr" => "xattr", "sysctl" => "sysctl", other => other.clone()
+            "codesign" => if args[0] == "-dv" { "who" } else { "codesign" }, "PlistBuddy" => "plist", "ditto" => "ditto", "xattr" => "xattr", "sysctl" => "sysctl", other => other.clone()
         }
         write("$dir/steps", "${read("$dir/steps")}$step ")
         if step == how { return Ran { code: 1, err: "tool: WARNING: use another one.\nit broke\n" } }
         match step {
-            "plist" => Ran { out: if how == "there" { "2.0.0\n" } else { "1.0.0\n" } }
+            "plist" => {
+                let new = args[2].contains(".helm-update")
+                Ran { out: if how == "there" || (new && how != "other version") { "2.0.0\n" } else { "1.0.0\n" } }
+            }
+            "who" => Ran { err: "Identifier=dev.helm.mac.test\nTeamIdentifier=${if how == "signed" { "ABCDE12345" } else { "not set" }}\n" }
+            // An app of somebody else's, or nobody's.
+            "codesign" => if how == "signed" && !args[3].contains("ABCDE12345") { Ran { code: 3, err: "no" } } else { Ran {} }
             "ditto" => { let _: Option<()> = try std.sys.Fs.make_dir_all(args[1]); write("${args[1]}/version", "new"); Ran {} }
             "sysctl" => Ran { out: "boot-now\n" }
             "ps" => Ran { out: if how == "copying" { "ditto ${helm.lock.folder("$dir/Helm.app")}/x" } else { "/sbin/launchd\n" } }
@@ -79,7 +85,7 @@ priv fn update(how: str) -> (str, str, str, u64) needs { std.sys.Fs, std.sys.Pro
     out
 }
 
-const PUT: str = "attach sysctl plist ditto xattr codesign detach"
+const PUT: str = "attach sysctl plist ditto plist who codesign xattr detach"
 
 test "a download that breaks off goes on, and the new app is in place" {
     provide { std.sys.Host } {
@@ -90,7 +96,7 @@ test "a download that breaks off goes on, and the new app is in place" {
 
 test "what fails leaves the old app, and nothing beside it" {
     provide { std.sys.Host } {
-        for m in [("attach", "attach"), ("plist", "attach sysctl plist detach"), ("ditto", "attach sysctl plist ditto detach"), ("codesign", PUT.clone())] {
+        for m in [("attach", "attach"), ("plist", "attach sysctl plist detach"), ("ditto", "attach sysctl plist ditto detach"), ("who", "attach sysctl plist ditto plist who detach"), ("codesign", "attach sysctl plist ditto plist who codesign detach")] {
             let (why, there, steps, left) = update(m.0)
             assert why.ends_with(": it broke")
             assert there == "old"
@@ -117,6 +123,24 @@ test "a download that isn't right installs nothing" {
             assert left == 0
         }
     }
+}
+
+test "another version than the release says is never put in" {
+    provide { std.sys.Host } {
+        let (why, there, steps, left) = update("other version")
+        assert why == "The release's disk image has another version of Helm in it."
+        assert there == "old" && left == 0
+        assert !steps.contains("codesign")
+    }
+}
+
+test "an update is signed by whoever signed this Helm" {
+    provide { std.sys.Host } { assert update("signed").1 == "new" }
+    let released = helm.Config { bundle: helm.RELEASED }
+    assert requirement(released, "ABCDE12345")? == "identifier \"dev.helm.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"ABCDE12345\""
+    // Without a name there is nothing to compare, and only a test build may do without.
+    assert (try requirement(released, "")).is_err()
+    assert requirement(helm.Config { bundle: "dev.helm.mac.test" }, "")? == "identifier \"dev.helm.mac.test\""
 }
 
 test "a version that is there already stays" {

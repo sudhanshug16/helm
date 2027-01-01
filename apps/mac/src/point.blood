@@ -798,7 +798,7 @@ priv struct Refused { why: str, unclear: bool }
 
 priv const CALL_MS: u64 = 30_000
 
-priv fn rpc(config: helm.Config, method: str, params: str, ms: u64) -> Result<str, Refused> needs { http.Client, std.sys.Fs } {
+priv fn rpc(config: helm.Config, method: str, params: str, ms: u64) -> Result<str, Refused> needs { http.Client, helm.helmd.Native, std.sys.Fs } {
     let body = "{\"id\":\"app\",\"method\":${helm.quote(method)},\"params\":$params}"
     let got = helm.helmd.send(config.port, "/api/rpc", helm.helmd.token(config), body, ms) catch {
         e => return .Err(Refused { why: "Helm's engine didn't answer.", unclear: e != .Refused })
@@ -810,7 +810,7 @@ priv fn rpc(config: helm.Config, method: str, params: str, ms: u64) -> Result<st
 }
 
 /// The first message of a chat of its own.
-priv fn deliver(config: helm.Config, j: Sending) -> Sent needs { http.Client, std.sys.Fs } {
+priv fn deliver(config: helm.Config, j: Sending) -> Sent needs { http.Client, helm.helmd.Native, std.sys.Fs } {
     let out = Sent { session: j.session.clone(), thread: j.thread.clone() }
     if out.thread.is_empty() {
         let roles = match rpc(config, "agents.list", "{}", CALL_MS) { .Ok(r) => r, .Err(e) => { out.error = e.why.clone(); return out } }
@@ -856,7 +856,7 @@ priv struct Attachment {
 }
 
 /// The picture as helmd keeps it, so that the chat has it on every computer. None: it stays a file here.
-priv fn upload(config: helm.Config, j: Sending) -> Option<str> needs { http.Client, std.sys.Fs } {
+priv fn upload(config: helm.Config, j: Sending) -> Option<str> needs { http.Client, helm.helmd.Native, std.sys.Fs } {
     let picture = std.sys.Fs.read(j.picture.path) catch { _ => return .None }
     let edge = "helm-${j.message}"
     let body = std.bytes.Bytes.new()

@@ -129,9 +129,36 @@ pub enum Place {
     Tab(str)
 }
 
+/// helmd ends the link over a place it doesn't know the form of (`DesktopLinkUp` in packages/protocol/src/desktop-link.ts), and
+/// addresses come from outside. What can't be asked for is opened by its address instead.
+pub fn is_allowed(what: Place) -> bool {
+    match what {
+        .Chat(id) => is_thread(id)
+        .Page(path) => is_page(path)
+        .Tab(id) => !id.is_empty() && id.len() <= 100
+    }
+}
+/// `thr_` and a ULID.
+priv fn is_thread(id: str) -> bool {
+    if id.len() != 30 || !id.starts_with("thr_") { return false }
+    for i in 4..30 { if !"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(id[i..i + 1]) { return false } }
+    true
+}
+/// `/app/?popout=section:<name>&bare=1`, and `#…` or nothing.
+priv fn is_page(path: str) -> bool {
+    let start = "/app/?popout=section:"
+    if path.len() > 500 || !path.starts_with(start) { return false }
+    let at = start.len()
+    while at < path.len() && path.byte(at) >= 'a' && path.byte(at) <= 'z' { at += 1 }
+    let rest = path[at..path.len()]
+    if at == start.len() || !(rest == "&bare=1" || rest.starts_with("&bare=1#")) { return false }
+    for i in 0..path.len() { if path.byte(i) <= ' ' || path.byte(i) > '~' { return false } }
+    true
+}
+
 /// Asks Ardia's plugin to show something. `to` hears `kind` with "yes" once it has, or "no".
 pub fn show(mut app: helm.App, what: Place, to: str, kind: str) {
-    if !app.link.up { app.tell(to, kind, "no"); return }
+    if !app.link.up || !is_allowed(what) { app.tell(to, kind, "no"); return }
     app.link.count += 1
     let id = "show_${app.link.count}"
     let (name, field, value) = match what {
@@ -174,7 +201,7 @@ priv const LONGEST_WAIT_MS: u64 = 15_000
 priv const LARGEST: u64 = 67_108_864
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
 
-layer helm.link.Needs = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, helm.Core }
+layer helm.link.Needs = { helm.helmd.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, helm.Core }
 
 /// Signs in again and again for as long as the app runs, each time after a longer wait. helmd takes the newest app only.
 pub fn run(move w: Wire) needs { helm.link.Needs } {

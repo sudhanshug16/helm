@@ -145,13 +145,17 @@ static NSMenu *mainMenu(void) {
     return bar;
 }
 
+/// What a second copy of Helm tells the one that has the folder, which is named with it.
+static NSString *const REOPEN = @"dev.helm.mac.reopen";
+static NSString *room;
 /// The file that says which Helm has the folder. A letter in it: that one is ending.
 static int lock = -1;
 
-/// Only one Helm at a time per data folder. False: another one has it and was brought up instead, so this one must end. One
+/// Only one Helm at a time per data folder. False: another one has it and was told to come up, so this one must end. One
 /// that is ending is waited for: helmd's updater ends the old Helm and opens the new one in the same moment.
 int32_t helm_only_one(const uint8_t *folder, size_t length) { @autoreleasepool {
-    NSString *path = [HelmText(folder, length) stringByAppendingPathComponent:@"app.lock"];
+    room = HelmText(folder, length);
+    NSString *path = [room stringByAppendingPathComponent:@"app.lock"];
     // Never closed: macOS lets go of it when the app ends, however that happens. A child must not keep it.
     lock = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock < 0) return 1;
@@ -162,11 +166,9 @@ int32_t helm_only_one(const uint8_t *folder, size_t length) { @autoreleasepool {
         if (pread(lock, &ending, 1, 0) != 1) break;
         usleep(100000);
     }
-    NSURL *own = NSBundle.mainBundle.bundleURL;
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [NSWorkspace.sharedWorkspace openApplicationAtURL:own configuration:[NSWorkspaceOpenConfiguration configuration]
-        completionHandler:^(NSRunningApplication *app, NSError *error) { (void)app; (void)error; dispatch_semaphore_signal(done); }];
-    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    // Opening the app's own bundle again would only find this process.
+    if (![NSProcessInfo.processInfo.arguments containsObject:@"--helm-quiet"])
+        [NSDistributedNotificationCenter.defaultCenter postNotificationName:REOPEN object:room userInfo:nil deliverImmediately:YES];
     return 0;
 }}
 
@@ -211,10 +213,12 @@ void helm_run(void) { @autoreleasepool {
     delegate = [HelmApp new];
     app.delegate = delegate;
     app.mainMenu = mainMenu();
+    [NSDistributedNotificationCenter.defaultCenter addObserverForName:REOPEN object:room queue:NSOperationQueue.mainQueue
+        usingBlock:^(NSNotification *note) { (void)note; HelmPost(@"app", @"reopened", @""); }];
     // A test build can be told things from outside, as if a menu line was pressed: scripts/tell.m. The real app never listens.
-    char own[PATH_MAX];
-    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.helm.desktop"] && realpath(NSBundle.mainBundle.bundlePath.fileSystemRepresentation, own)) {
-        NSString *path = @(own);
+    char bundle[PATH_MAX];
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.helm.desktop"] && realpath(NSBundle.mainBundle.bundlePath.fileSystemRepresentation, bundle)) {
+        NSString *path = @(bundle);
         [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"dev.helm.mac.test.tell" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             // Which app is meant comes first: test builds of several checkouts may run at once.
             NSArray<NSString *> *words = [note.object componentsSeparatedByString:@"\n"];
@@ -256,7 +260,8 @@ int64_t helm_bundle(const uint8_t *what, size_t length, uint8_t *out, size_t roo
 /// Return presses the second button, the safe one.
 void helm_ask(const uint8_t *json, size_t length) { @autoreleasepool {
     NSDictionary *question = HelmJSON(json, length);
-    HelmMain(^{
+    void (^show)(NSTimer *) = ^(NSTimer *timer) {
+        (void)timer;
         NSAlert *alert = [NSAlert new];
         alert.messageText = question[@"title"] ?: @"";
         alert.informativeText = question[@"text"] ?: @"";
@@ -266,7 +271,10 @@ void helm_ask(const uint8_t *json, size_t length) { @autoreleasepool {
         [NSApp activateIgnoringOtherApps:YES];
         BOOL said = [alert runModal] == NSAlertFirstButtonReturn;
         HelmPost(question[@"to"], question[@"kind"], said ? @"yes" : @"no");
-    });
+    };
+    // By a timer: macOS takes all of HelmMain's blocks that wait at once, and those behind this one would stand still until
+    // somebody answers.
+    HelmMain(^{ [NSRunLoop.mainRunLoop addTimer:[NSTimer timerWithTimeInterval:0 repeats:NO block:show] forMode:NSRunLoopCommonModes]; });
 }}
 
 /// Opens an address in one app, or just brings that app up when `url` is empty. `app`: a bundle id, or a path.
