@@ -171,30 +171,82 @@ export function PartErrorCard({
   if (state.status === "ok") return null;
 
   if (state.status === "cached") {
+    const hasRefreshError = Boolean(state.errorKind || state.errorMessage);
+    // Fresh online cache hits are normal live responses — never show a false "saved" warning bar.
+    if (!hasRefreshError && !state.stale) return null;
+    // When offline, the sticky offline bar at the top of the screen already shows the timestamp.
+    if (host.offline && !hasRefreshError) return null;
+
     const when = shortClockTime(state.fetchedAt);
+    const canRetry = state.canRetry !== false && !host.offline;
+    const canFix = (state.canFixWithHelm || state.errorKind === "changed" || state.errorKind === "broken") && !host.offline;
+    const canTell = Boolean(state.canTellOwner ?? host.isCompanyApp) && !host.offline;
+
     return (
       <View
-        accessibilityRole="text"
+        accessibilityRole="alert"
         style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
           backgroundColor: c.goldDark,
           borderColor: c.gold + "55",
           borderWidth: 1,
           borderRadius: 12,
           paddingHorizontal: 12,
           paddingVertical: 8,
+          gap: 6,
         }}
       >
-        <Text style={{ color: c.gold, fontSize: 12, fontWeight: "700", flex: 1 }}>
-          {host.offline
-            ? `Saved from ${when || "earlier"} · offline`
-            : `Showing saved ${noun}${when ? ` from ${when}` : ""}`}
-        </Text>
-        {!host.offline && queryId ? (
-          <Button size="sm" tone="ghost" label="Refresh" onPress={() => host.retrySource(queryId)} />
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Text style={{ color: c.gold, fontSize: 12, fontWeight: "700", flex: 1 }}>
+            {hasRefreshError
+              ? `Couldn't refresh · showing data${when ? ` from ${when}` : ""}`
+              : `Showing saved ${noun}${when ? ` from ${when}` : ""}`}
+          </Text>
+          {!hasRefreshError && canRetry && queryId ? (
+            <Button size="sm" tone="ghost" label="Refresh" onPress={() => host.retrySource(queryId)} />
+          ) : null}
+        </View>
+        {hasRefreshError ? (
+          <View style={s.actions}>
+            {canRetry ? (
+              <Button
+                size="sm"
+                tone="primary"
+                label="Try again"
+                onPress={() => (queryId ? host.retrySource(queryId) : host.refresh())}
+              />
+            ) : null}
+            {canFix ? (
+              <Button
+                size="sm"
+                tone="violet"
+                label="Ask Helm to fix it"
+                onPress={() =>
+                  host.fixWithHelm({
+                    componentId,
+                    queryId,
+                    label: noun,
+                    detail: state.errorMessage ?? `Couldn't refresh ${noun}`,
+                  })
+                }
+              />
+            ) : null}
+            {canTell ? (
+              <Button
+                size="sm"
+                label={reported ? "Owner told" : "Tell the owner"}
+                disabled={reported}
+                onPress={() => {
+                  setReported(true);
+                  host.tellOwner({
+                    componentId,
+                    sourceId: queryId,
+                    title: `Couldn't refresh ${noun}`,
+                    detail: state.errorMessage,
+                  });
+                }}
+              />
+            ) : null}
+          </View>
         ) : null}
       </View>
     );

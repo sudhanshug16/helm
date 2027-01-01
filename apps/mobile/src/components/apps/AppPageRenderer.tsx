@@ -1,8 +1,8 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View, useWindowDimensions } from "react-native";
 import {
   isStudioRecordWidget, readField, resolveStudioProps, studioWidgetOptions,
-  type AppColumnsComponent, type AppDialogComponent, type AppSectionComponent, type AppTabsComponent,
+  type AppColumnsComponent, type AppDialogComponent, type AppDoc, type AppSectionComponent, type AppTabsComponent,
   type ComponentId, type QueryId, type StudioCustomComponent, type StudioFormat, type StudioInputValue,
   type StudioLink, type StudioRecordWidget, type StudioRow, type StudioWidgetComponent,
 } from "@helm/protocol";
@@ -18,10 +18,10 @@ import { FiltersPart } from "./FiltersSheet";
 import { FormPart } from "./FormPart";
 import { MapPart } from "./MapPart";
 import { MediaPart } from "./MediaPart";
-import { PartErrorCard } from "./PartErrorCard";
+import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
 import { TablePart } from "./TablePart";
 import {
-  actionKeyFor, badgeToneFor, displayValue, formatNumber, humanizeValue, present, sourceRows,
+  actionKeyFor, badgeToneFor, connectionForSlot, displayValue, formatNumber, humanizeValue, present, sourceRows,
   toNumber, toneColor, toneOf, type InputValues, type MobileAppHost,
 } from "./types";
 
@@ -133,6 +133,10 @@ function SourceNotice({
   const s = useUi();
   const c = useThemeColors();
   if (!query) return <Text style={s.muted}>Nothing connected to {noun} yet.</Text>;
+  const queryDef = host.doc.queries[query];
+  const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+  const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
+  if (connMatch && connMatch.state !== "matched") return null;
   const state = host.pageData?.sources[query];
   if (!state) {
     return host.loading ? (
@@ -148,6 +152,156 @@ function SourceNotice({
     return <PartErrorCard host={host} state={state} queryId={query} componentId={cid} noun={noun} />;
   }
   return null;
+}
+
+type StatWidget = Extract<StudioWidgetComponent, { kind: "progress" | "stat" }>;
+
+function isStatWidget(comp: AppDoc["components"][ComponentId] | undefined): comp is StatWidget {
+  return Boolean(comp && comp.type === "widget" && comp.kind === "stat");
+}
+
+/**
+ * Compact horizontal row of KPI stat tiles:
+ * - 2–3 numbers sit side-by-side in a single ~64px row at 360–390px normal text so the first record stays above the fold.
+ * - At large text (1.3×) or with 4+ numbers, stays a single compact horizontal swipeable strip instead of stacking 300px tall.
+ */
+function StatStrip({
+  host,
+  items,
+}: {
+  host: MobileAppHost;
+  items: { cid: ComponentId; widget: StatWidget }[];
+}) {
+  const s = useUi();
+  const c = useThemeColors();
+  const { width, fontScale } = useWindowDimensions();
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  // Available inner width inside the 14px-padded page.
+  const innerWidth = Math.max(280, Math.min(width, 620) - 28);
+  const gap = 8;
+  // Estimate the comfortable tile width needed so labels never clip mid-word ("Available d...").
+  const longestLabel = items.reduce((max, item) => Math.max(max, item.widget.label.trim().length), 0);
+  const hasDot = items.some((item) => Boolean(item.widget.tone && item.widget.tone !== "neutral"));
+  const neededPerTile = Math.ceil((longestLabel * 7.2 + (hasDot ? 14 : 0) + 24) * Math.min(scale, 1.35));
+  const minTileWidth = Math.max(items.length <= 2 ? 128 : 112, Math.min(184, neededPerTile));
+  const fitsSideBySide = items.length <= 3 && (items.length * minTileWidth + (items.length - 1) * gap) <= innerWidth;
+
+  const renderTile = ({ cid, widget }: { cid: ComponentId; widget: StatWidget }) => {
+    const query = widget.query;
+    const state = query ? host.pageData?.sources[query] : undefined;
+    const rows = sourceRows(state);
+    const first = rows?.[0];
+    const bound = widget.valueField && first ? readField(first, widget.valueField) : undefined;
+    const queryDef = query ? host.doc.queries[query] : undefined;
+    const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+    const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
+    const waitingForConn = Boolean(connMatch && connMatch.state !== "matched");
+
+    if (query && !rows && !waitingForConn && state && state.status !== "ok") {
+      return (
+        <View key={cid} style={{ width: fitsSideBySide ? undefined : Math.max(220, innerWidth * 0.78), flex: fitsSideBySide ? 1 : undefined, minWidth: 0 }}>
+          <PartErrorCard host={host} state={state} queryId={query} componentId={cid} noun={widget.label} />
+        </View>
+      );
+    }
+
+    const raw = waitingForConn ? undefined : bound !== undefined ? bound : widget.value;
+    const n = toNumber(raw);
+    const ink = toneColor(c, widget.tone);
+    const showDot = Boolean(widget.tone && widget.tone !== "neutral");
+    const ownWidth = Math.max(
+      110,
+      Math.ceil((widget.label.trim().length * 7.2 + (showDot ? 14 : 0) + 26) * Math.min(scale, 1.35)),
+    );
+
+    return (
+      <View
+        key={cid}
+        style={[
+          s.panel,
+          {
+            flex: fitsSideBySide ? 1 : undefined,
+            minWidth: fitsSideBySide ? 0 : ownWidth,
+            borderRadius: 14,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            gap: 2,
+          },
+        ]}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
+          {showDot ? <StatusDot tone={toneOf(widget.tone)} size={6} /> : null}
+          <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.muted, fontSize: 12, lineHeight: 16, flexShrink: 1 }}>
+            {widget.label}
+          </Text>
+        </View>
+        <Text
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.75}
+          style={{ fontSize: 22, fontWeight: "800", letterSpacing: -0.6, color: waitingForConn ? c.muted : ink, lineHeight: 28 }}
+        >
+          {waitingForConn ? "—" : n === undefined ? displayValue(raw) : formatNumber(n)}
+          {!waitingForConn && widget.unit ? <Text style={{ fontSize: 12, color: c.muted, fontWeight: "600" }}> {widget.unit}</Text> : null}
+        </Text>
+      </View>
+    );
+  };
+
+  if (fitsSideBySide) {
+    return (
+      <View style={{ flexDirection: "row", alignItems: "stretch", gap }}>
+        {items.map(renderTile)}
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={{ gap, paddingRight: 4, alignItems: "stretch" }}
+    >
+      {items.map(renderTile)}
+    </ScrollView>
+  );
+}
+
+/** Render a sequence of parts, automatically grouping consecutive `stat` widgets into one compact `StatStrip`. */
+function PartList({
+  host,
+  ids,
+  depth = 0,
+  gap = 12,
+}: {
+  host: MobileAppHost;
+  ids: readonly ComponentId[];
+  depth?: number;
+  gap?: number;
+}) {
+  const nodes: ReactNode[] = [];
+  let i = 0;
+  while (i < ids.length) {
+    const cid = ids[i]!;
+    const comp = host.doc.components[cid];
+    if (isStatWidget(comp)) {
+      const group: { cid: ComponentId; widget: StatWidget }[] = [{ cid, widget: comp }];
+      let j = i + 1;
+      while (j < ids.length) {
+        const nextId = ids[j]!;
+        const nextComp = host.doc.components[nextId];
+        if (!isStatWidget(nextComp)) break;
+        group.push({ cid: nextId, widget: nextComp });
+        j++;
+      }
+      nodes.push(<StatStrip key={`stats-${cid}`} host={host} items={group} />);
+      i = j;
+      continue;
+    }
+    nodes.push(<PartNode key={cid} host={host} cid={cid} depth={depth} />);
+    i++;
+  }
+  return <View style={{ gap }}>{nodes}</View>;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -180,11 +334,7 @@ function SectionContainer({ host, component, depth }: { host: MobileAppHost; com
       ) : null}
 
       {!collapsed ? (
-        <View style={{ gap: 12 }}>
-          {component.children.map((childId) => (
-            <PartNode key={childId} host={host} cid={childId} depth={depth + 1} />
-          ))}
-        </View>
+        <PartList host={host} ids={component.children} depth={depth + 1} gap={12} />
       ) : null}
     </View>
   );
@@ -210,30 +360,40 @@ function TabsContainer({ host, component, depth }: { host: MobileAppHost; compon
         ))}
       </ScrollView>
       {currentTab ? (
-        <View style={{ gap: 12 }}>
-          {currentTab.children.length === 0 ? (
-            <Text style={s.muted}>Nothing on this tab yet.</Text>
-          ) : (
-            currentTab.children.map((childId) => (
-              <PartNode key={childId} host={host} cid={childId} depth={depth + 1} />
-            ))
-          )}
-        </View>
+        currentTab.children.length === 0 ? (
+          <Text style={s.muted}>Nothing on this tab yet.</Text>
+        ) : (
+          <PartList host={host} ids={currentTab.children} depth={depth + 1} gap={12} />
+        )
       ) : null}
     </View>
   );
 }
 
-/** On phone widths, columns stack cleanly vertically so nothing overflows or squishes. */
+/** On phone widths, stat-only columns become one compact horizontal strip; other columns stack cleanly vertically. */
 function ColumnsContainer({ host, component, depth }: { host: MobileAppHost; component: AppColumnsComponent; depth: number }) {
+  const statItems: { cid: ComponentId; widget: StatWidget }[] = [];
+  let allSingleStats = component.columns.length > 0;
+  for (const col of component.columns) {
+    if (col.children.length !== 1) {
+      allSingleStats = false;
+      break;
+    }
+    const childId = col.children[0]!;
+    const childComp = host.doc.components[childId];
+    if (!isStatWidget(childComp)) {
+      allSingleStats = false;
+      break;
+    }
+    statItems.push({ cid: childId, widget: childComp });
+  }
+  if (allSingleStats) {
+    return <StatStrip host={host} items={statItems} />;
+  }
   return (
     <View style={{ gap: 12 }}>
       {component.columns.map((col) => (
-        <View key={col.id} style={{ gap: 12 }}>
-          {col.children.map((childId) => (
-            <PartNode key={childId} host={host} cid={childId} depth={depth + 1} />
-          ))}
-        </View>
+        <PartList key={col.id} host={host} ids={col.children} depth={depth + 1} gap={12} />
       ))}
     </View>
   );
@@ -648,7 +808,9 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
     case "alert": {
       if (notice) return notice;
       const text = bound === undefined ? widget.text : widget.kind === "badge" ? humanizeValue(displayValue(bound)) : displayValue(bound);
-      if (widget.kind === "heading") return <Text style={[s.subheading, { color: toneColor(c, widget.tone) }]}>{text}</Text>;
+      if (widget.kind === "heading") {
+        return <Text style={{ fontSize: 16, fontWeight: "700", lineHeight: 22, letterSpacing: -0.2, color: toneColor(c, widget.tone) }}>{text}</Text>;
+      }
       if (widget.kind === "markdown") return text.trim() ? <MarkdownText text={text} /> : null;
       if (widget.kind === "badge") return <View style={{ alignItems: "flex-start" }}><Chip label={text || "—"} tone={toneOf(widget.tone)} selected /></View>;
       return <Banner tone={toneOf(widget.tone ?? "accent")} title={widget.label} body={text} />;
@@ -698,20 +860,8 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       if (notice) return notice;
       const raw = bound !== undefined ? bound : widget.value;
       const n = toNumber(raw);
-      const ink = toneColor(c, widget.tone);
       if (widget.kind === "stat") {
-        return (
-          <View style={[s.panel, { padding: 14, gap: 4 }]}>
-            <View style={s.row}>
-              {widget.tone && widget.tone !== "neutral" ? <StatusDot tone={toneOf(widget.tone)} /> : null}
-              <Text style={s.muted}>{widget.label}</Text>
-            </View>
-            <Text style={{ fontSize: 30, fontWeight: "800", letterSpacing: -0.8, color: ink }}>
-              {n === undefined ? displayValue(raw) : formatNumber(n)}
-              {widget.unit ? <Text style={{ fontSize: 15, color: c.muted }}> {widget.unit}</Text> : null}
-            </Text>
-          </View>
-        );
+        return <StatStrip host={host} items={[{ cid, widget }]} />;
       }
       const max = widget.max ?? 100;
       const percent = n === undefined ? 0 : Math.max(0, Math.min(100, (n / max) * 100));
@@ -892,11 +1042,27 @@ export function AppPageRenderer({ host }: { host: MobileAppHost }) {
       />
     );
   }
+  // Show one calm connection question per unique non-matched slot at the top of the page.
+  const pendingConnections: NonNullable<typeof host.pageData>["connections"] = [];
+  const seenSlots = new Set<string>();
+  for (const conn of host.pageData?.connections ?? []) {
+    if (conn.state === "matched" || seenSlots.has(conn.slot)) continue;
+    seenSlots.add(conn.slot);
+    pendingConnections.push(conn);
+  }
+
   return (
-    <View style={{ gap: 14 }}>
-      {page.components.map((cid) => (
-        <PartNode key={cid} host={host} cid={cid} />
+    <View style={{ gap: 12 }}>
+      {pendingConnections.map((conn) => (
+        <ConnectionPromptCard
+          key={conn.slot}
+          match={conn}
+          offline={host.offline}
+          onBind={host.bindSlot}
+          onRefresh={host.refresh}
+        />
       ))}
+      <PartList host={host} ids={page.components} gap={12} />
     </View>
   );
 }

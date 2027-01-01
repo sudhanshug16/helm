@@ -340,6 +340,7 @@ export const CompanySetupItemStatusSchema = z.object({
   state: z.enum(["on", "removed_here", "removed_upstream", "conflict"]),
   release: z.number().int().nonnegative(),
   must: z.boolean(),
+  canGoBack: z.boolean().optional(),
   conflicts: z.array(ConflictSchema),
 });
 export type CompanySetupItemStatus = z.infer<typeof CompanySetupItemStatusSchema>;

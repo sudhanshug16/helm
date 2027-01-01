@@ -480,7 +480,7 @@ function openLinkDefault(url: string, router: ReturnType<typeof useRouter>) {
   const debug = parseChatDebugUri(url);
   if (debug) {
     if (debug.kind === "thread") router.push(`/thread/${debug.threadId}` as Href);
-    else router.push(`/studio/${debug.appId}` as Href);
+    else router.push(`/app/${debug.appId}` as Href);
     return;
   }
   if (/^helm:\/\/join\b/i.test(url) && parseHubJoinLink(url)) {

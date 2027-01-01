@@ -6,10 +6,10 @@ import {
 } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, EmptyState, ModalSheet, monoFont, useUi } from "../ui";
-import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
+import { PartErrorCard } from "./PartErrorCard";
 import {
-  actionKeyFor, badgeToneFor, connectionForSlot, displayValue, present, primaryRowLabel,
-  readTableCell, sourceRows, type MobileAppHost,
+  actionKeyFor, badgeToneFor, connectionForSlot, displayValue, pageHasSearchControl, present, primaryRowLabel,
+  readTableCell, searchA11yLabel, searchPlaceholder, sourceRows, type MobileAppHost,
 } from "./types";
 
 function rangeSummary(
@@ -62,6 +62,11 @@ export function TablePart({
   const selected = host.selected(cid);
   const page = state?.page ?? host.entry.state.pages?.[query!] ?? 1;
   const pageSize = state?.pageSize ?? (queryDef?.kind === "list" ? queryDef.pageSize ?? 25 : 25);
+  const hasPageSearch = useMemo(
+    () => pageHasSearchControl(host.doc, host.entry.pageId),
+    [host.doc, host.entry.pageId],
+  );
+  const waitingForConnection = Boolean(connMatch && connMatch.state !== "matched");
 
   // Pick which columns serve as title, subtitle, status badge, and secondary fields on each mobile card.
   const layout = useMemo(() => {
@@ -169,15 +174,15 @@ export function TablePart({
     <View style={{ gap: 10 }}>
       {/* Section heading + count + quiet Sort button (sheet, never a row of sort chips) */}
       {component.title || countLine || (sortable.length > 0 && query) ? (
-        <View style={s.spread}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           {component.title ? (
-            <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flex: 1 }}>
+            <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flexShrink: 1, minWidth: 0 }}>
               {component.title}
             </Text>
           ) : (
             <View style={{ flex: 1 }} />
           )}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {countLine ? <Text style={[s.muted, { fontWeight: "600" }]}>{countLine}</Text> : null}
             {sortable.length > 0 && query ? (
               <Button
@@ -193,19 +198,19 @@ export function TablePart({
         </View>
       ) : null}
 
-      {/* Inline quick search when many rows are loaded and no dedicated filter bar is needed */}
-      {rows && rows.length > 6 ? (
-        <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 12, minHeight: 40 }}>
+      {/* Inline quick search only when the page has no dedicated search/filter bar */}
+      {!hasPageSearch && rows && rows.length > 6 ? (
+        <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 40 }}>
           <Text style={{ color: c.muted, fontSize: 14, marginRight: 6 }}>⌕</Text>
           <TextInput
             value={quickFind}
             onChangeText={setQuickFind}
-            placeholder={`Search ${noun.toLowerCase()}…`}
+            placeholder={searchPlaceholder(noun)}
             placeholderTextColor={c.muted}
             autoCapitalize="none"
             autoCorrect={false}
-            accessibilityLabel={`Search ${noun}`}
-            style={{ flex: 1, color: c.text, fontSize: 14, paddingVertical: 6 }}
+            accessibilityLabel={searchA11yLabel(noun)}
+            style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 14, paddingVertical: 6 }}
           />
           {quickFind ? (
             <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setQuickFind("")}>
@@ -237,18 +242,8 @@ export function TablePart({
         </ModalSheet>
       ) : null}
 
-      {/* Connection prompt if slot is missing/needs sign-in/consent */}
-      {connMatch && connMatch.state !== "matched" ? (
-        <ConnectionPromptCard
-          match={connMatch}
-          offline={host.offline}
-          onBind={host.bindSlot}
-          onRefresh={host.refresh}
-        />
-      ) : null}
-
-      {/* Source error or cached banner (never hides last-known rows!) */}
-      {state && state.status !== "ok" ? (
+      {/* Source error or cached banner (never hides last-known rows; stays quiet while waiting on top connection prompt) */}
+      {!waitingForConnection && state && state.status !== "ok" ? (
         <PartErrorCard
           host={host}
           state={state}
@@ -323,7 +318,7 @@ export function TablePart({
                       if (!present(val)) return null;
                       return (
                         <View key={col.id ?? `${col.field}-${colIdx}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 12, width: 74, flexShrink: 0 }}>
+                          <Text numberOfLines={2} style={{ color: c.muted, fontSize: 12, width: "34%", maxWidth: 112, flexShrink: 0 }}>
                             {col.label}
                           </Text>
                           <View style={{ flex: 1, minWidth: 0 }}>{renderCellInline(col, row, "meta")}</View>
@@ -400,7 +395,7 @@ export function TablePart({
                           <Button
                             key={btn.id ?? btnIdx}
                             size="sm"
-                            tone={btn.tone === "danger" ? "danger" : btn.tone === "accent" ? "primary" : "normal"}
+                            tone={btn.tone === "danger" ? "danger" : "normal"}
                             label={btn.label}
                             disabled={host.offline}
                             onPress={() =>

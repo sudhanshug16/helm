@@ -203,6 +203,59 @@ export function shortClockTime(iso?: string | null): string {
     : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
+/** Human-friendly date and time for update lists (e.g. "2 Jan, 03:15"). */
+export function formatUpdateDate(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const day = d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return `${day}, ${time}`;
+}
+
+/** True when update words describe an actual change rather than an empty or no-op sync message. */
+export function isRealUpdateWords(words?: string | null): boolean {
+  const clean = (words ?? "").trim().replace(/[.!]+$/, "").toLowerCase();
+  if (!clean) return false;
+  return clean !== "everything is up to date" && clean !== "up to date" && clean !== "no changes";
+}
+
+/** Build a clean search placeholder without double-prefixing "Search search ...". */
+export function searchPlaceholder(label?: string | null): string {
+  const clean = (label ?? "").trim();
+  if (!clean) return "Search…";
+  return /^search\b/i.test(clean) ? `${clean}…` : `Search ${clean.toLowerCase()}…`;
+}
+
+/** Build a clean search accessibility label without double-prefixing "Search Search ...". */
+export function searchA11yLabel(label?: string | null): string {
+  const clean = (label ?? "").trim();
+  if (!clean) return "Search";
+  return /^search\b/i.test(clean) ? clean : `Search ${clean}`;
+}
+
+/** True when the given page already renders a search input (a `filters` part with a text field or a `search` widget). */
+export function pageHasSearchControl(doc: AppDoc, pageId: PageId): boolean {
+  const page = doc.pages[pageId];
+  if (!page) return false;
+  const seen = new Set<ComponentId>();
+  const visit = (ids: readonly ComponentId[]): boolean => {
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const comp = doc.components[id];
+      if (!comp) continue;
+      if (comp.type === "filters" && comp.fields.some((f) => f.input === "text")) return true;
+      if (comp.type === "widget" && comp.kind === "search") return true;
+      if (comp.type === "section" && visit(comp.children)) return true;
+      if (comp.type === "tabs" && comp.tabs.some((tab) => visit(tab.children))) return true;
+      if (comp.type === "columns" && comp.columns.some((col) => visit(col.children))) return true;
+    }
+    return false;
+  };
+  return visit(page.components);
+}
+
 export function present(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
 }

@@ -143,4 +143,33 @@ describe("Mobile UiPart (native blocks, sandboxed WebView, fallback)", () => {
     expect(isAllowedMobileSandboxUrl("https://evil.example")).toBe(false);
     expect(isAllowedMobileSandboxUrl("file:///etc/passwd")).toBe(false);
   });
+
+  test("humanizes table badge values instead of showing raw enum tokens", async () => {
+    const ui = makeUi({
+      title: "Today's Late Rush Orders",
+      kind: "blocks",
+      payload: {
+        blocks: [
+          {
+            type: "table",
+            rowIdKey: "id",
+            title: "Rush queue",
+            columns: [
+              { key: "id", label: "Order" },
+              { key: "status", label: "Status", kind: "badge" },
+            ],
+            rows: [
+              { id: "LD-100001", status: "OUT_FOR_DELIVERY" },
+              { id: "LD-100002", status: "washing" },
+            ],
+          },
+        ],
+      },
+    });
+    const view = await dom.mount(<UiPart ui={ui} />);
+    const txt = view.text();
+    expect(txt).toContain("Out for delivery");
+    expect(txt).toContain("Washing");
+    expect(txt).not.toContain("OUT_FOR_DELIVERY");
+  });
 });

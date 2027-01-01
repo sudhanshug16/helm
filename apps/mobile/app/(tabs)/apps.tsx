@@ -10,7 +10,7 @@ import {
 } from "../../src/components/ui";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
-import { shortClockTime, timeAgo } from "../../src/components/apps/types";
+import { isRealUpdateWords, shortClockTime, timeAgo } from "../../src/components/apps/types";
 import { runStatusLabel } from "../../src/components/chat";
 import { errorText, useHelm, usePodNames, usePolled } from "../../src/lib/helm";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
@@ -286,7 +286,10 @@ export default function AppsScreen() {
   const currentSchedules = (schedules ?? []).filter((item) => !isPastSchedule(item));
   const pastSchedules = (schedules ?? []).filter(isPastSchedule);
 
-  const appRow = (app: AppSummary) => (
+  const appRow = (app: AppSummary) => {
+    const hasRealNews = Boolean(app.hasNews && (!app.news || isRealUpdateWords(app.news.words)));
+    const newsSummary = app.news && isRealUpdateWords(app.news.words) ? app.news.words.trim() : undefined;
+    return (
     <Pressable
       key={app.id}
       accessibilityRole="button"
@@ -306,6 +309,7 @@ export default function AppsScreen() {
                 borderColor: app.origin ? c.accent + "55" : c.line,
                 alignItems: "center",
                 justifyContent: "center",
+                flexShrink: 0,
               }}
             >
               <Text style={{ fontSize: 18, fontWeight: "800", color: app.origin ? c.accent : c.text }}>
@@ -317,7 +321,7 @@ export default function AppsScreen() {
                 <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flexShrink: 1 }}>
                   {app.name}
                 </Text>
-                {app.hasNews ? <StatusDot tone="accent" size={8} /> : null}
+                {hasRealNews ? <StatusDot tone="accent" size={8} /> : null}
               </View>
               {app.about ? (
                 <Text numberOfLines={1} style={s.muted}>{app.about}</Text>
@@ -325,26 +329,35 @@ export default function AppsScreen() {
                 <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text>
               )}
             </View>
-            <Text style={{ color: c.muted, fontSize: 22 }}>›</Text>
+            <Text style={{ color: c.muted, fontSize: 22, flexShrink: 0 }}>›</Text>
           </View>
 
-          {(app.about || app.hasNews || app.conflictCount > 0) ? (
-            <View style={[s.actions, { paddingLeft: 50 }]}>
-              {app.hasNews ? <Chip label="What's new" tone="accent" selected /> : null}
-              {app.conflictCount > 0 ? (
-                <Chip
-                  label={app.conflictCount === 1 ? "1 question" : `${app.conflictCount} questions`}
-                  tone="gold"
-                  selected
-                />
+          {(app.about || hasRealNews || app.conflictCount > 0) ? (
+            <View style={{ paddingLeft: 50, gap: 4 }}>
+              {hasRealNews ? (
+                <Text numberOfLines={1} style={{ color: c.accent, fontSize: 12.5, fontWeight: "600" }}>
+                  {newsSummary ? `What's new: ${newsSummary}` : "What's new"}
+                </Text>
               ) : null}
-              {app.about ? <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text> : null}
+              {(app.conflictCount > 0 || app.about) ? (
+                <View style={s.actions}>
+                  {app.conflictCount > 0 ? (
+                    <Chip
+                      label={app.conflictCount === 1 ? "1 question" : `${app.conflictCount} questions`}
+                      tone="gold"
+                      selected
+                    />
+                  ) : null}
+                  {app.about ? <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text> : null}
+                </View>
+              ) : null}
             </View>
           ) : null}
         </View>
       )}
     </Pressable>
-  );
+    );
+  };
 
   const scheduleCard = (item: TriggerView, past = false) => {
     const tz = item.when.kind === "event" ? undefined : item.when.timezone;
@@ -519,7 +532,7 @@ export default function AppsScreen() {
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel="Search apps"
-                  style={{ flex: 1, color: c.text, fontSize: 15, paddingVertical: 8 }}
+                  style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 15, paddingVertical: 8 }}
                 />
                 {search ? (
                   <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setSearch("")}>
@@ -541,7 +554,7 @@ export default function AppsScreen() {
                     returnKeyType="go"
                     onSubmitEditing={() => void startNewApp()}
                     accessibilityLabel="What should it do?"
-                    style={[s.input, { flex: 1 }]}
+                    style={[s.input, { flex: 1, minWidth: 0 }]}
                   />
                   <Button
                     tone="primary"
@@ -549,6 +562,7 @@ export default function AppsScreen() {
                     loading={busy === "create-app"}
                     disabled={!online || !newIdea.trim() || Boolean(busy)}
                     onPress={() => void startNewApp()}
+                    style={{ flexShrink: 0 }}
                   />
                 </View>
                 {!online ? (
@@ -629,6 +643,7 @@ export default function AppsScreen() {
                               loading={busy === `install-${item.hubAppId}`}
                               disabled={!online || Boolean(busy)}
                               onPress={() => void installCatalogueApp(item)}
+                              style={{ flexShrink: 0 }}
                             />
                           </View>
                         </View>
