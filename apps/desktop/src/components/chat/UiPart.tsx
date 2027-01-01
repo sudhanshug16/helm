@@ -229,7 +229,7 @@ export function UiActionConfirmModal({
             className="btn btn-primary"
             onClick={onConfirm}
           >
-            {busy ? "Running…" : "Confirm"}
+            {busy ? "Working…" : "Confirm"}
           </button>
         </div>
       </div>

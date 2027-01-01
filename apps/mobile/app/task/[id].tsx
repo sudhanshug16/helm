@@ -346,7 +346,7 @@ export default function TaskDetail() {
               <View style={[s.panel, { alignItems: "flex-start" }]}>
                 <Text style={s.subheading}>No task thread yet</Text>
                 <Text style={s.muted}>Start a thread to talk with the agent about this task, or dispatch it to have an agent pick it up.</Text>
-                <Button label="Start task thread" tone="primary" loading={busy === "thread"} disabled={!live || Boolean(busy)} onPress={() => void startThread()} />
+                <Button label="Start task chat" tone="primary" loading={busy === "thread"} disabled={!live || Boolean(busy)} onPress={() => void startThread()} />
               </View>
             </ScrollView>
           ) : (

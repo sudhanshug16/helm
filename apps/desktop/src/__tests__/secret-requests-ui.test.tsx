@@ -193,7 +193,7 @@ describe("SecretRequestCard", () => {
     const html = renderToStaticMarkup(<SecretRequestsStrip />);
     expect(html).toContain("Secret requests");
     expect(html).toContain("Connect Stripe");
-    expect(html.match(/Open thread/g)).toHaveLength(1);
+    expect(html.match(/Open chat/g)).toHaveLength(1);
   });
 
   test("secret values never reach persistent storage", () => {

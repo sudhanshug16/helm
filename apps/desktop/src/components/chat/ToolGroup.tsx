@@ -152,7 +152,7 @@ function ToolCallInspector({ call, source }: { call: ToolCall; source?: ToolCall
         : loadError
           ? (
             <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
-              <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
+              <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when your computer is back."}</span>
               <button type="button" className="btn h-6 shrink-0 px-2 text-2xs" onClick={retry}><RotateCcw size={11} /> Retry</button>
             </div>
           )

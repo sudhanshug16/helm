@@ -157,7 +157,7 @@ test("a load cut off by a dropped connection finishes by itself once the pod is 
   row("Old first").press!();
   await shows("Could not load details");
   await pod.refreshHealth();
-  await shows("Offline. Details load when the pod reconnects.");
+  await shows("Offline. Details load when Helm reconnects.");
   down = false;
   await pod.refreshHealth();
   await shows("old output A");

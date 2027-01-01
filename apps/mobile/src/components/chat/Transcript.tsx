@@ -119,12 +119,14 @@ function RenderMessageBlocks({
   onLoadDetails,
   onOpenLink,
   onJumpToMessage,
+  onSendMessage,
 }: {
   blocks: readonly MessageBlock[];
   cached: boolean;
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
+  onSendMessage?: (text: string) => void | Promise<void>;
 }) {
   const attachments: Extract<MessagePart, { kind: "attachment" }>["attachment"][] = [];
   const elements: React.ReactNode[] = [];
@@ -151,7 +153,7 @@ function RenderMessageBlocks({
         elements.push(<MarkdownText key={`text-${index}`} text={part.markdown} cached={cached} onOpenLink={onOpenLink} />);
         break;
       case "ui":
-        elements.push(<UiPart key={`ui-${part.ui.id}`} ui={part.ui} call={part.call} onOpenLink={onOpenLink} />);
+        elements.push(<UiPart key={`ui-${part.ui.id}`} ui={part.ui} call={part.call} onOpenLink={onOpenLink} onSendMessage={onSendMessage} />);
         break;
       case "context":
         elements.push(<ContextChips key={`ctx-${index}`} parts={[part]} align="start" />);
@@ -269,6 +271,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
   onLoadDetails,
   onOpenLink,
   onJumpToMessage,
+  onSendMessage,
 }: {
   row: Extract<TimelineRow, { kind: "message" }>;
   roleName?: string;
@@ -276,6 +279,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
+  onSendMessage?: (text: string) => void | Promise<void>;
 }) {
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
@@ -301,6 +305,7 @@ const AgentMessageRow = memo(function AgentMessageRow({
           onLoadDetails={onLoadDetails}
           onOpenLink={onOpenLink}
           onJumpToMessage={onJumpToMessage}
+          onSendMessage={onSendMessage}
         />
       </Pressable>
 
@@ -325,11 +330,13 @@ const LiveMessageRow = memo(function LiveMessageRow({
   roleName,
   onOpenLink,
   onJumpToMessage,
+  onSendMessage,
 }: {
   row: Extract<TimelineRow, { kind: "live" }>;
   roleName?: string;
   onOpenLink?: (url: string) => void;
   onJumpToMessage?: (messageId: string) => void;
+  onSendMessage?: (text: string) => void | Promise<void>;
 }) {
   const c = useThemeColors();
   const hasBlocks = row.blocks.length > 0;
@@ -345,6 +352,7 @@ const LiveMessageRow = memo(function LiveMessageRow({
           cached={false}
           onOpenLink={onOpenLink}
           onJumpToMessage={onJumpToMessage}
+          onSendMessage={onSendMessage}
         />
       ) : (
         <TypingDots />
@@ -589,6 +597,7 @@ export interface TranscriptRowCallbacks {
   onOpenThread: (threadId: ThreadId) => void;
   onOpenLink?: (url: string) => void;
   onJumpToMessage: (messageId: string) => void;
+  onSendMessage?: (text: string) => void | Promise<void>;
 }
 
 /** Single memoized transcript row renderer for every `TimelineRow` kind + unsent outbox messages. */
@@ -618,6 +627,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           roleName={callbacks.roleName}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
+          onSendMessage={callbacks.onSendMessage}
         />
       );
     case "tools":
@@ -657,6 +667,7 @@ export const TranscriptRowView = memo(function TranscriptRowView({
           onLoadDetails={callbacks.onLoadDetails}
           onOpenLink={callbacks.onOpenLink}
           onJumpToMessage={callbacks.onJumpToMessage}
+          onSendMessage={callbacks.onSendMessage}
         />
       );
     case "event":

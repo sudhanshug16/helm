@@ -445,3 +445,73 @@ test("long chat streaming benchmark: 0 historical Markdown re-parses per streame
   expect(markdownParseStats.blocks).toBeLessThanOrEqual(words + 2);
   expect(medianMs).toBeLessThan(25);
 });
+
+test("chats.uiAction on phone: form action asks for confirmation and executes when confirmed", async () => {
+  const threadId = newId("thread");
+  const uiId = newId("chatUi");
+  const toolCallId = "tc_form_ui";
+  const ui: ChatUi = {
+    id: uiId,
+    threadId,
+    toolCallId,
+    title: "Post Adjustment",
+    kind: "blocks",
+    fallback: "Adjustment form for EU-2026-03-B.",
+    payload: {
+      blocks: [
+        {
+          type: "form",
+          title: "Journal Entry",
+          submitLabel: "Post Entry",
+          action: "post_journal",
+          fields: [{ name: "batch", label: "Batch", type: "text", defaultValue: "EU-2026-03-B", required: true }],
+        },
+      ],
+      actions: [{ name: "post_journal", server: "finance", tool: "create_entry", confirm: true }],
+    },
+    createdAt: "2026-06-01T10:00:00.000Z",
+  };
+  const reply = messageFixture({
+    threadId,
+    authorType: "agent",
+    authorName: "Helm",
+    content: "Review and post below.",
+    toolCalls: [{ id: toolCallId, tool: "helm_show", input: { title: ui.title }, status: "succeeded", output: `shown as ${uiId}` }],
+    order: [{ text: 22 }, { tool: toolCallId }],
+  });
+
+  const actionCalls: Array<Record<string, unknown>> = [];
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "threads.messages": () => ({ items: [reply] }),
+    "runs.list": () => ({ items: [] }),
+    "chats.uis": () => ({ items: [ui] }),
+    "chats.uiAction": (params) => {
+      const p = params as { uiId: string; action: string; arguments: Record<string, unknown>; confirmed: boolean };
+      actionCalls.push(p);
+      if (!p.confirmed) {
+        return { status: "confirm_required", summary: { action: p.action, server: "finance", tool: "create_entry", arguments: p.arguments, readOnly: false } };
+      }
+      return { status: "ok", result: { entryId: "je_42" } };
+    },
+    "threads.markRead": () => ({ ok: true }),
+    "mesh.pods.list": () => ({ pods: [] }),
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  streamStore.start();
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online", "pod online");
+
+  screen = await openScreen(createElement(ThreadConversation, { threadId, roleName: "Helm" }));
+  await until(() => screen!.text().includes("Post Adjustment") && screen!.labelled("Post Entry").length > 0, "form UI rendered");
+
+  screen!.labelled("Post Entry")[0]!.press!();
+  await until(() => actionCalls.length === 1 && screen!.text().includes("finance / create_entry"), "confirmation modal");
+  expect(actionCalls[0]).toEqual({ uiId, action: "post_journal", arguments: { batch: "EU-2026-03-B" }, confirmed: false });
+  expect(screen!.text()).toContain("EU-2026-03-B");
+
+  screen!.labelled("Confirm")[0]!.press!();
+  await until(() => actionCalls.length === 2 && screen!.text().includes("Done: “post_journal”."), "action completed");
+  expect(actionCalls[1]).toEqual({ uiId, action: "post_journal", arguments: { batch: "EU-2026-03-B" }, confirmed: true });
+});

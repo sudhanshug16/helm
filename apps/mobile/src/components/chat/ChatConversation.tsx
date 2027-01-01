@@ -397,6 +397,18 @@ export function ThreadConversation({
   const retryOutbox = useCallback((id: MessageId) => outbox.retry(id), []);
   const discardOutbox = useCallback((id: MessageId) => outbox.discard(id), []);
 
+  const sendFollowUpText = useCallback((text: string) => {
+    const content = text.trim();
+    if (!content || readOnly) return;
+    try {
+      outbox.send({ threadId, content, files: [] });
+      setError(undefined);
+      nearBottomRef.current = true;
+    } catch (failure) {
+      setError(errorText(failure));
+    }
+  }, [readOnly, threadId]);
+
   const callbacks = useMemo<TranscriptRowCallbacks>(() => ({
     roleName,
     commandsRunning,
@@ -412,9 +424,10 @@ export function ThreadConversation({
     onDiscardOutbox: discardOutbox,
     onOpenThread: openThread,
     onJumpToMessage: jumpToMessage,
+    onSendMessage: sendFollowUpText,
   }), [
     commandsRunning, discardOutbox, dismissedRunId, jumpToMessage, loadDetails,
-    machineLabelFor, openThread, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed,
+    machineLabelFor, openThread, retry, retryLabelFor, retryOutbox, retrying, roleName, runMissed, sendFollowUpText,
   ]);
 
   const renderItem = useCallback(
@@ -492,7 +505,7 @@ export function ThreadConversation({
                   body={
                     online
                       ? `Say hello${roleName ? ` to ${roleName}` : ""} — replies stream in live.`
-                      : "Messages will load when the pod reconnects."
+                      : "Messages will load when Helm reconnects."
                   }
                 />
               </View>
@@ -567,8 +580,8 @@ export function ThreadConversation({
           {!online ? (
             <Banner
               tone="gold"
-              title="Pod offline"
-              body={connection.state === "unpaired" ? "Pair a pod to chat." : "Messages wait on this phone and are sent when a pod answers."}
+              title="Offline"
+              body={connection.state === "unpaired" ? "Connect a computer to chat." : "Messages wait on this phone and are sent when Helm reconnects."}
             />
           ) : null}
           {online && readOnly ? (

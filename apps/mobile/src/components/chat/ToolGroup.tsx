@@ -67,7 +67,7 @@ function MissingDetails({ onLoad }: { onLoad: () => Promise<void> }) {
     load.current().catch((failure) => { if (active) setError(errorText(failure)); });
     return () => { active = false; };
   }, [attempt, connection.revision, connection.streaming, online]);
-  if (!online) return <Text style={{ color: c.muted, fontSize: 12 }}>Offline. Details load when the pod reconnects.</Text>;
+  if (!online) return <Text style={{ color: c.muted, fontSize: 12 }}>Offline. Details load when Helm reconnects.</Text>;
   if (error === undefined) return <Text accessibilityLiveRegion="polite" style={{ color: c.muted, fontSize: 12 }}>Loading details…</Text>;
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

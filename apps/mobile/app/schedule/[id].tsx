@@ -34,7 +34,7 @@ const EVENT_SUGGESTIONS = [
   { topic: "slack.message", label: "Slack message" },
   { topic: "slack.mention", label: "Slack @helm" },
   { topic: "github.pull_request.merged", label: "PR merged" },
-  { topic: "helm.run.failed", label: "Run failed" },
+  { topic: "helm.run.failed", label: "Turn failed" },
   { topic: "helm.task.blocked", label: "Task blocked" },
   { topic: "android.sms", label: "Android SMS" },
 ] as const;

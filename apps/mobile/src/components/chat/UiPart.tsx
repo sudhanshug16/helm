@@ -218,9 +218,12 @@ function resolveNativeWebView(override?: ComponentType<SandboxWebViewProps>): Co
   if (override) return override;
   if (Platform.OS === "web") return undefined;
   try {
-    // Optional native module: when `react-native-webview` is linked in the Expo build, use it automatically.
+    // Real native dependency (`react-native-webview`) resolved in iOS/Android builds.
+    // Under Node/Bun without native Metro platform resolution, its default export is an unsupported-platform stub.
     const mod = require("react-native-webview") as { WebView?: ComponentType<SandboxWebViewProps>; default?: ComponentType<SandboxWebViewProps> };
-    return mod.WebView ?? mod.default;
+    const candidate = mod.WebView ?? mod.default;
+    if (!candidate || String(candidate).includes("does not support this platform")) return undefined;
+    return candidate;
   } catch {
     return undefined;
   }
@@ -533,6 +536,7 @@ interface MobilePendingConfirm {
 
 export function UiPart({
   ui,
+  onOpenLink,
   onSendMessage,
   onRunAction,
   onKeepAsApp,
@@ -578,7 +582,7 @@ export function UiPart({
     try {
       const res = await callUiAction(action, args, false);
       if (res.status === "ok") {
-        setStatus({ text: `Ran “${action}”.` });
+        setStatus({ text: `Done: “${action}”.` });
       } else {
         setPendingConfirm({ action, arguments: args, summary: res.summary });
       }
@@ -596,7 +600,7 @@ export function UiPart({
     try {
       const res = await callUiAction(current.action, current.arguments, true);
       setPendingConfirm(undefined);
-      setStatus(res.status === "ok" ? { text: `Ran “${current.action}”.` } : { text: "Confirmation required.", error: true });
+      setStatus(res.status === "ok" ? { text: `Done: “${current.action}”.` } : { text: "Confirmation required.", error: true });
     } catch (err) {
       setPendingConfirm(undefined);
       setStatus({ text: errorText(err), error: true });
@@ -643,7 +647,10 @@ export function UiPart({
         void triggerAction(params.name, args);
       } else if (msg.method === "ui/open-link" && typeof params.url === "string") {
         const href = validWebUrl(params.url);
-        if (href) void Linking.openURL(href).catch(() => undefined);
+        if (href) {
+          if (onOpenLink) onOpenLink(href);
+          else void Linking.openURL(href).catch(() => undefined);
+        }
       } else if (msg.method === "ui/message" && params.role === "user") {
         const content = params.content as { type?: string; text?: string } | undefined;
         if (content?.type === "text" && typeof content.text === "string" && content.text.trim()) {
@@ -685,7 +692,7 @@ export function UiPart({
       {reason !== undefined ? (
         <Banner tone="gold" title="Something in this view broke" body={reason || undefined} />
       ) : null}
-      <MarkdownText text={ui.fallback} />
+      <MarkdownText text={ui.fallback} onOpenLink={onOpenLink} />
     </View>
   );
 
@@ -783,13 +790,13 @@ export function UiPart({
         footer={pendingConfirm ? (
           <View style={[s.actions, { justifyContent: "flex-end" }]}>
             <Button label="Cancel" disabled={busy} onPress={() => setPendingConfirm(undefined)} />
-            <Button tone="primary" label={busy ? "Running…" : "Confirm"} disabled={busy} onPress={() => void confirmAction()} />
+            <Button tone="primary" label={busy ? "Working…" : "Confirm"} disabled={busy} onPress={() => void confirmAction()} />
           </View>
         ) : undefined}
       >
         {pendingConfirm ? (
           <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 10 }}>
-            <Text style={s.muted}>Helm asks before running any action that can make changes.</Text>
+            <Text style={s.muted}>Helm asks before taking any action that can make changes.</Text>
             <View style={[s.panel, { padding: 10, gap: 6 }]}>
               <Text style={s.label}>Action: {pendingConfirm.summary.action}</Text>
               <Text style={{ fontFamily: monoFont, fontSize: 12, color: c.text }}>
