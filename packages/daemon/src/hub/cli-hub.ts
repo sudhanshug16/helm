@@ -923,22 +923,18 @@ function waitForLoopbackCallback(opts: {
 }): {
   server: ReturnType<typeof Bun.serve>;
   promise: Promise<{ callbackUrl: string; code: string; state: string }>;
+  stop: () => void;
 } {
   const expectedPath = opts.callbackPath.startsWith("/") ? opts.callbackPath : `/${opts.callbackPath}`;
   let resolveCallback!: (value: { callbackUrl: string; code: string; state: string }) => void;
   let rejectCallback!: (err: Error) => void;
   let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   const promise = new Promise<{ callbackUrl: string; code: string; state: string }>((resolve, reject) => {
     resolveCallback = resolve;
     rejectCallback = reject;
   });
-
-  const timer = setTimeout(() => {
-    if (settled) return;
-    settled = true;
-    rejectCallback(new Error(`Timed out waiting for OAuth callback on 127.0.0.1:${opts.port}${expectedPath}`));
-  }, opts.timeoutMs);
 
   const finishResolve = (val: { callbackUrl: string; code: string; state: string }) => {
     if (settled) return;
@@ -953,6 +949,8 @@ function waitForLoopbackCallback(opts: {
     rejectCallback(err);
   };
 
+  // Bind the loopback listener before arming the timeout so a busy port never leaks a timer
+  // that later rejects an unawaited promise.
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: opts.port,
@@ -986,7 +984,19 @@ function waitForLoopbackCallback(opts: {
     },
   });
 
-  return { server, promise };
+  timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    rejectCallback(new Error(`Timed out waiting for OAuth callback on 127.0.0.1:${opts.port}${expectedPath}`));
+  }, opts.timeoutMs);
+
+  const stop = () => {
+    settled = true;
+    clearTimeout(timer);
+    server.stop(true);
+  };
+
+  return { server, promise, stop };
 }
 
 /* ----------------------------- Subcommands ----------------------------- */
@@ -1449,7 +1459,7 @@ async function cmdAuth(args: string[], deps: HubCliDeps, out: (s: string) => voi
         await openBrowser(start.authorizeUrl);
         completionPayload = await listener.promise;
       } finally {
-        listener.server.stop(true);
+        listener.stop();
       }
     } else {
       out(`Open this URL in your browser to authorize ${start.providerType || slug}:`);

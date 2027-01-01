@@ -94,3 +94,32 @@ test "remembering permissions after loading ardia.json never wipes the saved key
         assert reloaded.added && reloaded.key == "keep-me" && reloaded.permissions_seen
     }
 }
+
+test "messages before app started do not overwrite persisted ardia.json" {
+    provide { std.sys.Host, Mac, Natives, Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-early")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = dir.path()
+        std.sys.write_text("$own/ardia.json", "{\"added\":true,\"turnedOn\":false,\"key\":\"keep-me\"}\n")?
+        let app = App.new(Config { bundle: "dev.helm.mac.test", version: "1.2.3", home: own.clone(), own: own.clone(), data: "$own/data", port: 4342 })
+        let ready = false
+        let early: Vec<Msg> = []
+
+        // Engine/link connects and reports browser=true before UI posts ("app", "started", "").
+        deliver(mut app, mut ready, mut early, move Msg { to: "link", kind: "up" })
+        deliver(mut app, mut ready, mut early, move Msg { to: "link", kind: "frame", data: "{\"type\":\"browser\",\"connected\":true}" })
+        assert !ready
+        assert early.len() == 2
+
+        // UI posts started: ardia.json must load first, then buffered browser=true marks turnedOn while preserving added+key.
+        deliver(mut app, mut ready, mut early, move Msg { to: "app", kind: "started", data: "quiet" })
+        assert ready
+        assert early.is_empty()
+        assert app.ardia.saved.added
+        assert app.ardia.saved.turned_on
+        assert app.ardia.key() == "keep-me"
+        assert app.link.up && app.link.browser
+        let reloaded = helm.ardia.load(app.config)
+        assert reloaded.added && reloaded.turned_on && reloaded.key == "keep-me"
+    }
+}

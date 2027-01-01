@@ -609,7 +609,9 @@ export class ThreadRepository {
     const parsedAttachments = (input.attachments ?? []).map((a) => Attachment.parse(a));
     return this.ctx.db.tx(() => {
       const id = this.nextMessageId(input.id);
-      const at = input.createdAt ?? nowOf(this.ctx);
+      const now = input.createdAt ?? nowOf(this.ctx);
+      const createdAt = this.placeBefore("thread_messages", id, input.before)
+        ?? (input.createdAt ?? this.afterLatest("thread_messages", threadId, now));
       this.ctx.oplog.commit("thread_messages", id, "append", {
         id,
         thread_id: threadId,
@@ -622,9 +624,9 @@ export class ThreadRepository {
         run_id: input.runId ?? null,
         pod_id: input.podId,
         copied_from_message_id: null,
-        created_at: this.placeBefore("thread_messages", id, input.before) ?? at,
+        created_at: createdAt,
       });
-      this.touch(thread, input.authorType, at);
+      this.touch(thread, input.authorType, input.before ? now : createdAt);
       return this.getMessage(id) as ThreadMessage;
     });
   }
@@ -637,7 +639,9 @@ export class ThreadRepository {
     return this.ctx.db.tx(() => {
       const thread = this.ensureTaskThread(taskId);
       const id = this.nextMessageId(input.id);
-      const at = input.createdAt ?? nowOf(this.ctx);
+      const now = input.createdAt ?? nowOf(this.ctx);
+      const createdAt = this.placeBefore("task_messages", id, input.before)
+        ?? (input.createdAt ?? this.afterLatest("task_messages", thread.id, now));
       this.ctx.oplog.commit("task_messages", id, "append", {
         id,
         task_id: taskId,
@@ -651,9 +655,9 @@ export class ThreadRepository {
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
         pod_id: input.podId,
-        created_at: this.placeBefore("task_messages", id, input.before) ?? at,
+        created_at: createdAt,
       });
-      this.touch(thread, input.authorType, at);
+      this.touch(thread, input.authorType, input.before ? now : createdAt);
       if (countsAsUnread(input.authorType)) {
         const t = this.ctx.db.get<{ unread_count: number }>("SELECT unread_count FROM tasks WHERE id = ?", taskId);
         this.ctx.oplog.commit("tasks", taskId, "patch", {
@@ -663,6 +667,18 @@ export class ThreadRepository {
       }
       return taskMessageFromRow(this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id) as TaskMessageRow);
     });
+  }
+
+  /**
+   * Keep messages written to the same thread strictly ordered in milliseconds even when two arrive
+   * within one clock tick, so `placeBefore` always has room to place an answer before a waiting message.
+   */
+  private afterLatest(table: "thread_messages" | "task_messages", threadId: string, now: string): string {
+    const latest = this.ctx.db.get<{ created_at: string }>(
+      `SELECT created_at FROM ${table} WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1`,
+      threadId,
+    )?.created_at;
+    return latest && latest >= now ? new Date(Date.parse(latest) + 1).toISOString() : now;
   }
 
   /**

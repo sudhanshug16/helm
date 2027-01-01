@@ -59,14 +59,14 @@ Nothing extra needs to be installed on Windows: screen recording uses Windows.Gr
 
 #### Linux runtime requirements
 
-The `.deb` package installs these dependencies automatically. When running the AppImage, Helm checks for required libraries on startup and prints the exact install command if anything is missing:
+`gtk4-layer-shell` is bundled with both the `.deb` and AppImage (no distro package required, so Ubuntu 24.04 LTS works out of the box). The `.deb` package installs the remaining system dependencies automatically. When running the AppImage, Helm checks for required libraries on startup and prints the exact install command if anything is missing:
 
-- **Debian / Ubuntu:**
-  `sudo apt install libgtk-4-1 libgtk4-layer-shell0 libdbus-1-3 libcurl4 libx11-6 pipewire-bin ffmpeg wtype wl-clipboard grim`
+- **Debian / Ubuntu (24.04+ / Debian 13+):**
+  `sudo apt install libgtk-4-1 libwayland-client0 libdbus-1-3 libcurl4 libx11-6 pipewire-bin ffmpeg wtype wl-clipboard grim`
 - **Fedora:**
-  `sudo dnf install gtk4 gtk4-layer-shell dbus-libs libcurl libX11 pipewire-utils ffmpeg wtype wl-clipboard grim`
+  `sudo dnf install gtk4 libwayland-client dbus-libs libcurl libX11 pipewire-utils ffmpeg wtype wl-clipboard grim`
 - **Arch Linux:**
-  `sudo pacman -S gtk4 gtk4-layer-shell dbus curl libx11 pipewire ffmpeg wtype wl-clipboard grim`
+  `sudo pacman -S gtk4 wayland dbus curl libx11 pipewire ffmpeg wtype wl-clipboard grim`
 
 (`wtype`, `wl-clipboard`, `grim`, `pipewire`, and `ffmpeg` power dictation, screen/audio recording, and Ask Helm on Wayland/Hyprland; without `wtype`, dictation copies text to your clipboard and says so on screen.)
 

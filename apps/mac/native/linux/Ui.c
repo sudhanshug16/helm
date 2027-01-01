@@ -18,6 +18,28 @@
 static bool       ui_ready = false;
 static bool       ui_layer_shell = false;
 static GMainLoop *ui_loop = NULL;
+static pthread_mutex_t mon_mu = PTHREAD_MUTEX_INITIALIZER;
+static int        mon_x = 0, mon_y = 0, mon_w = 1280, mon_h = 720;
+
+static void refresh_primary_monitor(void) {
+    GdkDisplay *display = gdk_display_get_default();
+    if (!display) return;
+    GListModel *monitors = gdk_display_get_monitors(display);
+    if (!monitors || g_list_model_get_n_items(monitors) == 0) return;
+    GdkMonitor *mon = GDK_MONITOR(g_list_model_get_item(monitors, 0));
+    if (!mon) return;
+    GdkRectangle geom;
+    gdk_monitor_get_geometry(mon, &geom);
+    g_object_unref(mon);
+    pthread_mutex_lock(&mon_mu);
+    mon_x = geom.x; mon_y = geom.y; mon_w = geom.width; mon_h = geom.height;
+    pthread_mutex_unlock(&mon_mu);
+}
+
+static void on_monitors_changed(GListModel *model, guint pos, guint removed, guint added, gpointer user) {
+    (void)model; (void)pos; (void)removed; (void)added; (void)user;
+    refresh_primary_monitor();
+}
 
 // --- Shared JSON object field helpers -----------------------------------------------------------------------------------
 
@@ -215,6 +237,12 @@ bool HelmLinuxUiInit(void) {
     if (ui_ready) {
         ui_layer_shell = gtk_layer_is_supported() ? true : false;
         install_css();
+        refresh_primary_monitor();
+        GdkDisplay *display = gdk_display_get_default();
+        if (display) {
+            GListModel *monitors = gdk_display_get_monitors(display);
+            if (monitors) g_signal_connect(monitors, "items-changed", G_CALLBACK(on_monitors_changed), NULL);
+        }
         HelmLinuxUiNoteWindow("runtime", false, ui_layer_shell, "none", wl && *wl ? "wayland" : "x11");
     }
     return ui_ready;
@@ -313,22 +341,9 @@ void HelmLinuxUiDispatch(HelmUiFn fn, void *ctx) {
 // --- Monitor geometry (GDK4 monitors, works on Hyprland/Sway/GNOME/X11) -------------------------------------------------
 
 void HelmLinuxUiPrimaryMonitor(int *x, int *y, int *w, int *h) {
-    int rx = 0, ry = 0, rw = 1280, rh = 720;
-    if (ui_ready) {
-        GdkDisplay *display = gdk_display_get_default();
-        if (display) {
-            GListModel *monitors = gdk_display_get_monitors(display);
-            if (monitors && g_list_model_get_n_items(monitors) > 0) {
-                GdkMonitor *mon = GDK_MONITOR(g_list_model_get_item(monitors, 0));
-                if (mon) {
-                    GdkRectangle geom;
-                    gdk_monitor_get_geometry(mon, &geom);
-                    rx = geom.x; ry = geom.y; rw = geom.width; rh = geom.height;
-                    g_object_unref(mon);
-                }
-            }
-        }
-    }
+    pthread_mutex_lock(&mon_mu);
+    int rx = mon_x, ry = mon_y, rw = mon_w, rh = mon_h;
+    pthread_mutex_unlock(&mon_mu);
     if (x) *x = rx;
     if (y) *y = ry;
     if (w) *w = rw;

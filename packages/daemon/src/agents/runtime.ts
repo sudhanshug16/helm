@@ -1862,8 +1862,8 @@ export class AgentRuntime {
     const messages = recentMessages(core, run.threadId, others.flatMap((r) => r.waiting ?? []));
     const left = new Set<string | undefined>([...this.leftByOthers(messages, own, others), ...this.unread, next]);
     for (const id of own) left.delete(id);
-    const read = messages.findLastIndex((m) => !left.has(m.id));
-    return messages[read + 1]?.id;
+    const read = messages.findLastIndex((m) => !left.has(m.id) && (!this.isReply(m) || m.runId === run.id));
+    return messages.slice(read + 1).find((m) => left.has(m.id))?.id;
   }
 
   private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {

@@ -21,13 +21,14 @@ const iso = (text: string) => new Date(text.length === 16 ? `${text}:00.000Z` : 
  * handover code does in the real helmd, taking a turn of NOBODY, is `take`.
  */
 class World {
-  time = Date.parse("2026-12-07T08:00:00.000Z");
+  time: number;
   hub?: { core: HelmCore; up: boolean };
   readonly computers: Computer[] = [];
   private timers: { at: number; order: number; of: Computer; fn: () => void }[] = [];
   private order = 0;
 
-  constructor(names: string[], opts: { hub?: boolean } = {}) {
+  constructor(names: string[], opts: { hub?: boolean; at?: string } = {}) {
+    this.time = opts.at ? iso(opts.at).getTime() : Date.parse("2026-12-07T08:00:00.000Z");
     for (const [i, name] of names.entries()) this.computers.push(new Computer(this, name, PODS[i]!));
     const [first, ...others] = this.computers as [Computer, ...Computer[]];
     first.core.upsertRole({ role: helmAgentTemplate() });
@@ -453,9 +454,8 @@ describe("without a Hub", () => {
       ["2027-03-27T12:00", "2027-03-29T12:00", ["2027-03-28T01:00:00.000Z", "2027-03-29T00:30:00.000Z"]],
       ["2027-10-30T12:00", "2027-11-01T12:00", ["2027-10-31T00:30:00.000Z", "2027-11-01T01:30:00.000Z"]],
     ] as const) {
-      const world = new World(["server"]);
+      const world = new World(["server"], { at: from });
       const [server] = world.computers as [Computer];
-      await world.until(from);
       const made = server.save({ when: { kind: "repeat", cron: "30 2 * * *", timezone: "Europe/Berlin" } });
       await world.until(to);
       expect(server.runs(made.id).map((run) => [run.dueAt, server.core.threads.getMessage(run.waiting![0]!)?.createdAt])).toEqual(times.map((at) => [at, at]));

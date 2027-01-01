@@ -34,8 +34,12 @@ test("Release requires release-macos and release-linux (amd64 + arm64), tests Bl
   const linuxJob = yaml.slice(yaml.indexOf("  release-linux:"), yaml.indexOf("  release-macos:"));
   expect(linuxJob).toContain("arch: amd64");
   expect(linuxJob).toContain("arch: arm64");
+  expect(linuxJob).toContain("runner: ubuntu-24.04");
+  expect(linuxJob).toContain("runner: ubuntu-24.04-arm");
   expect(linuxJob).toContain("appimage_arch: amd64");
   expect(linuxJob).toContain("appimage_arch: aarch64");
+  expect(linuxJob).toContain("build-gtk4-layer-shell.sh");
+  expect(linuxJob).not.toContain("libgtk4-layer-shell-dev");
   expect(linuxJob).not.toContain("Helm-Small");
   expect(linuxJob).not.toContain("continue-on-error: true");
   expect(linuxJob).toContain("blood test\n");

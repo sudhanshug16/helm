@@ -75,6 +75,26 @@ pub linear struct Ways {
     long: std.sync.Sink<Job>
 }
 
+/// No module hears an engine, link, or feed message before `("app", "started", ...)` has loaded persisted state
+/// (`ardia.json`, `asked.json`, `telemetry.json`, shortcuts, microphones). Messages that arrive early are replayed
+/// right after `"started"` in arrival order so startup races cannot overwrite saved state with defaults.
+pub fn deliver(mut app: App, mut ready: bool, mut early: Vec<Msg>, move msg: Msg) needs { Quick } {
+    if msg.to == "app" {
+        ready = true
+        from_mac(mut app, msg)
+        while app.next() is .Some(m) { helm.modules.hear(mut app, m) }
+        let queued = std.mem.replace(mut early, [])
+        for m in queued {
+            helm.modules.hear(mut app, m)
+            while app.next() is .Some(next) { helm.modules.hear(mut app, next) }
+        }
+    } else if !ready {
+        early.push(move msg)
+    } else {
+        helm.modules.hear(mut app, msg)
+    }
+}
+
 /// Hears one thing after the other, for as long as the app runs.
 priv fn core(move w: Ways) needs { Quick } {
     let app = App.new(w.config.clone())
@@ -83,6 +103,7 @@ priv fn core(move w: Ways) needs { Quick } {
     let room: Vec<u8> = Vec.filled(65_536, 0)
     // The menu bar item is there once AppKit has started.
     let ready = false
+    let early: Vec<Msg> = []
     while !helm.quit.is_over(app) {
         app.now = std.sys.Clock.now() / 1_000_000
         while app.next() is .Some(msg) { helm.modules.hear(mut app, msg) }
@@ -101,7 +122,7 @@ priv fn core(move w: Ways) needs { Quick } {
         if n == 0 { continue }
         app.now = std.sys.Clock.now() / 1_000_000
         let msg = parse(room[0..n.to_u64()])
-        if msg.to == "app" { ready = true; from_mac(mut app, msg) } else { helm.modules.hear(mut app, msg) }
+        deliver(mut app, mut ready, mut early, move msg)
     }
     let Ways { config: _, engine, link, feed, link_waker, feed_waker, jobs, long } = move w
     engine.release()
