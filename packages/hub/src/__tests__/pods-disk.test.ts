@@ -174,7 +174,7 @@ test("a folder that somebody put back from a backup counts for its person again,
 });
 
 test("a backup restored onto a fresh disk (no prior quota limit) still gets headroom when at its limit, and is not clamped when the disk is full", async () => {
-  const { disk, space, projects, folder, start } = setup();
+  const { space, projects, folder, start } = setup();
   // Fresh disk: project 1 has never had a limit set (limit === 0), while the restored folder already holds 50 GB.
   Object.assign(folder, { project: 0, inherits: false, used: LIMIT });
   await start(1);
