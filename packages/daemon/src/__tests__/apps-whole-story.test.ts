@@ -113,7 +113,7 @@ function buildLaundryOrdersDoc(opts: {
     kind: "stat",
     label: "Total orders",
     query: qCount,
-    valueField: "total",
+    valueField: "count",
   };
   doc.components[cFilters] = {
     type: "filters",
@@ -149,7 +149,7 @@ function buildLaundryOrdersDoc(opts: {
   const allBaseCols: { id: `itm_${string}`; field: string; label: string; format?: "number" }[] = [
     { id: "itm_colcode1", field: "order_number", label: "Order" },
     { id: "itm_coladdr1", field: "address", label: "Address" },
-    { id: "itm_colzone1", field: "zone", label: "Zone" },
+    { id: "itm_colzone1", field: "priority", label: "Priority" },
     { id: "itm_colstat1", field: "status", label: "Status" },
     { id: "itm_coltot01", field: "total_cents", label: "Total", format: "number" },
   ];
@@ -205,7 +205,7 @@ function buildLaundryOrdersDoc(opts: {
       kind: "stat",
       label: opts.addSummaryTile.label,
       query: qCount,
-      valueField: "total",
+      valueField: "count",
     };
     doc.pages[home]!.components.splice(2, 0, opts.addSummaryTile.id);
   }
@@ -786,5 +786,109 @@ describe("A10: Whole-company BrightFold Laundry story (real Hub + real helmds + 
     });
     expect(retrySameId.status).toBe("uncertain");
     expect(laundry.toolCalls("orders_refund").length).toBe(beforeRefunds + 1);
+  }, 60_000);
+
+  test("real Hub recall of a part and of a whole app stops execution on employee computers and resists Go back", async () => {
+    const laundry = createLaundryMcpServer({ orderCount: 15 });
+    const laundryUrl = laundry.listen();
+    cleanups.push(() => laundry.close());
+
+    const hubDir = mkdtempSync(join(tmpdir(), "helm-a10-recall-hub-"));
+    cleanups.push(() => rmSync(hubDir, { recursive: true, force: true }));
+    const hub = createHubServer({ dataDir: hubDir, log: () => {} });
+    const hubListening = hub.listen(0, "127.0.0.1");
+    const hubUrl = `http://127.0.0.1:${hubListening.port}`;
+    hub.ctx.publicUrl = hubUrl;
+    cleanups.push(() => hub.close());
+
+    const adminUser = await createHubUser(hub, "dana@recall.test", { name: "Dana Admin", role: "admin" });
+    const mayaUser = await createHubUser(hub, "maya@recall.test", { name: "Maya Ops", role: "person" });
+
+    const adminPod = await startDaemon({
+      config: { podName: "dana-recall" },
+      env: { HUB_URL: hubUrl, HUB_KEY: adminUser.key },
+    });
+    cleanups.push(() => adminPod.stop());
+    await adminPod.rpc("hub.configure", { config: { enabled: true, url: hubUrl }, apiKey: adminUser.key });
+    await adminPod.rpc("mcp.servers.register", { id: "laundry", name: "BrightFold Laundry", transport: "http", url: laundryUrl });
+
+    const mayaPod = await startDaemon({
+      config: { podName: "maya-recall" },
+      env: { HUB_URL: hubUrl, HUB_KEY: mayaUser.key },
+    });
+    cleanups.push(() => mayaPod.stop());
+    await mayaPod.rpc("hub.configure", { config: { enabled: true, url: hubUrl }, apiKey: mayaUser.key });
+    await mayaPod.rpc("mcp.servers.register", { id: "laundry", name: "BrightFold Laundry", transport: "http", url: laundryUrl });
+
+    const docV1 = buildLaundryOrdersDoc({ title: "Recall Orders" });
+    const created = await adminPod.rpc("apps.create", { name: docV1.name, description: docV1.description, doc: docV1 });
+    const adminAppId = created.summary.id as AppId;
+    const shared = await adminPod.rpc("apps.share", { appId: adminAppId, audience: "everybody", words: "v1" });
+    const hubAppId = shared.hubAppId as string;
+
+    const installed = await mayaPod.rpc("apps.install", { hubAppId });
+    const mayaAppId = installed.summary.id as AppId;
+    await mayaPod.rpc("apps.bindSlot", { appId: mayaAppId, slot: "laundry", connectionId: "laundry" });
+
+    // Maya adds her own Notes column before any recall
+    const mayaCur = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    const revWithPart = mayaCur.doc.revision as number;
+    const versionWithPart = mayaCur.summary.headVersionId as string;
+    const tblComp = mayaCur.doc.components["cmp_table001"];
+    await mayaPod.rpc("apps.edit", {
+      appId: mayaAppId,
+      baseRevision: revWithPart,
+      ops: [
+        {
+          op: "updateComponent",
+          componentId: "cmp_table001" as ComponentId,
+          component: {
+            ...tblComp,
+            columns: [...tblComp.columns, { id: "itm_colnote9", field: "notes", label: "Notes" }],
+          },
+        },
+      ],
+      words: "Added personal Notes column",
+    });
+
+    // 1. Part-level recall via REAL Hub route: recall `cmp_head0001`
+    const partRecall = await hubCall(hub, "POST", `/api/apps/${encodeURIComponent(hubAppId)}/recall`, {
+      key: adminUser.key,
+      body: { reason: "Bad dispatch banner", partIds: ["cmp_head0001"] },
+    });
+    expect(partRecall.status).toBe(200);
+    expect(partRecall.json.mode).toBe("parts");
+
+    await mayaPod.rpc("apps.updateCheck", {});
+    const afterPartRecall = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(afterPartRecall.doc.components["cmp_head0001"]).toBeUndefined();
+    expect(afterPartRecall.doc.components["cmp_table001"].columns.some((c: { field: string }) => c.field === "notes")).toBe(true);
+
+    // Go back must NEVER bring the recalled part back!
+    await mayaPod.rpc("apps.goBack", { appId: mayaAppId, versionId: versionWithPart });
+    const afterPartGoBack = await mayaPod.rpc("apps.get", { appId: mayaAppId });
+    expect(afterPartGoBack.doc.components["cmp_head0001"]).toBeUndefined();
+
+    // 2. Whole-app recall via REAL Hub route
+    const wholeRecall = await hubCall(hub, "POST", `/api/apps/${encodeURIComponent(hubAppId)}/recall`, {
+      key: adminUser.key,
+      body: { reason: "Urgent safety stop" },
+    });
+    expect(wholeRecall.status).toBe(200);
+    expect(wholeRecall.json.mode).toBe("app");
+
+    await mayaPod.rpc("apps.updateCheck", {});
+    const mayaAppsAfterRecall = await mayaPod.rpc("apps.list", {});
+    expect(mayaAppsAfterRecall.items.some((a: { id: string }) => a.id === mayaAppId)).toBe(false);
+    const setupAfterRecall = await mayaPod.rpc("company.setup.status", {});
+    expect(setupAfterRecall.news.some((n: { words: string }) => n.words.includes("An admin turned this off: Urgent safety stop"))).toBe(true);
+
+    // Live page, Go back, and re-install must refuse on a recalled app!
+    const pageAttempt = await mayaPod.rpcRaw("apps.page", { appId: mayaAppId, pageId: docV1.homePageId });
+    expect(pageAttempt.body.ok).toBe(false);
+    const goBackAttempt = await mayaPod.rpcRaw("apps.goBack", { appId: mayaAppId, versionId: versionWithPart });
+    expect(goBackAttempt.body.ok).toBe(false);
+    const reinstallAttempt = await mayaPod.rpcRaw("apps.install", { hubAppId });
+    expect(reinstallAttempt.body.ok).toBe(false);
   }, 60_000);
 });

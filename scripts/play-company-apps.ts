@@ -613,8 +613,7 @@ async function main() {
       });
 
       // Publish Company Setup (Orders Desk + Laundry connection + refund-rules skill + first steps)
-      const putSetup = await hubCall(hub, "/api/admin/setup", {
-        method: "PUT",
+      const putSetup = await hubCall(hub, "PUT", "/api/admin/setup", {
         key: adminUser.key,
         body: {
           message: "BrightFold Laundry company setup",
@@ -688,7 +687,6 @@ async function main() {
         [samPod, samOrdersId],
       ] as const) {
         await pod.rpc("apps.bindSlot", { appId, slot: "laundry", connectionId: "laundry" });
-        await pod.rpc("apps.consent", { appId, slot: "laundry", granted: true });
       }
       // Verify real live rows arrive from Laundry MCP
       const page = await mayaPod.rpc("apps.page", { appId: mayaOrdersId });
@@ -834,26 +832,26 @@ async function main() {
     // -------------------------------------------------------------------------
     await step("Scene 4a: Maya personalizes Orders Desk; Dana ships v2 (Priority filter + conflict)", async () => {
       const mayaCur = await mayaPod.rpc("apps.get", { appId: mayaOrdersId });
+      const headComp = mayaCur.doc.components["cmp_head0001"];
+      const tblComp = mayaCur.doc.components["cmp_table001"];
       const ops: StudioOp[] = [
         {
           op: "updateComponent",
-          id: "cmp_head0001" as ComponentId,
-          patch: { text: "Maya's desk note: verify gate codes on South zone deliveries." },
+          componentId: "cmp_head0001" as ComponentId,
+          component: { ...headComp, text: "Maya's desk note: verify gate codes on South zone deliveries." },
         },
         {
           op: "updateComponent",
-          id: "cmp_table001" as ComponentId,
-          patch: {
-            columns: [
-              ...mayaCur.doc.components["cmp_table001"].columns,
-              { id: "itm_colnote1", field: "notes", label: "Notes" },
-            ],
+          componentId: "cmp_table001" as ComponentId,
+          component: {
+            ...tblComp,
+            columns: [...tblComp.columns, { id: "itm_colnote1", field: "notes", label: "Notes" }],
           },
         },
       ];
       await mayaPod.rpc("apps.edit", {
         appId: mayaOrdersId,
-        baseRevision: mayaCur.revision,
+        baseRevision: mayaCur.doc.revision,
         ops,
         words: "Added Notes column and South zone gate-code reminder.",
       });
@@ -867,8 +865,8 @@ async function main() {
       });
       await adminPod.rpc("apps.saveDoc", {
         appId: adminOrdersId,
-        baseRevision: adminCur.revision,
-        doc: { ...ordersV2, id: adminOrdersId, revision: adminCur.revision },
+        baseRevision: adminCur.doc.revision,
+        doc: { ...ordersV2, id: adminOrdersId, revision: adminCur.doc.revision },
         words: "Added Priority filter and updated the dispatch notice.",
       });
       await adminPod.rpc("apps.share", {
@@ -1216,8 +1214,8 @@ async function main() {
         });
         await adminPod.rpc("apps.saveDoc", {
           appId: adminOrdersId,
-          baseRevision: cur.revision,
-          doc: { ...nextDoc, id: adminOrdersId, revision: cur.revision },
+          baseRevision: cur.doc.revision,
+          doc: { ...nextDoc, id: adminOrdersId, revision: cur.doc.revision },
           words: r === 15 ? "Trimmed address column." : r === 16 ? "Restored address column." : `Release ${r} refinement.`,
         });
         await adminPod.rpc("apps.share", {
@@ -1253,10 +1251,10 @@ async function main() {
       // Go back works cleanly
       const hist = await mayaPod.rpc("apps.history", { appId: mayaOrdersId, limit: 30 });
       assert(hist.items.length >= 2, "Expected history entries for Go back");
-      const targetRev = hist.items[1]!.revision;
-      await mayaPod.rpc("apps.goBack", { appId: mayaOrdersId, toRevision: targetRev });
+      const targetVersionId = hist.items[1]!.id;
+      await mayaPod.rpc("apps.goBack", { appId: mayaOrdersId, versionId: targetVersionId });
       const afterBack = await mayaPod.rpc("apps.get", { appId: mayaOrdersId });
-      assert(afterBack.revision > mayaFinal.revision, "Go back did not create a clean rollback revision");
+      assert(afterBack.doc.revision > mayaFinal.doc.revision, "Go back did not create a clean rollback revision");
 
       return `All 20 releases applied; Sam 0 conflicts/0 LLM; Maya kept edits + Go back verified`;
     });
@@ -1298,14 +1296,13 @@ async function main() {
     // 9. Scene 6: New hire (Nora) joins at v20 & Offboarding (Eli) revokes immediately
     // -------------------------------------------------------------------------
     await step("Scene 6: New hire Nora joins via Hub invite & gets setup + Orders Desk v20", async () => {
-      const invRes = await hubCall(hub, "/api/admin/invites", {
-        method: "POST",
+      const invRes = await hubCall(hub, "POST", "/api/admin/invites", {
         key: adminUser.key,
         body: { email: "nora@brightfold.test", name: "Nora Newhire", role: "person" },
       });
       assert(invRes.status === 200 || invRes.status === 201, `Create invite failed (${invRes.status})`);
-      const joinLink = invRes.body.link ?? invRes.body.url ?? invRes.body.invite?.url;
-      assert(typeof joinLink === "string" && joinLink.length > 0, `Missing join link in ${JSON.stringify(invRes.body)}`);
+      const joinLink = invRes.json?.link ?? invRes.json?.url ?? invRes.json?.invite?.url;
+      assert(typeof joinLink === "string" && joinLink.length > 0, `Missing join link in ${JSON.stringify(invRes.json)}`);
 
       const noraPod = await bootPod("nora-mac");
       const preview = await noraPod.rpc("hub.invite", { link: joinLink });
@@ -1321,14 +1318,13 @@ async function main() {
     });
 
     await step("Scene 6b: Offboarding Eli revokes Hub key immediately while keeping Eli's personal app", async () => {
-      const disableRes = await hubCall(hub, `/api/admin/users/${encodeURIComponent(eliUser.id)}/disable`, {
-        method: "POST",
+      const disableRes = await hubCall(hub, "POST", `/api/admin/users/${encodeURIComponent(eliUser.id)}/disable`, {
         key: adminUser.key,
         body: {},
       });
       assert(disableRes.status === 200, `Disable Eli failed (${disableRes.status})`);
 
-      const probe = await hubCall(hub, "/api/apps", { method: "GET", key: eliUser.key });
+      const probe = await hubCall(hub, "GET", "/api/apps", { key: eliUser.key });
       assert(probe.status === 401 || probe.status === 403, `Disabled Eli key still worked (${probe.status})`);
 
       await eliPod.rpc("apps.updateCheck", {}).catch(() => {});
