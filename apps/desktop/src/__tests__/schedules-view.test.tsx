@@ -5,7 +5,7 @@ import {
 } from "@helm/protocol";
 import { AppsView } from "../views/AppsView";
 import {
-  cronFromDaysAndTime, isPastTrigger, parseDaysAndTimeFromCron, ScheduleEditorModal, SchedulesWorkspace, triggerRunStatus,
+  cronFromDaysAndTime, isoFromDateTimeInTimezone, isPastTrigger, parseDaysAndTimeFromCron, ScheduleEditorModal, SchedulesWorkspace, splitIsoInTimezone, triggerRunStatus,
 } from "../views/SchedulesView";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
@@ -14,7 +14,7 @@ import { triggersApi, type CallSystemFn } from "../lib/helm-client";
 import { postMessage } from "../lib/post-message";
 import { formatScheduleTime } from "../lib/presentation";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { button, click, field, installDom, type, type TestDom } from "./helpers/dom";
+import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 import { fakeTransport, storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
@@ -107,9 +107,18 @@ describe("schedule helpers", () => {
   test("triggerRunStatus describes NOBODY, missed, called off, failed and completed turns", () => {
     expect(triggerRunStatus(makeRun({ status: "queued", podId: NOBODY }))).toMatchObject({ label: "Waiting", tone: "warn", detail: "Waits for a computer that can do this" });
     expect(triggerRunStatus(makeRun({ status: "skipped", error: "Missed: no computer was online." }))).toMatchObject({ label: "Missed", tone: "warn", detail: "Missed: no computer was online." });
-    expect(triggerRunStatus(makeRun({ status: "skipped", summary: "Called off", error: undefined }))).toMatchObject({ label: "Called off", tone: "quiet", detail: "Called off" });
+    expect(triggerRunStatus(makeRun({ status: "skipped", summary: "Called off", error: undefined }))).toMatchObject({ label: "Called off", tone: "quiet", detail: undefined });
+    expect(triggerRunStatus(makeRun({ status: "skipped", summary: "Superseded by newer turn", error: undefined }))).toMatchObject({ label: "Called off", tone: "quiet", detail: "Superseded by newer turn" });
     expect(triggerRunStatus(makeRun({ status: "failed", error: "Auth expired" }))).toMatchObject({ label: "Failed", tone: "bad", detail: "Auth expired" });
     expect(triggerRunStatus(makeRun({ status: "completed" }))).toMatchObject({ label: "Done", tone: "ok" });
+  });
+
+  test("splitIsoInTimezone and isoFromDateTimeInTimezone round-trip wall-clock times across timezones", () => {
+    expect(splitIsoInTimezone("2027-01-05T14:00:00.000Z", "UTC")).toEqual({ date: "2027-01-05", time: "14:00" });
+    expect(splitIsoInTimezone("2027-01-05T14:00:00.000Z", "Asia/Kolkata")).toEqual({ date: "2027-01-05", time: "19:30" });
+    expect(isoFromDateTimeInTimezone("2027-01-05", "14:00", "UTC")).toBe("2027-01-05T14:00:00.000Z");
+    expect(isoFromDateTimeInTimezone("2027-01-05", "19:30", "Asia/Kolkata")).toBe("2027-01-05T14:00:00.000Z");
+    expect(isoFromDateTimeInTimezone("2027-01-05", "09:00", "America/New_York")).toBe("2027-01-05T14:00:00.000Z");
   });
 });
 
@@ -134,6 +143,7 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
       next: undefined,
     });
     const runs = [
+      makeRun({ triggerId: active.id, threadId: active.threadId, podId: NOBODY, status: "queued", startedAt: undefined, finishedAt: undefined, dueAt: "2027-01-04T09:00:00.000Z" }),
       makeRun({ triggerId: active.id, threadId: active.threadId, podId: server, status: "completed" }),
       makeRun({ triggerId: active.id, threadId: active.threadId, podId: NOBODY, status: "skipped", error: "Missed 2 times since Fri 1 January, 9:00: no computer was there.", dueAt: "2027-01-02T09:00:00.000Z" }),
     ];
@@ -144,16 +154,17 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     expect(html).toContain("Waits for Helm Hub, which does not answer.");
     expect(html).toContain("studio-server");
     expect(html).toContain("Missed 2 times since Fri 1 January, 9:00: no computer was there.");
-    expect(html).toContain("Waiting for a computer");
+    expect(html).toContain("Waits for a computer that can do this");
+    expect(html).not.toContain("Waiting for a computer");
     expect(html).toContain("data-past-schedules");
     expect(html).toContain("Past");
   });
 
-  test("empty list shows a calm empty state with a direct New schedule action", () => {
+  test("empty list shows a single calm empty state without a duplicate sidebar empty state", () => {
     show();
     const api = triggersApi((async () => ({ items: [] })) as unknown as CallSystemFn);
     const html = renderToStaticMarkup(<SchedulesWorkspace api={api} initial={{ items: [] }} />);
-    expect(html).toContain("No schedules yet");
+    expect(html.match(/No schedules yet/g)).toHaveLength(1);
     expect(html).toContain("New schedule");
   });
 
@@ -182,7 +193,10 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     await click(button(container, "Run now"));
     expect(calls[1]).toEqual({ method: "triggers.runNow", params: { id: item.id } });
 
-    // Delete with confirm
+    // Escape cancels delete confirmation without deleting, then confirming deletes.
+    await click(button(container, "Delete Morning brief"));
+    await press(button(container, "Delete?"), "Escape");
+    expect(calls).toHaveLength(2);
     await click(button(container, "Delete Morning brief"));
     await click(button(container, "Delete?"));
     expect(calls[2]).toEqual({ method: "triggers.delete", params: { id: item.id } });

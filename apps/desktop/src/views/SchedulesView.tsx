@@ -110,16 +110,17 @@ export function triggerRunStatus(run: Pick<AgentRun, "status" | "podId" | "error
     return { label: "Waiting", tone: "warn", detail: "Waits for a computer that can do this" };
   }
   switch (run.status) {
-    case "completed": return { label: "Done", tone: "ok", detail: run.summary };
+    case "completed": return { label: "Done", tone: "ok", detail: run.summary?.trim() || undefined };
     case "failed": return { label: "Failed", tone: "bad", detail: run.error?.trim() || "Failed without an error message" };
-    case "skipped":
-      return run.error?.trim()
-        ? { label: "Missed", tone: "warn", detail: run.error.trim() }
-        : { label: "Called off", tone: "quiet", detail: run.summary?.trim() };
-    case "cancelled": return { label: "Stopped", tone: "quiet", detail: run.summary?.trim() };
-    case "waiting_input": return { label: "Needs input", tone: "warn", detail: run.summary?.trim() };
-    case "running": return { label: "Running", tone: "info", detail: run.summary?.trim() };
-    case "queued": return { label: "Queued", tone: "quiet", detail: run.summary?.trim() };
+    case "skipped": {
+      if (run.error?.trim()) return { label: "Missed", tone: "warn", detail: run.error.trim() };
+      const summary = run.summary?.trim();
+      return { label: "Called off", tone: "quiet", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
+    }
+    case "cancelled": return { label: "Stopped", tone: "quiet", detail: run.summary?.trim() || undefined };
+    case "waiting_input": return { label: "Needs input", tone: "warn", detail: run.summary?.trim() || undefined };
+    case "running": return { label: "Running", tone: "info", detail: run.summary?.trim() || undefined };
+    case "queued": return { label: "Queued", tone: "quiet", detail: run.summary?.trim() || undefined };
   }
 }
 
@@ -137,14 +138,54 @@ function defaultOnceDateTime(now = new Date()): { date: string; time: string } {
   };
 }
 
-function splitIsoDateTime(iso: string): { date: string; time: string } {
+/** Format an ISO instant into `{ date: "YYYY-MM-DD", time: "HH:MM" }` in the given IANA timezone (falls back to local). */
+export function splitIsoInTimezone(iso: string, timeZone?: string): { date: string; time: string } {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return defaultOnceDateTime();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return {
-    date: `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}`,
-    time: `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`,
+  const make = (tz?: string) => new Intl.DateTimeFormat("en-CA", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    ...(tz ? { timeZone: tz } : {}),
+  });
+  let parts: Intl.DateTimeFormatPart[];
+  try { parts = make(timeZone).formatToParts(parsed); } catch { parts = make().formatToParts(parsed); }
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === type)?.value ?? "";
+  const hour = get("hour") === "24" ? "00" : get("hour");
+  return { date: `${get("year")}-${get("month")}-${get("day")}`, time: `${hour}:${get("minute")}` };
+}
+
+/** Convert wall-clock `date` ("YYYY-MM-DD") and `time` ("HH:MM") in `timeZone` to an ISO UTC timestamp. */
+export function isoFromDateTimeInTimezone(date: string, time: string, timeZone?: string): string | undefined {
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+  const tm = /^(\d{2}):(\d{2})$/.exec(time.trim());
+  if (!dm || !tm) return undefined;
+  const year = Number(dm[1]), month = Number(dm[2]), day = Number(dm[3]), hour = Number(tm[1]), minute = Number(tm[2]);
+  const guessUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  if (!Number.isFinite(guessUtc)) return undefined;
+  if (!timeZone) {
+    const local = new Date(year, month - 1, day, hour, minute, 0, 0);
+    return Number.isNaN(local.getTime()) ? undefined : local.toISOString();
+  }
+  const zonedMs = (ms: number): number | undefined => {
+    try {
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone,
+      }).formatToParts(new Date(ms));
+      const num = (t: Intl.DateTimeFormatPartTypes) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+      return Date.UTC(num("year"), num("month") - 1, num("day"), num("hour") === 24 ? 0 : num("hour"), num("minute"), num("second"));
+    } catch {
+      return undefined;
+    }
   };
+  const first = zonedMs(guessUtc);
+  if (first === undefined) {
+    const local = new Date(`${date}T${time}`);
+    return Number.isNaN(local.getTime()) ? undefined : local.toISOString();
+  }
+  // Two-pass fixed-point adjustment handles DST boundaries cleanly.
+  let utc = guessUtc + (guessUtc - first);
+  const second = zonedMs(utc);
+  if (second !== undefined && second !== guessUtc) utc += guessUtc - second;
+  return new Date(utc).toISOString();
 }
 
 function deriveName(name: string, say: string, kind: When["kind"], topic: string): string {
@@ -205,7 +246,7 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
   const defaultTz = localTimezone() ?? "UTC";
   const initialKind: When["kind"] = trigger?.when.kind ?? "repeat";
   const parsedCron = trigger?.when.kind === "repeat" ? parseDaysAndTimeFromCron(trigger.when.cron) : undefined;
-  const initialOnce = trigger?.when.kind === "once" ? splitIsoDateTime(trigger.when.at) : defaultOnceDateTime();
+  const initialOnce = trigger?.when.kind === "once" ? splitIsoInTimezone(trigger.when.at, trigger.when.timezone) : defaultOnceDateTime();
 
   const [kind, setKind] = useState<When["kind"]>(initialKind);
   const [name, setName] = useState(trigger?.name ?? "");
@@ -264,9 +305,9 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
       when = { kind: "repeat", cron: expr, timezone: tz };
     } else if (kind === "once") {
       if (!onceDate || !onceTime) { setError("Choose a date and time."); return; }
-      const at = new Date(`${onceDate}T${onceTime}`);
-      if (Number.isNaN(at.getTime())) { setError("Enter a valid date and time."); return; }
-      when = { kind: "once", at: at.toISOString(), timezone: tz };
+      const atIso = isoFromDateTimeInTimezone(onceDate, onceTime, tz);
+      if (!atIso) { setError("Enter a valid date and time."); return; }
+      when = { kind: "once", at: atIso, timezone: tz };
     } else {
       const cleanTopic = topic.trim();
       if (!cleanTopic) { setError("Choose which event starts this."); return; }
@@ -288,14 +329,21 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
     }
   }
 
-  return <Modal title={trigger ? `Edit ${trigger.name}` : "New schedule"}
-    description="Helm runs a turn in its chat when this is due." width={540} onClose={onClose}>
+  const presetClass = (preset: readonly number[]) => cx(
+    "rounded px-1.5 py-0.5 transition-colors",
+    !customCron && sameSet(days, preset) ? "bg-active font-medium text-fg" : "text-fg-3 hover:bg-hover hover:text-fg",
+  );
+
+  return <Modal title={trigger ? "Edit schedule" : "New schedule"}
+    description="Starts a turn in its chat when due." width={540} onClose={onClose}>
     <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void saving.run(save); }}>
-      <Segmented label="Schedule type" value={kind} onChange={setKind} options={[
-        { value: "repeat", label: "Repeat" },
-        { value: "once", label: "Once" },
-        { value: "event", label: "Event" },
-      ]} />
+      <div className="self-start">
+        <Segmented label="Schedule type" value={kind} onChange={setKind} options={[
+          { value: "repeat", label: "Repeat" },
+          { value: "once", label: "Once" },
+          { value: "event", label: "Event" },
+        ]} />
+      </div>
 
       <label className="label">Name
         <input className="field text-sm" aria-label="Name" autoFocus value={name} maxLength={120}
@@ -314,9 +362,9 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-fg-2">Days</span>
             <div className="ml-auto flex items-center gap-1 text-2xs">
-              <button type="button" className="rounded px-1.5 py-0.5 text-fg-3 hover:bg-hover hover:text-fg" onClick={() => setDayPreset(ALL_DAYS)}>Every day</button>
-              <button type="button" className="rounded px-1.5 py-0.5 text-fg-3 hover:bg-hover hover:text-fg" onClick={() => setDayPreset(WORKDAYS)}>Weekdays</button>
-              <button type="button" className="rounded px-1.5 py-0.5 text-fg-3 hover:bg-hover hover:text-fg" onClick={() => setDayPreset(WEEKEND)}>Weekends</button>
+              <button type="button" className={presetClass(ALL_DAYS)} onClick={() => setDayPreset(ALL_DAYS)}>Every day</button>
+              <button type="button" className={presetClass(WORKDAYS)} onClick={() => setDayPreset(WORKDAYS)}>Weekdays</button>
+              <button type="button" className={presetClass(WEEKEND)} onClick={() => setDayPreset(WEEKEND)}>Weekends</button>
             </div>
           </div>
           <div role="group" aria-label="Days of the week" className="grid grid-cols-7 gap-1">
@@ -336,9 +384,9 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
             onChange={(e) => updateTime(e.target.value)} />
         </label>
 
-        <details open={customCron} className="rounded-lg border border-line bg-field/40 px-3 py-2">
-          <summary className="flex cursor-default list-none items-center gap-1.5 text-xs font-medium text-fg-2 select-none [&::-webkit-details-marker]:hidden">
-            <ChevronDown size={12} /> More
+        <details open={customCron} className="group rounded-lg border border-line bg-field/40 px-3 py-2">
+          <summary className="flex cursor-default list-none items-center gap-1.5 text-xs font-medium text-fg-2 select-none hover:text-fg [&::-webkit-details-marker]:hidden">
+            <ChevronDown size={12} className="-rotate-90 transition-transform group-open:rotate-0" /> More
           </summary>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="label">Cron expression
@@ -365,9 +413,9 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
               onChange={(e) => setOnceTime(e.target.value)} />
           </label>
         </div>
-        <details className="rounded-lg border border-line bg-field/40 px-3 py-2">
-          <summary className="flex cursor-default list-none items-center gap-1.5 text-xs font-medium text-fg-2 select-none [&::-webkit-details-marker]:hidden">
-            <ChevronDown size={12} /> More
+        <details className="group rounded-lg border border-line bg-field/40 px-3 py-2">
+          <summary className="flex cursor-default list-none items-center gap-1.5 text-xs font-medium text-fg-2 select-none hover:text-fg [&::-webkit-details-marker]:hidden">
+            <ChevronDown size={12} className="-rotate-90 transition-transform group-open:rotate-0" /> More
           </summary>
           <div className="mt-3">
             <label className="label">Timezone
@@ -389,7 +437,8 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
             {item.label}
           </button>)}
         </div>
-        <label className="label">Only from / leave out <span className="font-normal text-fg-3">(optional)</span>
+        <label className="label">
+          <span>Only from / leave out <span className="font-normal text-fg-3">(optional)</span></span>
           <input className="field h-8 font-mono text-xs" aria-label="Filter by source" value={aboutText} spellCheck={false}
             placeholder="acme/*, !#random" onChange={(e) => setAboutText(e.target.value)} />
           <span className="text-2xs font-normal text-fg-3">Comma-separated channels, repos or senders. Put ! in front to leave something out.</span>
@@ -416,20 +465,20 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
 /* ------------------------------ detail pane ------------------------------ */
 
 function TurnRow({ run, computerLabel, timeZone, onOpenChat }: {
-  run: AgentRun; computerLabel?: string; timeZone?: string; onOpenChat: () => void;
+  run: AgentRun; computerLabel?: string; timeZone?: string; onOpenChat?: () => void;
 }) {
   const status = triggerRunStatus(run);
   const whenIso = run.dueAt ?? run.finishedAt ?? run.startedAt;
   const whenText = whenIso ? (run.dueAt ? formatScheduleTime(run.dueAt, timeZone) : shortTime(whenIso)) : "—";
   return <li className="flex flex-col gap-1 border-b border-line px-4 py-2.5 last:border-0">
-    <div className="flex flex-wrap items-center gap-2 text-sm">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
       <Pill tone={status.tone}>{status.label}</Pill>
       {computerLabel && <span className="inline-flex items-center gap-1 text-xs text-fg-2"><Laptop size={11} className="text-fg-3" />{computerLabel}</span>}
       <span className="text-xs text-fg-3 tnum">{whenText}</span>
       {run.startedAt && <span className="text-2xs text-fg-3 tnum">{runDuration(run)}</span>}
-      <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs text-fg-2 hover:text-fg" onClick={onOpenChat}>
+      {onOpenChat && <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs text-fg-2 hover:text-fg" onClick={onOpenChat}>
         Open chat <ArrowUpRight size={11} />
-      </button>
+      </button>}
     </div>
     {status.detail && <p className={cx("text-xs selectable", status.tone === "bad" ? "text-bad" : status.tone === "warn" ? "text-warn" : "text-fg-3")}>{status.detail}</p>}
   </li>;
@@ -460,6 +509,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
   const listPane = useResizablePane("schedules-list", { defaultSize: 300, min: 220, max: 440 });
   const header = useAction();
   const initialSelected = useRef(initial?.selectedId ?? initial?.items?.[0]?.id);
+  const deleteBtnRef = useRef<HTMLButtonElement>(null);
 
   const loadList = useCallback(async (signal?: AbortSignal) => {
     const { items: loaded } = await api.list(signal);
@@ -554,59 +604,60 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
   const displayedRuns = runs ?? (selected?.lastRun ? [selected.lastRun] : []);
   const selectedPast = selected ? isPastTrigger(selected, now) : false;
   const selectedTz = selected ? triggerTimezone(selected.when) : undefined;
+  const isEmpty = Boolean(items && items.length === 0 && !loadError);
 
   return <div className="flex min-h-0 flex-1 flex-col md:flex-row" data-schedules-workspace>
-    <aside aria-label="Schedules"
-      style={{ "--pane-w": `${listPane.size}px` } as CSSProperties}
-      className="flex max-h-[240px] min-h-0 shrink-0 flex-col border-b border-line md:max-h-none md:w-[var(--pane-w)] md:border-r md:border-b-0">
-      <div className="flex items-center gap-1.5 border-b border-line p-3">
-        <label className="relative min-w-0 flex-1">
-          <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
-          <input className="field h-7 pl-7 text-sm" type="search" aria-label="Search schedules" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
-        </label>
-        <button type="button" className="btn btn-primary h-7 px-2 text-xs" aria-label="New schedule" title="New schedule" onClick={() => setEditing("new")}>
-          <Plus size={12} strokeWidth={2.2} /> New
-        </button>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-        {!items ? <div className="grid h-24 place-items-center"><Spinner /></div>
-          : filtered.length ? <div className="flex flex-col gap-0.5">
-              {currentItems.map((item) => <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past={false}
-                computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />)}
-              {pastItems.length > 0 && <div className="mt-2 border-t border-line pt-2" data-past-schedules>
-                <button type="button" aria-expanded={showPast || currentItems.length === 0}
-                  onClick={() => setShowPast((open) => !open)}
-                  className="flex w-full items-center gap-1.5 px-2 py-1 text-2xs font-medium tracking-wide text-fg-3 uppercase hover:text-fg-2">
-                  <ChevronDown size={11} className={cx("transition-transform", !(showPast || currentItems.length === 0) && "-rotate-90")} />
-                  Past <span className="ml-auto tnum">{pastItems.length}</span>
-                </button>
-                {(showPast || currentItems.length === 0) && <div className="mt-0.5 flex flex-col gap-0.5">
-                  {pastItems.map((item) => <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past
-                    computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />)}
+    {!isEmpty && <>
+      <aside aria-label="Schedules"
+        style={{ "--pane-w": `${listPane.size}px` } as CSSProperties}
+        className="flex max-h-[240px] min-h-0 shrink-0 flex-col border-b border-line md:max-h-none md:w-[var(--pane-w)] md:border-r md:border-b-0">
+        <div className="flex items-center gap-1.5 border-b border-line p-3">
+          <label className="relative min-w-0 flex-1">
+            <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
+            <input className="field h-7 pl-7 text-sm" type="search" aria-label="Search schedules" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
+          </label>
+          <button type="button" className="btn btn-primary h-7 px-2 text-xs" aria-label="New schedule" title="New schedule" onClick={() => setEditing("new")}>
+            <Plus size={12} strokeWidth={2.2} /> New
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+          {!items ? <div className="grid h-24 place-items-center"><Spinner /></div>
+            : filtered.length ? <div className="flex flex-col gap-0.5">
+                {currentItems.map((item) => <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past={false}
+                  computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />)}
+                {pastItems.length > 0 && <div className="mt-2 border-t border-line pt-2" data-past-schedules>
+                  <button type="button" aria-expanded={showPast || currentItems.length === 0}
+                    onClick={() => setShowPast((open) => !open)}
+                    className="flex w-full items-center gap-1.5 px-2 py-1 text-2xs font-medium tracking-wide text-fg-3 uppercase hover:text-fg-2">
+                    <ChevronDown size={11} className={cx("transition-transform", !(showPast || currentItems.length === 0) && "-rotate-90")} />
+                    Past <span className="ml-auto tnum">{pastItems.length}</span>
+                  </button>
+                  {(showPast || currentItems.length === 0) && <div className="mt-0.5 flex flex-col gap-0.5">
+                    {pastItems.map((item) => <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past
+                      computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />)}
+                  </div>}
                 </div>}
-              </div>}
-            </div>
-          : <EmptyState compact icon={CalendarClock} title={items.length ? "No matches" : "No schedules yet"}>
-              {items.length ? "Try another search." : "Set up repeating checks, one-time reminders, or event triggers."}
-            </EmptyState>}
-      </div>
-    </aside>
+              </div>
+            : <EmptyState compact icon={CalendarClock} title="No matches">Try another search.</EmptyState>}
+        </div>
+      </aside>
 
-    <ResizeHandle orientation="vertical" edge="end" size={listPane.size} min={220} max={440} defaultSize={300}
-      onResize={listPane.setSize} onReset={listPane.reset} onDraggingChange={listPane.setDragging}
-      label="Resize schedules list" className="hidden md:block" />
+      <ResizeHandle orientation="vertical" edge="end" size={listPane.size} min={220} max={440} defaultSize={300}
+        onResize={listPane.setSize} onReset={listPane.reset} onDraggingChange={listPane.setDragging}
+        label="Resize schedules list" className="hidden md:block" />
+    </>}
 
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
       {loadError && !items?.length ? <EmptyState icon={CalendarClock} title="Couldn’t load schedules">{loadError}</EmptyState>
         : !selected ? <EmptyState icon={CalendarClock} title="No schedules yet"
             action={<button type="button" className="btn btn-primary" onClick={() => setEditing("new")}><Plus size={12} /> New schedule</button>}>
-            Ask Helm to run something on a schedule, remind you once, or react when something happens.
+            Repeating checks, one-time reminders, or event triggers — each runs in its own chat.
           </EmptyState>
-        : <div className="mx-auto flex max-w-[820px] flex-col gap-4 px-5 py-5 md:px-6">
+        : <div className="mx-auto flex max-w-[820px] flex-col gap-4 px-4 py-4 md:px-6 md:py-5">
             <header className="flex flex-wrap items-start gap-3">
-              <div className="min-w-0 flex-1">
+              <div className="min-w-[220px] flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="truncate text-lg font-semibold tracking-[-0.01em] text-fg">{selected.name}</h2>
+                  <h2 className="break-words text-lg font-semibold tracking-[-0.01em] text-fg">{selected.name}</h2>
                   <Pill tone={selectedPast ? "quiet" : selected.waits ? "warn" : selected.enabled ? "ok" : "quiet"}>
                     {selectedPast ? "Past" : selected.waits ? "Waiting" : selected.enabled ? "Active" : "Paused"}
                   </Pill>
@@ -614,9 +665,11 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                 <p className="mt-1 text-sm text-fg-2">{selected.inWords}</p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {!selectedPast && <Toggle checked={selected.enabled} disabled={header.busy}
-                  onChange={(enabled) => void header.run(() => toggleEnabled(selected, enabled))}
-                  label={<span className="text-xs font-normal text-fg-2">{selected.enabled ? "On" : "Paused"}</span>} />}
+                {!selectedPast && <div className="mr-1 flex h-7 items-center">
+                  <Toggle checked={selected.enabled} disabled={header.busy}
+                    onChange={(enabled) => void header.run(() => toggleEnabled(selected, enabled))}
+                    label={<span className="text-xs font-normal text-fg-2">{selected.enabled ? "On" : "Paused"}</span>} />
+                </div>}
                 <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={header.busy}
                   onClick={() => void header.run(() => runNow(selected))}>
                   {header.busy ? <Spinner size={11} className="text-primary-ink" /> : <Play size={11} />} Run now
@@ -629,10 +682,11 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                 </button>
                 {confirmDelete
                   ? <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" autoFocus disabled={header.busy}
+                      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setConfirmDelete(false); requestAnimationFrame(() => deleteBtnRef.current?.focus()); } }}
                       onBlur={() => setConfirmDelete(false)} onClick={() => void header.run(() => remove(selected))}>
                       Delete?
                     </button>
-                  : <button type="button" className="icon-btn size-7 hover:text-bad" aria-label={`Delete ${selected.name}`} title="Delete"
+                  : <button ref={deleteBtnRef} type="button" className="icon-btn size-7 hover:text-bad" aria-label={`Delete ${selected.name}`} title="Delete"
                       onClick={() => setConfirmDelete(true)}><Trash2 size={13} /></button>}
               </div>
             </header>
@@ -646,7 +700,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <section className="card flex flex-col gap-1.5 p-4">
                 <h3 className="section-title">What it does</h3>
-                <p className="text-sm whitespace-pre-wrap text-fg selectable">
+                <p className="break-words text-sm whitespace-pre-wrap text-fg selectable">
                   {selected.say.trim() || <span className="text-fg-3">Uses the incoming event.</span>}
                 </p>
               </section>
@@ -684,8 +738,8 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
               {runsLoading && !displayedRuns.length ? <div className="grid h-20 place-items-center"><Spinner /></div>
                 : displayedRuns.length ? <ul>
                     {displayedRuns.map((run) => <TurnRow key={run.id} run={run} timeZone={selectedTz}
-                      computerLabel={run.podId === NOBODY ? "Waiting for a computer" : computerLabelFor(run.podId)}
-                      onOpenChat={() => state.openThread(run.threadId)} />)}
+                      computerLabel={computerLabelFor(run.podId)}
+                      onOpenChat={run.threadId !== selected.threadId ? () => state.openThread(run.threadId) : undefined} />)}
                   </ul>
                 : <EmptyState compact icon={Clock} title="No turns yet">
                     Turns appear here once this schedule runs, or if one is missed.
