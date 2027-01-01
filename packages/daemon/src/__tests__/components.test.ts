@@ -245,7 +245,7 @@ describe("MCP client + CLI discovery", () => {
 
 describe("Slack Socket Mode", () => {
   test("connects via apps.connections.open, and confirms an event once it is stored", async () => {
-    const acks: string[] = [];
+    const acks: string[] = [], ts = `${Math.floor(Date.now() / 1000)}.000100`;
     const slackWs = Bun.serve({
       port: 0,
       fetch(req, server) {
@@ -259,7 +259,7 @@ describe("Slack Socket Mode", () => {
             JSON.stringify({
               envelope_id: "env-1",
               type: "events_api",
-              payload: { type: "event_callback", event_id: "EvS1", event: { type: "app_mention", user: "UTEAM", text: "<@UB> status?", channel: "C-OPS", ts: "1.0001" } },
+              payload: { type: "event_callback", event_id: "EvS1", event: { type: "app_mention", user: "UTEAM", text: "<@UB> status?", channel: "C-OPS", ts } },
             }),
           );
         },
@@ -279,7 +279,7 @@ describe("Slack Socket Mode", () => {
     try {
       await until(() => acks.includes("env-1"));
       const [said] = t.daemon.core.threads.transcript(t.daemon.core.ensureRoleMainThread().id);
-      expect(said).toMatchObject({ authorType: "team_member", authorId: "UTEAM", content: "[slack C-OPS] @helm status?\n\n(Slack C-OPS, thread_ts 1.0001; reply with slack_post_message)" });
+      expect(said).toMatchObject({ authorType: "team_member", authorId: "UTEAM", content: `[slack C-OPS] @helm status?\n\n(Slack C-OPS, thread_ts ${ts}; reply with slack_post_message)` });
     } finally {
       await t.stop();
       slackWs.stop(true);

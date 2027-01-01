@@ -24,6 +24,9 @@ export interface TriggerEvent {
 const HELM_TURNS_AN_HOUR = 6;
 const fromHelm = (topic: string | undefined): boolean => !!topic?.startsWith("helm.");
 
+/** An event that is told later than this says when it was: a message only shows when it was written. */
+const SAY_WHEN_MS = 10 * 60_000;
+
 /** A chat gets what came after it was linked, and not what waited at the Hub since before. */
 export const linkedBy = (at: string) => (link: ThreadLink): boolean => Date.parse(link.createdAt) <= Date.parse(at) + 60_000;
 
@@ -73,12 +76,19 @@ export class TriggerEvents {
     return [SLACK_TRIGGER_ID, SLACK_MENTIONS_TRIGGER_ID].flatMap((id) => this.deps.core.getTrigger(id)?.threadId ?? []);
   }
 
-  private start(threadId: ThreadId, key: string, { author, text, topic }: TriggerEvent, more: { triggerId?: Trigger["id"]; wake?: boolean }): RunId | undefined {
+  private start(threadId: ThreadId, key: string, { author, text, topic, at }: TriggerEvent, more: { triggerId?: Trigger["id"]; wake?: boolean }): RunId | undefined {
     const { core, desk } = this.deps;
     return core.startOnce({
       threadId, key, topic, ...(desk.hubSetUp() && { podId: NOBODY }), ...more,
-      message: { content: text, authorType: author.type, authorId: author.id, authorName: author.name },
+      message: { content: text + this.when(at), authorType: author.type, authorId: author.id, authorName: author.name },
     })?.id;
+  }
+
+  private when(at: string): string {
+    const { core } = this.deps;
+    if (!(core.clock().getTime() - Date.parse(at) > SAY_WHEN_MS)) return "";
+    const timeZone = core.ownerTimezone();
+    return `\n\n(From ${new Intl.DateTimeFormat("en-GB", { dateStyle: "full", timeStyle: "short", timeZone }).format(new Date(at))}, ${timeZone}.)`;
   }
 
   private tooMany({ id }: Trigger): boolean {

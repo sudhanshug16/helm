@@ -78,6 +78,20 @@ describe("one way in for events", () => {
     expect(events.offer(event("meanwhile", { at: at(-30_000) }))).toEqual([]);
   });
 
+  test("S19: what is told late says when it was", () => {
+    const { first: { core, events } } = pods(1);
+    const trigger = on(core, "github.**");
+    core.noteTimezone("Europe/Berlin");
+    const happened = new Date("2027-01-01T20:05:00.000Z");
+    now = happened.getTime() + 5 * 60_000;
+    events.offer(event("soon", { at: happened.toISOString() }));
+    now = happened.getTime() + 3 * 24 * 3_600_000;
+    events.offer(event("late", { at: happened.toISOString() }));
+    const [soon, late] = said(core, trigger);
+    expect(soon).toBe("[github acme/app] soon");
+    expect(late).toMatch(/^\[github acme\/app\] late\n\n\(From Friday,? 1 January 2027.* 21:05, Europe\/Berlin\.\)$/);
+  });
+
   test("without a Hub the chat's computer does it", () => {
     const { first: { core, events } } = pods(1, { hub: false });
     const here = on(core, "github.**"), there = on(core, "github.**"), other = newId("pod");

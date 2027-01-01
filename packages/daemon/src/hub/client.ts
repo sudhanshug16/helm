@@ -741,6 +741,8 @@ export class HubClient implements HubAgents, HubLlm {
         try {
           onEvent(HubQueuedEventSchema.parse(raw));
         } catch (e) {
+          // A full disk or a busy database says nothing about the event.
+          if (/^SQLITE_(FULL|IOERR|BUSY)/.test(String((e as { code?: unknown }).code))) throw e;
           const tries = (this.failures.get(id) ?? 0) + 1;
           this.failures.set(id, tries);
           const about = { area: "hub", eventId: id, tries, error: redactSecrets(errorMessage(e)) };
@@ -754,7 +756,7 @@ export class HubClient implements HubAgents, HubLlm {
         // Messages of the same millisecond stand in no order in a chat.
         await Bun.sleep(2);
       }
-      if (!ids.length || (shared && !(await desk.sync()))) return 0;
+      if (!ids.length || (shared && !(await desk.sync())) || this.active()?.url !== base.url) return 0;
       await this.request(base, "/api/events/done", { method: "POST", body: { ids } satisfies HubEventsDoneRequest });
       for (const id of ids) this.failures.delete(id);
       this.processed += ids.length;

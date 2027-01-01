@@ -166,6 +166,18 @@ describe("HubClient", () => {
     expect([...hub.done]).toEqual(["evt_3", "evt_1", "evt_2"]);
   });
 
+  test("a full disk is not the event's fault: it waits as long as that takes", async () => {
+    let full = true;
+    const { client, hub, advance } = hubSetup([queued(1, "a"), queued(2, "b")], {
+      onEvent: ({ id }) => { if (full && id === "evt_2") throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" }); },
+    });
+    await client.configure(CONNECT);
+    for (let n = 0; n < 12; n++) { expect(await client.pollEvents()).toBe(0); advance(10_000); }
+    expect([...hub.done]).toEqual([]);
+    full = false;
+    expect(await client.pollEvents()).toBe(2);
+  });
+
   test("after a weekend, what waits is taken in by the minute", async () => {
     const { client, hub, seen, advance } = hubSetup(Array.from({ length: 5 }, (_, n) => queued(n + 1, "a")));
     await client.configure({ ...CONNECT, maxEventsPerMinute: 3, maxEventsPerBatch: 10 });
