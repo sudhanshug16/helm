@@ -39,7 +39,7 @@ export const darkColors: ThemeColors = {
 export const lightColors: ThemeColors = {
   bg: "#f6f7f9", panel: "#ffffff", panelAlt: "#eef0f4", line: "#d9dde4",
   text: "#111318", muted: "#575e6b", primary: "#111318", primaryInk: "#ffffff",
-  accent: "#0369a1", accentSoft: "#e6f3fb", violet: "#6d28d9", violetSoft: "#efe9fe",
+  accent: "#025e91", accentSoft: "#e6f3fb", violet: "#6d28d9", violetSoft: "#efe9fe",
   green: "#047857", greenDark: "#e6f6ef", gold: "#92400e", goldDark: "#fef4e0",
   red: "#be123c", redDark: "#feecee",
 };

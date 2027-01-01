@@ -146,7 +146,7 @@ export function FiltersPart({
               onSubmitEditing={() => commitValues(draft)}
               onBlur={() => commitValues(draft)}
               accessibilityLabel={searchA11yLabel(searchField.label)}
-              style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 15, paddingVertical: 7 }}
+              style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 15, paddingVertical: 7 }}
             />
             {draft[searchField.key] ? (
               <Pressable

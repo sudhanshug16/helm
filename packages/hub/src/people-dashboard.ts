@@ -78,10 +78,10 @@ var HelmPeople = (function () {
     var cur = normalizeRole(selected);
     return ROLES.map(function (r) {
       var shortDesc = r.id === "admin"
-        ? "approves apps, manages roles & people"
+        ? "approves apps & manages people"
         : r.id === "editor"
           ? "updates company setup & apps"
-          : "uses apps, shares for approval";
+          : "uses apps, shares via approval";
       return '<option value="' + r.id + '"' + (cur === r.id ? " selected" : "") + ">" + r.label + " \u2014 " + shortDesc + "</option>";
     }).join("");
   }

@@ -216,7 +216,7 @@ export function TablePart({
             autoCapitalize="none"
             autoCorrect={false}
             accessibilityLabel={searchA11yLabel(noun)}
-            style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 14, paddingVertical: 6 }}
+            style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 14, paddingVertical: 6 }}
           />
           {quickFind ? (
             <Pressable

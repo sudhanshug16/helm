@@ -567,7 +567,7 @@ export default function AppsScreen() {
                   autoCapitalize="none"
                   autoCorrect={false}
                   accessibilityLabel="Search apps"
-                  style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 15, paddingVertical: 8 }}
+                  style={{ flex: 1, minWidth: 0, minHeight: 44, color: c.text, fontSize: 15, paddingVertical: 8 }}
                 />
                 {search ? (
                   <Pressable

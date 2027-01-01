@@ -1088,7 +1088,7 @@ export function CellLink({
   return (
     <button
       type="button"
-      className="max-w-full truncate text-left font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg"
+      className="inline-flex min-h-7 min-w-7 max-w-full items-center truncate text-left font-medium text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg"
       onClick={(e) => {
         e.stopPropagation();
         ctx.followLink(link, { row, value, ...(rowKey ? { fromRow: rowKey } : {}) });

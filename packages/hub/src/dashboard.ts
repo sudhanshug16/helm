@@ -61,8 +61,8 @@ const STYLE = `
     --btn-primary-bg: #15171d;
     --btn-primary-fg: #ffffff;
     --btn-primary-hover: #000000;
-    --accent: #0369a1;
-    --accent-soft: rgba(3, 105, 161, 0.09);
+    --accent: #025e91;
+    --accent-soft: rgba(2, 94, 145, 0.09);
     --ok: #047857;
     --ok-soft: rgba(4, 120, 87, 0.09);
     --warn: #92400e;
@@ -88,8 +88,8 @@ const STYLE = `
   --btn-primary-bg: #15171d;
   --btn-primary-fg: #ffffff;
   --btn-primary-hover: #000000;
-  --accent: #0369a1;
-  --accent-soft: rgba(3, 105, 161, 0.09);
+  --accent: #025e91;
+  --accent-soft: rgba(2, 94, 145, 0.09);
   --ok: #047857;
   --ok-soft: rgba(4, 120, 87, 0.09);
   --warn: #92400e;
@@ -147,6 +147,7 @@ nav.tabs > button.on, nav.tabs .more-btn.on { color: var(--text); background: va
 .btn.primary:hover { background: var(--btn-primary-hover); }
 .btn.ghost { background: transparent; }
 .btn.small { min-height: 28px; padding: 4px 10px; font-size: 12px; border-radius: 7px; }
+.theme-btn { min-width: 28px; padding: 4px 7px; }
 .btn.danger { color: var(--danger); }
 .btn:disabled { opacity: 0.5; cursor: default; }
 input.field, select.field, textarea.field { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 9px; padding: 7px 10px; outline: none; min-width: 0; }
@@ -272,6 +273,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
   .who .who-email { display: none; }
   .brand, .btn, .btn.small, nav.tabs > button, nav.tabs .more-btn, .st-pill, input.field, select.field, details summary { min-height: 44px; }
   .btn.small { padding: 8px 12px; font-size: 13px; }
+  .theme-btn { min-width: 44px; min-height: 44px; padding: 8px; }
 }
 `;
 
@@ -1063,7 +1065,7 @@ const SCRIPT = `
       '<div class="form-row">' +
         '<input class="field" name="email" type="email" placeholder="Work email" aria-label="Work email" required>' +
         '<input class="field" name="name" placeholder="Name" aria-label="Name" maxlength="120">' +
-        '<select class="field" name="role" aria-label="Role" style="flex:0 1 280px">' + HelmPeople.roleOptionsDetailed("person") + "</select>" +
+        '<select class="field" name="role" aria-label="Role" style="flex:0 1 320px">' + HelmPeople.roleOptionsDetailed("person") + "</select>" +
         '<button class="btn primary" type="submit">Make invite link</button>' +
       "</div>" +
       '<details class="pp-invite-limits"><summary>Limits</summary>' +
@@ -1691,7 +1693,7 @@ const SCRIPT = `
     root.innerHTML = '<header class="top"><div class="wrap">' + brandHtml(s) +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted who-email">' + esc(s.user.email) + "</span>" : "Admin") +
       (roleText ? ' <span class="badge accent">' + esc(roleText) + "</span>" : "") +
-      '<button class="btn small ghost" data-act="toggle-theme" aria-label="' + themeTitle + '" title="' + themeTitle + '" style="min-width:28px;padding:4px 7px">' + themeIcon + "</button>" +
+      '<button class="btn small ghost theme-btn" data-act="toggle-theme" aria-label="' + themeTitle + '" title="' + themeTitle + '">' + themeIcon + "</button>" +
       '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
       '<div class="wrap"><nav class="tabs" aria-label="Hub sections">' + primary.map(function (t) {
         var extra = t === "apps" ? ' <span class="badge warn tab-badge' + (pendingApprovals ? "" : " hidden") + '">' + (pendingApprovals || "") + "</span>" : "";

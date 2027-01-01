@@ -39,6 +39,7 @@ export const SETUP_DASHBOARD_STYLE = `
 .st-bar .field { flex: 1 1 220px; min-width: 0; }
 .st-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
 .st-pill { min-height: 28px; background: var(--panel); border: 1px solid var(--line-strong); color: var(--text-2); padding: 4px 12px; border-radius: 999px; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+@media (max-width: 640px) { .st-pill { min-height: 44px; padding: 8px 14px; font-size: 13px; } }
 .st-pill:hover { color: var(--text); border-color: var(--accent); }
 .st-pill.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600; }
 .st-pill .ct { font-variant-numeric: tabular-nums; opacity: 0.8; font-size: 11px; }

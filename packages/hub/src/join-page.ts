@@ -8,7 +8,7 @@ export const JOIN_PAGE_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const esc = (text: string): string => text.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
-const button = (href: string, text: string) => `<a class="btn" href="${href}">${text}</a>`;
+const button = (href: string, text: string) => `<a class="btn btn-secondary" href="${href}">${text}</a>`;
 const copy = (id: string) => `<div class="copy"><code id="${id}"></code><button type="button" data-copy="${id}">Copy</button></div>`;
 
 function getHelm(system: System): string {
@@ -92,7 +92,8 @@ main { width: 100%; max-width: 480px; padding: 28px; background: var(--card); bo
 h1 { margin: 0; font-size: 22px; line-height: 1.25; } h2 { margin: 0 0 10px; font-size: 16px; } p { margin: 0 0 10px; }
 ol { margin: 22px 0; padding-left: 22px; display: grid; gap: 22px; } li::marker { color: var(--soft); font-weight: 600; }
 .small { margin: 10px 0; font-size: 13px; color: var(--soft); } a { color: inherit; } summary { display: inline-flex; align-items: center; min-height: 32px; cursor: pointer; }
-.btn { display: flex; align-items: center; justify-content: center; min-height: 44px; background: var(--main); color: var(--on-main); padding: 10px 16px; border-radius: 10px; text-align: center; text-decoration: none; font-weight: 600; }
+.btn { display: flex; align-items: center; justify-content: center; min-height: 44px; background: var(--main); color: var(--on-main); padding: 10px 16px; border-radius: 10px; border: 1px solid var(--main); text-align: center; text-decoration: none; font-weight: 600; }
+.btn.btn-secondary { background: var(--bg); color: var(--text); border-color: var(--line); }
 .copy { display: flex; gap: 8px; align-items: center; padding: 6px 6px 6px 12px; border: 1px solid var(--line); border-radius: 10px; }
 code { flex: 1; min-width: 0; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 form { display: flex; flex-wrap: wrap; gap: 8px; }
