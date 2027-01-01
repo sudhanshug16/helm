@@ -80,3 +80,17 @@ test "a test build knows the real folders" {
     assert !is_real("/Users/a/.helm-test", "/Users/a")
     assert !is_real("/tmp/helm", "/Users/a")
 }
+
+test "remembering permissions after loading ardia.json never wipes the saved key" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("helm-ardia-keep-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let own = t.path().clone()
+        std.sys.write_text("$own/ardia.json", "{\"added\":true,\"key\":\"keep-me\",\"files\":{},\"turnedOn\":true,\"permissionsSeen\":false,\"loginSet\":false}\n")?
+        let app = App.new(Config { bundle: "dev.helm.mac.test", version: "1.2.3", own: own.clone(), port: 4342 })
+        app.ardia.saved = helm.ardia.load(app.config)
+        helm.ardia.remember(mut app, .PermissionsSeen)
+        let reloaded = helm.ardia.load(app.config)
+        assert reloaded.added && reloaded.key == "keep-me" && reloaded.permissions_seen
+    }
+}

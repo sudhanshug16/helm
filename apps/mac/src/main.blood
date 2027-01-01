@@ -78,6 +78,8 @@ pub linear struct Ways {
 /// Hears one thing after the other, for as long as the app runs.
 priv fn core(move w: Ways) needs { Quick } {
     let app = App.new(w.config.clone())
+    // Load persisted Ardia state before any engine/background messages can run and save over ardia.json.
+    app.ardia.saved = helm.ardia.load(app.config)
     let room: Vec<u8> = Vec.filled(65_536, 0)
     // The menu bar item is there once AppKit has started.
     let ready = false
