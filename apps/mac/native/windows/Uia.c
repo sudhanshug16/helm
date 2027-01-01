@@ -273,8 +273,8 @@ static DWORD WINAPI uia_worker_fn(LPVOID raw) {
 
     if (com_inited) CoUninitialize();
 
-    if (InterlockedCompareExchange(&j->abandoned, 0, 0) != 0) {
-        // Caller already timed out; free job safely on our way out.
+    if (InterlockedExchange(&j->abandoned, 1) != 0) {
+        // Caller already timed out and detached; free job safely on our way out.
         CloseHandle(j->done_ev);
         free(j);
         return 0;
@@ -335,14 +335,15 @@ static void run_uia_bounded(bool is_hit, HWND hwnd, POINT pt, HelmUiaResult *out
         CloseHandle(j->done_ev);
         free(j);
     } else {
-        // Worker exceeded deadline; detach cleanly so Ask Helm never hangs.
-        out->timed_out = true;
-        if (InterlockedExchange(&j->abandoned, 1) == 0) {
-            // Check if worker finished between Wait and InterlockedExchange.
-            if (WaitForSingleObject(j->done_ev, 0) == WAIT_OBJECT_0) {
-                CloseHandle(j->done_ev);
-                free(j);
-            }
+        // Worker exceeded deadline; race-free handoff via InterlockedExchange.
+        if (InterlockedExchange(&j->abandoned, 1) != 0) {
+            // Worker already completed and signaled done_ev; read its result and free.
+            WaitForSingleObject(j->done_ev, INFINITE);
+            *out = j->res;
+            CloseHandle(j->done_ev);
+            free(j);
+        } else {
+            out->timed_out = true;
         }
     }
 }

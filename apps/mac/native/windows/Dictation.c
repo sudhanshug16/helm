@@ -9,19 +9,19 @@
 #include "MenuJson.h"
 
 #include <audioclient.h>
-#include <functiondiscoverykeys_devpkey.h>
-#include <initguid.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mmdeviceapi.h>
 #include <objbase.h>
-#include <propvarutil.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Standard KS / WASAPI format subformat GUIDs (explicitly defined for pure C compilation).
+// Standard KS / WASAPI format subformat GUIDs and PKEY_Device_FriendlyName (pure C, no initguid collisions).
+static const PROPERTYKEY HELM_PKEY_Device_FriendlyName = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+};
 static const GUID HELM_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {
     0x00000003u, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
 };
@@ -152,7 +152,7 @@ static void read_device_friendly_name(IMMDevice *dev, char *out, size_t cap, con
     if (SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps)) && ps) {
         PROPVARIANT pv;
         PropVariantInit(&pv);
-        if (SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+        if (SUCCEEDED(IPropertyStore_GetValue(ps, &HELM_PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
             HelmWinWideToUtf8(pv.pwszVal, out, cap);
         }
         PropVariantClear(&pv);

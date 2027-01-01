@@ -64,6 +64,12 @@ static const IID HELM_IID_IGraphicsCaptureSession3 = {
 static const IID HELM_IID_IClosable = {
     0x30d5a829, 0x7fa4, 0x4026, { 0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e }
 };
+static const IID HELM_IID_IDXGIDevice = {
+    0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c }
+};
+static const IID HELM_IID_ID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c }
+};
 
 #define WGC_INSPECTABLE_METHODS \
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **); \
@@ -202,7 +208,7 @@ static bool wgc_try_start(WgcCtx *w, HMONITOR mon, HWND win) {
     if (FAILED(hr) || !w->dev || !w->ctx) { wgc_destroy(w); return false; }
 
     IDXGIDevice *dxgi = NULL;
-    hr = ID3D11Device_QueryInterface(w->dev, &IID_IDXGIDevice, (void **)&dxgi);
+    hr = ID3D11Device_QueryInterface(w->dev, &HELM_IID_IDXGIDevice, (void **)&dxgi);
     if (FAILED(hr) || !dxgi) { wgc_destroy(w); return false; }
     hr = p_wrap(dxgi, &w->d3d_winrt);
     IDXGIDevice_Release(dxgi);
@@ -284,7 +290,7 @@ static bool wgc_grab_frame(WgcCtx *w, uint8_t *dst_bgra, int dst_w, int dst_h) {
         WgcDxgiAccess *acc = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface(surf, &HELM_IID_IDirect3DDxgiInterfaceAccess, (void **)&acc)) && acc) {
             ID3D11Texture2D *tex = NULL;
-            if (SUCCEEDED(acc->vt->GetInterface(acc, &IID_ID3D11Texture2D, (void **)&tex)) && tex) {
+            if (SUCCEEDED(acc->vt->GetInterface(acc, &HELM_IID_ID3D11Texture2D, (void **)&tex)) && tex) {
                 D3D11_TEXTURE2D_DESC src_desc;
                 ID3D11Texture2D_GetDesc(tex, &src_desc);
                 if ((int)src_desc.Width == w->cap_w && (int)src_desc.Height == w->cap_h) {
@@ -1026,6 +1032,11 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
     bool com_inited = SUCCEEDED(chr);
     bool mf_up = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
 
+    // Open optional WASAPI mic & loopback before configuring MF sink so we only add an audio stream when audio is available.
+    WasapiStream *mic_ws = use_mic ? ws_start(false, mic_id, audio_wav) : NULL;
+    WasapiStream *sys_ws = use_sound ? ws_start(true, "", "") : NULL;
+    bool want_audio_stream = (mic_ws != NULL || sys_ws != NULL);
+
     IMFAttributes *attrs = NULL;
     IMFSinkWriter *writer = NULL;
     IMFMediaType *vout = NULL, *vin = NULL, *aout = NULL, *ain = NULL;
@@ -1064,7 +1075,7 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
                     }
                 }
             }
-            if (writer_ok && (use_mic || use_sound)) {
+            if (writer_ok && want_audio_stream) {
                 if (SUCCEEDED(MFCreateMediaType(&aout)) && aout && SUCCEEDED(MFCreateMediaType(&ain)) && ain) {
                     IMFMediaType_SetGUID(aout, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
                     IMFMediaType_SetGUID(aout, &MF_MT_SUBTYPE, &MFAudioFormat_AAC);
@@ -1094,6 +1105,8 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
     }
 
     if (!writer_ok) {
+        ws_stop(mic_ws);
+        ws_stop(sys_ws);
         char broken[320];
         snprintf(broken, sizeof(broken),
                  "{\"id\":\"%s\",\"why\":\"Windows Media Foundation H.264 encoder could not be initialized.\"}", id);
@@ -1113,14 +1126,10 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
     WgcCtx wgc;
     bool use_wgc = wgc_try_start(&wgc, mon, win);
 
-    // Start optional WASAPI mic, WASAPI loopback, and Media Foundation webcam.
-    WasapiStream *mic_ws = (has_audio && use_mic) ? ws_start(false, mic_id, audio_wav) : NULL;
-    WasapiStream *sys_ws = (has_audio && use_sound) ? ws_start(true, "", "") : NULL;
     CamReader *cam = use_cam ? cam_start(cam_id) : NULL;
 
     size_t frame_bytes = (size_t)w * (size_t)h * 4u;
     uint8_t *frame_bgra = (uint8_t *)calloc(1, frame_bytes);
-    uint8_t *bottom_up = (uint8_t *)malloc(frame_bytes);
     bool thumb_written = false;
 
     const LONGLONG frame_dur = 10000000LL / 24LL; // 24 fps in 100ns units
@@ -1139,16 +1148,11 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
         if (use_wgc) got = wgc_grab_frame(&wgc, frame_bgra, w, h);
         if (!got) got = gdi_grab_frame(frame_bgra, x, y, w, h);
 
-        if (got && frame_bgra && bottom_up) {
+        if (got && frame_bgra) {
             if (cam && cr > 0) composite_circle(frame_bgra, w, h, cam, cx, cy, cr);
             if (!thumb_written && thumb[0]) {
                 HelmWinWritePngBgra(thumb, frame_bgra, w, h);
                 thumb_written = true;
-            }
-            // Media Foundation RGB32 default stride is bottom-up for hardware/software H.264 MFT compatibility.
-            size_t row_b = (size_t)w * 4u;
-            for (int r = 0; r < h; r++) {
-                memcpy(bottom_up + (size_t)r * row_b, frame_bgra + (size_t)(h - 1 - r) * row_b, row_b);
             }
 
             IMFMediaBuffer *mb = NULL;
@@ -1156,7 +1160,7 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
             if (SUCCEEDED(MFCreateMemoryBuffer((DWORD)frame_bytes, &mb)) && mb) {
                 BYTE *ptr = NULL;
                 if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &ptr, NULL, NULL))) {
-                    memcpy(ptr, bottom_up, frame_bytes);
+                    memcpy(ptr, frame_bgra, frame_bytes);
                     IMFMediaBuffer_Unlock(mb);
                     IMFMediaBuffer_SetCurrentLength(mb, (DWORD)frame_bytes);
                 }
@@ -1236,7 +1240,6 @@ static DWORD WINAPI clips_roll_thread(LPVOID arg) {
     cam_stop(cam);
     wgc_destroy(&wgc);
     free(frame_bgra);
-    free(bottom_up);
     if (ain) IMFMediaType_Release(ain);
     if (aout) IMFMediaType_Release(aout);
     if (vin) IMFMediaType_Release(vin);
