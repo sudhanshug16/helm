@@ -823,7 +823,7 @@ describe("who goes on, and who does not", () => {
     expect(at(A, run1)).toBe("B3 running");
     expect(A.helmd!.continuity.online()).not.toContain(B.id);
     expect(inside(A).theirs.get(run1)).toBeUndefined();
-    expect(A.helmd!.continuity.runBefore(A.core.runs.get(run2)!)?.id).toBe(run1);
+    expect<string | undefined>(A.helmd!.continuity.runBefore(A.core.runs.get(run2)!)?.id).toBe(run1);
     // Once A's full beat fetches checkpoints, A takes over run1.
     await w.play(5 * SECOND);
     expect(at(A, run1)).toBe("A5 running");
