@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import type { AppDoc, AppOrigin } from "@helm/protocol";
+import { summarizeAppCapabilities, type AppDoc, type AppOrigin } from "@helm/protocol";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Feedback, ModalSheet, SegmentedControl, useUi } from "../ui";
-import { humanizeValue } from "./types";
 
 const AUDIENCES = [
   { value: "opt_in", label: "Whoever wants it" },
@@ -59,28 +58,8 @@ export function ShareAppSheet({
   }, [visible]);
 
   const capabilities = useMemo(() => {
-    const reads = new Set<string>();
-    const writes = new Set<string>();
-    for (const q of Object.values(doc.queries)) {
-      if ("connection" in q) {
-        const slot = doc.connections?.[q.connection]?.name ?? humanizeValue(q.connection);
-        reads.add("resource" in q ? `${humanizeValue(q.resource)} (${slot})` : slot);
-      }
-    }
-    for (const comp of Object.values(doc.components)) {
-      if (comp.type === "table") {
-        if (comp.batchAction) writes.add(comp.batchAction.label);
-        for (const btn of comp.rowButtons ?? []) if (btn.action) writes.add(btn.action.label);
-      } else if (comp.type === "detail") {
-        for (const act of comp.actions ?? []) writes.add(act.label);
-      } else if (comp.type === "form") {
-        writes.add(comp.submitLabel ?? comp.title ?? "Submit form");
-      } else if (comp.type === "widget" && comp.kind === "button" && comp.action === "tool") {
-        writes.add(comp.label);
-      }
-    }
-    for (const act of Object.values(doc.actions ?? {})) writes.add(act.label);
-    return { reads: [...reads], writes: [...writes] };
+    const caps = summarizeAppCapabilities(doc);
+    return { reads: caps.reads, writes: caps.writes };
   }, [doc]);
 
   async function submit() {

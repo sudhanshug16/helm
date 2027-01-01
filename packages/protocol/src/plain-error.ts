@@ -1,4 +1,5 @@
 import type { AppSourceErrorKind } from "./apps-rpc";
+import { cleanAddressesInText } from "./url-secrets";
 
 /**
  * Single shared plain-English error translator used by computer (daemon), desktop, and phone.
@@ -44,7 +45,7 @@ const SECRET_PATTERNS: [RegExp, string][] = [
 ];
 
 function redactTechnicalDetails(text: string): string {
-  let out = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  let out = cleanAddressesInText(text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim());
   for (const [re, replacement] of SECRET_PATTERNS) {
     out = out.replace(re, replacement);
   }

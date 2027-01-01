@@ -517,9 +517,10 @@ const SCRIPT = `
   function companyProfileEditorHtml(company) {
     var curName = company && company.configured ? company.name : "";
     var curIcon = state.companyIconDraft !== null ? state.companyIconDraft : (company && company.icon ? company.icon : "");
-    var isImg = curIcon && curIcon.indexOf("data:image/") === 0;
+    var safeIconImg = curIcon ? HelmApps.safeImgSrc(curIcon) : "";
+    var isImg = !!safeIconImg;
     var preview = isImg
-      ? '<img class="brand-pic" alt="Company picture" src="' + esc(curIcon) + '">'
+      ? '<img class="brand-pic" alt="Company picture" src="' + esc(safeIconImg) + '">'
       : (curIcon ? '<span class="brand-emoji">' + esc(curIcon) + "</span>" : '<span class="brand-mark"></span>');
     return '<form id="company-profile-form" class="co-editor">' +
       '<div class="form-row">' +
@@ -1604,8 +1605,9 @@ const SCRIPT = `
     var co = s && s.company;
     var hasCo = !!(co && co.configured && co.name);
     var icon = co && co.icon ? String(co.icon).trim() : "";
-    var mark = icon && icon.indexOf("data:image/") === 0
-      ? '<img class="brand-pic" alt="" src="' + esc(icon) + '">'
+    var safeIconImg = icon ? HelmApps.safeImgSrc(icon) : "";
+    var mark = safeIconImg
+      ? '<img class="brand-pic" alt="" src="' + esc(safeIconImg) + '">'
       : icon
         ? '<span class="brand-emoji" aria-hidden="true">' + esc(icon) + "</span>"
         : '<div class="brand-mark"></div>';

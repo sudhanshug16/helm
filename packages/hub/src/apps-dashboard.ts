@@ -87,12 +87,65 @@ var HelmApps = (function () {
       .replace(/'/g, "&#39;");
   }
 
+  var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+  function decodeBase64Prefix(b64, maxBytes) {
+    var out = [];
+    var buf = 0;
+    var bits = 0;
+    for (var i = 0; i < b64.length && out.length < maxBytes; i++) {
+      var ch = b64.charAt(i);
+      if (ch === "=") break;
+      var idx = B64_CHARS.indexOf(ch);
+      if (idx < 0) return null;
+      buf = (buf << 6) | idx;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((buf >> bits) & 255);
+      }
+    }
+    return out;
+  }
+
+  function detectRasterMagic(bytes) {
+    if (!bytes || bytes.length < 3) return null;
+    if (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+    ) {
+      return "image/png";
+    }
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return "image/jpeg";
+    }
+    if (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    ) {
+      return "image/webp";
+    }
+    return null;
+  }
+
   function safeImgSrc(src) {
     var s = String(src || "").trim();
     if (!s) return "";
-    if (/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(s)) return s;
-    if (s.indexOf("/api/") === 0 && s.indexOf("..") < 0) return s;
-    return "";
+    if (/^\/api\/images\/[0-9a-f]{64}$/.test(s)) return s;
+    var m = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(s);
+    if (!m) return "";
+    var claimed = m[1].toLowerCase() === "jpg" ? "image/jpeg" : "image/" + m[1].toLowerCase();
+    var body = m[2].replace(/\s+/g, "");
+    if (!body || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) return "";
+    var pad = body.slice(-2) === "==" ? 2 : (body.slice(-1) === "=" ? 1 : 0);
+    var approxBytes = Math.floor((body.length * 3) / 4) - pad;
+    if (approxBytes <= 0 || approxBytes > 524288) return "";
+    var head = decodeBase64Prefix(body.slice(0, 16), 12);
+    var detected = detectRasterMagic(head);
+    if (!detected || detected !== claimed) return "";
+    return "data:" + detected + ";base64," + body;
   }
 
   function appIcon(icon, name) {

@@ -708,7 +708,7 @@ describe("Setup 3-way merge with hidden admin-only items, merged lock checks, an
     const treeOid = headerLines.find((l) => l.startsWith("tree "))!.slice(5);
     const parentOids = headerLines.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7));
     const body = commitText.slice(sep + 2);
-    expect(verifyCommitSeal(getCommitSealKey(hub.ctx), treeOid, parentOids, body)).toBe(true);
+    expect(verifyCommitSeal(getCommitSealKey(hub.ctx), { kind: "setup" }, treeOid, parentOids, body)).toBe(true);
 
     // 3. Editor saves their edit to notes-rule using old baseRelease=1 -> 3-way merges cleanly with automatic r2!
     const edMerge = await reqJson(hub, "PUT", "/api/setup", {

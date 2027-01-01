@@ -15,12 +15,13 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
-import type {
-  CompanySetupItemStatus,
-  CompanySetupStatus,
-  HubApprovalItem,
-  HubStatus,
-  SetupItemKind,
+import {
+  safeImageSrc,
+  type CompanySetupItemStatus,
+  type CompanySetupStatus,
+  type HubApprovalItem,
+  type HubStatus,
+  type SetupItemKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { HubAccountPanel } from "../components/HubAccountPanel";
@@ -59,28 +60,19 @@ const ITEM_STATE_BADGE: Record<CompanySetupItemStatus["state"], { label: string;
   conflict: { label: "Needs your choice", tone: "warn" },
 };
 
-const SAFE_IMG_RE = /^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i;
-
-function safeImgSrc(src: string | undefined): string {
-  const s = (src ?? "").trim();
-  if (!s) return "";
-  if (SAFE_IMG_RE.test(s)) return s;
-  if (s.startsWith("/api/") && !s.includes("..")) return s;
-  return "";
-}
-
 function roleLabel(role: CompanySetupStatus["role"]): string {
   if (role === "admin") return "Admin";
   if (role === "editor") return "Editor";
   return "Person";
 }
 
-function CompanyMark({ icon, name }: { icon?: string; name?: string }) {
+function CompanyMark({ icon, name, hubUrl }: { icon?: string; name?: string; hubUrl?: string }) {
   const trimmed = (icon ?? "").trim();
-  if (trimmed && trimmed.startsWith("data:image/")) {
-    return <img src={trimmed} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />;
+  const safeSrc = safeImageSrc(trimmed, { baseUrl: hubUrl });
+  if (safeSrc) {
+    return <img src={safeSrc} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />;
   }
-  if (trimmed) {
+  if (trimmed && !trimmed.startsWith("data:") && !trimmed.startsWith("/")) {
     return (
       <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-base">
         {trimmed}
@@ -250,7 +242,7 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-3 px-4 py-3.5 text-xs text-fg-2">
-              {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} />}
+              {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} hubUrl={hubStatus?.url} />}
               {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
               <Pill tone="ok">Connected</Pill>
               {status.role && (
@@ -395,7 +387,9 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
             {approvals.map((item) => {
               const busy = busyKey?.startsWith(`approve:${item.id}`);
               const draft = getDraft(item.id);
-              const shots = (item.screenshots ?? []).map(safeImgSrc).filter(Boolean);
+              const shots = (item.screenshots ?? [])
+                .map((src) => safeImageSrc(src, { baseUrl: hubStatus?.url }))
+                .filter(Boolean);
               const conns = item.connections ?? [];
               const diffTitle = item.release > 1 ? `What changed since Release ${item.release - 1}` : "First release of this app";
 

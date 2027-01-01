@@ -1,18 +1,18 @@
-import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, type HubInvite, type HubPerson, type HubTemplateCommand } from "@helm/protocol";
+import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, type HubInvite, type HubPerson, type HubTemplateCommand, type HubUserRole } from "@helm/protocol";
 import { Hono } from "hono";
 import { acceptInvite, openInvite } from "../accounts";
 import type { HubEnv } from "../auth";
 import { getCompanyProfile, hubId, parseJsonBody, type HubContext } from "../context";
 import { createDownloads, systemOf } from "../downloads";
 import { JOIN_PAGE_CSP, renderJoinPage } from "../join-page";
-import { getCurrentSetupDoc } from "../setup-git";
+import { filterSetupForRole, getCurrentSetupDoc } from "../setup-git";
 import { publicKey } from "./admin";
 
-/** Extract local stdio commands from the current Company Setup so invites show what will run on a new computer. */
-function setupCommands(ctx: HubContext): HubTemplateCommand[] {
+/** Extract local stdio commands from the Company Setup items visible to the invited person's role. */
+function setupCommands(ctx: HubContext, role: HubUserRole): HubTemplateCommand[] {
   const state = getCurrentSetupDoc(ctx);
   const out: HubTemplateCommand[] = [];
-  for (const item of state.doc.items) {
+  for (const item of filterSetupForRole(state.doc, role)) {
     if (item.kind !== "connection") continue;
     const data = item.data as { transport?: unknown; command?: unknown; args?: unknown };
     if (data.transport === "stdio" && typeof data.command === "string" && data.command.trim()) {
@@ -51,6 +51,8 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     const opened = openInvite(ctx, body.data.token);
     if ("error" in opened) return c.json(opened, 410);
     const company = getCompanyProfile(ctx);
+    const inviteRole: HubUserRole =
+      opened.user.role === "admin" ? "admin" : opened.user.role === "editor" ? "editor" : "person";
     return c.json({
       hubId: hubId(ctx),
       hubName: company.name,
@@ -58,7 +60,7 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
       email: opened.user.email,
       name: opened.user.name,
       expiresAt: opened.invite.expiresAt,
-      commands: setupCommands(ctx),
+      commands: setupCommands(ctx, inviteRole),
     } satisfies HubInvite);
   });
 

@@ -1,9 +1,16 @@
-import type { HubActiveTransfer, HubProviderType } from "@helm/protocol";
+import {
+  HUB_IMAGE_BLOB_PATH_RE,
+  MAX_COMPANY_ICON_BYTES,
+  decodeSafeRasterImageDataUri,
+  type HubActiveTransfer,
+  type HubProviderType,
+} from "@helm/protocol";
 import type { Context } from "hono";
 import type { z } from "zod";
 import { stoppedMeanwhile, type HubAuth } from "./auth";
 import type { HubBlobStore } from "./blob-store";
 import type { HubStore } from "./db";
+import { storeSafeImageBlob } from "./image-blobs";
 import type { RunKeepers } from "./run-keeper";
 import type { EnsuredPod } from "./routes/cloud";
 
@@ -97,7 +104,6 @@ export function hubId(ctx: HubContext): string {
 }
 
 export const COMPANY_PROFILE_KEY = "company_profile";
-const SAFE_COMPANY_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 
 export interface CompanyProfile {
   name: string;
@@ -105,15 +111,16 @@ export interface CompanyProfile {
   configured: boolean;
 }
 
-/** Validate a company picture: either a small safe raster data URI or a short emoji/glyph. */
+/** Validate a company picture: a stored `/api/images/<hash>` path, a small real PNG/JPEG/WebP data URI, or a short emoji/glyph. */
 export function sanitizeCompanyIcon(raw: unknown): string {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
   if (!trimmed) return "";
+  if (HUB_IMAGE_BLOB_PATH_RE.test(trimmed)) return trimmed;
   if (trimmed.startsWith("data:")) {
-    if (trimmed.length <= 90_000 && SAFE_COMPANY_IMAGE_RE.test(trimmed)) return trimmed;
-    return "";
+    return decodeSafeRasterImageDataUri(trimmed, { maxBytes: MAX_COMPANY_ICON_BYTES }) ? trimmed : "";
   }
+  if (trimmed.startsWith("/") || /^[a-z]+:/i.test(trimmed)) return "";
   return trimmed.slice(0, 8);
 }
 
@@ -137,7 +144,11 @@ export function getCompanyProfile(ctx: HubContext): CompanyProfile {
 export function setCompanyProfile(ctx: HubContext, input: { name: string; icon?: string }): CompanyProfile {
   const name = input.name.trim().slice(0, 120);
   const current = ctx.store.getSetting<{ name?: unknown; icon?: unknown }>(COMPANY_PROFILE_KEY)?.value;
-  const icon = input.icon !== undefined ? sanitizeCompanyIcon(input.icon) : sanitizeCompanyIcon(current?.icon);
+  let icon = input.icon !== undefined ? sanitizeCompanyIcon(input.icon) : sanitizeCompanyIcon(current?.icon);
+  if (icon.startsWith("data:")) {
+    const stored = storeSafeImageBlob(ctx, icon, MAX_COMPANY_ICON_BYTES);
+    icon = stored ? stored.path : "";
+  }
   ctx.store.setSetting(COMPANY_PROFILE_KEY, { name, icon, updatedAt: new Date().toISOString() });
   return { name, icon, configured: true };
 }

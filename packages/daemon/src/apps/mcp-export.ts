@@ -2,6 +2,7 @@ import type { HelmCore } from "@helm/core";
 import {
   HUB_TEMPLATE_APPLIED_KEY,
   HubTemplateAppliedStateSchema,
+  cleanAddressSecrets,
   type HubTemplateAppliedState,
   type HubTemplateCommand,
   type HubTemplateMcpSecret,
@@ -32,7 +33,6 @@ const CREDENTIAL_SHAPES = [
 ];
 const SENSITIVE_ARG_FLAG = /^--?[\w-]*(token|secret|password|passwd|api[-_]?key|auth|credential)[\w-]*$/i;
 const SENSITIVE_ARG_INLINE = /^--?[\w-]*(token|secret|password|passwd|api[-_]?key|auth|credential)[\w-]*=/i;
-const SENSITIVE_QUERY = /(token|secret|password|passwd|key|auth|sig|signature|session|code)/i;
 
 const looksLikeCredential = (value: string) => CREDENTIAL_SHAPES.some((re) => re.test(value));
 const truncate = (value: string, max: number) => (value.length > max ? `${value.slice(0, max - 1).trimEnd()}…` : value);
@@ -59,30 +59,14 @@ export function templateSecretRef(secret: { key: string; prefix?: string | undef
 }
 
 function scrubUrl(url: string): { url: string | undefined; redacted: number } {
-  let parsed: URL;
   try {
-    parsed = new URL(url);
+    new URL(url);
   } catch {
     return { url: undefined, redacted: 0 };
   }
-  let redacted = 0;
-  if (parsed.username || parsed.password) {
-    parsed.username = "";
-    parsed.password = "";
-    redacted++;
-  }
-  for (const key of [...parsed.searchParams.keys()]) {
-    if (SENSITIVE_QUERY.test(key) || looksLikeCredential(parsed.searchParams.get(key) ?? "")) {
-      parsed.searchParams.delete(key);
-      redacted++;
-    }
-  }
-  if (parsed.hash && (SENSITIVE_QUERY.test(parsed.hash) || looksLikeCredential(parsed.hash))) {
-    parsed.hash = "";
-    redacted++;
-  }
-  if (looksLikeCredential(parsed.host) || looksLikeCredential(parsed.pathname)) return { url: undefined, redacted: redacted + 1 };
-  return { url: parsed.toString(), redacted };
+  const res = cleanAddressSecrets(url);
+  if (res.uncleanable) return { url: undefined, redacted: Math.max(1, res.reasons.length) };
+  return { url: res.cleanedUrl, redacted: res.reasons.length };
 }
 
 function secretFromValue(
