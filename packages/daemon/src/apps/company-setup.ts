@@ -91,6 +91,8 @@ interface ItemHistorySnapshot {
 
 interface CompanySetupPodState {
   seededFromTemplate: boolean;
+  /** Highest company setup release synced directly by THIS pod (non-synced, pod-local). */
+  lastSyncedRelease: number | null;
   /** Maps `<kind>:<itemId>` -> local store id when matched to a pre-existing local record. */
   localIds: Record<string, string>;
   /** Commands (`stdio` binaries) the person explicitly agreed to run on this computer. */
@@ -178,6 +180,7 @@ function defaultSharedState(): CompanySetupSharedState {
 function defaultPodState(): CompanySetupPodState {
   return {
     seededFromTemplate: false,
+    lastSyncedRelease: null,
     localIds: {},
     agreedCommands: [],
     history: {},
@@ -305,6 +308,7 @@ export class CompanySetupEngine {
     if (!raw || typeof raw !== "object") return defaultPodState();
     return {
       seededFromTemplate: Boolean(raw.seededFromTemplate),
+      lastSyncedRelease: typeof raw.lastSyncedRelease === "number" ? raw.lastSyncedRelease : null,
       localIds: isObj(raw.localIds) ? (raw.localIds as Record<string, string>) : {},
       agreedCommands: Array.isArray(raw.agreedCommands) ? raw.agreedCommands.filter((x): x is string => typeof x === "string") : [],
       history: isObj(raw.history) ? (raw.history as Record<string, ItemHistorySnapshot[]>) : {},
@@ -757,6 +761,7 @@ export class CompanySetupEngine {
       }
     }
 
+    pod.lastSyncedRelease = payload.release;
     this.writePodState(pod);
 
     const prevRelease = shared.release;
@@ -808,9 +813,9 @@ export class CompanySetupEngine {
 
       // Matched an existing local item! Record its local id.
       if (matched.localId) pod.localIds[key] = matched.localId;
-      if (eq(matched.value, theirs)) {
-        // Identical -> adopt quietly.
-        this.pushHistory(pod, key, release, theirs);
+      if (this.itemsSemanticallyEqual(spec.kind, matched.value, theirs)) {
+        // Equivalent -> adopt quietly with zero conflicts or overwrites.
+        this.pushHistory(pod, key, release, matched.value);
         core.setupItems.upsert({ kind: spec.kind, itemId: spec.itemId, base: theirs, release, state: "on", conflicts: [] });
         return { updated: false, conflictCount: 0 };
       }
@@ -939,7 +944,48 @@ export class CompanySetupEngine {
       return { updated: true, conflictCount: 1, news: `Company updated ${label} which you removed. 1 question needs your choice.` };
     }
 
-    // No change upstream and no locks to enforce and already at this release? Check locks even if upstream didn't change.
+    // If another device applied newer company setup releases while THIS computer was offline,
+    // recover any offline skill edit that OpLog LWW overwrote with the other device's company write.
+    const lastPodSnap = (pod.history[key] ?? [])[0];
+    const syncedFromAnotherDevice = Boolean(
+      pod.lastSyncedRelease !== null &&
+      pod.lastSyncedRelease < existingRec.release &&
+      lastPodSnap &&
+      !eq(lastPodSnap.data, theirs),
+    );
+    if (syncedFromAnotherDevice && spec.kind === "skill") {
+      const recovered = this.recoverOfflineSkillEdit(spec.itemId, lastPodSnap!.data, currentLocal, theirs, pod);
+      if (recovered && !eq(recovered, currentLocal)) {
+        const mergedOffline = merge(lastPodSnap!.data, recovered, theirs, {
+          itemKind: "skill",
+          itemId: spec.itemId,
+          locks: spec.locked,
+          remembered,
+        });
+        const narrated = await narrateUpdate({
+          itemName: label,
+          releaseWords,
+          news: mergedOffline.news,
+          kept: mergedOffline.kept,
+          conflicts: mergedOffline.conflicts,
+          runtime: this.deps.runtime?.(),
+          signal,
+        });
+        this.writeLocalItem("skill", spec.itemId, mergedOffline.result, pod);
+        this.pushHistory(pod, key, release, mergedOffline.result, "Combined offline edit with company update");
+        core.setupItems.upsert({
+          kind: "skill",
+          itemId: spec.itemId,
+          base: theirs,
+          release,
+          state: narrated.conflicts.length > 0 ? "conflict" : "on",
+          conflicts: narrated.conflicts,
+        });
+        return { updated: true, conflictCount: narrated.conflicts.length, news: narrated.words };
+      }
+      this.pushHistory(pod, key, release, currentLocal);
+    }
+
     const hasLocks = spec.locked.length > 0;
     if (!upstreamChanged && !hasLocks && existingRec.release === release && existingRec.state === "on") {
       return { updated: false, conflictCount: 0 };
@@ -1422,10 +1468,9 @@ export class CompanySetupEngine {
           else if (sec.target === "env") env[sec.name] = env[sec.name] ?? ref;
         }
         return {
-          id: typeof obj.id === "string" ? obj.id : itemId,
           name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : itemId,
           transport,
-          ...(transport === "http" && typeof obj.url === "string" ? { url: obj.url } : {}),
+          ...(transport === "http" && typeof obj.url === "string" ? { url: normalizeTemplateUrl(obj.url) } : {}),
           ...(transport === "stdio" && typeof obj.command === "string" ? { command: obj.command } : {}),
           ...(Array.isArray(obj.args) ? { args: obj.args.filter((a): a is string => typeof a === "string") } : {}),
           ...(Object.keys(headers).length ? { headers } : {}),
@@ -1454,9 +1499,8 @@ export class CompanySetupEngine {
       }
       case "site":
         return {
-          id: typeof obj.id === "string" ? obj.id : itemId,
           name: typeof obj.name === "string" ? obj.name : itemId,
-          url: typeof obj.url === "string" ? obj.url : "",
+          url: typeof obj.url === "string" && obj.url ? normalizeTemplateUrl(obj.url) : "",
           ...(typeof obj.icon === "string" ? { icon: obj.icon } : typeof obj.iconUrl === "string" ? { icon: obj.iconUrl } : {}),
           ...(typeof obj.showInDock === "boolean" ? { showInDock: obj.showInDock } : typeof obj.showInTray === "boolean" ? { showInDock: obj.showInTray } : {}),
           ...(typeof obj.silentNotifications === "boolean" ? { silentNotifications: obj.silentNotifications } : {}),
@@ -1489,12 +1533,48 @@ export class CompanySetupEngine {
     }
   }
 
+  private itemsSemanticallyEqual(kind: SetupItemKind, a: unknown, b: unknown): boolean {
+    if (eq(a, b)) return true;
+    if (kind === "dictation_word" && isObj(a) && isObj(b) && typeof a.word === "string" && typeof b.word === "string") {
+      return a.word.toLowerCase() === b.word.toLowerCase();
+    }
+    return false;
+  }
+
+  /**
+   * When another device applied a company skill update while this computer was offline,
+   * OpLog LWW may have picked the other device's company write over this computer's earlier
+   * offline personal edit. Inspect `oplog.history` to recover that edit for a clean 3-way merge.
+   */
+  private recoverOfflineSkillEdit(
+    itemId: string,
+    oldBase: unknown,
+    currentLocal: unknown,
+    theirs: unknown,
+    pod: CompanySetupPodState,
+  ): Record<string, unknown> | undefined {
+    if (!isObj(oldBase) || !isObj(currentLocal) || !isObj(theirs)) return undefined;
+    const slug = pod.localIds[itemKey("skill", itemId)] ?? (typeof theirs.slug === "string" ? theirs.slug : itemId);
+    const skill = this.deps.core.skills.getBySlug(slug);
+    if (!skill) return undefined;
+    const oldBody = typeof oldBase.body === "string" ? oldBase.body : "";
+    const theirsBody = typeof theirs.body === "string" ? theirs.body : "";
+    if (currentLocal.body !== theirsBody) return undefined;
+    const hist = this.deps.core.oplog.history(skill.id, "body");
+    for (let i = hist.length - 1; i >= 0; i--) {
+      const h = hist[i]!;
+      if (h.seed || typeof h.value !== "string") continue;
+      if (h.value === theirsBody || h.value === oldBody) continue;
+      return { ...currentLocal, body: h.value };
+    }
+    return undefined;
+  }
+
   private connectionToCanonical(cfg: McpServerConfig): Record<string, unknown> {
     return {
-      id: cfg.id,
       name: cfg.name,
       transport: cfg.transport,
-      ...(cfg.transport === "http" && cfg.url ? { url: cfg.url } : {}),
+      ...(cfg.transport === "http" && cfg.url ? { url: normalizeTemplateUrl(cfg.url) } : {}),
       ...(cfg.transport === "stdio" && cfg.command ? { command: cfg.command } : {}),
       ...(cfg.args.length ? { args: [...cfg.args] } : {}),
       ...(Object.keys(cfg.headers).length ? { headers: { ...cfg.headers } } : {}),
@@ -1528,9 +1608,8 @@ export class CompanySetupEngine {
 
   private siteToCanonical(site: WebApp): Record<string, unknown> {
     return {
-      id: site.id,
       name: site.name,
-      url: site.url,
+      url: normalizeTemplateUrl(site.url),
       ...(site.icon ? { icon: site.icon } : {}),
       ...(site.showInDock !== undefined ? { showInDock: site.showInDock } : {}),
       ...(site.silentNotifications !== undefined ? { silentNotifications: site.silentNotifications } : {}),

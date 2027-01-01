@@ -55,6 +55,8 @@ import {
 } from "./update-words";
 
 const PENDING_SHARES_KEY = "local.company.pendingShares";
+/** Synced per-hubAppId active recalls so offline devices coming back later never resurrect a recalled part. */
+const ACTIVE_APP_RECALLS_KEY = "company.apps.recalls";
 
 /** Deterministic local AppId for a Hub app so two offline devices install to the exact same id. */
 export function hubLocalAppId(hubAppId: HubAppId, epoch?: number): AppId {
@@ -247,6 +249,74 @@ export class AppSyncService {
       delete map[hubAppId];
       this.deps.core.settings.set(PENDING_SHARES_KEY, map);
     }
+  }
+
+  private getActiveRecalls(hubAppId: HubAppId): HubAppRecallSpec[] {
+    if (!this.deps) return [];
+    const all = this.deps.core.settings.get<Record<string, HubAppRecallSpec[]> | null>(ACTIVE_APP_RECALLS_KEY, null);
+    const list = isObj(all) && Array.isArray(all[hubAppId]) ? all[hubAppId]! : [];
+    return list;
+  }
+
+  private rememberRecalls(hubAppId: HubAppId, recalls: readonly HubAppRecallSpec[]): HubAppRecallSpec[] {
+    if (!this.deps) return [...recalls];
+    const existing = this.getActiveRecalls(hubAppId);
+    if (recalls.length === 0) return existing;
+    const byKey = new Map<string, HubAppRecallSpec>();
+    for (const r of existing) byKey.set(`${r.kind}:${r.targetId}`, r);
+    let changed = false;
+    for (const r of recalls) {
+      const k = `${r.kind}:${r.targetId}`;
+      if (!byKey.has(k)) changed = true;
+      byKey.set(k, r);
+    }
+    const merged = [...byKey.values()];
+    if (changed) {
+      const all = this.deps.core.settings.get<Record<string, HubAppRecallSpec[]> | null>(ACTIVE_APP_RECALLS_KEY, null);
+      const next = isObj(all) ? { ...all } : {};
+      next[hubAppId] = merged;
+      this.deps.core.settings.set(ACTIVE_APP_RECALLS_KEY, next);
+    }
+    return merged;
+  }
+
+  /** Enforce active recalls on a local app (e.g. if an offline device merge resurrected a recalled part). */
+  private enforceActiveRecallsOnApp(app: AppRecord, hubAppId: HubAppId, recalls: readonly HubAppRecallSpec[], releaseNum: number): boolean {
+    if (recalls.length === 0) return false;
+    const { deps, setup } = this.requireAttached();
+    const curDoc = deps.core.apps.getDoc(app.id);
+    if (!curDoc) return false;
+    const candidate = structuredClone(curDoc);
+    const notes: string[] = [];
+    let conflicts = [...app.conflicts];
+    for (const r of recalls) {
+      if (r.kind === "app") {
+        deps.core.apps.delete(app.id);
+        setup.recordCompanyNews(releaseNum, `Removed "${app.name}": ${scrubPlainWords(r.reason, 160)} Your earlier versions are kept in history.`);
+        return true;
+      }
+      const note = this.applyPartRecall(candidate, conflicts, r, curDoc);
+      if (note) {
+        notes.push(note);
+        conflicts = conflicts.filter((c) => !conflictTargetsRecalled(c, r));
+      }
+    }
+    if (notes.length === 0) return false;
+    const finalDoc = canonicalAppDoc({ ...candidate, revision: curDoc.revision + 1 });
+    if (!AppDocSchema.safeParse(finalDoc).success || !staticCheckApp(finalDoc).ok) return false;
+    const words = scrubPlainWords(notes.join(" "), 320);
+    const at = deps.core.clock().toISOString();
+    deps.core.apps.commitVersion({
+      appId: app.id,
+      doc: finalDoc,
+      by: "company",
+      words,
+      conflicts,
+      news: { release: releaseNum, words, at },
+      at,
+    });
+    setup.recordCompanyNews(releaseNum, `${finalDoc.name}: ${words}`);
+    return true;
   }
 
   /** Find an installed (non-deleted) local app matching a `hubAppId` without duplicating. */
@@ -530,16 +600,28 @@ export class AppSyncService {
 
         const latestRelNum = detail.app.release;
         const latestHash = detail.latestRelease?.hash;
+        const allActiveRecalls = this.rememberRecalls(hubAppId, [
+          ...(detail.app.activeRecalls ?? []),
+          ...(detail.latestRelease?.recalls ?? []),
+        ]);
         const alreadyCurrent =
           latestRelNum === current.origin.release &&
           (!latestHash || latestHash === current.origin.baseHash);
-        if (alreadyCurrent) continue;
+        if (alreadyCurrent) {
+          if (this.enforceActiveRecallsOnApp(current, hubAppId, allActiveRecalls, latestRelNum)) {
+            updated.push(current.id);
+          }
+          continue;
+        }
 
         const release = detail.latestRelease?.doc
           ? detail.latestRelease
           : await hubApps.getAppRelease(hubAppId, latestRelNum, signal);
 
-        const res = await this.applyReleaseToLocalApp(current, release, { signal });
+        const res = await this.applyReleaseToLocalApp(current, {
+          ...release,
+          recalls: this.rememberRecalls(hubAppId, [...allActiveRecalls, ...release.recalls]),
+        }, { signal });
         setup.clearErrorsFor(errKey);
         if (res.updated) updated.push(current.id);
         if (res.hasConflicts) conflicts.push(current.id);
@@ -677,10 +759,11 @@ export class AppSyncService {
     const candidateDoc = structuredClone(merged.result);
     let candidateConflicts = carryForwardOpenConflicts(app.conflicts, merged.conflicts, theirsDoc, remembered);
     const recallNotes: string[] = [];
+    const effectiveRecalls = this.rememberRecalls(release.hubAppId, release.recalls);
 
     // Apply part/page/action recalls ("must go"): strip from candidate even if user edited it.
     // The user's prior version remains safely in `app_versions` history.
-    for (const recall of release.recalls) {
+    for (const recall of effectiveRecalls) {
       const note = this.applyPartRecall(candidateDoc, candidateConflicts, recall, theirsDoc);
       if (note) {
         recallNotes.push(note);
@@ -886,12 +969,13 @@ export class AppSyncService {
     const current = deps.core.apps.require(localApp.id);
     const rel = await loadRelease();
 
+    const allRecalls = this.rememberRecalls(hubAppId, rel.recalls);
     const alreadyAtRelease =
       current.origin?.hubAppId === hubAppId &&
       current.origin.release === rel.number &&
       current.origin.baseHash === rel.hash &&
       spec.locked.length === 0 &&
-      rel.recalls.length === 0;
+      allRecalls.length === 0;
 
     if (alreadyAtRelease) {
       deps.core.setupItems.upsert({
@@ -905,7 +989,26 @@ export class AppSyncService {
       return { updated: false, conflict: current.conflicts.length > 0 };
     }
 
-    const applied = await this.applyReleaseToLocalApp(current, rel, opts);
+    if (
+      current.origin?.hubAppId === hubAppId &&
+      current.origin.release === rel.number &&
+      current.origin.baseHash === rel.hash &&
+      spec.locked.length === 0
+    ) {
+      const enforced = this.enforceActiveRecallsOnApp(current, hubAppId, allRecalls, rel.number);
+      const after = deps.core.apps.get(current.id);
+      deps.core.setupItems.upsert({
+        kind: "app",
+        itemId: spec.itemId,
+        base: { hubAppId, release: rel.number, appId: current.id },
+        release: setupRelease,
+        state: !after ? "removed_upstream" : after.conflicts.length > 0 ? "conflict" : "on",
+        conflicts: after?.conflicts ?? [],
+      });
+      return { updated: enforced, conflict: (after?.conflicts.length ?? 0) > 0 };
+    }
+
+    const applied = await this.applyReleaseToLocalApp(current, { ...rel, recalls: allRecalls }, opts);
     const after = deps.core.apps.get(current.id);
     deps.core.setupItems.upsert({
       kind: "app",

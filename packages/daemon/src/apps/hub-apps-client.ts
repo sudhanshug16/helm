@@ -56,6 +56,7 @@ export const HubAppDetailResponseSchema = z.object({
     state: z.enum(["waiting", "live", "withdrawn", "recalled"]),
     withdrawnReason: z.string().optional(),
     recallReason: z.string().optional(),
+    activeRecalls: z.array(HubAppRecallSpecSchema).optional(),
   }),
   latestRelease: HubAppReleasePayloadSchema.optional(),
 });
