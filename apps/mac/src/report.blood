@@ -53,7 +53,7 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick
         }
         "diagnostics.get" => { app.work("report", "diagnostics", call.id); .Later }
         "logs.open" => {
-            if std.os.target() is .Linux {
+            if std.os.target() is .Linux || std.os.target() is .Windows {
                 let ok = helm.links.Native.folder("${app.config.own}/logs") == 1
                 return .Now(if ok { "true" } else { "false" })
             }

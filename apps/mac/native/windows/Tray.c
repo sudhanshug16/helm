@@ -9,10 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define WM_APP_TRAY        (WM_APP + 1)
-#define WM_APP_UPDATE_TRAY (WM_APP + 2)
-#define WM_APP_EXIT        (WM_APP + 3)
 #define WM_MENU_BASE       1000u
+#ifndef NIN_BALLOONUSERCLICK
+#define NIN_BALLOONUSERCLICK (WM_USER + 5)
+#endif
+#ifndef NIIF_RESPECT_QUIET_TIME
+#define NIIF_RESPECT_QUIET_TIME 0x00000080
+#endif
 
 static const wchar_t *TRAY_CLASS = L"HelmTrayWindow";
 
@@ -242,11 +245,28 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     switch (msg) {
         case WM_APP_TRAY:
             if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                HelmWinPost("tray", "open", "");
                 show_popup_menu(hwnd);
             } else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
                 HelmWinPost("ardia", "menu", "open");
+            } else if (lParam == NIN_BALLOONUSERCLICK) {
+                HelmWinNoticesOnBalloonClick();
             }
             return 0;
+
+        case WM_APP_NOTICE_SHOW:
+            HelmWinNoticesPumpUi();
+            return 0;
+
+        case WM_APP_NOTICE_CLICK:
+            HelmWinNoticesOnBalloonClick();
+            return 0;
+
+        case WM_COPYDATA:
+            return HelmWinLinksHandleCopyData((const COPYDATASTRUCT *)lParam) ? TRUE : FALSE;
+
+        case WM_POWERBROADCAST:
+            return HelmWinPowerOnBroadcast(wParam, lParam);
 
         case WM_APP_UPDATE_TRAY: {
             bool do_menu = false, do_title = false;
@@ -321,11 +341,37 @@ void HelmWinTrayStart(void) {
     add_tray_icon();
     rebuild_menu_ui();
     apply_title_ui();
+    HelmWinWriteInstanceHwnd(tray_hwnd);
+    HelmWinPowerStart(tray_hwnd);
     fprintf(stderr, "[helm-win] tray ready hwnd=0x%p added=%d\n", (void *)tray_hwnd, tray_added ? 1 : 0);
     fflush(stderr);
 }
 
+HWND HelmWinTrayHwnd(void) {
+    return tray_hwnd;
+}
+
+void HelmWinTrayShowBalloon(const wchar_t *title, const wchar_t *body) {
+    if (!tray_hwnd || !tray_added) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = tray_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    if (title) {
+        wcsncpy(nid.szInfoTitle, title, (sizeof(nid.szInfoTitle) / sizeof(nid.szInfoTitle[0])) - 1);
+    }
+    if (body) {
+        wcsncpy(nid.szInfo, body, (sizeof(nid.szInfo) / sizeof(nid.szInfo[0])) - 1);
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 void HelmWinTrayStop(void) {
+    HelmWinPowerStop();
+    HelmWinClearInstanceHwnd();
     if (tray_hwnd) {
         if (tray_added) {
             NOTIFYICONDATAW nid;

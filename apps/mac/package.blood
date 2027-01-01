@@ -73,6 +73,9 @@ Package {
                 "native/windows/App.c"
                 "native/windows/Helmd.c"
                 "native/windows/Tray.c"
+                "native/windows/Notices.c"
+                "native/windows/Power.c"
+                "native/windows/Links.c"
                 "native/windows/Stubs.c"
             ]
             include_dirs: ["native/shared", "native/windows"]

@@ -1,4 +1,4 @@
-// Shared declarations for the Windows native backend (trial).
+// Shared declarations for the Windows native backend.
 // Keeps the exact same helm_* ABI as apps/mac/native/Helm.h so apps/mac/src/*.blood runs unchanged.
 #ifndef HELM_WIN_H
 #define HELM_WIN_H
@@ -15,11 +15,33 @@
 #endif
 #include <windows.h>
 
+// Custom window messages on HelmTrayWindow.
+#define WM_APP_TRAY         (WM_APP + 1)
+#define WM_APP_UPDATE_TRAY  (WM_APP + 2)
+#define WM_APP_EXIT         (WM_APP + 3)
+#define WM_APP_NOTICE_SHOW  (WM_APP + 4)
+#define WM_APP_NOTICE_CLICK (WM_APP + 5)
+
+// WM_COPYDATA payload tags for second-instance handover & test click routing.
+#define HELM_COPYDATA_LINK         0x484C4E4Bu // "HLNK"
+#define HELM_COPYDATA_REOPEN       0x4852454Fu // "HREO"
+#define HELM_COPYDATA_NOTICE_CLICK 0x484E5443u // "HNTC"
+
 // Posts a NUL-delimited message (to\0kind\0data) to the Blood core queue.
 void HelmWinPost(const char *to, const char *kind, const char *data);
 
+// Marks the instance lock as ending so a newly launched instance waits for clean shutdown.
+void helm_ends(void);
+
 // Logs an unimplemented capability plainly to stderr (once per call site) so nothing fails silently.
 void HelmWinUnimplemented(const char *fn_name, const char *detail, bool *logged_flag);
+
+// Bundle / env helpers (App.c).
+bool HelmWinIsReleased(void);
+bool HelmWinGetEnvUtf8(const wchar_t *name, char *out, size_t cap);
+bool HelmWinGetExePathWide(wchar_t *out, size_t wcap);
+void HelmWinWriteInstanceHwnd(HWND hwnd);
+void HelmWinClearInstanceHwnd(void);
 
 // UTF-8 <-> UTF-16 helpers (always NUL-terminate when cap > 0; return characters/bytes written excluding NUL).
 size_t HelmWinUtf8ToWide(const char *utf8, size_t len, wchar_t *out, size_t wcap);
@@ -28,14 +50,26 @@ size_t HelmWinWideToUtf8(const wchar_t *wide, char *out, size_t cap);
 // Creates parent directories recursively (handles drive roots like C:\ and both / and \).
 void HelmWinMkdirP(const wchar_t *dir);
 
-// Marks the instance lock as ending so a newly launched instance waits for clean shutdown.
-void helm_ends(void);
-
 // Win32 tray window + Shell_NotifyIconW + HMENU (Tray.c).
 void HelmWinTrayStart(void);
 void HelmWinTrayStop(void);
 void HelmWinTrayWakeExit(void);
+HWND HelmWinTrayHwnd(void);
 void HelmWinTrayApplyMenu(const char *json, size_t len);
 void HelmWinTrayApplyTitle(const char *title, size_t title_len, const char *tip, size_t tip_len);
+void HelmWinTrayShowBalloon(const wchar_t *title, const wchar_t *body);
+
+// Notifications with click routing (Notices.c).
+void HelmWinNoticesPumpUi(void);
+void HelmWinNoticesOnBalloonClick(void);
+void HelmWinNoticesOnClickById(const char *id_or_empty);
+
+// Sleep & wake power notifications (Power.c).
+void    HelmWinPowerStart(HWND hwnd);
+void    HelmWinPowerStop(void);
+LRESULT HelmWinPowerOnBroadcast(WPARAM wParam, LPARAM lParam);
+
+// Links, Ardia launch, and second-instance handover (Links.c).
+bool HelmWinLinksHandleCopyData(const COPYDATASTRUCT *cds);
 
 #endif

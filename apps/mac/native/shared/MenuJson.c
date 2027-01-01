@@ -189,3 +189,56 @@ bool HelmParseJsonString(const char *json, size_t len, const char *key, char *ou
     }
     return false;
 }
+
+bool HelmParseJsonRaw(const char *json, size_t len, const char *key, char *out, size_t cap) {
+    if (!json || !key || !out || cap == 0) return false;
+    const char *p = json;
+    const char *end = json + len;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return false;
+    p++;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        char k[64] = "";
+        p = parse_json_str(p, end, k, sizeof(k));
+        if (!p) break;
+        p = skip_ws(p, end);
+        if (p >= end || *p != ':') break;
+        p = skip_ws(p + 1, end);
+        const char *val_start = p;
+        const char *val_end = skip_json_val(p, end);
+        if (strcmp(k, key) == 0 && val_end > val_start) {
+            size_t vlen = (size_t)(val_end - val_start);
+            if (vlen >= cap) vlen = cap - 1;
+            memcpy(out, val_start, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        p = val_end;
+    }
+    return false;
+}
+
+bool HelmParseJsonU64(const char *json, size_t len, const char *key, uint64_t *out) {
+    if (!out) return false;
+    char raw[64] = "";
+    if (!HelmParseJsonRaw(json, len, key, raw, sizeof(raw))) return false;
+    if (raw[0] < '0' || raw[0] > '9') return false;
+    uint64_t v = 0;
+    for (size_t i = 0; raw[i] >= '0' && raw[i] <= '9'; i++) {
+        v = v * 10u + (uint64_t)(raw[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
+bool HelmParseJsonBool(const char *json, size_t len, const char *key, bool *out) {
+    if (!out) return false;
+    char raw[16] = "";
+    if (!HelmParseJsonRaw(json, len, key, raw, sizeof(raw))) return false;
+    if (strcmp(raw, "true") == 0) { *out = true; return true; }
+    if (strcmp(raw, "false") == 0) { *out = false; return true; }
+    return false;
+}

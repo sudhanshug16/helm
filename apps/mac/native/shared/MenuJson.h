@@ -23,4 +23,13 @@ int HelmParseMenuJson(const char *json, size_t len, HelmMenuItem *out, int max_i
 // Extracts a top-level string field `key` from a JSON object into `out[0..cap]`. Returns true if found.
 bool HelmParseJsonString(const char *json, size_t len, const char *key, char *out, size_t cap);
 
+// Extracts the raw JSON slice (object/array/primitive) of a top-level field `key` into `out[0..cap]`.
+bool HelmParseJsonRaw(const char *json, size_t len, const char *key, char *out, size_t cap);
+
+// Extracts a top-level unsigned integer field `key` from a JSON object. Returns true if found.
+bool HelmParseJsonU64(const char *json, size_t len, const char *key, uint64_t *out);
+
+// Extracts a top-level boolean field `key` from a JSON object. Returns true if found.
+bool HelmParseJsonBool(const char *json, size_t len, const char *key, bool *out);
+
 #endif

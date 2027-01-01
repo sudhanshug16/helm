@@ -47,17 +47,18 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
 
 /// Whose call it is. `helm.link` has checked the key, the limit and the list before.
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
-    let linux = std.os.target() is .Linux
+    let no_desktop_hw = std.os.target() is .Linux || std.os.target() is .Windows
+    let os_label = if std.os.target() is .Windows { "Windows" } else { "Linux" }
     match call.method {
         "app.status" => .Now("{\"version\":${helm.quote(app.config.version)},\"platform\":${helm.quote(helm.platform_name())},\"installed\":${app.setup.ardia_found},\"connected\":${app.link.browser}}")
         "browserSettings.open" => helm.links.call(mut app, call)
         "permissions.get" | "permissions.request" | "permissions.openSettings" => helm.permissions.call(mut app, call)
-        "hotkeys.pause" => if linux { .No("Global shortcuts are not available on Linux yet.") } else { helm.hotkeys.call(mut app, call) }
-        "dictation.sync" | "dictation.hotkey" => if linux { .No("Dictation is not available on Linux yet.") } else { helm.dictation.call(mut app, call) }
+        "hotkeys.pause" => if no_desktop_hw { .No("Global shortcuts are not available on $os_label yet.") } else { helm.hotkeys.call(mut app, call) }
+        "dictation.sync" | "dictation.hotkey" => if no_desktop_hw { .No("Dictation is not available on $os_label yet.") } else { helm.dictation.call(mut app, call) }
         "recordings.list" | "recordings.retry" | "recordings.delete" => helm.dictation.call(mut app, call)
-        "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget" => if linux { .No("Dictation is not available on Linux yet.") } else { helm.dictation.call(mut app, call) }
+        "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget" => if no_desktop_hw { .No("Dictation is not available on $os_label yet.") } else { helm.dictation.call(mut app, call) }
         "pointAsk.get" | "pointAsk.start" | "pointAsk.set" => helm.point.call(mut app, call)
-        "recorder.open" | "clips.export" => if linux { .No("Screen recording is not available on Linux yet.") } else { helm.clips.call(mut app, call) }
+        "recorder.open" | "clips.export" => if no_desktop_hw { .No("Screen recording is not available on $os_label yet.") } else { helm.clips.call(mut app, call) }
         "search.open" | "search.more" => helm.search.call(mut app, call)
         "chat.onScreen" => helm.feed.call(mut app, call)
         "cli.status" | "cli.install" => helm.cli.call(mut app, call)

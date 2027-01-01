@@ -15,7 +15,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     if msg.kind == "menu" && msg.data == "login" {
         let on = helm.Mac.login_get() == 0
         if helm.Mac.login_set(if on { 1 } else { 0 }) == 0 {
-            let who = if std.os.target() is .Linux { "Linux" } else { "macOS" }
+            let who = match std.os.target() { .Linux => "Linux", .Windows => "Windows", _ => "macOS" }
             helm.log.warn(app.config, "app", "$who refused Open at Login", "")
         }
         // From now on it is the person's switch: setup doesn't turn it on any more.
@@ -70,7 +70,7 @@ pub fn title(app: helm.App) -> str {
 
 /// Called by the core after every message that changed something the menu shows.
 pub fn draw(mut app: helm.App) needs { helm.Quick } {
-    let login = if app.config.bundle == helm.RELEASED { helm.Mac.login_get() } else { -1 }
+    let login = if app.config.bundle == helm.RELEASED || (std.os.target() is .Windows && !helm.engine.env_value(app.config.env, "HELM_LOGIN_REG_VALUE").is_empty()) { helm.Mac.login_get() } else { -1 }
     let menu = std.json.encode(lines(app, login))
     if menu != app.tray.shown {
         helm.Mac.tray_menu(menu)

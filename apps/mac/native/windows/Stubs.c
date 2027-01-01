@@ -24,25 +24,12 @@ void helm_setup_front(void) {
 }
 void helm_setup_close(void) {}
 
-int32_t helm_setup_find(const uint8_t *app, size_t len) {
-    (void)app; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_setup_find", "Ardia detection not wired on Windows yet", &logged);
-    return 0;
-}
-
 void helm_setup_random(uint8_t *out, size_t len) {
     if (!out || len == 0) return;
     if (BCryptGenRandom(NULL, out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
         fprintf(stderr, "[helm-win] BCryptGenRandom failed\n");
         fflush(stderr);
     }
-}
-
-void helm_setup_web(const uint8_t *url, size_t len) {
-    (void)url; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_setup_web", "opening browser URL not wired on Windows yet", &logged);
 }
 
 // --- permissions --------------------------------------------------------------------------------------------------------
@@ -66,36 +53,6 @@ int32_t helm_permissions_open(const uint8_t *url, size_t len) {
     HelmWinUnimplemented("helm_permissions_open", "ms-settings: privacy links not wired yet", &logged);
     return 0;
 }
-
-// --- notices ------------------------------------------------------------------------------------------------------------
-
-void helm_notices_show(const uint8_t *notice, size_t len) {
-    (void)notice; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_notices_show", "WinRT ToastNotification not wired yet", &logged);
-}
-
-void helm_notices_drop(const uint8_t *id, size_t len) {
-    (void)id; (void)len;
-}
-
-// --- links --------------------------------------------------------------------------------------------------------------
-
-void helm_links_register(void) {
-    static bool logged = false;
-    HelmWinUnimplemented("helm_links_register", "HKCU\\Software\\Classes\\helm protocol registration not wired yet", &logged);
-}
-
-int32_t helm_links_folder(const uint8_t *path, size_t len) {
-    (void)path; (void)len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_links_folder", NULL, &logged);
-    return 0;
-}
-
-// --- power --------------------------------------------------------------------------------------------------------------
-
-void helm_power_told(void) {}
 
 // --- hotkeys ------------------------------------------------------------------------------------------------------------
 

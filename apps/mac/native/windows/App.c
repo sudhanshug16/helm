@@ -4,6 +4,7 @@
 #include "HelmCommon.h"
 #include "MenuJson.h"
 
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,9 +173,110 @@ int64_t helm_next(int64_t timeout_ms, uint8_t *out, size_t room) {
 
 // Windows LockFileEx is mandatory: lock byte offset 1 exclusively so another instance can still read the 'e'
 // ("ending") marker at byte offset 0 without hitting ERROR_LOCK_VIOLATION.
-static HANDLE lock_handle = INVALID_HANDLE_VALUE;
-static DWORD  main_thread_id = 0;
+static HANDLE  lock_handle = INVALID_HANDLE_VALUE;
+static wchar_t lock_folder[4096] = L"";
+static DWORD   main_thread_id = 0;
 static volatile LONG stopping = 0;
+
+static bool is_handover_url(const char *arg) {
+    return strncmp(arg, "helm://", 7) == 0 ||
+           strncmp(arg, "http://", 7) == 0 ||
+           strncmp(arg, "https://", 8) == 0;
+}
+
+static bool read_startup_args(char *url_out, size_t url_cap, bool *quiet_out) {
+    if (url_out && url_cap) url_out[0] = '\0';
+    if (quiet_out) *quiet_out = false;
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    for (int i = 1; i < argc; i++) {
+        char arg[8192];
+        if (HelmWinWideToUtf8(argv[i], arg, sizeof(arg)) == 0) continue;
+        if (strcmp(arg, "--helm-quiet") == 0) {
+            if (quiet_out) *quiet_out = true;
+        } else if (url_out && url_out[0] == '\0' && is_handover_url(arg)) {
+            snprintf(url_out, url_cap, "%s", arg);
+        }
+    }
+    LocalFree(argv);
+    return url_out && url_out[0] != '\0';
+}
+
+static void instance_hwnd_path(const wchar_t *folder, wchar_t *out, size_t wcap) {
+    _snwprintf(out, wcap, L"%s\\instance.hwnd", folder);
+    out[wcap - 1] = L'\0';
+}
+
+void HelmWinWriteInstanceHwnd(HWND hwnd) {
+    if (!lock_folder[0] || !hwnd) return;
+    wchar_t path[4096];
+    instance_hwnd_path(lock_folder, path, 4096);
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)(uintptr_t)hwnd);
+    if (n > 0) {
+        DWORD written = 0;
+        WriteFile(h, buf, (DWORD)n, &written, NULL);
+        FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+}
+
+void HelmWinClearInstanceHwnd(void) {
+    if (!lock_folder[0]) return;
+    wchar_t path[4096];
+    instance_hwnd_path(lock_folder, path, 4096);
+    DeleteFileW(path);
+}
+
+static HWND read_instance_hwnd(const wchar_t *folder) {
+    wchar_t path[4096];
+    instance_hwnd_path(folder, path, 4096);
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    char buf[64] = "";
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
+    CloseHandle(h);
+    if (!ok || got == 0) return NULL;
+    buf[got] = '\0';
+    unsigned long long raw = strtoull(buf, NULL, 10);
+    HWND target = (HWND)(uintptr_t)raw;
+    return (target && IsWindow(target)) ? target : NULL;
+}
+
+static void handover_to_existing(const wchar_t *folder) {
+    char url[8192] = "";
+    bool quiet = false;
+    read_startup_args(url, sizeof(url), &quiet);
+    if (quiet && url[0] == '\0') return;
+
+    HWND target = NULL;
+    for (int i = 0; i < 20; i++) {
+        target = read_instance_hwnd(folder);
+        if (target) break;
+        Sleep(50);
+    }
+    if (!target) return;
+
+    COPYDATASTRUCT cds;
+    memset(&cds, 0, sizeof(cds));
+    if (url[0]) {
+        cds.dwData = HELM_COPYDATA_LINK;
+        cds.cbData = (DWORD)strlen(url);
+        cds.lpData = url;
+    } else {
+        cds.dwData = HELM_COPYDATA_REOPEN;
+        cds.cbData = 0;
+        cds.lpData = NULL;
+    }
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(target, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG, 2000, &res);
+}
 
 static void write_lock_marker(HANDLE h, char ch) {
     if (h == INVALID_HANDLE_VALUE) return;
@@ -227,6 +329,8 @@ int32_t helm_only_one(const uint8_t *folder, size_t length) {
         ov.Offset = 1;
         if (LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
             lock_handle = h;
+            wcsncpy(lock_folder, wdir, 4095);
+            lock_folder[4095] = L'\0';
             write_lock_marker(lock_handle, 0);
             return 1;
         }
@@ -234,6 +338,7 @@ int32_t helm_only_one(const uint8_t *folder, size_t length) {
         Sleep(100);
     }
     CloseHandle(h);
+    handover_to_existing(wdir);
     return 0;
 }
 
@@ -265,7 +370,15 @@ void helm_signals(void) {
 void helm_run(void) {
     main_thread_id = GetCurrentThreadId();
     HelmWinTrayStart();
-    HelmWinPost("app", "started", "");
+
+    char start_url[8192] = "";
+    bool quiet = false;
+    if (read_startup_args(start_url, sizeof(start_url), &quiet)) {
+        HelmWinPost("app", "started", "link");
+        HelmWinPost("app", "link", start_url);
+    } else {
+        HelmWinPost("app", "started", quiet ? "quiet" : "");
+    }
 
     MSG msg;
     while (!InterlockedCompareExchange(&stopping, 0, 0)) {
@@ -302,7 +415,7 @@ void helm_fail(const uint8_t *why, size_t length) {
 
 // --- Bundle / env metadata & helpers ------------------------------------------------------------------------------------
 
-static bool get_env_utf8(const wchar_t *name, char *out, size_t cap) {
+bool HelmWinGetEnvUtf8(const wchar_t *name, char *out, size_t cap) {
     wchar_t wval[4096];
     DWORD n = GetEnvironmentVariableW(name, wval, 4096);
     if (n == 0 || n >= 4096) return false;
@@ -310,10 +423,21 @@ static bool get_env_utf8(const wchar_t *name, char *out, size_t cap) {
     return out[0] != '\0';
 }
 
+bool HelmWinGetExePathWide(wchar_t *out, size_t wcap) {
+    if (!out || wcap == 0) return false;
+    DWORD n = GetModuleFileNameW(NULL, out, (DWORD)wcap);
+    return n > 0 && n < wcap;
+}
+
+bool HelmWinIsReleased(void) {
+    char id[128] = "";
+    if (!HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", id, sizeof(id))) return false;
+    return strcmp(id, "dev.helm.desktop") == 0;
+}
+
 static bool get_exe_path_utf8(char *out, size_t cap) {
     wchar_t wexe[4096];
-    DWORD n = GetModuleFileNameW(NULL, wexe, 4096);
-    if (n == 0 || n >= 4096) return false;
+    if (!HelmWinGetExePathWide(wexe, 4096)) return false;
     HelmWinWideToUtf8(wexe, out, cap);
     return out[0] != '\0';
 }
@@ -326,19 +450,28 @@ int64_t helm_bundle(const uint8_t *what, size_t length, uint8_t *out, size_t roo
 
     char buf[4096];
     if (strcmp(key, "version") == 0) {
-        if (!get_env_utf8(L"HELM_VERSION", buf, sizeof(buf))) {
+        if (!HelmWinGetEnvUtf8(L"HELM_VERSION", buf, sizeof(buf))) {
             snprintf(buf, sizeof(buf), "0.0.0-windows-trial");
         }
         return HelmGiveBytes(buf, strlen(buf), out, room);
     }
     if (strcmp(key, "id") == 0) {
-        if (!get_env_utf8(L"HELM_BUNDLE_ID", buf, sizeof(buf))) {
+        if (!HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", buf, sizeof(buf))) {
             snprintf(buf, sizeof(buf), "dev.helm.windows.test");
         }
         return HelmGiveBytes(buf, strlen(buf), out, room);
     }
+    if (strcmp(key, "arch") == 0) {
+        return HelmGiveBytes("x64", 3, out, room);
+    }
+    if (strcmp(key, "install") == 0) {
+        if (HelmWinGetEnvUtf8(L"HELM_INSTALL_KIND", buf, sizeof(buf))) {
+            return HelmGiveBytes(buf, strlen(buf), out, room);
+        }
+        return HelmGiveBytes("windows", 7, out, room);
+    }
     if (strcmp(key, "resources") == 0) {
-        if (get_env_utf8(L"HELM_RESOURCES_DIR", buf, sizeof(buf))) {
+        if (HelmWinGetEnvUtf8(L"HELM_RESOURCES_DIR", buf, sizeof(buf))) {
             return HelmGiveBytes(buf, strlen(buf), out, room);
         }
         if (get_exe_path_utf8(buf, sizeof(buf))) {
@@ -473,29 +606,43 @@ int32_t helm_hour(const uint8_t *zone, size_t length) {
 // --- Open at Login (HKCU\Software\Microsoft\Windows\CurrentVersion\Run) -------------------------------------------------
 
 static const wchar_t *RUN_SUBKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-static const wchar_t *RUN_VALUE = L"Helm";
+
+static void login_value_name(wchar_t *out, size_t wcap) {
+    if (!HelmWinIsReleased()) {
+        char custom[128] = "";
+        if (HelmWinGetEnvUtf8(L"HELM_LOGIN_REG_VALUE", custom, sizeof(custom))) {
+            HelmWinUtf8ToWide(custom, strlen(custom), out, wcap);
+            return;
+        }
+    }
+    wcsncpy(out, L"Helm", wcap - 1);
+    out[wcap - 1] = L'\0';
+}
 
 int32_t helm_login_get(void) {
+    wchar_t val[128];
+    login_value_name(val, 128);
     DWORD type = 0;
     DWORD cb = 0;
-    LSTATUS rc = RegGetValueW(HKEY_CURRENT_USER, RUN_SUBKEY, RUN_VALUE, RRF_RT_REG_SZ, &type, NULL, &cb);
+    LSTATUS rc = RegGetValueW(HKEY_CURRENT_USER, RUN_SUBKEY, val, RRF_RT_REG_SZ, &type, NULL, &cb);
     return (rc == ERROR_SUCCESS && cb > sizeof(wchar_t)) ? 1 : 0;
 }
 
 int32_t helm_login_set(int32_t on) {
+    wchar_t val[128];
+    login_value_name(val, 128);
     HKEY key = NULL;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS) {
         return 0;
     }
     LSTATUS rc;
     if (!on) {
-        rc = RegDeleteValueW(key, RUN_VALUE);
+        rc = RegDeleteValueW(key, val);
         RegCloseKey(key);
         return (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND) ? 1 : 0;
     }
     wchar_t exe[4096];
-    DWORD n = GetModuleFileNameW(NULL, exe, 4096);
-    if (n == 0 || n >= 4000) {
+    if (!HelmWinGetExePathWide(exe, 4000)) {
         RegCloseKey(key);
         return 0;
     }
@@ -503,12 +650,12 @@ int32_t helm_login_set(int32_t on) {
     _snwprintf(cmd, 4200, L"\"%s\" --helm-quiet", exe);
     cmd[4199] = L'\0';
     DWORD bytes = (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t));
-    rc = RegSetValueExW(key, RUN_VALUE, 0, REG_SZ, (const BYTE *)cmd, bytes);
+    rc = RegSetValueExW(key, val, 0, REG_SZ, (const BYTE *)cmd, bytes);
     RegCloseKey(key);
     return rc == ERROR_SUCCESS ? 1 : 0;
 }
 
-// --- Dialogs / browser open / reveal / tray bridge ----------------------------------------------------------------------
+// --- Dialogs & tray bridge ----------------------------------------------------------------------------------------------
 
 void helm_ask(const uint8_t *json, size_t length) {
     static bool logged = false;
@@ -518,23 +665,6 @@ void helm_ask(const uint8_t *json, size_t length) {
     HelmParseJsonString((const char *)json, length, "to", to, sizeof(to));
     HelmParseJsonString((const char *)json, length, "kind", kind, sizeof(kind));
     HelmWinPost(to, kind, "yes");
-}
-
-void helm_open_in(const uint8_t *app, size_t app_len, const uint8_t *url, size_t url_len,
-                  const uint8_t *to, size_t to_len, const uint8_t *kind, size_t kind_len) {
-    (void)app; (void)app_len; (void)url; (void)url_len;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_open_in", "opening URLs in Ardia is not wired on Windows yet", &logged);
-    char t[64] = "", k[64] = "";
-    if (to && to_len < sizeof(t)) { memcpy(t, to, to_len); t[to_len] = '\0'; }
-    if (kind && kind_len < sizeof(k)) { memcpy(k, kind, kind_len); k[kind_len] = '\0'; }
-    if (t[0] && k[0]) HelmWinPost(t, k, "no");
-}
-
-void helm_reveal(const uint8_t *path, size_t length) {
-    (void)path; (void)length;
-    static bool logged = false;
-    HelmWinUnimplemented("helm_reveal", "Explorer reveal is not wired on Windows yet", &logged);
 }
 
 void helm_tray_menu(const uint8_t *json, size_t length) {
