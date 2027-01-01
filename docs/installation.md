@@ -110,7 +110,7 @@ Open the printed URL in your laptop's browser, sign in, and paste the final redi
 
 ### Running `helm d` under systemd (Linux)
 
-Example user service (`~/.config/systemd/user/helm.service`):
+Example user service (`~/.config/systemd/user/helmd.service`). Keep this name: Helm's updates restart `helmd.service`, and under another name the old version would run on. If you have one called `helm.service`, run `systemctl --user disable --now helm` and rename the file.
 
 ```ini
 [Unit]
@@ -130,8 +130,8 @@ Enable and start:
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now helm
-journalctl --user -u helm -f
+systemctl --user enable --now helmd
+journalctl --user -u helmd -f
 ```
 
 ---
