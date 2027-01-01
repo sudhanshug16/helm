@@ -606,7 +606,7 @@ function PodSettings({ config, status, language, setLanguage, selectedDetail, pr
               <Chip key={mode} label={mode} selected={config.sarvamMode === mode} onPress={() => config.sarvamMode !== mode && void save({ sarvamMode: mode })} />
             ))}
           </View>
-          <Text style={s.muted}>translit keeps Hinglish in Roman script with English preserved.</Text>
+          <Text style={s.muted}>translit keeps mixed-language speech in Latin letters with English words preserved.</Text>
         </View>
       ) : null}
 

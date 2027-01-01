@@ -34,6 +34,9 @@ import {
   type ArdiaMessage,
   ClientId,
   ClientUpdateRegistration,
+  DEFAULT_MAIN_AGENT_ID,
+  DIRECT_PROVIDER_MODELS,
+  type DaemonSystemOutput,
   PeerUpdateRequest,
   UpdateRelayPath,
   encodeMeshJoinCode,
@@ -61,14 +64,14 @@ import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, networkInterfaces, platform, tmpdir } from "node:os";
 import { join } from "node:path";
-import { HarnessAccess } from "./acp/access";
+import { HARNESS_LABEL, HARNESS_SETUP, HarnessAccess, type Harness } from "./acp/access";
 import { discoverAcpAgents } from "./acp/discover";
 import { runTiming, RunContinuity, type RunTiming } from "./continuity";
 import { Computers, harnessRuns } from "./continuity/computers";
 import { CheckpointStore } from "./continuity/store";
 import type { RunHub } from "./continuity/hub-link";
 import { AcpModelRegistry } from "./acp/models";
-import { chooseMainAgentModel } from "./agents/default-agent";
+import { chooseMainAgentModel, modelForTurn } from "./agents/default-agent";
 import { cloudPodSection } from "./agents/cloud-pod";
 import { AgentRuntime, isSystemInternalEvent, LIVE_TOOL_BUDGET_CHARS } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
@@ -238,6 +241,15 @@ const HARNESS_CHECK_MS = 2 * 60_000;
 const AUTOMATION_RUN_RETENTION_MS = 30 * 24 * 60 * 60_000;
 /** …except each automation's newest runs, however old. */
 const AUTOMATION_RUNS_KEPT = 50;
+
+const DISK_FULL_MESSAGE = "This computer's disk is full. Free up some space and try again.";
+
+function isDiskFullError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  if (code === "ENOSPC" || code === "EDQUOT" || code === "SQLITE_FULL") return true;
+  const msg = errorMessage(error);
+  return /\b(?:ENOSPC|EDQUOT|SQLITE_FULL)\b|no space left on device|disk is full/i.test(msg);
+}
 
 /**
  * helmd: one Bun process per pod serving the canonical RPC API, live event
@@ -1449,6 +1461,99 @@ export class HelmDaemon {
     return this.acpCache.agents;
   }
 
+  /** What AI apps, company AI accounts, and API keys are ready on this computer right now. */
+  async aiReadiness(refresh = false): Promise<DaemonSystemOutput<"ai.readiness">> {
+    if (refresh) {
+      await this.harnessAccess.refresh().catch(() => []);
+      this.harnessesChecked = true;
+      await this.hubClient.refreshLlm(0).catch(() => undefined);
+    } else if (this.opts.probeHarnesses && !this.harnessesChecked) {
+      await this.checkHarnesses();
+    }
+    const knownByPreset = new Map(this.harnessAccess.list().map((item) => [item.preset, item]));
+    const harnessOrder: readonly Harness[] = ["claude-acp", "codex-acp", "antigravity-acp", "gemini-acp", "opencode"];
+    const harnesses = harnessOrder.map((preset) => {
+      const installed = this.harnessAccess.isInstalled(preset);
+      const known = knownByPreset.get(preset);
+      const refused = this.harnessAccess.isRefused(preset);
+      const viaHub = known?.via === "hub";
+      const signedIn = Boolean(known && !refused);
+      return {
+        preset,
+        label: HARNESS_LABEL[preset],
+        installed,
+        signedIn,
+        viaHub,
+        refused,
+        signInCommand: HARNESS_SETUP[preset].signInCommand,
+        installUrl: HARNESS_SETUP[preset].installUrl,
+      };
+    });
+
+    const hubStatus = this.hubClient.getStatus();
+    const hubConnected = Boolean(hubStatus.configured && hubStatus.config.enabled);
+    const providerSpecs: readonly { provider: "anthropic" | "openai" | "gemini" | "openrouter"; label: string }[] = [
+      { provider: "anthropic", label: "Anthropic" },
+      { provider: "openai", label: "OpenAI" },
+      { provider: "gemini", label: "Gemini" },
+      { provider: "openrouter", label: "OpenRouter" },
+    ];
+    const apiProviders = providerSpecs.map(({ provider, label }) => {
+      const defaultModel = DIRECT_PROVIDER_MODELS[provider][0]!.id;
+      const configured = this.llm.canServe({ provider, model: defaultModel });
+      const route = hubConnected ? this.hubClient.llmRoute(provider) : undefined;
+      return {
+        provider,
+        label,
+        configured,
+        viaHub: Boolean(route?.ready),
+        secretName: `${provider}_api_key`,
+        defaultModel,
+      };
+    });
+
+    const providesAi = apiProviders.some((item) => item.viaHub) || harnesses.some((item) => item.viaHub);
+    const companyMessage = hubConnected && !providesAi
+      ? hubStatus.config.agentMode === "never"
+        ? "Company AI is turned off in Settings › Company."
+        : hubStatus.error
+          ? "Your company's server isn't answering right now."
+          : undefined
+      : undefined;
+
+    const mainRole = this.core.getRole(DEFAULT_MAIN_AGENT_ID) ?? this.core.listRoles()[0];
+    let currentModelReady = false;
+    if (mainRole) {
+      const cfg = mainRole.modelConfig;
+      if (cfg.provider === "acp") {
+        if (cfg.acpCommand) currentModelReady = true;
+        else if (cfg.acpPreset && cfg.acpPreset !== "custom") {
+          const entry = harnesses.find((item) => item.preset === cfg.acpPreset);
+          currentModelReady = Boolean(entry && (entry.signedIn || entry.viaHub || (!this.opts.probeHarnesses && entry.installed && !entry.refused)));
+        }
+      } else {
+        const effective = await modelForTurn(cfg, this.llm);
+        currentModelReady = this.llm.canServe(effective);
+      }
+    }
+    const ready = currentModelReady
+      || harnesses.some((item) => item.signedIn || item.viaHub)
+      || apiProviders.some((item) => item.configured);
+
+    return {
+      ready,
+      currentModelReady,
+      harnesses,
+      apiProviders,
+      company: {
+        connected: hubConnected,
+        mode: hubStatus.config.agentMode,
+        providesAi,
+        ...(companyMessage ? { message: companyMessage } : {}),
+      },
+    };
+  }
+
   /* ================================ lifecycle ============================== */
 
   /** Bind one `Bun.serve` listener with the shared fetch + WebSocket handlers. Throws if the address can't be bound. */
@@ -2022,6 +2127,7 @@ export class HelmDaemon {
         });
         return c.json({ attachment }, 201);
       } catch (e) {
+        if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e) }, e instanceof AttachmentTooLargeError ? 413 : 400);
       }
     });
@@ -2118,6 +2224,7 @@ export class HelmDaemon {
         return c.json({ ok: true, path: clean, sizeBytes }, 201);
       } catch (e) {
         if (claimed) rmSync(abs, { force: true });
+        if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e), exists: taken || undefined }, 409);
       }
     });
@@ -2138,6 +2245,7 @@ export class HelmDaemon {
         this.hubSync.requireCloudFolder();
         mkdirSync(abs, { recursive: true });
       } catch (e) {
+        if (isDiskFullError(e)) return c.json({ error: DISK_FULL_MESSAGE }, 507);
         return c.json({ error: errorMessage(e) }, 409);
       }
       return c.json({ ok: true, path: clean }, 201);

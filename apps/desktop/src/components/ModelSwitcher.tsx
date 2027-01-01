@@ -6,6 +6,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { effortLabel, providerLabels, useAcpHarnesses } from "./AgentForm";
+import { useAiReadiness } from "./ConnectAiCard";
 import { effortsForModel, harnessDefaultLabel, isAcpDefaultModel, useAcpModels } from "./ModelPicker";
 import { cx, Segmented, Spinner, useAction } from "./ui";
 import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
@@ -130,6 +131,12 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
   }, [open]);
 
   const harnesses = useAcpHarnesses(open);
+  const { readiness } = useAiReadiness(true);
+  const noAiReady = Boolean(readiness && !readiness.ready);
+  const configuredApiProviders = useMemo(
+    () => new Set((readiness?.apiProviders ?? []).filter((item) => item.configured).map((item) => item.provider)),
+    [readiness],
+  );
   const samePresetLaunch = currentIsAcp && currentPreset === preset ? current : undefined;
   const acpModels = useAcpModels(
     preset,
@@ -234,16 +241,17 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
 
   return <div ref={root} className="relative flex min-w-0" data-model-switcher>
     <button type="button" disabled={disabled || saving.busy} aria-haspopup="dialog" aria-expanded={open}
-      aria-label={`Switch model (${modelTriggerLabel(standIn ?? current)})`}
-      title={`${modelTriggerLabel(standIn ?? current)}${standIn ? `, in place of ${modelTriggerLabel(current)}` : ""}\nClick to switch model, harness, or reasoning effort`}
+      aria-label={noAiReady ? "No AI connected" : `Switch model (${modelTriggerLabel(standIn ?? current)})`}
+      title={noAiReady ? "No AI connected yet — connect an AI or pick one" : `${modelTriggerLabel(standIn ?? current)}${standIn ? `, in place of ${modelTriggerLabel(current)}` : ""}\nClick to switch model, harness, or reasoning effort`}
       onClick={() => setOpen((value) => !value)}
       className={cx(
-        "inline-flex h-7 min-w-0 items-center gap-1 rounded-lg px-2 text-xs text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
+        "inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-xs transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
+        noAiReady ? "text-warn" : "text-fg-2",
         compact ? "max-w-[175px]" : "max-w-[260px]",
         open && "bg-hover text-fg",
       )}>
-      {saving.busy ? <Spinner size={11} className="shrink-0" /> : null}
-      <span className="truncate">{modelTriggerLabel(standIn ?? current)}</span>
+      {saving.busy ? <Spinner size={11} className="shrink-0" /> : noAiReady ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-warn" /> : null}
+      <span className="truncate">{noAiReady ? "No AI connected" : modelTriggerLabel(standIn ?? current)}</span>
       <ChevronDown size={11} className={cx("shrink-0 opacity-60 transition-transform", open && "rotate-180")} />
     </button>
 
@@ -300,9 +308,11 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
         <div className="flex flex-wrap gap-1" role="group" aria-label="API provider">
           {directProviders.map((item) => {
             const selected = item === apiProvider;
+            const ready = item !== "openai-compatible" && configuredApiProviders.has(item);
             return <button key={item} type="button" aria-pressed={selected} onClick={() => setApiProvider(item)}
-              className={cx("inline-flex h-6 items-center rounded-md border px-2 text-2xs transition-colors",
+              className={cx("inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-2xs transition-colors",
                 selected ? "border-line-2 bg-active font-medium text-fg" : "border-line bg-surface text-fg-3 hover:border-line-2 hover:text-fg-2")}>
+              {ready && <span aria-hidden className="size-1.5 rounded-full bg-ok" />}
               {item === "openai-compatible" ? "OpenAI-compat" : providerLabels[item]}
             </button>;
           })}

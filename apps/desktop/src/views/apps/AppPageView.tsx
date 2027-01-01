@@ -1286,11 +1286,11 @@ export function AppPageView(props: AppPageViewProps) {
           aria-live="polite"
           data-app-toast
           data-action-notice
-          className="fixed bottom-5 left-1/2 z-50 flex max-w-[min(460px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-xl border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-xs font-medium text-fg shadow-pop animate-pop-in"
+          className="fixed top-4 right-4 z-50 flex max-w-[min(420px,calc(100vw-32px))] items-start gap-2.5 rounded-xl border border-line-2 bg-raised py-2.5 pr-2.5 pl-3.5 text-xs font-medium text-fg shadow-pop animate-pop-in"
         >
           <span
             className={cx(
-              "size-1.5 shrink-0 rounded-full",
+              "mt-1 size-1.5 shrink-0 rounded-full",
               toast.tone === "ok"
                 ? "bg-ok"
                 : toast.tone === "bad"
@@ -1301,8 +1301,8 @@ export function AppPageView(props: AppPageViewProps) {
             )}
             aria-hidden
           />
-          <span className="min-w-0 flex-1">{toast.text}</span>
-          <button type="button" className="icon-btn size-6" aria-label="Dismiss" onClick={() => setToast(null)}>
+          <span className="min-w-0 flex-1 line-clamp-3 break-words leading-[18px]">{toast.text}</span>
+          <button type="button" className="icon-btn -mt-0.5 size-6 shrink-0" aria-label="Dismiss" onClick={() => setToast(null)}>
             <X size={12} />
           </button>
         </div>

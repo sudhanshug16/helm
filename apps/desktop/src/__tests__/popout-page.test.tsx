@@ -87,7 +87,13 @@ describe("PopoutShell", () => {
   });
 });
 
-test("the toast is centred at the bottom", () => {
+test("the toast is anchored top-right, bounded to 420px and 3 lines, with optional Details", () => {
   renderState({});
-  expect(renderToStaticMarkup(<Toast text="Saved" onDismiss={() => {}} />)).toContain("bottom-5 left-1/2");
+  const html = renderToStaticMarkup(<Toast text="Saved" details="Raw technical trace" onDismiss={() => {}} />);
+  expect(html).toContain("top-4");
+  expect(html).toContain("right-4");
+  expect(html).toContain("max-w-[min(420px,calc(100vw-32px))]");
+  expect(html).toContain("line-clamp-3");
+  expect(html).toContain("Details");
+  expect(html).not.toContain("bottom-5 left-1/2");
 });

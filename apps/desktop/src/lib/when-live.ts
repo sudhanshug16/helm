@@ -2,11 +2,12 @@ import { create } from "zustand";
 import { defaultRoleOf, useHelmStore } from "../store/useHelmStore";
 import type { UploadFile } from "./attachments";
 
-/** Resolves when the page is connected to helmd. */
-function whenLive(signal: AbortSignal): Promise<void> {
+/** Resolves when the page is connected to helmd (and not in a dropped-stream state). */
+export function whenLive(signal: AbortSignal): Promise<void> {
   return new Promise((done, fail) => {
     const check = () => {
-      if (!signal.aborted && useHelmStore.getState().mode !== "live") return;
+      const { mode, streamDisconnected } = useHelmStore.getState();
+      if (!signal.aborted && (mode !== "live" || streamDisconnected)) return;
       off();
       signal.removeEventListener("abort", check);
       if (signal.aborted) fail(signal.reason); else done();
@@ -23,17 +24,23 @@ export const uploadWhenLive: UploadFile = async (file, signal) => {
   return useHelmStore.getState().uploadAttachment(file, signal);
 };
 
-/** Set while New Chat's message waits for the connection. Its words are still in the field, like those of any message on its way. */
+/** Set while a message waits for the connection. Its words are still in the field, like those of any message on its way. */
 export const useWaiting = create<{ takeBack?: () => void }>()(() => ({}));
+
+/** Wait for the connection to come back; false if the person clicked Take back. */
+export async function waitForConnection(): Promise<boolean> {
+  const { mode, streamDisconnected } = useHelmStore.getState();
+  if (mode === "live" && !streamDisconnected) return true;
+  const stop = new AbortController();
+  useWaiting.setState({ takeBack: () => stop.abort() });
+  const there = await whenLive(stop.signal).then(() => true, () => false);
+  useWaiting.setState({ takeBack: undefined });
+  return there;
+}
 
 /** Before New Chat sends its message: false when the person took it back, or no agent is set up yet to send it to. */
 export async function readyToSend(): Promise<boolean> {
-  if (useHelmStore.getState().mode !== "live") {
-    const stop = new AbortController();
-    useWaiting.setState({ takeBack: () => stop.abort() });
-    const there = await whenLive(stop.signal).then(() => true, () => false);
-    useWaiting.setState({ takeBack: undefined });
-    if (!there) return false;
-  }
+  const there = await waitForConnection();
+  if (!there) return false;
   return !!defaultRoleOf(useHelmStore.getState());
 }

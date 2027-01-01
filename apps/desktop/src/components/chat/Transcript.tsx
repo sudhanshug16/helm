@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, ArrowDown, Check, CircleStop, Clock, Copy, GitBranch, History, Laptop, Play, Quote, RotateCcw, Sparkles } from "lucide-react";
 import {
-  groupMessageParts, isTerminalRunStatus, liveParts, messageParts, plainText, runMovedText, timeline as buildTimeline,
+  classifyAiFailure, groupMessageParts, isTerminalRunStatus, liveParts, messageParts, plainText, runMovedText, timeline as buildTimeline, toPlainError,
   type AgentRun, type Attachment, type ChatUi, type MessageBlock, type MessagePart, type PodId, type ProjectId, type ThreadId, type ThreadMessage, type TimelineRow, type ToolCall,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -23,9 +23,10 @@ import {
   type SelectionPoint,
 } from "../../lib/selection-actions";
 import { carrySelection, restoreSelection, selectedIn } from "../../lib/transcript-selection";
-import { toLiveMessage, useHelmStore, type HelmState } from "../../store/useHelmStore";
+import { defaultRoleOf, toLiveMessage, useHelmStore, type HelmState } from "../../store/useHelmStore";
 import { selectRunningCommands } from "../ActiveRunBar";
 import { MessageAttachments } from "../Attachments";
+import { ConnectAiCard } from "../ConnectAiCard";
 import { MINIMAP_MIN_TURNS, TimelineMinimap } from "../TimelineMinimap";
 import { cx, Markdown, Pill, RoleAvatar, Spinner, useAction, useCopy } from "../ui";
 import { CitationResponseCard, ContextPartChip, EventRow, SettledHandoffRow, SettledT3Row, TabRefChip, type CitationPart, type ContextPart } from "./ContextParts";
@@ -513,29 +514,64 @@ export function ChatWelcome({ slug, title, children, prompts, onPrompt, compact 
   );
 }
 
-/** Clean error banner + Retry when the chat's most recent turn failed. */
+/** Clean error banner + recovery actions when the chat's most recent turn failed. */
 export function FailedRunBanner({ run }: { run: AgentRun }) {
-  const retry = useHelmStore((state) => state.retryThread);
+  const { retry, role } = useHelmStore(useShallow((state) => ({
+    retry: state.retryThread,
+    role: state.roles.find((r) => r.id === run.agentId) ?? defaultRoleOf(state),
+  })));
   const machine = usePodMachineLabel(run.podId);
   const action = useAction();
+  const [showDetails, setShowDetails] = useState(false);
+
+  const aiFailure = classifyAiFailure(run.error);
+  if (aiFailure) {
+    return (
+      <ConnectAiCard
+        mode="failed_turn"
+        role={role}
+        failedRun={run}
+        failure={aiFailure}
+        onReady={() => retry(run.threadId)}
+        onRetry={() => retry(run.threadId)}
+      />
+    );
+  }
+
+  const raw = run.error?.trim();
+  const plain = raw ? toPlainError(raw) : undefined;
+  const shown = plain?.message || raw || "The turn stopped without an error message.";
+  const details = plain?.details && plain.details !== shown ? plain.details : undefined;
+
   return (
     <div role="alert" data-failed-run={run.id} className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-bad)_30%,transparent)] bg-bad-soft px-4 py-3 shadow-card">
       <AlertTriangle size={15} className="mt-0.5 shrink-0 text-bad" />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-semibold text-fg">Turn failed</p>
-        <p className="mt-0.5 line-clamp-4 text-sm whitespace-pre-wrap text-fg-2 selectable" title={run.error}>
-          {run.error?.trim() || "The turn stopped without an error message."}
+        <p className="mt-0.5 line-clamp-4 text-sm whitespace-pre-wrap text-fg-2 selectable" title={raw}>
+          {shown}
         </p>
-        {(run.finishedAt || machine) && (
-          <p className="mt-1 flex items-center gap-1.5 text-2xs text-fg-3 tnum">
-            {run.finishedAt && <span>{dateTime(run.finishedAt)}</span>}
-            {run.finishedAt && machine && <span aria-hidden className="text-fg-3/60">·</span>}
-            {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}>{machine.label}</span>}
-          </p>
+        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-fg-3 tnum">
+          {run.finishedAt && <span>{dateTime(run.finishedAt)}</span>}
+          {run.finishedAt && machine && <span aria-hidden className="text-fg-3/60">·</span>}
+          {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}>{machine.label}</span>}
+          {details && (
+            <>
+              {(run.finishedAt || machine) && <span aria-hidden className="text-fg-3/60">·</span>}
+              <button type="button" onClick={() => setShowDetails((v) => !v)} aria-expanded={showDetails} className="hover:text-fg">
+                {showDetails ? "Hide details" : "Details"}
+              </button>
+            </>
+          )}
+        </div>
+        {showDetails && details && (
+          <pre className="mt-2 max-h-32 overflow-auto rounded-lg border border-line bg-field px-2.5 py-2 font-mono text-2xs whitespace-pre-wrap break-all text-fg-2 selectable">
+            {details}
+          </pre>
         )}
       </div>
       <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(() => retry(run.threadId))}>
-        {action.busy ? <Spinner size={11} /> : <RotateCcw size={12} />} Retry
+        {action.busy ? <Spinner size={11} /> : <RotateCcw size={12} />} Try again
       </button>
     </div>
   );

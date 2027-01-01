@@ -1,10 +1,19 @@
 import { z } from "zod";
 
+/** This computer's IANA time zone (falls back to UTC only when unavailable). */
+export function defaultQuietTimeZone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && tz.trim()) return tz;
+  } catch { /* fall back to UTC */ }
+  return "UTC";
+}
+
 export const QuietTimeConfig = z
   .object({
     enabled: z.boolean().default(false),
-    /** IANA timezone, e.g. `America/New_York`. */
-    timezone: z.string().min(1).default("UTC"),
+    /** IANA timezone, e.g. `America/New_York`. Defaults to this computer's timezone. */
+    timezone: z.string().min(1).default(() => defaultQuietTimeZone()),
     startHour: z.number().int().min(0).max(23).default(22),
     endHour: z.number().int().min(0).max(23).default(8),
     allowUrgentBypass: z.boolean().default(true),
