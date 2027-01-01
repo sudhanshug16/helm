@@ -479,9 +479,10 @@ describe("who goes on, and who does not", () => {
 
     const { w, A, B } = stage({ pods: 2, work: ENDLESS });
     const runId = await begin(w, A);
-    const next = Array.from({ length: 12 }, () => A.say(runId));
-    await w.play(10 * SECOND);
-    for (const pod of [A, B]) pod.sleep();
+    A.sleep();
+    const next = Array.from({ length: 12 }, () => B.say(runId));
+    expect(next.map((id) => at(B, id))).toEqual(Array(12).fill("A1 queued"));
+    B.sleep();
     await w.play(25 * 60 * MINUTE);
     B.wake();
     await w.play(5 * MINUTE);
@@ -649,6 +650,16 @@ describe("who waits for nobody", () => {
     expect([held(A), works(w, runId)]).toEqual([0, "A"]);
     await restartedDuring(w, A);
     expect([at(A, runId), held(A), works(w, runId)]).toEqual(["A2 running", 0, "A"]);
+  });
+
+  test("a Hub that just restarted does not bind a lonely computer", async () => {
+    const { w, A } = stage({ pods: 1, work: ENDLESS });
+    const runId = await begin(w, A);
+    w.hub.restart();
+    await w.play(20 * SECOND);
+    w.hub.asleep = true;
+    await w.play(2 * MINUTE);
+    expect([held(A), works(w, runId)]).toEqual([0, "A"]);
   });
 
   test("a second computer gets no turn of one that works on without the Hub, also not from a Hub that was started again; once that one is back it can", async () => {

@@ -102,7 +102,21 @@ export class RunMemory {
   private setPod(podId: string, pod: KnownPod): void {
     this.db.query("INSERT OR REPLACE INTO hub_run_pods (user_id, pod_id, yields, seen_at, goodbye_json) VALUES (?, ?, ?, ?, ?)")
       .run(this.userId, podId, pod.yields ? 1 : 0, pod.seenAt, pod.goodbye ? JSON.stringify(pod.goodbye) : null);
+    this.pods.delete(podId);
     this.pods.set(podId, pod);
+  }
+
+  dropPod(podId: string): void {
+    if (!this.pods.delete(podId)) return;
+    this.db.query("DELETE FROM hub_run_pods WHERE user_id = ? AND pod_id = ?").run(this.userId, podId);
+  }
+
+  /** Drop pods older than `KEEPS_MS` or beyond `MAX_PODS` (keeping the newest) from memory and `hub_run_pods`. */
+  prunePods(): void {
+    let kept = 0;
+    for (const [id, { seenAt }] of [...this.pods].reverse().sort(([, a], [, b]) => b.seenAt - a.seenAt)) {
+      if (this.ago(seenAt) >= KEEPS_MS || ++kept > MAX_PODS) this.dropPod(id);
+    }
   }
 
   /** Every turn, and how long ago something about it changed. */
@@ -193,6 +207,7 @@ export class RunKeeper {
       return c.rev > (rev ?? -1) ? [checkpointAfter(c, rev)] : [];
     });
     const answers = this.answersFor(req);
+    this.prune();
     return { pods: this.words(), listeningMs: this.listeningMs, others: this.deps.memory.others(podId), lost, checkpoints, got, ...(answers.length && { answers }) };
   }
 
@@ -318,9 +333,12 @@ export class RunKeeper {
     let pods = 0;
     let said = 0;
     for (const [id, p] of [...this.pods].sort(([, a], [, b]) => b.at - a.at)) {
-      if (p.at < before || ++pods > MAX_PODS) this.pods.delete(id);
-      else if ((said += p.chars) > MAX_WORD_CHARS) Object.assign(p, { unsent: [], asks: [], chars: 0 });
+      if (p.at < before || ++pods > MAX_PODS) {
+        this.pods.delete(id);
+        this.deps.memory.dropPod(id);
+      } else if ((said += p.chars) > MAX_WORD_CHARS) Object.assign(p, { unsent: [], asks: [], chars: 0 });
     }
+    this.deps.memory.prunePods();
     let answered = 0;
     for (const [id, answer] of [...this.answers].reverse()) if (!this.asked(answer) || (answered += answer.sealed.length) > MAX_WORD_CHARS) this.answers.delete(id);
   }
@@ -345,6 +363,7 @@ export class RunKeepers {
     this.since = now();
     // Also of users who never come back. Not later: what a clock that was set says is old may be in use.
     store.raw.query("DELETE FROM hub_runs WHERE changed_at < ?").run(time() - KEEPS_MS);
+    store.raw.query("DELETE FROM hub_run_pods WHERE seen_at < ?").run(time() - KEEPS_MS);
   }
 
   /** False when this user asks too often. */

@@ -314,9 +314,10 @@ describe("what is passed on", () => {
 
 describe("what the Hub keeps for each user", () => {
   test("a limited number of runs, computers and characters: what is worked on now stays", () => {
-    const { time, beat } = keeper();
+    const { store, time, beat, restart } = keeper();
     const [old, busy] = [checkpoint({ steps: text(MAX_CHECKPOINT_CHARS / 2) }), checkpoint({ steps: text(MAX_CHECKPOINT_CHARS / 2), podId: server })];
     const seen = () => beat({ podId: third }).checkpoints.map((c) => c.runId);
+    const podRows = () => (store.raw.query("SELECT COUNT(*) AS n FROM hub_run_pods").get() as { n: number }).n;
     beat({ checkpoints: [old] });
     time.now++;
     beat({ podId: server, checkpoints: [busy] });
@@ -324,9 +325,20 @@ describe("what the Hub keeps for each user", () => {
 
     time.now++;
     for (let i = 0; i < MAX_RUNS; i += 500) beat({ ended: Array.from({ length: 500 }, () => ({ runId: newId("run") as RunId, epoch: 1, status: "completed" as const })) });
-    for (let i = 0; i <= MAX_PODS; i++) beat({ podId: newId("pod") as PodId });
+    for (let i = 0; i <= MAX_PODS + 10; i++) {
+      time.now++;
+      beat({ podId: newId("pod") as PodId });
+    }
     expect(seen()).toEqual([busy.runId]);
     expect(beat().pods).toHaveLength(MAX_PODS);
+    expect(podRows()).toBe(MAX_PODS);
+    // Across a restart, old pods in hub_run_pods still stay bounded by MAX_PODS.
+    restart();
+    for (let i = 0; i < 10; i++) {
+      time.now++;
+      beat({ podId: newId("pod") as PodId });
+    }
+    expect(podRows()).toBe(MAX_PODS);
   });
 
   test("what computers say of themselves is limited as well, and answers to forms nobody asks for are not kept", () => {
@@ -359,17 +371,18 @@ describe("what the Hub keeps for each user", () => {
   test("a deleted user's runs are dropped, and everybody's after a week of silence, also of who never comes back", () => {
     const { store, users: [alice, bob], time, beat, restart } = keeper();
     const see = (user: string) => beat({ podId: server }, user).checkpoints.length;
-    const rows = () => ["hub_runs", "hub_run_steps"].map((table) => (store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+    const rows = () => ["hub_runs", "hub_run_steps", "hub_run_pods"].map((table) => (store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
     for (const user of [alice, bob]) beat({ checkpoints: [checkpoint({ steps: text(10) })] }, user);
     store.deleteUser(alice);
     time.now += 60_000;
-    expect([see(bob), ...rows()]).toEqual([1, 1, 1]);
+    expect([see(bob), ...rows()]).toEqual([1, 1, 1, 2]);
     time.now += 7 * 24 * 3_600_000;
-    expect([see(bob), ...rows()]).toEqual([0, 0, 0]);
+    // `see(bob)` beats for `server`, so only `server` remains in hub_run_pods while `laptop` is pruned.
+    expect([see(bob), ...rows()]).toEqual([0, 0, 0, 1]);
     beat({ checkpoints: [checkpoint({ steps: text(10) })] }, bob);
     time.now += 8 * 24 * 3_600_000;
     restart();
-    expect(rows()).toEqual([0, 0]);
+    expect(rows()).toEqual([0, 0, 0]);
   });
 });
 
