@@ -471,41 +471,65 @@ static void flush_dwm_and_paint(HWND hwnd) {
     }
 }
 
+typedef BOOL (WINAPI *fn_GetWindowDisplayAffinity)(HWND, DWORD *);
+
 bool HelmWinCaptureHwndPng(HWND hwnd, const char *path_utf8) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+
+    // Windows excludes WDA_EXCLUDEFROMCAPTURE windows from PrintWindow (rendering them solid black).
+    // Temporarily lift affinity during test-only screenshot capture, then restore immediately.
+    DWORD saved_aff = 0;
+    fn_SetWindowDisplayAffinity p_set_aff = NULL;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        fn_GetWindowDisplayAffinity p_get_aff =
+            (fn_GetWindowDisplayAffinity)(void *)GetProcAddress(u32, "GetWindowDisplayAffinity");
+        p_set_aff = (fn_SetWindowDisplayAffinity)(void *)GetProcAddress(u32, "SetWindowDisplayAffinity");
+        if (p_get_aff && p_set_aff && p_get_aff(hwnd, &saved_aff) && saved_aff != 0) {
+            p_set_aff(hwnd, 0);
+        } else {
+            saved_aff = 0;
+        }
+    }
+
     flush_dwm_and_paint(hwnd);
     Sleep(80);
     flush_dwm_and_paint(hwnd);
 
     RECT rc;
-    if (!GetWindowRect(hwnd, &rc)) return false;
-    int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return false;
-
-    HDC screen = GetDC(NULL);
-    HDC mem = screen ? CreateCompatibleDC(screen) : NULL;
-    BITMAPINFO bi;
-    memset(&bi, 0, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void *bits = NULL;
-    HBITMAP dib = (screen && mem) ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
     bool ok = false;
-    if (dib && bits) {
-        HGDIOBJ old = SelectObject(mem, dib);
-        if (!PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT)) {
-            PrintWindow(hwnd, mem, 0);
+    if (GetWindowRect(hwnd, &rc)) {
+        int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
+        if (w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            HDC screen = GetDC(NULL);
+            HDC mem = screen ? CreateCompatibleDC(screen) : NULL;
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            void *bits = NULL;
+            HBITMAP dib = (screen && mem) ? CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+            if (dib && bits) {
+                HGDIOBJ old = SelectObject(mem, dib);
+                if (!PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT)) {
+                    PrintWindow(hwnd, mem, 0);
+                }
+                SelectObject(mem, old);
+                ok = HelmWinWritePngBgra(path_utf8, (const uint8_t *)bits, w, h);
+            }
+            if (dib) DeleteObject(dib);
+            if (mem) DeleteDC(mem);
+            if (screen) ReleaseDC(NULL, screen);
         }
-        SelectObject(mem, old);
-        ok = HelmWinWritePngBgra(path_utf8, (const uint8_t *)bits, w, h);
     }
-    if (dib) DeleteObject(dib);
-    if (mem) DeleteDC(mem);
-    if (screen) ReleaseDC(NULL, screen);
+
+    if (saved_aff != 0 && p_set_aff) {
+        p_set_aff(hwnd, saved_aff);
+    }
     return ok;
 }
 

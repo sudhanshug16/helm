@@ -150,6 +150,7 @@ static void ensure_dp_window(void) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));
         wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = dp_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -356,6 +357,7 @@ static void render_cp_from_json(const char *json, size_t len) {
             WNDCLASSEXW wc;
             memset(&wc, 0, sizeof(wc));
             wc.cbSize = sizeof(wc);
+            wc.style = CS_HREDRAW | CS_VREDRAW;
             wc.lpfnWndProc = cp_wndproc;
             wc.hInstance = inst;
             wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -477,7 +479,17 @@ static void render_cp_from_json(const char *json, size_t len) {
 
     RECT adj = { 0, 0, HelmWinScale(424, dpi), HelmWinScale(y + 62, dpi) };
     AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_EXSTYLE));
-    SetWindowPos(cp_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    int cw = adj.right - adj.left, ch_h = adj.bottom - adj.top;
+    RECT work;
+    HelmWinPrimaryMonitorWork(NULL, &work);
+    RECT cur_rc;
+    GetWindowRect(cp_hwnd, &cur_rc);
+    int cx = cur_rc.left, cy = cur_rc.top;
+    if (cx + cw > work.right) cx = work.right - cw;
+    if (cy + ch_h > work.bottom) cy = work.bottom - ch_h;
+    if (cx < work.left) cx = work.left;
+    if (cy < work.top) cy = work.top;
+    SetWindowPos(cp_hwnd, NULL, cx, cy, cw, ch_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(cp_hwnd, SW_SHOW);
     RedrawWindow(cp_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
@@ -621,6 +633,7 @@ static void ensure_clp_window(void) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));
         wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = clp_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);

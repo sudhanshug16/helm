@@ -177,6 +177,7 @@ static void ensure_pt_window(void) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));
         wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = pt_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -621,7 +622,14 @@ static void apply_pt_show_json(const char *data, size_t data_len) {
         if (rw >= 420) fw = rw;
         if (rh >= 98) fh = rh;
     }
-    SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, HelmWinScale(fw, dpi), HelmWinScale(fh, dpi), SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    int sw = HelmWinScale(fw, dpi), sh = HelmWinScale(fh, dpi);
+    RECT work;
+    HelmWinPrimaryMonitorWork(NULL, &work);
+    if (fx + sw > work.right) fx = work.right - sw;
+    if (fy + sh > work.bottom) fy = work.bottom - sh;
+    if (fx < work.left) fx = work.left;
+    if (fy < work.top) fy = work.top;
+    SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, sw, sh, SWP_NOACTIVATE | SWP_FRAMECHANGED);
     if (!IsWindowVisible(pt_hwnd)) {
         ShowWindow(pt_hwnd, SW_SHOW);
         SetForegroundWindow(pt_hwnd);

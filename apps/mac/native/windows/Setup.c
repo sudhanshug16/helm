@@ -170,6 +170,7 @@ static void ensure_setup_window(void) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));
         wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = setup_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -350,7 +351,17 @@ static void render_setup_from_json(const char *json, size_t len) {
     if (client_h < HelmWinScale(220, dpi)) client_h = HelmWinScale(220, dpi);
     RECT adj = { 0, 0, client_w, client_h };
     AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(setup_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(setup_hwnd, GWL_EXSTYLE));
-    SetWindowPos(setup_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    int win_w = adj.right - adj.left, win_h = adj.bottom - adj.top;
+    RECT work;
+    HelmWinPrimaryMonitorWork(NULL, &work);
+    RECT cur_rc;
+    GetWindowRect(setup_hwnd, &cur_rc);
+    int nx = cur_rc.left, ny = cur_rc.top;
+    if (nx + win_w > work.right) nx = work.right - win_w;
+    if (ny + win_h > work.bottom) ny = work.bottom - win_h;
+    if (nx < work.left) nx = work.left;
+    if (ny < work.top) ny = work.top;
+    SetWindowPos(setup_hwnd, NULL, nx, ny, win_w, win_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     ShowWindow(setup_hwnd, SW_SHOW);
     RedrawWindow(setup_hwnd, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }

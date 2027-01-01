@@ -196,6 +196,7 @@ static void ensure_search_window(int x, int y, int w, int h) {
         WNDCLASSEXW wc;
         memset(&wc, 0, sizeof(wc));
         wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = search_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -266,6 +267,16 @@ static void render_search_from_json(const char *json, size_t len) {
     int sh = HelmWinScale(h, dpi);
     if (sw < HelmWinScale(360, dpi)) sw = HelmWinScale(640, dpi);
     if (sh < HelmWinScale(160, dpi)) sh = HelmWinScale(420, dpi);
+
+    RECT work;
+    HelmWinPrimaryMonitorWork(NULL, &work);
+    int work_w = work.right - work.left, work_h = work.bottom - work.top;
+    if (sw > work_w - 16 && work_w > 320) sw = work_w - 16;
+    if (sh > work_h - 16 && work_h > 200) sh = work_h - 16;
+    if (x + sw > work.right) x = work.right - sw;
+    if (y + sh > work.bottom) y = work.bottom - sh;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
 
     HelmWinStyleWindow(search_hwnd, cur_theme.dark, false, true);
     SetWindowPos(search_hwnd, HWND_TOPMOST, x, y, sw, sh, SWP_NOACTIVATE | SWP_FRAMECHANGED);
