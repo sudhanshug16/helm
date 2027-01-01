@@ -1,6 +1,7 @@
-import { badRequest, notFound, type HelmCore } from "@helm/core";
-import { checkWhen, newId, nextDue, runOnOf, ThreadId, whenInWords, type RunId, type Trigger, type TriggerId, type TriggerInput, type TriggerView } from "@helm/protocol";
-import type { Logger } from "../util/log";
+import { badRequest, MAX_JOINED_MESSAGES, notFound } from "@helm/core";
+import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type RunId, type Trigger, type TriggerId, type TriggerInput, type TriggerView } from "@helm/protocol";
+import { errorMessage } from "../util/log";
+import { TriggerClock, type ClockDeps } from "./clock";
 import type { Desk } from "./desk";
 
 export type { Desk };
@@ -10,27 +11,29 @@ const ownThread = (id: TriggerId): ThreadId => ThreadId.parse(`thr_${id.slice("t
 
 /** Schedules, reminders and events that start Helm: the one list, and the one clock. */
 export class Triggers {
-  constructor(private readonly deps: {
-    core: HelmCore;
-    desk: Desk;
-    logger: Logger;
-    /** A due time is done up to this late. */
-    lateMs: number;
-    /** Calls `fn` after `ms`; the result stops that. */
-    after?: (ms: number, fn: () => void) => () => void;
-  }) {}
+  private readonly clock: TriggerClock;
 
-  start(): void {}
+  constructor(private readonly deps: ClockDeps) {
+    this.clock = new TriggerClock(deps);
+  }
 
-  stop(): void {}
+  start(): void {
+    this.clock.start();
+  }
 
-  /** Write the turns that are due. */
-  async tick(): Promise<void> {}
+  stop(): void {
+    this.clock.stop();
+  }
+
+  /** Write the turns that are due. The clock does this by itself after `start`. */
+  tick(): Promise<void> {
+    return this.clock.tick();
+  }
 
   /** By next time, then by name. */
   list(): TriggerView[] {
     return this.deps.core.listTriggers().map((trigger) => this.view(trigger))
-      .sort((a, b) => (a.next ?? "~").localeCompare(b.next ?? "~") || a.name.localeCompare(b.name));
+      .sort((a, b) => (a.next ?? "9").localeCompare(b.next ?? "9") || a.name.localeCompare(b.name));
   }
 
   /**
@@ -42,7 +45,8 @@ export class Triggers {
     const known = input.id && this.require(input.id);
     const when = input.when ?? known?.when;
     if (!when) throw badRequest("Say when.");
-    const wrong = input.when && checkWhen(input.when, core.clock());
+    // A reminder that is over can not be switched on again either.
+    const wrong = (input.when || (input.enabled && !known?.enabled)) && checkWhen(when, core.clock());
     if (wrong) throw badRequest(wrong);
     if (!(input.say ?? known?.say)?.trim() && when.kind !== "event") throw badRequest("Say what Helm should do at that time.");
 
@@ -86,8 +90,17 @@ export class Triggers {
     const { core } = this.deps;
     const thread = core.getThread(trigger.threadId);
     const runOn = thread && runOnOf(thread);
-    const next = trigger.enabled ? nextDue(trigger.when, core.clock())?.toISOString() : undefined;
-    const [lastRun] = core.runs.list({ triggerId: trigger.id, limit: 1 }).items;
-    return { ...trigger, inWords: whenInWords(trigger.when), ...(next && { next }), ...(runOn && { runOn }), ...(lastRun && { lastRun }) };
+    // Without the turns that another one took up. And of a turn and the line for the due times before it, which are
+    // written in the same moment, the turn.
+    const [newest, other] = core.runs.list({ triggerId: trigger.id, limit: MAX_JOINED_MESSAGES + 2 }).items.filter((run) => run.summary !== RUN_TAKEN_UP_SUMMARY);
+    const lastRun = newest?.dueAt && other?.dueAt && other.dueAt > newest.dueAt ? other : newest;
+    let next: string | undefined;
+    let waits = this.clock.waitsFor(trigger);
+    try {
+      next = trigger.enabled ? nextDue(trigger.when, core.clock())?.toISOString() : undefined;
+    } catch (e) {
+      waits = `This computer can not read the time: ${errorMessage(e)}`;
+    }
+    return { ...trigger, inWords: whenInWords(trigger.when), ...(next && { next }), ...(runOn && { runOn }), ...(waits && { waits }), ...(lastRun && { lastRun }) };
   }
 }
