@@ -960,7 +960,7 @@ export class CodexAppServerRunner {
           : isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined
         : undefined;
       const foreign = !(e instanceof StartedWorkError) && resumed && isForeignHistoryError(message);
-      if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e);
+      if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e, { started: e instanceof StartedWorkError });
       this.opts.logger.info(next ? (login.via === "hub" ? "Hub provider failed; starting over on new login" : "own Codex login refused; starting over on Helm Hub") : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
       if (next) login = next;
       this.dropSession(input.thread.id);
@@ -968,7 +968,7 @@ export class CodexAppServerRunner {
     try {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
-      throw await this.opts.access.explain("codex-acp", login, e);
+      throw await this.opts.access.explain("codex-acp", login, e, { started: e instanceof StartedWorkError });
     }
   }
 

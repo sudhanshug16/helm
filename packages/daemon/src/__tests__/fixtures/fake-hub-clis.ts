@@ -12,7 +12,10 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const [cli, ...args] = process.argv.slice(2) as [string, ...string[]];
 const env = process.env;
 const login = existsSync(`${env.HOME}/${cli}-login`) ? readFileSync(`${env.HOME}/${cli}-login`, "utf8").trim() : "none";
-const log = (what: string, extra: object = {}) => appendFileSync(env.FAKE_CLI_LOG!, `${JSON.stringify({ cli, what, args, env, ...extra })}\n`);
+const probeDelay = Number(env.FAKE_CLI_PROBE_DELAY_MS ?? 0) || 0;
+const log = (what: string, extra: object = {}) => {
+  if (env.FAKE_CLI_LOG) appendFileSync(env.FAKE_CLI_LOG, `${JSON.stringify({ cli, what, args, env, ...extra })}\n`);
+};
 const print = (o: unknown) => process.stdout.write(`${JSON.stringify(o)}\n`);
 
 /** The reply's text, or the error in the words of the answer. */
@@ -33,6 +36,7 @@ async function claude(): Promise<void> {
     for (const file of [`${env.HOME}/.claude/settings.json`, opt("--settings")]) if (file && existsSync(file)) Object.assign(env, JSON.parse(readFileSync(file, "utf8")).env);
   }
   if (args.includes("auth")) {
+    if (probeDelay) await Bun.sleep(probeDelay);
     const loggedIn = login !== "none" || !!env.ANTHROPIC_AUTH_TOKEN;
     print({ loggedIn });
     process.exit(loggedIn ? 0 : 1);
@@ -94,10 +98,12 @@ function codex(): void {
     if ("error" in res) return done("failed", [], { message: res.error });
     done("completed", [{ type: "agentMessage", id: `item_${id}`, text: res.text }], null);
   };
-  rpc((method, params) => {
+  rpc(async (method, params) => {
     switch (method) {
       case "initialize": return { userAgent: "fake-codex", codexHome: "", platformFamily: "unix", platformOs: "linux" };
-      case "account/read": return { account: login === "none" ? null : { type: "chatgpt" }, requiresOpenaiAuth: !baseUrl };
+      case "account/read":
+        if (probeDelay) await Bun.sleep(probeDelay);
+        return { account: login === "none" ? null : { type: "chatgpt" }, requiresOpenaiAuth: !baseUrl };
       case "config/read": return { config: { mcp_servers: {} } };
       case "model/list": return { data: [{ id: "gpt-6.3-astra", model: "gpt-6.3-astra", displayName: "Astra", description: "", hidden: false, isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [] }], nextCursor: null };
       case "thread/start":
@@ -150,4 +156,28 @@ function gemini(): void {
   });
 }
 
-await { claude, codex, gemini }[cli]!();
+function acpTool(name: "agy" | "opencode"): void {
+  const refusal = name === "agy" ? "Antigravity (ACP) needs you to sign in first" : "ProviderAuthError: Not authenticated";
+  rpc(async (method, params) => {
+    switch (method) {
+      case "initialize": return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
+      case "session/new":
+        if (probeDelay) await Bun.sleep(probeDelay);
+        if (login === "none") throw new Error("Not logged in");
+        return { sessionId: `${name}_${process.pid}` };
+      case "session/prompt": {
+        log("turn", { stdin: params.prompt.map((b: { text?: string }) => b.text ?? "").join("\n") });
+        if (login === "started-expired") {
+          notify("session/update", { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Halfway through..." } } });
+          throw new Error(refusal);
+        }
+        const res = ownReply(refusal);
+        if ("error" in res) throw new Error(res.error);
+        notify("session/update", { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: res.text } } });
+        return { stopReason: "end_turn" };
+      }
+    }
+  });
+}
+
+await { claude, codex, gemini, agy: () => acpTool("agy"), opencode: () => acpTool("opencode") }[cli]!();

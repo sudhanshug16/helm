@@ -13,6 +13,7 @@ export function knownLocations(env: Env): string[] {
     join(home, ".bun", "bin"),
     join(home, ".npm-global", "bin"),
     join(home, ".opencode", "bin"),
+    join(home, ".antigravity", "bin"),
     join(home, ".cargo", "bin"),
     join(home, ".volta", "bin"),
     "/usr/local/bin",

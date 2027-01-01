@@ -268,6 +268,8 @@ export class HelmDaemon {
   readonly runtime: AgentRuntime;
   /** Turns that go on when a computer sleeps or stops. */
   readonly continuity: RunContinuity;
+  /** Which computers can run which harnesses and folders. */
+  private readonly computers: Computers;
   /** Which login each harness runs with, and which harnesses can run here. */
   readonly harnessAccess: HarnessAccess;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
@@ -754,12 +756,24 @@ export class HelmDaemon {
     });
     const computers = new Computers({
       core: this.core,
-      canRun: (config) => harnessRuns(config, { env, llm: this.llm, ...(this.harnessesChecked && { harnesses: this.harnessAccess.list() }) }),
+      canRun: (config) => harnessRuns(config, {
+        env,
+        llm: this.llm,
+        refused: (preset) => this.harnessAccess.isRefused(preset),
+        ...(this.harnessesChecked && { harnesses: this.harnessAccess.list() }),
+      }),
+      canPublish: (config) => harnessRuns(config, {
+        env,
+        llm: this.llm,
+        refused: (preset) => this.harnessAccess.isRefused(preset),
+        ...(this.opts.probeHarnesses && { harnesses: this.harnessAccess.list() }),
+      }),
       cloudFolder: () => {
         const cloud = this.hubSync.getStatus();
         return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
       },
     });
+    this.computers = computers;
     this.runtime = new AgentRuntime({
       continuity: () => this.continuity,
       roleHere: (role) => computers.roleHere(role),
@@ -823,6 +837,17 @@ export class HelmDaemon {
       network: () => Object.values(networkInterfaces()).flatMap((list) => list ?? []).filter((a) => !a.internal && !a.address.startsWith("fe80:")).map((a) => a.address).sort().join(),
       dropRequests: () => this.hubSync.dropRequests(),
       forms: this.secretRequests,
+      ensureHarnessesReady: async () => {
+        if (!this.opts.probeHarnesses || this.harnessesChecked) return this.harnessesChecked;
+        await this.checkHarnesses();
+        return this.harnessesChecked;
+      },
+      onHarnessUnavailable: async (harness) => {
+        this.harnessAccess.markRefused(harness);
+        if (this.opts.probeHarnesses) await this.checkHarnesses();
+        this.computers.publish();
+      },
+      hubAccess: () => ({ connected: this.hubClient.isConnected, mode: this.hubClient.agentMode() }),
       timing: runTiming(env, opts.runTiming),
     });
     this.cli.held = (runId) => this.continuity.holds(runId);
@@ -1553,10 +1578,16 @@ export class HelmDaemon {
       do {
         this.harnessCheckAgain = false;
         const tools = this.keepToolsOnHub();
+        const wasChecked = this.harnessesChecked;
         const before = JSON.stringify(this.harnessAccess.list());
         try {
-          if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
+          const next = JSON.stringify(await this.harnessAccess.refresh());
           this.harnessesChecked = true;
+          if (next !== before) this.mesh.registerSelf();
+          if (!wasChecked || next !== before) {
+            this.computers.publish();
+            this.continuity.news();
+          }
         } catch (e) {
           this.logger.warn("harness check failed", { error: errorMessage(e) });
         }

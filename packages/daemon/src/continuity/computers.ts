@@ -29,6 +29,8 @@ export class Computers {
     core: HelmCore;
     /** Whether this pod can run a turn with `config` now. */
     canRun: (config: ModelConfig) => boolean;
+    /** What this pod advertises to other pods (defaults to `canRun`; witholds unverified harnesses until checked). */
+    canPublish?: (config: ModelConfig) => boolean;
     /** This pod's Cloud folder, while it is synced. */
     cloudFolder: () => string | undefined;
   }) {}
@@ -82,11 +84,11 @@ export class Computers {
   }
 
   private own(): Computer {
-    const { core, canRun, cloudFolder } = this.deps;
+    const { core, canRun, canPublish = canRun, cloudFolder } = this.deps;
     const configs = core.listRoles().map((role) => configOn(core.podId, role));
     const cloud = cloudFolder();
     return {
-      harnesses: [...new Set([...COMMON_HARNESSES, ...configs].filter(canRun).map(harnessKey))].sort(),
+      harnesses: [...new Set([...COMMON_HARNESSES, ...configs].filter(canPublish).map(harnessKey))].sort(),
       ...(cloud && { cloudFolder: cloud }),
       folders: [...new Set(configs.flatMap((c) => (c.acpCwd && existsSync(c.acpCwd) ? [c.acpCwd] : [])))].sort(),
     };
@@ -105,11 +107,19 @@ const COMMON_HARNESSES = [
 const PROGRAMS: Partial<Record<AcpPreset, string>> = { "claude-acp": "claude", "codex-acp": "codex" };
 
 /** Whether this pod can run a turn with `config`. `harnesses`: what it found out about them, once it did. */
-export function harnessRuns(config: ModelConfig, on: { env: Env; llm: Pick<LlmRouter, "canServe">; harnesses?: readonly PodHarness[] }): boolean {
+export function harnessRuns(config: ModelConfig, on: {
+  env: Env;
+  llm: Pick<LlmRouter, "canServe">;
+  harnesses?: readonly PodHarness[];
+  refused?: (preset: Exclude<AcpPreset, "custom">) => boolean;
+}): boolean {
   if (config.provider !== "acp") return on.llm.canServe(config);
   const preset = config.acpPreset ?? "custom";
   // Installed is not enough: somebody has to be signed in.
-  if (on.harnesses && !config.acpCommand && preset !== "custom") return on.harnesses.some((h) => h.preset === preset);
+  if (!config.acpCommand && preset !== "custom") {
+    if (on.harnesses) return on.harnesses.some((h) => h.preset === preset);
+    if (on.refused?.(preset)) return false;
+  }
   const programs = config.acpCommand ? [config.acpCommand] : preset === "custom" ? [] : [PROGRAMS[preset], ACP_PRESETS[preset].command];
   return programs.some((program) => program && findExecutable(program, on.env));
 }

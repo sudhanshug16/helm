@@ -16,13 +16,22 @@ import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
 import { InternalBackendUnavailableError, stripHelmSecretsEnv } from "./bare-session";
-import { ACP_ERRORS, AcpRpcError } from "./client";
+import { ACP_ERRORS, AcpProcess, AcpRpcError, acp } from "./client";
 import { codexSignedIn } from "./codex-app-server";
 import { NATIVE_HARNESSES } from "./discover";
 import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 
 export type Harness = Exclude<AcpPreset, "custom">;
 export type HubAgentType = "claude" | "codex" | "antigravity";
+
+/** Plain-English name of each local harness for chat notices and error messages. */
+export const HARNESS_LABEL: Record<Harness, string> = {
+  "claude-acp": "Claude Code",
+  "codex-acp": "Codex",
+  "gemini-acp": "Gemini CLI",
+  "antigravity-acp": "Antigravity",
+  opencode: "OpenCode",
+};
 
 /** A Hub provider this computer may use now, or why not in words for the chat. `unreachable`: the Hub said so earlier, but does not answer now. `absent`: it has none for this person. `at`: the one that is not ready. */
 export type HubAgentProvider = { ready: true; url: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true; at?: { url: string; apiKey: string } };
@@ -52,6 +61,9 @@ export const sameLaunch = (a: HarnessLaunch, b: HarnessLaunch): boolean => a.log
 /** Hub provider type behind each harness. Antigravity's CLI needs a settings file for this and OpenCode has no provider here, so they only use their own login. */
 const HUB_TYPE: Partial<Record<Harness, HubAgentType>> = { "claude-acp": "claude", "codex-acp": "codex", "gemini-acp": "antigravity" };
 
+/** Whether Helm Hub's AI accounts can back this harness directly. */
+export const hubSupportsHarness = (harness: Harness): boolean => !!HUB_TYPE[harness];
+
 /** Holds the Hub key in Codex's own environment. */
 export const CODEX_HUB_TOKEN_ENV = "HELM_CODEX_HUB_TOKEN";
 /**
@@ -67,10 +79,18 @@ const REFUSED_MS = 10 * 60_000;
 /** Before a turn, the Hub's answer may be this old. */
 const TURN_MAX_AGE_MS = 10_000;
 
-const LOGIN_ERROR = /not logged in|please run \/login|run `?codex login|invalid (x-)?api[- ]key|api key not valid|invalid_grant|invalid authentication|authentication_error|failed to authenticate|oauth token|token (has )?expired|could not be refreshed|refresh token|unauthori[sz]ed|\b401\b|sign in first/i;
+const LOGIN_ERROR = /not logged in|please run \/login|run `?claude login|run `?codex login|invalid (x-)?api[- ]key|api key not valid|no api key|missing api key|api key (is )?(missing|required|not set)|providerautherror|not authenticated|login required|authentication required|invalid_grant|invalid authentication|authentication_error|failed to authenticate|oauth token|token (has )?expired|could not be refreshed|refresh token|unauthori[sz]ed|\b401\b|sign in first/i;
 /** The vendor refused this computer's login (not a limit, an outage or a bad request). */
 export const isLoginError = (error: unknown): boolean =>
   (error instanceof AcpRpcError && (error.code === ACP_ERRORS.authRequired || error.code === 401)) || LOGIN_ERROR.test(errorMessage(error));
+
+/** A turn could not start because this computer has no working login for `harness` (and nothing was done yet). */
+export class HarnessLoginError extends InternalBackendUnavailableError {
+  constructor(readonly harness: Harness, message: string, readonly hubReason = false) {
+    super(message);
+    this.name = "HarnessLoginError";
+  }
+}
 
 /** A turn failed after it had already answered or used a tool: it must not be run a second time. */
 export class StartedWorkError extends Error {}
@@ -116,7 +136,18 @@ export class HarnessAccess {
     if (!provider) return own;
     if (provider.ready) return this.viaHub(type, provider);
     if (await this.signedIn(h)) return own;
-    throw new InternalBackendUnavailableError(provider.message);
+    throw new HarnessLoginError(h, provider.message, true);
+  }
+
+  /** True while a recently refused own login for `harness` is on cooldown. */
+  isRefused(harness: Harness): boolean {
+    return (this.refusedUntil.get(harness) ?? 0) > this.now();
+  }
+
+  /** Record that `harness` has no working login on this computer right now. */
+  markRefused(harness: Harness): void {
+    this.refusedUntil.set(harness, this.now() + REFUSED_MS);
+    this.opts.onRefused?.();
   }
 
   /**
@@ -168,14 +199,21 @@ export class HarnessAccess {
     return next;
   }
 
-  /** The error to show for a failed turn: the Hub's reason when the Hub stopped it, else the harness's own. */
-  async explain(harness: AcpPreset | undefined, launch: HarnessLaunch, error: unknown): Promise<Error> {
+  /** The error to show for a failed turn: a typed `HarnessLoginError` when login failed before work began, the Hub's reason when the Hub stopped it, else the harness's own. */
+  async explain(harness: AcpPreset | undefined, launch: HarnessLaunch, error: unknown, opts: { started?: boolean } = {}): Promise<Error> {
     const own = error instanceof Error ? error : new Error(String(error));
-    const type = harness && harness !== "custom" ? HUB_TYPE[harness] : undefined;
-    if (launch.via !== "hub" || !type) return own;
-    const provider = await this.opts.hub?.agentProvider(type, 0);
-    const reason = provider?.ready ? provider.unreachable : provider?.message;
-    return reason ? new Error(reason) : own;
+    const h = harness && harness !== "custom" ? harness : undefined;
+    const type = h ? HUB_TYPE[h] : undefined;
+    if (launch.via === "hub" && type) {
+      const provider = await this.opts.hub?.agentProvider(type, 0);
+      const reason = provider?.ready ? provider.unreachable : provider?.message;
+      if (reason) return opts.started ? new Error(reason) : new HarnessLoginError(h!, reason, true);
+      return own;
+    }
+    if (!opts.started && h && isLoginError(error)) {
+      return new HarnessLoginError(h, own.message, false);
+    }
+    return own;
   }
 
   /** Harnesses this pod can run now, from the last `refresh`. */
@@ -249,9 +287,12 @@ export class HarnessAccess {
       case "gemini-acp":
         return !!(env.GEMINI_API_KEY || env.GOOGLE_API_KEY) || existsSync(join(home, ".gemini", "oauth_creds.json"));
       case "opencode":
-        return existsSync(join(env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "auth.json"));
-      case "antigravity-acp":
-        return undefined;
+        return opencodeSignedIn(env, home);
+      case "antigravity-acp": {
+        const agy = findExecutable("agy", env);
+        if (!agy) return undefined;
+        return acpSignedIn({ command: agy.path, args: ["acp", ...args], env, clientVersion: this.opts.clientVersion });
+      }
     }
   }
 
@@ -366,4 +407,51 @@ function claudeSignedIn(path: string, env: Env, args: string[]): Promise<boolean
     });
     child.stdin?.end();
   });
+}
+
+const OPENCODE_KEY_ENVS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY"] as const;
+
+/** OpenCode has either a non-empty `auth.json` or a real provider API key in the environment. */
+function opencodeSignedIn(env: Env, home: string): boolean {
+  const file = join(env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "auth.json");
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed as Record<string, unknown>).length > 0) return true;
+    } catch {
+      // ignore malformed auth file
+    }
+  }
+  return OPENCODE_KEY_ENVS.some((name) => {
+    const value = env[name]?.trim();
+    return !!value && !isHubKey(value);
+  });
+}
+
+/** Probe an ACP harness (`agy acp`) with `initialize` + `session/new` to learn whether it is signed in; `undefined` when it cannot say. */
+async function acpSignedIn(opts: { command: string; args: string[]; env: Env; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const cwd = tmpdir();
+  const proc = new AcpProcess({
+    command: opts.command,
+    args: opts.args,
+    cwd,
+    env: opts.env,
+    handlers: {
+      request: async (method) => {
+        throw new AcpRpcError(ACP_ERRORS.methodNotFound, `Helm's sign-in probe handles no requests (${method})`);
+      },
+      notification: () => {},
+    },
+  });
+  try {
+    await acp.initialize(proc, opts.clientVersion, timeoutMs);
+    const res = await acp.newSession(proc, cwd, [], timeoutMs);
+    return !!res?.sessionId;
+  } catch (e) {
+    if (isLoginError(e)) return false;
+    return undefined;
+  } finally {
+    proc.kill();
+  }
 }
