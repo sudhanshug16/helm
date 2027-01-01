@@ -677,6 +677,8 @@ describe("a turn goes on on another computer", () => {
     await Bun.sleep(5);
     const second = await laptop.rpc("threads.send", { threadId, content: "Write to Ada" });
     await until(() => letters.length === 1);
+    // Ensure laptop's running turn has reached the Hub before cloud wakes and checks for newer active runs.
+    await laptop.daemon.hubSync.syncOps();
     openLid(cloud);
     await until(() => inSync(laptop, cloud) && runOn(laptop, first.runId));
     await Bun.sleep(1_000);
