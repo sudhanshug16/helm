@@ -69,6 +69,8 @@ interface Held {
   said: boolean;
   /** Starts the run, for one that was not running in this process. */
   go?: () => void;
+  /** `stops` when it was told to stand still. Only what the Hub says to a question from after that lets it go on. */
+  since: number;
   decided: Promise<void>;
   decide: () => void;
 }
@@ -156,6 +158,7 @@ export class RunContinuity {
   private lastNews = 0;
   private lastHousekeeping = 0;
   private sleptAt = 0;
+  private stops = 0;
   /** The Helm app said that the computer goes to sleep, and not yet that it woke up. */
   private asleep?: { ticks: number; over: Promise<void>; end: () => void };
   /** Files in the Cloud folder that only this pod has. */
@@ -268,6 +271,7 @@ export class RunContinuity {
     for (const held of this.held.values()) held.decide();
     this.held.clear();
     this.asleep?.end();
+    this.link.end();
   }
 
   /** Exchange ops with the Hub. False when that failed. */
@@ -652,17 +656,21 @@ export class RunContinuity {
     // Whoever says goodbye has stopped, also one that needs no answers now: the Hub may name somebody else any moment.
     if (this.link.free && !(this.asleep && this.link.connected)) return this.settle();
     this.sleptAt = this.now;
-    for (const run of runs) this.hold(run);
+    const since = ++this.stops;
+    for (const run of runs) this.hold(run).since = since;
     this.freeze();
     this.settle();
   }
 
-  private hold(run: AgentRun, { go, quiet = false }: { go?: () => void; quiet?: boolean } = {}): void {
-    if (this.held.has(run.id)) return;
+  private hold(run: AgentRun, { go, quiet = false }: { go?: () => void; quiet?: boolean } = {}): Held {
+    const known = this.held.get(run.id);
+    if (known) return known;
     let decide!: () => void;
     const decided = new Promise<void>((done) => { decide = done; });
-    this.held.set(run.id, { run, said: !quiet, ...(go && { go }), decided, decide });
+    const held: Held = { run, said: !quiet, ...(go && { go }), since: ++this.stops, decided, decide };
+    this.held.set(run.id, held);
     if (!quiet) this.sayHeld();
+    return held;
   }
 
   /** Ask the Hub until it has answered and its ops are here; then every held run goes on, or is let go. */
@@ -673,13 +681,14 @@ export class RunContinuity {
     const waits = () => this.held.size > 0 && !this.stopped && !this.asleep;
     void (async () => {
       while (waits()) {
+        // Meanwhile the computer may sleep and wake, or a turn be let go and held again: then the answer is too old.
+        const asked = this.stops;
         // In this order: an op may say what the Hub knew only before it was started again.
-        const named = new Map([...this.held.values()].map(({ run }) => [run.id, run.epoch]));
         const heard = await this.link.beat({ now: true, bare: true }) && await this.syncOps();
         if (!waits()) return;
         // The Hub was turned off meanwhile, or nobody else is there.
         if (this.link.free) return this.release([...this.held.values()], { anyway: true });
-        if (heard && this.link.permits) this.release([...this.held.values()].filter((h) => this.sharing(h).every(({ run }) => named.get(run.id) === run.epoch)));
+        if (heard && this.link.permits) this.release([...this.held.values()].filter((h) => this.sharing(h).every(({ since }) => since <= asked)));
         const silent = [...this.held.values()].filter((h) => !h.said);
         for (const h of silent) h.said = true;
         if (silent.length) this.sayHeld();
@@ -1121,6 +1130,7 @@ export class RunContinuity {
         // One that its agent sent back to its computer waits for that, and what came after it does not.
         if (run.podId === core.podId ? !this.claimant(run) : run.stays || waiting.has(run.threadId)) continue;
         if (!(await this.takeRun(run))) waiting.add(run.threadId);
+        if (this.stopped) return;
       }
     } catch (e) {
       this.deps.logger.warn("taking over turns failed", { area: "continuity", error: errorMessage(e) });
@@ -1172,7 +1182,9 @@ export class RunContinuity {
 
   /** Ask the Hub for a run that `from` has, and `use` it when it says yes. A claim that was not used is given back with the next beat. */
   private async claim(run: AgentRun, { epoch, podId }: RunClaimRequest["from"], use: (epoch: number) => void, still: () => boolean = () => true): Promise<boolean> {
-    const may = () => !this.asleep && this.hasStill(run) && still();
+    const asked = this.now;
+    // Whoever slept since may have said goodbye, and then the run was free again.
+    const may = () => !this.asleep && !this.sleptSince(asked) && this.hasStill(run) && still();
     // The log knows runs that ended or moved, also when the Hub was started again and has forgotten them.
     if (!may() || !(await this.syncOps()) || !may()) return false;
     this.claims.add(run.id);

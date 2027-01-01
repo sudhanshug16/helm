@@ -351,6 +351,84 @@ describe("who goes on, and who does not", () => {
     expect(w.trail.some((line) => line.includes("A starts"))).toBe(false);
   });
 
+  /** The answer to `what` that `pod` asks for now takes `ms`; what it asks for later comes soon. Call it right after the question. */
+  function slowAnswer(w: World, pod: Computer, what: string, ms: number): void {
+    w.delay = (from, _to, asked) => {
+      if (from !== pod.id || asked !== what) return 0;
+      w.delay = () => 0;
+      return ms;
+    };
+  }
+
+  test("what the Hub said before the lid was closed again lets nothing go on afterwards", async () => {
+    const { w, A, B } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    firstInLine(B);
+    void A.helmd!.continuity.sleeping();
+    await w.play(500);
+    w.cut(B.id, "hub");
+    w.cut(w.pods[2]!.id, "hub");
+    A.helmd!.continuity.woke();
+    slowAnswer(w, A, "beat", 4 * SECOND);
+    await w.play(SECOND);
+    w.cuts.clear();
+    expect(held(A)).toBe(1);
+    // Closed again before the answer came, and somebody goes on. The answer waits for the lid to open.
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(15 * SECOND);
+    expect(at(B, runId)).toMatch(/^[BC]\d running$/);
+    A.wake();
+    A.helmd!.continuity.woke();
+    await w.play(MINUTE);
+    expect(works(w, runId)).toMatch(/^[BC]$/);
+  });
+
+  test("after a sleep the Hub is asked again, also when its answer came right before", async () => {
+    const { w, A } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    // The newest ops are still on their way when it falls asleep.
+    w.delay = (from, _to, what) => (from === A.id && what === "ops" ? 1_500 : 0);
+    A.helmd!.continuity.woke();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(5 * SECOND);
+    w.cut(A.id, "hub");
+    await w.play(8 * SECOND);
+    A.wake();
+    await w.play(3 * SECOND);
+    expect([held(A), works(w, runId)]).toEqual([1, ""]);
+  });
+
+  test("a claim that the Hub granted before the lid was closed is not used afterwards", async () => {
+    const { w, A, B, C } = stage({ work: ENDLESS });
+    const runId = await begin(w, A);
+    firstInLine(B);
+    (C.helmd!.continuity as unknown as { rank: () => number }).rank = () => 1_000;
+    let ways = 0;
+    w.delay = (from, _to, what) => (from === B.id && what === "claim" && ways++ === 1 ? 3 * SECOND : 0);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    await w.play(20 * SECOND, () => ways === 2);
+    void B.helmd!.continuity.sleeping();
+    await w.play(500);
+    B.sleep();
+    firstInLine(C);
+    await w.play(20 * SECOND, () => at(C, runId).startsWith("C"));
+    // The answer waited for the lid to open.
+    let taken = false;
+    const unsub = B.core.subscribe(() => { taken ||= at(B, runId).startsWith("B"); });
+    B.wake();
+    B.helmd!.continuity.woke();
+    await w.play(MINUTE);
+    unsub();
+    expect([taken, works(w, runId), at(B, runId)]).toEqual([false, "C", at(C, runId)]);
+  });
+
   test("computers that slept and wake together take nothing from the one that worked all the time", async () => {
     for (const place of places) for (let ms = 46; ms < 56; ms++) {
       const { w, A, B, C } = stage(place);
@@ -878,10 +956,10 @@ function desk(post: (answer: unknown) => unknown = (answer) => answer) {
     bodies.push(JSON.parse(text));
     return post(keepers.beat(user, JSON.parse(text) as RunBeatRequest));
   } };
-  const clock = { now: () => time.now, after: () => () => undefined };
-  const link = (podId: string, body = () => SAY_NOTHING, on = () => true) => new HubLink({
+  const clock = { now: () => time.now, after: (_ms: number, fn: () => void) => { const timer = setTimeout(fn); return () => clearTimeout(timer); } };
+  const link = (podId: string, body = () => SAY_NOTHING, on = () => true, moving = () => false) => new HubLink({
     podId: podId as never, body, hub: () => (on() ? hub : undefined), silentMs: 45_000, beatMs: 2_000, logger: silentLogger, clock, wall: clock.now,
-    memory: { boundHub: () => undefined, bindHub: () => undefined }, leaves: () => undefined, moving: () => false, heard: () => undefined,
+    memory: { boundHub: () => undefined, bindHub: () => undefined }, leaves: () => undefined, moving, heard: () => undefined,
   });
   const ask = (podId: string, have = {}) => {
     const answer = keepers.beat(user, { podId: podId as never, sentAt: time.now, yields: true, checkpoints: [], working: [], ended: [], claims: [], have });
@@ -947,6 +1025,43 @@ test("a goodbye is the last word, also when a beat was under way", async () => {
   expect(ask(PODS[1]).pods[0]).toMatchObject({ podId: PODS[0], leaving: true });
   // It allows no work: from then on the Hub may give everything away, also to a computer that it never heard of.
   expect([hubLink.free, hubLink.permits]).toEqual([false, false]);
+});
+
+test("the answer to a question from before a goodbye is none", async () => {
+  const answers: (() => void)[] = [];
+  const { time, link, ask } = desk(async (answer) => {
+    await new Promise<void>((done) => answers.push(done));
+    return answer;
+  });
+  ask(PODS[1]);
+  let leaving = false;
+  const working = [{ runId: "run_01MB6QTA25T4ZCYSVC430ZVR9S" as never, epoch: 1 }];
+  const hubLink = link(PODS[0], () => ({ ...SAY_NOTHING, working, ...(leaving && { leaving: "sleep" }) }));
+  const before = hubLink.beat({ now: true, bare: true });
+  time.now += 100;
+  leaving = true;
+  // Nobody hears what the Hub says to this one: the computer sleeps.
+  void hubLink.beat({ now: true, bare: true });
+  time.now += 5_000;
+  leaving = false;
+  answers[0]!();
+  expect([await before, hubLink.permits]).toEqual([false, false]);
+});
+
+test("a computer that leaves a Hub says no more once helmd has stopped", async () => {
+  const { time, bodies, link, ask } = desk();
+  let on = true;
+  // Somebody claims a turn of it, so it keeps asking what becomes of that.
+  const hubLink = link(PODS[0], undefined, () => on, () => true);
+  ask(PODS[1]);
+  for (let i = 0; i < 2; i++) { time.now += 2_000; await hubLink.beat({ bare: true }); }
+  on = false;
+  hubLink.look();
+  await Bun.sleep(10);
+  const before = bodies.length;
+  hubLink.end();
+  await Bun.sleep(10);
+  expect([before > 4, bodies.length]).toEqual([true, before]);
 });
 
 test("the first word to a Hub that a computer leaves says so", async () => {

@@ -32,13 +32,14 @@ export class HubLink {
   private parting?: Promise<void>;
   /** When the newest beat that was answered was sent. Since a goodbye: never. */
   private okAt = Number.NEGATIVE_INFINITY;
-  /** The newest beat that was answered, and the newest one that said `yields`, by their `sentAt`. */
+  /** The newest beat that was answered, or a later goodbye, and the newest one that said `yields`, by their `sentAt`. */
   private answeredAt = 0;
   private yieldedAt = 0;
   private answer?: RunBeatResponse & { at: number };
   /** What the Hub has of this pod's runs, by `holdKey`. Unknown: it may have been restarted. */
   private got?: Record<string, number>;
   private busy = false;
+  private ended = false;
   private failures = 0;
   private retryAt = 0;
   private lastStamp = 0;
@@ -92,6 +93,7 @@ export class HubLink {
 
   /** Notice that the owner set up a Hub, another one, or none. */
   look(): void {
+    if (this.ended) return;
     const next = this.deps.hub();
     if (this.parting || next?.id === this.hub?.id) return;
     const { hub } = this;
@@ -99,8 +101,13 @@ export class HubLink {
     // Begun later, so that its first beat knows that this pod is parting.
     this.parting = Promise.resolve().then(() => this.part(hub)).finally(() => {
       this.parting = undefined;
-      this.enter(this.deps.hub());
+      if (!this.ended) this.enter(this.deps.hub());
     });
+  }
+
+  /** helmd stops: its database is closed next. */
+  end(): void {
+    this.ended = true;
   }
 
   private enter(hub: RunHub | undefined): void {
@@ -115,17 +122,18 @@ export class HubLink {
    * still give away what runs now.
    */
   private async part(hub: RunHub): Promise<void> {
+    if (this.ended) return;
     this.deps.leaves();
-    for (const until = this.now + this.scaled(PART_MS); this.now < until; await pause(this.deps.clock, this.deps.beatMs)) {
+    for (const until = this.now + this.scaled(PART_MS); this.now < until && !this.ended; await pause(this.deps.clock, this.deps.beatMs)) {
       try {
         const answer = await this.send(hub);
-        await hub.sync();
+        if (!this.ended) await hub.sync();
         if (answer && !this.deps.moving()) break;
       } catch (e) {
         this.deps.logger.info("the Hub that this computer leaves does not answer", { area: "continuity", error: errorMessage(e) });
       }
     }
-    this.deps.memory.bindHub(undefined);
+    if (!this.ended) this.deps.memory.bindHub(undefined);
   }
 
   private bind(bound: boolean): void {
@@ -136,7 +144,7 @@ export class HubLink {
   /* ---------------------------------- beats ---------------------------------- */
 
   /**
-   * Beat to the Hub if it is time (`now`: in any case). True when it answered. `bare`: no checkpoints in either
+   * Beat to the Hub if it is time (`now`: in any case). True when it answered this beat, not an earlier or a later one. `bare`: no checkpoints in either
    * direction, so that it is quick.
    */
   async beat(opts: { now?: boolean; bare?: boolean; timeoutMs?: number } = {}): Promise<boolean> {
@@ -146,11 +154,11 @@ export class HubLink {
     this.busy = true;
     try {
       // First a small beat after a failure: the large one may be what does not get through.
-      if (opts.bare || !this.got) await this.send(hub, undefined, opts.timeoutMs);
-      if (!opts.bare) for (const checkpoints of this.parts(this.deps.body().checkpoints)) await this.send(hub, checkpoints, opts.timeoutMs);
+      let answer = opts.bare || !this.got ? await this.send(hub, undefined, opts.timeoutMs) : undefined;
+      if (!opts.bare && !this.ended) for (const checkpoints of this.parts(this.deps.body().checkpoints)) answer = await this.send(hub, checkpoints, opts.timeoutMs);
       this.failures = 0;
       this.retryAt = 0;
-      return true;
+      return !!answer;
     } catch (e) {
       if (hub !== this.hub) return false;
       if (++this.failures === 1) this.deps.logger.info("the Hub does not answer", { area: "continuity", error: errorMessage(e) });
@@ -181,7 +189,7 @@ export class HubLink {
     return parts;
   }
 
-  /** Without `checkpoints` it asks for none either. Gives the answer, unless a newer one is here already. */
+  /** Without `checkpoints` it asks for none either. Gives the answer, unless a newer one is here already or this pod said goodbye since. */
   private async send(hub: RunHub, checkpoints?: RunCheckpoint[], timeoutMs?: number): Promise<RunBeatResponse | undefined> {
     for (let again = true; ; again = false) {
       const { have, working, ended, ...rest } = this.deps.body();
@@ -192,11 +200,12 @@ export class HubLink {
       const yields = !this.parting && ((!!rest.leaving && working.length > 0) || (this.bound && this.answer?.others !== false));
       if (yields && !this.bound) this.bind(true);
       if (yields) this.yieldedAt = sentAt;
-      if (rest.leaving) this.okAt = Number.NEGATIVE_INFINITY;
+      if (rest.leaving) Object.assign(this, { okAt: Number.NEGATIVE_INFINITY, answeredAt: sentAt });
       const raw = await hub.post("beat", {
         ...rest, podId: this.deps.podId, sentAt, yields, working: working.slice(0, 500), ended: ended.slice(-500), checkpoints: checkpoints ?? [],
         ...(checkpoints && { have }),
       } satisfies RunBeatRequest, timeoutMs ?? Math.max(1_000, this.scaled(BEAT_RETRY_MS)) * (checkpoints ? 3 : 1));
+      if (this.ended) return undefined;
       if (hub !== this.hub) throw new Error("another Hub is set up now");
       const { success, data } = RunBeatLate.safeParse(raw);
       if (success) {
