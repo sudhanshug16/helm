@@ -48,6 +48,7 @@ export * from "./apps-catalog";
 export * from "./apps-validate";
 export * from "./apps-ops";
 export * from "./apps-runtime";
+export * from "./merge";
 export * from "./studio";
 export * from "./observability";
 export * from "./sentry-envelope";
