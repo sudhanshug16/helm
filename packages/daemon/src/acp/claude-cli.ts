@@ -524,21 +524,26 @@ export class ClaudeCliRunner {
    * Once a thread's turn has answered and only background commands go on, the run queued behind it takes the process over,
    * with those commands. They can go on for ever, and ending them is for the owner.
    */
-  passOn(threadId: string): void {
-    const turn = [...this.turnsByRun.values()].find((t) => t.thread.id === threadId);
-    const live = turn?.live;
-    if (!live || turn.cancelled || !turn.background || !this.hasNext(threadId)) return;
-    if (!this.sameAgent(turn)) {
-      // The run is for another agent or model, so it waits for the commands, and the chat says so.
-      for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
-      return;
+  passOn(threadId?: string): void {
+    for (const turn of this.turnsByRun.values()) {
+      if (threadId && turn.thread.id !== threadId) continue;
+      const live = turn.live;
+      if (!live || turn.cancelled || !turn.background || !this.hasNext(turn.thread.id)) continue;
+      if (!this.sameAgent(turn)) {
+        // The run is for another agent or model, so it waits for the commands, and the chat says so.
+        for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
+        continue;
+      }
+      if (!turn.idle || !turn.endInput || turn.sent.size) {
+        for (const call of turn.toolCalls.values()) if (call.background) this.publishToolCall(turn, call.id);
+        continue;
+      }
+      turn.live = turn.endInput = undefined;
+      this.passedOn.set(turn.thread.id, live);
+      const { settle, result, version } = live;
+      live.settle = () => {};
+      settle({ ...(result ? { result } : {}), exit: "", stderr: "", resumeMissing: false, ...(version ? { version } : {}), passedOn: true });
     }
-    if (!turn.idle || !turn.endInput || turn.sent.size) return;
-    turn.live = turn.endInput = undefined;
-    this.passedOn.set(threadId, live);
-    const { settle, result, version } = live;
-    live.settle = () => {};
-    settle({ ...(result ? { result } : {}), exit: "", stderr: "", resumeMissing: false, ...(version ? { version } : {}), passedOn: true });
   }
 
   private hasNext(threadId: string): boolean {
