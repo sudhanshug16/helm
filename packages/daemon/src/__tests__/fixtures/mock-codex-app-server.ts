@@ -104,6 +104,16 @@ async function runTurn(threadId: string, turnId: string, text: string): Promise<
     usage(1);
     return finish("completed");
   }
+  if (text.includes("INTERLEAVE")) {
+    const first = say("Checking files.", ["Checking ", "files."]);
+    const cmd = item("commandExecution", { command: "git status", cwd: "/repo", status: "inProgress", commandActions: [], aggregatedOutput: null, exitCode: null, durationMs: null, processId: null, source: "agent", pluginId: null, scriptPath: null });
+    started(cmd);
+    await sleep(5);
+    completed({ ...cmd, status: "completed", aggregatedOutput: "clean\n", exitCode: 0, durationMs: 3 });
+    const second = say("All clear.", ["All ", "clear."]);
+    usage(4);
+    return finish("completed", [first, second]);
+  }
   if (text.includes("FAIL")) {
     notify("error", { ...base, willRetry: false, error: { message: "stream disconnected", codexErrorInfo: null, additionalDetails: null } });
     return finish("failed", [], { message: "stream disconnected", codexErrorInfo: null, additionalDetails: null });
