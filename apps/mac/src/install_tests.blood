@@ -67,6 +67,11 @@ priv fn update(how: str) -> (str, str, str, u64) needs { std.sys.Fs, std.sys.Pro
     let t = std.test.TempDir.with_prefix("helm-mac-update-") catch { std.sys.IoError { .. } => return ("no folder", "", "", 0) }
     let dir = t.path().clone()
     defer std.test.TempDir.close_quiet(move t)
+    update_in(dir, how)
+}
+
+priv fn update_in(dir: str, how: str) -> (str, str, str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _: Option<()> = try std.sys.Fs.remove_tree(dir)
     let c = helm.Config { bundle: "dev.helm.mac.test", own: "$dir/own" }
     for d in ["$dir/own", "$dir/Helm.app"] { let _: Option<()> = try std.sys.Fs.make_dir_all(d) }
     write("$dir/Helm.app/version", "old")
@@ -171,14 +176,16 @@ test "a version that is there already stays" {
 
 test "a dead owner's lock is taken over, a living one's is not" {
     if std.os.target() is .Windows {
-        // lock.blood stores owner metadata in symlinks, and Blood's SystemFs.symlink is ENOSYS on Windows; verify on MemFs.
+        // lock.blood stores owner metadata in symlinks, and Blood's SystemFs.symlink is ENOSYS on Windows; verify on MemFs
+        // using a MemFs-local dir (TempDir reads host TEMP, which does not exist in MemFs) while keeping live Process.kill.
         provide { std.sys.Host } {
             provide { std.sys.MemFs } {
-                assert update("dead").1 == "new"
-                assert update("dead").3 == 0
-                assert update("rebooted").1 == "new"
+                let dead = update_in("/mem-update-dead", "dead")
+                assert dead.1 == "new"
+                assert dead.3 == 0
+                assert update_in("/mem-update-rebooted", "rebooted").1 == "new"
                 for how in ["held", "copying"] {
-                    let (why, there, steps, left) = update(how)
+                    let (why, there, steps, left) = update_in("/mem-update-$how", how)
                     assert why == "Something else is updating this Helm."
                     assert there == "old"
                     assert steps.ends_with("detach")

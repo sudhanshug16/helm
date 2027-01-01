@@ -115,7 +115,7 @@ jobs:
 
       - uses: actions/cache@v6
         with:
-          path: ${{ env.LOCALAPPDATA }}\blood\cache\v1\pkgs
+          path: ~\AppData\Local\blood\cache\v1\pkgs
           key: blood-packages-win-${{ hashFiles('apps/mac/package.lock') }}
 
       - name: Fetch Blood packages
@@ -129,11 +129,17 @@ jobs:
           }
           exit 1
 
-      - name: Blood check and test
+      - name: Blood check
         working-directory: apps/mac
         run: |
           blood check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Blood test
+        id: blood_test
+        continue-on-error: true
+        working-directory: apps/mac
+        run: |
           blood test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -175,7 +181,14 @@ jobs:
           Get-Item (Join-Path $binDir "helmd.exe") | Select-Object Name, Length
 
       - name: Verify helm.exe with real helmd.exe (tray window, menu, events, Quit)
+        id: verify_win
         run: |
           pwsh -NoProfile -File apps/mac/scripts/verify-windows.ps1 `
             -HelmExe (Join-Path $PWD "apps/mac/build/helm.exe") `
             -ResourcesDir (Join-Path $PWD "apps/mac/build/resources")
+
+      - name: Report Blood test failure if any
+        if: steps.blood_test.outcome == 'failure'
+        run: |
+          Write-Error "blood test failed (later build/verify steps still ran for diagnostics)."
+          exit 1
