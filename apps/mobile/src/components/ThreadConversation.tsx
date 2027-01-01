@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import { cutShortText, runningCommands, waitingMessages, type MessageId, type PodId, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { AttachSheet, RunOnSheet } from "./ComposerSheets";
+import { ActivityIndicator, FlatList, Platform, Switch, Text, View } from "react-native";
+import { cutShortText, runningCommands, waitingMessages, type MessageId, type RunComputer, type RunOn, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { AttachSheet } from "./ComposerSheets";
 import {
-  ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
+  ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, RunMissedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
 } from "./ThreadPrimitives";
-import { Banner, Button, EmptyState, useUi } from "./ui";
+import { Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, StatusDot, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
-import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunWaitsFor, useThreadLive, useThreadPin } from "../lib/helm";
+import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunWaitsFor, useThreadLive, useThreadRunOn } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
@@ -20,6 +20,60 @@ function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
   if (entry.state === "failed") return "Retry";
   if (entry.state === "sending" || !online || !entry.triedPodUrl) return undefined;
   return outbox.mayBeElsewhere(entry) ? "Send anyway" : "Send now";
+}
+
+/** Picks the computer this chat, task or schedule runs on, with "Only this computer" on or off. */
+export function RunOnPickerSheet({ visible, value, onPick, onClose, noun = "chat" }: {
+  visible: boolean; value?: RunOn; onPick: (runOn: RunOn | null) => void; onClose: () => void; noun?: "chat" | "task" | "schedule";
+}) {
+  const c = useThemeColors();
+  const s = useUi();
+  const { pod, connection, pods } = useHelm();
+  const names = usePodNames();
+  const live = connection.state === "online";
+  const [computers, setComputers] = useState<RunComputer[]>(() => pod.cached("mesh.pods.list", {})?.computers ?? []);
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    if (!visible || !live) return;
+    let active = true;
+    void pod.rpc("mesh.pods.list", {}).then((result) => { if (active) { setComputers(result.computers); setError(undefined); } })
+      .catch((failure) => { if (active) setError(errorText(failure)); });
+    return () => { active = false; };
+  }, [connection.revision, live, pod, visible]);
+  const pick = (next: RunOn | null, close = true) => { onPick(next); if (close) onClose(); };
+  const mark = (chosen: boolean) => <Text style={{ color: c.accent, fontSize: 16, fontWeight: "800" }}>{chosen ? "✓" : ""}</Text>;
+  const strict = value?.only ?? true;
+  return (
+    <ModalSheet visible={visible} onClose={onClose} title="Run on">
+      <ListRow title="Auto" subtitle="Helm picks the computer, and another one goes on when it sleeps" right={mark(!value)} onPress={() => pick(null)} />
+      {computers.filter(({ podId, off }) => !off || podId === value?.podId).map(({ podId, online, off }) => (
+        <ListRow
+          key={podId} title={resolveMobilePodLabel(podId, names, pods)!} left={<StatusDot tone={online ? "green" : "neutral"} />}
+          subtitle={
+            off ? "Runs no agents now. Choose another computer."
+            : online ? undefined
+            : strict ? `Offline. The ${noun} waits for this computer.`
+            : "Offline. Another computer starts if this one is offline."
+          }
+          right={mark(value?.podId === podId)} onPress={() => pick({ podId, only: strict })}
+        />
+      ))}
+      {value ? (
+        <View style={[s.spread, s.divider, { paddingTop: 10 }]}>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={s.label}>Only this computer</Text>
+            <Text style={s.muted}>{value.only ? "Waits for it when it is offline." : "Starts here when online; another computer takes over if offline."}</Text>
+          </View>
+          <Switch
+            accessibilityLabel="Only this computer" value={value.only}
+            onValueChange={(only) => pick({ podId: value.podId, only }, false)}
+            thumbColor={value.only ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
+          />
+        </View>
+      ) : null}
+      <Feedback text={error} error />
+    </ModalSheet>
+  );
 }
 
 /**
@@ -54,12 +108,15 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<LocalFile[]>([]);
   /** Where the chat runs from the next message on (`null`: wherever Helm picks), if the owner just chose. */
-  const [choice, setChoice] = useState<PodId | null>();
+  const [choice, setChoice] = useState<RunOn | null>();
   const [sheet, setSheet] = useState<"attach" | "runOn">();
-  const pin = useThreadPin(threadId);
-  const chosen = choice !== undefined ? choice
-    : entries.findLast((entry) => entry.threadId === threadId && entry.state !== "failed" && entry.pinnedPodId !== undefined)?.pinnedPodId;
-  const runOn = (chosen === undefined ? pin : chosen) ?? undefined;
+  const threadRunOn = useThreadRunOn(threadId);
+  const pendingEntry = entries.findLast((entry) => entry.threadId === threadId && entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined));
+  const pendingRunOn: RunOn | null | undefined = pendingEntry
+    ? (pendingEntry.runOn !== undefined ? pendingEntry.runOn : pendingEntry.pinnedPodId ? { podId: pendingEntry.pinnedPodId, only: true } : null)
+    : undefined;
+  const chosen = choice !== undefined ? choice : pendingRunOn;
+  const runOn: RunOn | undefined = (chosen === undefined ? threadRunOn : chosen) ?? undefined;
   const [cancelling, setCancelling] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
@@ -136,7 +193,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     const content = text.trim();
     if ((!content && !attached.length) || readOnly) return;
     try {
-      outbox.send({ threadId, content, files: attached, pinnedPodId: choice });
+      outbox.send({ threadId, content, files: attached, ...(choice !== undefined && { runOn: choice }) });
       latest.current = { draft: "", files: [] };
       setDraft("");
       setFiles([]);
@@ -190,6 +247,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   }, [activeRun, commands, entries, lastRun, liveStream, messages, queuedRuns, threadId]);
 
   const failedRun = !activeRun && lastRun?.status === "failed" && lastRun.id !== dismissedRunId ? lastRun : undefined;
+  const missedRun = !activeRun && lastRun?.status === "skipped" && Boolean(lastRun.error?.trim()) && lastRun.id !== dismissedRunId ? lastRun : undefined;
 
   const bottomOfHistory = threadLive.pendingSecrets.length > 0 ? (
     <View style={{ gap: 10, paddingTop: 6 }}>
@@ -244,12 +302,15 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         initialNumToRender={16}
         windowSize={11}
       />
-      <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
+      <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || missedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
           <ActiveRunBar run={activeRun} doing={threadLive.doing} waitsFor={waitsFor(activeRun)} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
+        )}
+        {missedRun && (
+          <RunMissedBanner run={missedRun} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(missedRun.id)} />
         )}
         {error && <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} />}
         {!live && <Banner tone="gold" title="Pod offline" body={connection.state === "unpaired" ? "Pair a pod to chat." : "Messages wait on this phone and are sent when a pod answers."} />}
@@ -265,10 +326,10 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         files={files}
         onRemoveFile={(file) => setFiles((current) => current.filter((other) => other !== file))}
         onAttach={canUseFiles ? () => setSheet("attach") : undefined}
-        runOn={machineLabelFor(runOn) ?? "Auto"}
+        runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
         onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setSheet("runOn") : undefined}
       />
-      <RunOnSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
+      <RunOnPickerSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
       <AttachSheet visible={sheet === "attach"} onFiles={(picked) => setFiles((current) => [...current, ...picked])} onError={setError} onClose={() => setSheet(undefined)} />
     </View>
   );

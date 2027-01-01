@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import type { PropsWithChildren } from "react";
 import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
-import type { AgentRun, PodId, ThreadId, ThreadStatus } from "@helm/protocol";
+import { runOnOf, type AgentRun, type PodId, type RunOn, type ThreadId, type ThreadStatus } from "@helm/protocol";
 import { AndroidBridge } from "./android-bridge";
 import { ChatStore } from "./chat-store";
 import { ChatSync } from "./chat-sync";
@@ -237,8 +237,8 @@ export function useThreadLive(threadId: string | undefined): ThreadLive {
   return useStoreThreadLive(streamStore, threadId);
 }
 
-/** The only computer that runs this chat, if the owner chose one. */
-export function useThreadPin(threadId: ThreadId): PodId | undefined {
+/** Where this chat runs (only on one computer, or on that one first), if the owner chose one. */
+export function useThreadRunOn(threadId: ThreadId): RunOn | undefined {
   // The lists are not loaded when a chat is opened from a notification, say.
   const [opened, setOpened] = useState(() => chats.thread(threadId));
   useEffect(() => {
@@ -248,10 +248,20 @@ export function useThreadPin(threadId: ThreadId): PodId | undefined {
   const read = () => {
     const { active, archived } = streamStore.getSnapshot().threads;
     const listed = [active, archived].flatMap((list) => list?.items.find((thread) => thread.id === threadId) ?? [])[0];
-    return listed && (listed.pinnedPodId ?? null);
+    if (!listed) return undefined;
+    const runOn = runOnOf(listed);
+    return runOn ? `${runOn.podId}:${runOn.only ? "1" : "0"}` : "";
   };
   const listed = useSyncExternalStore(streamStore.subscribe, read, read);
-  return (listed === undefined ? opened?.pinnedPodId : listed) ?? undefined;
+  if (listed === undefined) return opened ? runOnOf(opened) : undefined;
+  if (!listed) return undefined;
+  const [podId, only] = listed.split(":");
+  return { podId: podId as PodId, only: only === "1" };
+}
+
+/** The only computer that runs this chat, if the owner chose one. */
+export function useThreadPin(threadId: ThreadId): PodId | undefined {
+  return useThreadRunOn(threadId)?.podId;
 }
 
 /** Messages this phone still has to send, oldest first. */

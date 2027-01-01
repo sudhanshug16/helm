@@ -5,7 +5,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams } from "expo-router";
 import type {
-  AutomationRunRecord, AutomationTrigger, AutomationUiActionDef, AutomationUiBlock, AutomationUiConfirm, AutomationUiField,
+  AutomationRunRecord, AutomationUiActionDef, AutomationUiBlock, AutomationUiConfirm, AutomationUiField,
   AutomationUiRenderResult, AutomationUiTone, DaemonSystemOutput,
 } from "@helm/protocol";
 import { MarkdownText } from "../../src/components/MarkdownText";
@@ -24,12 +24,6 @@ interface Pending { label: string; action: string; payload?: Payload; tone?: Aut
 /* ------------------------------------------------------------------------ */
 /* Helpers                                                                  */
 /* ------------------------------------------------------------------------ */
-
-function triggerLabel(trigger: AutomationTrigger) {
-  if (trigger.kind === "cron") return `cron ${trigger.expression}${trigger.timezone ? ` (${trigger.timezone})` : ""}`;
-  if (trigger.kind === "webhook") return `webhook ${trigger.topicPattern}`;
-  return "manual";
-}
 
 function runTone(status?: string | null): Tone {
   if (status === "ok") return "green";
@@ -596,8 +590,6 @@ export default function AutomationScreen() {
                 <Button tone="ghost" label={showSource ? "Hide code" : "View code"} onPress={() => setShowSource((value) => !value)} />
               </View>
               <View style={[s.stack, s.divider]}>
-                <Text style={s.label}>Triggers</Text>
-                <View style={s.actions}>{manifest.triggers.map((trigger, index) => <Chip key={index} label={triggerLabel(trigger)} tone="accent" selected />)}</View>
                 {manifest.requiredMcps.length ? (
                   <>
                     <Text style={s.label}>Required MCPs</Text>

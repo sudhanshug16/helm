@@ -101,7 +101,7 @@ test("talk-to-agent dispatches the transcript to Helm through run.dispatch", asy
   await controller.startRecording("agent");
   const result = await controller.stopAndProcess();
   expect(result).toEqual({ ok: true, mode: "agent", text: "Book a flight", threadId });
-  expect(calls.at(-1)).toMatchObject({ method: "run.dispatch", params: { content: "Book a flight", messageId: expect.stringMatching(/^msg_/) } });
+  expect(calls.at(-1)).toMatchObject({ method: "run.dispatch", params: { content: "Book a flight", messageId: expect.stringMatching(/^msg_/), from: "phone", timezone: expect.any(String) } });
   expect(controller.getSnapshot()).toMatchObject({ phase: "idle", lastThreadId: threadId });
 });
 

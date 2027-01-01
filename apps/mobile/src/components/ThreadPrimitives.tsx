@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import {
-  formatToolCall, lastOutputLine, nonZeroExit, runningCommands,
+  formatToolCall, isTerminalRunStatus, lastOutputLine, NOBODY, nonZeroExit, runningCommands,
   type AgentRun, type Attachment, type MessageId, type SecretRequest, type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
@@ -167,7 +167,11 @@ export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCal
 /* ------------------------------------------------------------------------ */
 
 /** `doing`: what its calls do right now, in words. `waitsFor`: the computer that it waits for. */
-export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor }: { doing?: string; waitsFor?: string } = {}): string {
+export function runStatusLabel(
+  run: Pick<AgentRun, "status"> & Partial<Pick<AgentRun, "podId" | "error" | "summary">>,
+  { doing, waitsFor }: { doing?: string; waitsFor?: string } = {},
+): string {
+  if (run.podId === NOBODY && !isTerminalRunStatus(run.status)) return "Waits for a computer that can do this";
   if (waitsFor) return `Waiting for ${waitsFor}`;
   switch (run.status) {
     case "queued": return "Queued";
@@ -176,7 +180,7 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor 
     case "completed": return "Completed";
     case "failed": return "Failed";
     case "cancelled": return "Stopped";
-    case "skipped": return "Skipped";
+    case "skipped": return run.error?.trim() ? "Missed" : "Called off";
   }
 }
 
@@ -188,18 +192,34 @@ export function ActiveRunBar({ run, doing, waitsFor, machineLabel, onCancel, can
   const [mountedAt] = useState(() => Date.now());
   const now = useNow(true);
   const started = run.startedAt ? Date.parse(run.startedAt) : mountedAt;
-  const waiting = run.status === "waiting_input" || !!waitsFor;
+  const waitingForAny = run.podId === NOBODY && !isTerminalRunStatus(run.status);
+  const waiting = run.status === "waiting_input" || !!waitsFor || waitingForAny;
   const tone = waiting ? c.gold : run.status === "queued" ? c.muted : c.accent;
   return (
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>
       <StatusDot color={tone} pulse />
       <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
-        {runStatusLabel(run, { doing: doing?.text, waitsFor })}{run.status === "running" && !waitsFor && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
+        {runStatusLabel(run, { doing: doing?.text, waitsFor })}{run.status === "running" && !waitsFor && !waitingForAny && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
       </Text>
-      {machineLabel && !waitsFor ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
+      {machineLabel && !waitsFor && !waitingForAny ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
       <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
       {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
     </View>
+  );
+}
+
+/** Shown after a missed (`skipped` with error) run so the owner sees why it did not run. */
+export function RunMissedBanner({ run, onRetry, retrying = false, onDismiss }: {
+  run: AgentRun; onRetry: () => void; retrying?: boolean; onDismiss?: () => void;
+}) {
+  return (
+    <Banner
+      tone="gold"
+      title="Missed"
+      body={run.error}
+      onDismiss={onDismiss}
+      action={<View style={{ flexDirection: "row" }}><Button label="Run now" size="sm" tone="primary" loading={retrying} onPress={onRetry} /></View>}
+    />
   );
 }
 

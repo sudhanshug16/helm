@@ -1,19 +1,23 @@
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
 import { useFocusEffect, useRouter, type Href } from "expo-router";
-import type { AutomationSummary, AutomationTrigger, StudioAppSummary, WebApp } from "@helm/protocol";
+import { isTerminalRunStatus, NOBODY, type AutomationSummary, type StudioAppSummary, type TriggerView, type WebApp } from "@helm/protocol";
 import {
-  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SegmentedControl, StatusDot, useUi, type Tone,
+  Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
-import { errorText, useHelm, usePolled } from "../../src/lib/helm";
+import { errorText, useHelm, usePodNames, usePolled } from "../../src/lib/helm";
+import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
 
-type Tab = "studio" | "automations" | "sites";
+type Tab = "studio" | "automations" | "schedules" | "sites";
 type KindFilter = "all" | "ui" | "headless";
 
 const TABS = [
-  { value: "studio", label: "Studio" }, { value: "automations", label: "Automations" }, { value: "sites", label: "Sites" },
+  { value: "studio", label: "Studio" },
+  { value: "automations", label: "Automations" },
+  { value: "schedules", label: "Schedules" },
+  { value: "sites", label: "Sites" },
 ] as const;
 const KIND_FILTERS: { value: KindFilter; label: string }[] = [
   { value: "all", label: "All" }, { value: "ui", label: "UI Apps" }, { value: "headless", label: "Headless" },
@@ -29,10 +33,44 @@ function timeAgo(iso?: string | null) {
   return `${Math.floor(ms / 86_400_000)}d ago`;
 }
 
-function triggerLabel(trigger: AutomationTrigger) {
-  if (trigger.kind === "cron") return `cron ${trigger.expression}`;
-  if (trigger.kind === "webhook") return `webhook ${trigger.topicPattern}`;
-  return "manual";
+function formatNextTime(iso?: string, timeZone?: string): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const make = (tz?: string) => new Intl.DateTimeFormat("en-GB", {
+    weekday: "short", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", hourCycle: "h23",
+    ...(tz ? { timeZone: tz } : {}),
+  });
+  let parts: Intl.DateTimeFormatPart[];
+  try { parts = make(timeZone).formatToParts(date); } catch { parts = make().formatToParts(date); }
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${get("weekday")} ${get("day")} ${get("month")}, ${Number(get("hour"))}:${get("minute").padStart(2, "0")}`;
+}
+
+function isPastSchedule(item: TriggerView): boolean {
+  if (item.when.kind !== "once" || item.next) return false;
+  const at = Date.parse(item.when.at);
+  return !item.enabled || (Number.isFinite(at) && at <= Date.now());
+}
+
+function scheduleLastSummary(item: TriggerView): { label: string; tone: Tone; detail?: string } | undefined {
+  const run = item.lastRun;
+  if (!run) return undefined;
+  if (!isTerminalRunStatus(run.status) && run.podId === NOBODY) {
+    return { label: "Waits for a computer that can do this", tone: "gold" };
+  }
+  switch (run.status) {
+    case "completed": return { label: `Done · ${timeAgo(run.finishedAt ?? run.startedAt)}`, tone: "green" };
+    case "failed": return { label: "Failed", tone: "red", detail: run.error?.trim() };
+    case "skipped":
+      return run.error?.trim()
+        ? { label: "Missed", tone: "gold", detail: run.error.trim() }
+        : { label: "Called off", tone: "neutral", detail: run.summary?.trim() };
+    case "cancelled": return { label: "Stopped", tone: "neutral" };
+    case "running": return { label: "Running", tone: "accent" };
+    case "waiting_input": return { label: "Needs input", tone: "gold" };
+    case "queued": return { label: "Queued", tone: "neutral" };
+  }
 }
 
 function runTone(status?: string | null): Tone {
@@ -47,14 +85,17 @@ export default function AppsScreen() {
   const router = useRouter();
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod } = useHelm();
+  const { connection, pod, pods, refresh: streamRefresh } = useHelm("trigger");
+  const podNamesById = usePodNames();
   const online = connection.state === "online";
   const [tab, setTab] = useState<Tab>("studio");
   const [kind, setKind] = useState<KindFilter>("all");
   const [apps, setApps] = useState<StudioAppSummary[]>();
   const [automations, setAutomations] = useState<AutomationSummary[]>();
+  const [schedules, setSchedules] = useState<TriggerView[]>();
   const [webApps, setWebApps] = useState<WebApp[]>();
   const [refreshing, setRefreshing] = useState(false);
+  const [showPast, setShowPast] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
@@ -66,6 +107,7 @@ export default function AppsScreen() {
     try {
       if (which === "studio") setApps((await pod.callSystem("studio.list", {})).items);
       else if (which === "automations") setAutomations((await pod.callSystem("automations.list", {})).items);
+      else if (which === "schedules") setSchedules((await pod.callSystem("triggers.list", {})).items);
       else setWebApps((await pod.callSystem("browser.apps.list", {})).apps);
       setError(undefined);
     } catch (cause) {
@@ -76,11 +118,12 @@ export default function AppsScreen() {
   useEffect(() => {
     setApps(undefined);
     setAutomations(undefined);
+    setSchedules(undefined);
     setWebApps(undefined);
   }, [connection.revision]);
 
-  // Reloads on focus, tab switch, reconnect and pod change.
-  useFocusEffect(useCallback(() => { if (online) void load(tab); }, [connection.revision, load, online, tab]));
+  // Reloads on focus, tab switch, reconnect, trigger events and pod change.
+  useFocusEffect(useCallback(() => { if (online) void load(tab); }, [connection.revision, load, online, streamRefresh, tab]));
 
   async function refresh() {
     setRefreshing(true);
@@ -121,16 +164,91 @@ export default function AppsScreen() {
     }
   }
 
+  async function toggleSchedule(item: TriggerView, enabled: boolean) {
+    setBusy(`sched-toggle-${item.id}`);
+    setSchedules((list) => list?.map((entry) => entry.id === item.id ? { ...entry, enabled } : entry));
+    try {
+      const { item: saved } = await pod.callSystem("triggers.save", { id: item.id, enabled });
+      setSchedules((list) => list?.map((entry) => entry.id === saved.id ? saved : entry));
+    } catch (cause) {
+      setSchedules((list) => list?.map((entry) => entry.id === item.id ? item : entry));
+      setFeedback({ text: errorText(cause), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function runScheduleNow(item: TriggerView) {
+    setBusy(`sched-run-${item.id}`);
+    setFeedback(undefined);
+    try {
+      await pod.callSystem("triggers.runNow", { id: item.id });
+      setFeedback({ text: `Started ${item.name}` });
+    } catch (cause) {
+      setFeedback({ text: errorText(cause), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
   function openUrl(url: string) {
     setFeedback(undefined);
     openOnPhone(url).catch((cause: unknown) => setFeedback({ text: errorText(cause), error: true }));
   }
 
   const visible = (automations ?? []).filter((item) => kind === "all" || item.manifest.kind === kind);
+  const currentSchedules = (schedules ?? []).filter((item) => !isPastSchedule(item));
+  const pastSchedules = (schedules ?? []).filter(isPastSchedule);
+
+  const scheduleCard = (item: TriggerView, past = false) => {
+    const tz = item.when.kind === "event" ? undefined : item.when.timezone;
+    const computer = item.runOn ? resolveMobilePodLabel(item.runOn.podId, podNamesById, pods) : undefined;
+    const last = scheduleLastSummary(item);
+    return (
+      <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={item.name}
+        onPress={() => router.push(`/schedule/${item.id}` as Href)}>
+        {({ pressed }) => (
+          <View style={[s.panel, { gap: 8, padding: 14, backgroundColor: pressed ? c.panelAlt : c.panel }]}>
+            <View style={s.spread}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{item.name}</Text>
+                {item.say.trim() ? <Text numberOfLines={2} style={s.muted}>{item.say}</Text> : null}
+              </View>
+              {!past ? (
+                <Switch
+                  accessibilityLabel={`${item.name} enabled`} value={item.enabled}
+                  disabled={busy === `sched-toggle-${item.id}` || !online}
+                  onValueChange={(enabled) => void toggleSchedule(item, enabled)}
+                  thumbColor={item.enabled ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
+                />
+              ) : <Chip label="Past" />}
+            </View>
+            <View style={s.actions}>
+              <Chip label={item.next ? formatNextTime(item.next, tz) : !item.enabled && !past ? "Paused" : item.inWords} tone={item.next ? "accent" : "neutral"} selected={Boolean(item.next)} />
+              {computer ? <Chip label={`${computer}${item.runOn?.only ? "" : " first"}`} /> : null}
+            </View>
+            {item.waits ? <Text style={[s.muted, { color: c.gold }]}>{item.waits}</Text> : null}
+            <View style={s.spread}>
+              <View style={[s.row, { flex: 1, flexShrink: 1 }]}>
+                {last ? (
+                  <>
+                    <StatusDot tone={last.tone} />
+                    <Text style={s.muted} numberOfLines={1}>{last.label}{last.detail ? ` · ${last.detail}` : ""}</Text>
+                  </>
+                ) : <Text style={s.muted} numberOfLines={1}>{item.inWords}</Text>}
+              </View>
+              <Button size="sm" label="Run now" tone="primary" disabled={!online || Boolean(busy)}
+                loading={busy === `sched-run-${item.id}`} onPress={() => void runScheduleNow(item)} />
+            </View>
+          </View>
+        )}
+      </Pressable>
+    );
+  };
 
   return (
     <Screen
-      title="Apps" subtitle="Studio Apps, Automations & Sites"
+      title="Apps" subtitle="Studio, Automations, Schedules & Sites"
       refreshing={refreshing} onRefresh={connection.url ? () => void refresh() : undefined}
     >
       {!connection.url ? <ConnectPodCard /> : (
@@ -142,6 +260,35 @@ export default function AppsScreen() {
 
           {tab === "sites" ? (
             webApps === undefined && (!online || error) ? null : <SitesList apps={webApps} onOpen={openUrl} />
+          ) : tab === "schedules" ? (
+            <View style={{ gap: 10 }}>
+              <View style={s.actions}>
+                <Button size="sm" tone="primary" label="+ New schedule" disabled={!online} onPress={() => router.push("/schedule/new" as Href)} />
+              </View>
+              {schedules === undefined ? (online && !error ? <Text style={s.muted}>Loading schedules…</Text> : null)
+                : schedules.length === 0 ? (
+                  <EmptyState icon="⏱" title="No schedules yet"
+                    body="Set up repeating checks, one-time reminders, or event triggers." />
+                ) : (
+                  <View style={{ gap: 10 }}>
+                    {currentSchedules.map((item) => scheduleCard(item, false))}
+                    {pastSchedules.length > 0 ? (
+                      <View style={{ gap: 8 }}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Past (${pastSchedules.length})`}
+                          accessibilityState={{ expanded: showPast }}
+                          onPress={() => setShowPast((open) => !open)}
+                          style={{ paddingVertical: 6 }}
+                        >
+                          <SectionHeader title={`Past (${pastSchedules.length})`} detail={showPast ? "Hide" : "Show"} />
+                        </Pressable>
+                        {showPast ? pastSchedules.map((item) => scheduleCard(item, true)) : null}
+                      </View>
+                    ) : null}
+                  </View>
+                )}
+            </View>
           ) : tab === "studio" ? (
             apps === undefined ? (online && !error ? <Text style={s.muted}>Loading Studio Apps…</Text> : null)
               : apps.length === 0 ? (
@@ -181,7 +328,7 @@ export default function AppsScreen() {
               {automations === undefined ? (online && !error ? <Text style={s.muted}>Loading automations…</Text> : null)
                 : visible.length === 0 ? (
                   <EmptyState icon="⚙" title={automations.length ? "Nothing matches this filter" : "No automations yet"}
-                    body="Automations are small programs that call your MCP tools on a schedule, webhook or tap. Author them from Helm Desktop." />
+                    body="Automations are small tools that call your MCP servers when you start them or an agent uses them. Author them from Helm Desktop." />
                 ) : (
                   <View style={{ gap: 10 }}>
                     {visible.map((item) => {
@@ -206,7 +353,6 @@ export default function AppsScreen() {
                               <View style={s.actions}>
                                 <Chip label={manifest.kind === "ui" ? "UI App" : "Headless"} tone={manifest.kind === "ui" ? "violet" : "accent"} selected />
                                 <Chip label={manifest.scope} />
-                                {manifest.triggers.map((trigger, index) => <Chip key={index} label={triggerLabel(trigger)} />)}
                               </View>
                               <View style={s.spread}>
                                 <View style={[s.row, { flexShrink: 1 }]}>

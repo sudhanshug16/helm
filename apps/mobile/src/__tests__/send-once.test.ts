@@ -255,7 +255,7 @@ test("the task queue: a retry sends the same task, and a lost dispatch reply is 
   await until(() => pod.getQueued().length === 0);
   expect(tasks.size).toBe(1);
   const [id] = tasks.keys();
-  expect(dispatches).toEqual([{ taskId: id, requestId: id }, { taskId: id, requestId: id }]);
+  expect(dispatches).toEqual([{ taskId: id, requestId: id, from: "phone" }, { taskId: id, requestId: id, from: "phone" }]);
 });
 
 async function until(check: () => boolean) {

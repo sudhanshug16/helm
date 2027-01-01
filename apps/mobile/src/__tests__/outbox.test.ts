@@ -20,8 +20,9 @@ afterEach(() => { Date.now = realNow; });
 function setup(sql: Sql = openSql()) {
   let snapshot = { state: "online", url: LAPTOP };
   let listeners: (() => void)[] = [];
-  const sends: { url: string; id: MessageId; content: string; attachments: string[] }[] = [];
+  const sends: { url: string; id: MessageId; content: string; attachments: string[]; from?: string; timezone?: string }[] = [];
   const pins: unknown[] = [];
+  const setPods: { podId?: unknown; only?: boolean }[] = [];
   const stored = new Map<string, Map<string, ReturnType<typeof messageFixture>>>([[LAPTOP, new Map()], [CLOUD, new Map()]]);
   const events: HelmStreamEvent[] = [];
   const files = { kept: 0, discarded: 0, uploads: [] as string[], during: undefined as undefined | (() => Promise<void>) };
@@ -33,9 +34,10 @@ function setup(sql: Sql = openSql()) {
     getSnapshot: () => snapshot, getPods: () => world.saved.map((url) => ({ url })),
     subscribe: (listener: () => void) => { listeners.push(listener); return () => { listeners = listeners.filter((other) => other !== listener); }; },
     emit: (event: HelmStreamEvent) => { events.push(event); },
-    rpc: async (method: string, { messageId, podId }: { messageId: string; podId?: unknown }) => {
+    rpc: async (method: string, { messageId, podId, only }: { messageId: string; podId?: unknown; only?: boolean }) => {
       if (method === "threads.setPod") {
         pins.push(podId);
+        setPods.push({ podId, only });
         return { thread: { id: threadId } };
       }
       if (method !== "threads.message") throw new Error(method);
@@ -48,7 +50,7 @@ function setup(sql: Sql = openSql()) {
       await Bun.sleep(1);
       // Like the real client, a request ends with the connection it was made on.
       if (snapshot.state !== "online" || snapshot.url !== url) throw new Error("Pod connection changed");
-      sends.push({ url, id: input.messageId!, content: input.content, attachments: (input.attachments ?? []).map((a) => a.name!) });
+      sends.push({ url, id: input.messageId!, content: input.content, attachments: (input.attachments ?? []).map((a) => a.name!), from: input.from, timezone: input.timezone });
       if (world.answer instanceof Error) throw world.answer;
       const pod = stored.get(url)!;
       if (!pod.has(input.messageId!)) pod.set(input.messageId!, messageFixture({ id: input.messageId, threadId, content: input.content, authorType: "owner" }));
@@ -68,7 +70,7 @@ function setup(sql: Sql = openSql()) {
   });
   outbox.start();
   return {
-    outbox, store, sends, pins, stored, events, files, world,
+    outbox, store, sends, pins, setPods, stored, events, files, world,
     /** Moves the phone to another state; `later` is past the pause after a lost attempt. */
     async set(next: Partial<typeof snapshot>, later = true) {
       snapshot = { ...snapshot, ...next };
@@ -245,4 +247,21 @@ test("the pod changes between two files: each pod only counts as having what wen
   const [{ url, attachments }] = t.sends as [(typeof t.sends)[number]];
   expect(attachments).toEqual(["one", "two"]);
   expect(t.files.uploads).toEqual(expect.arrayContaining([`${url} one`, `${url} two`]));
+});
+
+test("phone sends always tag from: phone and timezone, and forward runOn.only to threads.setPod (S13)", async () => {
+  const t = setup();
+  const podId = newId("pod");
+  t.outbox.send({ threadId, content: "from phone", runOn: { podId, only: false } });
+  await settle();
+  expect(t.setPods).toEqual([{ podId, only: false }]);
+  expect(t.sends[0]).toMatchObject({ content: "from phone", from: "phone", timezone: expect.any(String) });
+
+  t.outbox.send({ threadId, content: "strict", runOn: { podId, only: true } });
+  await settle();
+  expect(t.setPods).toEqual([{ podId, only: false }, { podId, only: true }]);
+
+  t.outbox.send({ threadId, content: "auto", runOn: null });
+  await settle();
+  expect(t.setPods).toEqual([{ podId, only: false }, { podId, only: true }, { podId: null, only: undefined }]);
 });
