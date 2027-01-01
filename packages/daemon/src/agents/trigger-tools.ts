@@ -1,10 +1,11 @@
 import { badRequest, type HelmCore } from "@helm/core";
 import {
-  formatChatDebugUri, ThreadId, Timestamp, TriggerId, TriggerInput,
-  type PodId, type RunOn, type TriggerView, type When,
+  formatChatDebugUri, ThreadId, TriggerId, TriggerInput,
+  type PodId, type RunId, type RunOn, type ThreadMessage, type TriggerView, type When,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { Triggers } from "../triggers";
+import { HANDOFF_RESULT_AUTHOR_ID } from "./runtime";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 const LocalTime = z.iso.datetime({ local: true });
@@ -66,9 +67,12 @@ function whenOf(i: SaveInput, known: When | undefined, ownerTimezone: string): W
   if (i.repeat !== undefined) return { kind: "repeat", cron: i.repeat.trim(), timezone };
   if (i.once !== undefined) {
     const once = i.once.trim().replace(" ", "T");
-    if (LocalTime.safeParse(once).success) return { kind: "once", at: momentOf(once, timezone), timezone };
-    if (Timestamp.safeParse(once).success) return { kind: "once", at: new Date(once).toISOString(), timezone };
-    throw badRequest(`"${i.once}" is no time. Write it like 2027-01-02T17:00.`);
+    // `LocalTime` takes a Z too, so what follows the clock time is cut off first.
+    const [, local = once, offset] = /^(.*\d)(Z|[+-]\d\d:\d\d)$/.exec(once) ?? [];
+    if (!LocalTime.safeParse(local).success || (offset && Number.isNaN(Date.parse(once)))) {
+      throw badRequest(`"${i.once}" is no time. Write it like 2027-01-02T17:00, as clocks in ${timezone} show it.`);
+    }
+    return { kind: "once", at: offset ? new Date(once).toISOString() : momentOf(local, timezone), timezone };
   }
   if (i.timezone === undefined || known?.kind === "event") return undefined;
   if (known?.kind === "once") throw badRequest("Give the time again with the new time zone.");
@@ -95,6 +99,33 @@ export function triggerInOneLine(view: TriggerView, now: Date, podName: (podId: 
     enabled && next && when.kind === "repeat" && `next ${dayOf(next, when)}`,
     !over && name && (runOn && !runOn.only ? `on ${name} if it is there, else on another computer` : `${runOn ? "only " : ""}on ${name}`),
   ].filter(Boolean).join(", ") + (waits ? `. ${waits}` : "");
+}
+
+/**
+ * A schedule is behind this turn: it started it, or a turn that handed this work over, wrote here, or began what now
+ * reports back. What a person writes begins something new.
+ */
+function fromSchedule(core: HelmCore, runId: string): boolean {
+  const seen = new Set<string>();
+  const look: (string | undefined)[] = [runId];
+  while (look.length) {
+    const run = core.runs.get(look.pop() ?? "");
+    if (!run || seen.has(run.id)) continue;
+    if (run.triggerId) return true;
+    seen.add(run.id);
+    look.push(core.getThread(run.threadId)?.handoff?.originRunId);
+    const messages = (run.waiting ?? []).flatMap((id) => core.threads.getMessage(id) ?? []);
+    if (messages.some((m) => !m.runId && (m.authorType === "owner" || m.authorType === "team_member"))) continue;
+    for (const m of messages) look.push(m.runId ?? beforeSystemMessage(core, m));
+  }
+  return false;
+}
+
+/** The turn whose work a message of Helm itself goes on with: the last one that had begun then, of the worker that reports or else of this chat. */
+function beforeSystemMessage(core: HelmCore, { threadId, authorId, content, createdAt }: ThreadMessage): RunId | undefined {
+  const worker = authorId === HANDOFF_RESULT_AUTHOR_ID && /^Background chat ".*" \((thr_\w+)\) \w+\./.exec(content)?.[1];
+  const { items } = core.runs.list({ threadId: worker || threadId, limit: 200 });
+  return items.find((r) => r.startedAt && r.startedAt <= createdAt)?.id;
 }
 
 const link = (threadId: ThreadId): string => formatChatDebugUri({ kind: "thread", threadId });
@@ -170,7 +201,12 @@ export function registerTriggerTools(registry: ToolRegistry, { core, triggers }:
     run: async (i, ctx) => {
       const known = i.id && find(i.id);
       const when = whenOf(i, known?.when, core.ownerTimezone());
-      const view = triggers.save({ id: i.id, name: i.name, enabled: i.enabled, say: i.say, when, threadId: chatOf(when, known, ctx), runOn: runOnOf(i, known) });
+      const threadId = chatOf(when, known, ctx);
+      const runOn = runOnOf(i, known);
+      // A chat of its own starts without a computer, so it gets the one of the chat that a known one leaves.
+      const view = triggers.save({
+        id: i.id, name: i.name, enabled: i.enabled, say: i.say, when, threadId, runOn: runOn === undefined && threadId ? known?.runOn : runOn,
+      });
       return { id: view.id, name: view.name, saved: inOneLine(view), chat: link(view.threadId) };
     },
   });
@@ -194,7 +230,7 @@ export function registerTriggerTools(registry: ToolRegistry, { core, triggers }:
     input: z.object({ id: TriggerId }),
     run: async ({ id }, ctx) => {
       // Else schedules could start each other for ever.
-      if (ctx.runId && core.runs.get(ctx.runId)?.triggerId) throw badRequest("A schedule started this turn, and such a turn starts no other one. Do here what is needed.");
+      if (ctx.runId && fromSchedule(core, ctx.runId)) throw badRequest("A schedule is behind this turn, and such a turn starts no other one. Do here what is needed.");
       const { threadId, runId } = triggers.runNow(id);
       return { runId, chat: link(threadId), status: "started" };
     },

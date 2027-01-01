@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { DEFAULT_MAIN_AGENT_ID, newId, type PodId, type ThreadId, type Trigger, type TriggerId, type TriggerView } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, newId, type AgentRun, type PodId, type ThreadId, type Trigger, type TriggerId, type TriggerView } from "@helm/protocol";
 import type { ToolContext } from "../agents/tool-registry";
 import { momentOf, triggerInOneLine } from "../agents/trigger-tools";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 afterAll(() => cleanupDirs());
 
@@ -75,6 +75,11 @@ test("a reminder comes where it was asked for, a repeat and an event have a chat
     const elsewhere = await saved(t, { say: "From outside", once: `${day}T08:00:00+02:00` }); // another program asks: no chat
     expect(elsewhere).toMatchObject({ threadId: own(elsewhere.id), when: { at: `${day}T06:00:00.000Z` } });
 
+    // A time that says how far it is from UTC is that moment, whatever the zone.
+    for (const [once, at] of [["T17:00:00Z", "17:00"], ["T17:00Z", "17:00"], [" 17:00:00.000Z", "17:00"], ["T17:00:00+05:30", "11:30"], ["T17:00+05:30", "11:30"], ["T17:00-03:00", "20:00"]]) {
+      expect(await saved(t, { say: "x", once: `${day}${once}`, timezone: "Europe/Berlin" })).toMatchObject({ when: { kind: "once", at: `${day}T${at}:00.000Z`, timezone: "Europe/Berlin" } });
+    }
+
     const daily = await saved(t, { name: "Morning", say: "Sum up my pull requests", repeat: "0 9 * * 1-5" }, { threadId: chat.id });
     expect(daily).toMatchObject({ threadId: own(daily.id), when: { kind: "repeat", cron: "0 9 * * 1-5", timezone: "Asia/Kolkata" } });
     const merged = await saved(t, { say: "Say what changed", event: { topic: "github.pull_request.merged", about: ["acme/*"] } }, { threadId: chat.id });
@@ -110,6 +115,21 @@ test("a computer is named, and what cannot be understood is refused with the rea
     await call(t, "save", { id, only: true });
     expect(await runOn(id)).toEqual({ podId: core.podId, only: true });
 
+    // A reminder that leaves its chat keeps the chat's computer, unless another one is named.
+    const chat = core.createThread({ title: "Plans" });
+    for (const only of [true, false]) {
+      core.setThreadPod(chat.id, server, only);
+      const reminder = await saved(t, { say: "Look at the disk", once: `${soon()}T08:00` }, { threadId: chat.id });
+      await call(t, "save", { id: reminder.id, repeat: "0 9 * * *" });
+      expect(core.getTrigger(reminder.id)!.threadId).not.toBe(chat.id);
+      expect(await runOn(reminder.id)).toEqual({ podId: server, only });
+    }
+    for (const [computer, there] of [["this", { podId: core.podId, only: true }], [null, undefined]] as const) {
+      const reminder = await saved(t, { say: "Look at the disk", once: `${soon()}T08:00` }, { threadId: chat.id });
+      await call(t, "save", { id: reminder.id, event: { topic: "helm.run.failed" }, computer });
+      expect(await runOn(reminder.id)).toEqual(there);
+    }
+
     const count = core.listTriggers().length;
     const refused = (input: object) => call(t, "save", input).then(() => "saved", (e: Error) => e.message);
     expect(await refused({ say: "x", repeat: "0 3 * * *", computer: "attic" })).toMatch(/No computer is called "attic".*Studio/);
@@ -117,7 +137,7 @@ test("a computer is named, and what cannot be understood is refused with the rea
     expect(await refused({ say: "x", repeat: "0 3 * * *", computer: "Studio" })).toContain("More than one computer");
     expect(await refused({ say: "x", repeat: "0 3 * * *", once: `${soon()}T08:00` })).toContain("one of repeat, once and event");
     expect(await refused({ say: "x", once: "tomorrow at 5" })).toContain("2027-01-02T17:00");
-    expect(await refused({ say: "x", once: "2099-02-30T10:00" })).toContain("is no time");
+    for (const once of ["2099-02-30T10:00", "2099-02-30T10:00:00Z", "2099-02-20T10:00+99:00", "2099-02-20Z"]) expect(await refused({ say: "x", once })).toContain("is no time");
     expect(await refused({ say: "x", repeat: "0 3 * * *", timezone: "Mars/Base" })).toContain("no time zone");
     expect(await refused({ say: "x" })).toContain("Say when");
     expect(await refused({ repeat: "0 3 * * *" })).toContain("Say what");
@@ -158,6 +178,58 @@ test("the list names schedules, computers and the last turn, and a schedule can 
     await expect(call(t, "run_now", { id }, { runId, threadId: threadId as ThreadId })).rejects.toThrow(/starts no other one/);
     expect(await call(t, "delete", { id })).toEqual({ deleted: "Mail" });
     await expect(call(t, "delete", { id })).rejects.toThrow(/no schedule/);
+  } finally {
+    await t.stop();
+  }
+});
+
+test("a schedule does not start itself again through other chats, whatever comes back, and one the owner asks for does start", async () => {
+  const t = await startDaemon();
+  try {
+    const { core, runtime, tools } = t.daemon;
+    core.setRunPlacement(ANY);
+    const { id, threadId } = await saved(t, { name: "Loop", say: "Hand this to a worker, and when it is done run the schedule again", repeat: "0 9 * * *" });
+    const first = (run: AgentRun) => core.threads.getMessage(run.waiting![0]!)!.content;
+    let handed = false;
+    t.llm.setScript(() => {
+      if (handed) return { text: "Done." };
+      handed = true;
+      return { toolCalls: [{ name: "helm_handoff", input: { title: "Work", brief: "Do the work" } }] };
+    });
+    /** Runs the schedule as the turn of `runId` would. */
+    const again = (run: AgentRun) => tools.invoke("helm_schedule_run_now", { id }, { requester: OWNER, roleId: run.agentId, runId: run.id, threadId: run.threadId });
+    const refused = async (run: AgentRun) => expect(await again(run)).toMatchObject({ status: "error", error: expect.stringContaining("starts no other one") });
+    const runsOf = (thread: string) => core.runs.list({ threadId: thread }).items.toReversed();
+    const ended = (thread: string, count: number) => until(() => runsOf(thread).filter((r) => r.status === "completed").length === count);
+
+    const { runId } = await call(t, "run_now", { id });
+    await ended(threadId, 2); // its own turn, and the one that reads the report
+    const worker = core.listThreads().items.find((x) => x.handoff)!;
+    const [own, report] = runsOf(threadId);
+    expect(own!.id).toBe(runId);
+    expect(first(report!)).toContain(`(${worker.id}) finished.`);
+    await refused(own!);
+    await refused(runsOf(worker.id)[0]!);
+    await refused(report!);
+
+    // Another chat that it opened, one it writes to, and a result that only Helm passes on.
+    const send = (thread: string, by: object, content: string) => core.sendToThread(thread, { content, delivery: "followup", ...by } as never).runId!;
+    const person = { authorType: "owner", authorId: "owner" };
+    const ctx = { requester: OWNER, roleId: own!.agentId, runId: own!.id, threadId };
+    const opened = (await tools.invoke("helm_thread_create", { title: "Apart", brief: "Work apart" }, ctx) as { output: { runId: string } }).output;
+    await refused(await runtime.waitForRun(opened.runId));
+    const chat = core.createThread({ title: "Plans" });
+    await refused(await runtime.waitForRun((await tools.invoke("helm_thread_send", { threadId: chat.id, content: "Go on" }, ctx) as { output: { runId: string } }).output.runId));
+    await refused(await runtime.waitForRun(send(threadId, { authorType: "system", authorId: "t3-mcp-watcher" }, "T3 Code thread settled: **completed**.")));
+
+    // What the owner writes begins something new, also in these chats, and so does a worker he asked for.
+    const count = core.runs.list({ triggerId: id }).items.length;
+    const plain = await runtime.waitForRun(send(threadId, person, "Run it again"));
+    const inChat = await runtime.waitForRun(send(chat.id, person, "Have a worker do it"));
+    const ofOwner = core.createThread({ title: "For the owner", parentThreadId: chat.id, handoff: { originRunId: inChat.id, skill: "general", effort: "high" } });
+    const its = await runtime.waitForRun(send(ofOwner.id, { ...person, runId: inChat.id }, "Do the work"));
+    for (const run of [plain, inChat, its]) expect(await again(run)).toMatchObject({ status: "ok" });
+    expect(core.runs.list({ triggerId: id }).items.length).toBe(count + 3);
   } finally {
     await t.stop();
   }

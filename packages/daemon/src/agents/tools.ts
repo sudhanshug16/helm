@@ -363,7 +363,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       });
       const { runId } = core.sendToThread(thread.id, {
         authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
-        content: i.brief, targetPodId: core.podId, wake: true,
+        content: i.brief, targetPodId: core.podId, wake: true, runId: ctx.runId,
       });
       return { threadId: thread.id, runId, project: project?.name, status: "started" };
     },
@@ -619,7 +619,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       if (!i.brief) return { thread, link };
       const { runId } = core.sendToThread(thread.id, {
         authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
-        content: i.brief, targetPodId: core.podId, wake: true,
+        content: i.brief, targetPodId: core.podId, wake: true, runId: ctx.runId,
       });
       return { thread, link, runId, status: "started" };
     },
