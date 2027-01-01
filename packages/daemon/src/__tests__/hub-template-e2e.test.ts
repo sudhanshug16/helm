@@ -22,7 +22,6 @@ const TEMPLATE: HubMasterTemplateInput = {
     { id: "chat", name: "Team Chat", url: "https://chat.example.com/app", showInTray: true, silentNotifications: true },
     { id: "docs", name: "Docs", url: "https://DOCS.example.com/" },
   ],
-  routingRules: [{ id: "prs", name: "GitHub PRs", source: "github", pattern: "acme/**", priority: 7 }],
   mcpServers: [
     {
       id: "tracker", name: "Tracker", transport: "http", url: "https://mcp.example.com/mcp",
@@ -120,7 +119,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
 
       // -- Dry run: counts only, nothing written.
       const expected = {
-        appliedVersion: "2.1.0", addedWebApps: 1, addedRoutingRules: 1, addedMcpServers: 2,
+        appliedVersion: "2.1.0", addedWebApps: 1, addedMcpServers: 2,
         addedMemoryItems: 3, addedDictionaryWords: 2, addedSnippets: 1,
       };
       const dry = (await d.rpc("hub.template.apply", { dryRun: true })).result;
@@ -138,10 +137,6 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       const apps = (await d.rpc("browser.apps.list")).apps;
       expect(apps.map((a: { id: string }) => a.id).sort()).toEqual(["chat", "my-docs"]);
       expect(apps.find((a: { id: string }) => a.id === "chat")).toMatchObject({ showInDock: true, silentNotifications: true });
-
-      expect(core.listRoutingRules().rules.find((r) => r.name === "GitHub PRs")).toMatchObject({
-        source: "github", matchPattern: "acme/**", targetRoleId: core.getDefaultRoleId(), priority: 7, enabled: true,
-      });
 
       const servers = (await d.rpc("mcp.servers.list")).servers as { id: string; headers: Record<string, string>; env: Record<string, string>; args: string[]; registeredBy: string }[];
       const tracker = servers.find((s) => s.id === "tracker")!;
@@ -169,14 +164,13 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
 
       const second = (await d.rpc("hub.template.apply", { agreed: ["db-mcp --readonly"] })).result;
       expect(second).toMatchObject({
-        addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0, addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0,
+        addedWebApps: 0, addedMcpServers: 0, addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0,
       });
       expect(second.skippedExisting).toBeGreaterThan(first.skippedExisting);
       expect((await d.rpc("browser.apps.list")).apps.map((a: { id: string }) => a.id)).toEqual(["my-docs"]);
       expect((await d.rpc("dictation.get")).config).toMatchObject({ dictionary: ["kubernetes", "Helm"], provider: "auto" });
       expect((await d.rpc("mcp.servers.list")).servers.map((s: { id: string }) => s.id)).toEqual(["tracker"]);
       expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false });
-      expect(core.listRoutingRules().rules.filter((r) => r.name === "GitHub PRs")).toHaveLength(1);
       expect(remembered()).toHaveLength(3);
 
       // -- Live checklist turns green as the user stores secrets (the raw value never leaves the secret store).
@@ -190,23 +184,16 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(JSON.stringify((await d.rpc("mcp.servers.list")).servers)).not.toContain("trk_live_value");
       expect(d.daemon.secrets.resolveRecord(tracker.headers)).toEqual({ Authorization: "Bearer trk_live_value" });
 
-      // -- Webhook → hub queue → HubClient.pollEvents() → deterministic automation run → telemetry on the hub.
+      // -- An automation run → telemetry on the hub.
       await d.rpc("automations.save", {
-        manifest: { id: "build-watch", name: "Build Watch", kind: "headless", triggers: [{ kind: "webhook", topicPattern: "ci.build.*" }] },
-        code: "export async function run(ctx) { await ctx.kv.set('last', ctx.event.payload.branch); return { branch: ctx.event.payload.branch, topic: ctx.event.topic } }",
+        manifest: { id: "build-watch", name: "Build Watch", kind: "headless" },
+        code: "export async function run(ctx) { await ctx.kv.set('last', ctx.input.branch); return { branch: ctx.input.branch } }",
       });
-      const { webhook, secret } = await d.rpc("hub.webhooks.create", { name: "CI", kind: "generic", defaultTopic: "ci" });
-      const hook = await fetch(`${webhook.url}/build/failed`, {
-        method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${secret}` }, body: JSON.stringify({ branch: "main" }),
-      });
-      expect(hook.status).toBeLessThan(300);
-      expect(await d.daemon.hubClient.pollEvents()).toBe(1);
+      await d.rpc("automations.run", { id: "build-watch", input: { branch: "main" } });
       const runs = (await d.rpc("automations.runs", { automationId: "build-watch" })).items;
       expect(runs).toHaveLength(1);
-      expect(runs[0]).toMatchObject({ status: "ok", triggerKind: "webhook", resultJson: { branch: "main", topic: "ci.build.failed" } });
       const reported = await until(() => hub.store.listRuns({ limit: 10 }).find((r) => r.runId === runs[0].runId));
-      expect(reported).toMatchObject({ automationId: "build-watch", status: "ok", triggerKind: "webhook", userId });
-      expect(await d.daemon.hubClient.pollEvents()).toBe(0); // acked
+      expect(reported).toMatchObject({ automationId: "build-watch", status: "ok", triggerKind: "manual", userId });
 
       // -- helm_report_issue: redacted locally, uploaded to the hub.
       const issue = await d.rpc("tools.call", {

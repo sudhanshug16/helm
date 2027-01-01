@@ -1,13 +1,10 @@
 import { guideSlug, sourceId, type HelmCore } from "@helm/core";
 import {
-  DEFAULT_CATCH_ALL_RULE_ID,
-  DEFAULT_MAIN_AGENT_ID,
   DictationPolishProvider,
   DictationProvider,
   HUB_TEMPLATE_APPLIED_KEY,
   HubMasterTemplateSchema,
   HubTemplateAppliedStateSchema,
-  RoutingSource,
   type DictationConfig,
   type DictationConfigPatch,
   type HubConfig,
@@ -54,7 +51,7 @@ const MAX_DICTIONARY = 200;
 const MAX_SNIPPETS = 100;
 
 export interface HubTemplateDeps {
-  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "habits" | "oldMemory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
+  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "habits" | "oldMemory" | "clock">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
   /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
@@ -264,8 +261,8 @@ export interface ApplyHubTemplateOptions {
 }
 
 /**
- * Apply the Master Template: add missing web apps, routing rules, MCP
- * servers, memory, habits and dictation vocabulary. Never overwrites or deletes; items
+ * Apply the Master Template: add missing web apps, MCP servers,
+ * memory, habits and dictation vocabulary. Never overwrites or deletes; items
  * this pod already applied once (even if since removed) are skipped.
  */
 export async function applyHubMasterTemplate(
@@ -323,40 +320,6 @@ export async function applyHubMasterTemplate(
       counts.addedWebApps++;
       appUrls.add(normalizeTemplateUrl(app.url));
     }
-  }
-
-  /* routing rules (all route to Helm's single canonical agent) */
-  const targetRole = core.roles.get(core.getDefaultRoleId() ?? DEFAULT_MAIN_AGENT_ID);
-  const rules = core.listRoutingRules().rules;
-  for (const rule of template.routingRules) {
-    const key = `rule:${rule.id}`;
-    if (applied.has(key)) {
-      skip(key);
-      continue;
-    }
-    const source = RoutingSource.safeParse(rule.source);
-    if (targetRole && source.success && rules.some((r) => r.name === rule.name ||
-      (r.source === source.data && r.matchPattern === rule.pattern && r.targetRoleId === targetRole.id))) {
-      skip(key);
-      continue;
-    }
-    const ok = attempt(key, `routing rule ${rule.name}`, () => {
-      if (!source.success) throw new Error(`unknown routing source "${rule.source}"`);
-      if (!targetRole) throw new Error("pod has no configured Helm agent");
-      if (dryRun) return;
-      core.upsertRoutingRule({
-        rule: {
-          name: rule.name,
-          source: source.data,
-          matchPattern: rule.pattern,
-          targetRoleId: targetRole.id,
-          action: "wake_role",
-          priority: rule.priority ?? 0,
-          enabled: rule.enabled ?? true,
-        },
-      });
-    });
-    if (ok) counts.addedRoutingRules++;
   }
 
   /* MCP servers (credentials only ever as secret references) */
@@ -545,14 +508,14 @@ export async function applyHubMasterTemplate(
 
 /** What `exportHubMasterTemplate` reads (nothing is written). */
 export interface HubTemplateExportDeps {
-  core: Pick<HelmCore, "settings" | "matters" | "skills" | "oldMemory" | "listRoutingRules">;
+  core: Pick<HelmCore, "settings" | "matters" | "skills" | "oldMemory">;
   webApps: { listApps(): WebApp[] };
   mcp: { list(): McpServerConfig[] };
   dictation: { getConfig(): DictationConfig };
   hub?: { getConfig(): HubConfig };
 }
 
-const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyDictation", "onboardingSteps"] as const;
+const EXPORT_SECTIONS = ["webApps", "mcpServers", "memory", "dictation", "proxyDictation", "onboardingSteps"] as const;
 const MAX_EXPORT_FACTS = 200;
 
 /** Header names whose values are credentials. */
@@ -715,7 +678,7 @@ export function exportMcpServer(cfg: McpServerConfig): McpExport | null {
 
 /**
  * Snapshot this pod into a Master Template an admin can publish to Helm Hub: sidebar web apps,
- * routing rules (except catch-alls), MCP servers, global memory, dictation
+ * MCP servers, global memory, dictation
  * vocabulary and Hub proxy flags, plus generated onboarding steps.
  *
  * Security: credential values never leave the pod. Secret references become `requiredSecrets`
@@ -748,21 +711,6 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
       });
     }
     input.webApps = webApps;
-  }
-
-  /* routing rules (all non-catch-all rules route into Helm) */
-  if (include.routingRules) {
-    const ids = new Set<string>();
-    input.routingRules = deps.core.listRoutingRules().rules
-      .filter((rule) => rule.id !== DEFAULT_CATCH_ALL_RULE_ID)
-      .map((rule) => ({
-        id: uniqueId(slugify(rule.name, "rule", 100), ids),
-        name: truncate(rule.name, 120),
-        source: rule.source,
-        pattern: rule.matchPattern,
-        ...(rule.priority ? { priority: rule.priority } : {}),
-        ...(rule.enabled === false ? { enabled: false } : {}),
-      }));
   }
 
   /* MCP servers */
@@ -857,7 +805,6 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
   const template = HubMasterTemplateSchema.parse(input);
   const counts: Record<string, number> = {
     webApps: template.webApps.length,
-    routingRules: template.routingRules.length,
     mcpServers: template.mcpServers.length,
     requiredSecrets: template.mcpServers.reduce((n, s) => n + (s.requiredSecrets?.length ?? 0), 0),
     memoryFacts: template.memory.facts.length,

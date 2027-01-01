@@ -529,7 +529,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
           ...patch,
           ...(projectId !== undefined ? { projectId } : {}),
           ...(pr !== undefined ? { pr } : {}),
-        }, actorOf(ctx))),
+        }, actorOf(ctx), ctx.runId)),
       };
     },
   });
@@ -543,7 +543,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to Work (the task board).",
     input: z.object({ task: TaskRef, status: TaskStatus, note: z.string().optional(), result: z.string().optional() }),
     run: async (i, ctx) => {
-      const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note);
+      const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note, ctx.runId);
       if (i.result) {
         const a = authorOf(core, ctx);
         core.postTaskResult(r.task.id, { ...a, content: i.result });

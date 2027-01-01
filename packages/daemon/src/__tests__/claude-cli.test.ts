@@ -278,12 +278,12 @@ describe("buildClaudeCliArgs", () => {
   test("first turn vs resume, model/effort/permission mapping", () => {
     const first = buildClaudeCliArgs({ mcpConfigPath: "/m.json", model: "opus", effort: "xhigh", newSessionId: "u1", appendSystemPrompt: "SYS" });
     expect(first.slice(0, 5)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
-    expect(first.join(" ")).toContain("--mcp-config /m.json --allowedTools mcp__helm --permission-mode bypassPermissions --model opus --effort xhigh --session-id u1 --append-system-prompt SYS");
+    expect(first.join(" ")).toContain("--mcp-config /m.json --allowedTools mcp__helm --disallowedTools CronCreate CronDelete CronList ScheduleWakeup --permission-mode bypassPermissions --model opus --effort xhigh --session-id u1 --append-system-prompt SYS");
     const next = buildClaudeCliArgs({ mcpConfigPath: "/m.json", model: "default", effort: "none", resumeSessionId: "u1" });
     expect(next).not.toContain("--model");
     expect(next).not.toContain("--effort");
     expect(next).not.toContain("--append-system-prompt");
-    expect(next.join(" ")).toContain("--permission-mode bypassPermissions");
+    expect(next.join(" ")).toContain("--disallowedTools CronCreate CronDelete CronList ScheduleWakeup --permission-mode bypassPermissions");
     expect(next.join(" ")).toContain("--resume u1");
   });
 });

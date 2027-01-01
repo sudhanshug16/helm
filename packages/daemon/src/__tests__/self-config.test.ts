@@ -63,32 +63,7 @@ test("disabling a built-in event connector takes effect without restarting", asy
       }),
     });
     expect(response.status).toBe(403);
-    expect(t.daemon.core.listEvents({ source: "android_notification" }).items).toEqual([]);
-  } finally {
-    await t.stop();
-  }
-});
-
-test("routing tools update and list rules, and event tools filter by status and source", async () => {
-  const t = await startDaemon();
-  try {
-    const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
-    const { rule } = await tool(t, "routing_upsert", {
-      name: "Billing", source: "slack", matchPattern: "C123:**", targetRoleId: role.id,
-      action: "ignore", priority: 12,
-    });
-    await tool(t, "routing_upsert", { ...rule, name: "Ignore billing", priority: 35 });
-    const { rules } = await tool(t, "routing_list");
-    expect(rules[0]).toMatchObject({ id: rule.id, name: "Ignore billing", targetRoleName: role.name, priority: 35 });
-    const { event } = t.daemon.core.ingestEvent({
-      source: "slack", connectorId: t.daemon.slack.connector!.id,
-      dedupeKey: "routing-test", channelOrRepo: "C123", summary: "Billing note",
-    });
-    expect((await tool(t, "event_list", { status: "filtered", source: "slack", limit: 1 })).items)
-      .toEqual([expect.objectContaining({ id: event.id, summary: "Billing note" })]);
-    expect((await tool(t, "event_list", { status: "pending", source: "slack" })).items).toEqual([]);
-    await tool(t, "routing_delete", { id: rule.id });
-    expect((await tool(t, "routing_list")).rules.map((entry: { id: string }) => entry.id)).not.toContain(rule.id);
+    expect(t.daemon.core.runs.list().items).toEqual([]);
   } finally {
     await t.stop();
   }
@@ -129,10 +104,10 @@ test("MCP configuration tools reuse local registration and keep credentials refe
   }
 });
 
-test("tool and RPC report identical diagnostics for credentials, routing, connector and run failures", async () => {
+test("tool and RPC report identical diagnostics for credentials, connector and run failures", async () => {
   const t = await startDaemon({ seedMainAgent: false });
   try {
-    const { core, bus } = t.daemon;
+    const { core } = t.daemon;
     const { role } = core.upsertRole({ role: HELM_ROLE });
     const slack = t.daemon.slack.connector!;
     await tool(t, "connector_upsert", { id: slack.id, config: { botToken: "secret:missing-slack" } });
@@ -140,7 +115,6 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
     await tool(t, "mcp_server_upsert", {
       id: "billing", transport: "http", url: "https://billing.example/mcp", headers: { Authorization: "secret:missing-mcp" },
     });
-    const { event } = bus.ingest({ source: "slack", connectorId: slack.id, dedupeKey: "pending", channelOrRepo: "C123", summary: "Check billing" });
     const thread = core.ensureRoleMainThread(role.id);
     const run = core.startRun({ agentId: role.id, threadId: thread.id });
     core.updateRunStatus(run.id, "failed", { error: "Unknown model ID" });
@@ -153,16 +127,8 @@ test("tool and RPC report identical diagnostics for credentials, routing, connec
       expect.objectContaining({ kind: "missing_secret", target: `Agent ${role.name}` }),
       expect.objectContaining({ kind: "missing_secret", target: "MCP server billing" }),
       expect.objectContaining({ kind: "connector_unavailable", target: "Connector Slack", cause: expect.stringContaining("secret:missing-slack") }),
-      expect.objectContaining({ kind: "pending_event", target: event.id, cause: expect.stringContaining("No enabled rule") }),
       expect.objectContaining({ kind: "failed_run", target: run.id, message: "Unknown model ID", cause: expect.stringContaining("invalid") }),
-      expect.objectContaining({ kind: "missing_catch_all" }),
     ]));
-    const { rule } = await tool(t, "routing_upsert", {
-      name: "Billing", source: "slack", matchPattern: "C123:**", action: "wake_role", targetRoleId: role.id,
-    });
-    expect((await tool(t, "diagnostics")).issues).toContainEqual(expect.objectContaining({
-      kind: "pending_event", target: event.id, cause: `The rule "${rule.name}" matches this event now.`,
-    }));
   } finally {
     await t.stop();
   }

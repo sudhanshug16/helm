@@ -9,7 +9,7 @@
  *
  *   claude -p --output-format stream-json --verbose --include-partial-messages
  *          --input-format stream-json --replay-user-messages
- *          --mcp-config <file> --allowedTools mcp__helm
+ *          --mcp-config <file> --allowedTools mcp__helm --disallowedTools <clocks>
  *          --permission-mode bypassPermissions
  *          [--model <m>] [--effort low|medium|high|xhigh|max]
  *          [--session-id <uuid> --append-system-prompt <system>] | [--resume <session>]
@@ -280,6 +280,9 @@ export function claudePermissionArgs(): string[] {
   return ["--permission-mode", "bypassPermissions"];
 }
 
+/** Claude Code's own clocks end with its process, and the owner does not see them. Helm's are `helm_schedule_*`. */
+const CLAUDE_CLOCKS = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"];
+
 export interface ClaudeCliArgsInput {
   mcpConfigPath: string;
   model?: string;
@@ -293,8 +296,8 @@ export interface ClaudeCliArgsInput {
 
 export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--replay-user-messages"];
-  // Variadic options (`--mcp-config`, `--allowedTools`) are always followed by another flag.
-  args.push("--mcp-config", a.mcpConfigPath, "--allowedTools", "mcp__helm");
+  // Variadic options (`--mcp-config`, `--allowedTools`, `--disallowedTools`) are always followed by another flag.
+  args.push("--mcp-config", a.mcpConfigPath, "--allowedTools", "mcp__helm", "--disallowedTools", ...CLAUDE_CLOCKS);
   args.push(...claudePermissionArgs());
   if (a.model && a.model !== ACP_DEFAULT_MODEL) args.push("--model", a.model);
   if (a.effort && CLAUDE_CLI_EFFORTS.includes(a.effort)) args.push("--effort", a.effort);

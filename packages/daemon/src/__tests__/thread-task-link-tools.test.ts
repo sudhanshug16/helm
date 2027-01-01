@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { DEFAULT_MAIN_AGENT_ID, type ThreadId } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, newId, type ThreadId } from "@helm/protocol";
 import { cleanupDirs, startDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
@@ -71,6 +71,25 @@ test("helm_thread_link_task links, relinks and unlinks (defaulting to the curren
     const main = core.ensureRoleMainThread();
     const onMain = await tools.invoke("helm_thread_link_task", { thread: main.id, task: a.id }, { requester: OWNER });
     expect(onMain.status).not.toBe("ok");
+  } finally {
+    await t.stop();
+  }
+});
+
+test("the task tools say which turn made a change, so that it starts no endless chain", async () => {
+  const t = await startDaemon();
+  try {
+    const { core, tools } = t.daemon;
+    const task = core.createTask({ title: "A", status: "working" });
+    const main = core.ensureRoleMainThread();
+    const runId = newId("run");
+    const by: unknown[] = [];
+    core.subscribe((event) => event.type === "task.updated" && by.push([event.changed[0], event.byRunId]));
+    const ctx = { requester: OWNER, roleId: DEFAULT_MAIN_AGENT_ID as never, threadId: main.id, runId };
+    out(await tools.invoke("helm_task_move", { task: task.key, status: "blocked" }, ctx));
+    out(await tools.invoke("helm_task_update", { task: task.key, patch: { priority: "high" } }, ctx));
+    out(await tools.invoke("helm_task_move", { task: task.key, status: "working" }, { requester: OWNER }));
+    expect(by).toEqual([["status", runId], ["priority", runId], ["status", undefined]]);
   } finally {
     await t.stop();
   }

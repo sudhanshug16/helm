@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { appsAndAutomationsPromptSection, serverGuardFor } from "../agents/automation-tools";
 import { mcpAccessDeniedMessage, mcpServerInventory } from "../agents/mcp-access";
 import { findNPlusOneCalls, lintAutomationCode } from "../automations/lint";
+import { toolJsonSchema } from "../agents/tool-registry";
 import { AutomationRunner } from "../automations/runner";
 import { AutomationStore, defaultGitAsyncRunner, type GitResult } from "../automations/store";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
@@ -83,16 +84,14 @@ function runnerSetup(tools: Record<string, ToolImpl>) {
   const core = newCore();
   const store = new AutomationStore({ dataDir: tmp() });
   const mcp = fakeMcp(tools);
-  const notes: unknown[] = [];
   const reports: unknown[] = [];
   const runner = new AutomationRunner({
     store,
     core,
     mcp,
-    notify: (n) => notes.push(n),
     hub: { userId: () => "usr_1", deviceId: () => "dev_test", reportAutomationRun: (r) => reports.push(r) },
   });
-  return { core, store, mcp, runner, notes, reports };
+  return { core, store, mcp, runner, reports };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -181,6 +180,7 @@ export async function run(ctx) {
     const res = lintAutomationCode("export async function run(ctx) { return fetch('https://x') }");
     expect(res.ok).toBe(true);
     expect(res.warnings.some((w) => w.kind === "forbidden_global")).toBe(true);
+    expect(lintAutomationCode("export const run = (ctx) => ctx.emit('x', {})").warnings).toMatchObject([{ kind: "forbidden_global", message: expect.stringContaining("ctx.emit") }]);
   });
 });
 
@@ -516,8 +516,8 @@ describe("AutomationRunner", () => {
     expect(needs.error).toContain("nope");
   });
 
-  test("ctx.kv persists across runs and ctx.notify reaches the daemon hook", async () => {
-    const { store, runner, core, notes } = runnerSetup({});
+  test("ctx.kv persists across runs and ctx.notify is in the run's log", async () => {
+    const { store, runner, core } = runnerSetup({});
     store.save({
       manifest: manifest(),
       code: `export async function run(ctx) {
@@ -528,12 +528,12 @@ describe("AutomationRunner", () => {
       }`,
     });
     expect((await runner.run("demo")).resultJson).toBe(1);
-    expect((await runner.run("demo")).resultJson).toBe(2);
+    const second = await runner.run("demo");
+    expect(second).toMatchObject({ resultJson: 2, logs: [{ level: "info", message: "notify: second run: hi" }] });
     expect(core.automationKv.get("demo", "count")).toBe(2);
-    expect(notes).toEqual([expect.objectContaining({ automationId: "demo", title: "second run", body: "hi" })]);
   });
 
-  test("a missing MCP server is recorded on every run that somebody or an event asks for", async () => {
+  test("a missing MCP server is recorded on every run", async () => {
     const { store, runner, core } = runnerSetup({});
     store.save({ manifest: manifest({ requiredMcps: ["nope"] }), code: "export async function run() { return 1 }" });
     for (const kind of ["manual", "manual", "webhook"] as const) {
@@ -722,6 +722,12 @@ describe("daemon RPC", () => {
           }`,
         },
       });
+      // Old times in a file are kept until somebody saves it, and no agent takes them for a schedule.
+      t.daemon.automationStore.save({ manifest: manifest({ id: "old", triggers: [{ kind: "cron", expression: "0 9 * * *" }] }), code: "export function run() { return 1 }" });
+      const old = await t.rpc("tools.call", { name: "helm_automation_get", arguments: { id: "old" } });
+      expect(old.output).toMatchObject({ source: { manifest: { id: "old" } }, summary: { lastRunAt: null } });
+      const items = await t.rpc("tools.call", { name: "helm_automation_list", arguments: {} });
+      expect(JSON.stringify([old.output, items.output, t.daemon.tools.get("helm_automation_save")!.description, toolJsonSchema(t.daemon.tools.get("helm_automation_save")!)])).not.toMatch(/triggers|cron/);
       const rendered = await t.rpc("tools.call", { name: "helm_automation_render", arguments: { id: "orders", params: { limit: 5 } }, asRole: mainId });
       expect(rendered.status).toBe("ok");
       expect(rendered.output).toMatchObject({ mode: "structured", error: null, spec: { title: "Orders", blocks: [{ type: "table", rows: [{ id: "o1", total: 42 }] }] } });

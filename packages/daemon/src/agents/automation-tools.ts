@@ -3,6 +3,7 @@ import {
   IssueReportInputSchema,
   AutomationIdSchema,
   AutomationKindSchema,
+  AutomationManifestSchema,
   AutomationRunStatusSchema,
   AutomationScopeSchema,
   AutomationSourceSchema,
@@ -50,7 +51,7 @@ export function serverGuardFor(core: Pick<HelmCore, "getRole">, ctx: ToolContext
 }
 
 export interface AutomationPromptOptions {
-  /** The person's Hub webhooks can start automations. */
+  /** The person's Hub webhooks can start Helm. */
   hubConnected?: boolean;
   /** Enabled MCP servers with auth status and this agent's access (see `mcpServerInventory`). */
   mcpServers?: McpServerAccessInfo[];
@@ -65,15 +66,16 @@ export function appsAndAutomationsPromptSection(opts: AutomationPromptOptions = 
   const { hubConnected, mcpServers = [] } = opts;
   const lines = [
     "## Apps & Automations (Anti-N+1 Guidelines)",
-    "- Helm has two kinds of scripts, both saved with helm_automation_save: Apps (manifest kind \"ui\": interactive internal tools with a UI, listed under Apps → Scripted) and Automations (manifest kind \"headless\": background scripts with no UI, run manually, on cron, or on webhooks, listed under Apps → Automations).",
+    "- Helm has two kinds of scripts, both saved with helm_automation_save: Apps (manifest kind \"ui\": interactive internal tools with a UI, listed under Apps → Scripted) and Automations (manifest kind \"headless\": scripts with no UI that you run as a tool with helm_automation_run, listed under Apps → Automations).",
     "- Dashboards, admin screens, tables, list views, reports, internal tools: build an App (kind \"ui\"; uiMode \"structured\" returning header/metrics/filters/table/detail/form/chart blocks from render(ctx), or uiMode \"sandbox\"). After saving, verify it live with helm_automation_render: real rows, no error, and zero N+1 warnings in telemetry before handing it to the owner. Do not propose standalone backend endpoints or static snapshots when a registered MCP server already exposes the data.",
     "- Before writing App or Automation code, know the tools: use the server's tools line below when present, else call mcp_list_tools (compact; pass tool for one full schema). Call schema_describe via mcp_call when the server has generic read tools like records_query / records_aggregate.",
-    "- For repeatable or scheduled work, prefer an Automation (kind \"headless\": TypeScript calling stateless MCP tools via ctx.mcp.call) over re-running LLM loops. Test it with helm_automation_run and inspect helm_automation_runs.",
+    "- For work that repeats, prefer an Automation (kind \"headless\": TypeScript calling stateless MCP tools via ctx.mcp.call) over doing it by hand each time. Test it with helm_automation_run and inspect helm_automation_runs.",
+    "- Nothing starts an Automation by itself. For \"every day at 9\", \"remind me tomorrow\" or \"when a pull request is merged\" use helm_schedule_save: it starts you, and you run the Automation and tell the owner what matters. Its ctx.kv stays on the computer that ran it, so a schedule for one that uses ctx.kv names its `computer`.",
     "- Never call ctx.mcp.call inside a loop over rows (N+1). Use one batch/aggregate/filter tool call; Apps & Automations are capped by budget.maxMcpCalls and maxCallsPerTool.",
     "- If a backend MCP tool itself causes N+1 queries (_meta.helm warnings), is slow, or lacks a batch capability, file it with helm_report_issue (kind backend_n_plus_one / slow_tool / missing_capability) instead of working around it.",
   ];
   if (hubConnected) {
-    lines.push("- Helm Hub is connected. Events that reach the owner's own webhooks there can start an automation: give it a webhook trigger whose topicPattern matches the topic (`*` = one segment, `**` = many), such as `github.pull_request.*`. helm_hub_info lists the webhooks; the owner adds one in Settings → Integrations.");
+    lines.push("- Helm Hub is connected. Events that reach the owner's own webhooks there can start you: helm_schedule_save with an `event` topic such as `github.pull_request.*`. helm_hub_info lists the webhooks; the owner adds one in Settings → Integrations.");
   }
   lines.push("", "### Registered MCP servers");
   if (!mcpServers.length) {
@@ -90,6 +92,9 @@ export function appsAndAutomationsPromptSection(opts: AutomationPromptOptions = 
 }
 
 const Id = z.object({ id: AutomationIdSchema });
+/** Without `triggers`, which nothing reads any more: schedules start the agent, and it runs automations. */
+const SaveInput = AutomationSourceSchema.omit({ repoPath: true }).extend({ manifest: AutomationManifestSchema.in.omit({ triggers: true }) });
+const withoutTriggers = ({ manifest: { triggers: _, ...manifest }, ...source }: AutomationSource) => ({ ...source, manifest });
 
 export function registerAutomationAndHubTools(reg: ToolRegistry, deps: AutomationToolDeps): void {
   const { core, store, runner, hub } = deps;
@@ -106,7 +111,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
         const { manifest } = summary;
         return {
           id: manifest.id, name: manifest.name, description: manifest.description, kind: manifest.kind, scope: manifest.scope,
-          enabled: manifest.enabled, triggers: manifest.triggers, requiredMcps: manifest.requiredMcps,
+          enabled: manifest.enabled, requiredMcps: manifest.requiredMcps,
           lastRunAt: summary.lastRunAt, lastRunStatus: summary.lastRunStatus,
           recentNPlusOneCount: summary.recentNPlusOneCount, recentErrorCount: summary.recentErrorCount,
         };
@@ -120,7 +125,11 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     description: "Read an App's or Automation's manifest, code, and UI code.",
     input: Id,
     readOnly: true,
-    run: async (i) => ({ source: store.require(i.id), summary: automationSummary(core, store.require(i.id)) }),
+    run: async (i) => {
+      const source = store.require(i.id);
+      const { manifest: _, ...summary } = automationSummary(core, source);
+      return { source: withoutTriggers(source), summary };
+    },
   });
 
   reg.register({
@@ -128,24 +137,26 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     title: "Save automation",
     description:
       "Create or update an App (kind ui) or Automation (kind headless). `code` is TypeScript exporting `run(ctx)` (headless) or `render(ctx)` + optional `onAction(action, payload, ctx)` (UI). " +
-      "ctx has mcp.call(serverId, tool, args), kv.get/set/delete/list, notify({title, body}), emit(topic, payload), log(...), input, event. " +
-      "No fetch/process/imports. Syntax errors are rejected; N+1 lint warnings are returned.",
-    input: AutomationSourceSchema.omit({ repoPath: true }),
+      "ctx has mcp.call(serverId, tool, args), kv.get/set/delete/list, log(...), input, event. Return what was found: the result comes back to you, and ctx.notify({title, body}) only writes it in the run's log. " +
+      "It does not start by itself: helm_schedule_save does that. No fetch/process/imports. Syntax errors are rejected; N+1 lint warnings are returned.",
+    input: SaveInput,
     run: async (i) => {
       const res = store.save(i);
-      return { source: res.source, warnings: res.warnings, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
+      return { source: withoutTriggers(res.source), warnings: res.warnings, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
     },
   });
 
   reg.register({
     name: "helm_automation_run",
     title: "Run automation",
-    description: "Run an Automation's run(ctx) now with optional input (ctx.input) and a test event (ctx.event). Returns status, result, logs, telemetry (MCP calls, SQL count, rows) and N+1 warnings.",
+    description: "Run an Automation's run(ctx) now with optional input (ctx.input) and an event (ctx.event). Returns status, result, logs, telemetry (MCP calls, SQL count, rows) and N+1 warnings.",
     input: Id.extend({
       input: z.record(z.string(), z.unknown()).optional(),
       event: z.record(z.string(), z.unknown()).optional(),
     }),
     run: async (i, ctx) => {
+      // The owner's switch also holds for a schedule that runs it.
+      if (!store.require(i.id).manifest.enabled) throw new HelmError("bad_request", `${i.id} is switched off. The owner can switch it on in Apps → Automations.`);
       const run = await runner.run(i.id, {
         trigger: { kind: "manual", ...(i.event ? { event: i.event } : {}) },
         input: i.input,
@@ -201,7 +212,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
   reg.register({
     name: "helm_hub_info",
     title: "Helm Hub info",
-    description: "Helm Hub connection status, the owner's webhooks whose events can start automations, proxy settings, and enabled MCP servers with OAuth status and whether you may call each one.",
+    description: "Helm Hub connection status, the owner's webhooks whose events can start you, proxy settings, and enabled MCP servers with OAuth status and whether you may call each one.",
     input: z.object({}),
     readOnly: true,
     run: async (_i, ctx) => {
@@ -215,7 +226,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
         error: status.error,
         user: identity ? { userId: identity.userId, name: identity.name, email: identity.email, role: identity.role } : null,
         webhooks: status.connected ? (await hub.listWebhooks().catch(() => ({ webhooks: [] }))).webhooks.map(({ name, kind, url, enabled, defaultTopic }) => ({ name, kind, url, enabled, ...(defaultTopic && { topic: defaultTopic }) })) : [],
-        webhookHelp: "GitHub events have topics like github.pull_request.opened, Slack ones like slack.message. Any other sender's have the webhook's topic, plus what follows its address (/build/failed adds .build.failed). Trigger: { kind: 'webhook', topicPattern: 'github.pull_request.*' }; it runs once per event.",
+        webhookHelp: "GitHub events have topics like github.pull_request.opened, Slack ones like slack.message. Any other sender's have the webhook's topic, plus what follows its address (/build/failed adds .build.failed). Give helm_schedule_save such a topic as `event`; `about` is owner/repo for GitHub, the channel for Slack, else the webhook's name.",
         proxy: { agents: status.config.agentMode, dictation: status.config.proxyDictation },
         allowedProviders: identity?.allowedProviders ?? [],
         mcpServers: mcpServerInventory(deps.mcpClients.list(), deps.mcpOAuthStatus, ctx.roleId ? role ?? { allowedMcpServers: [] } : undefined),
