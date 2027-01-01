@@ -8,7 +8,7 @@ import {
 } from "../apps-git";
 import { principalUser, type HubEnv } from "../auth";
 import { extractRequestId, intParam, parseJsonBody, type HubContext } from "../context";
-import { getCurrentSetupDoc } from "../setup-git";
+import { ensureEverybodyAppInSetupLocked, getCurrentSetupDoc } from "../setup-git";
 
 /**
  * Admin-only approval queue for apps shared by non-editors (or risky updates by trusted authors).
@@ -140,6 +140,17 @@ export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
       });
       if (!result.replayed) {
         const author = result.approval.authorId ? ctx.store.getUser(result.approval.authorId) : null;
+        if (result.state === "live" && result.approval.audience === "everybody") {
+          const principal = c.get("principal");
+          await ensureEverybodyAppInSetupLocked(ctx, {
+            hubAppId: result.hubAppId,
+            name: result.approval.name,
+            about: result.approval.about,
+            icon: result.approval.icon,
+            principal,
+            authorUser: actor,
+          }).catch((err) => ctx.log(`sync approved everybody app to setup failed: ${err instanceof Error ? err.message : String(err)}`));
+        }
         ctx.auth.audit(
           c,
           result.state === "live"

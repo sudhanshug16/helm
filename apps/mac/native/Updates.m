@@ -94,3 +94,8 @@ int64_t helm_updates_sha256(const uint8_t *path, size_t length, uint8_t *out, si
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [text appendFormat:@"%02x", hash[i]];
     return HelmGive(text, out, room);
 }}
+
+int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len, const uint8_t *dst, size_t dst_len) {
+    (void)zip; (void)zip_len; (void)dst; (void)dst_len;
+    return 0;
+}

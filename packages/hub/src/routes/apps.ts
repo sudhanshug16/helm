@@ -14,7 +14,7 @@ import {
 import { effectiveAppRole, isAdmin, isEditor, principalLabel, principalUser, requireUser, type HubEnv } from "../auth";
 import { extractRequestId, gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import { type HubAppRecord, type HubUser } from "../db";
-import { getCurrentSetupDoc } from "../setup-git";
+import { ensureEverybodyAppInSetupLocked, getCurrentSetupDoc, removeAppFromSetupLocked } from "../setup-git";
 
 /**
  * Hub Apps catalogue, release downloads (with HTTP ETag & immutable caching, no git on user pods),
@@ -47,6 +47,17 @@ const ShareBodySchema = z.object({
 const InstallBodySchema = z.object({
   release: z.number().int().positive().optional(),
   requestId: z.string().trim().min(1).max(160).optional(),
+});
+
+const SyncInstallsBodySchema = z.object({
+  installed: z
+    .array(
+      z.object({
+        hubAppId: HubAppIdSchema,
+        release: z.number().int().nonnegative().default(1),
+      }),
+    )
+    .max(500),
 });
 
 const WithdrawBodySchema = z.object({
@@ -306,6 +317,27 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         principal,
         authorUser,
       });
+      if (result.state === "live") {
+        // One truth: a live app for "everybody" is automatically part of Company Setup;
+        // switching an app to "opt_in" removes it from Company Setup if present.
+        if (body.data.audience === "everybody") {
+          await ensureEverybodyAppInSetupLocked(ctx, {
+            hubAppId: result.hubAppId,
+            name: body.data.name,
+            about: body.data.about,
+            icon: body.data.icon,
+            principal,
+            authorUser,
+          }).catch((err) => ctx.log(`sync everybody app to setup failed: ${err instanceof Error ? err.message : String(err)}`));
+        } else {
+          await removeAppFromSetupLocked(ctx, {
+            hubAppId: result.hubAppId,
+            words: `Moved "${body.data.name}" to optional company apps.`,
+            principal,
+            authorUser,
+          }).catch((err) => ctx.log(`remove opt_in app from setup failed: ${err instanceof Error ? err.message : String(err)}`));
+        }
+      }
       if (isEditor(principal) || result.state === "live") {
         ctx.auth.audit(c, `Released app ${body.data.name} (r${result.release})`, {
           user: authorUser,
@@ -326,6 +358,18 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
   app.post("/api/apps/:id/share", ctx.auth.requireAuth(), (c) => handleShare(c, c.req.param("id")));
 
   // -- installs --------------------------------------------------------------
+
+  app.post("/api/apps/sync-installs", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, SyncInstallsBodySchema);
+    if (!body.ok) return body.response;
+    const installs = ctx.store.syncUserHubInstalls(
+      user.id,
+      body.data.installed.map((i) => ({ appId: i.hubAppId, release: i.release })),
+    );
+    return c.json({ ok: true, count: installs.length });
+  });
 
   app.post("/api/apps/:id/install", ctx.auth.requireAuth(), async (c) => {
     const user = requireUser(c);
@@ -391,6 +435,13 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, WithdrawBodySchema);
     if (!body.ok) return body.response;
     const updated = ctx.store.updateHubAppState(id, "withdrawn", { recalled: false, reason: body.data.reason });
+    const principal = c.get("principal");
+    await removeAppFromSetupLocked(ctx, {
+      hubAppId: id,
+      words: `Turned off "${record.name}": ${body.data.reason}`,
+      principal,
+      authorUser: principalUser(principal),
+    }).catch((err) => ctx.log(`remove withdrawn app from setup failed: ${err instanceof Error ? err.message : String(err)}`));
     ctx.auth.audit(c, `Withdrew app ${record.name}`, { detail: `${id}: ${body.data.reason}` });
     return c.json({ ok: true, app: updated });
   });
@@ -420,6 +471,12 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         ctx.auth.audit(c, `Recalled app ${res.app.name}`, {
           detail: `${id}: ${body.data.reason}${res.closedApprovals > 0 ? ` (closed ${res.closedApprovals} waiting approval${res.closedApprovals === 1 ? "" : "s"})` : ""}`,
         });
+        await removeAppFromSetupLocked(ctx, {
+          hubAppId: id,
+          words: `Removed "${res.app.name}" from everybody: ${body.data.reason}`,
+          principal,
+          authorUser: actor,
+        }).catch((err) => ctx.log(`remove recalled app from setup failed: ${err instanceof Error ? err.message : String(err)}`));
       }
       return c.json({ ok: true, mode: res.mode, closedApprovals: res.closedApprovals, app: res.app });
     } catch (err) {

@@ -19,13 +19,15 @@ export function systemOf(userAgent: string): System {
   return "other";
 }
 
-/** The file for each system, by the end of its name. The names come from apps/mac/scripts/build.sh, apps/mac/scripts/build-linux.sh, and release.yml. */
+/** The file for each system, by the end of its name. The names come from apps/mac/scripts/build*.{sh,ps1} and release.yml. */
 const FILES: Record<string, RegExp> = {
   mac: /^Helm_[\w.-]+_aarch64\.dmg$/,
   linux: /^Helm_[\w.-]+_amd64\.AppImage$/,
   deb: /^Helm_[\w.-]+_amd64\.deb$/,
   "linux-arm64": /^Helm_[\w.-]+_aarch64\.AppImage$/,
   "deb-arm64": /^Helm_[\w.-]+_arm64\.deb$/,
+  windows: /^Helm_[\w.-]+_x64\.exe$/,
+  "windows-zip": /^Helm_[\w.-]+_x64\.zip$/,
   android: /^helm-android-[\w.-]+\.apk$/,
 };
 

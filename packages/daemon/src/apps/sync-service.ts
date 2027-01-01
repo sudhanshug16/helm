@@ -16,6 +16,7 @@ import {
   type AppDoc,
   type AppId,
   type AppOrigin,
+  type AppRemovedNotice,
   type AppSummary,
   type AppVersionSummaryDto,
   type CompanySetupStatus,
@@ -64,6 +65,9 @@ import {
 const PENDING_SHARES_KEY = "local.company.pendingShares";
 /** Stable share request ids persisted before the first HTTP attempt so crashes/retries never duplicate Hub apps. */
 const PENDING_SHARE_REQUESTS_KEY = "local.company.pendingShareRequests";
+/** Dismissible notices shown in Apps Home when a company app is withdrawn or recalled. */
+const APP_REMOVED_NOTICES_KEY = "company.apps.notices";
+const MAX_REMOVED_NOTICES = 20;
 
 /** Deterministic local AppId for a Hub app so two offline devices install to the exact same id. */
 export function hubLocalAppId(hubAppId: HubAppId, epoch?: number): AppId {
@@ -87,6 +91,8 @@ export interface AppSyncDeps {
   which?: (command: string) => string | null | undefined;
   dataDir?: string;
   purgeAppCache?: () => void | Promise<void>;
+  /** Best-effort screenshot capture when sharing an app (returns data:image/png;base64,... URIs). */
+  captureScreenshots?: (appId: AppId, doc: AppDoc) => Promise<string[]>;
   onNotice?: (message: string) => void;
   logger?: Logger;
   /** Maximum random jitter (ms) before periodic sync polls Hub. Defaults to 3000ms (0 in tests). */
@@ -179,7 +185,86 @@ export class AppSyncService {
     const why = formatAdminRecallMessage(recall.reason);
     const news = scrubPlainWords(`Removed "${app.name}". ${why} Your own additions stay readable in history.`, 280);
     setup.recordCompanyNews(releaseNum, news);
+    this.recordRemovedNotice({
+      hubAppId: recall.hubAppId,
+      appName: app.name,
+      kind: "recalled",
+      reason: recall.reason || "Removed by your company.",
+    });
     this.clearPendingShare(recall.hubAppId);
+  }
+
+  /** List dismissible notices for company apps that were turned off or recalled. */
+  listRemovedNotices(): AppRemovedNotice[] {
+    if (!this.deps) return [];
+    const raw = this.deps.core.settings.get<unknown>(APP_REMOVED_NOTICES_KEY, []);
+    if (!Array.isArray(raw)) return [];
+    const out: AppRemovedNotice[] = [];
+    for (const item of raw) {
+      if (
+        isObj(item) &&
+        typeof item.id === "string" &&
+        typeof item.hubAppId === "string" &&
+        typeof item.appName === "string" &&
+        (item.kind === "withdrawn" || item.kind === "recalled") &&
+        typeof item.reason === "string" &&
+        typeof item.at === "string"
+      ) {
+        out.push({
+          id: item.id,
+          hubAppId: item.hubAppId as HubAppId,
+          appName: item.appName,
+          kind: item.kind,
+          reason: item.reason,
+          at: item.at,
+        });
+      }
+    }
+    return out;
+  }
+
+  private recordRemovedNotice(input: {
+    hubAppId: HubAppId;
+    appName: string;
+    kind: "withdrawn" | "recalled";
+    reason: string;
+  }): void {
+    if (!this.deps) return;
+    const at = this.deps.core.clock().toISOString();
+    const reason = scrubPlainWords(input.reason || "It was turned off by your company.", 220);
+    const id = `notice_${sha256Hex(`${input.hubAppId}|${input.kind}|${reason}`).slice(0, 16)}`;
+    const existing = this.listRemovedNotices().filter((n) => n.id !== id && n.hubAppId !== input.hubAppId);
+    const next: AppRemovedNotice[] = [
+      { id, hubAppId: input.hubAppId, appName: input.appName, kind: input.kind, reason, at },
+      ...existing,
+    ].slice(0, MAX_REMOVED_NOTICES);
+    this.deps.core.settings.set(APP_REMOVED_NOTICES_KEY, next);
+  }
+
+  dismissRemovedNotice(noticeId: string): void {
+    if (!this.deps) return;
+    const existing = this.listRemovedNotices();
+    const next = existing.filter((n) => n.id !== noticeId);
+    if (next.length !== existing.length) {
+      this.deps.core.settings.set(APP_REMOVED_NOTICES_KEY, next);
+    }
+  }
+
+  /** Report this computer's currently installed company apps to the Hub so usage counts stay accurate. */
+  async reportInstalledApps(signal?: AbortSignal): Promise<void> {
+    if (!this.deps || !this.hubApps || !this.hubApps.active) return;
+    const installed: { hubAppId: HubAppId; release: number }[] = [];
+    const seen = new Set<string>();
+    for (const app of this.deps.core.apps.list()) {
+      const hubAppId = app.origin?.hubAppId;
+      if (!hubAppId || seen.has(hubAppId)) continue;
+      seen.add(hubAppId);
+      installed.push({ hubAppId, release: app.origin!.release });
+    }
+    const ok = await this.hubApps.syncInstalls(installed, signal);
+    if (!ok) {
+      this.deps.logger?.debug("could not report installed company apps to Hub", { area: "apps-sync" });
+    }
   }
 
   private getOrCreateShareRequestId(appId: AppId, fingerprint: string): string {
@@ -367,7 +452,8 @@ export class AppSyncService {
       const refreshed = deps.core.apps.require(existing.id);
       const loaded = refreshed.headVersionId ? deps.core.apps.getVersion(refreshed.headVersionId) : undefined;
       if (!loaded) throw new HelmError("not_found", `App ${existing.id} has no readable version.`);
-      void hubApps.recordInstall(input.hubAppId, release.release, signal);
+      await hubApps.recordInstall(input.hubAppId, release.release, signal);
+      await this.reportInstalledApps(signal);
       return {
         summary: toAppSummary(refreshed, loaded.doc),
         doc: loaded.doc,
@@ -401,7 +487,8 @@ export class AppSyncService {
       origin,
     });
     deps.core.apps.putBaseSnapshot(appId, origin, baseDoc, release.words);
-    void hubApps.recordInstall(input.hubAppId, release.release, signal);
+    await hubApps.recordInstall(input.hubAppId, release.release, signal);
+    await this.reportInstalledApps(signal);
 
     return {
       summary: toAppSummary(created.app, created.doc),
@@ -462,6 +549,16 @@ export class AppSyncService {
     );
     const requestId = this.getOrCreateShareRequestId(app.id, shareFingerprint);
 
+    let screenshots: string[] | undefined;
+    if (deps.captureScreenshots) {
+      try {
+        const captured = await deps.captureScreenshots(app.id, shareDoc);
+        if (captured.length > 0) screenshots = captured;
+      } catch (err) {
+        deps.logger?.debug("share screenshot capture skipped", { area: "apps-sync", appId: app.id, error: errorMessage(err) });
+      }
+    }
+
     const res = await hubApps.shareApp(
       {
         ...(app.origin?.hubAppId ? { hubAppId: app.origin.hubAppId } : {}),
@@ -472,6 +569,7 @@ export class AppSyncService {
         audience: input.audience,
         words: releaseWords,
         doc: shareDoc,
+        ...(screenshots ? { screenshots } : {}),
       },
       signal,
     );
@@ -678,6 +776,7 @@ export class AppSyncService {
       }
     }
 
+    await this.reportInstalledApps(signal);
     return { checked, updated, conflicts };
   }
 
@@ -696,6 +795,14 @@ export class AppSyncService {
       // Unchanged locally: remove from active apps, keeping history in app_versions, and tell them why.
       deps.core.apps.delete(app.id);
       setup.recordCompanyNews(release, `Removed "${app.name}": ${cleanReason}`);
+      if (app.origin?.hubAppId) {
+        this.recordRemovedNotice({
+          hubAppId: app.origin.hubAppId,
+          appName: app.name,
+          kind: "withdrawn",
+          reason: cleanReason,
+        });
+      }
       return true;
     }
 
@@ -1003,7 +1110,7 @@ export class AppSyncService {
       });
       deps.core.apps.putBaseSnapshot(appId, origin, baseDoc, rel.words);
       deps.core.setupItems.upsert({ kind: "app", itemId: spec.itemId, base: { hubAppId, release: rel.release, appId }, release: setupRelease, state: "on", conflicts: [] });
-      void hubApps.recordInstall(hubAppId, rel.release, opts.signal);
+      await hubApps.recordInstall(hubAppId, rel.release, opts.signal);
       return {
         updated: true,
         conflict: false,
@@ -1263,7 +1370,9 @@ export class AppSyncService {
     needsAgreement?: string[];
   }> {
     const { setup } = this.requireAttached();
-    return setup.sync({ agreed: input.agreed ?? [], signal });
+    const res = await setup.sync({ agreed: input.agreed ?? [], signal });
+    await this.reportInstalledApps(signal);
+    return res;
   }
 
   async setupGoBack(

@@ -2,7 +2,7 @@ import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, type HubInvite, t
 import { Hono } from "hono";
 import { acceptInvite, openInvite } from "../accounts";
 import type { HubEnv } from "../auth";
-import { hubId, parseJsonBody, type HubContext } from "../context";
+import { getCompanyProfile, hubId, parseJsonBody, type HubContext } from "../context";
 import { createDownloads, systemOf } from "../downloads";
 import { JOIN_PAGE_CSP, renderJoinPage } from "../join-page";
 import { getCurrentSetupDoc } from "../setup-git";
@@ -26,9 +26,6 @@ function setupCommands(ctx: HubContext): HubTemplateCommand[] {
   return out;
 }
 
-/** Shown to someone who joins. */
-const hubName = (ctx: HubContext): string => new URL(ctx.publicUrl).host;
-
 /** What an invite link opens, before anybody is signed in, and who has joined. The links are made in `accounts.ts`. */
 export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
@@ -39,7 +36,8 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("X-Robots-Tag", "noindex");
     c.header("Referrer-Policy", "no-referrer");
     c.header("Content-Security-Policy", JOIN_PAGE_CSP);
-    return c.html(renderJoinPage(hubName(ctx), systemOf(c.req.header("user-agent") ?? "")));
+    const company = getCompanyProfile(ctx);
+    return c.html(renderJoinPage(company.name, systemOf(c.req.header("user-agent") ?? ""), company.icon));
   });
 
   const download = createDownloads(ctx.fetch);
@@ -52,7 +50,16 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("Cache-Control", "no-store");
     const opened = openInvite(ctx, body.data.token);
     if ("error" in opened) return c.json(opened, 410);
-    return c.json({ hubId: hubId(ctx), hubName: hubName(ctx), email: opened.user.email, name: opened.user.name, expiresAt: opened.invite.expiresAt, commands: setupCommands(ctx) } satisfies HubInvite);
+    const company = getCompanyProfile(ctx);
+    return c.json({
+      hubId: hubId(ctx),
+      hubName: company.name,
+      ...(company.icon ? { hubIcon: company.icon } : {}),
+      email: opened.user.email,
+      name: opened.user.name,
+      expiresAt: opened.invite.expiresAt,
+      commands: setupCommands(ctx),
+    } satisfies HubInvite);
   });
 
   app.post("/api/invites/accept", async (c) => {

@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   Building2,
-  Check,
   CheckCircle2,
+  ChevronRight,
   Circle,
   HelpCircle,
   History,
@@ -24,8 +24,10 @@ import {
   type SetupItemKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { HubAccountPanel } from "../components/HubAccountPanel";
+import { JoinHubPanel } from "../components/HubJoin";
 import { cx, Modal, Panel, Pill, Spinner } from "../components/ui";
-import { companyApi, type CompanyApi } from "../lib/helm-client";
+import { companyApi, hubAutomationsApi, type CompanyApi, type HubAutomationsApi } from "../lib/helm-client";
 import { useHelmStore } from "../store/useHelmStore";
 import { HubSettings } from "./HubSettings";
 import {
@@ -38,6 +40,7 @@ import {
 
 export interface CompanySettingsInitial {
   status?: CompanySetupStatus;
+  hubStatus?: HubStatus;
   approvals?: HubApprovalItem[];
   releases?: { number: number; at: string; author: string; words: string; itemCount: number }[];
   now?: number;
@@ -46,6 +49,7 @@ export interface CompanySettingsInitial {
 
 export interface CompanySettingsProps {
   api?: CompanyApi;
+  hubApi?: HubAutomationsApi;
   initial?: CompanySettingsInitial;
 }
 
@@ -56,15 +60,52 @@ const ITEM_STATE_BADGE: Record<CompanySetupItemStatus["state"], { label: string;
   conflict: { label: "Needs your choice", tone: "warn" },
 };
 
-export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps = {}) {
+const SAFE_IMG_RE = /^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i;
+
+function safeImgSrc(src: string | undefined): string {
+  const s = (src ?? "").trim();
+  if (!s) return "";
+  if (SAFE_IMG_RE.test(s)) return s;
+  if (s.startsWith("/api/") && !s.includes("..")) return s;
+  return "";
+}
+
+function roleLabel(role: CompanySetupStatus["role"]): string {
+  if (role === "admin") return "Admin";
+  if (role === "editor") return "Editor";
+  return "Person";
+}
+
+function CompanyMark({ icon, name }: { icon?: string; name?: string }) {
+  const trimmed = (icon ?? "").trim();
+  if (trimmed && trimmed.startsWith("data:image/")) {
+    return <img src={trimmed} alt="" className="size-8 shrink-0 rounded-lg border border-line object-cover" />;
+  }
+  if (trimmed) {
+    return (
+      <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-base">
+        {trimmed}
+      </span>
+    );
+  }
+  const initial = (name ?? "C").trim().charAt(0).toUpperCase() || "C";
+  return (
+    <span aria-hidden className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-field text-xs font-semibold text-fg">
+      {initial}
+    </span>
+  );
+}
+
+export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: CompanySettingsProps = {}) {
   const { callSystem, openSettings } = useHelmStore(
     useShallow((s) => ({ callSystem: s.callSystem, openSettings: s.openSettings })),
   );
   const api = useMemo(() => apiProp ?? companyApi(callSystem), [apiProp, callSystem]);
+  const hubApi = useMemo(() => hubApiProp ?? hubAutomationsApi(callSystem), [hubApiProp, callSystem]);
   const now = initial?.now ?? Date.now();
 
   const [status, setStatus] = useState<CompanySetupStatus | undefined>(initial?.status);
-  const [hubStatus, setHubStatus] = useState<HubStatus | undefined>();
+  const [hubStatus, setHubStatus] = useState<HubStatus | undefined>(initial?.hubStatus);
   const [statusLoading, setStatusLoading] = useState(!initial?.status);
   const [statusError, setStatusError] = useState<string>();
   const [unavailable, setUnavailable] = useState(false);
@@ -74,17 +115,22 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
     { number: number; at: string; author: string; words: string; itemCount: number }[] | undefined
   >(initial?.releases);
 
+  const [decisionDrafts, setDecisionDrafts] = useState<Record<string, { word: string; trustAuthor: boolean }>>({});
+  const [lightbox, setLightbox] = useState<{ title: string; src: string }>();
   const [busyKey, setBusyKey] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [agreeModal, setAgreeModal] = useState<string[]>();
-  const [declineTarget, setDeclineTarget] = useState<{ item: HubApprovalItem; note: string }>();
 
   const loadAll = useCallback(async () => {
     setStatusLoading(true);
     setStatusError(undefined);
     try {
-      const next = await api.setupStatus();
+      const [next, nextHub] = await Promise.all([
+        api.setupStatus(),
+        initial?.hideServerSettings ? Promise.resolve(undefined) : hubApi.hubStatus().catch(() => undefined),
+      ]);
       setStatus(next);
+      if (nextHub) setHubStatus(nextHub);
       setUnavailable(false);
       if (next.connected && next.reachable !== false && (next.role === "admin" || next.role === "editor")) {
         void api.approvalsList().then((r) => setApprovals(r.items), () => {});
@@ -100,7 +146,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
     } finally {
       setStatusLoading(false);
     }
-  }, [api]);
+  }, [api, hubApi, initial?.hideServerSettings]);
 
   const seededRef = useState(() => Boolean(initial?.status))[0];
   useEffect(() => {
@@ -163,12 +209,23 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
     ? toPlainError(status?.error || hubStatus?.error || "503", { isHub: true, lastContactAt })
     : undefined;
 
+  const companyName = status?.companyName || hubStatus?.identity?.companyName || undefined;
+  const companyIcon = status?.companyIcon || hubStatus?.identity?.companyIcon || undefined;
+
+  const getDraft = (id: string) => decisionDrafts[id] ?? { word: "", trustAuthor: false };
+  const patchDraft = (id: string, patch: Partial<{ word: string; trustAuthor: boolean }>) => {
+    setDecisionDrafts((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] ?? { word: "", trustAuthor: false }), ...patch },
+    }));
+  };
+
   return (
     <div className="flex flex-col gap-5" data-company-settings>
       {/* Top status summary */}
       {!unavailable && (
         <Panel
-          title="Company setup"
+          title={status?.connected ? (companyName || "Your company") : "Company"}
           icon={Building2}
           actions={
             status?.connected && (
@@ -200,7 +257,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
             <div className="flex flex-col gap-1.5 px-4 py-4 text-sm text-fg-2">
               <p className="font-medium text-fg">Not connected to a company yet</p>
               <p className="text-xs text-fg-3">
-                Everything in Helm works on your own. Connect with a company invite link below to get your team's apps, connections, and updates.
+                Everything in Helm works on your own. Paste your company invite link below to get your team's apps, tools, and updates.
               </p>
             </div>
           ) : companyDownPlain ? (
@@ -218,10 +275,12 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-3 px-4 py-3.5 text-xs text-fg-2">
+              {(companyName || companyIcon) && <CompanyMark icon={companyIcon} name={companyName} />}
+              {companyName && <span className="text-sm font-semibold text-fg">{companyName}</span>}
               <Pill tone="ok">Connected</Pill>
               {status.role && (
                 <Pill tone={status.role === "admin" ? "info" : "quiet"}>
-                  {status.role === "admin" ? "Admin" : status.role === "editor" ? "Editor" : "Member"}
+                  {roleLabel(status.role)}
                 </Pill>
               )}
               {status.release !== null && <span>Version {status.release}</span>}
@@ -240,6 +299,18 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
             </div>
           )}
         </Panel>
+      )}
+
+      {/* Join panel when not connected (or when opening a join link) */}
+      {!initial?.hideServerSettings && (
+        <JoinHubPanel
+          api={hubApi}
+          status={hubStatus ?? { configured: false, connected: Boolean(status?.connected), url: "", identity: null, lastSyncAt: null, lastEventPollAt: null, queuedEventsProcessed: 0, error: null, config: { url: "", apiKeyRef: "secret:hub_api_key", enabled: false, agentMode: "own_first", proxyDictation: false, syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 } }}
+          onJoined={(next) => {
+            setHubStatus(next);
+            void loadAll();
+          }}
+        />
       )}
 
       {/* First steps checklist */}
@@ -274,7 +345,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
                     }}
                     className="btn h-7 px-2.5 text-xs"
                   >
-                    {step.kind === "signin" ? "Sign in" : step.kind === "secret" ? "Add secret" : "Set up"}
+                    {step.kind === "signin" ? "Sign in" : step.kind === "secret" ? "Add key" : "Set up"}
                   </button>
                 )}
               </li>
@@ -338,9 +409,212 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
         </Panel>
       )}
 
+      {/* Pending app approvals (same card as Hub: pictures, reads, changes, connects to, what is new) */}
+      {approvals && approvals.length > 0 && (
+        <Panel
+          title="Waiting for approval"
+          icon={KeyRound}
+          actions={<Pill tone="warn">{approvals.length} waiting</Pill>}
+        >
+          <div className="divide-y divide-line" data-company-approvals>
+            {approvals.map((item) => {
+              const busy = busyKey?.startsWith(`approve:${item.id}`);
+              const draft = getDraft(item.id);
+              const shots = (item.screenshots ?? []).map(safeImgSrc).filter(Boolean);
+              const conns = item.connections ?? [];
+              const diffTitle = item.release > 1 ? `What changed since Release ${item.release - 1}` : "First release of this app";
+
+              return (
+                <div key={item.id} className="flex flex-col gap-3.5 p-4" data-approval-card={item.id}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Pill tone="warn">Waiting for approval</Pill>
+                    <p className="text-sm font-semibold text-fg">{item.name}</p>
+                    <Pill tone="info">Release {item.release}</Pill>
+                    {item.audience && (
+                      <Pill tone="quiet">{item.audience === "everybody" ? "Everybody" : "Whoever wants it"}</Pill>
+                    )}
+                    <span className="ml-auto text-xs text-fg-3">
+                      Shared by <span className="font-medium text-fg-2">{item.authorName}</span> · {formatRelativeTime(item.submittedAt, now)}
+                    </span>
+                  </div>
+
+                  {item.about && <p className="text-sm text-fg-2">{item.about}</p>}
+                  {item.words && (
+                    <div className="rounded-lg border border-line bg-field px-3 py-2 text-xs text-fg-2">
+                      <span className="font-medium text-fg">Author's note:</span> {item.words}
+                    </div>
+                  )}
+                  {item.requiresApprovalReason && (
+                    <div className="rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-fg">
+                      <span className="font-medium">Needs admin review:</span> {item.requiresApprovalReason}
+                    </div>
+                  )}
+
+                  {/* Preview pictures */}
+                  {shots.length > 0 ? (
+                    <div className="flex flex-wrap gap-2.5" data-approval-screenshots>
+                      {shots.map((src, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => setLightbox({ title: `${item.name} — Picture from the author (${idx + 1})`, src })}
+                          className="w-[230px] overflow-hidden rounded-xl border border-line-2 bg-field text-left transition-colors hover:border-info"
+                        >
+                          <img
+                            src={src}
+                            alt={`Picture from the author ${idx + 1} of ${item.name}`}
+                            className="aspect-[16/10] w-full bg-surface object-contain"
+                          />
+                          <div className="px-2.5 py-1.5 text-2xs text-fg-3">
+                            <span className="font-medium text-fg-2">Picture from the author</span> · Preview {idx + 1} — click to enlarge
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-line-2 bg-field px-3 py-3 text-center text-xs text-fg-3">
+                      No preview pictures attached with this submission.
+                    </div>
+                  )}
+
+                  {/* Same 4 structured safety & diff cards as Hub */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2" data-approval-facts>
+                    <div className="rounded-xl border border-line bg-field p-3 text-xs">
+                      <p className="text-2xs font-semibold tracking-wide text-fg-3 uppercase">What it reads</p>
+                      {item.reads.length > 0 ? (
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-fg-2">
+                          {item.reads.map((r, i) => <li key={i}>{r}</li>)}
+                        </ul>
+                      ) : (
+                        <p className="mt-1.5 text-fg-3">Does not read company records.</p>
+                      )}
+                    </div>
+
+                    <div className={cx("rounded-xl border bg-field p-3 text-xs", item.writes.length > 0 ? "border-warn/40" : "border-line")}>
+                      <p className={cx("text-2xs font-semibold tracking-wide uppercase", item.writes.length > 0 ? "text-warn" : "text-fg-3")}>
+                        What it changes
+                      </p>
+                      {item.writes.length > 0 ? (
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-fg-2">
+                          {item.writes.map((w, i) => <li key={i}>{w}</li>)}
+                        </ul>
+                      ) : (
+                        <p className="mt-1.5 text-ok">Read-only — does not change any data.</p>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-line bg-field p-3 text-xs">
+                      <p className="text-2xs font-semibold tracking-wide text-fg-3 uppercase">Where it connects to</p>
+                      {conns.length > 0 ? (
+                        <ul className="mt-1.5 space-y-1.5 text-fg-2">
+                          {conns.map((c, i) => (
+                            <li key={i} className="flex flex-col gap-0.5">
+                              <span className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-medium text-fg">{c.name}</span>
+                                <Pill tone={c.inCompanySetup === false ? "warn" : "ok"}>
+                                  {c.inCompanySetup === false ? "New tool" : "Company tool"}
+                                </Pill>
+                              </span>
+                              {c.url && <span className="font-mono text-2xs text-fg-3 break-all">{c.url}</span>}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="mt-1.5 text-fg-3">Uses existing company tools.</p>
+                      )}
+                    </div>
+
+                    <div className="rounded-xl border border-line bg-field p-3 text-xs">
+                      <p className="text-2xs font-semibold tracking-wide text-fg-3 uppercase">{diffTitle}</p>
+                      {item.changes.length > 0 ? (
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-fg-2">
+                          {item.changes.map((ch, i) => <li key={i}>{ch}</li>)}
+                        </ul>
+                      ) : (
+                        <p className="mt-1.5 text-fg-2">
+                          {item.words || (item.release > 1 ? "No summary provided." : "Brand new app shared for the first time.")}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Decision controls */}
+                  <div className="flex flex-col gap-2.5 rounded-xl border border-line-2 bg-field p-3">
+                    <label className="flex flex-col gap-1 text-xs text-fg-2">
+                      <span>A short word for {item.authorName} (optional when approving, helpful when declining)</span>
+                      <input
+                        type="text"
+                        value={draft.word}
+                        onChange={(e) => patchDraft(item.id, { word: e.target.value })}
+                        placeholder="e.g. Looks good, or please add a confirmation before messaging drivers"
+                        className="field h-8 text-xs"
+                      />
+                    </label>
+                    <label className="flex items-start gap-2 text-xs text-fg-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={draft.trustAuthor}
+                        onChange={(e) => patchDraft(item.id, { trustAuthor: e.target.checked })}
+                        className="mt-0.5 shrink-0"
+                      />
+                      <span>
+                        <strong className="text-fg">Trust {item.authorName} for future updates</strong> — their next releases go live right away, except when they add scripts, local commands, or new write tools.
+                      </span>
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(`approve:${item.id}:yes`, async () => {
+                            await api.approvalsDecide({
+                              id: item.id,
+                              approve: true,
+                              ...(draft.word.trim() ? { word: draft.word.trim() } : {}),
+                              ...(draft.trustAuthor ? { trustAuthor: true } : {}),
+                            });
+                            setApprovals((prev) => prev?.filter((a) => a.id !== item.id));
+                            setNotice(
+                              draft.trustAuthor
+                                ? `Approved "${item.name}" and trusted ${item.authorName}.`
+                                : `Approved "${item.name}" and made it live.`,
+                            );
+                          })
+                        }
+                        className="btn btn-primary h-8 px-3 text-xs"
+                      >
+                        <ThumbsUp size={12} /> Approve &amp; make live
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void run(`approve:${item.id}:no`, async () => {
+                            await api.approvalsDecide({
+                              id: item.id,
+                              approve: false,
+                              ...(draft.word.trim() ? { word: draft.word.trim() } : {}),
+                            });
+                            setApprovals((prev) => prev?.filter((a) => a.id !== item.id));
+                            setNotice(`Declined "${item.name}".`);
+                          })
+                        }
+                        className="btn btn-ghost h-8 px-2.5 text-xs text-bad"
+                      >
+                        <ThumbsDown size={12} /> Decline
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
+
       {/* What you have from the company */}
       {status?.connected && (
-        <Panel title="What you have from the company" icon={Building2}>
+        <Panel title={companyName ? `What you have from ${companyName}` : "What you have from the company"} icon={Building2}>
           {groupedItems.length === 0 ? (
             <p className="px-4 py-6 text-center text-xs text-fg-3">
               Nothing shared in the company setup yet.
@@ -366,21 +640,23 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
                             </p>
                           </div>
                           <Pill tone={badge.tone}>{badge.label}</Pill>
-                          <button
-                            type="button"
-                            disabled={busyKey === key}
-                            onClick={() =>
-                              void run(key, async () => {
-                                const res = await api.setupGoBack({ kind: item.kind as SetupItemKind, itemId: item.itemId });
-                                setStatus(res.status);
-                                setNotice(`Restored "${item.label}".`);
-                              })
-                            }
-                            className="btn h-7 px-2.5 text-xs"
-                          >
-                            {busyKey === key ? <Spinner size={11} /> : <RotateCcw size={11} />}
-                            Go back
-                          </button>
+                          {item.release > 1 && (
+                            <button
+                              type="button"
+                              disabled={busyKey === key}
+                              onClick={() =>
+                                void run(key, async () => {
+                                  const res = await api.setupGoBack({ kind: item.kind as SetupItemKind, itemId: item.itemId });
+                                  setStatus(res.status);
+                                  setNotice(`Restored "${item.label}".`);
+                                })
+                              }
+                              className="btn h-7 px-2.5 text-xs"
+                            >
+                              {busyKey === key ? <Spinner size={11} /> : <RotateCcw size={11} />}
+                              Go back
+                            </button>
+                          )}
                         </li>
                       );
                     })}
@@ -396,9 +672,8 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
       {status?.connected && status.news.length > 0 && (
         <Panel title="What's new" icon={Sparkles}>
           <ul className="divide-y divide-line" data-company-news>
-            {status.news.map((entry) => (
-              <li key={`${entry.release}-${entry.at}`} className="flex items-start gap-3 px-4 py-3 text-sm">
-                <span className="pill shrink-0">v{entry.release}</span>
+            {status.news.map((entry, idx) => (
+              <li key={`${entry.release}-${entry.at}-${idx}`} className="flex items-start gap-3 px-4 py-3 text-sm">
                 <p className="min-w-0 flex-1 text-fg-2">{entry.words}</p>
                 <span className="shrink-0 text-2xs text-fg-3">{formatRelativeTime(entry.at, now)}</span>
               </li>
@@ -407,74 +682,9 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
         </Panel>
       )}
 
-      {/* Pending app approvals (admins & editors) */}
-      {approvals && approvals.length > 0 && (
-        <Panel title="Waiting for approval" icon={KeyRound}>
-          <ul className="divide-y divide-line" data-company-approvals>
-            {approvals.map((item) => {
-              const busy = busyKey?.startsWith(`approve:${item.id}`);
-              return (
-                <li key={item.id} className="flex flex-col gap-2.5 px-4 py-3.5">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <div>
-                      <p className="text-sm font-semibold text-fg">{item.name}</p>
-                      <p className="text-xs text-fg-3">
-                        By {item.authorName} · {formatRelativeTime(item.submittedAt, now)}
-                      </p>
-                    </div>
-                    <Pill tone="warn">Waiting</Pill>
-                  </div>
-                  {item.about && <p className="text-xs text-fg-2">{item.about}</p>}
-                  {item.words && <p className="text-xs text-fg-2">What's new: {item.words}</p>}
-                  {(item.reads.length > 0 || item.writes.length > 0) && (
-                    <div className="rounded-lg border border-line bg-field p-2.5 text-xs text-fg-2">
-                      {item.reads.length > 0 && <p>Reads: {item.reads.join(", ")}</p>}
-                      {item.writes.length > 0 && <p className="mt-0.5 text-warn">Can change: {item.writes.join(", ")}</p>}
-                    </div>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void run(`approve:${item.id}:yes`, async () => {
-                          await api.approvalsDecide({ id: item.id, approve: true });
-                          setApprovals((prev) => prev?.filter((a) => a.id !== item.id));
-                          setNotice(`Approved "${item.name}".`);
-                        })
-                      }
-                      className="btn btn-primary h-7 px-3 text-xs"
-                    >
-                      <ThumbsUp size={12} /> Approve
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void run(`approve:${item.id}:trust`, async () => {
-                          await api.approvalsDecide({ id: item.id, approve: true, trustAuthor: true });
-                          setApprovals((prev) => prev?.filter((a) => a.id !== item.id));
-                          setNotice(`Approved "${item.name}" and trusted ${item.authorName}.`);
-                        })
-                      }
-                      className="btn h-7 px-2.5 text-xs"
-                    >
-                      <Check size={12} /> Approve &amp; trust author
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setDeclineTarget({ item, note: "" })}
-                      className="btn btn-ghost h-7 px-2.5 text-xs text-bad"
-                    >
-                      <ThumbsDown size={12} /> Decline
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </Panel>
+      {/* This device & your computers (when connected) */}
+      {!initial?.hideServerSettings && status?.connected && (
+        <HubAccountPanel key={hubStatus?.identity?.userId ?? "connected"} api={hubApi} />
       )}
 
       {/* Company setup release history (admins & editors) */}
@@ -494,8 +704,26 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
         </Panel>
       )}
 
-      {/* Underlying Hub server / account / invite join settings */}
-      {!initial?.hideServerSettings && <HubSettings onStatusChange={setHubStatus} />}
+      {/* Advanced server / cloud computer / sync settings — always closed by default */}
+      {!initial?.hideServerSettings && (
+        <details className="group rounded-xl border border-line bg-surface" data-company-advanced>
+          <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-sm font-medium text-fg-2 select-none hover:text-fg">
+            <ChevronRight size={15} className="shrink-0 text-fg-3 transition-transform group-open:rotate-90" />
+            <span>Advanced</span>
+            <span className="ml-auto text-xs font-normal text-fg-3">Manual server connection, cloud computer, and sync settings</span>
+          </summary>
+          <div className="flex flex-col gap-4 border-t border-line p-4">
+            <HubSettings api={hubApi} mode="advanced" onStatusChange={setHubStatus} {...(hubStatus ? { initial: { status: hubStatus } } : {})} />
+          </div>
+        </details>
+      )}
+
+      {/* Lightbox for approval preview pictures */}
+      {lightbox && (
+        <Modal title={lightbox.title} onClose={() => setLightbox(undefined)} width={860}>
+          <img src={lightbox.src} alt={lightbox.title} className="max-h-[72vh] w-full rounded-lg object-contain" />
+        </Modal>
+      )}
 
       {/* Local command consent modal (when company setup adds stdio servers) */}
       {agreeModal && (
@@ -526,51 +754,6 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
               </button>
             </div>
           </div>
-        </Modal>
-      )}
-
-      {/* Decline approval modal */}
-      {declineTarget && (
-        <Modal
-          title={`Decline ${declineTarget.item.name}?`}
-          description="Leave a short note so the author knows what to change."
-          onClose={() => setDeclineTarget(undefined)}
-          width={440}
-        >
-          <form
-            className="flex flex-col gap-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              const target = declineTarget;
-              setDeclineTarget(undefined);
-              void run(`approve:${target.item.id}:no`, async () => {
-                await api.approvalsDecide({
-                  id: target.item.id,
-                  approve: false,
-                  ...(target.note.trim() ? { word: target.note.trim() } : {}),
-                });
-                setApprovals((prev) => prev?.filter((a) => a.id !== target.item.id));
-                setNotice(`Declined "${target.item.name}".`);
-              });
-            }}
-          >
-            <textarea
-              autoFocus
-              rows={3}
-              placeholder="e.g. Please remove the delete button before sharing with everyone."
-              value={declineTarget.note}
-              onChange={(e) => setDeclineTarget({ ...declineTarget, note: e.target.value })}
-              className="field text-sm"
-            />
-            <div className="flex justify-end gap-2">
-              <button type="button" className="btn" onClick={() => setDeclineTarget(undefined)}>
-                Cancel
-              </button>
-              <button type="submit" className="btn btn-danger">
-                Decline
-              </button>
-            </div>
-          </form>
         </Modal>
       )}
     </div>

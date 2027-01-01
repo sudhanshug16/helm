@@ -1,10 +1,17 @@
 namespace helm.engine
 
 test "helmd finds the person's tools, and what was in PATH stays first" {
-    let path = search_path("/usr/bin:/bin:/usr/bin", "/Users/a")
-    assert path.starts_with("/usr/bin:/bin:/opt/homebrew/bin:")
-    assert path.contains(":/Users/a/.bun/bin:")
-    assert path.ends_with(":/usr/sbin:/sbin")
+    if std.os.target() is .Windows {
+        let path = search_path("C:\\Windows\\System32;C:\\Windows\\System32", "C:\\Users\\a")
+        assert path.starts_with("C:\\Windows\\System32;")
+        assert path.contains(";C:\\Users\\a\\.bun\\bin;")
+        assert !path.contains("/opt/homebrew/bin")
+    } else {
+        let path = search_path("/usr/bin:/bin:/usr/bin", "/Users/a")
+        assert path.starts_with("/usr/bin:/bin:/opt/homebrew/bin:")
+        assert path.contains(":/Users/a/.bun/bin:")
+        assert path.ends_with(":/usr/sbin:/sbin")
+    }
 }
 
 test "a name is in the environment once, with the new value" {

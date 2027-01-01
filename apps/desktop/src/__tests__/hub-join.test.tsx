@@ -179,7 +179,7 @@ test("signing out a device says what stops with it while its key is in use", asy
   const warned: string[] = [];
   for (const { id } of devices) {
     await click(container.querySelector(`button[aria-label="Sign out ${id}"]`)!);
-    if (container.querySelector('[role="alert"]')?.textContent?.includes("still in use. All that has it stops, also Claude Code, Codex and helm hub in a terminal")) warned.push(id);
+    if (container.querySelector('[role="alert"]')?.textContent?.includes("still active. Everything signed in with it stops, including Claude Code, Codex and helm hub in a terminal")) warned.push(id);
   }
   expect(warned).toEqual(["old-key"]);
 });
@@ -202,7 +202,7 @@ describe("what the company set up", () => {
 
   test("names agents, habits, skills and the container", () => {
     const items = companyItems({ agents: ["Claude Team", "Codex"].map((name) => ({ name, ready: true, message: "" })), template, appliedVersion: "1.0.0", status: status({ identity: { ...identity, cloudPod: null, availableRegions: [region] as never } }) });
-    expect(items.map(({ title, done }) => [title, done])).toEqual([["Claude Team, Codex", true], ["2 habits and 1 skill", true], ["Your always-on container", false]]);
+    expect(items.map(({ title, done }) => [title, done])).toEqual([["Claude Team, Codex", true], ["2 habits and 1 skill", true], ["Your always-on cloud computer", false]]);
     expect(items[2]!.detail).toBe("Starts by itself");
   });
 

@@ -97,6 +97,7 @@ export function appsApi(callSystem: CallSystemFn) {
     goBack: (input: Params<"apps.goBack">, signal?: AbortSignal) => callSystem("apps.goBack", input, signal),
     bindSlot: (input: Params<"apps.bindSlot">, signal?: AbortSignal) => callSystem("apps.bindSlot", input, signal),
     dismissNews: (appId: Params<"apps.dismissNews">["appId"], signal?: AbortSignal) => callSystem("apps.dismissNews", { appId }, signal),
+    dismissNotice: (noticeId: string, signal?: AbortSignal) => callSystem("apps.dismissNotice", { noticeId }, signal),
     keep: (input: Params<"apps.keep">, signal?: AbortSignal) => callSystem("apps.keep", input, signal),
     page: (input: Params<"apps.page">, signal?: AbortSignal) => callSystem("apps.page", input, signal),
     action: (input: Params<"apps.action">, signal?: AbortSignal) => callSystem("apps.action", input, signal),

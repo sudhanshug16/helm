@@ -55,6 +55,7 @@ import {
   AppsCreateInputSchema,
   AppsEditInputSchema,
   AppsEditResultSchema,
+  AppRemovedNoticeSchema,
   AppsPageInputSchema,
   AppsPageResultSchema,
   AppsSaveDocInputSchema,
@@ -881,7 +882,10 @@ export const DaemonSystemMethods = {
   /* unified apps (store, runtime, sharing) & company setup */
   "apps.list": method(
     z.object({ includeDeleted: z.boolean().optional() }).default({}),
-    z.object({ items: z.array(AppSummarySchema) }),
+    z.object({
+      items: z.array(AppSummarySchema),
+      notices: z.array(AppRemovedNoticeSchema).optional(),
+    }),
     "List this person's apps (personal and from the company).",
   ),
   "apps.get": method(
@@ -938,6 +942,11 @@ export const DaemonSystemMethods = {
     z.object({ appId: AppIdSchema }),
     z.object({ summary: AppSummarySchema }),
     "Dismiss an app's 'What's new' update banner.",
+  ),
+  "apps.dismissNotice": method(
+    z.object({ noticeId: z.string().min(1) }),
+    z.object({ ok: z.literal(true) }),
+    "Dismiss a notice about a company app that was turned off.",
   ),
   "apps.keep": method(
     z.object({

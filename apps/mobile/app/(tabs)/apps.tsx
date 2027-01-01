@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, Switch, Text, TextInput, View } from "rea
 import { useFocusEffect, useRouter, type Href } from "expo-router";
 import {
   isTerminalRunStatus, NOBODY,
-  type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
+  type AppRemovedNotice, type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
 } from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, OfflineBanner, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
@@ -102,6 +102,8 @@ export default function AppsScreen() {
   const [search, setSearch] = useState("");
   const [newIdea, setNewIdea, clearNewIdea] = useDraft("apps.home.prompt", "");
   const [apps, setApps] = useState<AppSummary[]>();
+  const [removedNotices, setRemovedNotices] = useState<AppRemovedNotice[]>([]);
+  const [companyName, setCompanyName] = useState<string>();
   const [catalogue, setCatalogue] = useState<HubCatalogueApp[]>();
   const [savedAt, setSavedAt] = useState<string>();
   const [schedules, setSchedules] = useState<TriggerView[]>();
@@ -133,11 +135,14 @@ export default function AppsScreen() {
       try {
         if (which === "apps") {
           const api = pod.appsApi();
-          const [listRes, catRes] = await Promise.all([
+          const [listRes, catRes, compRes] = await Promise.all([
             api.list({}),
             api.catalogue().catch(() => ({ items: [] as HubCatalogueApp[], role: null })),
+            pod.companyApi().setupStatus().catch(() => null),
           ]);
           setApps(listRes.items);
+          setRemovedNotices(listRes.notices ?? []);
+          if (compRes?.companyName) setCompanyName(compRes.companyName);
           setCatalogue(catRes.items);
           const url = pod.getSnapshot().url;
           if (url) {
@@ -178,6 +183,11 @@ export default function AppsScreen() {
     } finally {
       setRefreshing(false);
     }
+  }
+
+  async function dismissRemovedNotice(noticeId: string) {
+    setRemovedNotices((cur) => cur.filter((n) => n.id !== noticeId));
+    await pod.appsApi().dismissNotice(noticeId).catch(() => undefined);
   }
 
   async function startNewApp() {
@@ -517,6 +527,17 @@ export default function AppsScreen() {
             </View>
           ) : (
             <View style={{ gap: 14 }}>
+              {/* Notices when a company app was turned off */}
+              {removedNotices.map((n) => (
+                <Banner
+                  key={n.id}
+                  tone="gold"
+                  title={`${n.appName} was ${n.kind === "recalled" ? "removed" : "turned off"} by ${companyName || "your company"}`}
+                  body={n.reason}
+                  action={<Button size="sm" label="Dismiss" onPress={() => void dismissRemovedNotice(n.id)} />}
+                />
+              ))}
+
               {/* Search box */}
               <View
                 style={{
@@ -601,7 +622,10 @@ export default function AppsScreen() {
                 <View style={{ gap: 16 }}>
                   {companyApps.length > 0 ? (
                     <View style={{ gap: 10 }}>
-                      <SectionHeader title="From your company" detail={String(companyApps.length)} />
+                      <SectionHeader
+                        title={companyName ? `From ${companyName}` : "From your company"}
+                        detail={String(companyApps.length)}
+                      />
                       {companyApps.map(appRow)}
                     </View>
                   ) : null}
@@ -615,7 +639,10 @@ export default function AppsScreen() {
 
                   {moreFromCompany.length > 0 ? (
                     <View style={{ gap: 10 }}>
-                      <SectionHeader title="More from the company" detail={String(moreFromCompany.length)} />
+                      <SectionHeader
+                        title={companyName ? `More from ${companyName}` : "More from the company"}
+                        detail={String(moreFromCompany.length)}
+                      />
                       {moreFromCompany.map((item) => (
                         <View key={item.hubAppId} style={[s.panel, { gap: 10, padding: 14 }]}>
                           <View style={s.row}>

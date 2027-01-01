@@ -2,6 +2,7 @@
 // signalfd, bundle metadata, autostart, Ardia launch, and the main poll() loop.
 #define _GNU_SOURCE
 #include "HelmLinux.h"
+#include "HelmCommon.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -63,24 +64,15 @@ static void queue_push(const uint8_t *bytes, size_t len) {
 }
 
 void HelmLinuxPost(const char *to, const char *kind, const char *data) {
-    size_t a = strlen(to);
-    size_t b = strlen(kind);
-    size_t c = data ? strlen(data) : 0;
-    size_t total = a + 1 + b + 1 + c;
-    uint8_t *buf = malloc(total);
+    size_t total = 0;
+    uint8_t *buf = HelmPackMessage(to, kind, data, &total);
     if (!buf) return;
-    memcpy(buf, to, a);
-    buf[a] = 0;
-    memcpy(buf + a + 1, kind, b);
-    buf[a + 1 + b] = 0;
-    if (c) memcpy(buf + a + 1 + b + 1, data, c);
     queue_push(buf, total);
     free(buf);
 }
 
 int64_t HelmLinuxGive(const char *text, size_t len, uint8_t *out, size_t room) {
-    if (len > 0 && len <= room && text && out) memcpy(out, text, len);
-    return (int64_t)len;
+    return HelmGiveBytes(text, len, out, room);
 }
 
 void helm_post(const uint8_t *message, size_t length) {
