@@ -347,7 +347,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     const userDir = rec.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
     const envDir = join(opts.podsRootDir, userDir);
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
-    // Eight addresses each: Docker's own pools run out after about 30 networks.
+    // Eight addresses each: Docker's own pools run out after about 30 networks. deploy/cloud-pods/setup-host.sh has the range.
     const nth = rec.port - basePort;
     await containers.ensureNetwork(networkOf(rec), `10.231.${nth >> 5}.${(nth & 31) * 8}/29`);
     try {

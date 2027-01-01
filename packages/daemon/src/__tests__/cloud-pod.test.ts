@@ -87,6 +87,18 @@ test("whoever follows the commands gets a helmd that knows its version", () => {
   }
 });
 
+test("a host has the firewall before any pod, and it knows the pods' networks", async () => {
+  const setup = read("deploy/cloud-pods/setup-host.sh");
+  const [rules, start] = ["nft -f /etc/helm-pods.nft\n", "docker compose -f deploy/cloud-pods/docker-compose.yml up"].map((command) => setup.indexOf(command));
+  expect(rules).toBeGreaterThan(0);
+  expect(start).toBeGreaterThan(rules!);
+  const c = await cloud();
+  await c.asOwner("POST", "/api/cloud/pod/ensure", {});
+  const create = c.docker.calls.find(([what, how]) => what === "network" && how === "create")!;
+  const [, prefix] = setup.match(/^PODS=(\d+\.\d+\.)0\.0\/16 /m)!;
+  expect(create[create.indexOf("--subnet") + 1]).toStartWith(prefix!);
+});
+
 test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
   const home = tempDir();
   mkdirSync(join(home, ".claude"));

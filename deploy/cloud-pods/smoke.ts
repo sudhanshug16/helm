@@ -147,8 +147,11 @@ async function main(): Promise<void> {
   await inPod("echo kept > ~/smoke && echo kept > /workspace/smoke");
   const kept = async (after: string) =>
     check(`everything is still there after ${after}`, (await health()).podId === podId && (await inPod("cat ~/smoke /workspace/smoke")) === "kept\nkept");
+  // An agent's project, in the folder helmd starts in.
+  await inPod(`echo 'preload = ["./gone.ts"]' > /workspace/bunfig.toml`);
   await api(userKey, "POST", "/api/cloud/pod/restart", {});
-  await kept("a restart");
+  await kept("a restart, and a project in the synced folder doesn't keep helmd from starting");
+  await inPod("rm /workspace/bunfig.toml");
   await api(adminKey, "POST", `/api/admin/cloud/pods/${userId}/stop`, {});
   check("a pod can be stopped", !(await inspect(pod)).State.Running);
   await kept("a stop, and using it starts it");
@@ -183,6 +186,7 @@ async function checkApart(pod: string, userId: string, inPod: (script: string) =
     const own = (await $`hostname -I`.text()).trim().split(" ").filter((ip) => ip.includes("."));
     for (const ip of own) check(`a pod does not reach the machine at ${ip}`, !(await opens(`http://${ip}:${other.port}/`)));
     check("a pod does not reach the cloud's metadata address", !(await opens("http://169.254.169.254/")));
+    await checkPrivateNetwork(opens);
     check("a pod has no IPv6", !(await inPod("cat /proc/net/if_inet6 2>/dev/null || true")).includes("eth0"));
 
     const { apiKey: { key } } = await api(adminKey, "POST", "/api/admin/users", { email: "second@example.com", name: "Second" });
@@ -196,6 +200,26 @@ async function checkApart(pod: string, userId: string, inPod: (script: string) =
     await api(adminKey, "DELETE", `/api/admin/cloud/pods/${secondId}`);
   } finally {
     other.stop(true);
+  }
+}
+
+/** A machine in the host's private network, as EFS is one. */
+async function checkPrivateNetwork(opens: (url: string) => Promise<boolean>): Promise<void> {
+  const address = "192.168.231.2";
+  await $`sudo ip netns add helm-smoke`;
+  await $`sudo ip link add helm-smoke type veth peer name eth0 netns helm-smoke`;
+  await $`sudo ip addr add 192.168.231.1/30 dev helm-smoke`;
+  await $`sudo ip link set helm-smoke up`;
+  await $`sudo ip -n helm-smoke addr add ${address}/30 dev eth0`;
+  await $`sudo ip -n helm-smoke link set eth0 up`;
+  const serve = 'Bun.serve({ hostname: "0.0.0.0", port: 2049, fetch: () => new Response("private") })';
+  const machine = Bun.spawn(["sudo", "ip", "netns", "exec", "helm-smoke", process.execPath, "-e", serve], { stdout: "inherit", stderr: "inherit" });
+  try {
+    await until("the host reaches a machine in its private network", async () => (await fetch(`http://${address}:2049`)).ok);
+    check("a pod does not reach another machine there, which for EFS would be everybody's files", !(await opens(`http://${address}:2049`)));
+  } finally {
+    machine.kill();
+    await $`sudo ip netns del helm-smoke`.nothrow();
   }
 }
 
