@@ -194,12 +194,11 @@ describe("every other route keeps a body limit", () => {
     const routes = [...new Map(app.routes
       .filter((r) => ["POST", "PUT", "PATCH", "DELETE", "ALL"].includes(r.method) && !r.path.includes("*"))
       .map((r) => [r.path, r.method === "ALL" ? "POST" : r.method])).entries()];
-    expect(routes.map(([path]) => path)).toEqual(expect.arrayContaining(["/api/rpc", "/mcp", "/api/webhooks/slack", "/api/webhooks/github", "/api/mesh/ops", "/api/attachments/upload"]));
+    expect(routes.map(([path]) => path)).toEqual(expect.arrayContaining(["/api/rpc", "/mcp", "/api/events/android", "/api/mesh/ops", "/api/attachments/upload"]));
     for (const [path, method] of routes) {
       if (path === "/api/clips/upload" || path === "/api/files/content") continue; // streamed to disk
       expect([path, await headOnly(t.url, method, path.replace(/:\w+/g, "x"), `Content-Length: ${129 * MB}`)]).toEqual([path, "HTTP/1.1 413 Payload Too Large"]);
     }
-    expect(await headOnly(t.url, "POST", "/api/webhooks/slack", `Content-Length: ${33 * MB}`)).toContain("413");
     // Cloud folder files: up to 2 GB, and from nobody but the owner.
     expect(await headOnly(t.url, "PUT", "/api/files/content?path=a.bin", `Content-Length: ${2049 * MB}`)).toContain("413");
     expect(await headOnly(t.url, "PUT", "/api/files/content?path=a.bin", `Origin: https://evil.example\r\nContent-Length: ${1500 * MB}`)).toContain("401");
@@ -212,18 +211,18 @@ describe("every other route keeps a body limit", () => {
     expect(leftovers(uploads)).toEqual([]);
   });
 
-  test("a webhook body without a declared length stops being read at the limit", async () => {
+  test("a body without a declared length stops being read at the limit", async () => {
     let sent = 0;
     const body = new ReadableStream<Uint8Array>({
       pull(c) {
-        if (sent >= 200 * MB) return c.close();
+        if (sent >= 400 * MB) return c.close();
         sent += MB;
         c.enqueue(new Uint8Array(MB));
       },
     });
-    const res = await fetch(`${t.url}/api/webhooks/unknown`, { method: "POST", body, duplex: "half" } as RequestInit).catch(() => undefined);
+    const res = await fetch(`${t.url}/api/rpc`, { method: "POST", body, duplex: "half" } as RequestInit).catch(() => undefined);
     if (res) expect(res.status).toBe(413);
-    expect(sent).toBeLessThan(100 * MB);
+    expect(sent).toBeLessThan(200 * MB);
   }, 20_000);
 
   test("undeclared bodies: under the limit arrive whole, over it get 413 however the route answers", async () => {

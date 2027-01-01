@@ -1,20 +1,20 @@
 import { expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import { AutoCorrector } from "../events/auto-correct";
-import { EventBus } from "../events/bus";
+import { seedConnector } from "../events/connectors/config";
 import { SecretStore } from "../secrets";
 import { silentLogger } from "../util/log";
 
 test("auto-correction reconnects eligible Slack only after the age and cooldown windows", async () => {
   let now = Date.now();
   const core = new HelmCore({ clock: () => new Date(now) });
-  const bus = new EventBus(core, silentLogger);
   const secrets = new SecretStore(undefined, {});
-  const connector = bus.ensureConnector("slack", "Slack", { socketMode: true, appToken: "secret:app", botToken: "secret:bot" });
+  seedConnector(core, "slack", { socketMode: true, appToken: "secret:app", botToken: "secret:bot" });
+  const connector = core.events.getConnectorByKind("slack", "Slack")!;
   let reloads = 0;
   const corrector = new AutoCorrector({
-    core, bus, secrets, logger: silentLogger,
-    isAnchor: () => true,
+    core, secrets, logger: silentLogger,
+    leads: () => true,
     slackConnector: () => core.events.getConnector(connector.id),
     reloadSlack: async () => { reloads++; },
   });

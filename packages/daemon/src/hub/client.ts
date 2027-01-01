@@ -13,7 +13,6 @@ import {
   HubConfigSchema,
   HubAgentModeSchema,
   HubDeviceSchema,
-  HubEventClaimResponseSchema,
   HubIdentitySchema,
   HubInviteLinkSchema,
   HubProviderListSchema,
@@ -28,7 +27,6 @@ import {
   mergeHubConfig,
   parseHubJoinLink,
   requestHubJoin,
-  topicMatches,
   ulid,
   type HubAuditEntry,
   type HubClip,
@@ -40,12 +38,12 @@ import {
   type HubConfig,
   type HubConfigPatch,
   type HubDevice,
-  type HubEventClaimResponse,
   type HubAgentMode,
   type HubIdentity,
   type HubInviteLink,
   type HubProviderList,
   type HubAutomationRunReport,
+  type HubEventsDoneRequest,
   type HubQueuedEvent,
   type HubStatus,
   type HubWebhook,
@@ -54,7 +52,6 @@ import {
   type HubWebhookUpdateInput,
   type HubWebhookWithSecret,
   type IssueReport,
-  type AutomationManifest,
   HubDebugSnapshotCreatedSchema,
   type HubDebugSnapshotCreated,
   type HubDebugSnapshotUpload,
@@ -64,6 +61,7 @@ import type { HubAgentProvider, HubAgents, HubAgentType } from "../acp/access";
 import type { AutomationHubSync, AutomationSyncResult } from "../automations/store";
 import type { HubProxiedDictationProvider } from "../dictation/service";
 import type { HubLlm, HubLlmRoute, HubProxiedLlmProvider } from "../llm/router";
+import type { Desk } from "../triggers/desk";
 import { errorMessage, type Logger } from "../util/log";
 import { unseenCommands } from "./template";
 
@@ -75,7 +73,8 @@ interface HubAccount { hubId: string; url: string; email: string }
 const sameAccount = (a: Omit<HubAccount, "url">, b: Omit<HubAccount, "url">): boolean => a.hubId === b.hubId && a.email.toLowerCase() === b.email.toLowerCase();
 /** This computer's choice between its own AI logins and the Hub's (`local.`: never synced). */
 export const HUB_AGENT_MODE_KEY = "local.hub.agentMode";
-export const HUB_LAST_EVENT_SEQ_KEY = "local.hub.lastEventSeq";
+/** An event that fails this often is given up, so that it is not tried for ever. */
+const EVENT_TRIES = 10;
 
 export interface HubProxyOverride {
   baseUrl: string;
@@ -104,17 +103,10 @@ export interface HubClientDeps {
   logger?: Logger;
   /** Monotonic-ish ms clock for throttling (tests inject). */
   now?: () => number;
-  /** Only the mesh anchor polls events (default: always). */
-  isAnchor?: () => boolean;
-  /** Enabled automation manifests, for webhook trigger matching. */
-  listAutomations?: () => AutomationManifest[];
-  /** Run one automation for a queued hub event. */
-  runWebhookAutomation?: (manifest: AutomationManifest, event: HubQueuedEvent) => Promise<unknown>;
-  /**
-   * Durable event router hook invoked BEFORE advancing `lastSeq` for each polled event.
-   * Throwing here stops cursor advancement so the event stays queued on Hub and retries on the next poll.
-   */
-  onEvent?: (event: HubQueuedEvent) => Promise<void> | void;
+  /** Who gets the events of this person's webhooks, and whether the Hub has what follows from them. */
+  desk?: () => Pick<Desk, "hubSetUp" | "leads" | "sync">;
+  /** Stores what follows from one event. When it throws, it gets the same event again. */
+  onEvent?: (event: HubQueuedEvent) => void;
   /** What the Hub lets this pod's agents use may have changed. */
   onProviders?: () => void;
   /** Git sync hook (`AutomationStore.syncWithHub`). */
@@ -192,8 +184,7 @@ function normalizeUrl(url: string): string {
 }
 
 /**
- * Pod-side client for Helm Hub: identity (`/api/me`), a wake-safe, throttled event-queue
- * poller that fans hub webhook events out to automation triggers, telemetry and issue upload,
+ * Pod-side client for Helm Hub: identity (`/api/me`), the events of the person's webhooks, telemetry and issue upload,
  * git sync of the automation workspace, and LLM / dictation proxy overrides.
  */
 
@@ -250,6 +241,8 @@ export class HubClient implements HubAgents, HubLlm {
   private lastSyncAt: string | null = null;
   private lastEventPollAt: string | null = null;
   private processed = 0;
+  /** How often an event failed here, by its id. */
+  private readonly failures = new Map<string, number>();
   private pollTimer?: ReturnType<typeof setInterval>;
   private syncTimer?: ReturnType<typeof setInterval>;
   private polling?: Promise<number>;
@@ -439,7 +432,6 @@ export class HubClient implements HubAgents, HubLlm {
       this.identityCache = null;
       this.connected = false;
       this.providers = undefined;
-      if (normalizeUrl(current.url) !== normalizeUrl(next.url)) this.deps.core.settings.set(HUB_LAST_EVENT_SEQ_KEY, 0);
     }
     this.lastError = null;
     if (next.enabled && next.url) await this.refreshIdentity();
@@ -711,7 +703,7 @@ export class HubClient implements HubAgents, HubLlm {
 
   /* ------------------------------ events ------------------------------ */
 
-  /** Poll one batch of queued events (throttled by the per-minute token bucket). Returns events processed. */
+  /** Take what waits at the Hub, as much as `maxEventsPerMinute` lets through. Returns how many events are done. */
   async pollEvents(): Promise<number> {
     if (this.polling) return this.polling;
     this.polling = this.pollOnce().finally(() => {
@@ -720,86 +712,60 @@ export class HubClient implements HubAgents, HubLlm {
     return this.polling;
   }
 
+  /**
+   * An event stays at the Hub until the Hub also has what follows from it. A computer that goes away before that leaves it
+   * to the next one, which writes the same rows.
+   */
   private async pollOnce(): Promise<number> {
+    const { onEvent, core, logger } = this.deps;
     const config = this.getConfig();
-    const base = this.active(config);
-    if (!base || (this.deps.isAnchor && !this.deps.isAnchor())) return 0;
+    const base = this.active(config), desk = this.deps.desk?.();
+    if (!base || !desk || !onEvent) return 0;
+    // With a Hub that holds no chats, this computer's are its own, and there is nothing to wait for.
+    const shared = desk.hubSetUp();
+    if (!desk.leads(shared ? "hub" : undefined)) return 0;
     this.bucket.setCapacity(config.maxEventsPerMinute);
     const limit = Math.min(config.maxEventsPerBatch, this.bucket.available());
     if (limit < 1) return 0;
-    const afterSeq = Number(this.deps.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)) || 0;
-    const deviceId = config.deviceId as string;
-    let events: HubQueuedEvent[];
     try {
-      const qs = new URLSearchParams({ deviceId, afterSeq: String(afterSeq), limit: String(limit) });
-      const body = await this.request<{ events?: unknown[] }>(base, `/api/events/poll?${qs.toString()}`);
-      events = (body.events ?? []).flatMap((raw) => {
-        const parsed = HubQueuedEventSchema.safeParse(raw);
-        return parsed.success ? [parsed.data] : [];
-      }).sort((a, b) => a.seq - b.seq).filter((e) => e.seq > afterSeq).slice(0, limit);
-      this.lastEventPollAt = this.deps.core.clock().toISOString();
+      const { events = [] } = await this.request<{ events?: unknown[] }>(base, `/api/events/poll?limit=${limit}`);
+      this.lastEventPollAt = core.clock().toISOString();
       this.connected = true;
+      // A trigger that was made or changed on another computer counts.
+      if (!events.length || (shared && !(await desk.sync()))) return 0;
+      const ids: string[] = [];
+      for (const raw of events.slice(0, 100)) {
+        this.bucket.take();
+        const id = (raw as { id?: unknown } | null)?.id;
+        if (typeof id !== "string") continue;
+        try {
+          onEvent(HubQueuedEventSchema.parse(raw));
+        } catch (e) {
+          // A full disk or a busy database says nothing about the event.
+          if (/^SQLITE_(FULL|IOERR|BUSY)/.test(String((e as { code?: unknown }).code))) throw e;
+          const tries = (this.failures.get(id) ?? 0) + 1;
+          this.failures.set(id, tries);
+          const about = { area: "hub", eventId: id, tries, error: redactSecrets(errorMessage(e)) };
+          if (tries < EVENT_TRIES) {
+            logger?.warn("a hub event failed; it is tried again", about);
+            continue;
+          }
+          logger?.error("a hub event failed too often and is given up", about);
+        }
+        ids.push(id);
+        // Messages of the same millisecond stand in no order in a chat.
+        await Bun.sleep(2);
+      }
+      if (!ids.length || (shared && !(await desk.sync())) || this.active()?.url !== base.url) return 0;
+      await this.request(base, "/api/events/done", { method: "POST", body: { ids } satisfies HubEventsDoneRequest });
+      for (const id of ids) this.failures.delete(id);
+      this.processed += ids.length;
+      return ids.length;
     } catch (e) {
       const error = redactSecrets(errorMessage(e));
-      if (this.lastError !== error) this.deps.logger?.warn("hub event poll failed", { area: "hub", error });
+      if (this.lastError !== error) logger?.warn("hub event poll failed", { area: "hub", error });
       this.lastError = error;
       return 0;
-    }
-    if (!events.length) return 0;
-
-    let lastSeq = afterSeq;
-    let count = 0;
-    for (const event of events) {
-      if (!this.bucket.take()) break;
-      try {
-        await this.deps.onEvent?.(event);
-        await this.dispatchEvent(event);
-      } catch (e) {
-        this.deps.logger?.warn("hub event handler failed; stopping cursor advance so event retries", {
-          area: "hub",
-          eventId: event.id,
-          seq: event.seq,
-          topic: event.topic,
-          error: redactSecrets(errorMessage(e)),
-        });
-        break;
-      }
-      lastSeq = event.seq;
-      count++;
-    }
-    if (lastSeq > afterSeq) {
-      this.deps.core.settings.set(HUB_LAST_EVENT_SEQ_KEY, lastSeq);
-      try {
-        await this.request(base, "/api/events/ack", { method: "POST", body: { deviceId, lastSeq } });
-      } catch (e) {
-        this.deps.logger?.warn("hub event ack failed", { error: redactSecrets(errorMessage(e)) });
-      }
-    }
-    this.processed += count;
-    return count;
-  }
-
-  /** Automations whose enabled webhook triggers match a topic. */
-  matchingAutomations(topic: string): AutomationManifest[] {
-    return (this.deps.listAutomations?.() ?? []).filter((m) => m.enabled && m.triggers.some((t) => t.kind === "webhook" && topicMatches(t.topicPattern, topic)));
-  }
-
-  /** Runs each automation once per event, on one of the person's computers. */
-  private async dispatchEvent(event: HubQueuedEvent): Promise<void> {
-    const mine: AutomationManifest[] = [];
-    // All claims before any run: when the Hub doesn't answer, the event is tried again, and nothing ran twice.
-    for (const manifest of this.matchingAutomations(event.topic)) {
-      // Made, changed or switched on since: a computer that catches up must not run it on old events.
-      const since = manifest.updatedAt ?? manifest.createdAt;
-      if (since && Date.parse(event.receivedAt) < Date.parse(since)) continue;
-      if ((await this.claimEvent(event.id, manifest.id)).claimed) mine.push(manifest);
-    }
-    for (const manifest of mine) {
-      try {
-        await this.deps.runWebhookAutomation?.(manifest, event);
-      } catch (e) {
-        this.deps.logger?.warn("webhook automation failed", { eventId: event.id, automationId: manifest.id, error: errorMessage(e) });
-      }
     }
   }
 
@@ -967,7 +933,7 @@ export class HubClient implements HubAgents, HubLlm {
     return { baseUrl: `${base.url}/proxy/dictation/${provider}${suffix}`, apiKey: base.apiKey };
   }
 
-  /* ----------------------- event claims & webhooks ----------------------- */
+  /* ------------------------------ webhooks ------------------------------ */
 
   private toHelmError(e: unknown): HelmError {
     if (e instanceof HelmError) return e;
@@ -985,37 +951,6 @@ export class HubClient implements HubAgents, HubLlm {
       return new HelmError(code, redactSecrets(e.message));
     }
     return new HelmError("unavailable", redactSecrets(errorMessage(e)));
-  }
-
-  /** Take an event for one handler, so that no other computer of this person does. */
-  async claimEvent(eventId: string, handler: string): Promise<HubEventClaimResponse> {
-    const base = this.active();
-    if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
-    try {
-      return HubEventClaimResponseSchema.parse(await this.request<unknown>(base, `/api/events/${encodeURIComponent(eventId)}/claim`, {
-        method: "POST", body: { handler, deviceId: this.getConfig().deviceId as string },
-      }));
-    } catch (e) {
-      // Gone from the Hub. Asking again would hold up everything behind it.
-      if (e instanceof HubHttpError && e.status === 404) return { claimed: false };
-      throw e;
-    }
-  }
-
-  /** Release a previously acquired claim on a Hub event (e.g. after a transient processing failure). */
-  async releaseEventClaim(eventId: string, handler: string): Promise<{ ok: boolean; released: boolean }> {
-    const base = this.active();
-    if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
-    const deviceId = this.getConfig().deviceId as string;
-    const body = await this.request<{ ok?: boolean; released?: boolean }>(
-      base,
-      `/api/events/${encodeURIComponent(eventId)}/release`,
-      {
-        method: "POST",
-        body: { handler, deviceId },
-      },
-    );
-    return { ok: body.ok !== false, released: Boolean(body.released) };
   }
 
   private async asHelmError<T>(run: () => Promise<T>): Promise<T> {

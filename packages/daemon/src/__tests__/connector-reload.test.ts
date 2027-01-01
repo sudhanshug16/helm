@@ -1,14 +1,14 @@
 import { expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { PodId, helmAgentTemplate } from "@helm/protocol";
-import { hmacSha256Hex } from "../util/crypto";
-import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
+import { PodId, SLACK_TRIGGER_ID, helmAgentTemplate } from "@helm/protocol";
+import { cleanupDirs, startDaemon, until } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
 
 class SlackSocket {
   static instances: SlackSocket[] = [];
   closed = false;
+  sent: string[] = [];
   onmessage?: (event: { data: string }) => void;
   onclose?: () => void;
 
@@ -20,31 +20,17 @@ class SlackSocket {
     this.onmessage?.({ data: JSON.stringify({ type: "hello" }) });
   }
 
+  send(data: string) {
+    this.sent.push(data);
+  }
+
   close() {
     this.closed = true;
     this.onclose?.();
   }
 }
 
-function slackWebhook(daemon: TestDaemon, secret: string, payload: unknown) {
-  const body = JSON.stringify(payload);
-  const at = String(Math.floor(daemon.daemon.core.clock().getTime() / 1000));
-  return fetch(`${daemon.url}/api/webhooks/slack`, {
-    method: "POST",
-    headers: { "x-slack-request-timestamp": at, "x-slack-signature": `v0=${hmacSha256Hex(secret, `v0:${at}:${body}`)}` },
-    body,
-  });
-}
-
-function githubWebhook(daemon: TestDaemon, secret: string, body = "{}") {
-  return fetch(`${daemon.url}/api/webhooks/github`, {
-    method: "POST",
-    headers: { "x-github-event": "ping", "x-github-delivery": "ping", "x-hub-signature-256": `sha256=${hmacSha256Hex(secret, body)}` },
-    body,
-  });
-}
-
-test("Slack hot-reloads synced config and local secret refs, with Socket Mode owned by the anchor", async () => {
+test("Slack hot-reloads synced config and local secret refs, with Socket Mode owned by the pod that leads", async () => {
   const calls: { path: string; auth: string | null }[] = [];
   const fetchSlack = (async (url: string, init: RequestInit) => {
     const path = new URL(url).pathname;
@@ -57,7 +43,6 @@ test("Slack hot-reloads synced config and local secret refs, with Socket Mode ow
     background: true,
     fetch: fetchSlack,
     slackWebSocket: SlackSocket as unknown as typeof WebSocket,
-    env: { SLACK_SIGNING_SECRET: "env-slack" },
   });
   const core = daemon.daemon.core;
   const other = new HelmCore();
@@ -65,28 +50,25 @@ test("Slack hot-reloads synced config and local secret refs, with Socket Mode ow
     const { connector } = daemon.daemon.slack;
     expect(connector?.kind).toBe("slack");
     const id = connector!.id;
-    const challenge = { type: "url_verification", challenge: "known" };
-    expect((await slackWebhook(daemon, "env-slack", challenge)).status).toBe(200);
-    expect(core.events.getConnector(id)?.status).toBe("connected");
 
     await daemon.rpc("secrets.set", { name: "app", value: "first-app" });
     await daemon.rpc("secrets.set", { name: "bot", value: "db-bot" });
-    await daemon.rpc("secrets.set", { name: "signing", value: "db-slack" });
     await daemon.rpc("connectors.upsert", {
       connector: {
         ...connector,
-        config: { appToken: "secret:app", botToken: "secret:bot", signingSecret: "secret:signing", ownerUserId: "OWNER" },
+        config: { appToken: "secret:app", botToken: "secret:bot", ownerUserId: "OWNER" },
       },
     });
     const first = await until(() => SlackSocket.instances[0]);
     first.hello();
     expect(core.events.getConnector(id)?.status).toBe("connected");
     expect(calls).toContainEqual({ path: "/api/apps.connections.open", auth: "Bearer first-app" });
-    expect((await slackWebhook(daemon, "env-slack", challenge)).status).toBe(401);
-    expect((await slackWebhook(daemon, "db-slack", {
-      type: "event_callback", event: { type: "message", user: "OWNER", text: "Owner message", channel: "C1", ts: "1" },
-    })).status).toBe(200);
-    expect(core.listEvents({ source: "slack" }).items[0]).toMatchObject({ isOwner: true, connectorId: id });
+    first.onmessage?.({ data: JSON.stringify({
+      envelope_id: "e1", type: "events_api", payload: { type: "event_callback", event: { type: "message", user: "OWNER", text: "Owner message", channel: "C1", ts: "1" } },
+    }) });
+    expect(first.sent).toEqual([JSON.stringify({ envelope_id: "e1" })]);
+    expect(core.runs.list({ triggerId: SLACK_TRIGGER_ID }).items).toHaveLength(1);
+    expect(core.threads.transcript(core.ensureRoleMainThread().id)[0]).toMatchObject({ authorType: "owner", authorId: "OWNER" });
     await daemon.daemon.slack.postMessage({ channel: "C1", text: "reply" });
     expect(calls).toContainEqual({ path: "/api/chat.postMessage", auth: "Bearer db-bot" });
 
@@ -110,14 +92,12 @@ test("Slack hot-reloads synced config and local secret refs, with Socket Mode ow
     expect(core.pullFrom(other).rejected).toEqual([]);
     expect(second.closed).toBe(true);
     expect(core.events.getConnector(id)?.status).toBe("disabled");
-    expect((await slackWebhook(daemon, "db-slack", challenge)).status).toBe(503);
 
     await daemon.rpc("secrets.set", { name: "app", value: "invalid-app" });
     await daemon.rpc("connectors.upsert", { connector: { ...core.events.getConnector(id)!, enabled: true } });
     await until(() => core.events.getConnector(id)?.status === "error");
     expect(await daemon.rpc("connectors.delete", { id })).toEqual({ ok: true });
     expect(daemon.daemon.slack.configured.socketMode).toBe(false);
-    expect((await slackWebhook(daemon, "db-slack", challenge)).status).toBe(503);
     expect(core.events.getConnector(id)).toBeUndefined();
   } finally {
     await daemon.stop();
@@ -127,36 +107,17 @@ test("Slack hot-reloads synced config and local secret refs, with Socket Mode ow
   }
 });
 
-test("GitHub uses enabled state and rotated DB credentials, and deletion survives daemon recreation", async () => {
+test("a deleted connector stays deleted when helmd starts again", async () => {
   const core = new HelmCore();
-  const env = { GITHUB_WEBHOOK_SECRET: "env-github" };
-  const first = await startDaemon({ core, env });
-  let second: TestDaemon | undefined;
-  let stopped = false;
   try {
-    const connector = first.daemon.github.connector!;
-    expect((await githubWebhook(first, "env-github")).status).toBe(200);
-    expect(core.events.getConnector(connector.id)?.status).toBe("connected");
-    await first.rpc("secrets.set", { name: "git-hook", value: "stored-github" });
-    await first.rpc("connectors.upsert", { connector: { ...connector, config: { webhookSecret: "secret:git-hook" } } });
-    expect(core.events.getConnector(connector.id)?.status).toBe("disconnected");
-    expect((await githubWebhook(first, "env-github")).status).toBe(401);
-    expect((await githubWebhook(first, "stored-github", "{")).status).toBe(400);
-    expect(core.events.getConnector(connector.id)?.status).toBe("error");
-    expect((await githubWebhook(first, "stored-github")).status).toBe(200);
-    expect(core.events.getConnector(connector.id)?.status).toBe("connected");
-    await first.rpc("connectors.upsert", { connector: { ...core.events.getConnector(connector.id)!, enabled: false } });
-    expect((await githubWebhook(first, "stored-github")).status).toBe(503);
-    expect(core.events.getConnector(connector.id)?.status).toBe("disabled");
-    await first.rpc("connectors.delete", { id: connector.id });
+    const first = await startDaemon({ core });
+    const { connector } = first.daemon.github;
+    await first.rpc("connectors.delete", { id: connector!.id });
     await first.stop();
-    stopped = true;
-    second = await startDaemon({ core, env });
+    const second = await startDaemon({ core });
     expect(second.daemon.github.connector).toBeUndefined();
-    expect((await githubWebhook(second, "env-github")).status).toBe(503);
+    await second.stop();
   } finally {
-    if (!stopped) await first.stop();
-    await second?.stop();
     core.close();
     cleanupDirs();
   }

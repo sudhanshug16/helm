@@ -25,7 +25,8 @@ function queued(seq: number, topic: string): HubQueuedEvent {
   return { seq, id: `evt_${seq}`, topic, source: "github", webhookId: newId("hubWebhook") as HubWebhookId, payload: { n: seq }, headers: {}, receivedAt: "2026-12-11T00:00:00Z" };
 }
 
-function fakeHub(events: HubQueuedEvent[], claims: Record<string, boolean> = {}) {
+function fakeHub(events: HubQueuedEvent[]) {
+  const done = new Set<string>();
   const requests: { method: string; path: string; body?: any; auth?: string | null }[] = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
@@ -36,42 +37,35 @@ function fakeHub(events: HubQueuedEvent[], claims: Record<string, boolean> = {})
     if (url.pathname === "/api/me") return Response.json(IDENTITY);
     if (url.pathname === "/api/webhooks") return Response.json({ webhooks: [{ id: newId("hubWebhook"), name: "CI", kind: "generic", url: "https://hub.test/webhooks/x", enabled: true, defaultTopic: "ci", createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z" }] });
     if (url.pathname === "/api/events/poll") {
-      const after = Number(url.searchParams.get("afterSeq"));
-      const limit = Number(url.searchParams.get("limit"));
-      return Response.json({ events: events.filter((e) => e.seq > after).slice(0, limit) });
+      return Response.json({ events: events.filter((e) => !done.has(e.id)).slice(0, Number(url.searchParams.get("limit"))) });
     }
-    const claim = /^\/api\/events\/([^/]+)\/claim$/.exec(url.pathname);
-    if (claim) return Response.json({ claimed: claims[`${claim[1]} ${body.handler}`] ?? true });
+    if (url.pathname === "/api/events/done") for (const id of body.ids) done.add(id);
     return Response.json({ ok: true });
   }) as typeof fetch;
-  return { requests, fetchImpl };
+  return { requests, done, fetchImpl };
 }
 
-function hubSetup(events: HubQueuedEvent[] = [], opts: { claims?: Record<string, boolean>; automations?: ReturnType<typeof manifestOut>[] } = {}) {
+function hubSetup(events: HubQueuedEvent[] = [], opts: { onEvent?: (event: HubQueuedEvent) => void } = {}) {
   const core = newCore();
   const secrets = new SecretStore(undefined, { HUB_KEY: "hk_test_key_123" });
-  const hub = fakeHub(events, opts.claims);
+  const hub = fakeHub(events);
   let now = 1_000_000;
-  const ran: { automationId: string; eventId: string }[] = [];
+  const seen: string[] = [];
+  /** What the clock and the events ask about computers, and what this one did in order. */
+  const desk = { shared: true, leads: true, synced: true, log: [] as string[] };
   const client = new HubClient({
-    core,
-    secrets,
-    fetch: hub.fetchImpl,
-    now: () => now,
-    listAutomations: () => opts.automations ?? [],
-    runWebhookAutomation: async (m, e) => {
-      ran.push({ automationId: m.id, eventId: e.id });
-    },
+    core, secrets, fetch: hub.fetchImpl, now: () => now,
+    desk: () => ({
+      hubSetUp: () => desk.shared,
+      leads: (among) => { desk.log.push(`leads ${among}`); return desk.leads; },
+      sync: async () => { desk.log.push("sync"); return desk.synced; },
+    }),
+    onEvent: (event) => { opts.onEvent?.(event); seen.push(event.id); desk.log.push(event.id); },
   });
-  return { core, client, hub, ran, advance: (ms: number) => (now += ms) };
+  return { core, client, hub, desk, seen, advance: (ms: number) => (now += ms) };
 }
 
-function manifestOut(id: string, topicPattern: string, updatedAt?: string) {
-  return { ...(updatedAt && { updatedAt }), id, name: id, description: "", kind: "headless" as const, scope: "personal" as const, version: "1.0.0", enabled: true,
-    triggers: [{ kind: "webhook" as const, topicPattern }], requiredMcps: [],
-    budget: { maxMcpCalls: 20, maxCallsPerTool: 5, maxDurationMs: 30_000, maxRowsReturned: 5_000, blockOnNPlusOne: false },
-    entryFile: "index.ts", tags: [] };
-}
+const CONNECT = { url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true };
 
 describe("HubClient", () => {
   test("token bucket refills evenly", () => {
@@ -119,41 +113,82 @@ describe("HubClient", () => {
     expect(await client.configure({ url: "https://hub.test/" })).toMatchObject({ connected: true });
   });
 
-  test("event poll: glob match, each automation once per event, ack, and per-minute throttling", async () => {
-    const events = [
-      queued(1, "github.pull_request.opened"),
-      queued(2, "stripe.charge.failed"),
-      queued(3, "github.pull_request.closed"),
-      queued(4, "github.issue.opened"),
-      queued(5, "github.pull_request.opened"),
-    ];
-    const { client, hub, ran, advance, core } = hubSetup(events, {
-      claims: { "evt_3 pr": false },
-      automations: [manifestOut("pr", "github.pull_request.*"), manifestOut("all-gh", "github.**"), manifestOut("made-later", "github.**", "2026-12-12T00:00:00Z")],
+  test("events: known triggers first, then each event, then the Hub has what follows, and only then they are done", async () => {
+    const { client, hub, desk, seen } = hubSetup([queued(1, "a"), queued(2, "b")]);
+    await client.configure(CONNECT);
+    expect(await client.pollEvents()).toBe(2);
+    expect(desk.log).toEqual(["leads hub", "sync", "evt_1", "evt_2", "sync"]);
+    expect(hub.requests.at(-1)).toMatchObject({ method: "POST", path: "/api/events/done", body: { ids: ["evt_1", "evt_2"] } });
+    expect(await client.pollEvents()).toBe(0);
+    expect(seen).toEqual(["evt_1", "evt_2"]);
+    expect(client.getStatus().queuedEventsProcessed).toBe(2);
+  });
+
+  test("a computer that does not lead asks for nothing; one that cannot sync takes nothing, and says of nothing that it is done", async () => {
+    const { client, hub, desk, seen } = hubSetup([queued(1, "a")]);
+    await client.configure(CONNECT);
+    desk.leads = false;
+    expect(await client.pollEvents()).toBe(0);
+    expect(hub.requests.some((r) => r.path.startsWith("/api/events"))).toBe(false);
+    desk.leads = true;
+    desk.synced = false;
+    expect(await client.pollEvents()).toBe(0);
+    expect(seen).toEqual([]);
+    // The Hub goes away after the event was handled: it comes again.
+    desk.synced = true;
+    const { log } = desk;
+    log.push = (...items: string[]) => { if (items[0] === "evt_1") desk.synced = seen.length > 1; return Array.prototype.push.apply(log, items); };
+    expect(await client.pollEvents()).toBe(0);
+    expect([...hub.done]).toEqual([]);
+    desk.synced = true;
+    expect(await client.pollEvents()).toBe(1);
+    expect([seen, [...hub.done]]).toEqual([["evt_1", "evt_1"], ["evt_1"]]);
+  });
+
+  test("with a Hub that holds no chats, this computer's own sync is not waited for", async () => {
+    const { client, desk } = hubSetup([queued(1, "a")]);
+    await client.configure(CONNECT);
+    Object.assign(desk, { shared: false, synced: false });
+    expect(await client.pollEvents()).toBe(1);
+    expect(desk.log).toEqual(["leads undefined", "evt_1"]);
+  });
+
+  test("an event that fails holds up no other, and is given up after ten times", async () => {
+    const { client, hub, seen, advance } = hubSetup([queued(1, "a"), { ...queued(2, "b"), payload: null } as never, queued(3, "c")], {
+      onEvent: ({ id }) => { if (id === "evt_1") throw new Error("disk full"); },
     });
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, maxEventsPerMinute: 3, maxEventsPerBatch: 10 });
+    await client.configure({ ...CONNECT, maxEventsPerMinute: 30 });
+    expect(await client.pollEvents()).toBe(1);
+    expect(seen).toEqual(["evt_3"]);
+    for (let n = 2; n < 10; n++) { advance(10_000); expect(await client.pollEvents()).toBe(0); }
+    expect([...hub.done]).toEqual(["evt_3"]);
+    expect(await client.pollEvents()).toBe(2);
+    expect([...hub.done]).toEqual(["evt_3", "evt_1", "evt_2"]);
+  });
 
+  test("a full disk is not the event's fault: it waits as long as that takes", async () => {
+    let full = true;
+    const { client, hub, advance } = hubSetup([queued(1, "a"), queued(2, "b")], {
+      onEvent: ({ id }) => { if (full && id === "evt_2") throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" }); },
+    });
+    await client.configure(CONNECT);
+    for (let n = 0; n < 12; n++) { expect(await client.pollEvents()).toBe(0); advance(10_000); }
+    expect([...hub.done]).toEqual([]);
+    full = false;
+    expect(await client.pollEvents()).toBe(2);
+  });
+
+  test("after a weekend, what waits is taken in by the minute", async () => {
+    const { client, hub, seen, advance } = hubSetup(Array.from({ length: 5 }, (_, n) => queued(n + 1, "a")));
+    await client.configure({ ...CONNECT, maxEventsPerMinute: 3, maxEventsPerBatch: 10 });
     expect(await client.pollEvents()).toBe(3);
-    // made-later is newer than every event, so it runs on none.
-    // evt_1 → pr (claimed) + all-gh; evt_2 → nothing; evt_3 → another computer has pr, all-gh runs.
-    expect(ran).toEqual([
-      { automationId: "pr", eventId: "evt_1" },
-      { automationId: "all-gh", eventId: "evt_1" },
-      { automationId: "all-gh", eventId: "evt_3" },
-    ]);
     expect(hub.requests.find((r) => r.path.startsWith("/api/events/poll"))?.path).toContain("limit=3");
-    expect(hub.requests.filter((r) => r.path.endsWith("/claim")).map((r) => `${r.path.split("/")[3]} ${r.body.handler}`)).toEqual(["evt_1 pr", "evt_1 all-gh", "evt_3 pr", "evt_3 all-gh"]);
-    expect(hub.requests.find((r) => r.path === "/api/events/ack")?.body).toMatchObject({ lastSeq: 3, deviceId: client.deviceId() });
-    expect(core.settings.get("local.hub.lastEventSeq", 0)).toBe(3);
-
-    // Bucket drained: a wake-up burst does not process more until tokens refill.
     expect(await client.pollEvents()).toBe(0);
     advance(20_000);
     expect(await client.pollEvents()).toBe(1);
     advance(60_000);
     expect(await client.pollEvents()).toBe(1);
-    expect(client.getStatus().queuedEventsProcessed).toBe(5);
-    expect(ran.map((r) => r.eventId)).toEqual(["evt_1", "evt_1", "evt_3", "evt_4", "evt_5", "evt_5"]);
+    expect(seen).toEqual(["evt_1", "evt_2", "evt_3", "evt_4", "evt_5"]);
   });
 
   test("dictation proxy override", async () => {

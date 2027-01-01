@@ -87,14 +87,13 @@ import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
-import { EventBus } from "./events/bus";
 import { ChatTitler } from "./agents/chat-titler";
 import { InternalEvents } from "./events/internal-events";
 import { GithubConnector } from "./events/connectors/github";
+import { seedConnector } from "./events/connectors/config";
 import { SlackConnector } from "./events/connectors/slack";
 import { SlackSessionStore } from "./slack/session";
 import { SlackWorkspaceClient, slackFilesDir } from "./slack/client";
-import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
 import { createMeshAwareMcpFetch, handleMeshMcpProxy, MESH_MCP_PROXY_PATH, MeshMcpProxyRejected } from "./mesh/mcp-proxy";
@@ -113,6 +112,7 @@ import {
 import { detectTailscaleIpv4 } from "./mesh/tailscale";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { Triggers, type Desk } from "./triggers";
+import { TriggerEvents } from "./triggers/events";
 import { SecretStore } from "./secrets";
 import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
 import { STUDIO_MESH_SETTING_PREFIX } from "./studio/mesh-sync";
@@ -121,7 +121,7 @@ import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
-import { DEFAULT_MAX_BODY_BYTES, limitBody, MAX_WEBHOOK_BODY_BYTES, readJson } from "./util/body-limit";
+import { DEFAULT_MAX_BODY_BYTES, limitBody, readJson } from "./util/body-limit";
 import { compressReply } from "./util/compress-reply";
 import { escapeHtml } from "./util/html";
 import { createLogger, errorMessage, type Logger } from "./util/log";
@@ -279,7 +279,7 @@ export class HelmDaemon {
   readonly oldMemory: OldMemoryKeeper;
   /** Summarizes new side chats' placeholder titles after the first owner message (`chat_title`). */
   readonly chatTitler: ChatTitler;
-  readonly bus: EventBus;
+  readonly triggerEvents: TriggerEvents;
   readonly internalEvents: InternalEvents;
   readonly slack: SlackConnector;
   /** Owner's Slack browser session (pod-local secret) + bot-token fallback for the native `slack_*` tools. */
@@ -321,7 +321,7 @@ export class HelmDaemon {
   readonly hubClient: HubClient;
   /** Hub data sync relay (OpLog, AES-256-GCM encrypted secrets, chat attachments, and ~/Helm/Cloud). */
   readonly hubSync: HubSyncRelay;
-  /** Routes durable events pulled from Helm Hub (GitHub, Slack, generic webhook sources) into chats & EventBus. */
+  /** Hands what the webhooks at Helm Hub took in to chats, tasks and triggers. */
   readonly hubEventRouter: HubEventRouter;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
   readonly app: Hono<Env>;
@@ -424,7 +424,8 @@ export class HelmDaemon {
       secrets: this.secrets,
       fetch: opts.fetch,
       logger: this.logger,
-      isAnchor: () => this.mesh.isAnchor(),
+      desk: () => this.desk,
+      onEvent: (event) => this.hubEventRouter.handleEvent(event),
       deviceName: () => this.config.podName,
       onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
       cliKeys: () => {
@@ -440,13 +441,6 @@ export class HelmDaemon {
           failed: (file, error) => this.logger.warn("the new Hub key was not written", { area: "hub", file, error: error.message }),
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
-      },
-      listAutomations: () => this.automationStore.list().map((s) => s.manifest),
-      runWebhookAutomation: (manifest, event) => this.automationRunner.run(manifest.id, {
-        trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
-      }),
-      onEvent: async (event) => {
-        await this.hubEventRouter.handleEvent(event);
       },
       syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
       onProviders: () => void this.checkHarnesses(),
@@ -577,26 +571,28 @@ export class HelmDaemon {
       }
     }));
 
-    this.bus = new EventBus(this.core, this.logger);
-    this.internalEvents = new InternalEvents({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor() });
-    if (!this.core.events.hasConnectorKind("android")) this.bus.ensureConnector("android", "Android");
+    // `desk` is made below. Nobody asks it before helmd starts.
+    const desk = () => this.desk;
+    this.triggerEvents = new TriggerEvents({ core: this.core, logger: this.logger, get desk() { return desk(); } });
+    this.internalEvents = new InternalEvents({
+      core: this.core, events: this.triggerEvents, logger: this.logger, leads: () => this.desk.leads(this.desk.hubSetUp() ? "hub" : undefined),
+    });
+    seedConnector(this.core, "android");
     this.slack = new SlackConnector({
       core: this.core,
       secrets: this.secrets,
-      isAnchor: () => this.mesh.isAnchor(),
+      leads: () => this.desk.leads(),
       socketMode: opts.config?.slack?.socketMode !== undefined || env.HELM_SLACK_SOCKET_MODE !== undefined
         ? this.config.slack.socketMode : undefined,
-      bus: this.bus,
+      events: this.triggerEvents,
       logger: this.logger,
       fetch: opts.fetch,
-      signingSecret: this.config.slack.signingSecret,
       botToken: this.config.slack.botToken,
       appToken: this.config.slack.appToken,
       ownerUserId: this.config.slack.ownerUserId,
       botUserId: this.config.slack.botUserId,
       apiBaseUrl: this.config.slack.apiBaseUrl,
       WebSocketImpl: opts.slackWebSocket,
-      clock: () => this.core.clock(),
     });
     this.slackSession = new SlackSessionStore(this.secrets, { botToken: () => this.slack.botToken(), clock: () => this.core.clock() });
     this.slackWorkspace = new SlackWorkspaceClient({
@@ -612,27 +608,24 @@ export class HelmDaemon {
       env,
       fetch: opts.fetch,
       logger: this.logger,
-      isAnchor: () => this.mesh.isAnchor(),
+      chats: this.triggerEvents,
+      leads: () => this.desk.leads(),
       reviewerLogin: () => this.github.reviewerLogin,
       apiBaseUrl: opts.githubApiBaseUrl,
       readGhToken: opts.readGhToken,
     });
     this.github = new GithubConnector({
       core: this.core,
-      bus: this.bus,
+      events: this.triggerEvents,
+      prs: this.githubPrWatcher,
       logger: this.logger,
-      secrets: this.secrets,
-      webhookSecret: this.config.github.webhookSecret,
       reviewerLogin: this.config.github.reviewerLogin,
-      deliverPrWebhook: (eventName, payload, delivery, opts) => this.githubPrWatcher.deliverWebhook(eventName, payload, delivery, opts),
     });
     this.hubEventRouter = new HubEventRouter({
       core: this.core,
-      bus: this.bus,
-      hubClient: this.hubClient,
+      events: this.triggerEvents,
       github: this.github,
       slack: this.slack,
-      logger: this.logger,
     });
     const hubSetUp = () => {
       const { enabled, url, syncData } = this.hubClient.getConfig();
@@ -649,10 +642,9 @@ export class HelmDaemon {
     this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub, this.logger);
     this.autoCorrector = new AutoCorrector({
       core: this.core,
-      bus: this.bus,
       secrets: this.secrets,
       logger: this.logger,
-      isAnchor: () => this.mesh.isAnchor(),
+      leads: () => this.desk.leads(),
       slackConnector: () => this.slack.configured.socketMode ? this.slack.connector : undefined,
       reloadSlack: () => this.slack.reload(true),
     });
@@ -784,7 +776,7 @@ export class HelmDaemon {
       connectorSummary: () => {
         const slack = this.slack.configured;
         const slackState = slack.socketMode ? `${this.slack.connectionStatus}${slack.canPost ? "" : ", no bot token"}`
-          : slack.canPost || slack.events ? "configured" : "not configured";
+          : slack.canPost ? "configured" : "not configured";
         const owner = this.slack.ownerUserId;
         return [
           `Connectors: slack (${slackState}), github (${this.github.configured ? "configured" : "not configured"}). Check helm_connector_list only if this looks stale.`,
@@ -831,7 +823,7 @@ export class HelmDaemon {
       core: this.core,
       complete: (input) => this.runtime.complete(input),
       logger: this.logger,
-      resolveSlackUsers: (ids, teamId) => this.slackWorkspace.lookupUserNames(ids, teamId),
+      resolveSlackUsers: (ids) => this.slackWorkspace.lookupUserNames(ids),
       settleMs: opts.memoryWriterSettleMs,
     });
     this.memoryWriter.start();
@@ -1441,7 +1433,6 @@ export class HelmDaemon {
   }
 
   reloadConnectors(): void {
-    this.github.reload();
     this.githubPrWatcher.reload();
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
   }
@@ -1583,7 +1574,6 @@ export class HelmDaemon {
     this.hubSync.stop();
     this.githubPrWatcher.stop();
     this.slack.stop();
-    this.github.stop();
     this.memoryWriter.stop();
     this.oldMemory.stop();
     this.chatTitler.stop();
@@ -1811,7 +1801,6 @@ export class HelmDaemon {
     app.use("*", limitBody((path) =>
       path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
       : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
-      : path.startsWith("/api/webhooks/") ? MAX_WEBHOOK_BODY_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
     const owner = (c: Context<Env>, opts: { requireBearer?: boolean } = {}) => authenticateOwner(c.req.raw, c.env?.ip, cfg, opts);
@@ -2180,57 +2169,22 @@ export class HelmDaemon {
       }
       const connector = this.core.events.getConnectorByKind("android", "Android");
       if (!connector?.enabled) return c.json({ ok: false, error: "Android event connector is disabled" }, 403);
-      const r =
-        event.type === "notification_received"
-          ? this.bus.ingest({
-              source: "android_notification",
-              connectorId: connector.id,
-              dedupeKey: idem ?? `${event.notificationKey}@${event.postedAt}`,
-              actorId: event.packageName,
-              actorName: event.appName,
-              // The phone authenticates transport. The notification author is an app or its sender.
-              isOwner: false,
-              channelOrRepo: event.packageName,
-              summary: [event.title, event.text].filter(Boolean).join(" — ").slice(0, 500),
-              payload: { ...event },
-              receivedAt: event.postedAt,
-            })
-          : this.bus.ingest({
-              source: "android_sms",
-              connectorId: connector.id,
-              dedupeKey: idem ?? `${event.from}@${event.receivedAt}`,
-              actorId: event.from,
-              actorName: event.from,
-              isOwner: false,
-              channelOrRepo: event.from,
-              summary: event.body.slice(0, 500),
-              payload: { ...event },
-              receivedAt: event.receivedAt,
-            });
-      return c.json({ ok: true, duplicate: r.duplicate, eventId: r.event.id, status: r.event.status, runId: r.runId }, r.duplicate ? 200 : 202);
+      // The phone is the owner's. What it heard was written by an app or by whoever sent it.
+      const [about, name, at, key, body] = event.type === "notification_received"
+        ? [event.packageName, event.appName, event.postedAt, `${event.notificationKey}@${event.postedAt}`, [event.title, event.text].filter(Boolean).join(" — ")]
+        : [event.from, event.from, event.receivedAt, `${event.from}@${event.receivedAt}`, event.body];
+      const kind = event.type === "notification_received" ? "notification" : "sms";
+      const runIds = this.triggerEvents.offer({
+        key: `android:${idem ?? key}`, topic: `android.${kind}`, about, at,
+        author: { type: "team_member", id: about, name }, text: `[android ${kind} ${about}] ${body}`,
+      });
+      return c.json({ ok: true, runIds }, 202);
     });
     app.get("/api/events/android/commands", (c) => {
       if (!deviceAuth(c)) return unauthorized(c);
       const command = this.android.pickup();
       if (!command) return c.body(null, 204);
       return c.json(command);
-    });
-
-    /* ------------------------------ Webhooks ------------------------------ */
-    app.post("/api/webhooks/slack", async (c) => {
-      const raw = await c.req.text();
-      const r = this.slack.handleHttp(raw, c.req.raw.headers);
-      return c.json((r.body ?? {}) as Record<string, unknown>, r.status as 200);
-    });
-    app.post("/api/webhooks/github", async (c) => {
-      const raw = await c.req.text();
-      const r = this.github.handle(raw, c.req.raw.headers);
-      return c.json(r.body, r.status as 200);
-    });
-    app.post("/api/webhooks/:connectorId", async (c) => {
-      const raw = await c.req.text();
-      const r = handleGenericWebhook({ core: this.core, bus: this.bus, secrets: this.secrets }, c.req.param("connectorId"), raw, c.req.raw.headers);
-      return c.json(r.body, r.status as 200);
     });
 
     /* -------------------------------- Mesh -------------------------------- */

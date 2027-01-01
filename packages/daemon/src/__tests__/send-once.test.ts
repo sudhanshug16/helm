@@ -92,7 +92,7 @@ test("board.dispatch: a repeated request wakes Helm once, also when the first at
   const first = await t.rpc("board.dispatch", params);
   expect(first.runId).toBeDefined();
   const again = await t.rpc("board.dispatch", params);
-  expect(again).toMatchObject({ threadId: first.threadId, runId: first.runId, matchedRuleId: first.matchedRuleId, action: first.action });
+  expect(again).toMatchObject({ threadId: first.threadId, runId: first.runId });
   expect(owners(first.threadId)).toHaveLength(1);
   expect(runs(first.threadId)).toHaveLength(1);
   // Dispatching it once more on purpose.
@@ -104,7 +104,7 @@ test("board.dispatch: a repeated request wakes Helm once, also when the first at
   core.runs.start = () => { throw new Error("stopped"); };
   const retry = { taskId: task.id, requestId: "r1" };
   try {
-    expect((await t.rpc("board.dispatch", retry)).runId).toBeUndefined();
+    await expect(t.rpc("board.dispatch", retry)).rejects.toThrow("stopped");
   } finally {
     core.runs.start = start;
   }

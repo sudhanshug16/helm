@@ -173,7 +173,7 @@ describe("GitHub PR integration & GithubPrWatcher", () => {
         issue: { number: 55, pull_request: {} },
         comment: { id: 101, body: "Looks great overall, one small nit.", html_url: "https://github.com/acme/web/pull/55#issuecomment-101", user: { login: "alice" } },
       });
-      const firstDelivery = deliverGithubPrEvents({ core, events: webhookEvents, selfLogin: "owner-gh" });
+      const firstDelivery = deliverGithubPrEvents({ core, chats: t.daemon.triggerEvents, events: webhookEvents, selfLogin: "owner-gh" });
       expect(firstDelivery.delivered).toBe(1);
 
       const poll1 = await t.rpc("integrations.github.poll", {});
@@ -222,6 +222,7 @@ describe("GitHub PR integration & GithubPrWatcher", () => {
       // A late webhook for the same merge never double-notifies (`pr_merged:55` already seen).
       const lateMerge = deliverGithubPrEvents({
         core,
+        chats: t.daemon.triggerEvents,
         events: extractGithubPrEventsFromWebhook("pull_request", {
           action: "closed",
           repository: { full_name: "acme/web" },

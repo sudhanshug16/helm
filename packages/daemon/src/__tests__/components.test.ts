@@ -4,7 +4,6 @@ import { estimateCostUsd, LlmRouter, lookupPrice } from "../llm/router";
 import { SecretStore } from "../secrets";
 import { CliRunner } from "../tools/cli-runner";
 import { McpClientManager } from "../tools/mcp-client";
-import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until } from "./helpers";
 
 afterAll(() => cleanupDirs());
@@ -245,8 +244,8 @@ describe("MCP client + CLI discovery", () => {
 });
 
 describe("Slack Socket Mode", () => {
-  test("connects via apps.connections.open, acks envelopes, ingests events", async () => {
-    const acks: string[] = [];
+  test("connects via apps.connections.open, and confirms an event once it is stored", async () => {
+    const acks: string[] = [], ts = `${Math.floor(Date.now() / 1000)}.000100`;
     const slackWs = Bun.serve({
       port: 0,
       fetch(req, server) {
@@ -260,7 +259,7 @@ describe("Slack Socket Mode", () => {
             JSON.stringify({
               envelope_id: "env-1",
               type: "events_api",
-              payload: { type: "event_callback", event_id: "EvS1", event: { type: "app_mention", user: "UTEAM", text: "<@UB> status?", channel: "C-OPS", ts: "1.0001" } },
+              payload: { type: "event_callback", event_id: "EvS1", event: { type: "app_mention", user: "UTEAM", text: "<@UB> status?", channel: "C-OPS", ts } },
             }),
           );
         },
@@ -279,8 +278,8 @@ describe("Slack Socket Mode", () => {
     const t = await startDaemon({ fetch: fakeFetch, background: true, config: { slack: { appToken: "xapp-test", botUserId: "UB", apiBaseUrl: "https://slack.test/api" } } });
     try {
       await until(() => acks.includes("env-1"));
-      const ev = await until(async () => (await t.rpc("events.list", { source: "slack" })).items[0]);
-      expect(ev).toMatchObject({ actorId: "UTEAM", channelOrRepo: "C-OPS", summary: "@helm status?" });
+      const [said] = t.daemon.core.threads.transcript(t.daemon.core.ensureRoleMainThread().id);
+      expect(said).toMatchObject({ authorType: "team_member", authorId: "UTEAM", content: `[slack C-OPS] @helm status?\n\n(Slack C-OPS, thread_ts ${ts}; reply with slack_post_message)` });
     } finally {
       await t.stop();
       slackWs.stop(true);
@@ -312,8 +311,3 @@ describe("anchor failover", () => {
   });
 });
 
-describe("Slack signature helper", () => {
-  test("hmac matches Slack's documented v0 scheme", () => {
-    expect(hmacSha256Hex("8f742231b10e8888abcd99yyyzzz85a5", "v0:1531420618:token=xyz")).toBe("7d1e505747e16b2e9a5cb99318cbd784d12290a7129487637e0b023164e4aafb");
-  });
-});
