@@ -722,7 +722,7 @@ test("Questions (conflicts), History preview & Go back, and Changing chat work e
       return {
         thread: {
           id: newId("thread"),
-          roleId: "helm",
+          roleId: newId("agent"),
           title: (params as { title: string }).title,
           kind: "side_chat",
           status: "active",

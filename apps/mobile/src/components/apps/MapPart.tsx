@@ -68,8 +68,8 @@ export function MapPart({
     return visiblePins.map((pin, idx) => ({
       pin,
       idx,
-      xPct: 12 + ((pin.lng - minLng) / lngSpan) * 76,
-      yPct: 14 + (1 - (pin.lat - minLat) / latSpan) * 72,
+      xPct: 16 + ((pin.lng - minLng) / lngSpan) * 68,
+      yPct: 18 + (1 - (pin.lat - minLat) / latSpan) * 62,
     }));
   }, [visiblePins]);
 

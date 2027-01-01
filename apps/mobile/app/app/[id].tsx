@@ -610,8 +610,6 @@ export default function AppInUseScreen() {
         a === doc.homePageId ? -1 : b === doc.homePageId ? 1 : 0,
       )
     : [];
-  const previousEntry = stack.length > 1 ? stack[stack.length - 2] : undefined;
-  const previousPage = previousEntry && doc ? doc.pages[previousEntry.pageId] : undefined;
   const isOffline = !online || Boolean(pageData?.offline);
   const lastUpdatedIso = pageData?.fetchedAt ?? pageSavedAt ?? appSavedAt;
   const appTitle = summary?.name ?? doc?.name ?? "App";
@@ -793,31 +791,28 @@ export default function AppInUseScreen() {
             />
           ) : null}
 
-          {/* Multi-page navigation bar (every reachable or unlinked page stays accessible) */}
-          {doc && (pages.length > 1 || previousPage) && !entry?.auto ? (
+          {/* Multi-page navigation bar (shows reachable pages + current page, hiding param-gated detail pages) */}
+          {doc && pages.length > 1 && !entry?.auto ? (
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
-              {previousPage ? (
-                <Chip
-                  label={`‹ ${previousPage.name}`}
-                  onPress={() => setStack((cur) => cur.slice(0, -1))}
-                />
-              ) : null}
-              {pages.map(([pageId, item]) => {
-                const needsParams = Object.values(item.params ?? {}).some((p) => p.required !== false);
-                const isCurrent = pageId === entry?.pageId;
-                return (
-                  <Chip
-                    key={pageId}
-                    label={item.name}
-                    selected={isCurrent}
-                    tone="accent"
-                    disabled={needsParams && !isCurrent}
-                    onPress={() => {
-                      if (!isCurrent) setStack([{ pageId, params: {}, state: {} }]);
-                    }}
-                  />
-                );
-              })}
+              {pages
+                .filter(([pageId, item]) => {
+                  const needsParams = Object.values(item.params ?? {}).some((p) => p.required !== false);
+                  return !needsParams || pageId === entry?.pageId;
+                })
+                .map(([pageId, item]) => {
+                  const isCurrent = pageId === entry?.pageId;
+                  return (
+                    <Chip
+                      key={pageId}
+                      label={item.name}
+                      selected={isCurrent}
+                      tone="accent"
+                      onPress={() => {
+                        if (!isCurrent) setStack([{ pageId, params: {}, state: {} }]);
+                      }}
+                    />
+                  );
+                })}
             </ScrollView>
           ) : null}
 

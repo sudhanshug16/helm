@@ -37,14 +37,14 @@ export function ConfirmActionSheet({
   const s = useUi();
   const c = useThemeColors();
 
-  if (!pending) return null;
-
-  const isUncertain = pending.status === "uncertain";
-  const title = isUncertain
-    ? "We don't know whether it worked"
-    : pending.confirm?.title || (pending.targetLabel ? `${pending.label}: ${pending.targetLabel}?` : `${pending.label}?`);
-  const confirmLabel = pending.confirm?.confirmLabel || pending.label;
-  const argEntries = Object.entries(pending.summary?.args ?? {});
+  const isUncertain = pending?.status === "uncertain";
+  const title = !pending
+    ? undefined
+    : isUncertain
+      ? "We don't know whether it worked"
+      : pending.confirm?.title || (pending.targetLabel ? `${pending.label}: ${pending.targetLabel}?` : `${pending.label}?`);
+  const confirmLabel = pending?.confirm?.confirmLabel || pending?.label || "Confirm";
+  const argEntries = Object.entries(pending?.summary?.args ?? {});
 
   return (
     <ModalSheet
@@ -52,7 +52,7 @@ export function ConfirmActionSheet({
       onClose={() => { if (!busy) onCancel(); }}
       title={title}
       footer={
-        isUncertain ? (
+        !pending ? undefined : isUncertain ? (
           <View style={[s.actions, { justifyContent: "flex-end" }]}>
             <Button label="Close" onPress={onCancel} />
             <Button tone="primary" label="Check the page now" onPress={onCheckResult} />
@@ -70,7 +70,7 @@ export function ConfirmActionSheet({
         )
       }
     >
-      {isUncertain ? (
+      {!pending ? null : isUncertain ? (
         <Banner
           tone="gold"
           title="Connection dropped mid-action"

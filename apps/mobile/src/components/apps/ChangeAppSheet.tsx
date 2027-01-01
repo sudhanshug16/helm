@@ -297,6 +297,15 @@ export function ChangeAppSheet({
                 body="You can't change this app while your computer is away. Nothing is queued behind your back — try again once you're back online."
               />
             </View>
+          ) : error && !threadId && !creating ? (
+            <View style={{ padding: 16 }}>
+              <Banner
+                tone="red"
+                title="Couldn't open change chat"
+                body={error}
+                action={<Button size="sm" tone="primary" label="Try again" onPress={() => void ensureThread()} />}
+              />
+            </View>
           ) : creating || !threadId ? (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10 }}>
               <ActivityIndicator color={c.accent} />

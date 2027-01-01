@@ -282,19 +282,58 @@ export function TablePart({
             const badgeText = present(badgeRaw) ? displayValue(badgeRaw, "badge") : undefined;
             const rowTitle = primaryRowLabel(host.doc, component, row, sources);
 
-            const cardBody = (pressed: boolean) => (
+            const mainInfo = (
+              <View style={{ flex: 1, gap: 8, minWidth: 0 }}>
+                {/* Header row: primary name + status badge + right-aligned disclosure chevron */}
+                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                  <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
+                    {layout.primary ? renderCellInline(layout.primary, row, "title") : null}
+                    {layout.secondary ? renderCellInline(layout.secondary, row, "sub") : null}
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    {badgeText ? <Chip label={badgeText} tone={badgeToneFor(badgeRaw)} selected /> : null}
+                    {component.rowLink ? (
+                      <Text style={{ color: c.muted, fontSize: 22, fontWeight: "600", marginLeft: 2 }}>›</Text>
+                    ) : null}
+                  </View>
+                </View>
+
+                {/* Secondary key-value pairs (cleanly ellipsized, never clipped mid-letter) */}
+                {layout.details.length > 0 ? (
+                  <View style={{ gap: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: c.line + "66" }}>
+                    {layout.details.map((col, colIdx) => {
+                      const val = readTableCell(host.doc, col, row, sources);
+                      if (!present(val)) return null;
+                      return (
+                        <View key={col.id ?? `${col.field}-${colIdx}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 12, width: 74, flexShrink: 0 }}>
+                            {col.label}
+                          </Text>
+                          <View style={{ flex: 1, minWidth: 0 }}>{renderCellInline(col, row, "meta")}</View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
+              </View>
+            );
+
+            const key = id !== undefined ? String(id) : String(index);
+            const rowLink = component.rowLink;
+            return (
               <View
+                key={key}
                 style={[
                   s.panel,
                   {
                     padding: 14,
-                    gap: 8,
-                    backgroundColor: pressed ? c.panelAlt : c.panel,
+                    gap: 10,
+                    backgroundColor: c.panel,
                     borderColor: isSelected ? c.accent : c.line,
                   },
                 ]}
               >
-                {/* Header row: checkbox + primary name + status badge + right-aligned disclosure chevron */}
                 <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
                   {component.selection ? (
                     <Pressable
@@ -321,40 +360,23 @@ export function TablePart({
                     </Pressable>
                   ) : null}
 
-                  <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
-                    {layout.primary ? renderCellInline(layout.primary, row, "title") : null}
-                    {layout.secondary ? renderCellInline(layout.secondary, row, "sub") : null}
-                  </View>
-
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                    {badgeText ? <Chip label={badgeText} tone={badgeToneFor(badgeRaw)} selected /> : null}
-                    {component.rowLink ? (
-                      <Text style={{ color: c.muted, fontSize: 22, fontWeight: "600", marginLeft: 2 }}>›</Text>
-                    ) : null}
-                  </View>
+                  {rowLink ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${rowTitle}`}
+                      onPress={() => host.follow(rowLink, row)}
+                      style={({ pressed }) => ({ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1 })}
+                    >
+                      {mainInfo}
+                    </Pressable>
+                  ) : (
+                    mainInfo
+                  )}
                 </View>
 
-                {/* Secondary key-value pairs (cleanly ellipsized, never clipped mid-letter) */}
-                {layout.details.length > 0 ? (
-                  <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: c.line + "66" }}>
-                    {layout.details.map((col, colIdx) => {
-                      const val = readTableCell(host.doc, col, row, sources);
-                      if (!present(val)) return null;
-                      return (
-                        <View key={col.id ?? `${col.field}-${colIdx}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-                          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 12, width: 88, flexShrink: 0 }}>
-                            {col.label}
-                          </Text>
-                          <View style={{ flex: 1, minWidth: 0 }}>{renderCellInline(col, row, "meta")}</View>
-                        </View>
-                      );
-                    })}
-                  </View>
-                ) : null}
-
-                {/* Row buttons (links and write actions) */}
+                {/* Row buttons sit outside the rowLink Pressable so clicks never conflict on web or native */}
                 {component.rowButtons && component.rowButtons.length > 0 ? (
-                  <View style={[s.actions, { paddingTop: 4 }]}>
+                  <View style={[s.actions, { paddingTop: 2 }]}>
                     {component.rowButtons.map((btn, btnIdx) => {
                       if (btn.action) {
                         const act = btn.action;
@@ -397,20 +419,6 @@ export function TablePart({
                   </View>
                 ) : null}
               </View>
-            );
-
-            const key = id !== undefined ? String(id) : String(index);
-            if (!component.rowLink) return <View key={key}>{cardBody(false)}</View>;
-            const rowLink = component.rowLink;
-            return (
-              <Pressable
-                key={key}
-                accessibilityRole="button"
-                accessibilityLabel={`Open ${rowTitle}`}
-                onPress={() => host.follow(rowLink, row)}
-              >
-                {({ pressed }) => cardBody(pressed)}
-              </Pressable>
             );
           })}
         </View>
