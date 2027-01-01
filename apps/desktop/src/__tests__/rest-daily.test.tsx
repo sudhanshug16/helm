@@ -1,11 +1,15 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import {
   chatPreview, cleanPreviewText, helmAgentTemplate, newId, nowIso, searchSnippet,
-  type AgentRole, type AgentRun, type MessageId, type PodId, type PodNode, type Project, type ProjectId, type RunId, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage,
+  type AgentRole, type AgentRun, type ConnectorConfig, type ConnectorId, type MessageId, type PodId, type PodNode, type Project, type ProjectId, type RunId, type Skill, type SkillId, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { ChatSurface } from "../components/chat";
+import { shouldAutoExpandTaskHeader } from "../lib/task-panel-layout";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { AgentsView } from "../views/AgentsView";
 import { BoardView } from "../views/BoardView";
+import { SkillsSettings } from "../views/SkillsSettings";
+import { IntegrationsSettings } from "../views/SystemIntegrations";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 import { fakeTransport, storeHarness } from "./helpers/store";
@@ -330,5 +334,67 @@ describe("Finding 19: In-chat Cmd/Ctrl+F (unloaded messages) & edit last own mes
     expect(toggle.textContent).toContain("Previous version");
     await click(toggle);
     expect(container.querySelector(`#${latest.id} [data-message-versions]`)?.textContent).toContain("Second prompt with typo");
+  });
+});
+
+describe("Findings 21, 23, 26, 27: Skills plain language, narrow layout, unified placeholder & connector labels", () => {
+  test("Finding 21: Skills hides raw slugs, effort tokens, and tool globs outside Developer Mode", async () => {
+    const skill: Skill = {
+      id: newId("skill") as SkillId,
+      slug: "build-an-app",
+      title: "Build an app",
+      description: "Make a clear, useful Helm app from one sentence in any chat.",
+      body: "# App builder",
+      builtin: true,
+      defaultEffort: "high",
+      scopeTools: ["helm_app_*", "skill_read"],
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    useDeveloperMode.getState().setDeveloperMode(false);
+    renderState({ mode: "live", origin: "http://127.0.0.1:4242", connectedPodId: mac, roles: [role], skills: [skill] } as Partial<HelmState>);
+    fakeTransport({ "skills.list": () => ({ skills: [skill] }) });
+
+    const normal = await dom.mount(<SkillsSettings />);
+    expect(normal.container.textContent).toContain("Build an app");
+    expect(normal.container.textContent).toContain("Built-in");
+    expect(normal.container.textContent).not.toContain("build-an-app");
+    expect(normal.container.textContent).not.toContain("effort high");
+    expect(normal.container.textContent).not.toContain("helm_app_*");
+    await normal.unmount();
+
+    // Developer Mode reveals slugs, effort, and tool globs.
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const dev = await dom.mount(<SkillsSettings />);
+    expect(dev.container.textContent).toContain("build-an-app");
+    expect(dev.container.textContent).toContain("effort high");
+    expect(dev.container.textContent).toContain("helm_app_*");
+    useDeveloperMode.getState().setDeveloperMode(false);
+  });
+
+  test("Finding 23: Top-docked task panel auto-collapses below 960px width so narrow 820px chat is never crushed", () => {
+    expect(shouldAutoExpandTaskHeader(800, "top", 820)).toBe(false);
+    expect(shouldAutoExpandTaskHeader(800, "top", 1280)).toBe(true);
+    expect(shouldAutoExpandTaskHeader(600, "right", 1024)).toBe(true);
+  });
+
+  test("Finding 27: Integrations Event Connectors omit redundant kind subtitle and capitalize GitHub consistently", async () => {
+    const connectors: ConnectorConfig[] = [
+      { id: "conn_01A00000000000000000000001" as ConnectorId, kind: "github", name: "GitHub", enabled: true, config: {}, status: "disconnected" },
+      { id: "conn_01A00000000000000000000002" as ConnectorId, kind: "github", name: "GitHub", enabled: true, config: {}, status: "connected", statusMessage: "Listening to acme/app" },
+      { id: "conn_01A00000000000000000000003" as ConnectorId, kind: "android", name: "Android", enabled: true, config: {}, status: "disconnected" },
+      { id: "conn_01A00000000000000000000004" as ConnectorId, kind: "github", name: "Work Repo", enabled: true, config: {}, status: "connected" },
+    ];
+    useDeveloperMode.getState().setDeveloperMode(false);
+    renderState({ mode: "live", origin: "http://127.0.0.1:4242", connectedPodId: mac, roles: [role], connectors } as Partial<HelmState>);
+    fakeTransport({});
+
+    const { container } = await dom.mount(<IntegrationsSettings />);
+    expect(container.textContent).not.toContain("Github");
+    expect(container.textContent).toContain("Listening to acme/app");
+    // Custom-named connector shows properly capitalized "GitHub" kind label.
+    expect(container.textContent).toContain("Work Repo");
+    // Disconnected "Android" does not repeat "Android" twice.
+    expect(container.textContent?.match(/Android/g)?.length).toBe(1);
   });
 });

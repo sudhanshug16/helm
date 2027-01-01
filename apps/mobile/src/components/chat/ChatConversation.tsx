@@ -459,19 +459,18 @@ export function ThreadConversation({
     </View>
   );
 
-  const composerPlaceholder = activeRun && !readOnly
+  const activePause = activeRun ? pauseFor(activeRun) : undefined;
+  const composerPlaceholder = activeRun && !activePause && !readOnly
     ? delivery === "followup"
       ? "Wait until this turn finishes…"
       : commandsRunning
-        ? "Message… commands go on"
-        : roleName
-          ? `Steer ${roleName}…`
-          : "Steer Helm…"
+        ? "Message Helm… commands go on"
+        : "Steer Helm…"
     : commandsRunning
-      ? "Message… commands go on"
-      : roleName
-        ? `Message ${roleName}`
-        : "Message";
+      ? "Message Helm… commands go on"
+      : readOnly
+        ? "This chat is archived"
+        : "Message Helm…";
 
   const hasDockContent = Boolean(
     childHandoffs.length > 0

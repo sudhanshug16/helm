@@ -310,7 +310,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     belowWelcome={draft ? <BrowseChat draftKey={composerDraftKey(undefined, "draft")!} /> : undefined}
     readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
       onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
-    placeholder={archived ? "This chat is archived" : project ? `Message ${project.name}…` : "Message Helm…"}
+    placeholder={archived ? "This chat is archived" : "Message Helm…"}
     composerKey={thread?.id ?? (draft ? "draft" : role?.id)}
     composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
     send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
@@ -621,6 +621,7 @@ export function AgentsView() {
     current && taskOverride?.threadId === current.id ? taskOverride.expanded : null,
     canvasSize.height,
     taskPlacement,
+    canvasSize.width,
   );
   const toggleTaskPlacement = () => setTaskDockPref((prev) => {
     const next = toggleTaskPanelDock(prev, canvasSize.width, canvasSize.height);
@@ -837,7 +838,13 @@ export function AgentsView() {
     data-session-toggle
     aria-expanded={showSession}
     aria-pressed={showSession}
-    onClick={() => setShowSession((prev) => !prev)}
+    onClick={() => setShowSession((prev) => {
+      const next = !prev;
+      if (next && current && taskPlacement === "top" && canvasSize.width < 1100) {
+        setTaskOverride({ threadId: current.id, expanded: false });
+      }
+      return next;
+    })}
     title={showSession ? "Hide live session rail" : "Show live session rail"}
     className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
   >

@@ -256,7 +256,8 @@ export default function Chat() {
     const subtitle = [
       role?.name,
       thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined,
-      statusText,
+      // When the amber "Needs input" pill is already shown on the right, don't repeat it in the subtitle.
+      waiting && !unsent ? undefined : statusText,
       !statusText ? preview.line : undefined,
       timeAgo(thread.updatedAt),
     ].filter(Boolean).join(" · ");

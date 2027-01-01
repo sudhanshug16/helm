@@ -128,9 +128,10 @@ describe("Adaptive task panel DOM interactions in AgentsView", () => {
     await click(activityBtn);
     expect(activityBtn.getAttribute("aria-expanded")).toBe("true");
 
-    // Toggle to top!
+    // Toggle to top via the ··· overflow menu!
+    await click(airView.container.querySelector<HTMLButtonElement>("[data-task-more-trigger]")!);
     const toTopBtn = airView.container.querySelector<HTMLButtonElement>('[data-task-dock-toggle="right"]')!;
-    expect(toTopBtn.getAttribute("aria-label")).toBe("Move task panel to top");
+    expect(toTopBtn.textContent).toContain("Move to top");
     await click(toTopBtn);
     expect(airView.container.querySelector(`[data-task-top-panel="${taskId}"]`)).not.toBeNull();
     expect(airView.container.querySelector(`[data-task-side-panel="${taskId}"]`)).toBeNull();
@@ -140,8 +141,9 @@ describe("Adaptive task panel DOM interactions in AgentsView", () => {
     expect(localStorage.getItem(TASK_PANEL_DOCK_KEY)).toBe("top");
 
     // Toggle back to right -> restores "auto" so high-def screens still auto-adapt!
+    await click(airView.container.querySelector<HTMLButtonElement>("[data-task-more-trigger]")!);
     const toRightBtn = airView.container.querySelector<HTMLButtonElement>('[data-task-dock-toggle="top"]')!;
-    expect(toRightBtn.getAttribute("aria-label")).toBe("Move task panel to right sidebar");
+    expect(toRightBtn.textContent).toContain("Move to right sidebar");
     await click(toRightBtn);
     expect(airView.container.querySelector(`[data-task-side-panel="${taskId}"]`)).not.toBeNull();
     expect(readTaskPanelDock()).toBe("auto");
@@ -254,7 +256,7 @@ describe("TaskTopPanel", () => {
     expect(html).toContain("Pull request &amp; gates");
     expect(html).toContain(">#812</span>");
     expect(html).toContain("abcdef123456");
-    for (const label of ['aria-label="Open in Work"', 'aria-label="Open full sheet"', 'aria-label="Collapse task details"', 'aria-label="Copy T-499"']) expect(html).toContain(label);
+    for (const label of ['aria-label="Expand task"', 'aria-label="More task actions"', 'aria-label="Collapse task details"', 'aria-label="Copy T-499"']) expect(html).toContain(label);
   });
 
   test("a PR without a head SHA still renders its gates", () => {
@@ -283,7 +285,7 @@ describe("TaskTopPanel", () => {
     const html = panel();
     expect(html).not.toContain("UNIQUE-TRANSCRIPT-LINE");
     expect(html).not.toContain('aria-label="Task pane"');
-    expect(html).not.toContain("Reply to Helm");
+    expect(html).not.toContain("Message Helm…");
     expect(html).not.toContain("<dialog");
   });
 });
@@ -300,7 +302,7 @@ describe("TaskDetailDrawer (Board)", () => {
     expect(html).not.toContain("<dialog");
     expect(html).toContain(`data-task-sheet="${taskId}"`);
     expect(html).toContain('aria-label="Task pane"');
-    expect(html).toContain("Reply to Helm");
+    expect(html).toContain("Message Helm…");
     expect(html).toContain('data-task-properties="rows"');
     expect(html).toContain("Properties");
     expect(html).toContain("Pull request &amp; gates");

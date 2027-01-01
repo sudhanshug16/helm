@@ -10,8 +10,15 @@ export const taskStatuses: Record<TaskStatus, string> = {
 
 export const textLabel = (value: string) => value.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
 
-/** `textLabel` for a section, event source or connector kind. The one stored as `board` is called Work. */
-export const placeLabel = (value: string) => value === "board" ? "Work" : textLabel(value);
+const PLACE_LABELS: Record<string, string> = {
+  board: "Work",
+  github: "GitHub",
+  slack: "Slack",
+  android: "Android",
+};
+
+/** `textLabel` for a section, event source or connector kind. Uses proper brand names and calls `board` Work. */
+export const placeLabel = (value: string) => PLACE_LABELS[value.toLowerCase()] ?? textLabel(value);
 /** helmd looks its own connector up by the stored name "Board"; people see and type "Work". */
 export const connectorLabel = ({ kind, name }: { kind: string; name: string }) => kind === "board" && name === "Board" ? "Work" : name;
 export const storedConnectorName = (kind: string, name: string) => kind === "board" && name === "Work" ? "Board" : name;

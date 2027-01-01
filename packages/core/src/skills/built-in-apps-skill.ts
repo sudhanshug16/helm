@@ -77,7 +77,7 @@ export const BUILD_AN_APP_SKILL_BODY = [
 export const BUILD_AN_APP_SKILL: BuiltinAppsSkillTemplate = {
   slug: "build-an-app",
   title: "Build an app",
-  description: "Make a clear, useful Helm app from one sentence in any chat, or change one part by a remark, using helm_app_* tools.",
+  description: "Make a clear, useful Helm app from one sentence in any chat, or change one part by a remark.",
   defaultEffort: "high",
   body: BUILD_AN_APP_SKILL_BODY,
 };

@@ -135,9 +135,7 @@ export default function SkillsScreen() {
           </View>
           {skill.description ? <Text style={s.muted} numberOfLines={2}>{skill.description}</Text> : null}
           <View style={s.actions}>
-            <Text style={[s.mono, { color: c.muted }]}>/{skill.slug}</Text>
             <Chip label={skill.builtin ? "Built-in" : "Custom"} tone={skill.builtin ? "violet" : "accent"} selected />
-            {skill.defaultEffort ? <Chip label={`${skill.defaultEffort} effort`} /> : null}
             {skill.archivedAt ? <Chip label="Archived" tone="gold" selected /> : null}
           </View>
         </View>
@@ -153,7 +151,7 @@ export default function SkillsScreen() {
         contentContainerStyle={s.page}
         refreshControl={online ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} /> : undefined}
       >
-        {!connection.url ? <ConnectPodCard /> : !online ? <Banner tone="gold" title="Pod offline" body="Skills load when your pod reconnects." /> : null}
+        {!connection.url ? <ConnectPodCard /> : !online ? <Banner tone="gold" title="Computer offline" body="Skills load when your computer reconnects." /> : null}
         {error ? <Banner tone="red" title="Couldn't load skills" body={error} /> : null}
         <Feedback {...feedback} />
         {online ? (

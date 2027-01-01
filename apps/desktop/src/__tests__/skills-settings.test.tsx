@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BUILTIN_SKILLS, skillIdForSlug, type HelmStreamEvent, type Skill } from "@helm/protocol";
 import { AgentForm } from "../components/AgentForm";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { parseScopeTools, SkillRow, SkillsSettings, skillFormInput, sortSkills } from "../views/SkillsSettings";
 import { storeHarness } from "./helpers/store";
@@ -19,24 +20,36 @@ const archived: Skill = { ...custom, id: skillIdForSlug("old"), slug: "old", tit
 describe("Skills settings", () => {
   test("lists skills with built-ins badged first, archived last; built-ins cannot be archived", () => {
     expect(sortSkills([archived, custom, ...builtins]).map((s) => s.slug)).toEqual(["browser", "builder", "general", "vendor-payments", "old"]);
+    useDeveloperMode.getState().setDeveloperMode(false);
     renderState({ skills: [archived, custom, ...builtins] });
     const html = renderToStaticMarkup(<SkillsSettings />);
     expect(html).toContain("New skill");
     expect(html.match(/Built-in/g)).toHaveLength(3);
     expect(html).toContain('data-skill="vendor-payments"');
     expect(html).toContain("Pay vendors via S2B");
-    expect(html).toContain("Tools: helm_browser_*, skill_read");
+    expect(html).not.toContain("Tools: helm_browser_*, skill_read");
     expect(html).toContain('aria-label="Archive Vendor payments"');
     expect(html).toContain('aria-label="Restore Old runbook"');
     expect(html).not.toContain('aria-label="Archive Browser worker"');
     expect(html).toContain('aria-label="Edit Browser worker"');
     expect(html.indexOf('data-skill="browser"')).toBeLessThan(html.indexOf('data-skill="old"'));
+
+    useDeveloperMode.getState().setDeveloperMode(true);
+    expect(renderToStaticMarkup(<SkillsSettings />)).toContain("Tools: helm_browser_*, skill_read");
+    useDeveloperMode.getState().setDeveloperMode(false);
   });
 
-  test("a row shows effort and archived state", () => {
-    const row = renderToStaticMarkup(<SkillRow skill={{ ...archived, defaultEffort: "low" }} onEdit={() => {}} onArchive={() => {}} />);
-    expect(row).toContain("Archived");
-    expect(row).toContain("effort low");
+  test("a row hides effort outside Developer Mode and shows effort and archived state in Developer Mode", () => {
+    useDeveloperMode.getState().setDeveloperMode(false);
+    const plain = renderToStaticMarkup(<SkillRow skill={{ ...archived, defaultEffort: "low" }} onEdit={() => {}} onArchive={() => {}} />);
+    expect(plain).toContain("Archived");
+    expect(plain).not.toContain("effort low");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const dev = renderToStaticMarkup(<SkillRow skill={{ ...archived, defaultEffort: "low" }} onEdit={() => {}} onArchive={() => {}} />);
+    expect(dev).toContain("Archived");
+    expect(dev).toContain("effort low");
+    useDeveloperMode.getState().setDeveloperMode(false);
   });
 
   test("form fields map to skills.upsert input", () => {
