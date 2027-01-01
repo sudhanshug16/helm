@@ -384,6 +384,7 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
   test("a new pod goes where there is room: each host says so itself, and one that is full, in trouble or away gets none", async () => {
     const health: Record<string, unknown> = { office: { ok: true, maxPods: 1 }, spare: { ok: true, maxPods: 3, problem: "the disk is almost full" } };
     const ensured: string[] = [];
+    const tokens = new Set<string>();
     const hub = createHubServer({
       dataDir: tempDir("helm-hub-hosts-"), dbPath: ":memory:", log: () => {},
       fetch: async (req) => {
@@ -392,6 +393,7 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
         if (!answer) throw new Error("no route to host");
         if (url.pathname === "/agent/health") return Response.json(answer);
         ensured.push(url.hostname);
+        tokens.add(((await req.json()) as { ownerToken: string }).ownerToken);
         return Response.json({ ok: true });
       },
     });
@@ -421,6 +423,14 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     health.office = { ok: true, maxPods: 1, problem: "the disk is almost full" };
     expect((await ensure(ada)).status).toBe(200);
     expect(ensured).toEqual(["office", "away", "office"]);
+
+    // Two devices of a new user at the same time get one pod with one token.
+    health.spare = { ok: true, maxPods: 3 };
+    health.away = { ok: true, maxPods: 9 };
+    tokens.clear();
+    const eve = await createUser(hub, "eve@example.com");
+    expect((await Promise.all([ensure(eve), ensure(eve)])).map(({ status }) => status).sort()).toEqual([200, 201]);
+    expect([tokens.size, new Set(ensured.slice(3)).size]).toEqual([1, 1]);
   });
 
   test("end-to-end Hub -> regional Cloud Agent provisioning and /pods/me HTTP + WebSocket proxy", async () => {

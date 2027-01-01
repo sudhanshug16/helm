@@ -251,7 +251,7 @@ export async function ensureUserCloudPod(
     countryCode?: string | null;
   } = {},
 ): Promise<{ pod: StoredCloudPod; provisioned: boolean; host: StoredCloudHost }> {
-  const existing = ctx.store.syncCloud.getCloudPodByUser(user.id);
+  let existing = ctx.store.syncCloud.getCloudPodByUser(user.id);
   // A pod stays where its files are, also on a host that takes no new ones.
   let host: StoredCloudHost | null = existing ? ctx.store.syncCloud.getCloudHost(existing.hostId) : null;
   if (!host) {
@@ -267,6 +267,9 @@ export async function ensureUserCloudPod(
       const why = hosts.map((h) => ` ${h.label}: ${h.lastHealthError ?? `all ${h.maxPods} places are taken`}.`).join("");
       throw new Error(`No Cloud Pod host can take another pod.${why || " Register one in Hub Dashboard → Cloud Pods."}`);
     }
+    // Another of the user's devices may have asked too, and been first.
+    existing = ctx.store.syncCloud.getCloudPodByUser(user.id);
+    host = (existing && ctx.store.syncCloud.getCloudHost(existing.hostId)) ?? host;
   }
 
   const ownerToken = existing?.ownerToken ?? `hcp_${randomBytes(24).toString("base64url")}`;
