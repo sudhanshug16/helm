@@ -142,11 +142,11 @@ export function ConnectionSlotBanner({
           {serverLabel ? <span className="ml-1.5 text-fg-3">({serverLabel})</span> : null}
         </p>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
         {(match.state === "needs_signin" || match.state === "missing") && onOpenConnections && (
           <button
             type="button"
-            className="btn btn-primary h-7 px-3 text-xs"
+            className="btn btn-primary h-7 w-full px-3 text-xs sm:w-auto"
             onClick={() => onOpenConnections(match.slot)}
           >
             Sign in to {match.name}
@@ -193,7 +193,7 @@ export function ConnectionSlotBanner({
   );
 }
 
-function errorCopy(kind: AppSourceErrorKind, connectionName?: string): { icon: ReactNode; title: string; tone: "warn" | "bad" | "info" } {
+function errorCopy(kind: AppSourceErrorKind, connectionName?: string): { icon: ReactNode; title: string; tone: "neutral" | "warn" | "bad" | "info" } {
   switch (kind) {
     case "not_signed_in":
       return {
@@ -203,9 +203,9 @@ function errorCopy(kind: AppSourceErrorKind, connectionName?: string): { icon: R
       };
     case "not_allowed":
       return {
-        icon: <Lock size={15} className="shrink-0 text-fg-2" aria-hidden />,
+        icon: <Lock size={15} className="shrink-0 text-fg-3" aria-hidden />,
         title: "You don’t have access to this",
-        tone: "warn",
+        tone: "neutral",
       };
     case "server_away":
       return {
@@ -297,7 +297,9 @@ export function PartErrorCard({
       ? "border-[color-mix(in_srgb,var(--c-bad)_26%,transparent)] bg-bad-soft/60"
       : meta.tone === "info"
         ? "border-[color-mix(in_srgb,var(--c-info)_26%,transparent)] bg-info-soft/50"
-        : "border-[color-mix(in_srgb,var(--c-warn)_26%,transparent)] bg-warn-soft/50";
+        : meta.tone === "neutral"
+          ? "border-line bg-surface shadow-card"
+          : "border-[color-mix(in_srgb,var(--c-warn)_26%,transparent)] bg-warn-soft/50";
 
   return (
     <div

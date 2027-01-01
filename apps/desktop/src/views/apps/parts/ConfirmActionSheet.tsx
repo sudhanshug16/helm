@@ -166,8 +166,8 @@ export function ConfirmActionSheet({
 
               <dt className="text-fg-3">Action</dt>
               <dd className="min-w-0 text-fg selectable">
-                <span className="font-medium">{plainIdentifier(pending.summary.tool)}</span>
-                <span className="ml-1.5 font-mono text-[11px] text-fg-3">{pending.summary.tool}</span>
+                <span className="block font-medium">{plainIdentifier(pending.summary.tool)}</span>
+                <span className="block font-mono text-[11px] text-fg-3">{pending.summary.tool}</span>
               </dd>
 
               {argEntries.map(([key, value]) => (

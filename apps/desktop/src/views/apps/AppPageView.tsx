@@ -1052,8 +1052,8 @@ export function AppPageView(props: AppPageViewProps) {
               {stack.length > 1 ? navEntryTitle(activeDoc, currentEntry, page?.name) : rootDoc.name}
             </h1>
 
-            {/* Multi-page menu / tabs on root level (always includes any page nothing links to) */}
-            {stack.length === 1 && menuPages.length > 1 && (
+            {/* Multi-page menu / tabs on root level (only when the active page is a menu page) */}
+            {stack.length === 1 && menuPages.length > 1 && menuPages.some((p) => p.pageId === activePageId) && (
               narrow ? (
                 <label className="relative ml-1 inline-flex shrink-0 items-center">
                   <span className="sr-only">Switch page</span>

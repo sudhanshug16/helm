@@ -193,12 +193,30 @@ export function ColumnsPart({
 }) {
   const stack = ctx.containerWidth > 0 && ctx.containerWidth < 720;
   const totalSpan = component.columns.reduce((sum, col) => sum + (col.span ?? 1), 0) || 1;
+  // Compact stat-only rows stay side-by-side on narrow screens so primary data stays above the fold.
+  const allSingleStats =
+    component.columns.length >= 2 &&
+    component.columns.length <= 3 &&
+    component.columns.every((col) => {
+      if (col.children.length !== 1) return false;
+      const child = ctx.doc.components[col.children[0]!];
+      return child?.type === "widget" && child.kind === "stat";
+    });
 
   return (
     <div
       data-app-part="columns"
       data-part-id={componentId}
-      className={cx("grid min-w-0 gap-4", stack && "grid-cols-1")}
+      className={cx(
+        "grid min-w-0",
+        stack && allSingleStats
+          ? component.columns.length === 3
+            ? "grid-cols-3 gap-2"
+            : "grid-cols-2 gap-2.5"
+          : stack
+            ? "grid-cols-1 gap-4"
+            : "gap-4",
+      )}
       style={
         stack
           ? undefined

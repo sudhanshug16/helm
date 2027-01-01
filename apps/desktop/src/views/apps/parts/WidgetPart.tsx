@@ -400,6 +400,7 @@ function MetricWidget({
   const tone = c.tone ?? (c.kind === "progress" ? "accent" : "neutral");
 
   if (c.kind === "stat") {
+    const compact = ctx.containerWidth > 0 && ctx.containerWidth < 560;
     return (
       <div
         role="group"
@@ -407,17 +408,24 @@ function MetricWidget({
         data-app-part="stat"
         data-part-id={componentId}
         className={cx(
-          "flex flex-col gap-1 rounded-xl border border-line bg-surface p-4 shadow-card transition-opacity",
+          "flex flex-col gap-1 rounded-xl border border-line bg-surface shadow-card transition-opacity",
+          compact ? "p-2.5" : "p-4",
           source?.refreshing && "opacity-60",
         )}
       >
-        <span className="flex items-center gap-1.5 text-xs font-medium text-fg-2">
-          {tone !== "neutral" && <span className={cx("size-1.5 rounded-full", TONE_FILL[tone])} aria-hidden />}
-          {c.label}
+        <span className={cx("flex items-center gap-1.5 font-medium text-fg-2", compact ? "truncate text-[11px]" : "text-xs")}>
+          {tone !== "neutral" && <span className={cx("size-1.5 shrink-0 rounded-full", TONE_FILL[tone])} aria-hidden />}
+          <span className="truncate">{c.label}</span>
         </span>
-        <span className={cx("text-[26px] leading-8 font-semibold tracking-[-0.02em] tnum", tone === "neutral" ? "text-fg" : TONE_TEXT[tone])}>
+        <span
+          className={cx(
+            "font-semibold tracking-[-0.02em] tnum",
+            compact ? "text-[20px] leading-6" : "text-[26px] leading-8",
+            tone === "neutral" ? "text-fg" : TONE_TEXT[tone],
+          )}
+        >
           {num !== undefined ? compactStat(num) : raw !== undefined && raw !== null ? String(raw) : "—"}
-          {c.unit && <span className="ml-1 text-[0.55em] font-medium text-fg-3">{c.unit}</span>}
+          {c.unit && <span className="ml-0.5 text-[0.55em] font-medium text-fg-3">{c.unit}</span>}
         </span>
       </div>
     );

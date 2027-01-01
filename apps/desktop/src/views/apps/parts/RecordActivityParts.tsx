@@ -108,7 +108,7 @@ export function RecordHistoryPart({
       aria-label={title}
       data-app-part="recordHistory"
       data-part-id={componentId}
-      className="flex flex-col gap-2.5 rounded-xl border border-line bg-surface p-4 shadow-card"
+      className="flex min-h-[120px] flex-col gap-2.5 rounded-xl border border-line bg-surface p-4 shadow-card"
     >
       <header className="flex items-center gap-2">
         <Clock size={14} className="text-fg-3" aria-hidden />
@@ -296,7 +296,7 @@ export function RecordCommentsPart({
       aria-label={title}
       data-app-part="recordComments"
       data-part-id={componentId}
-      className="flex flex-col gap-3 rounded-xl border border-line bg-surface p-4 shadow-card"
+      className="flex min-h-[140px] flex-col gap-3 rounded-xl border border-line bg-surface p-4 shadow-card"
     >
       <header className="flex items-center gap-2">
         <MessageSquare size={14} className="text-fg-3" aria-hidden />

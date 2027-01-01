@@ -890,6 +890,7 @@ export function CellValueDisplay({
   compact,
   numeric,
   isPrimary,
+  multiline,
 }: {
   value: unknown;
   format?: StudioFormat;
@@ -897,6 +898,7 @@ export function CellValueDisplay({
   compact?: boolean;
   numeric?: boolean;
   isPrimary?: boolean;
+  multiline?: boolean;
 }) {
   if (value === undefined || value === null || value === "") {
     return <span className="text-fg-3">{EMPTY_MARK}</span>;
@@ -961,11 +963,11 @@ export function CellValueDisplay({
   return (
     <span
       className={cx(
-        "block truncate",
+        multiline ? "block whitespace-pre-wrap break-words leading-relaxed" : "block truncate",
         numeric && "tnum font-medium text-fg",
         !numeric && (isPrimary ? "font-medium text-fg" : "text-fg-2"),
       )}
-      title={text.length > 24 ? text : undefined}
+      title={!multiline && text.length > 24 ? text : undefined}
     >
       {text}
     </span>

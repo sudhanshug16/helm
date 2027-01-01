@@ -278,6 +278,7 @@ export function DetailPart({
                             now={ctx.now}
                             compact
                             numeric={isNumeric}
+                            multiline
                           />
                         )}
                       </div>
