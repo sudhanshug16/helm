@@ -18,6 +18,7 @@ import {
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, unseenCommands, type HubTemplateDeps } from "./hub/template";
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
+import { AppsService } from "./apps";
 import { StudioService } from "./studio/service";
 import { allowedConnections, suggestStudioEdit } from "./studio/suggest";
 import { AutoCorrector } from "./events/auto-correct";
@@ -316,7 +317,9 @@ export class HelmDaemon {
   /** Git-backed Deterministic Automations workspace (`<dataDir>/workspace`). */
   readonly automationStore: AutomationStore;
   readonly automationRunner: AutomationRunner;
-  /** Helm Studio Apps: pod-local drafts, published copies and the Live runtime (`<dataDir>/studio`). */
+  /** Unified Apps store, runtime, and Hub/company setup service (A1/A3/A4). */
+  readonly apps: AppsService;
+  /** Helm Studio Apps: compatibility facade over the unified Apps store. */
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
   readonly hubClient: HubClient;
@@ -463,6 +466,7 @@ export class HelmDaemon {
         reportAutomationRun: (report) => void this.hubClient.reportAutomationRun(report),
       },
     });
+    this.apps = new AppsService(this.core);
     this.studio = new StudioService({
       dataDir: this.config.dataDir,
       assistant: {

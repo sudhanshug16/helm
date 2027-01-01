@@ -89,6 +89,58 @@ export function triggersApi(callSystem: CallSystemFn) {
 }
 export type TriggersApi = ReturnType<typeof triggersApi>;
 
+/** Typed helpers for unified Apps (`apps.*`). */
+export function appsApi(callSystem: CallSystemFn) {
+  return {
+    list: (params: Params<"apps.list"> = {}, signal?: AbortSignal) => callSystem("apps.list", params, signal),
+    get: (appId: Params<"apps.get">["appId"], signal?: AbortSignal) => callSystem("apps.get", { appId }, signal),
+    create: (input: Params<"apps.create">, signal?: AbortSignal) => callSystem("apps.create", input, signal),
+    edit: (input: Params<"apps.edit">, signal?: AbortSignal) => callSystem("apps.edit", input, signal),
+    saveDoc: (input: Params<"apps.saveDoc">, signal?: AbortSignal) => callSystem("apps.saveDoc", input, signal),
+    delete: (appId: Params<"apps.delete">["appId"], signal?: AbortSignal) => callSystem("apps.delete", { appId }, signal),
+    history: (appId: Params<"apps.history">["appId"], limit?: number, signal?: AbortSignal) =>
+      callSystem("apps.history", limit !== undefined ? { appId, limit } : { appId }, signal),
+    version: (appId: Params<"apps.version">["appId"], versionId: Params<"apps.version">["versionId"], signal?: AbortSignal) =>
+      callSystem("apps.version", { appId, versionId }, signal),
+    undo: (appId: Params<"apps.undo">["appId"], signal?: AbortSignal) => callSystem("apps.undo", { appId }, signal),
+    goBack: (input: Params<"apps.goBack">, signal?: AbortSignal) => callSystem("apps.goBack", input, signal),
+    bindSlot: (input: Params<"apps.bindSlot">, signal?: AbortSignal) => callSystem("apps.bindSlot", input, signal),
+    dismissNews: (appId: Params<"apps.dismissNews">["appId"], signal?: AbortSignal) => callSystem("apps.dismissNews", { appId }, signal),
+    keep: (input: Params<"apps.keep">, signal?: AbortSignal) => callSystem("apps.keep", input, signal),
+    page: (input: Params<"apps.page">, signal?: AbortSignal) => callSystem("apps.page", input, signal),
+    action: (input: Params<"apps.action">, signal?: AbortSignal) => callSystem("apps.action", input, signal),
+    autoPage: (input: Params<"apps.autoPage">, signal?: AbortSignal) => callSystem("apps.autoPage", input, signal),
+    promoteAutoPage: (input: Params<"apps.promoteAutoPage">, signal?: AbortSignal) => callSystem("apps.promoteAutoPage", input, signal),
+    check: (input: Params<"apps.check">, signal?: AbortSignal) => callSystem("apps.check", input, signal),
+    connections: (input: Params<"apps.connections"> = {}, signal?: AbortSignal) => callSystem("apps.connections", input, signal),
+    recordHistory: (input: Params<"apps.recordHistory">, signal?: AbortSignal) => callSystem("apps.recordHistory", input, signal),
+    recordComments: (input: Params<"apps.recordComments">, signal?: AbortSignal) => callSystem("apps.recordComments", input, signal),
+    flagIssue: (input: Params<"apps.flagIssue">, signal?: AbortSignal) => callSystem("apps.flagIssue", input, signal),
+    catalogue: (signal?: AbortSignal) => callSystem("apps.catalogue", {}, signal),
+    install: (hubAppId: Params<"apps.install">["hubAppId"], signal?: AbortSignal) => callSystem("apps.install", { hubAppId }, signal),
+    share: (input: Params<"apps.share">, signal?: AbortSignal) => callSystem("apps.share", input, signal),
+    updateCheck: (input: Params<"apps.updateCheck"> = {}, signal?: AbortSignal) => callSystem("apps.updateCheck", input, signal),
+    resolveConflict: (input: Params<"apps.resolveConflict">, signal?: AbortSignal) => callSystem("apps.resolveConflict", input, signal),
+  };
+}
+export type AppsApi = ReturnType<typeof appsApi>;
+
+/** Typed helpers for Company Setup & approvals (`company.*`). */
+export function companyApi(callSystem: CallSystemFn) {
+  return {
+    setupStatus: (signal?: AbortSignal) => callSystem("company.setup.status", {}, signal),
+    setupSync: (input: Params<"company.setup.sync"> = {}, signal?: AbortSignal) => callSystem("company.setup.sync", input, signal),
+    setupGoBack: (input: Params<"company.setup.goBack">, signal?: AbortSignal) => callSystem("company.setup.goBack", input, signal),
+    setupResolveConflict: (input: Params<"company.setup.resolveConflict">, signal?: AbortSignal) =>
+      callSystem("company.setup.resolveConflict", input, signal),
+    setupGive: (input: Params<"company.setup.give">, signal?: AbortSignal) => callSystem("company.setup.give", input, signal),
+    setupReleases: (input: Params<"company.setup.releases"> = {}, signal?: AbortSignal) => callSystem("company.setup.releases", input, signal),
+    approvalsList: (signal?: AbortSignal) => callSystem("company.approvals.list", {}, signal),
+    approvalsDecide: (input: Params<"company.approvals.decide">, signal?: AbortSignal) => callSystem("company.approvals.decide", input, signal),
+  };
+}
+export type CompanyApi = ReturnType<typeof companyApi>;
+
 export class HelmRpcError extends Error {
   constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
     super(message);
@@ -161,6 +213,12 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   // Two parallel 15s eligibility reads, then a 60s write, plus transport and tool discovery.
   "studio.live.action": 100_000,
   "studio.metadata": 45_000, "studio.live.page": 45_000, "studio.publish": 45_000,
+  // Unified Apps & Company Setup (MCP reads/writes and Hub sync).
+  "apps.page": 45_000, "apps.action": 100_000, "apps.autoPage": 45_000, "apps.check": 45_000,
+  "apps.connections": 30_000, "apps.recordHistory": 30_000, "apps.recordComments": 30_000,
+  "apps.catalogue": 30_000, "apps.install": 30_000, "apps.share": 60_000, "apps.updateCheck": 45_000,
+  "company.setup.status": 30_000, "company.setup.sync": 60_000, "company.setup.give": 60_000,
+  "company.setup.releases": 30_000, "company.approvals.list": 30_000, "company.approvals.decide": 30_000,
   "system.update_check": 35_000, "system.update_apply": 35_000,
 };
 

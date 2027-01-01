@@ -1,0 +1,239 @@
+import { type AppRecord, type AppVersionRecord, HelmCore, HelmError } from "@helm/core";
+import {
+  type AppDoc,
+  type AppId,
+  type AppsCreateInput,
+  type AppsEditInput,
+  type AppsEditResult,
+  type AppsSaveDocInput,
+  type AppsSaveDocResult,
+  type AppSummary,
+  type AppVersionId,
+  type AppVersionSummaryDto,
+  applyStudioEdit,
+  canonicalAppDoc,
+  changes,
+  createBlankApp,
+  newStudioId,
+  staticCheckApp,
+  words,
+} from "@helm/protocol";
+
+export function toAppSummary(app: AppRecord, doc?: AppDoc): AppSummary {
+  return {
+    id: app.id,
+    name: app.name,
+    icon: app.icon,
+    about: app.about,
+    headVersionId: app.headVersionId,
+    origin: app.origin,
+    conflicts: app.conflicts,
+    slotBindings: app.slotBindings,
+    news: app.news,
+    createdAt: app.createdAt,
+    updatedAt: app.updatedAt,
+    ...(app.deletedAt ? { deletedAt: app.deletedAt } : {}),
+    hasNews: Boolean(app.news && !app.news.dismissedAt),
+    conflictCount: app.conflicts.length,
+    pageCount: doc ? Object.keys(doc.pages).length : 0,
+  };
+}
+
+export function toVersionSummary(v: AppVersionRecord): AppVersionSummaryDto {
+  return {
+    id: v.id,
+    appId: v.appId,
+    parentId: v.parentId,
+    parent2Id: v.parent2Id,
+    at: v.at,
+    by: v.by,
+    words: v.words,
+    origin: v.origin,
+    docHash: v.docHash,
+    isBase: v.isBase,
+  };
+}
+
+/**
+ * Core-backed storage and editing operations for unified Apps.
+ * Owned by A1; extended by A3/A4/A8 via the shared `AppsService` facade.
+ */
+export class AppStoreService {
+  constructor(private readonly core: HelmCore) {}
+
+  list(opts: { includeDeleted?: boolean } = {}): AppSummary[] {
+    return this.core.apps.list(opts).map((app) => {
+      const doc = app.headVersionId ? this.core.apps.getVersion(app.headVersionId)?.doc : undefined;
+      return toAppSummary(app, doc);
+    });
+  }
+
+  get(appId: AppId): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto | null } {
+    const app = this.core.apps.require(appId);
+    const loaded = app.headVersionId ? this.core.apps.getVersion(app.headVersionId) : undefined;
+    if (!loaded) throw new HelmError("not_found", `App ${appId} has no readable version.`);
+    return {
+      summary: toAppSummary(app, loaded.doc),
+      doc: loaded.doc,
+      version: toVersionSummary(loaded.version),
+    };
+  }
+
+  create(input: AppsCreateInput): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    const doc = input.doc
+      ? canonicalAppDoc({ ...input.doc, name: input.name, ...(input.icon !== undefined ? { icon: input.icon } : {}), ...(input.description !== undefined ? { description: input.description } : {}) })
+      : createBlankApp({ name: input.name, icon: input.icon, description: input.description });
+    const check = staticCheckApp(doc);
+    if (!check.ok) {
+      throw new HelmError("bad_request", check.oneLineIssues[0] ?? "App has validation errors.", { issues: check.issues });
+    }
+    const created = this.core.apps.create({
+      doc,
+      icon: input.icon,
+      about: input.description,
+      words: input.words ?? `Created "${doc.name}"`,
+    });
+    return {
+      summary: toAppSummary(created.app, created.doc),
+      doc: created.doc,
+      version: toVersionSummary(created.version),
+    };
+  }
+
+  keep(input: { name: string; description?: string; doc: AppDoc }): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    const freshId = newStudioId("app");
+    const doc = canonicalAppDoc({
+      ...input.doc,
+      id: freshId,
+      name: input.name,
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      revision: 0,
+    });
+    return this.create({
+      name: doc.name,
+      description: doc.description,
+      icon: doc.icon,
+      doc,
+      words: `Kept "${doc.name}" from chat`,
+    });
+  }
+
+  edit(input: AppsEditInput): AppsEditResult {
+    const app = this.core.apps.get(input.appId);
+    if (!app) {
+      return { ok: false, reason: "not_found", message: `App ${input.appId} was not found.` };
+    }
+    const currentDoc = this.core.apps.getDoc(input.appId);
+    if (!currentDoc) {
+      return { ok: false, reason: "not_found", message: `App ${input.appId} has no readable version.` };
+    }
+    const applied = applyStudioEdit(currentDoc, { baseRevision: input.baseRevision, ops: input.ops });
+    if (!applied.ok) {
+      return {
+        ok: false,
+        reason: applied.reason === "stale_revision" ? "conflict" : "validation",
+        message: applied.message,
+        ...(applied.reason === "stale_revision" ? { currentDoc: currentDoc } : {}),
+        ...(applied.reason === "invalid" ? { issues: applied.issues } : {}),
+      };
+    }
+    const check = staticCheckApp(applied.doc);
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: check.oneLineIssues[0] ?? "App has validation errors.",
+        issues: check.issues,
+      };
+    }
+    const diff = changes(currentDoc, applied.doc);
+    const summaryWords = input.words?.trim() || words(diff) || "Updated app";
+    const committed = this.core.apps.commitVersion({
+      appId: input.appId,
+      doc: applied.doc,
+      by: input.by ?? "me",
+      words: summaryWords,
+    });
+    return {
+      ok: true,
+      summary: toAppSummary(committed.app, committed.doc),
+      doc: committed.doc,
+      version: toVersionSummary(committed.version),
+    };
+  }
+
+  saveDoc(input: AppsSaveDocInput): AppsSaveDocResult {
+    const currentDoc = this.core.apps.getDoc(input.appId);
+    if (!currentDoc) throw new HelmError("not_found", `App ${input.appId} was not found.`);
+    const nextDoc = canonicalAppDoc({ ...input.doc, id: input.appId, revision: currentDoc.revision + 1 });
+    const check = staticCheckApp(nextDoc);
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: "validation",
+        message: check.oneLineIssues[0] ?? "App has validation errors.",
+        issues: check.issues,
+      };
+    }
+    const diff = changes(currentDoc, nextDoc);
+    const summaryWords = input.words?.trim() || words(diff) || "Updated app";
+    const committed = this.core.apps.commitVersion({
+      appId: input.appId,
+      doc: nextDoc,
+      by: input.by ?? "me",
+      words: summaryWords,
+    });
+    return {
+      ok: true,
+      summary: toAppSummary(committed.app, committed.doc),
+      doc: committed.doc,
+      version: toVersionSummary(committed.version),
+    };
+  }
+
+  delete(appId: AppId): { deleted: boolean } {
+    return { deleted: this.core.apps.delete(appId) };
+  }
+
+  history(appId: AppId, limit = 100): AppVersionSummaryDto[] {
+    this.core.apps.require(appId);
+    return this.core.apps.listVersions(appId, limit).map(toVersionSummary);
+  }
+
+  version(appId: AppId, versionId: AppVersionId): { version: AppVersionSummaryDto; doc: AppDoc } {
+    this.core.apps.require(appId);
+    const loaded = this.core.apps.getVersion(versionId);
+    if (!loaded || loaded.version.appId !== appId) {
+      throw new HelmError("not_found", `Version ${versionId} was not found for app ${appId}.`);
+    }
+    return { version: toVersionSummary(loaded.version), doc: loaded.doc };
+  }
+
+  undo(appId: AppId): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    try {
+      const undone = this.core.apps.undo(appId);
+      return { summary: toAppSummary(undone.app, undone.doc), doc: undone.doc, version: toVersionSummary(undone.version) };
+    } catch (e) {
+      if (e instanceof HelmError) throw e;
+      throw new HelmError("bad_request", e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  goBack(appId: AppId, versionId: AppVersionId, customWords?: string): { summary: AppSummary; doc: AppDoc; version: AppVersionSummaryDto } {
+    const restored = this.core.apps.goBack(appId, versionId, customWords);
+    return { summary: toAppSummary(restored.app, restored.doc), doc: restored.doc, version: toVersionSummary(restored.version) };
+  }
+
+  bindSlot(appId: AppId, slot: string, connectionId: string | null): { slotBindings: Record<string, string> } {
+    return { slotBindings: this.core.apps.setSlotBinding(appId, slot, connectionId) };
+  }
+
+  dismissNews(appId: AppId): { summary: AppSummary } {
+    const app = this.core.apps.require(appId);
+    const updated = app.news
+      ? this.core.apps.setNews(appId, { ...app.news, dismissedAt: this.core.clock().toISOString() })
+      : app;
+    const doc = this.core.apps.getDoc(appId);
+    return { summary: toAppSummary(updated, doc) };
+  }
+}

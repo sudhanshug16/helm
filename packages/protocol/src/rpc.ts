@@ -48,7 +48,31 @@ import {
   AutomationSummarySchema,
   AutomationUiRenderResultSchema,
 } from "./automations";
-import { AppDocSchema, AppIdSchema } from "./apps";
+import { AppDocSchema, AppIdSchema, AppVersionIdSchema, ComponentIdSchema, HubAppIdSchema, PageIdSchema, StudioConnectionIdSchema } from "./apps";
+import {
+  AppsActionInputSchema,
+  AppsActionResultSchema,
+  AppsAutoPageInputSchema,
+  AppsAutoPageResultSchema,
+  AppsCheckInputSchema,
+  AppsCheckResultSchema,
+  AppsConnectionsResultSchema,
+  AppsCreateInputSchema,
+  AppsEditInputSchema,
+  AppsEditResultSchema,
+  AppsPageInputSchema,
+  AppsPageResultSchema,
+  AppsSaveDocInputSchema,
+  AppsSaveDocResultSchema,
+  AppSummarySchema,
+  AppVersionSummarySchema,
+  CompanySetupStatusSchema,
+  ConflictResolutionAnswerSchema,
+  HubApprovalItemSchema,
+  HubCatalogueAppSchema,
+  HubUserRoleSchema,
+} from "./apps-rpc";
+import { ConflictSchema, SetupItemKindSchema } from "./merge";
 import {
   StudioAppSummarySchema,
   StudioAskInputSchema,
@@ -962,6 +986,183 @@ export const DaemonSystemMethods = {
     StudioChatInputSchema,
     z.object({ items: z.array(StudioAskTurnSchema), revision: z.number().int().nonnegative() }),
     "Read saved Ask turns in order, optionally for one anchor, and the current draft revision.",
+  ),
+
+  /* unified apps (store, runtime, sharing) & company setup */
+  "apps.list": method(
+    z.object({ includeDeleted: z.boolean().optional() }).default({}),
+    z.object({ items: z.array(AppSummarySchema) }),
+    "List this person's apps (personal and from the company).",
+  ),
+  "apps.get": method(
+    z.object({ appId: AppIdSchema }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema.nullable() }),
+    "Read one app's current document, summary, and head version.",
+  ),
+  "apps.create": method(
+    AppsCreateInputSchema,
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
+    "Create a new app (blank or from a supplied AppDoc).",
+  ),
+  "apps.edit": method(
+    AppsEditInputSchema,
+    AppsEditResultSchema,
+    "Apply typed edit operations to an app and save a new version.",
+  ),
+  "apps.saveDoc": method(
+    AppsSaveDocInputSchema,
+    AppsSaveDocResultSchema,
+    "Save a complete updated AppDoc as a new version (used when finishing a working copy).",
+  ),
+  "apps.delete": method(
+    z.object({ appId: AppIdSchema }),
+    z.object({ deleted: z.boolean() }),
+    "Soft-delete an app (synced across devices).",
+  ),
+  "apps.history": method(
+    z.object({ appId: AppIdSchema, limit: z.number().int().min(1).max(500).default(100) }),
+    z.object({ items: z.array(AppVersionSummarySchema) }),
+    "List an app's version history in plain words, newest first.",
+  ),
+  "apps.version": method(
+    z.object({ appId: AppIdSchema, versionId: AppVersionIdSchema }),
+    z.object({ version: AppVersionSummarySchema, doc: AppDocSchema }),
+    "Read a specific historical version of an app.",
+  ),
+  "apps.undo": method(
+    z.object({ appId: AppIdSchema }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
+    "Undo the most recent change to an app by saving its parent snapshot as a new version.",
+  ),
+  "apps.goBack": method(
+    z.object({ appId: AppIdSchema, versionId: AppVersionIdSchema, words: z.string().max(500).optional() }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
+    "Go back to any earlier version of an app without losing history.",
+  ),
+  "apps.bindSlot": method(
+    z.object({ appId: AppIdSchema, slot: StudioConnectionIdSchema, connectionId: z.string().min(1).nullable() }),
+    z.object({ slotBindings: z.record(z.string(), z.string()) }),
+    "Remember (or clear) which local connection backs one of an app's connection slots.",
+  ),
+  "apps.dismissNews": method(
+    z.object({ appId: AppIdSchema }),
+    z.object({ summary: AppSummarySchema }),
+    "Dismiss an app's 'What's new' update banner.",
+  ),
+  "apps.keep": method(
+    z.object({ name: z.string().trim().min(1).max(120), description: z.string().max(500).optional(), doc: AppDocSchema }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
+    "Save a chat view as a permanent app ('Keep as app').",
+  ),
+  "apps.page": method(
+    AppsPageInputSchema,
+    AppsPageResultSchema,
+    "Load live (or cached) data for one page of an app using the viewer's own connections.",
+  ),
+  "apps.action": method(
+    AppsActionInputSchema,
+    AppsActionResultSchema,
+    "Run (or preview/confirm) an action in an app with once-per-press requestId protection.",
+  ),
+  "apps.autoPage": method(
+    AppsAutoPageInputSchema,
+    AppsAutoPageResultSchema,
+    "Generate and load an automatic list, detail, or form page for any described record kind.",
+  ),
+  "apps.promoteAutoPage": method(
+    z.object({ appId: AppIdSchema, connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), kind: z.enum(["list", "detail", "form"]) }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, pageId: PageIdSchema }),
+    "Convert an automatic record page into an editable page saved inside the app.",
+  ),
+  "apps.check": method(
+    AppsCheckInputSchema,
+    AppsCheckResultSchema,
+    "Check an app statically (and optionally run live read-only sources) with one-line issues.",
+  ),
+  "apps.connections": method(
+    z.object({ appId: AppIdSchema.optional(), doc: AppDocSchema.optional() }).default({}),
+    AppsConnectionsResultSchema,
+    "Inspect how an app's connection slots match the person's local connections and available servers.",
+  ),
+  "apps.recordHistory": method(
+    z.object({ connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), limit: z.number().int().min(1).max(200).default(50) }),
+    z.object({ items: z.array(z.object({ id: z.string(), at: z.string(), by: z.string(), summary: z.string(), details: z.record(z.string(), z.unknown()).optional() })) }),
+    "Fetch the change history of a record for a recordHistory part.",
+  ),
+  "apps.recordComments": method(
+    z.object({ connection: StudioConnectionIdSchema, resource: z.string().min(1).max(120), recordId: z.string().min(1).max(200), addText: z.string().trim().min(1).max(4000).optional() }),
+    z.object({ items: z.array(z.object({ id: z.string(), at: z.string(), by: z.string(), text: z.string() })) }),
+    "Read (or append to) comments on a record for a recordComments part.",
+  ),
+  "apps.flagIssue": method(
+    z.object({ appId: AppIdSchema, title: z.string().trim().min(1).max(200), detail: z.string().max(4000).optional(), sourceId: z.string().optional(), componentId: ComponentIdSchema.optional() }),
+    z.object({ issueId: z.string(), queuedForHub: z.boolean() }),
+    "Report a broken source or page problem ('Tell the owner' / issue report).",
+  ),
+  "apps.catalogue": method(
+    Empty,
+    z.object({ items: z.array(HubCatalogueAppSchema), role: HubUserRoleSchema.nullable() }),
+    "List apps available from the company catalogue on Helm Hub.",
+  ),
+  "apps.install": method(
+    z.object({ hubAppId: HubAppIdSchema }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
+    "Install a company app from Helm Hub into this person's local apps.",
+  ),
+  "apps.share": method(
+    z.object({ appId: AppIdSchema, name: z.string().trim().min(1).max(120).optional(), about: z.string().max(500).optional(), audience: z.enum(["everybody", "opt_in"]), words: z.string().max(500).optional() }),
+    z.object({ hubAppId: HubAppIdSchema, release: z.number().int().nonnegative(), state: z.enum(["waiting", "live"]), message: z.string() }),
+    "Share an app (or a new version of it) with the company on Helm Hub.",
+  ),
+  "apps.updateCheck": method(
+    z.object({ appId: AppIdSchema.optional() }).default({}),
+    z.object({ checked: z.number().int().nonnegative(), updated: z.array(AppIdSchema), conflicts: z.array(AppIdSchema) }),
+    "Check Helm Hub for newer releases of installed company apps and merge them cleanly.",
+  ),
+  "apps.resolveConflict": method(
+    z.object({ appId: AppIdSchema, answers: z.array(ConflictResolutionAnswerSchema).min(1) }),
+    z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema, remainingConflicts: z.array(ConflictSchema) }),
+    "Apply the person's answers to one or more merge conflicts on an app and remember them.",
+  ),
+  "company.setup.status": method(
+    Empty,
+    CompanySetupStatusSchema,
+    "Read the person's company setup status, first-steps checklist, synced items, and recent news.",
+  ),
+  "company.setup.sync": method(
+    z.object({ agreed: z.array(z.string()).default([]) }).default({ agreed: [] }),
+    z.object({ status: CompanySetupStatusSchema, updatedCount: z.number().int().nonnegative(), conflictCount: z.number().int().nonnegative(), needsAgreement: z.array(z.string()).optional() }),
+    "Sync and merge the latest company setup release from Helm Hub.",
+  ),
+  "company.setup.goBack": method(
+    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), release: z.number().int().nonnegative().optional() }),
+    z.object({ ok: z.literal(true), status: CompanySetupStatusSchema }),
+    "Restore a company setup item to an earlier release or local state.",
+  ),
+  "company.setup.resolveConflict": method(
+    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), answers: z.array(ConflictResolutionAnswerSchema).min(1) }),
+    z.object({ ok: z.literal(true), remainingConflicts: z.array(ConflictSchema), status: CompanySetupStatusSchema }),
+    "Resolve a conflict on a non-app company setup item and remember the answer.",
+  ),
+  "company.setup.give": method(
+    z.object({ kind: SetupItemKindSchema, itemId: z.string().min(1), who: z.enum(["everybody", "role"]).default("everybody"), role: z.string().optional(), must: z.boolean().default(false), locked: z.array(z.string()).default([]), words: z.string().max(500).optional() }),
+    z.object({ ok: z.literal(true), release: z.number().int().nonnegative(), words: z.string() }),
+    "Give one of an admin's or editor's local items to everybody in the company setup (secrets stripped).",
+  ),
+  "company.setup.releases": method(
+    z.object({ limit: z.number().int().min(1).max(100).default(25) }).default({ limit: 25 }),
+    z.object({ releases: z.array(z.object({ number: z.number().int().nonnegative(), at: z.string(), author: z.string(), words: z.string(), itemCount: z.number().int().nonnegative() })) }),
+    "List recent company setup releases from Helm Hub.",
+  ),
+  "company.approvals.list": method(
+    Empty,
+    z.object({ items: z.array(HubApprovalItemSchema) }),
+    "List shared apps waiting for admin approval on Helm Hub.",
+  ),
+  "company.approvals.decide": method(
+    z.object({ id: z.string().min(1), approve: z.boolean(), word: z.string().max(500).optional(), trustAuthor: z.boolean().optional() }),
+    z.object({ ok: z.literal(true), state: z.enum(["live", "rejected"]) }),
+    "Approve or decline a waiting company app release on Helm Hub.",
   ),
   "activity.record": method(
     ActivityRecordInput,

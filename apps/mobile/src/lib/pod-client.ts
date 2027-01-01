@@ -104,6 +104,23 @@ const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
   "studio.live.page": 45_000,
   "studio.metadata": 45_000,
   "studio.publish": 45_000,
+  "apps.page": 45_000,
+  "apps.action": 100_000,
+  "apps.autoPage": 45_000,
+  "apps.check": 45_000,
+  "apps.connections": 30_000,
+  "apps.recordHistory": 30_000,
+  "apps.recordComments": 30_000,
+  "apps.catalogue": 30_000,
+  "apps.install": 30_000,
+  "apps.share": 60_000,
+  "apps.updateCheck": 45_000,
+  "company.setup.status": 30_000,
+  "company.setup.sync": 60_000,
+  "company.setup.give": 60_000,
+  "company.setup.releases": 30_000,
+  "company.approvals.list": 30_000,
+  "company.approvals.decide": 30_000,
   "mesh.sync": 60_000,
   "mesh.add_peer": 60_000,
   "hub.test": 30_000,
@@ -802,6 +819,58 @@ export class PodClient {
     const params: unknown = inputSchema.parse(input);
     const result = await this.postRpc(this.settings, method, params, systemMethodTimeout(method), signal);
     return output.parse(result) as DaemonSystemOutput<M>;
+  }
+
+  /** Typed helpers for unified Apps (`apps.*`) bound to this pod client. */
+  appsApi() {
+    const call = <M extends DaemonSystemMethod>(m: M, p: DaemonSystemInput<M>, signal?: AbortSignal) => this.callSystem(m, p, signal);
+    return {
+      list: (params: DaemonSystemInput<"apps.list"> = {}, signal?: AbortSignal) => call("apps.list", params, signal),
+      get: (appId: DaemonSystemInput<"apps.get">["appId"], signal?: AbortSignal) => call("apps.get", { appId }, signal),
+      create: (input: DaemonSystemInput<"apps.create">, signal?: AbortSignal) => call("apps.create", input, signal),
+      edit: (input: DaemonSystemInput<"apps.edit">, signal?: AbortSignal) => call("apps.edit", input, signal),
+      saveDoc: (input: DaemonSystemInput<"apps.saveDoc">, signal?: AbortSignal) => call("apps.saveDoc", input, signal),
+      delete: (appId: DaemonSystemInput<"apps.delete">["appId"], signal?: AbortSignal) => call("apps.delete", { appId }, signal),
+      history: (appId: DaemonSystemInput<"apps.history">["appId"], limit?: number, signal?: AbortSignal) =>
+        call("apps.history", limit !== undefined ? { appId, limit } : { appId }, signal),
+      version: (appId: DaemonSystemInput<"apps.version">["appId"], versionId: DaemonSystemInput<"apps.version">["versionId"], signal?: AbortSignal) =>
+        call("apps.version", { appId, versionId }, signal),
+      undo: (appId: DaemonSystemInput<"apps.undo">["appId"], signal?: AbortSignal) => call("apps.undo", { appId }, signal),
+      goBack: (input: DaemonSystemInput<"apps.goBack">, signal?: AbortSignal) => call("apps.goBack", input, signal),
+      bindSlot: (input: DaemonSystemInput<"apps.bindSlot">, signal?: AbortSignal) => call("apps.bindSlot", input, signal),
+      dismissNews: (appId: DaemonSystemInput<"apps.dismissNews">["appId"], signal?: AbortSignal) => call("apps.dismissNews", { appId }, signal),
+      keep: (input: DaemonSystemInput<"apps.keep">, signal?: AbortSignal) => call("apps.keep", input, signal),
+      page: (input: DaemonSystemInput<"apps.page">, signal?: AbortSignal) => call("apps.page", input, signal),
+      action: (input: DaemonSystemInput<"apps.action">, signal?: AbortSignal) => call("apps.action", input, signal),
+      autoPage: (input: DaemonSystemInput<"apps.autoPage">, signal?: AbortSignal) => call("apps.autoPage", input, signal),
+      promoteAutoPage: (input: DaemonSystemInput<"apps.promoteAutoPage">, signal?: AbortSignal) => call("apps.promoteAutoPage", input, signal),
+      check: (input: DaemonSystemInput<"apps.check">, signal?: AbortSignal) => call("apps.check", input, signal),
+      connections: (input: DaemonSystemInput<"apps.connections"> = {}, signal?: AbortSignal) => call("apps.connections", input, signal),
+      recordHistory: (input: DaemonSystemInput<"apps.recordHistory">, signal?: AbortSignal) => call("apps.recordHistory", input, signal),
+      recordComments: (input: DaemonSystemInput<"apps.recordComments">, signal?: AbortSignal) => call("apps.recordComments", input, signal),
+      flagIssue: (input: DaemonSystemInput<"apps.flagIssue">, signal?: AbortSignal) => call("apps.flagIssue", input, signal),
+      catalogue: (signal?: AbortSignal) => call("apps.catalogue", {}, signal),
+      install: (hubAppId: DaemonSystemInput<"apps.install">["hubAppId"], signal?: AbortSignal) => call("apps.install", { hubAppId }, signal),
+      share: (input: DaemonSystemInput<"apps.share">, signal?: AbortSignal) => call("apps.share", input, signal),
+      updateCheck: (input: DaemonSystemInput<"apps.updateCheck"> = {}, signal?: AbortSignal) => call("apps.updateCheck", input, signal),
+      resolveConflict: (input: DaemonSystemInput<"apps.resolveConflict">, signal?: AbortSignal) => call("apps.resolveConflict", input, signal),
+    };
+  }
+
+  /** Typed helpers for Company Setup & approvals (`company.*`) bound to this pod client. */
+  companyApi() {
+    const call = <M extends DaemonSystemMethod>(m: M, p: DaemonSystemInput<M>, signal?: AbortSignal) => this.callSystem(m, p, signal);
+    return {
+      setupStatus: (signal?: AbortSignal) => call("company.setup.status", {}, signal),
+      setupSync: (input: DaemonSystemInput<"company.setup.sync"> = {}, signal?: AbortSignal) => call("company.setup.sync", input, signal),
+      setupGoBack: (input: DaemonSystemInput<"company.setup.goBack">, signal?: AbortSignal) => call("company.setup.goBack", input, signal),
+      setupResolveConflict: (input: DaemonSystemInput<"company.setup.resolveConflict">, signal?: AbortSignal) =>
+        call("company.setup.resolveConflict", input, signal),
+      setupGive: (input: DaemonSystemInput<"company.setup.give">, signal?: AbortSignal) => call("company.setup.give", input, signal),
+      setupReleases: (input: DaemonSystemInput<"company.setup.releases"> = {}, signal?: AbortSignal) => call("company.setup.releases", input, signal),
+      approvalsList: (signal?: AbortSignal) => call("company.approvals.list", {}, signal),
+      approvalsDecide: (input: DaemonSystemInput<"company.approvals.decide">, signal?: AbortSignal) => call("company.approvals.decide", input, signal),
+    };
   }
 
   /**
