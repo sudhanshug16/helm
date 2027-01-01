@@ -33,6 +33,7 @@ import {
   newStudioId,
   pageAllComponentIds,
   staticCheckApp,
+  summarizeAppCapabilities,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AttachmentStore } from "../attachments/store";
@@ -1896,29 +1897,10 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
     run: async (i, ctx) => {
       const { doc } = deps.apps.store.get(i.appId);
 
-      // Summarize what the app reads and changes for transparency / confirmation.
-      const reads = [...new Set(Object.values(doc.queries).map((q) =>
-        q.kind === "tool" ? `${q.connection}:${q.tool}`
-        : q.kind === "script" ? `script:${q.automationId}`
-        : `${q.connection}:${q.resource}`,
-      ))];
-      const writesSet = new Set<string>();
-      for (const a of Object.values(doc.actions ?? {})) writesSet.add(`${a.connection}:${a.tool}`);
-      for (const c of Object.values(doc.components)) {
-        if (c.type === "table") {
-          if (c.batchAction) writesSet.add(`${c.batchAction.connection}:${c.batchAction.tool}`);
-          for (const b of c.rowButtons ?? []) if (b.action) writesSet.add(`${b.action.connection}:${b.action.tool}`);
-        } else if (c.type === "detail") {
-          for (const a of c.actions ?? []) writesSet.add(`${a.connection}:${a.tool}`);
-        } else if (c.type === "form") {
-          writesSet.add(`${c.connection}:${c.tool}`);
-        } else if (c.type === "widget" && c.kind === "button" && c.toolAction) {
-          writesSet.add(`${c.toolAction.connection}:${c.toolAction.tool}`);
-        } else if (c.type === "recordComments" && c.allowAdd !== false) {
-          writesSet.add(`${c.connection}:record_comment_add`);
-        }
-      }
-      const writes = [...writesSet];
+      // Summarize what the app reads and changes using the single canonical protocol helper.
+      const caps = summarizeAppCapabilities(doc);
+      const reads = caps.readKeys;
+      const writes = caps.writeKeys;
       const targetName = i.name ?? doc.name;
       const frozenWarning = formatFrozenShareWarning(doc);
       const preview = {

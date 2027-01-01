@@ -9,12 +9,17 @@ import {
   AppValidationError,
   recallAppLocked,
   restoreRecalledAppLocked,
+  rollbackAppLocked,
   shareAppLocked,
+  transferAppOwnerLocked,
+  updateAppLocksLocked,
+  withdrawAppLocked,
 } from "../apps-git";
 import { effectiveAppRole, isAdmin, isEditor, principalLabel, principalUser, requireUser, type HubEnv } from "../auth";
 import { extractRequestId, gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import { type HubAppRecord, type HubUser } from "../db";
-import { ensureEverybodyAppInSetupLocked, getCurrentSetupDoc, removeAppFromSetupLocked } from "../setup-git";
+import { readSafeImageBlob } from "../image-blobs";
+import { createHubAppSetupBookkeeper, getCurrentSetupDoc } from "../setup-git";
 
 /**
  * Hub Apps catalogue, release downloads (with HTTP ETag & immutable caching, no git on user pods),
@@ -110,6 +115,24 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       403,
     );
   };
+
+  // -- content-addressed safe raster images (/api/images/<64-hex-sha256>) ----
+
+  app.get("/api/images/:hash", (c) => {
+    const blob = readSafeImageBlob(ctx, c.req.param("hash"));
+    if (!blob) return c.json({ error: "Image not found." }, 404);
+    return new Response(new Uint8Array(blob.bytes), {
+      status: 200,
+      headers: {
+        "Content-Type": blob.mime,
+        "Content-Length": String(blob.bytes.byteLength),
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Cache-Control": "public, max-age=31536000, immutable",
+      },
+    });
+  });
 
   // -- catalogue -------------------------------------------------------------
 
@@ -329,28 +352,8 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         screenshots: body.data.screenshots,
         principal,
         authorUser,
+        bookkeepSetup: createHubAppSetupBookkeeper(ctx),
       });
-      if (result.state === "live") {
-        // One truth: a live app for "everybody" is automatically part of Company Setup;
-        // switching an app to "opt_in" removes it from Company Setup if present.
-        if (body.data.audience === "everybody") {
-          await ensureEverybodyAppInSetupLocked(ctx, {
-            hubAppId: result.hubAppId,
-            name: body.data.name,
-            about: body.data.about,
-            icon: body.data.icon,
-            principal,
-            authorUser,
-          }).catch((err) => ctx.log(`sync everybody app to setup failed: ${err instanceof Error ? err.message : String(err)}`));
-        } else {
-          await removeAppFromSetupLocked(ctx, {
-            hubAppId: result.hubAppId,
-            words: `Moved "${body.data.name}" to optional company apps.`,
-            principal,
-            authorUser,
-          }).catch((err) => ctx.log(`remove opt_in app from setup failed: ${err instanceof Error ? err.message : String(err)}`));
-        }
-      }
       if (isEditor(principal) || result.state === "live") {
         ctx.auth.audit(c, `Released app ${body.data.name} (r${result.release})`, {
           user: authorUser,
@@ -389,8 +392,12 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     const id = c.req.param("id");
     const record = ctx.store.getHubApp(id);
-    if (!record) return c.json({ error: "App not found." }, 404);
+    if (!record || record.state === "waiting") {
+      return c.json({ error: "App not found." }, 404);
+    }
     if (record.recalled) {
+      const visibleTombstone = record.release > 0 || ctx.store.hasUserHubInstall(record.id, user.id);
+      if (!visibleTombstone) return c.json({ error: "App not found." }, 404);
       return recalledAppForbidden(c, record, user);
     }
     if (record.state !== "live") {
@@ -440,23 +447,23 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
 
   app.post("/api/apps/:id/withdraw", ctx.auth.requireEditor(), async (c) => {
     const id = c.req.param("id");
-    const record = ctx.store.getHubApp(id);
-    if (!record) return c.json({ error: "App not found." }, 404);
-    if (record.recalled) {
-      return c.json({ error: "This app was recalled by an admin. Bring it back explicitly before changing its status." }, 409);
-    }
     const body = await parseJsonBody(c, WithdrawBodySchema);
     if (!body.ok) return body.response;
-    const updated = ctx.store.updateHubAppState(id, "withdrawn", { recalled: false, reason: body.data.reason });
     const principal = c.get("principal");
-    await removeAppFromSetupLocked(ctx, {
-      hubAppId: id,
-      words: `Turned off "${record.name}": ${body.data.reason}`,
-      principal,
-      authorUser: principalUser(principal),
-    }).catch((err) => ctx.log(`remove withdrawn app from setup failed: ${err instanceof Error ? err.message : String(err)}`));
-    ctx.auth.audit(c, `Withdrew app ${record.name}`, { detail: `${id}: ${body.data.reason}` });
-    return c.json({ ok: true, app: updated });
+    try {
+      const updated = await withdrawAppLocked(ctx, {
+        appId: id,
+        reason: body.data.reason,
+        authorUser: principalUser(principal),
+        bookkeepSetup: createHubAppSetupBookkeeper(ctx),
+      });
+      ctx.auth.audit(c, `Withdrew app ${updated.name}`, { detail: `${id}: ${body.data.reason}` });
+      return c.json({ ok: true, app: updated });
+    } catch (err) {
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
+      throw err;
+    }
   });
 
   // -- recall ("must go", admin only) ----------------------------------------
@@ -475,6 +482,8 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         reason: body.data.reason,
         partIds: body.data.partIds,
         decidedBy,
+        authorUser: actor,
+        bookkeepSetup: createHubAppSetupBookkeeper(ctx),
       });
       if (res.mode === "parts") {
         ctx.auth.audit(c, `Recalled parts of app ${res.app.name}`, {
@@ -484,12 +493,6 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         ctx.auth.audit(c, `Recalled app ${res.app.name}`, {
           detail: `${id}: ${body.data.reason}${res.closedApprovals > 0 ? ` (closed ${res.closedApprovals} waiting approval${res.closedApprovals === 1 ? "" : "s"})` : ""}`,
         });
-        await removeAppFromSetupLocked(ctx, {
-          hubAppId: id,
-          words: `Removed "${res.app.name}" from everybody: ${body.data.reason}`,
-          principal,
-          authorUser: actor,
-        }).catch((err) => ctx.log(`remove recalled app from setup failed: ${err instanceof Error ? err.message : String(err)}`));
       }
       return c.json({ ok: true, mode: res.mode, closedApprovals: res.closedApprovals, app: res.app });
     } catch (err) {
@@ -532,43 +535,38 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
 
   app.put("/api/apps/:id/locks", ctx.auth.requireAdmin(), async (c) => {
     const id = c.req.param("id");
-    const record = ctx.store.getHubApp(id);
-    if (!record) return c.json({ error: "App not found." }, 404);
     const body = await parseJsonBody(c, LocksBodySchema);
     if (!body.ok) return body.response;
-    const updated = ctx.store.updateHubAppLocks(id, body.data.locks);
-    ctx.auth.audit(c, `Updated locks on app ${record.name}`, { detail: `${id}: ${body.data.locks.join(", ") || "none"}` });
-    return c.json({ ok: true, app: updated });
+    try {
+      const updated = await updateAppLocksLocked(ctx, { appId: id, locks: body.data.locks });
+      ctx.auth.audit(c, `Updated locks on app ${updated.name}`, { detail: `${id}: ${body.data.locks.join(", ") || "none"}` });
+      return c.json({ ok: true, app: updated });
+    } catch (err) {
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      throw err;
+    }
   });
 
   // -- rollback app to a prior release (editor/admin, creates fast-forward r<N+1>)
 
   app.post("/api/apps/:id/rollback", ctx.auth.requireEditor(), async (c) => {
     const id = c.req.param("id");
-    const record = ctx.store.getHubApp(id);
-    if (!record) return c.json({ error: "App not found." }, 404);
     const body = await parseJsonBody(c, RollbackAppBodySchema);
     if (!body.ok) return body.response;
-    const target = ctx.store.getHubAppReleaseWithDoc(id, body.data.release);
-    if (!target) return c.json({ error: `Release ${body.data.release} was not found.` }, 404);
-
     const principal = c.get("principal");
     const authorUser = principalUser(principal);
     try {
       const requestId = extractRequestId(c.req.raw, body.data.requestId);
-      const result = await shareAppLocked(ctx, {
-        hubAppId: id,
+      const { appName, result } = await rollbackAppLocked(ctx, {
+        appId: id,
+        targetRelease: body.data.release,
         requestId,
-        name: record.name,
-        about: record.about,
-        icon: record.icon,
-        audience: record.audience,
-        words: body.data.words || `Rolled back to release ${body.data.release}.`,
-        doc: AppDocSchema.parse(JSON.parse(target.docJson)),
+        words: body.data.words,
         principal,
         authorUser,
+        bookkeepSetup: createHubAppSetupBookkeeper(ctx),
       });
-      ctx.auth.audit(c, `Rolled back app ${record.name} to r${body.data.release} (as r${result.release})`, {
+      ctx.auth.audit(c, `Rolled back app ${appName} to r${body.data.release} (as r${result.release})`, {
         user: authorUser,
         detail: id,
       });
@@ -577,6 +575,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
       if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
       if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
       throw err;
     }
   });
@@ -586,8 +585,6 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
   const handleTransfer = async (c: Context<HubEnv>) => {
     const id = c.req.param("id");
     if (!id) return c.json({ error: "App not found." }, 404);
-    const record = ctx.store.getHubApp(id);
-    if (!record) return c.json({ error: "App not found." }, 404);
     const rawText = await c.req.text();
     let newOwnerId: string | undefined;
     if (rawText.trim()) {
@@ -606,16 +603,18 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       if (!caller) return c.json({ error: "Specify newOwnerId when using the server's admin key." }, 400);
       newOwnerId = caller.id;
     }
-    const newOwner = ctx.store.getUser(newOwnerId);
-    if (!newOwner) return c.json({ error: "Target user not found." }, 404);
-    if (newOwner.disabled) return c.json({ error: "Cannot transfer an app to a disabled account." }, 409);
-
-    const updated = ctx.store.transferHubAppOwner(id, newOwner.id, newOwner.name);
-    ctx.auth.audit(c, `Transferred app ${record.name}`, {
-      user: newOwner,
-      detail: `${id} -> ${newOwner.email}`,
-    });
-    return c.json({ ok: true, app: updated });
+    try {
+      const { app: updated, newOwner } = await transferAppOwnerLocked(ctx, { appId: id, newOwnerId });
+      ctx.auth.audit(c, `Transferred app ${updated.name}`, {
+        user: newOwner,
+        detail: `${id} -> ${newOwner.email}`,
+      });
+      return c.json({ ok: true, app: updated });
+    } catch (err) {
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
+      throw err;
+    }
   };
 
   app.post("/api/apps/:id/transfer", ctx.auth.requireAdmin(), handleTransfer);

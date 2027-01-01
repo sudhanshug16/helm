@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, RefreshControl, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type {
-  CompanySetupItemStatus, CompanySetupStatus, ConflictResolutionAnswer, HubApprovalItem, SetupItemKind,
+import {
+  safeImageSrc,
+  type CompanySetupItemStatus, type CompanySetupStatus, type ConflictResolutionAnswer, type HubApprovalItem, type SetupItemKind,
 } from "@helm/protocol";
 import { QuestionsCard } from "../src/components/apps/NewsAndConflicts";
 import { loadCompanyStatusCache, saveCompanyStatusCache } from "../src/components/apps/offline-cache";
@@ -418,7 +419,7 @@ export default function CompanySettingsScreen() {
               <View style={{ gap: 8 }}>
                 <SectionHeader title="Waiting for approval" detail={String(approvals.length)} />
                 {approvals.map((item) => {
-                  const shots = (item.screenshots ?? []).filter((src) => /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(src));
+                  const shots = (item.screenshots ?? []).map((src) => safeImageSrc(src)).filter(Boolean);
                   const conns = item.connections ?? [];
                   return (
                     <View key={item.id} style={[s.panel, { padding: 14, gap: 10 }]}>

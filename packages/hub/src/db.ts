@@ -3637,7 +3637,9 @@ export class HubStore {
     for (const item of installed) {
       if (seen.has(item.appId)) continue;
       const app = this.getHubApp(item.appId);
-      if (!app || app.recalled) continue;
+      // Only live apps with a published release can be reported as installed;
+      // unknown, waiting, and recalled apps are ignored identically.
+      if (!app || app.recalled || app.state !== "live" || app.release <= 0) continue;
       seen.add(item.appId);
       valid.push({ appId: item.appId, release: Math.max(1, Math.trunc(item.release || app.release || 1)) });
     }

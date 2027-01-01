@@ -1,3 +1,4 @@
+import { safeImageSrc } from "@helm/protocol";
 import { RELEASES_PAGE, type System } from "./downloads";
 
 /**
@@ -5,7 +6,7 @@ import { RELEASES_PAGE, type System } from "./downloads";
  * it up. The Hub never sees the token here: the page's own script asks who the link is for, and gives it to Helm.
  */
 export const JOIN_PAGE_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const esc = (text: string): string => text.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 const button = (href: string, text: string) => `<a class="btn" href="${href}">${text}</a>`;
@@ -73,10 +74,11 @@ const SCRIPT = `
 export function renderJoinPage(hubName: string, system: System, hubIcon = ""): string {
   const name = esc(hubName);
   const icon = hubIcon.trim();
+  const safeImg = safeImageSrc(icon);
   const iconHtml = !icon
     ? ""
-    : icon.startsWith("data:image/")
-      ? `<img class="co-pic" alt="" src="${esc(icon)}">`
+    : safeImg
+      ? `<img class="co-pic" alt="" src="${esc(safeImg)}">`
       : `<span class="co-mark" aria-hidden="true">${esc(icon)}</span>`;
   // Helm's Windows installer adds `helm` (shim to `helmd.exe`) to user PATH.
   const get = getHelm(system).replace('<code id="cli">', '<code id="cli" data-program="helm">');

@@ -5,7 +5,7 @@ describe("shared redaction (redact.ts)", () => {
   test("redacts API keys, Hub keys, Bearer/Basic auth, JWTs, query/fragment tokens, and local home folders", () => {
     const raw =
       "Failed at /Users/alice/private/client.ts:42 and /home/bob/work/app.ts and C:\\Users\\carol\\app.ts " +
-      "url=https://u:p@api.test/v1?api_key=QKEY_12345&key=K2_999&ok=1#access_token=FRAG_777 " +
+      "url=https://u:p@api.test/v1?api_key=QKEY_12345&key=K2_999&custom_extra=DROP_ME&v=1#access_token=FRAG_777 " +
       "sk-ant-api03-ANTHROPICKEY123456 sk-proj-OPENAIKEY123456 hka_HUBADMINKEY123456 hk_HUBUSER123 " +
       "Bearer BEARER_TOKEN_XYZ123 Basic dXNlcjpwYXNzd29yZA== " +
       "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
@@ -19,8 +19,9 @@ describe("shared redaction (redact.ts)", () => {
     expect(cleaned).not.toContain("u:p@");
     expect(cleaned).not.toContain("QKEY_12345");
     expect(cleaned).not.toContain("K2_999");
+    expect(cleaned).not.toContain("DROP_ME");
     expect(cleaned).not.toContain("FRAG_777");
-    expect(cleaned).toContain("ok=1");
+    expect(cleaned).toContain("v=1");
     expect(cleaned).not.toContain("ANTHROPICKEY123456");
     expect(cleaned).not.toContain("OPENAIKEY123456");
     expect(cleaned).not.toContain("HUBADMINKEY123456");

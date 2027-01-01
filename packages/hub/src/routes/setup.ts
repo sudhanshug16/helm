@@ -231,23 +231,17 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const principal = c.get("principal");
     const authorUser = principalUser(principal);
-    const { doc: currentDoc } = getCurrentSetupDoc(ctx);
-    const nextDoc =
-      body.data.doc ??
-      (body.data.items !== undefined
-        ? {
-            schemaVersion: 1,
-            name: body.data.name ?? currentDoc.name,
-            description: body.data.description ?? currentDoc.description,
-            items: body.data.items,
-          }
-        : null);
-    if (!nextDoc) return c.json({ error: "Provide `items` or `doc`." }, 400);
+    if (body.data.doc === undefined && body.data.items === undefined) {
+      return c.json({ error: "Provide `items` or `doc`." }, 400);
+    }
 
     try {
       const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const res = await releaseSetupLocked(ctx, {
-        doc: nextDoc,
+        doc: body.data.doc,
+        items: body.data.items,
+        name: body.data.name,
+        description: body.data.description,
         baseRelease: body.data.baseRelease,
         requestId,
         words: body.data.words,

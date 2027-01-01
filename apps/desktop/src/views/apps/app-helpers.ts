@@ -18,6 +18,7 @@ import {
   localLinkTarget,
   merge,
   pageAllComponentIds,
+  summarizeAppCapabilities,
   words,
 } from "@helm/protocol";
 import { HelmRpcError, PodUnreachableError } from "../../lib/helm-client";
@@ -296,45 +297,8 @@ export function menuPages(doc: AppDoc): { id: PageId; name: string; isHome: bool
 
 /** Plain-English summary of what an app reads and what it can change (for ShareSheet). */
 export function summarizeAppAccess(doc: AppDoc): { reads: string[]; writes: string[] } {
-  const connName = (slot: string) => doc.connections?.[slot]?.name ?? slot.replace(/[-_]+/g, " ");
-  const readSet = new Set<string>();
-  const writeSet = new Set<string>();
-
-  for (const q of Object.values(doc.queries)) {
-    if (q.kind === "list" || q.kind === "lookup" || q.kind === "aggregate" || q.kind === "get") {
-      readSet.add(`Reads ${q.resource.replace(/[_-]+/g, " ")} from ${connName(q.connection)}`);
-    } else if (q.kind === "tool") {
-      readSet.add(`Reads ${q.tool.replace(/[_-]+/g, " ")} from ${connName(q.connection)}`);
-    } else if (q.kind === "script") {
-      readSet.add(`Runs a read-only check (${q.automationId.replace(/[_-]+/g, " ")})`);
-    }
-  }
-
-  const addAction = (label: string, connection: string) => {
-    writeSet.add(`${label} via ${connName(connection)}`);
-  };
-
-  for (const comp of Object.values(doc.components)) {
-    if (comp.type === "table") {
-      if (comp.batchAction) addAction(comp.batchAction.label, comp.batchAction.connection);
-      for (const btn of comp.rowButtons ?? []) {
-        if (btn.action) addAction(btn.action.label || btn.label, btn.action.connection);
-      }
-    } else if (comp.type === "detail") {
-      for (const act of comp.actions ?? []) addAction(act.label, act.connection);
-    } else if (comp.type === "form") {
-      addAction(comp.submitLabel || comp.title || "Submit form", comp.connection);
-    } else if (comp.type === "widget" && comp.kind === "button" && comp.action === "tool" && comp.toolAction) {
-      addAction(comp.toolAction.label || comp.label, comp.toolAction.connection);
-    } else if (comp.type === "recordComments" && comp.allowAdd) {
-      addAction("Add comments", comp.connection);
-    }
-  }
-  for (const act of Object.values(doc.actions ?? {})) {
-    addAction(act.label, act.connection);
-  }
-
-  return { reads: [...readSet], writes: [...writeSet] };
+  const caps = summarizeAppCapabilities(doc);
+  return { reads: caps.reads, writes: caps.writes };
 }
 
 /** Human-friendly description of a source error kind (no technical codes). */
