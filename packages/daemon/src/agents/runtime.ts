@@ -649,8 +649,10 @@ export class AgentRuntime {
       if (!r.runId) throw new HelmError("conflict", "This message was already sent through another pod. Its run has not synced here yet.");
       return { runId: r.runId, threadId: thread.id, messageId: r.message.id };
     }
-    // Retry pressed again because the reply was lost: that run is already there.
-    const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running") && !this.deps.continuity().aside(r)
+    // Retry pressed again because the reply was lost: that run is already there (including one waiting with NOBODY).
+    const continuity = this.deps.continuity();
+    const active = core.listActiveRuns().find((r) => r.threadId === thread.id && (r.status === "queued" || r.status === "running")
+      && (r.podId === NOBODY ? !continuity.tooLate(r) && core.stillWanted(r) : !continuity.aside(r))
       && (!input.targetPodId || r.podId === input.targetPodId));
     if (active) return { runId: active.id, threadId: thread.id };
     const run = core.startRun({ agentId: helm, threadId: thread.id, taskId: thread.taskId, targetPodId: input.targetPodId, fromPhone: input.fromPhone });

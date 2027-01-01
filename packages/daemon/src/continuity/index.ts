@@ -1172,8 +1172,8 @@ export class RunContinuity {
       for (const run of core.listActiveRuns()) {
         // Nobody will begin it: no reason for the next one to wait.
         if (run.podId === NOBODY && !this.canBegin(run)) continue;
-        // One that its agent sent back to its computer waits for that, and what came after it does not.
-        if (run.podId === core.podId ? !this.claimant(run) : run.stays || waiting.has(run.threadId)) continue;
+        // One that its agent sent back to its computer, or whose computer left the Hub with it, waits there and does not hold up later turns.
+        if (run.podId === core.podId ? !this.claimant(run) : run.stays || this.kept.has(run.id) || waiting.has(run.threadId)) continue;
         if (!(await this.takeRun(run))) waiting.add(run.threadId);
       }
     } catch (e) {

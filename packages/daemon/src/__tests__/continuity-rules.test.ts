@@ -868,6 +868,24 @@ describe("a turn that no computer has yet", () => {
     expect(leads("hub")).toEqual([]);
     expect(await Promise.race([A.asleep ? "wait" : A.helmd!.continuity.decides(), w.play(MINUTE)])).toBe("wait");
   });
+
+  test("a turn kept on a computer that left the Hub does not hold up later turns of NOBODY in that chat", async () => {
+    const { w, A, B, schedule } = await scheduled({ linked: nobody, work: SHORT });
+    A.core.setRunPlacement({ order: [A.id] });
+    await w.play(5 * SECOND);
+    const first = due(w, schedule);
+    await w.play(20 * SECOND, () => at(B, first) === "A3 running");
+    expect([works(w, first), at(B, first)]).toEqual(["A", "A3 running"]);
+    // A leaves the Hub while working on `first`, so B and C keep seeing `first` as running on A and mark it `kept`.
+    A.usesHub = false;
+    await w.play(2 * MINUTE);
+    expect(inside(B).kept.has(first)).toBe(true);
+    // A later due time arrives held by NOBODY in the same chat: B or C must claim and finish it instead of waiting behind `first`.
+    const next = B.due(schedule, B.core.clock())!;
+    await w.play(2 * MINUTE);
+    expect(B.core.runs.require(next).status).toBe("completed");
+    expect(["B", "C"]).toContain(starts(w, next));
+  });
 });
 
 describe("who waits for nobody", () => {

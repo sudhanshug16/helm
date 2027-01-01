@@ -850,6 +850,7 @@ export class HelmDaemon {
       if (p.wake !== false && res.message.authorType === "owner") this.chatTitler.maybeSummarize(p.threadId, p.content);
       return res;
     };
+    handlers["threads.setPod"] = async (p) => ({ thread: this.triggers.setThreadPod(p.threadId, p.podId, p.only) });
     return handlers;
   }
 

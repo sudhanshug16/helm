@@ -90,6 +90,12 @@ export class TriggerEvents {
     return new Set(links.filter((link) => this.told(link, key)).map((link) => link.threadId));
   }
 
+  /** The chats that already got a turn for it because they are linked to this, or were. */
+  wokenChats(kind: string, externalId: string, key: string): Set<ThreadId> {
+    const links = this.deps.core.threadLinks.list({ kind, externalId, includeRemoved: true, limit: 500 });
+    return new Set(links.filter((link) => this.hasTurn(link, key)).map((link) => link.threadId));
+  }
+
   /** The chats in which a trigger has said it. */
   chatsOfTriggers(key: string): Set<ThreadId> {
     return new Set(this.deps.core.listTriggers().flatMap(({ id }) => this.messageOf(eventKey(id, key))?.threadId ?? []));
@@ -103,6 +109,11 @@ export class TriggerEvents {
   /** The linked chat has it, from this computer or another one. */
   told(link: ThreadLink, key: string): boolean {
     return !!this.messageOf(linkKey(link, key));
+  }
+
+  /** The linked chat has a turn for it, from this computer or another one. */
+  hasTurn(link: ThreadLink, key: string): boolean {
+    return !!this.deps.core.runs.get(sourceId("run", linkKey(link, key)));
   }
 
   private messageOf(key: string): ThreadMessage | undefined {

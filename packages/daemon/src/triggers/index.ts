@@ -1,7 +1,7 @@
 import { badRequest, MAX_JOINED_MESSAGES, notFound } from "@helm/core";
-import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type PodId, type RunId, type RunOn, type Trigger, type TriggerId, type TriggerInput, type TriggerView, type When } from "@helm/protocol";
+import { checkWhen, newId, nextDue, RUN_TAKEN_UP_SUMMARY, runOnOf, ThreadId, whenInWords, type PodId, type RunId, type RunOn, type Thread, type Trigger, type TriggerId, type TriggerInput, type TriggerView, type When } from "@helm/protocol";
 import { errorMessage } from "../util/log";
-import { homeOf, isThere, TriggerClock, type ClockDeps } from "./clock";
+import { homeOf, isRegistered, isThere, TriggerClock, type ClockDeps } from "./clock";
 import type { Desk } from "./desk";
 
 export type { Desk };
@@ -12,6 +12,9 @@ function sameWhen(a: When, b: When): boolean {
   if (a.kind === "once" && b.kind === "once") return a.at === b.at && a.timezone === b.timezone;
   return a.kind === "event" && b.kind === "event" && a.topic === b.topic && a.about.length === b.about.length && a.about.every((v, i) => v === b.about[i]);
 }
+
+const sameRunOn = (a: RunOn | null | undefined, b: RunOn | null | undefined): boolean =>
+  (a?.podId ?? null) === (b?.podId ?? null) && (!a?.podId || a.only === b?.only);
 
 /** The chat that a trigger has for itself carries the id of the trigger, which is how one knows it. */
 const ownThread = (id: TriggerId): ThreadId => ThreadId.parse(`thr_${id.slice("trg_".length)}`);
@@ -60,18 +63,40 @@ export class Triggers {
 
     const id = known?.id ?? newId("trigger");
     const own = ownThread(id);
+    // An unchanged `runOn` sent by an editor is not a move.
+    const nextRunOn = runOn !== undefined && known && sameRunOn(runOn, runOnOf(core.threads.require(known.threadId))) ? undefined : runOn;
     let threadId = input.threadId ?? known?.threadId ?? own;
-    if (runOn !== undefined && threadId !== own) {
+    if (nextRunOn !== undefined && threadId !== own) {
       const chat = runOnOf(core.threads.require(threadId));
-      if (chat?.podId !== runOn?.podId || chat?.only !== runOn?.only) threadId = own;
+      if (!sameRunOn(nextRunOn, chat)) threadId = own;
     }
     // Read before the chat is given another computer.
-    const homePodId = known && this.homeThatStays(known, threadId, runOn);
+    const homePodId = known && this.homeForSave(known, threadId, nextRunOn);
     if (threadId === own && !core.getThread(own)) core.createThread({ id: own, title: input.name ?? known?.name ?? "" });
-    if (runOn !== undefined && threadId === own) core.setThreadPod(own, runOn?.podId ?? null, runOn?.only);
+    if (nextRunOn !== undefined && threadId === own) core.setThreadPod(own, nextRunOn?.podId ?? null, nextRunOn?.only);
     const trigger = core.saveTrigger({ ...input, id, threadId, homePodId });
     if (threadId === own && !core.threads.require(own).title) core.retitleThread(own, trigger.name);
     return this.view(trigger);
+  }
+
+  /**
+   * `threads.setPod`: without a Hub, refuse moving a chat that holds a trigger while that trigger's present home is
+   * registered and unreachable, so no due time starts twice. When the old home is no longer registered, move it here.
+   */
+  setThreadPod(threadId: ThreadId, podId: PodId | null, only = true): Thread {
+    const { core, desk } = this.deps;
+    const thread = core.threads.require(threadId);
+    const next = podId ? { podId, only } : null;
+    if (sameRunOn(next, runOnOf(thread))) return thread;
+    const affected = desk.hubSetUp() ? [] : core.listTriggers().filter((t) => t.threadId === threadId);
+    const homes = affected.map((trigger) => ({ trigger, home: homeOf(core, trigger) }));
+    for (const { home } of homes) this.requireReachableHome(home);
+    const updated = core.setThreadPod(threadId, podId, only);
+    for (const { trigger, home } of homes) {
+      const homePodId = isRegistered(core, home) ? undefined : core.podId;
+      core.saveTrigger({ id: trigger.id, homePodId });
+    }
+    return updated;
   }
 
   remove(id: TriggerId): void {
@@ -91,17 +116,26 @@ export class Triggers {
   }
 
   /**
-   * Without a Hub the home computer starts what is due and asks nobody. If it does not know that the home has moved, both
-   * start it. So another name, other words or another time never move it, and another chat or order only while it is there.
-   * Only a chat that is kept on one computer is at home there, whatever this says. `undefined`: where the chat's messages go.
+   * Without a Hub the home computer starts what is due and asks nobody. Plain edits never move the home while it is
+   * still registered; moving it on purpose while the present home is registered but unreachable is refused. When the old
+   * home is no longer registered, the home moves to where the change is made.
    */
-  private homeThatStays(known: Trigger, threadId: ThreadId, runOn: RunOn | null | undefined): PodId | undefined {
+  private homeForSave(known: Trigger, threadId: ThreadId, runOn: RunOn | null | undefined): PodId | undefined {
     const { core, desk } = this.deps;
     if (desk.hubSetUp()) return undefined;
     const home = homeOf(core, known);
-    const chat = core.getThread(known.threadId);
-    const elsewhere = runOn ? runOn.podId !== home : runOn === null && !!chat && !!runOnOf(chat);
-    return (threadId !== known.threadId || elsewhere) && isThere(core, home) ? undefined : home;
+    const moving = threadId !== known.threadId || runOn !== undefined;
+    if (!isRegistered(core, home)) return core.podId;
+    if (!moving) return home;
+    this.requireReachableHome(home);
+    return undefined;
+  }
+
+  private requireReachableHome(home: PodId): void {
+    const { core } = this.deps;
+    if (isThere(core, home) || !isRegistered(core, home)) return;
+    const name = core.podName(home) ?? home;
+    throw badRequest(`This schedule runs on ${name}, which cannot be reached right now. Switch ${name} on, or remove it from Helm before moving it.`);
   }
 
   private require(id: TriggerId): Trigger {

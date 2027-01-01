@@ -100,7 +100,7 @@ export type GithubPrInboundEvent =
 export interface DeliverGithubPrEventsOptions {
   core: HelmCore;
   /** Tells the linked chats. */
-  chats: Pick<TriggerEvents, "tell" | "toldChats">;
+  chats: Pick<TriggerEvents, "tell" | "told" | "toldChats" | "hasTurn" | "wokenChats">;
   events: readonly GithubPrInboundEvent[];
   config?: GithubIntegrationConfig;
   selfLogin?: string;
@@ -468,6 +468,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
 
     told = chats.toldChats("github_pr", externalId, chatKey(ev.key));
     for (const id of told) notifiedThreadIds.add(id);
+    for (const id of chats.wokenChats("github_pr", externalId, chatKey(ev.key))) wokenThreadIds.add(id);
 
     if (ev.kind === "pr_merged") {
       const links = filterScope(core.threadLinks.list({ kind: "github_pr", externalId, limit: 200 }));
@@ -484,10 +485,19 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
 
       // Before the link says that it is merged, after which nobody tells it, and before the task ships, which puts side chats away.
       for (const { link, wasWatched, wasActiveThread } of snapshots) {
-        if (has(link, ev)) {
-          notifiedThreadIds.add(link.threadId);
-          if (config.wakeOnMerge) wokenThreadIds.add(link.threadId);
-        } else if (wasWatched && wasActiveThread && !opts.said?.has(link.threadId)) tell(link, ev, config.wakeOnMerge);
+        if (chats.told(link, chatKey(ev.key))) {
+          // Half-synced: the message reached this computer without its turn; write the missing turn when wakeOnMerge is on.
+          if (config.wakeOnMerge && !chats.hasTurn(link, chatKey(ev.key))) {
+            const runId = chats.tell(link, chatEvent(core, ev), true);
+            if (runId) {
+              wokenThreadIds.add(link.threadId);
+              runIds.push(runId);
+            }
+          }
+          continue;
+        }
+        if (has(link, ev)) continue;
+        if (wasWatched && wasActiveThread && !opts.said?.has(link.threadId)) tell(link, ev, config.wakeOnMerge);
       }
 
       for (const { link } of snapshots) {
@@ -578,11 +588,18 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
       Boolean(authorLower && ignoredLogins.has(authorLower));
 
     for (const link of watchedLinks) {
-      if (has(link, ev)) {
-        notifiedThreadIds.add(link.threadId);
-        if (config.autoWake) wokenThreadIds.add(link.threadId);
+      if (chats.told(link, chatKey(ev.key))) {
+        // Half-synced: complete the missing turn when autoWake is on.
+        if (config.autoWake && !chats.hasTurn(link, chatKey(ev.key))) {
+          const runId = chats.tell(link, chatEvent(core, ev), true);
+          if (runId) {
+            wokenThreadIds.add(link.threadId);
+            runIds.push(runId);
+          }
+        }
         continue;
       }
+      if (has(link, ev)) continue;
       if (opts.said?.has(link.threadId)) continue;
       if (isSelfOrIgnored) {
         core.threadLinks.markSeen(link.id, [ev.key]);
@@ -808,20 +825,14 @@ export class GithubPrWatcher {
     };
   }
 
-<<<<<<< HEAD
   /** The owner's own GitHub login, once known from auth/testing. */
   get selfLogin(): string | undefined {
     return this.cachedLogin;
   }
 
-  /** `only`: the links it is for. */
-  deliverWebhook(eventName: string, payload: Raw, delivery: string, only: (link: ThreadLink) => boolean): DeliverGithubPrEventsResult {
-    return this.deliver(extractGithubPrEventsFromWebhook(eventName, payload, delivery), this.getConfig(), only);
-=======
   /** `only`: the links it is for. `said`: the chats that have it from a trigger. */
   deliverWebhook(eventName: string, payload: Raw, delivery: string, only: (link: ThreadLink) => boolean, said: ReadonlySet<ThreadId>): DeliverGithubPrEventsResult {
     return this.deliver(extractGithubPrEventsFromWebhook(eventName, payload, delivery), this.getConfig(), only, said);
->>>>>>> xd/sched-4
   }
 
   private deliver(events: readonly GithubPrInboundEvent[], config: GithubIntegrationConfig, only: (link: ThreadLink) => boolean, said?: ReadonlySet<ThreadId>): DeliverGithubPrEventsResult {

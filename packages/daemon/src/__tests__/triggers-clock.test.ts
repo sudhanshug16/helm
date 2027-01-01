@@ -320,28 +320,50 @@ describe("without a Hub", () => {
     }
   });
 
-  test("another order or chat moves the home only while it is there to hear of it", async () => {
-    for (const there of [false, true]) {
-      for (const move of ["order", "chat", "no longer only there"] as const) {
-        const { world, laptop, studio, made, turns } = atTheStudio();
-        if (move === "no longer only there") {
-          laptop.save({ id: made.id, runOn: { podId: laptop.pod, only: false } });
-          laptop.core.setThreadPod(made.threadId, studio.pod);
-          meet(laptop.core, studio.core);
-        }
-        studio.awake = there;
-        const chat = laptop.core.createThread({ title: "Plans" });
-        const input: TriggerInput = move === "order" ? { runOn: { podId: laptop.pod, only: false } } : move === "chat" ? { threadId: chat.id } : { runOn: null };
-        expect([move, laptop.save({ ...input, id: made.id }).homePodId]).toEqual([move, there ? laptop.pod : studio.pod]);
-        if (there) meet(laptop.core, studio.core);
-        await world.until("2026-12-07T09:30");
-        studio.awake = true;
-        await world.pass(MINUTE);
-        expect([move, turns()]).toEqual([move, there ? [["12-07T09:00 laptop"], []] : [[], ["12-07T09:00 studio"]]]);
-        // Asked for again when it is there, the order counts.
-        if (!there && move === "order") expect(laptop.save({ ...input, id: made.id }).homePodId).toBe(laptop.pod);
+  test("without a Hub, moving a trigger while its registered home is unreachable is refused; unchanged runOn or an unregistered home is allowed", async () => {
+    for (const move of ["order", "only", "chat", "no longer only there", "setPod"] as const) {
+      const { world, laptop, studio, made, turns } = atTheStudio();
+      if (move === "no longer only there" || move === "setPod") {
+        laptop.core.setThreadPod(made.threadId, studio.pod);
+        meet(laptop.core, studio.core);
       }
+      studio.awake = false;
+      const chat = laptop.core.createThread({ title: "Plans" });
+      // An editor sending the unchanged runOn on a rename is NOT a move and succeeds without moving the home.
+      const unchangedRunOn = move === "no longer only there" || move === "setPod" ? { podId: studio.pod, only: true } : null;
+      expect(laptop.save({ id: made.id, name: "Renamed", runOn: unchangedRunOn }).homePodId).toBe(studio.pod);
+
+      // Moving on purpose while studio is registered and unreachable is refused with a plain sentence naming studio.
+      const attempt = () => move === "order" ? laptop.save({ id: made.id, runOn: { podId: laptop.pod, only: false } })
+        : move === "only" ? laptop.save({ id: made.id, runOn: { podId: laptop.pod, only: true } })
+          : move === "chat" ? laptop.save({ id: made.id, threadId: chat.id })
+            : move === "no longer only there" ? laptop.save({ id: made.id, runOn: null })
+              : laptop.triggers.setThreadPod(made.threadId, laptop.pod, true);
+      expect(attempt).toThrow(/studio.*Switch studio on, or remove it from Helm/i);
+
+      // Nothing ran on laptop; once studio wakes, studio still owns 9:00, and moving now succeeds.
+      await world.until("2026-12-07T09:30");
+      studio.awake = true;
+      await world.pass(MINUTE);
+      expect([move, turns()]).toEqual([move, [[], ["12-07T09:00 studio"]]]);
+      expect(() => attempt()).not.toThrow();
+      if (move !== "setPod") expect(laptop.core.getTrigger(made.id)!.homePodId).toBe(laptop.pod);
     }
+
+    // When the old home is no longer registered, saving or moving takes it here.
+    const { laptop, studio, made } = atTheStudio();
+    studio.awake = false;
+    laptop.core.unregisterPod(studio.pod);
+    expect(laptop.save({ id: made.id, name: "Adopted" }).homePodId).toBe(laptop.pod);
+
+    // With a Hub, nothing of this applies: moving while studio is offline succeeds.
+    const hubWorld = new World(["laptop", "studio"], { hub: true });
+    const [hubLaptop, hubStudio] = hubWorld.computers as [Computer, Computer];
+    const hubMade = hubStudio.save({});
+    meet(hubStudio.core, hubWorld.hub!.core);
+    meet(hubLaptop.core, hubWorld.hub!.core);
+    hubStudio.awake = false;
+    expect(() => hubLaptop.save({ id: hubMade.id, runOn: { podId: hubLaptop.pod, only: true } })).not.toThrow();
   });
 
   test("S7: the home computer restarts at night while the other one sleeps for three days: every turn happens", async () => {

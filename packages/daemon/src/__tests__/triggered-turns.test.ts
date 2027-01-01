@@ -219,3 +219,16 @@ test("a container in the cloud says that it is always on", async () => {
   t = await startDaemon({ env: { HELM_CLOUD_POD: "1" }, runTiming: { beatMs: 50, idleBeatMs: 50, silentMs: 500, gapMs: 400 } });
   await until(() => t.daemon.core.listPods().computers.find((c) => c.podId === t.daemon.core.podId)?.alwaysOn);
 });
+
+test("Retry pressed twice while the turn waits with NOBODY makes only one turn", async () => {
+  t = await startDaemon({ fetch: (async () => { throw new Error("offline"); }) as unknown as typeof fetch, env: { HUB_KEY: "hk_test" } });
+  const { core, hubClient } = t.daemon;
+  await hubClient.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
+  core.setRunPlacement({ order: [], off: [core.podId] });
+  const chat = core.createThread({ title: "Retry" });
+  const first = await t.rpc("run.dispatch", { threadId: chat.id, from: "phone" });
+  const second = await t.rpc("run.dispatch", { threadId: chat.id, from: "phone" });
+  expect(second.runId).toBe(first.runId);
+  expect(core.runs.require(first.runId).podId).toBe(NOBODY);
+  expect(core.listRuns({ threadId: chat.id }).items).toHaveLength(1);
+});

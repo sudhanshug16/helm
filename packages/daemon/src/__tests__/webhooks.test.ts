@@ -258,6 +258,40 @@ describe("GitHub events", () => {
     core.deleteTrigger(loopTrigger.id);
     for (const run of core.listActiveRuns()) await t.daemon.runtime.waitForRun(run.id);
   });
+
+  test("half-synced PR comments get their missing turn on replay, and comments only marked seen do not suppress a chat's trigger", async () => {
+    const { core, triggerEvents } = t.daemon;
+    const chat = core.createThread({ roleId: core.getDefaultRoleId()!, kind: "side_chat", title: "PR 303" });
+    const link = core.attachThreadLink({ threadId: chat.id, kind: "github_pr", externalId: "acme/web#303", status: "open", watchEnabled: true }).link;
+    const chatTrigger = core.saveTrigger({ name: "Watch PR 303", say: "React", threadId: chat.id, when: { kind: "event", topic: "github.**", about: ["acme/web"] } });
+
+    // 1. Half-synced: the linked chat received only the message (wake: false) without its run.
+    triggerEvents.tell(link, {
+      key: "github:ic:30301", topic: "github.issue_comment.created", about: "acme/web", at: new Date().toISOString(),
+      author: { type: "system", id: "github-pr-watcher", name: "GitHub" }, text: "Half-synced comment",
+    }, false);
+    expect(core.listRuns({ threadId: chat.id }).items).toHaveLength(0);
+    // Replaying the webhook writes the missing turn (not a duplicate message) and suppresses the chat's trigger.
+    github("issue_comment", "pr303-c1", {
+      action: "created", repository: { full_name: "acme/web" }, sender: { login: "alice" },
+      issue: { number: 303, pull_request: {} },
+      comment: { id: 30301, body: "Half-synced comment", user: { login: "alice" } },
+    });
+    expect(core.listRuns({ threadId: chat.id }).items).toHaveLength(1);
+    expect(core.runs.list({ triggerId: chatTrigger.id }).items).toHaveLength(0);
+    for (const run of core.listActiveRuns().filter((r) => r.threadId === chat.id)) await t.daemon.runtime.waitForRun(run.id);
+
+    // 2. Comment only marked seen (e.g. from ignoreSelf polling): never delivered to the chat, so the trigger still starts.
+    core.threadLinks.markSeen(link.id, ["ic:30302"]);
+    github("issue_comment", "pr303-c2", {
+      action: "created", repository: { full_name: "acme/web" }, sender: { login: "alice" },
+      issue: { number: 303, pull_request: {} },
+      comment: { id: 30302, body: "Seen-only comment", user: { login: "alice" } },
+    });
+    expect(core.runs.list({ triggerId: chatTrigger.id }).items).toHaveLength(1);
+    core.deleteTrigger(chatTrigger.id);
+    for (const run of core.listActiveRuns().filter((r) => r.threadId === chat.id)) await t.daemon.runtime.waitForRun(run.id);
+  });
 });
 
 describe("Slack messages", () => {

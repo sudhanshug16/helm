@@ -82,7 +82,7 @@ test("a reminder is done at its time, by this computer without a Hub, and its ag
     const chat = core.createThread({ title: "Bank" });
     const started = Promise.withResolvers<AgentRun>();
     core.subscribe((e) => { if (e.type === "run.started") started.resolve(e.run); });
-    const at = new Date(Date.now() + 1_200).toISOString();
+    const at = new Date(Date.now() + 2_000).toISOString();
     const made = await save(t, { when: { kind: "once", at, timezone: "Asia/Kolkata" }, say: "Remind me to call the bank", threadId: chat.id });
     expect(made.next).toBe(at);
     const run = await started.promise;

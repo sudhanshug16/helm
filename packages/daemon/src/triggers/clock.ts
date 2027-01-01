@@ -38,6 +38,9 @@ export const homeOf = (core: HelmCore, trigger: Trigger): PodId => core.getThrea
 /** That computer is this one, or is online, so that it hears of what is changed here. */
 export const isThere = (core: HelmCore, podId: PodId): boolean => podId === core.podId || core.listPods().computers.some((c) => c.podId === podId && c.online);
 
+/** That computer is this one, or is still registered in Helm. */
+export const isRegistered = (core: HelmCore, podId: PodId): boolean => podId === core.podId || core.listPods().pods.some((p) => p.id === podId);
+
 /**
  * The one timer for due times. It writes the turn of a due time, or that it was missed; who works on the turn is not its
  * business. Every computer's clock may write the same, for the ids are made from the trigger and the due time.
