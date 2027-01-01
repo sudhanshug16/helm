@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import {
-  formatToolCall, lastOutputLine, nonZeroExit, runningCommands, WAITS_WORDS,
+  formatToolCall, lastOutputLine, NOBODY, nonZeroExit, runningCommands, WAITS_WORDS,
   type AgentRun, type Attachment, type MessageId, type SecretRequest, type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
@@ -168,10 +168,11 @@ export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCal
 
 /** `doing`: what its calls do right now, in words. `pause`: why it waits (Hub, any able computer, or offline computer). */
 export function runStatusLabel(
-  run: Pick<AgentRun, "status"> & Partial<Pick<AgentRun, "error" | "summary">>,
+  run: Pick<AgentRun, "status"> & Partial<Pick<AgentRun, "error" | "summary" | "podId">>,
   { doing, pause }: { doing?: string; pause?: string } = {},
 ): string {
   if (pause) return pause;
+  if (run.podId === NOBODY && (run.status === "queued" || run.status === "running")) return "Waits for a computer that can do this";
   switch (run.status) {
     case "queued": return "Queued";
     case "running": return doing ?? "Thinking…";
