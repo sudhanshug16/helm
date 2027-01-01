@@ -1,0 +1,158 @@
+namespace helm.search
+
+priv const BASE: str = "http://helm.localhost:4242"
+priv const NOW: u64 = 1_768_046_400_000
+priv fn chat(id: str, title: str) -> Item { Item { key: "chat:$id", group: .Chats, title: title.clone(), target: .Chat(id.clone()) }.ready() }
+priv fn chat_url(id: str) -> str { "$BASE/app/?popout=section:agents&bare=1#thread=$id" }
+priv fn tab(id: str, title: str, url: str, at: u64) -> Tab { Tab { id: id.clone(), title: title.clone(), url: url.clone(), at: at.to_f64() } }
+/// `Chats: a, b | Tabs: c`.
+priv fn shown(items: [Item], typed: str, found: [Item]) -> str {
+    std.text.join(sections(items, typed, found, NOW).map({ s => "${s.title}: ${std.text.join(s.items.map({ i => i.title.clone() }), ", ")}" }), " | ")
+}
+
+test "a chat with an open tab shows once, under Helm's name for it, and goes to that tab" {
+    let items = merge(BASE, [chat("a", "Quarterly budget"), chat("b", "Budget for travel")], [tab("t1", "Helm", chat_url("a"), NOW)], [], [])
+    assert shown(items, "budget", []) == "Chats: Quarterly budget, Budget for travel"
+    assert items[0].target == .Tab("t1") && items[1].target == .Chat("b")
+}
+
+test "Helm's other pages and a task's own chat are recognised too" {
+    let own = [
+        Item { key: "task:T1", also: ["chat:c1"], group: .Work, title: "Fix the login", target: .Ask }, Item { key: "place:board", group: .Helm, title: "Work", target: .Ask }
+        Item { key: "automation:n1", group: .Automations, title: "Nightly", target: .Ask }
+    ]
+    let items = merge(BASE, own, [tab("1", "", chat_url("c1"), 0), tab("2", "", "$BASE/app/?popout=section:board&bare=1", 0), tab("3", "", "$BASE/app/?popout=section:apps&bare=1#automations=n1", 0)], [], [])
+    assert items.map({ i => i.target.clone() }) == [Target.Tab("1"), Target.Tab("2"), Target.Tab("3")]
+    for (place, key) in [
+        ("agents&bare=1#history", "place:chats"), ("agents&bare=1#new", "place:new-chat"), ("agents&bare=1#thread=a%20b&message=m", "chat:a b"), ("apps&bare=1", "place:apps"), ("apps&bare=1#scripted", "place:apps")
+        ("apps&bare=1#app=x&page=y", "app:x"), ("apps&bare=1#automations", "place:automations"), ("clips&bare=1#clip=c", "clip:c"), ("memory&bare=1#matter=m", "memory:m"), ("settings&bare=1#tab=hub", "settings:hub"), ("settings&bare=1", "place:settings")
+    ] { assert url_key(BASE, "$BASE/app/?popout=section:$place") == key }
+    // Not Helm's, though it looks like it.
+    assert url_key(BASE, "http://helm.localhost:4242.evil.test/app/?popout=section:board").starts_with("url:")
+}
+
+test "a bookmark with an open tab is that tab, and of two tabs with one page the last used counts" {
+    let url = "https://a.test/notes"
+    let marks = [Bookmark { id: "b1", title: "My notes", url: "$url/" }, Bookmark { id: "b2", title: "Recipes", url: "https://b.test/" }]
+    let items = merge(BASE, [], [tab("old", "Notes", url, 1), tab("new", "Notes", url, 2)], marks, [])
+    assert items.map({ i => "${i.title} ${i.detail}" }) == ["Notes a.test", "Recipes b.test"]
+    assert items[0].target == .Tab("new") && items[1].target == .Tab("b2")
+}
+
+test "with nothing typed: where the person was last, without the tab in front and New Tabs" {
+    let never = Item { at: NOW, ..chat("b", "Never opened") }
+    let here = Tab { here: true, ..tab("1", "Here", "https://here.test/", NOW) }
+    let items = merge(BASE, [chat("a", "Closed since"), never], [here, tab("2", "Before", "https://before.test/", NOW - 7_200_000), tab("3", "New Tab", "ardia://newtab", NOW)], [], [Visit { url: chat_url("a"), at: (NOW - 3_600_000).to_f64() }, Visit { url: chat_url("deleted"), at: NOW.to_f64() }])
+    assert shown(items, " ", []) == "Recent: Closed since, Before"
+}
+
+priv fn fit(text: str, typed: str) -> f64 { fits(text, std.text.lower(text), typed) }
+test "whole words beat parts, every word has to fit, and letters in order find a title but not an address" {
+    assert [fit("Budget", "budget"), fit("Budget plan", "bud"), fit("The budget", "budget"), fit("The budget", "bud"), fit("Lowbudget", "budget")] == [100.0, 85.0, 78.0, 70.0, 45.0]
+    assert fit("fixLogin", "login") == 78.0 && fit("Бюджет на год", "год") == 78.0 && fit("Slack", "slk") == 0.0
+    assert loosely("slack", "s", "slk") > 0.0 && loosely("the budget", "tb", "tb") == 60.0 && loosely("a", "a", "ab") == 0.0
+    assert score(chat("a", "Quarterly budget"), "budget travel", ["budget", "travel"], NOW) == 0.0
+    let web = Item { key: "url:x", group: .Tabs, title: "Docs", words: ["example.test/a/very/long/path"], target: .Ask }.ready()
+    assert score(web, "eap", ["eap"], NOW) == 0.0 && score(web, "example", ["example"], NOW) > 0.0
+}
+
+test "a recent one goes before an old one that fits as well, but not before one that fits better" {
+    let items = [chat("a", "Release notes"), Item { at: NOW, ..chat("b", "Release plan!") }, Item { at: 1, ..chat("c", "Release") }]
+    assert shown(items, "release", []) == "Chats: Release, Release plan!, Release notes"
+}
+
+test "the list stays short, and the best match is the first row" {
+    let items: Vec<Item> = []
+    for g in [Group.Chats, Group.Work, Group.Tabs, Group.Clips] { for n in 0..20 { items.push(Item { key: "${g.title()}:$n", group: g, title: "Some plan $n", target: .Ask }.ready()) } }
+    items.push(Item { key: "m", group: .Memory, title: "Plan", target: .Ask }.ready())
+    let all = sections(items, "plan", [], NOW)
+    assert all[0].title == "Memory" && all[0].items[0].title == "Plan"
+    let count = 0u64
+    for s in all { assert s.items.len() <= PER_GROUP; count += s.items.len() }
+    assert count == IN_ALL
+}
+
+priv fn hit(id: str, title: str) -> Item { Item { detail: "we said the budget is fine", found: "budget", target: .Page("agents", "m1"), ..chat(id, title) }.ready() }
+test "what helmd finds in messages comes last, once, and only for the text it was found for" {
+    let items = merge(BASE, [chat("a", "Budget"), chat("b", "Travel")], [], [], [])
+    let all = sections(items, "budget", [hit("a", "Budget"), hit("b", "Travel")], NOW)
+    assert all.len() == 1 && all[0].items.map({ i => i.target.clone() }) == [Target.Chat("a"), Target.Page("agents", "m1")]
+    assert shown(items, "budgets", [Item { found: "budget", ..chat("b", "Travel") }]) == ""
+    // A finished task that helmd finds and its own chat are one row.
+    let task = Item { key: "task:T", also: ["chat:c"], group: .Work, title: "Ship the budget", found: "budget", target: .Ask }.ready()
+    assert shown([chat("c", "HLM-1: Ship the budget")], "budget", [task.clone()]) == "Chats: HLM-1: Ship the budget"
+    assert shown([], "budget", [task, Item { found: "budget", ..chat("c", "HLM-1: Ship the budget") }]) == "Work: Ship the budget"
+}
+
+priv fn keys(items: [Item], typed: str) -> Vec<str> { let out: Vec<str> = []; for s in sections(items, typed, [], NOW) { for i in s.items { out.push(i.key.clone()) } }; out }
+priv const PROJECT: str = "prj_01JH8Z6Q4M0000000000000001"
+
+test "archived chats are found, after the others; background work is not. A task and a project are one with their chats" {
+    let lists: Lists = std.json.decode<Lists>("{\"chats\":[{\"id\":\"a\",\"title\":\"Trip to Oslo\",\"status\":\"archived\"},{\"id\":\"b\",\"title\":\"Trip to Bergen\"},{\"id\":\"c\",\"title\":\"Trip check\",\"handoff\":{}},{\"id\":\"d\",\"title\":\"Trip\",\"kind\":\"system_internal\"}]}") ?? Lists {}
+    assert keys(lists.items(), "trip") == ["chat:b", "chat:a"]
+    let more: Lists = std.json.decode<Lists>("{\"chats\":[{\"id\":\"t\",\"title\":\"Book the trip\",\"kind\":\"task_thread\",\"taskId\":\"1\"},{\"id\":\"s\",\"title\":\"Trip question\",\"taskId\":\"1\"},{\"id\":\"thr_${PROJECT[4..PROJECT.len()]}\",\"title\":\"Trip\"}],\"tasks\":[{\"id\":\"1\",\"key\":\"HLM-1\",\"title\":\"Book the trip\",\"status\":\"working\",\"threadId\":\"t\"}],\"projects\":[{\"id\":\"$PROJECT\",\"name\":\"Trip\"}]}") ?? Lists {}
+    lists.update(move more)
+    let all = keys(lists.items(), "trip")
+    all.sort()
+    assert all == ["chat:s", "project:$PROJECT", "task:1"]
+    assert keys(lists.items(), "hlm-1").contains("task:1")
+    // One list that helmd doesn't answer stays as it was.
+    lists.update(std.json.decode<Lists>("{\"tasks\":[]}") ?? Lists {})
+    assert keys(lists.items(), "trip").contains("chat:t")
+}
+
+test "apps, automations, clips, memory and Helm's own pages lead to their places" {
+    let lists: Lists = std.json.decode<Lists>("{\"apps\":[{\"id\":\"a1\",\"name\":\"Oslo planner\"}],\"automations\":[{\"manifest\":{\"id\":\"n1\",\"name\":\"Oslo news\",\"kind\":\"headless\"}},{\"manifest\":{\"id\":\"n2\",\"name\":\"Oslo page\",\"kind\":\"ui\"}}],\"clips\":[{\"id\":\"c1\",\"title\":\"Oslo walk\"}],\"matters\":[{\"id\":\"m1\",\"title\":\"Oslo hotel\",\"summary\":\"Likes the harbour\"}]}") ?? Lists {}
+    let items = lists.items()
+    let want = [Target.Page("apps", "app=a1"), Target.Page("apps", "automations=n1"), Target.Page("apps", "scripted=n2"), Target.Page("clips", "clip=c1"), Target.Page("memory", "matter=m1")]
+    for (key, target) in [("app:a1", want[0].clone()), ("automation:n1", want[1].clone()), ("automation:n2", want[2].clone()), ("clip:c1", want[3].clone()), ("memory:m1", want[4].clone())] {
+        assert items.any({ i => i.key == key && i.target == target })
+    }
+    assert keys(items, "harbour") == ["memory:m1"]
+    assert keys(items, "new chat")[0] == "place:new-chat" && keys(items, "settings")[0] == "place:settings" && keys(items, "microphone").contains("settings:permissions")
+    // Each goes back to itself: an open tab of it is found.
+    for i in items { if i.target is .Page(section, hash) { assert url_key(BASE, "$BASE/app/?popout=section:$section&bare=1${if hash.is_empty() { "" } else { "#$hash" }}") == i.key } }
+}
+
+test "a chat has the name that the lists show" {
+    let task: Option<Task> = .Some(Task { id: "1", key: "HLM-1", title: "Book it" })
+    assert label("", "side_chat", "a", "", .None) == "Untitled chat" && label("Ask · Safari", "side_chat", "a", "", .None) == "Safari"
+    assert label("Point & Ask · Safari", "side_chat", "a", "What is this?", .None) == "What is this?" && label("Mine", "side_chat", "a", "No", task) == "Mine"
+    assert label("New chat", "side_chat", "a", "", task) == "HLM-1: Book it" && label("x", "task_thread", "a", "", task) == "HLM-1: Book it"
+}
+
+test "words inside chats come from helmd; handed-on work stays out" {
+    let f: Found = std.json.decode<Found>("{\"typed\":\"harbour\",\"chats\":[{\"threadId\":\"a\",\"title\":\"Trip\",\"messageId\":\"m1\",\"snippet\":\"the  harbour\\nis nice\"},{\"threadId\":\"b\",\"title\":\"Quiet\"}],\"tasks\":[{\"id\":\"9\",\"title\":\"Sailing\",\"status\":\"shipped\"}]}") ?? Found {}
+    let all = f.items({ id => id != "b" })
+    assert all.map({ i => "${i.key} ${i.found}" }) == ["task:9 harbour", "chat:a harbour"]
+    assert all[1].detail == "the harbour is nice" && all[1].target == .Page("agents", "thread=a&message=m1")
+}
+
+test "the panel is over the browser window and inside its display, and not there once the browser prints" {
+    let area = Area { x: 0, y: 25, w: 1440, h: 875 }
+    let (x, y) = place_over(Area { x: 100, y: 50, w: 1200, h: 800 }, area)
+    assert x == 380 && y == 162
+    for (frame, area) in [(area, area), (Area { x: 1300, y: 700, w: 400, h: 300 }, area), (Area { x: -1500, y: 0, w: 1400, h: 900 }, Area { x: -1920, y: 0, w: 1920, h: 1080 })] {
+        let (x, y) = place_over(frame, area)
+        assert x >= area.x && y >= area.y && x + WIDTH <= area.x + area.w && y + HEIGHT <= area.y + area.h
+    }
+    assert is_late(1_000, 2_401) && !is_late(1_000, 2_400) && !is_late(2_000, 1_000)
+}
+
+test "a long history is still searched between two key presses" {
+    provide { std.sys.Host } {
+        let own: Vec<Item> = []
+        for n in 0..5_000 { own.push(Item { at: NOW - n * 3_600_000, ..chat("$n", "Conversation number $n about the release checklist") }) }
+        let tabs: Vec<Tab> = []
+        for n in 0..500 { tabs.push(tab("$n", "Page $n", "https://site$n.test/some/path/$n", n)) }
+        let items = merge(BASE, own, tabs, [], [])
+        let least = std.u64.MAX
+        for typed in ["r", "rel", "release ch", "zzz"] {
+            let from = std.sys.Clock.now()
+            let _ = sections(items, typed, [], NOW)
+            least = std.num.min(least, std.sys.Clock.now() - from)
+        }
+        // A few milliseconds in the app itself. The limit only catches something that got much slower.
+        assert least < 400_000_000
+    }
+}

@@ -134,6 +134,8 @@ Bun.serve({
     }
     const { method, params } = await request.json();
     heard(method);
+    if (method === "threads.search" && !params.query.includes("harbour")) return Response.json({ result: { items: [] } });
+    if (method === "tasks.list" && params.query) return Response.json({ result: { items: [] } });
     if (how === "news" && lists[method]) return Response.json({ result: lists[method] });
     if (method === "power.woke" && how === "wakes" && ++woke < 3) return new Response("not yet", { status: 503 });
     if (method === "power.sleeping") await Bun.sleep(300);
@@ -276,14 +278,14 @@ function github(right = true, id = "dev.helm.mac.test", version = "9.9.9") {
 }
 const installed = () => run("plutil", ["-extract", "CFBundleShortVersionString", "raw", join(app, "Contents/Info.plist")]).stdout.trim();
 
-async function update(meanwhile?: () => void): Promise<void> {
+async function update(meanwhile?: () => void, begin: () => unknown = () => say("updates", "menu", "install")): Promise<void> {
   pretend("works", undefined, false);
   const server = await github();
   try {
     open();
     await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
     const first = appPid();
-    say("updates", "menu", "install");
+    await begin();
     await until("the menu says so", () => menu().includes("Updating to 9.9.9…"), 5000);
     if (meanwhile) { await until("it goes in", () => log().some((line) => line.msg === "installing the update"), 60_000); meanwhile(); }
     await until("the new one runs", () => appPid() && appPid() !== first && log().some((line) => line.msg === "Helm launched" && line.data.version === "9.9.9"), 60_000);
@@ -431,9 +433,7 @@ const parts: Record<string, () => Promise<void>> = {
     await until("both are found", () => rows().includes("Chats: Harbour plan") && rows().includes("Work: Paint the harbour"), 5000);
     await wait(300); await picture("search-dark");
     types("escape");
-    await rpc("threads.send", { threadId: made.id, content: "Hello" });
-    await wait(4000);
-    console.log(`      a run without a model: ${JSON.stringify(noticed())} ${JSON.stringify(menu())}`);
+    await until("it closes", () => !search()!.open, 1000);
   },
   /** A clip from Record to Clips: on the disk while it runs, a pause that isn't in it, and Restart and Discard leave nothing. */
   async clip() {
@@ -1009,6 +1009,24 @@ const parts: Record<string, () => Promise<void>> = {
   update: () => update(),
   /** Quit while the new version goes in: that is finished first, and then Helm starts again instead of ending. */
   hurried: () => update(() => say("app", "ending")),
+  /** "Update entire network", or an automatic one: helmd tells every app that listens to its events. */
+  told: () => update(undefined, () => {
+    const from = "https://github.com/example/helm/releases/download/v9.9.9";
+    return happens({ type: "system.update.client_command", command: { commandId: "c1", targetVersion: "9.9.9", sha256SumsUrl: `${from}/SHA256SUMS.txt`, assets: [{ platform: "darwin-arm64", name: "Helm_9.9.9_aarch64.dmg", url: `${from}/Helm_9.9.9_aarch64.dmg` }] } });
+  }),
+  /** An update waits for the end of a recording, and for its way to helmd. */
+  async patient() {
+    env.HELM_CLIPS_PRETEND = "1";
+    await update(undefined, async () => {
+      await record("screen");
+      say("updates", "menu", "install");
+      await until("it is downloaded", () => existsSync(join(own(), "update")), 20_000);
+      await wait(4000);
+      check("it waits", menu().includes("Updating to 9.9.9…") && menu().includes("Stop Recording") && !log().some((line) => line.msg === "installing the update"));
+      say("clips", "menu", "stop");
+    });
+    check("the clip was saved before", spools()[0]!.status !== "recording");
+  },
   /** A download that isn't what the release says is never put in. */
   tampered: () => refused(/isn't what the release says/, false),
   /** Nor is somebody else's app, or another version, however right its checksum. */

@@ -164,11 +164,11 @@ pub fn words_of(text: str) -> Vec<str> {
 
 /// How well one typed word fits one text, 0 to 100. `low`: the same text in small letters.
 pub fn fits(text: str, low: str, typed: str) -> f64 {
-    if !low.contains(typed) { return 0.0 }
+    if typed.is_empty() || !low.contains(typed) { return 0.0 }
     if low == typed { return 100.0 }
     if low.starts_with(typed) { return 85.0 }
     let words = words_of(text)
-    if words.contains(typed) { 78.0 } else if words.any({ w => w.starts_with(typed) }) { 70.0 } else if typed.len() > 1 { 45.0 } else { 0.0 }
+    if words.contains(typed) { 78.0 } else if words.any({ w => w.starts_with(typed) }) { 70.0 } else if std.text.next_grapheme(typed, 0) < typed.len() { 45.0 } else { 0.0 }
 }
 
 /// The letters in order, such as "slk" for Slack, or the first ones of its words.
