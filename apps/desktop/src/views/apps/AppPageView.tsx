@@ -1221,6 +1221,36 @@ export function AppPageView(props: AppPageViewProps) {
         </div>
       )}
 
+      {/* Sub-page back bar when embedded inside AppShell (hideHeader) and drilled into a record/sub-page */}
+      {hideHeader && stack.length > 1 && (
+        <div
+          data-app-subpage-bar
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2.5"
+        >
+          <button
+            type="button"
+            data-app-subpage-back
+            className="btn btn-ghost -ml-1.5 h-7 shrink-0 gap-1 px-1.5 text-xs text-fg-2"
+            aria-label={`Back to ${backLabel}`}
+            onClick={goBack}
+          >
+            <ChevronLeft size={15} aria-hidden />
+            <span className="max-w-[240px] truncate">{backLabel}</span>
+          </button>
+          {currentEntry.kind === "auto" && api && (
+            <button
+              type="button"
+              className="btn h-7 px-2.5 text-xs"
+              disabled={promoting}
+              onClick={() => void handlePromoteAutoPage()}
+            >
+              {promoting ? <Spinner size={12} /> : <Pencil size={12} aria-hidden />}
+              Change this page
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Page Canvas */}
       {embedded ? (
         <div className="flex min-w-0 flex-col gap-5">

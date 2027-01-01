@@ -1026,15 +1026,12 @@ async function main() {
 
     await step("Chrome [Desktop]: Click order row -> auto Record Detail page loads real order", async () => {
       await page.eval(`(() => { const r = document.querySelector("tbody tr"); if (r) r.click(); })()`);
-      await Bun.sleep(600);
+      await page.waitForText("OVERVIEW", 5_000);
       const body = await page.bodyText();
       assert(/LD-\d+/i.test(body), "Record detail did not render order number");
       const dShot = await page.screenshot("all-app-detail.png");
       assert(dShot.overflow === 0, `Detail overflow=${dShot.overflow}px`);
-      await page.eval(`(() => {
-        const back = [...document.querySelectorAll("button")].find(b => /back|orders desk/i.test((b.textContent || "").trim()));
-        if (back) back.click();
-      })()`);
+      await page.clickSelector("[data-app-subpage-back]");
       await page.waitForText("Today's orders");
       return "auto record page verified";
     });
