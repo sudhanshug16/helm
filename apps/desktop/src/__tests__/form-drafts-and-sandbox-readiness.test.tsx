@@ -173,6 +173,7 @@ function makeFakeApi(opts: {
     catalogue: async () => ({ items: [], role: "person" }),
     install: async () => { throw new Error("unused"); },
     share: async () => { throw new Error("unused"); },
+    sharePreview: async () => ({ preview: null, synthetic: true as const }),
     updateCheck: async () => ({ checked: 1, updated: [opts.getLatest().summary.id], conflicts: [] }),
     resolveConflict: async () => { throw new Error("unused"); },
   };

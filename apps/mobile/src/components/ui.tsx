@@ -6,6 +6,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
+import { ChevronLeftIcon, ChevronRightIcon, CloseIcon } from "./Icons";
 
 export const monoFont = Platform.select({ ios: "Menlo", default: "monospace" });
 
@@ -87,24 +88,25 @@ export function Screen({
   );
 }
 
-/** Compact header for stack detail screens: Back + title/subtitle + optional right action. */
-export function BackHeader({ title, subtitle, onBack, right }: {
-  title: string; subtitle?: string; onBack?: () => void; right?: ReactNode;
+/** Compact header for stack detail screens: Back + optional icon + title/subtitle + optional right action. */
+export function BackHeader({ title, subtitle, leftIcon, onBack, right }: {
+  title: string; subtitle?: string; leftIcon?: ReactNode; onBack?: () => void; right?: ReactNode;
 }) {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.line, backgroundColor: c.bg }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.line, backgroundColor: c.bg }}>
       <Pressable
-        accessibilityRole="button" accessibilityLabel="Back" hitSlop={10}
+        accessibilityRole="button" accessibilityLabel="Back" hitSlop={8}
         onPress={onBack ?? (() => router.canGoBack() ? router.back() : router.replace("/"))}
         style={({ pressed }) => ({ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}
       >
-        <Text style={{ color: c.text, fontSize: 26, fontWeight: "600", marginTop: -2 }}>‹</Text>
+        <ChevronLeftIcon size={18} color={c.text} />
       </Pressable>
+      {leftIcon ? <View style={{ flexShrink: 0 }}>{leftIcon}</View> : null}
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-        <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 17, fontWeight: "800" }}>{title}</Text>
+        <Text accessibilityRole="header" numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "700", letterSpacing: -0.2 }}>{title}</Text>
         {subtitle ? <Text numberOfLines={1} style={s.muted}>{subtitle}</Text> : null}
       </View>
       {right}
@@ -147,14 +149,14 @@ export function Button({
       disabled={inactive}
       onPress={onPress}
       style={({ pressed }) => [{
-        minHeight: small ? 34 : 44, justifyContent: "center", alignItems: "center", flexDirection: "row", gap: 6,
-        borderRadius: small ? 10 : 12, paddingHorizontal: small ? 10 : 13, paddingVertical: small ? 5 : 8, borderWidth: 1,
+        minHeight: 44, justifyContent: "center", alignItems: "center", flexDirection: "row", gap: 6,
+        borderRadius: small ? 10 : 12, paddingHorizontal: small ? 12 : 14, paddingVertical: small ? 6 : 8, borderWidth: 1,
         backgroundColor: palette.bg, borderColor: palette.border,
         opacity: disabled ? 0.45 : pressed ? 0.74 : 1,
       }, style]}
     >
       {loading && <ActivityIndicator size="small" color={palette.ink} />}
-      <Text style={{ fontWeight: "700", textAlign: "center", fontSize: small ? 12 : 13, color: palette.ink }}>{label}</Text>
+      <Text style={{ fontWeight: "700", textAlign: "center", fontSize: small ? 13 : 14, color: palette.ink }}>{label}</Text>
     </Pressable>
   );
 }
@@ -214,7 +216,8 @@ export function Chip({ label, selected = false, onPress, tone = "neutral", disab
     <Text style={{ fontSize: 12, fontWeight: "700", color: selected ? (tone === "neutral" ? c.primaryInk : ink) : (tone === "neutral" ? c.muted : ink) }}>{label}</Text>
   );
   const base: ViewStyle = {
-    borderRadius: 20, borderWidth: 1, paddingVertical: 6, paddingHorizontal: 11,
+    borderRadius: 20, borderWidth: 1, paddingVertical: onPress ? 8 : 4, paddingHorizontal: 11,
+    minHeight: onPress ? 44 : undefined, justifyContent: "center", alignItems: "center",
     backgroundColor: selected ? (tone === "neutral" ? c.primary : soft) : c.panelAlt,
     borderColor: selected ? (tone === "neutral" ? c.primary : ink + "66") : c.line,
   };
@@ -240,7 +243,7 @@ export function SegmentedControl<T extends string>({ options, value, onChange, d
             key={option.value} accessibilityRole="tab" accessibilityState={{ selected, disabled }} disabled={disabled}
             onPress={() => onChange(option.value)}
             style={({ pressed }) => ({
-              flex: 1, minWidth: 0, minHeight: 34, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", borderRadius: 9,
+              flex: 1, minWidth: 0, minHeight: 44, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", borderRadius: 9,
               backgroundColor: selected ? c.panel : "transparent", opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
               borderWidth: selected ? 1 : 0, borderColor: c.line,
             })}
@@ -297,13 +300,13 @@ export function ListRow({ title, subtitle, left, right, onPress, onLongPress, di
 }) {
   const c = useThemeColors();
   const content = (pressed: boolean) => (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 12, paddingHorizontal: 14, backgroundColor: pressed ? c.panelAlt : c.panel, borderRadius: 14, borderWidth: 1, borderColor: c.line, opacity: disabled ? 0.5 : 1 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, minHeight: 48, paddingVertical: 12, paddingHorizontal: 14, backgroundColor: pressed ? c.panelAlt : c.panel, borderRadius: 14, borderWidth: 1, borderColor: c.line, opacity: disabled ? 0.5 : 1 }}>
       {left}
       <View style={{ flex: 1, gap: 2 }}>
         <Text numberOfLines={1} style={{ color: c.text, fontSize: 15, fontWeight: "700" }}>{title}</Text>
         {subtitle ? <Text numberOfLines={2} style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>{subtitle}</Text> : null}
       </View>
-      {right ?? (onPress ? <Text style={{ color: c.muted, fontSize: 20 }}>›</Text> : null)}
+      {right ?? (onPress ? <ChevronRightIcon size={16} color={c.muted} /> : null)}
     </View>
   );
   if (!onPress && !onLongPress) return content(false);
@@ -339,8 +342,14 @@ export function Banner({ tone = "accent", title, body, action, onDismiss }: {
           {body ? <Text style={{ color: c.text, fontSize: 13, lineHeight: 19 }}>{body}</Text> : null}
         </View>
         {onDismiss ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Dismiss" hitSlop={10} onPress={onDismiss}>
-            <Text style={{ color: c.muted, fontSize: 16, fontWeight: "700" }}>✕</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss"
+            hitSlop={6}
+            onPress={onDismiss}
+            style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginTop: -8, marginRight: -8 }}
+          >
+            <CloseIcon size={14} color={c.muted} />
           </Pressable>
         ) : null}
       </View>
@@ -387,8 +396,14 @@ export function ModalSheet({ visible, onClose, title, children, footer }: PropsW
           {title ? (
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 20, paddingTop: 10 }}>
               <Text accessibilityRole="header" numberOfLines={2} style={{ flex: 1, minWidth: 0, color: c.text, fontSize: 18, fontWeight: "800" }}>{title}</Text>
-              <Pressable accessibilityRole="button" accessibilityLabel="Close" hitSlop={10} onPress={onClose}>
-                <Text style={{ color: c.muted, fontSize: 18, fontWeight: "700" }}>✕</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close"
+                hitSlop={6}
+                onPress={onClose}
+                style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
+              >
+                <CloseIcon size={16} color={c.muted} />
               </Pressable>
             </View>
           ) : null}

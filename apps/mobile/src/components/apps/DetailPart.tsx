@@ -13,17 +13,19 @@ function DetailValue({
   host,
   value,
   format,
+  fieldHint,
   link,
   row,
 }: {
   host: MobileAppHost;
   value: unknown;
   format?: StudioFormat;
+  fieldHint?: { field?: string; label?: string; currency?: unknown };
   link?: StudioLink;
   row?: StudioRow;
 }) {
   const c = useThemeColors();
-  const text = displayValue(value, format);
+  const text = displayValue(value, format, fieldHint);
   if (link && text !== "—") {
     const resolved = host.resolve(link, row, value);
     if (resolved.kind === "page" || resolved.kind === "url" || resolved.kind === "record") {
@@ -78,6 +80,19 @@ export function DetailPart({
   const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
   const titleVal = row && component.titleField ? readField(row, component.titleField) : undefined;
   const titleText = present(titleVal) ? displayValue(titleVal) : undefined;
+  // Promote the status badge next to the title and omit it from the field list so status never stands twice.
+  const statusField = useMemo(
+    () =>
+      component.fields.find((f) => f.format === "badge" && /status|state/i.test(`${f.field} ${f.label}`))
+      ?? component.fields.find((f) => /status|state/i.test(f.field) && f.field !== component.titleField),
+    [component.fields, component.titleField],
+  );
+  const statusVal = row && statusField ? readField(row, statusField.field) : undefined;
+  const hasHeaderStatus = Boolean(titleText && statusField && present(statusVal));
+  const displayFields = useMemo(
+    () => (hasHeaderStatus && statusField ? component.fields.filter((f) => f !== statusField) : component.fields),
+    [component.fields, hasHeaderStatus, statusField],
+  );
 
   const visibleActions = useMemo(
     () => (row ? (component.actions ?? []).filter((act) => isActionVisibleForRow(act, row)) : []),
@@ -145,13 +160,18 @@ export function DetailPart({
       ) : (
         <View style={[s.panel, { padding: 16, gap: 12, opacity: host.loading ? 0.65 : 1 }]}>
           {titleText ? (
-            <Text accessibilityRole="header" style={s.subheading}>
-              {titleText}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <Text accessibilityRole="header" style={[s.subheading, { flex: 1, minWidth: 0 }]}>
+                {titleText}
+              </Text>
+              {hasHeaderStatus ? (
+                <Chip label={displayValue(statusVal, "badge")} tone={badgeToneFor(statusVal)} selected />
+              ) : null}
+            </View>
           ) : null}
 
           <View style={{ gap: 10 }}>
-            {component.fields.map((field, index) => (
+            {displayFields.map((field, index) => (
               <View
                 key={field.id ?? `${field.field}-${index}`}
                 style={[
@@ -167,6 +187,7 @@ export function DetailPart({
                     host={host}
                     value={readField(row, field.field)}
                     format={field.format}
+                    fieldHint={{ field: field.field, label: field.label, currency: row.currency }}
                     link={field.link}
                     row={row}
                   />

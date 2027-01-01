@@ -44,7 +44,10 @@ export function ConfirmActionSheet({
       ? "We don't know whether it worked"
       : pending.confirm?.title || (pending.targetLabel ? `${pending.label}: ${pending.targetLabel}?` : `${pending.label}?`);
   const confirmLabel = pending?.confirm?.confirmLabel || pending?.label || "Confirm";
-  const argEntries = Object.entries(pending?.summary?.args ?? {});
+  const rawArgEntries = Object.entries(pending?.summary?.args ?? {});
+  const argEntries = pending?.targetLabel
+    ? rawArgEntries.filter(([k]) => !/^(id|record_?id|order_?id)$/i.test(k))
+    : rawArgEntries;
 
   return (
     <ModalSheet
@@ -98,7 +101,7 @@ export function ConfirmActionSheet({
                 What Helm will send
               </Text>
               <Text style={{ color: c.text, fontSize: 14, lineHeight: 20 }}>
-                <Text style={{ fontWeight: "700" }}>{humanizeValue(pending.summary.tool)}</Text>
+                <Text style={{ fontWeight: "700" }}>{pending.label || humanizeValue(pending.summary.tool)}</Text>
                 {" via "}
                 <Text style={{ fontWeight: "700" }}>{humanizeValue(pending.summary.connection)}</Text>
               </Text>
@@ -112,7 +115,7 @@ export function ConfirmActionSheet({
                           ? val.length > 5
                             ? `${val.slice(0, 5).map((v) => displayValue(v)).join(", ")} (+${val.length - 5} more)`
                             : val.map((v) => displayValue(v)).join(", ")
-                          : displayValue(val)}
+                          : displayValue(val, undefined, { field: key, label: humanizeValue(key) })}
                       </Text>
                     </View>
                   ))}

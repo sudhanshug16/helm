@@ -3,6 +3,7 @@ import { Pressable, Text, TextInput, View } from "react-native";
 import type { ComponentId, QueryId, StudioFiltersComponent } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, ModalSheet, useUi } from "../ui";
+import { CloseIcon, SearchIcon } from "../Icons";
 import { searchA11yLabel, searchPlaceholder, type InputValues, type MobileAppHost } from "./types";
 
 /**
@@ -132,8 +133,8 @@ export function FiltersPart({
     <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         {searchField ? (
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 42 }}>
-            <Text style={{ color: c.muted, fontSize: 15, marginRight: 6 }}>⌕</Text>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 10, minHeight: 44 }}>
+            <SearchIcon size={15} color={c.muted} />
             <TextInput
               value={draft[searchField.key] ?? ""}
               onChangeText={(text) => setDraft((prev) => ({ ...prev, [searchField.key]: text }))}
@@ -151,10 +152,11 @@ export function FiltersPart({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Clear ${searchField.label}`}
-                hitSlop={8}
+                hitSlop={6}
                 onPress={() => removeOne(searchField.key)}
+                style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
               >
-                <Text style={{ color: c.muted, fontSize: 15, fontWeight: "700", paddingHorizontal: 4 }}>✕</Text>
+                <CloseIcon size={14} color={c.muted} />
               </Pressable>
             ) : null}
           </View>
