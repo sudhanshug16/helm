@@ -36,7 +36,7 @@ export type McpOAuthApi = ReturnType<typeof mcpOAuthApi>;
 export function hubAutomationsApi(callSystem: CallSystemFn) {
   return {
     hubStatus: (signal?: AbortSignal) => callSystem("hub.status", {}, signal),
-    hubConfigure: (patch: Params<"hub.configure">["config"], signal?: AbortSignal) => callSystem("hub.configure", { config: patch }, signal),
+    hubConfigure: (patch: Params<"hub.configure">["config"], apiKey?: string) => callSystem("hub.configure", { config: patch, ...(apiKey && { apiKey }) }),
     /** The person's devices, and what was done to their account. */
     hubAccount: (signal?: AbortSignal) => callSystem("hub.account", {}, signal),
     hubSignOutDevice: (id: string, signal?: AbortSignal) => callSystem("hub.devices.signOut", { id }, signal),

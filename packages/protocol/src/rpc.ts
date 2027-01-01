@@ -649,9 +649,9 @@ export const DaemonSystemMethods = {
   ),
   "hub.status": method(Empty, HubStatusSchema, "Read Helm Hub connection status, identity, and settings."),
   "hub.configure": method(
-    z.object({ config: HubConfigPatchSchema }),
+    z.object({ config: HubConfigPatchSchema, apiKey: z.string().trim().min(1).optional() }),
     HubStatusSchema,
-    "Update Helm Hub settings (URL, API key reference, proxying, polling limits).",
+    "Update Helm Hub settings (URL, proxying, polling limits). `apiKey`: a new key for this pod, which goes to its secret store together with the settings.",
   ),
   "hub.account": method(
     Empty,
@@ -665,14 +665,14 @@ export const DaemonSystemMethods = {
   ),
   "hub.devices.invite": method(Empty, HubInviteLinkSchema, "Make a one-time link that signs in another phone or computer of this person."),
   "hub.test": method(
-    z.object({ config: HubConfigPatchSchema.optional() }).default({}),
+    z.object({ config: HubConfigPatchSchema.optional(), apiKey: z.string().trim().min(1).optional() }).default({}),
     z.object({
       ok: z.boolean(),
       identity: HubIdentitySchema.nullable(),
       latencyMs: z.number().int().nonnegative().optional(),
       error: z.string().optional(),
     }),
-    "Verify the Helm Hub connection (optionally with unsaved settings) without modifying saved settings.",
+    "Verify the Helm Hub connection (optionally with unsaved settings and an unsaved key). Saves nothing.",
   ),
   "hub.syncNow": method(
     Empty,

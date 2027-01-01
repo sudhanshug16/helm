@@ -219,6 +219,8 @@ export class DictationService {
     logger?: Logger;
     /** Helm Hub dictation proxy: base URL + hub API key replacing a provider's direct API. */
     getHubProxyOverride?: (provider: HubProxiedDictationProvider) => { baseUrl: string; apiKey: string } | undefined;
+    /** A key of the person's Hub account, whatever it looks like. */
+    isHubKey?: (value: string) => boolean;
   }) {
     this.env = deps.env ?? process.env;
     this.fetchImpl = deps.fetch ?? fetch;
@@ -320,11 +322,12 @@ export class DictationService {
 
   /** This computer's own key for a vendor. Never a Hub key, which `helm hub setup` puts in OPENAI_API_KEY and GEMINI_API_KEY. */
   private vendorKey(secretName: string, envNames: readonly string[]): { value: string; source: string } | undefined {
+    const isHub = this.deps.isHubKey ?? isHubKey;
     const fromVault = this.deps.secrets.resolveRef(`secret:${secretName}`);
-    if (fromVault && !isHubKey(fromVault)) return { value: fromVault, source: `secret:${secretName}` };
+    if (fromVault && !isHub(fromVault)) return { value: fromVault, source: `secret:${secretName}` };
     for (const envName of envNames) {
       const val = this.env[envName]?.trim();
-      if (val && !isHubKey(val)) return { value: val, source: `env:${envName}` };
+      if (val && !isHub(val)) return { value: val, source: `env:${envName}` };
     }
     return undefined;
   }

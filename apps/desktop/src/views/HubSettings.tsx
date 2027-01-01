@@ -15,7 +15,7 @@ import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
 import { openAppCloudFolder } from "../lib/helm-app";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
-import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
+import { HUB_API_KEY_SECRET, normalizeHubUrl } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -633,7 +633,7 @@ export function HubSettings({ initial, api: apiOverride }: {
   async function saveChanges() {
     setError("");
     try {
-      const next = await saveHubSettings(callSystem, hubPatch(draft), draft.apiKey);
+      const next = await api.hubConfigure(hubPatch(draft), draft.apiKey.trim());
       setStatus(next);
       setDraft(hubDraft(next));
       setDirty(false);
@@ -649,9 +649,8 @@ export function HubSettings({ initial, api: apiOverride }: {
     try {
       const url = normalizeHubUrl(draft.url);
       if (!url) throw new Error("Enter your Helm Hub URL first.");
-      // A newly typed key is stored (write-only) so the pod can test with it; settings stay untouched until Save.
-      const apiKeyRef = draft.apiKey.trim() ? await storeHubApiKey(callSystem, draft.apiKey) : undefined;
-      setTest(await api.hubTest({ config: { url, enabled: true, ...(apiKeyRef && { apiKeyRef }) } }));
+      const apiKey = draft.apiKey.trim();
+      setTest(await api.hubTest({ config: { url, enabled: true }, ...(apiKey && { apiKey }) }));
     } catch (reason) {
       setTest({ ok: false, identity: null, error: errorText(reason) });
     }

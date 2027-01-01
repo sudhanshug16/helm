@@ -233,7 +233,7 @@ export const DaemonMethods = {
   "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {
-    const status = await d.hubClient.configure(p.config);
+    const status = await d.hubClient.configure(p.config, p.apiKey);
     if (status.configured && status.config.enabled) {
       void d.hubSync.announceMesh().catch(() => undefined);
     }
@@ -242,7 +242,7 @@ export const DaemonMethods = {
   "hub.account": system(DaemonSystemMethods["hub.account"], (_p, d) => d.hubClient.account()),
   "hub.devices.signOut": system(DaemonSystemMethods["hub.devices.signOut"], (p, d) => d.hubClient.signOutDevice(p.id)),
   "hub.devices.invite": system(DaemonSystemMethods["hub.devices.invite"], (_p, d) => d.hubClient.inviteDevice()),
-  "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config)),
+  "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config, p.apiKey)),
   "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),
   "hub.invite": system(DaemonSystemMethods["hub.invite"], (p, d) => d.hubClient.readJoinLink(p.link)),
   "hub.join": system(DaemonSystemMethods["hub.join"], (p, d) => d.hubJoin(p.link)),

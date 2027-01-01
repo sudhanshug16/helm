@@ -231,6 +231,36 @@ describe("joining a Hub with a link", () => {
     expect(await token(old)).not.toBe(await token(next));
   }, 30_000);
 
+  test("a typed key is tested without being stored, and saved without the Hub of before seeing it", async () => {
+    const { link, url } = await startHub();
+    const seen: string[] = [];
+    const pod = await computer(((input: string, init?: RequestInit) => {
+      const key = new Headers(init?.headers).get("authorization");
+      if (key) seen.push(`${new URL(input).host} ${key}`);
+      return new URL(input).host === "next.example" ? Promise.resolve(Response.json({ error: "no such key" }, { status: 401 })) : fetch(input, init);
+    }) as typeof fetch);
+    await pod.rpc("hub.join", { link });
+    const key = () => pod.daemon.secrets.resolveRef("secret:hub_api_key");
+    const old = key()!;
+    for (const config of [{ url: "https://next.example", enabled: true }, { url, enabled: true }]) {
+      expect(await pod.rpc("hub.test", { config, apiKey: "hk_typed" })).toMatchObject({ ok: false, identity: null });
+    }
+    expect(seen.filter((line) => line.includes("hk_typed"))).toEqual(["next.example Bearer hk_typed", `${new URL(url).host} Bearer hk_typed`]);
+    expect(key()).toBe(old);
+    expect(await pod.rpc("hub.status")).toMatchObject({ url, connected: true });
+    // A Save that is refused keeps the old key too.
+    expect((await pod.rpcRaw("hub.configure", { config: { url: "https://next.example", syncIntervalSec: -1 }, apiKey: "hk_typed" })).body.ok).toBe(false);
+    expect(key()).toBe(old);
+
+    seen.length = 0;
+    const saving = pod.rpc("hub.configure", { config: { url: "https://next.example", enabled: true }, apiKey: "hk_typed" });
+    for (let i = 0; i < 20; i++) await pod.daemon.hubClient.pollEvents();
+    expect(await saving).toMatchObject({ url: "https://next.example", connected: false });
+    expect(JSON.stringify(await saving)).not.toContain("hk_typed");
+    expect(key()).toBe("hk_typed");
+    expect(seen.filter((line) => line.startsWith("next.example") !== line.includes("hk_typed"))).toEqual([]);
+  }, 30_000);
+
   test("a new container uses the key it was started with, not the one an earlier container stored", async () => {
     const { url } = await startHub();
     const pod = await computer();

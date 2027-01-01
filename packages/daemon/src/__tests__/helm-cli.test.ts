@@ -838,8 +838,7 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
     expect(loginUser.stdout).toContain("Alice <alice@acme.com>");
     expect(loginUser.stdout).toContain("synced Hub configuration to local helmd");
     expect(daemonRpcCalls).toEqual([
-      { method: "secrets.set", params: { name: "hub_api_key", value: "hk_user_valid" } },
-      { method: "hub.configure", params: { config: { url: hub.url, apiKeyRef: "secret:hub_api_key", enabled: true } } },
+      { method: "hub.configure", params: { config: { url: hub.url, enabled: true }, apiKey: "hk_user_valid" } },
     ]);
 
     const credsFile = hubCliCredentialsPath({ homeDir: home, dataDir: join(home, ".helm") });

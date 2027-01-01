@@ -15,7 +15,7 @@ import {
   grantMcpServerTemplate, grantMcpServerToHelm, setAllMcpServers, toggleMcpServer,
 } from "../lib/mcp-access";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings } from "../lib/hub";
+import { normalizeHubUrl } from "../lib/hub";
 import {
   attachmentCandidates, buildIssueInput, dispatchUiAction, filterAutomations, lintAutomationCode, AUTOMATION_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
   runIssueContext, sortRows, telemetrySummary,
@@ -329,21 +329,11 @@ describe("HubSettings", () => {
     for (const text of ["Your devices", "MacBook", "This one", "Cloud container", "Never used", "Add a device", "boss@example.com", "Signed out a device", "Old Mac"]) expect(html).toContain(text);
   });
 
-  test("saves the API key to the secret store and passes only its reference to hub.configure", async () => {
-    const { calls, callSystem } = fakeCallSystem((method) => method === "secrets.set" ? { ref: "secret:hub_api_key" } : hubStatus);
-    await saveHubSettings(callSystem, hubPatch({ url: "hub.team.dev/", apiKey: "", enabled: true, agentMode: "hub_first", proxyDictation: false,
-      maxEventsPerBatch: "5", maxEventsPerMinute: "20", syncIntervalSec: "15" }), "  hub_live_SECRET  ");
-    expect(calls[0]).toEqual({ method: "secrets.set", input: { name: HUB_API_KEY_SECRET, value: "hub_live_SECRET" } });
-    expect(calls[1]).toEqual({ method: "hub.configure", input: { config: {
+  test("turns what was typed into settings, without the key", () => {
+    expect(hubPatch({ url: "hub.team.dev/", apiKey: "hub_live_SECRET", enabled: true, agentMode: "hub_first", proxyDictation: false,
+      maxEventsPerBatch: "5", maxEventsPerMinute: "20", syncIntervalSec: "15" })).toEqual({
       url: "https://hub.team.dev", enabled: true, agentMode: "hub_first", proxyDictation: false, maxEventsPerBatch: 5, maxEventsPerMinute: 20, syncIntervalSec: 15,
-      apiKeyRef: "secret:hub_api_key",
-    } } });
-    expect(JSON.stringify(calls[1])).not.toContain("hub_live_SECRET");
-
-    // Without a new key only hub.configure runs.
-    const second = fakeCallSystem(() => hubStatus);
-    await saveHubSettings(second.callSystem, { enabled: false });
-    expect(second.calls.map((call) => call.method)).toEqual(["hub.configure"]);
+    });
     expect(() => hubPatch({ url: "https://hub.team.dev", apiKey: "", enabled: true, agentMode: "own_first", proxyDictation: false, maxEventsPerBatch: "0", maxEventsPerMinute: "1", syncIntervalSec: "1" }))
       .toThrow("Max events per batch");
     expect(() => normalizeHubUrl("ftp://x")).toThrow();

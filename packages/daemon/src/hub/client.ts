@@ -24,6 +24,7 @@ import {
   HubWebhookUpdateInputSchema,
   HubWebhookWithSecretSchema,
   IssueReportInputSchema,
+  isHubKey,
   mergeHubConfig,
   parseHubJoinLink,
   requestHubJoin,
@@ -91,6 +92,8 @@ export interface HubClientDeps {
   secrets: { resolveRef(ref: string | undefined): string | undefined; set(name: string, value: string): void };
   /** What this computer is called in the person's list of devices. */
   deviceName?: () => string;
+  /** The keys `helm hub login` saved on this computer. */
+  cliKeys?: () => (string | undefined)[];
   /** This computer joined and has a new key. `before`: the one it had. Finishes before the join does. */
   onNewKey?: (joined: { hubUrl: string; hubId: string; email: string; key: string }, before: string | undefined) => Promise<void>;
   /** The Hub refused this computer's key, and said why. Called once per reason. */
@@ -277,6 +280,8 @@ export class HubClient implements HubAgents, HubLlm {
   private running = false;
   /** A Cloud Pod's Hub and its own key for it (`bootstrapFromEnv`). */
   private envConnection?: { url: string; apiKey: string };
+  /** Every Hub key this computer had while this process runs. Its environment may still have an old one. */
+  private readonly ownKeys = new Set<string>();
 
   constructor(private readonly deps: HubClientDeps) {
     this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
@@ -331,6 +336,24 @@ export class HubClient implements HubAgents, HubLlm {
     } catch {
       return undefined;
     }
+  }
+
+  private storeKey(apiKey: string): void {
+    this.rememberKeys();
+    this.deps.secrets.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), apiKey);
+  }
+
+  private rememberKeys(): void {
+    for (const key of [this.apiKey(), ...(this.deps.cliKeys?.() ?? [])]) if (key) this.ownKeys.add(key);
+  }
+
+  /**
+   * A key that opens somebody's Hub account: it is no vendor's and must not be sent to one. `helm hub setup` puts this
+   * computer's in OPENAI_API_KEY and GEMINI_API_KEY. Older Hubs let people choose theirs, so it can look like anything.
+   */
+  isHubKey(value: string): boolean {
+    this.rememberKeys();
+    return isHubKey(value) || this.ownKeys.has(value.trim());
   }
 
   private active(config: HubConfig = this.getConfig()): { url: string; apiKey: string } | undefined {
@@ -417,19 +440,24 @@ export class HubClient implements HubAgents, HubLlm {
     return `Enter the API key for ${hostOf(patch.url)}. The saved key belongs to ${current.url ? hostOf(current.url) : "another Hub"} and is not sent there.`;
   }
 
-  /** Apply a settings patch (deviceId goes to local settings), then reconnect. */
-  async configure(patch: HubConfigPatch): Promise<HubStatus> {
+  /**
+   * Apply a settings patch (deviceId goes to local settings), then reconnect. `apiKey`: a new key for this pod. It is
+   * saved in the same step as the address it is for, so that it never goes to the Hub of before.
+   */
+  async configure(patch: HubConfigPatch, apiKey?: string): Promise<HubStatus> {
     const current = this.getConfig();
+    if (apiKey) patch = { ...patch, apiKeyRef: DEFAULT_HUB_API_KEY_REF };
     const needsKey = this.needsNewKey(current, patch);
     if (needsKey) throw new HelmError("bad_request", needsKey);
     if (patch.deviceId === null) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, null);
     else if (patch.deviceId) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, patch.deviceId);
     if (patch.agentMode) this.deps.core.settings.set(HUB_AGENT_MODE_KEY, patch.agentMode);
     const { deviceId: _local, agentMode: _mode, ...shared } = mergeHubConfig(this.savedConfig(), patch);
+    if (apiKey) this.storeKey(apiKey);
     this.deps.core.settings.set(HUB_SETTING_KEY, shared);
     const next = this.getConfig();
     this.bucket.setCapacity(next.maxEventsPerMinute);
-    const changedEndpoint = normalizeUrl(current.url) !== normalizeUrl(next.url) || current.apiKeyRef !== next.apiKeyRef;
+    const changedEndpoint = normalizeUrl(current.url) !== normalizeUrl(next.url) || current.apiKeyRef !== next.apiKeyRef || !!apiKey;
     if (changedEndpoint) {
       this.identityCache = null;
       this.connected = false;
@@ -492,7 +520,7 @@ export class HubClient implements HubAgents, HubLlm {
     const deviceName = (this.deps.deviceName?.() || "Helm").slice(0, 80);
     const { apiKey } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName }, fetch: this.fetchImpl }).catch(joinFailed);
     const before = this.apiKey();
-    this.deps.secrets.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), apiKey.key);
+    this.storeKey(apiKey.key);
     // Now, not at the first connection: a Hub that does not answer at once has this computer all the same.
     this.saveAccount({ hubId, url: link.hubUrl, email });
     // A container goes on with the key it was started with.
@@ -575,14 +603,14 @@ export class HubClient implements HubAgents, HubLlm {
     return this.request<T>(base, path, init);
   }
 
-  /** `GET /api/me` against saved or patched settings, without saving anything. */
-  async testConnection(patch?: HubConfigPatch): Promise<HubTestResult> {
+  /** `GET /api/me` against saved or patched settings, and a typed key, without saving anything. */
+  async testConnection(patch?: HubConfigPatch, typedKey?: string): Promise<HubTestResult> {
     const current = this.getConfig();
-    const needsKey = this.needsNewKey(current, patch);
+    const needsKey = typedKey ? undefined : this.needsNewKey(current, patch);
     if (needsKey) return { ok: false, identity: null, error: needsKey };
     const config = patch ? mergeHubConfig(current, patch) : current;
     if (!config.url) return { ok: false, identity: null, error: "Hub URL is not set" };
-    const apiKey = this.apiKey(config);
+    const apiKey = typedKey ?? this.apiKey(config);
     if (!apiKey) return { ok: false, identity: null, error: `Hub API key ${config.apiKeyRef} is not set` };
     const started = this.now();
     try {

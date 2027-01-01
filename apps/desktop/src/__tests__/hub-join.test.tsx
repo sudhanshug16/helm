@@ -8,6 +8,7 @@ import { companyItems, JoinHubPanel } from "../components/HubJoin";
 import { useBrowserTab } from "../lib/browser-tab";
 import { hubAutomationsApi, type CallSystemFn } from "../lib/helm-client";
 import { useHelmStore } from "../store/useHelmStore";
+import { HubSettings } from "../views/HubSettings";
 import { button, click, installDom, type, type Field, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
@@ -129,6 +130,22 @@ describe("a join link", () => {
     await click(button(container, "Continue"));
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("This link no longer works. Ask for a new one.");
   });
+});
+
+test("a typed key is tested without being stored, and saved together with its address", async () => {
+  const on = status({ configured: true, connected: true, url: "https://hub.acme.test", identity });
+  const { api, calls } = fakeApi({ "hub.test": { ok: true, identity: null }, "hub.configure": on });
+  const { container } = await dom.mount(<HubSettings api={api} initial={{ status: on, issues: [], account: { devices: [], log: [] } }} />);
+  await type(container.querySelector<Field>('input[name="hubUrl"]')!, "https://next.example");
+  await type(container.querySelector<Field>('input[name="hubApiKey"]')!, " hk_typed ");
+  calls.length = 0;
+  await click(button(container, "Test Connection"));
+  expect(calls).toEqual([["hub.test", { config: { url: "https://next.example", enabled: true }, apiKey: "hk_typed" }]]);
+  await click(button(container, "Save changes"));
+  const [[method, input]] = calls.slice(1) as [[string, { config: object; apiKey: string }]];
+  expect([method, input.apiKey]).toEqual(["hub.configure", "hk_typed"]);
+  expect(input.config).toMatchObject({ url: "https://next.example" });
+  expect(JSON.stringify(input.config)).not.toContain("hk_typed");
 });
 
 test("another device gets a QR code with a link, which leaves when the link ends", async () => {

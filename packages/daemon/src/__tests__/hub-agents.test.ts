@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, type AcpPreset, type HubAccountKind, type HubConfigPatch, type ModelConfig } from "@helm/protocol";
+import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, isHubKey, type AcpPreset, type HubAccountKind, type HubConfigPatch, type ModelConfig } from "@helm/protocol";
 import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -197,7 +197,7 @@ describe("agents on the Hub's accounts", () => {
       return fakeVendor(req);
     }) as typeof fetch;
     const hub: HubLlm = {
-      agentMode: () => "own_first", refreshLlm: async () => {},
+      agentMode: () => "own_first", refreshLlm: async () => {}, isHubKey,
       llmRoute: (provider) => provider === "openai" ? { ready: true, baseUrl: "https://hub.test/p/codex/v1", apiKey: "hk_PERSON" } : { ready: false, message: "no", absent: true },
     };
     const ask = (router: LlmRouter, config: ModelConfig) => router.complete({ system: "", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], config });
@@ -217,6 +217,31 @@ describe("agents on the Hub's accounts", () => {
     await ask(alone, configs[1]!);
     await ask(alone, { ...configs[2]!, baseUrl: "https://hub.test/p/other/v1" });
     expect(calls.slice(2).map((c) => [c.url, /(sk-own|hk_FROM_SHELL)/.exec(c.headers)?.[0]])).toEqual([["https://api.openai.com/v1/responses", "sk-own"], ["https://hub.test/p/other/v1/responses", "hk_FROM_SHELL"]]);
+  });
+
+  test("nor is one that looks like any other key, also after the computer got a new one", async () => {
+    const shell = { OPENAI_API_KEY: "my-own-key", GEMINI_API_KEY: "key-of-the-command-line", ANTHROPIC_API_KEY: "sk-real" };
+    const t = await startDaemon({ env: shell, llmProviders: {}, internalModel: "real" });
+    try {
+      const { hubClient, secrets, llm, dictation, config } = t.daemon;
+      const taken = () => [
+        ...(["openai", "gemini", "anthropic"] as const).map((provider) => llm.canServe({ provider, model: "m" })),
+        ...dictation.getStatus().providers.filter(({ id }) => id === "openai" || id === "gemini").map(({ available }) => available),
+      ];
+      expect(taken()).toEqual([true, true, true, true, true]);
+      secrets.set("hub_api_key", "my-own-key");
+      writeFileSync(join(config.dataDir, "hub-cli.json"), JSON.stringify({ url: "https://hub.test", apiKey: "key-of-the-command-line" }));
+      // Also with the Hub switched off: the key still opens the account.
+      expect(hubClient.agentMode()).toBe("never");
+      expect(taken()).toEqual([false, false, true, false, false]);
+      expect(llm.canServe({ provider: "openai", model: "m", apiKeyEnvOrRef: "env:OPENAI_API_KEY" })).toBe(false);
+      // helmd keeps the environment it was started with.
+      secrets.set("hub_api_key", "hk_new");
+      rmSync(join(config.dataDir, "hub-cli.json"));
+      expect(taken()).toEqual([false, false, true, false, false]);
+    } finally {
+      await t.stop();
+    }
   });
 
   test("a direct API key of the computer goes first; one the vendor refuses gives way to the Hub", async () => {

@@ -591,8 +591,7 @@ async function askLocalDaemon(deps: HubCliDeps, method: string, params: Record<s
 }
 
 async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps): Promise<"synced" | "skipped"> {
-  if (!(await askLocalDaemon(deps, "secrets.set", { name: "hub_api_key", value: apiKey }))?.ok) return "skipped";
-  const configured = await askLocalDaemon(deps, "hub.configure", { config: { url: normalizeHubUrl(url), apiKeyRef: "secret:hub_api_key", enabled: true } });
+  const configured = await askLocalDaemon(deps, "hub.configure", { config: { url: normalizeHubUrl(url), enabled: true }, apiKey });
   return configured?.ok ? "synced" : "skipped";
 }
 
@@ -620,13 +619,13 @@ async function joinWithLocalDaemon(link: HubJoinLink, yes: boolean, deps: HubCli
 /**
  * A computer that joins gets a new key. Puts it where `helm hub login` and `helm hub setup` wrote an old one of the same
  * person on this Hub, so that Claude Code, Codex and this command still work when the old key is signed out. `before`: the
- * key Helm had. Returns the changed files, and the old keys.
+ * key Helm had. Returns the changed files.
  */
 export async function renewHubKey(
   joined: { hubUrl: string; hubId: string; email: string; key: string },
   before: string | undefined,
-  deps: HubCliDeps & { failed?: (file: string, error: Error) => void },
-): Promise<{ files: string[]; oldKeys: string[] }> {
+  deps: HubCliDeps & { failed: (file: string, error: Error) => void },
+): Promise<string[]> {
   const hubUrl = normalizeHubUrl(joined.hubUrl);
   const stored = readStoredHubCliCredentials(deps);
   const cliKey = stored?.url === hubUrl ? stored.apiKey : undefined;
@@ -638,8 +637,8 @@ export async function renewHubKey(
     if (owner) old.add(cliKey);
   }
   const oldKeys = [...old].filter((key): key is string => !!key && key !== joined.key);
-  if (!oldKeys.length) return { files: [], oldKeys };
-  const failed = deps.failed ?? (() => undefined);
+  if (!oldKeys.length) return [];
+  const { failed } = deps;
   const files = replaceToolKeys({ homeDir: deps.homeDir, env: deps.env, hubUrl, oldKeys, newKey: joined.key, failed });
   if (stored && cliKey && oldKeys.includes(cliKey)) {
     const { hubId, email, key: apiKey } = joined;
@@ -649,7 +648,7 @@ export async function renewHubKey(
       failed(hubCliCredentialsPath(deps), error as Error);
     }
   }
-  return { files, oldKeys };
+  return files;
 }
 
 /* ----------------------------- Arg Parsing ----------------------------- */
@@ -1016,7 +1015,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   }
 
   // Before the old key is gone from the file below.
-  const renewed = key && account ? (await renewHubKey({ hubUrl, ...account, key }, undefined, { ...deps, failed: (file, error) => out(`  Could not change the key in ${file}: ${error.message}`) })).files : [];
+  const renewed = key && account ? await renewHubKey({ hubUrl, ...account, key }, undefined, { ...deps, failed: (file, error) => out(`  Could not change the key in ${file}: ${error.message}`) }) : [];
   const existing = readStoredHubCliCredentials(deps);
   const sameHub = existing?.url === hubUrl;
   const nextCreds: HubCliCredentials = {

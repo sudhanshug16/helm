@@ -4,7 +4,7 @@ import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
-import { renewHubKey } from "./hub/cli-hub";
+import { readStoredHubCliCredentials, renewHubKey } from "./hub/cli-hub";
 import { setupToolsFromEnv } from "./hub/tool-config";
 import {
   claimNewFile,
@@ -369,6 +369,7 @@ export class HelmDaemon {
         agentMode: () => this.hubClient.agentMode(),
         llmRoute: (provider) => this.hubClient.llmRoute(provider),
         refreshLlm: (maxAgeMs) => this.hubClient.refreshLlm(maxAgeMs),
+        isHubKey: (value) => this.hubClient.isHubKey(value),
       },
     });
     // MCP + MCP OAuth traffic to a remote `http://host:port` that refuses the connection (T3 Code binds
@@ -408,11 +409,15 @@ export class HelmDaemon {
       isAnchor: () => this.mesh.isAnchor(),
       deviceName: () => this.config.podName,
       onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
+      cliKeys: () => {
+        const cli = readStoredHubCliCredentials({ dataDir: this.config.dataDir });
+        return [cli?.apiKey, cli?.adminKey];
+      },
       onNewKey: async (joined, before) => {
         const homeDir = env.HOME ?? env.USERPROFILE;
         if (!homeDir) return;
         const { dataDir } = this.config;
-        const { files } = await renewHubKey(joined, before, {
+        const files = await renewHubKey(joined, before, {
           homeDir, dataDir, env: { ...env, HELM_DATA_DIR: dataDir }, fetch: opts.fetch,
           failed: (file, error) => this.logger.warn("the new Hub key was not written", { area: "hub", file, error: error.message }),
         });
@@ -648,6 +653,7 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       getHubProxyOverride: (provider) => this.hubClient.getDictationProxyOverride(provider),
+      isHubKey: (value) => this.hubClient.isHubKey(value),
     });
     registerDictationTools(this.tools, this.dictation);
     this.clips = new ClipsService({

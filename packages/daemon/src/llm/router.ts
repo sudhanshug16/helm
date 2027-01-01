@@ -31,6 +31,8 @@ export interface HubLlm {
   llmRoute(provider: HubProxiedLlmProvider): HubLlmRoute | undefined;
   /** Ask the Hub again, unless its last answer is younger than this. */
   refreshLlm(maxAgeMs: number): Promise<void>;
+  /** A key of the person's Hub account, whatever it looks like. */
+  isHubKey(value: string): boolean;
 }
 
 /** The credential of one request: this computer's own, the Hub, or why there is none. */
@@ -139,14 +141,19 @@ export class LlmRouter {
     if (config.apiKeyEnvOrRef) {
       try {
         const apiKey = this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
-        return { apiKey: config.baseUrl ? apiKey : vendorKey(apiKey) };
+        return { apiKey: config.baseUrl ? apiKey : this.vendorKey(apiKey) };
       } catch (e) {
         return { missing: (e as Error).message };
       }
     }
     // A key found by the vendor's name only ever goes to that vendor, not to an address in the config.
     const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as keyof typeof CLOUD_CREDENTIAL_REFS] ?? []);
-    return { apiKey: refs.map((ref) => vendorKey(this.opts.secrets.resolveRef(ref))).find((key) => key) };
+    return { apiKey: refs.map((ref) => this.vendorKey(this.opts.secrets.resolveRef(ref))).find((key) => key) };
+  }
+
+  /** `helm hub setup` puts the person's Hub key in OPENAI_API_KEY and GEMINI_API_KEY. It opens their account, and is not for a vendor. */
+  private vendorKey(key: string | undefined): string | undefined {
+    return key && (this.opts.hub ? this.opts.hub.isHubKey(key) : isHubKey(key)) ? undefined : key;
   }
 
   private credential(config: LlmRequest["config"]): Credential {
@@ -156,9 +163,6 @@ export class LlmRouter {
     return route && !own.apiKey ? { missing: route.message } : own;
   }
 }
-
-/** `helm hub setup` puts the person's Hub key in OPENAI_API_KEY and GEMINI_API_KEY. It opens their account, and is not for a vendor. */
-const vendorKey = (key: string | undefined): string | undefined => (key && isHubKey(key) ? undefined : key);
 
 function envPricing(): Record<string, Price> {
   const raw = process.env.HELM_MODEL_PRICING;
