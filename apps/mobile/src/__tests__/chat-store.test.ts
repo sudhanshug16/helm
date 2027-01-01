@@ -72,9 +72,23 @@ test("the last run of a chat: a newer one wins, and an older one that ended neve
   const [first, second] = [runFixture({ threadId, status: "completed" }), runFixture({ threadId, status: "running" })];
   store.save({ runs: [second, first] });
   expect(store.run(threadId)).toEqual(second);
+  expect(store.runs()).toEqual([second]);
+  expect(store.threadRuns(threadId)).toEqual([second, first]);
   store.save({ runs: [{ ...second, status: "completed" }] });
   store.save({ runs: [first] });
   expect(store.run(threadId)).toMatchObject({ id: second.id, status: "completed" });
+  expect(store.threadRuns(threadId).map((run) => run.id)).toEqual([second.id, first.id]);
+});
+
+test("a database with the old single-run table is rebuilt without losing chats or unsent messages", () => {
+  const sql = openSql();
+  sql.exec("CREATE TABLE runs (thread_id TEXT PRIMARY KEY, json TEXT NOT NULL)");
+  const store = new ChatStore(sql, NOW);
+  const thread = threadFixture();
+  const [older, newer] = [runFixture({ threadId: thread.id, status: "cancelled" }), runFixture({ threadId: thread.id, status: "completed" })];
+  store.save({ threads: [thread], runs: [older, newer] });
+  expect(store.threadRuns(thread.id)).toEqual([newer, older]);
+  expect(store.run(thread.id)).toEqual(newer);
 });
 
 test("prefetch asks for unread chats first, then recent ones, until their messages are here", () => {

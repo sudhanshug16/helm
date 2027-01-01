@@ -2,7 +2,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { openScreen } from "./helpers/screen";
 import { createElement } from "react";
-import { newId, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { newId, RUN_INTERRUPTED_SUMMARY, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import type { HelmCore } from "../../../../packages/core/src/index";
 import { TOOL_BUDGET_CHARS } from "../lib/tool-preview";
 
@@ -312,4 +312,38 @@ test("a reply in two parts, with a question between them, says only under the la
   streamStore.handle({ type: "run.finished", run });
   await shows("Stopped before it was finished.");
   expect(screen.text().split("Stopped before it was finished.")).toHaveLength(2);
+});
+
+test("an older reply cut short by the owner's next message says so, even after later runs finished", async () => {
+  const { core } = daemon.daemon;
+  const agentId = core.getDefaultRoleId()!;
+  const threadId = core.createThread({ title: "Chat" }).id as ThreadId;
+  const command = (id: string, toolSummary: string, status: ToolCall["status"]): ToolCall => ({
+    id, tool: "acp.execute", status, input: { title: `/opt/bin/${id} --all`, input: { CommandLine: `/opt/bin/${id} --all`, toolSummary } },
+  });
+  core.replyToThread(threadId, { content: "set it up", authorType: "owner", authorId: "owner" });
+  await Bun.sleep(2);
+  const interrupted = core.startRun({ agentId, threadId, status: "running" });
+  core.replyToThread(threadId, {
+    content: "Downloading.", authorType: "agent", authorId: agentId, runId: interrupted.id,
+    toolCalls: [command("fetch", "Download model", "stopped")],
+  });
+  core.updateRunStatus(interrupted.id, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
+  await Bun.sleep(2);
+  core.replyToThread(threadId, { content: "how big is it?", authorType: "owner", authorId: "owner" });
+  await Bun.sleep(2);
+  const textOnly = core.startRun({ agentId, threadId, status: "running" });
+  core.replyToThread(threadId, { content: "Let me check.", authorType: "agent", authorId: agentId, runId: textOnly.id });
+  core.updateRunStatus(textOnly.id, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
+  await Bun.sleep(2);
+  core.replyToThread(threadId, { content: "just the size", authorType: "owner", authorId: "owner" });
+  await Bun.sleep(2);
+  const latest = core.startRun({ agentId, threadId, status: "running" });
+  core.replyToThread(threadId, { content: "It is 7 GB.", authorType: "agent", authorId: agentId, runId: latest.id });
+  core.updateRunStatus(latest.id, "completed");
+
+  screen = await openScreen(createElement(ThreadConversation, { threadId }));
+  await shows("Interrupted by your next message. Stopped with it: Download model.");
+  expect(screen.text()).toContain("Interrupted by your next message.");
+  expect(screen.text()).not.toContain("Stopped before it was finished.");
 });
