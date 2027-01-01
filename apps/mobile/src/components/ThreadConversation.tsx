@@ -22,9 +22,6 @@ function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
   return outbox.mayBeElsewhere(entry) ? "Send anyway" : "Send now";
 }
 
-/** Re-exported until `app/schedule/[id].tsx` (on xd/sched-look) imports `RunOnSheet` directly from `ComposerSheets`. */
-export { RunOnSheet as RunOnPickerSheet } from "./ComposerSheets";
-
 /**
  * Live conversation for one thread on the canonical agent runtime: history from the phone's disk, then from the pod
  * (`threads.messages`), streaming bubble + live tool calls, run status with Stop (`runs.cancel`), Retry (`run.dispatch`),

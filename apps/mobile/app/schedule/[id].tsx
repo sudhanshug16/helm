@@ -5,7 +5,7 @@ import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
   isTerminalRunStatus, NOBODY, type AgentRun, type RunOn, type TriggerId, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
-import { RunOnPickerSheet } from "../../src/components/ThreadConversation";
+import { RunOnSheet } from "../../src/components/ComposerSheets";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, Panel, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
@@ -502,7 +502,7 @@ export default function ScheduleScreen() {
         </ScrollView>
       </KeyboardAvoidingView>
 
-      <RunOnPickerSheet visible={runOnSheet} value={runOn} noun="schedule" onPick={(next) => setRunOn(next ?? undefined)} onClose={() => setRunOnSheet(false)} />
+      <RunOnSheet visible={runOnSheet} value={runOn} noun="schedule" onPick={(next) => setRunOn(next ?? undefined)} onClose={() => setRunOnSheet(false)} />
     </SafeAreaView>
   );
 }

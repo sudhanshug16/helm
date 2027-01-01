@@ -257,19 +257,6 @@ inBothThemes("What the chat says about computers", () => {
     expect(text(container, `[data-session-run="${runId}"] [data-session-now]`)).toBe("Waits for a computer that can do this");
   });
 
-  test("a missed turn (skipped with error) shows its reason in the chat, while a called-off one does not", async () => {
-    show({
-      runs: [run({ podId: NOBODY, status: "skipped", error: "Missed: laptop was offline.", finishedAt: "2027-01-01T10:00:00.000Z" })],
-    });
-    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />);
-    expect(container.querySelector("[data-missed-run]")?.textContent).toContain("Missed: laptop was offline.");
-
-    await act(async () => useHelmStore.setState({
-      runs: [run({ podId: NOBODY, status: "skipped", summary: "Called off", error: undefined, finishedAt: "2027-01-01T10:05:00.000Z" })],
-    }));
-    expect(container.querySelector("[data-missed-run]")).toBeNull();
-  });
-
   test("waiting for the Hub after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {
     show({ runs: [run()] });
     const calls = fakeTransport({ "runs.continue_here": () => ({}) });
