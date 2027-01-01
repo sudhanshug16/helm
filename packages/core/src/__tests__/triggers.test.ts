@@ -586,3 +586,25 @@ test("startOnce keeps messages written in the same millisecond in write order", 
   }
   expect(core.threads.transcript(thread.id).map((m) => m.content)).toEqual(labels);
 });
+
+test("stillWanted returns false for an older queued due run once a newer multi-miss line covers it", () => {
+  const { cores: [a, b], trigger, thread } = pods(2, FAILED) as { cores: [HelmCore, HelmCore] } & ReturnType<typeof pods>;
+  const t0 = new Date("2027-01-04T09:00:00.000Z");
+  const t9 = new Date("2027-01-04T09:45:00.000Z");
+  // Pod A writes 09:00 offline; Pod B misses 09:00..09:45 as one multi-miss line.
+  const oldRun = a.startOnce({
+    threadId: thread.id, key: dueKey(trigger.id, t0), triggerId: trigger.id, dueAt: t0.toISOString(), podId: NOBODY,
+    message: { content: trigger.say, authorType: "system", authorId: trigger.id, authorName: trigger.name },
+  })!;
+  expect(a.stillWanted(oldRun)).toBe(true);
+  b.missRun({ trigger, at: t9, error: "Missed 10 times since Mon 4 January, 9:00: no computer was there." });
+  b.pullFrom(a);
+  expect(b.stillWanted(b.runs.require(oldRun.id))).toBe(false);
+  // A single-miss line for an earlier due time does not cancel a later queued due run.
+  const tLater = new Date("2027-01-04T10:00:00.000Z");
+  const laterRun = b.startOnce({
+    threadId: thread.id, key: dueKey(trigger.id, tLater), triggerId: trigger.id, dueAt: tLater.toISOString(), podId: NOBODY,
+    message: { content: trigger.say, authorType: "system", authorId: trigger.id, authorName: trigger.name },
+  })!;
+  expect(b.stillWanted(laterRun)).toBe(true);
+});

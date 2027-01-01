@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { newId, SLACK_TRIGGER_ID, type AgentRun, type PodId, type TriggerView } from "@helm/protocol";
+import { dueKey } from "@helm/core";
+import { newId, NOBODY, SLACK_TRIGGER_ID, type AgentRun, type PodId, type TriggerView } from "@helm/protocol";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 afterAll(() => cleanupDirs());
@@ -127,6 +128,35 @@ test("a reminder that is over can still be renamed when its time is unchanged, b
     expect(() => triggers.save({ id: past.id, when: { kind: "once", at: "2020-01-02T09:00:00.000Z", timezone: "UTC" } })).toThrow(/over/);
     triggers.save({ id: past.id, enabled: false, when: past.when });
     expect(() => triggers.save({ id: past.id, enabled: true, when: past.when })).toThrow(/over/);
+  } finally {
+    await t.stop();
+  }
+});
+
+test("a claimed schedule turn keeps only its own waiting messages, not prior skipped turns or system notes", async () => {
+  const t = await startDaemon({ script: () => ({ text: "Done." }) });
+  try {
+    const { core, runtime } = t.daemon;
+    const made = await save(t, { name: "Check", when: { kind: "repeat", cron: "*/10 * * * *", timezone: "UTC" }, say: "Run check" });
+    const missed = core.startOnce({
+      threadId: made.threadId, key: dueKey(made.id, new Date("2027-01-04T09:00:00.000Z")), triggerId: made.id,
+      dueAt: "2027-01-04T09:00:00.000Z", podId: NOBODY,
+      message: { content: "Run check", authorType: "system", authorId: made.id, authorName: made.name },
+    })!;
+    core.skipRun(missed.id, { error: "Missed: no computer could do it in time." });
+    for (let i = 0; i < 60; i++) {
+      core.replyToThread(made.threadId, { authorType: "system", authorId: "pad", authorName: "System", content: `note ${i}` });
+    }
+    const nowDue = new Date(Date.parse(made.since) + 1_000);
+    const current = core.startOnce({
+      threadId: made.threadId, key: dueKey(made.id, nowDue), triggerId: made.id,
+      dueAt: nowDue.toISOString(), podId: NOBODY,
+      message: { content: "Run check", authorType: "system", authorId: made.id, authorName: made.name },
+    })!;
+    const ownWaiting = [...current.waiting!];
+    core.moveRun(current.id, { podId: core.podId, epoch: 3 });
+    const done = await runtime.waitForRun(current.id);
+    expect(done).toMatchObject({ status: "completed", waiting: ownWaiting });
   } finally {
     await t.stop();
   }
