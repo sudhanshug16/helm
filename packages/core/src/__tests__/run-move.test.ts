@@ -1,6 +1,11 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, MAX_RUN_EPOCH, newId, type HelmStreamEvent, type OpLogEntry, type PodId } from "@helm/protocol";
 import { HelmCore } from "../core";
+import { MIGRATIONS } from "../db/schema";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { replicatedSnapshot, syncPair, testClock } from "./helpers";
 
@@ -96,6 +101,29 @@ describe("merging a run that moved", () => {
     const rows = rowsInEveryOrder(reader, run.id, [laptop, server, phone].map((core) => core.exportOpsSince(known)));
     expect(rows).toEqual([expect.objectContaining({ pod_id: server.podId, epoch: 2, status: "cancelled", finished_at: cancelledAt })]);
   });
+});
+
+test("chats and turns from before runs could move are all there", () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-m020-"));
+  try {
+    const path = join(dir, "helm.db");
+    const raw = new Database(path);
+    for (const m of MIGRATIONS.filter((x) => x.version <= 19)) raw.exec(m.sql);
+    raw.exec("PRAGMA user_version = 19");
+    const at = "2026-12-30T10:00:00.000Z";
+    raw.run("INSERT INTO threads (id, role_id, title, kind, status, created_at, updated_at) VALUES ('thr_A', 'agt_x', 'Chat', 'side_chat', 'active', ?, ?)", [at, at]);
+    for (const [id, status] of [["run_1", "completed"], ["run_2", "running"]] as const) {
+      raw.run("INSERT INTO agent_runs (id, agent_id, thread_id, pod_id, status, model, summary, created_at) VALUES (?, 'agt_x', 'thr_A', 'pod_x', ?, 'm', 'what it did', ?)", [id, status, at]);
+    }
+    raw.close();
+    const core = new HelmCore({ path });
+    open.push(core);
+    expect(core.getThread("thr_A")).toMatchObject({ title: "Chat" });
+    expect(core.getThread("thr_A")?.pinnedPodId).toBeUndefined();
+    expect(["run_1", "run_2"].map((id) => core.runs.get(id))).toMatchObject([{ status: "completed", epoch: 1, summary: "what it did" }, { status: "running", epoch: 1, podId: "pod_x" }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe("moveRun", () => {

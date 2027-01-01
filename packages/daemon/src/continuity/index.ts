@@ -170,6 +170,8 @@ export class RunContinuity {
   private readonly waits = new Map<string, PodId>();
   /** Runs the owner let go on without an answer. */
   private readonly freed = new Set<string>();
+  /** Runs that were stopped here or while helmd was started again, until somebody has written down what they did. */
+  private readonly cancelled = new Map<string, { run: AgentRun; checkpoint: RunCheckpoint; at: number }>();
   /** When each run that was held went on. */
   private readonly wentOn = new Map<string, number>();
   private settling = false;
@@ -774,6 +776,9 @@ export class RunContinuity {
     if (now - this.lastHousekeeping > HOUSEKEEPING_MS) {
       this.lastHousekeeping = now;
       this.deps.store.sweep(new Set(this.own().map((run) => run.id)));
+      // Of a run that is over, or that never came here.
+      const going = new Set<string>(this.deps.core.listActiveRuns().map((run) => run.id));
+      for (const id of this.theirs.keys()) if (!going.has(id)) this.theirs.delete(id);
       this.deps.computers.publish();
     }
     if (now - this.lastBeat >= (this.busy(now) ? this.deps.timing.beatMs : this.deps.timing.idleBeatMs)) this.round();
@@ -806,7 +811,12 @@ export class RunContinuity {
 
   private busy(now: number): boolean {
     // An answer often brings the next message.
-    return now - this.lastNews < 30_000 || this.deps.core.listActiveRuns().some((run) => this.waitsOrWorks(run));
+    if (now - this.lastNews < 30_000) return true;
+    const { core } = this.deps;
+    const online = this.online();
+    // One that only waits for its own computer is no reason to hurry, however long that stays away.
+    const goesOn = (run: AgentRun) => online.includes(run.podId) || (core.getThread(run.threadId)?.pinnedPodId !== run.podId && this.waitsOrWorks(run));
+    return core.listActiveRuns().some(goesOn);
   }
 
   /** Beat soon, for news that should not wait. */
@@ -964,22 +974,34 @@ export class RunContinuity {
   }
 
   /**
-   * A turn was stopped, and whoever worked on it cannot write down what it had done: its computer is away, or its helmd
-   * was started again and only the file has it. Then this pod does, so that it does not vanish from the chat.
+   * A turn was stopped, and whoever worked on it may not be able to write down what it had done. Then this pod does, so
+   * that it does not vanish from the chat: for one of its own that only the file knows, for helmd was started again, and
+   * for one that was stopped here while its computer is away (`keepStopped`).
    */
   private keepWhatItDid(run: AgentRun, remote?: boolean): void {
-    const { core, store } = this.deps;
-    const checkpoint = run.podId === core.podId ? (this.records.has(run.id) ? undefined : store.load(run.id))
-      : remote || this.online().includes(run.podId) ? undefined : this.checkpointOf(run);
+    const { podId } = this.deps.core;
+    const checkpoint = run.podId === podId ? (this.records.has(run.id) ? undefined : this.deps.store.load(run.id)) : remote ? undefined : this.checkpointOf(run);
     if (!checkpoint || !sameHold(checkpoint, run)) return;
+    this.cancelled.set(run.id, { run, checkpoint, at: this.now });
     // Not while the one who stops it still writes.
-    queueMicrotask(() => {
+    queueMicrotask(() => this.keepStopped());
+  }
+
+  private keepStopped(): void {
+    const { core, logger } = this.deps;
+    for (const [id, { run, checkpoint, at }] of this.cancelled) {
+      const word = this.link.word(run.podId);
+      // That computer was heard since: it knows, and writes this itself.
+      const heard = !!word && !word.leaving && word.silentMs + this.deps.timing.beatMs < this.now - at;
+      const post = run.podId === core.podId || this.link.away(run.podId);
+      if (this.stopped || (!heard && !post)) continue;
+      this.cancelled.delete(id);
       try {
-        if (!this.stopped) postEarlierPart(core, run, checkpoint, finalizeCancelledToolCalls);
+        if (post) postEarlierPart(core, run, checkpoint, finalizeCancelledToolCalls);
       } catch (e) {
-        this.deps.logger.warn("could not keep what a stopped turn had done", { area: "continuity", runId: run.id, error: errorMessage(e) });
+        logger.warn("could not keep what a stopped turn had done", { area: "continuity", runId: id, error: errorMessage(e) });
       }
-    });
+    }
   }
 
   private onLiveEvent(e: Extract<HelmStreamEvent, { type: "message.delta" | "message.tool_call" }>): void {
@@ -1058,6 +1080,7 @@ export class RunContinuity {
     if (this.stopped || this.asleep || !this.timer) return;
     const { core } = this.deps;
     this.announceComputers();
+    this.keepStopped();
     for (const [runId, podId] of this.kept) if (!this.link.gone(podId)) this.kept.delete(runId);
     if (this.taking || !this.link.answers) return;
     this.taking = true;

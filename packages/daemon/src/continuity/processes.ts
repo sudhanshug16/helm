@@ -70,7 +70,6 @@ function freezeTrees(roots: readonly number[], known: readonly ProcessMark[] = [
     }
     return fresh.length;
   };
-  // At once, before the slow look at the process table: after a sleep everything wakes together.
   stop([...roots, ...known.map((mark) => mark.pid)]);
   let table: Proc[] = [];
   // Again until nothing new shows up: a process can start another one until it is stopped itself.
@@ -201,6 +200,8 @@ export class ProcessSignals implements Signals {
 
   freeze(roots: readonly number[]): void {
     if (process.platform === "win32") return;
+    // All of them at once, before the slow look at the process table: after a sleep everything wakes together.
+    for (const root of roots) for (const pid of [root, ...(this.known.get(root) ?? []).map((mark) => mark.pid)]) send(pid, "SIGSTOP");
     for (const root of roots) this.stopped.set(root, freezeTrees([root], this.known.get(root)));
     this.remember(this.known);
   }
