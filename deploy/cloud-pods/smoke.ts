@@ -197,6 +197,8 @@ async function main(): Promise<void> {
   await until("what was installed with apt is back", async () => !!(await inPod("redis-server --version")));
   console.log(`putting packages back:\n${await inPod("until [ -e /var/lib/helm-packages-restored ]; do sleep 1; done; tail -5 /data/apt/restore.log")}`);
   check("and it is known to be there by choice", (await inPod("cat /data/apt/packages")).split("\n").includes("redis-server"));
+  // The other pod is still made from the old image.
+  await api(adminKey, "DELETE", `/api/admin/cloud/pods/${colleague.userId}`);
   // The agent does this after it has looked at every pod: every five minutes, and when it starts.
   await $`sudo systemctl restart helm-cloud-agent`;
   await agentAnswers();
@@ -277,8 +279,8 @@ try {
   await main();
   console.log("Cloud Pod smoke test passed");
 } catch (error) {
-  console.error(`::error::${error instanceof Error ? error.message : error}`);
-  for (const name of (await $`sudo podman ps -a --format ${"{{.Names}}"}`.text()).trim().split("\n")) {
+  console.error(`::error::${error instanceof Error ? error.message : error}${error instanceof $.ShellError ? ` ${error.stderr}` : ""}`);
+  for (const name of (await $`sudo podman ps -a --format ${"{{.Names}}"}`.text()).trim().split("\n").filter(Boolean)) {
     console.log(`::group::${name}`);
     await $`sudo podman inspect -f ${"{{json .State}}"} ${name}`.nothrow();
     await $`sudo podman logs --tail 80 ${name}`.nothrow();

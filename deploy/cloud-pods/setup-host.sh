@@ -110,11 +110,10 @@ table inet helm_pods {
   # All that comes out of a container, before anything else looks at it. Containers are on bridges, whatever those are called.
   chain early {
     type filter hook prerouting priority raw - 5; policy accept;
-    meta iifkind != "bridge" accept
-    # The rules below are about IPv4. Pods have no use for more: what it reaches, IPv4 does too.
-    meta nfproto ipv6 drop
-    # With the address of somebody else.
-    fib saddr . iif oif missing drop
+    # IPv6: the rules below are about IPv4, and what pods need has that too.
+    meta iifkind "bridge" meta nfproto ipv6 drop
+    # The address of somebody else.
+    meta iifkind "bridge" fib saddr . iif oif missing drop
   }
   chain may {
     ct state established,related accept
@@ -214,7 +213,7 @@ save HELM_CLOUD_HUB "$HUB"
 save HELM_CLOUD_POD_DNS "$DNS"
 save HELM_CLOUD_WORKSPACES_ROOT "$WORKSPACES"
 # Anew each time, so with today's security updates, and no half-built images stay. Among the pods, so that it can't take the machine's memory.
-build() { podman build --pull=newer --layers=false --cgroup-parent "$SLICE:helm:build" --ignorefile "$1.dockerignore" -f "$1" "${@:2}" .; }
+build() { podman build --pull=newer --layers=false --cgroup-parent "$SLICE:helm:build$$" --ignorefile "$1.dockerignore" -f "$1" "${@:2}" .; }
 build deploy/cloud-pods/Dockerfile.pod -t helm-cloud-pod:latest --build-arg "HELM_BUILD_VERSION=$VERSION"
 BUILT=$(mktemp -d)
 build deploy/cloud-pods/Dockerfile.agent --output "type=local,dest=$BUILT"

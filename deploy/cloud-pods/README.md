@@ -1,53 +1,74 @@
 # Cloud Pods
 
-Always-on `helmd` for each person, in a container on a machine they share: any Ubuntu LTS machine, ARM or x86_64, rented or [in your office](#a-machine-in-your-office). On [AWS](#a-machine-on-aws) a script also rents the machine, with an elastic network disk for `/workspace`. Synced files are on the Hub, in S3 if you give it a bucket.
+Always-on `helmd` for each person, in a container on a machine they share, with root for the asking inside it: any Ubuntu LTS machine, ARM or x86_64, rented or [in your office](#a-machine-in-your-office). On [AWS](#a-machine-on-aws) a script also rents the machine, with an elastic network disk for `/workspace`. Synced files are on the Hub, in S3 if you give it a bucket.
 
-Nobody should run agents on the machine itself: one that becomes root there can read everybody's files, tokens and keys.
+The machine should be for this alone. Nobody should run agents on it directly: one that becomes root there can read everybody's files, tokens and keys.
 
 ## What runs
 
-The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for each person, on a network only those two share:
+The Cloud Pod Agent (`packages/hub/src/cloud-agent`) is a service of the machine, `helm-cloud-agent`. With Podman it makes two containers for each person, on a network only those two share:
 
 | Container | What it is | How it runs |
 | --- | --- | --- |
-| `helm-pod-<user>` | `Dockerfile.pod`: helmd, Claude Code, Codex and Chromium | As a user number of the person's own (70000 and up), without new privileges or swap, published on `127.0.0.1` only. `seccomp.json` is Docker's default profile plus the user namespaces Chromium's sandbox needs. Nothing gets in without a token, not even from inside. |
+| `helm-pod-<user>` | `Dockerfile.pod`: helmd, Claude Code, Codex and Chromium | As the user `helm`, who may use `sudo` without a password. Published on `127.0.0.1` only. `seccomp.json` is Docker's default profile plus the user namespaces Chromium's sandbox needs. Nothing gets in without a token, not even from inside. |
 | `helm-pod-<user>-browser` | [Blood Browser](https://github.com/context-dot-dev/blood-browser), pinned by digest in `server.ts`, for signed-out public pages | As nobody, read-only, no capabilities, folders, secrets or published port, 1 GB of memory and no swap. It wants a token and refuses private addresses. |
 
 - **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. When it no longer answers, helmd starts it again. Above 20 tabs in one browser the one that was not used for longest closes, but no pinned one. Only Chromium's own sandbox is between a hostile page in it and what is in `/data`, including the vault.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
-- **Limits.** A pod gets `HELM_CLOUD_POD_MEMORY` and `HELM_CLOUD_POD_CPUS`, 4 GB without swap and 2 by default, and 4096 processes. Linux counts threads there: helmd with Chromium and one page is about 170, each further tab about 14.
+- **Installing.** `sudo apt-get install` works as in any Debian, and agents are told so (`packages/daemon/src/agents/cloud-pod.ts`). `helm-packages` keeps the list of what was installed, and the downloads, in `/data/apt`, and puts it back into a new container in the background. Package sources under `/etc/apt` come back too. Nothing else outside `/data` and `/workspace` does: not `/etc`, `/var`, `sudo npm` or `sudo pip`.
+- **Limits.** See [Room](#room). A pod also has 4096 processes at most. Linux counts threads there: helmd with Chromium and one page is about 170, each further tab about 14.
 - **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation, and no upload or other request on its way. A request in which nothing moved for two minutes counts as hung and is cut off. Restart does it at once, also for a pod that hangs. So does a new Hub key, which the pod gets whenever its owner signs out a device: whoever had that device may have something running in it. The files stay. Once no container uses the old image, the agent removes that too. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
-- **Deleted accounts.** When the Hub deletes an account, the agent removes both containers, the old one and the person's folders.
+- **Deleted accounts.** When the Hub deletes an account, the agent removes both containers and the person's folders.
 - **Synced folder.** `/workspace` is the owner's Cloud folder. helmd keeps its mark (`.helm-cloud-folder`) in it and its record of the last sync in `/data`. When the network disk isn't mounted, the pod gets an empty folder without the mark: it stops syncing, and nothing is deleted anywhere. Mount the disk and restart the pod; don't set the folder up again in Helm's settings.
 
 ## What keeps people apart
 
-- **Network.** `setup-host.sh` gives the machine a firewall table of its own (`/etc/helm-pods.nft`), loaded before Docker starts; without it Docker doesn't start (`systemctl status helm-pods-firewall`). Pods reach the internet, and no private address: not the machine itself, the cloud's metadata address, the office network, Tailscale, or each other. The only exceptions are the DNS servers in `--dns` and the Hub in `--hub`. Without the table a pod could read and change everybody's `/workspace` on AWS: its traffic has the machine's address, and EFS trusts that. Pods have no IPv6. Computers with public addresses, also those of your own, are the internet to a pod.
-- **Users.** Each pod runs as a user number that no login of the machine has, and no other pod. Its folders belong to it. An existing pod gets its number, and its folders with it, with its next container; with many files on a network disk that one start takes longer.
-- **Memory.** A pod can use 4 GB and its public browser 1 GB, without swap. The machine takes as many pods as that fits its memory, less 1 GB for the system: 5 on 32 GB, 12 on 64 GB. It tells the Hub. Most pods use far less most of the time; to allow more of them, set `HELM_CLOUD_MAX_PODS` in `deploy/cloud-pods/.env` and run `setup-host.sh` again. `HELM_CLOUD_POD_MEMORY` changes the 4 GB.
-- **Disk.** There is **no limit per person**: one can still fill the disk for everybody on it. When less than a tenth of a disk (at most 50 GB) is free, the machine takes no new pods, and says so in its log and, at the next check, in the Hub under Cloud Pods. Existing pods go on. `sudo du -xhd1 /srv/helm-pods /srv/helm-workspaces` shows who uses it. The disk with Docker's own data is only watched if it is the same one.
-- **Not separated:** all pods share the machine's kernel. That is fine for colleagues who trust each other, and not for strangers.
+- **Users.** Each container has 65,536 user numbers on the machine that no login, no service and no other container has, and that are never given out again. Root in a pod is one of them: on the machine it is nobody. It has eight of the rights Linux divides root's power into, each because installing, a service or Chromium's sandbox failed without it (`ROOT_MAY` in `server.ts`), and only over what is the pod's own. It can't mount, load kernel modules, change kernel settings, or send packets with a made-up address.
+- **Network.** `setup-host.sh` gives the machine a firewall table of its own (`/etc/helm-pods.nft`); without it the agent, and so every pod, doesn't start (`systemctl status helm-pods-firewall`). Pods reach the internet, and no private address: not the machine itself, the cloud's metadata address, the office network, Tailscale, or each other. The only exceptions are the DNS servers in `--dns` and the Hub in `--hub`. Without the table a pod could read and change everybody's `/workspace` on AWS: its traffic has the machine's address, and EFS trusts that. The machine drops all IPv6 and all made-up addresses that come from containers, whatever their network is called. Computers with public addresses, also those of your own, are the internet to a pod.
+- **Memory and disk.** See [Room](#room).
+- **Not separated:** all pods share the machine's kernel, so a hole in it can lead out of a pod. That is fine for colleagues who trust each other, on a machine that gets its updates, and not for strangers.
+- **Not limited:** how much a pod reads and writes, on the network or the disk. One that copies all day can make the others slow.
+
+## Room
+
+| | By default | In `/etc/helm-cloud.env` |
+| --- | --- | --- |
+| Most memory one pod can use, without swap | 4 GB, its public browser 1 GB | `HELM_CLOUD_POD_MEMORY` |
+| What a pod counts as when new ones are placed, browser included | 2.5 GB | `HELM_CLOUD_POD_ROOM` (`2560m`) |
+| Pods on the machine | as many as that makes: 5 on 16 GB, 10 on 32 GB, 23 on 64 GB | `HELM_CLOUD_MAX_PODS` |
+| Processors one pod can use | 2 | `HELM_CLOUD_POD_CPUS` |
+| A person's files: `/data`, and `/workspace` where it is on the same disk | 50 GB together, 5 million files | `HELM_CLOUD_POD_DISK` |
+| What is installed or written elsewhere in the pod, until its next update | 20 GB | `HELM_CLOUD_POD_SYSTEM_DISK` |
+
+After a change run `sudo systemctl restart helm-cloud-agent`. Each pod gets it once nothing is at work in it.
+
+- **One pod is out of memory:** Linux kills the process that takes most, in that pod only. Everything else goes on.
+- **Many work at once:** an idle pod needs IDLE, so the limits together are more than the machine has. All pods together can use the machine's memory less an eighth (at least 1 GB, at most 4), which is for the machine itself, the agent and what you run there. When they reach that, Linux kills in the pods, and nowhere else: the public browsers first, whose pages then open in the pod's Chromium, and then the largest process of all, whoever's it is. The pods stay, and the work that was killed fails with exit code 137. If that happens, `journalctl -k | grep -i 'killed process'` shows it: take a larger machine or a smaller `HELM_CLOUD_POD_MEMORY`.
+- **Processors** are shared out evenly when there are too few.
+- **Disk.** The pods have a disk of their own, `/srv/helm`, with XFS, which counts what belongs to each person and refuses more, to root in a pod too. So nobody can fill it for the others or the machine's own disk, but all together can, if their limits add up to more than it has. When less than a tenth of it (at most 50 GB) is free, the machine takes no new pods and says so in its log and, at the next check, in the Hub under Cloud Pods. `sudo xfs_quota -xc 'report -ph' /srv/helm` shows who uses what: the small numbers are people, in the order they came, and the large ones containers.
+- **`/workspace` on EFS has no limit per person.** EFS grows with what is in it and has no such setting. Nobody can fill it for the others, but somebody can make it expensive: each GB costs money every month. `sudo du -shc /mnt/helm-efs/*` shows who uses it.
 
 ## Where files are
 
-- **`/data`, in `/srv/helm-pods/<userId>/data`, on a fast local disk:** SQLite WAL (`helm.db`), secrets, Chromium profile, and the home folder (`/data/home`) with the CLIs' logins and sessions.
-- **`/workspace`, in `/srv/helm-workspaces/<userId>/workspace`, or `/mnt/helm-efs/<userId>/workspace` on AWS:** where agents start when their chat has no other folder. EFS One Zone grows by itself, and files unused for 14 days go to its cheaper Infrequent Access.
+- **`/data`, in `/srv/helm/pods/<userId>/data`, on a fast local disk:** SQLite WAL (`helm.db`), secrets, Chromium profile, installed packages (`/data/apt`), and the home folder (`/data/home`) with the CLIs' logins and sessions.
+- **`/workspace`, in `/srv/helm/workspaces/<userId>/workspace`, or `/mnt/helm-efs/<userId>/workspace` on AWS:** where agents start when their chat has no other folder. EFS One Zone grows by itself, and files unused for 14 days go to its cheaper Infrequent Access. On EFS, `sudo` can't write here or read helm's private files: EFS sees root in a pod as the nobody it is.
+- **Images and containers, in `/srv/helm/containers`.**
 - **Synced files, on the Hub (S3 with `HELM_HUB_S3_BUCKET`):** Content-addressed blob store on Helm Hub (default **20 GB per user**, editable in Hub Dashboard) keeping laptops (`~/Helm/Cloud`), Cloud Pods (`/workspace`), and Mobile in sync with fleet-wide live transfer status.
 
 ## Setting a machine up
 
-`setup-host.sh` does it: Docker, the firewall, folders, security updates, and then it builds and starts Helm's images. The machine has no git, so the code and its version come from a checkout of Helm on your computer. It is for a login that may use `sudo` without a password; otherwise copy the files and run the script there:
+`setup-host.sh` does it: Podman, the pods' disk, the firewall, security updates, and then it builds and starts Helm's images. The machine has no git, so the code and its version come from a checkout of Helm on your computer. It is for a login that may use `sudo` without a password; otherwise copy the files and run the script there:
 
 ```bash
 git archive HEAD | ssh <user>@<machine> "sudo rm -rf /opt/helm/packages /opt/helm/apps; sudo mkdir -p /opt/helm && sudo tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version $(git describe --tags) --region office"
 ```
 
-`--help` lists the other options. Then register the machine in **Helm Hub → Cloud Pods** with the token it says where to find. The region can be any name. Auto places people on the nearest AWS region it knows, and elsewhere only when there is no room there, so choose `office` by name for the others.
+`--help` lists the other options. Most important is `--disk <device>`, an empty disk, partition or LVM volume for the pods. Without it they get a file on the system's disk, of four fifths of what is free. Then register the machine in **Helm Hub → Cloud Pods** with the token it says where to find. The region can be any name. Auto places people on the nearest AWS region it knows, and elsewhere only when there is no room there, so choose `office` by name for the others.
 
 ## A machine in your office
 
-1. **Install Ubuntu Server LTS**, 24.04 or 26.04. Turn on disk encryption in the installer if somebody could carry the machine away: it then asks for the password at each start. Give `/` the whole disk: everything is on it, and the installer's own layout leaves most of a large disk unused.
+1. **Install Ubuntu Server LTS**, 24.04 or 26.04. Turn on disk encryption in the installer if somebody could carry the machine away: it then asks for the password at each start. The installer's own layout leaves most of a large disk unused, and that is right for the pods: `sudo lvcreate -l 100%FREE -n helm ubuntu-vg` makes a volume of it, for `--disk /dev/ubuntu-vg/helm` below.
 2. **Have the Hub reach it.** The Hub calls the machine, never the other way round, and your router lets nobody in. With [Tailscale](https://tailscale.com/download/linux) on both it works without opening anything:
    ```bash
    sudo tailscale serve --bg --tcp 4444 tcp://127.0.0.1:4444   # on the office machine
@@ -61,15 +82,15 @@ git archive HEAD | ssh <user>@<machine> "sudo rm -rf /opt/helm/packages /opt/hel
 
 Keeping it up to date:
 
-- **Ubuntu, Docker and Caddy** get security updates by themselves, every day. Pods keep running through a small Docker update. A bigger one can restart them, and with them whatever agents were doing.
-- **The kernel** is what separates people, and a new one only counts after a restart. Nothing restarts the machine by itself, because that stops everybody's agents. Look once a week, and choose a quiet moment: `[ -e /run/reboot-required ] && sudo reboot`. Pods come back by themselves.
+- **Ubuntu and Caddy** get security updates by themselves, every day. Pods go on meanwhile. Podman gets them **only with [Ubuntu Pro](https://ubuntu.com/pro)**, because Ubuntu has it in its "universe": without Pro this way of separating people gets worse over time. Run `sudo pro attach <token>` once. `setup-host.sh` says so as long as it is missing.
+- **The kernel** is what separates people, and a new one only counts after a restart. Nothing restarts the machine by itself, because that stops everybody's agents. Look once a week, and choose a quiet moment: `[ -e /run/reboot-required ] && sudo reboot`. The pods that ran come back by themselves, and those that were stopped stay so.
 - **Helm**: see [Update](#update).
 
 **Not on t3os.** It is made for one person's agents on a whole computer: they can become root there, and its own security notes say to let only people you trust on it. Any of them could read every pod. It also lets pods reach the office network. It is a good system for one of your *own* computers, with helmd installed directly ([installation](../../docs/installation.md)). Call the service `helmd.service`, with t3os's tool folders (`~/.vite-plus/bin`) in its `PATH`, and in Tailscale's access rules keep that computer from opening connections to your others: paired with them, it holds a key that they accept as yours. If one PC has to do both, run two virtual machines on it. We have not tried Helm on t3os.
 
 ## A machine on AWS
 
-An EC2 machine (`m7g.2xlarge`, 8 vCPU, 32 GB) with EFS One Zone for `/workspace` and an S3 bucket for the Hub:
+An EC2 machine (`m7g.4xlarge`, 16 vCPU, 64 GB, for about 20 people) with a 500 GB disk for the pods, EFS One Zone for `/workspace` and an S3 bucket for the Hub:
 
 ```bash
 ./deploy/cloud-pods/provision-aws.sh \
@@ -78,7 +99,7 @@ An EC2 machine (`m7g.2xlarge`, 8 vCPU, 32 GB) with EFS One Zone for `/workspace`
   --hub-ip 34.232.38.131
 ```
 
-It prints the command that sets the machine up. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
+It prints the command that sets the machine up. Ubuntu Pro costs extra there, a few percent of the machine's price. When the disk gets full, enlarge the volume in AWS and run `sudo xfs_growfs /srv/helm`: pods go on meanwhile. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
 
 ## Update
 
@@ -88,42 +109,10 @@ On your computer, in a checkout of Helm:
 git fetch --tags && git checkout <tag of the release>
 ```
 
-Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo docker exec helm-pod-<user> helmd --version` on the machine says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
+Then run the command from [Setting a machine up](#setting-a-machine-up). It may leave out `--region` and the other options: the machine remembers them. The agent then moves each running pod as soon as nothing is at work in it, and a stopped one when its owner uses it. `sudo podman exec helm-pod-<user> helmd --version` on the machine says what a pod runs. Helm itself doesn't offer to update a Cloud Pod.
 
-Docker keeps parts of each build, several GB, to be faster the next time. `docker builder prune` on the host removes them.
-
-### A Cloud Pod of v0.2.18 or older
-
-These ran as root and kept some files inside the container. Update the Hub and the agent together, once:
-
-1. Let the agents in the pods finish. On the host, stop everything and copy what the pods have. There is no way back to the old release without this copy:
-
-   ```bash
-   docker stop $(docker ps -q --filter name=helm-cloud-host --filter name=helm-pod-)
-   sudo cp -a /srv/helm-pods /srv/helm-pods.before    # chats, tasks, notes, secrets
-   sudo cp -a /mnt/helm-efs /mnt/helm-efs.before      # the files in /workspace
-   ```
-
-2. Update the Hub: [deploy/hub/README.md](../hub/README.md), with a backup of its data first.
-3. Run the command from [Setting a machine up](#setting-a-machine-up), with `--region us-east-1 --workspaces /mnt/helm-efs`. This time the machine has nothing to remember yet.
-4. Open the Cloud Pod in Helm. Until its owner does, it stays stopped and none of its automations run. That first use makes the new container on the old files, and gives them to its new user. Look whether your chats, tasks and files are there.
-5. Get what was inside the old container. Files that agents made in chats without a folder are in `/app`, and the CLIs' logins and sessions in `/root`. The new pod doesn't have these, so the agent keeps the old container, stopped, as `helm-pod-<user>-old`. Don't start it: it would use the same `/data` as the new one. On the host, where `<user>` is in small letters in a container's name, and in a folder's as `<USER>`, as `sudo ls /srv/helm-pods` shows it:
-
-   ```bash
-   docker diff helm-pod-<user>-old | grep -E '^[AC] /(app|root)'   # what was added or changed in it
-   docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<USER>/workspace/
-   sudo chown -R --reference=/mnt/helm-efs/<USER>/workspace /mnt/helm-efs/<USER>/workspace/<folder>
-   ```
-
-6. When nothing in the old containers and the copies is needed any more, remove them. The images from before this have no label that the agent could know them by:
-
-   ```bash
-   docker rm helm-pod-<user>-old
-   sudo rm -r /srv/helm-pods.before /mnt/helm-efs.before
-   docker image ls --filter dangling=true                          # the old images, unless Docker removed them itself
-   docker image rm <id>
-   ```
+Everything is built anew each time, so that it has Debian's security updates of today. It takes some minutes, and the pods go on until it is done.
 
 ## Test
 
-`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it sets a machine up with `setup-host.sh`, starts a Hub, has them make pods, and checks that these reach only what they should, the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop and a new image, of which the old one is then removed.
+`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it sets a machine up with `setup-host.sh`, starts a Hub, and has them make pods for two people. `smoke-apart.ts` then tries in one pod, as Helm's user and again as root, what must not work: the other pod, the machine, private addresses, the kernel. It also checks the limits, installing packages, the CLIs, both browsers, many tabs, a Chromium that hangs, the synced folder, and that everything survives a restart, a stop, a start of the machine and a new image, of which the old one is then removed.

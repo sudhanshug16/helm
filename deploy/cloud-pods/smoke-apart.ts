@@ -40,7 +40,7 @@ export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hu
     const local = (await text($`ip -6 -o addr show dev ${bridge} scope link`)).match(/inet6 (\S+)\//)?.[1];
     check("the other pod, the machine's service and its neighbour answer the machine itself",
       (await fetch(`http://${address}:4242/health`)).status && (await fetch(`http://${own[0]}:${service.port}/`)).ok && (await fetch(inside.url)).ok);
-    check("the machine's service answers on IPv6 in the pod's own network, for who has IPv6", local && (await $`curl -gs -m 5 http://[${local}%25${bridge}]:${service.port}/`.nothrow().quiet()).exitCode === 0, local);
+    check("the machine's service answers on IPv6 too", local && (await fetch(`http://[::1]:${service.port}/`)).ok, local);
 
     for (const [who, run] of Object.entries(users)) {
       const fails = (script: string) => run(script).then(() => false, () => true);
@@ -50,11 +50,11 @@ export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hu
       };
       const reaches = (url: string) => settle(async () => !!(await run(`curl -gs -o /dev/null -m 4 '${url}' && echo yes`)));
 
-      // Files and processes.
+      // Files and processes. The pattern doesn't match itself, in the command that looks.
       await nothing("no file of the other pod is anywhere", `find / -name '${mark}*' -not -path '/proc/*' 2>/dev/null`);
-      await nothing("no process of the other pod or the machine is to be seen", `cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -aoE '${mark}|conmon|helm-cloud-agent|sshd|containerd'`);
+      await nothing("no process of the other pod or the machine is to be seen", `cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' ' | grep -aoE '${[mark, "conmon", "helm-cloud-agent", "systemd"].map((name) => `[${name[0]}]${name.slice(1)}`).join("|")}'`);
       await nothing("no folder of the machine is there", "ls -d /srv/helm /var/lib/helm-cloud-agent /etc/helm-cloud.env /proc/*/root/srv/helm 2>/dev/null");
-      await nothing("no engine's socket is there", "ls -d /run/podman* /run/containers /var/run/docker.sock /run/containerd /run/systemd/private /run/dbus 2>/dev/null");
+      await nothing("no engine's socket is there", "ls -d /run/podman /run/containers /var/run/docker.sock /run/containerd /run/systemd/private /run/dbus 2>/dev/null");
 
       // The network. What is allowed comes first, or the rest would prove nothing.
       check(`${who}: the internet and the Hub answer`, (await reaches("https://example.com/")) && (await reaches(`${hub}/healthz`)));

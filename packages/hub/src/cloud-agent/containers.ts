@@ -82,11 +82,12 @@ export class Containers {
   }
 
   /**
-   * Removes the images of pods whose name a newer build has taken: each is about 2 GB. Podman refuses it for one that a
-   * container still uses, also a stopped one, so that is for another time.
+   * Removes the images whose name a newer one has taken, of pods and of what they are built from: a pod's is about 2 GB. Podman's store on
+   * the pods' disk has no others (setup-host.sh). It refuses it for one that a container still uses, also a stopped one, so that is for
+   * another time.
    */
   async removeOldImages(): Promise<void> {
-    const old = await this.must(["image", "ls", "--quiet", "--no-trunc", "--filter", "dangling=true", "--filter", "label=helm.image"]);
+    const old = await this.must(["image", "ls", "--quiet", "--no-trunc", "--filter", "dangling=true"]);
     for (const id of new Set(old.split("\n").filter(Boolean))) {
       if ((await this.podman(["image", "rm", id])).ok) this.log(`removed the old image ${id}`);
     }

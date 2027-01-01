@@ -30,8 +30,6 @@ RUN test -n "$HELM_BUILD_VERSION" || { echo "Add --build-arg HELM_BUILD_VERSION=
   bun run --cwd packages/daemon build:binary
 
 FROM node:24-trixie-slim
-# The Cloud Pod Agent removes images with this label once a newer one has their name and no container uses them.
-LABEL helm.image=cloud-pod
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates chromium curl fonts-liberation git openssh-client sudo unzip \
   && rm -rf /var/lib/apt/lists/*

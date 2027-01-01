@@ -26,7 +26,7 @@ export class FakePodman {
     const container = this.containers.get(name);
     switch (args[0]) {
       case "image":
-        if (args[1] === "ls") return ok(args.includes("dangling=true") && args.includes("label=helm.image") ? Object.keys(this.oldImages).join("\n") : "every image");
+        if (args[1] === "ls") return ok(args.includes("dangling=true") ? Object.keys(this.oldImages).join("\n") : "every image");
         if (args[1] === "rm") {
           if (!this.oldImages[name] || this.oldImages[name].some((container) => this.containers.has(container))) return no("it is being used");
           delete this.oldImages[name];
