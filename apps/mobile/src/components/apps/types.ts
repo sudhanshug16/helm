@@ -1,0 +1,291 @@
+import type {
+  ActionId, AppAction, AppConnectionMatch, AppDoc, AppId, AppSourceState, AppsActionResult, AppsPageResult,
+  ComponentId, PageId, QueryId, StudioColumn, StudioFormat, StudioInputValue, StudioLink, StudioResolvedLink,
+  StudioRow, StudioScalar, StudioTableComponent, StudioTone,
+} from "@helm/protocol";
+import { readField } from "@helm/protocol";
+import type { ThemeColors } from "../../lib/theme";
+import type { Tone } from "../ui";
+import { parseDate } from "../../lib/dates";
+
+export type InputValues = Record<string, StudioInputValue>;
+export type RowId = string | number;
+
+export interface PageNavState {
+  inputs?: Record<ComponentId, InputValues>;
+  pages?: Record<QueryId, number>;
+  sorts?: Record<QueryId, { field: string; dir: "asc" | "desc" }>;
+}
+
+export interface NavEntry {
+  pageId: PageId;
+  params: Record<string, StudioScalar>;
+  state: PageNavState;
+  /** Non-null when viewing an automatically generated record page (`auto:`). */
+  auto?: {
+    connection: string;
+    resource: string;
+    kind: "list" | "detail" | "form";
+    recordId?: string;
+    doc: AppDoc;
+  };
+}
+
+export interface ActionTrigger {
+  actionKey: string;
+  label: string;
+  tone?: "neutral" | "accent" | "danger";
+  componentId?: ComponentId;
+  actionId?: ActionId;
+  args?: Record<string, unknown>;
+  rowIds?: string[];
+  row?: StudioRow;
+  /** Human-readable label of the target record(s), e.g. "ORD-1004 · Grace Okafor". */
+  targetLabel?: string;
+  /** Optional local confirm spec for fallback wording before server responds. */
+  confirm?: {
+    title: string;
+    message?: string;
+    confirmLabel?: string;
+  };
+  /** Optional callback to receive field errors (for forms). */
+  onFieldErrors?: (errors: Record<string, string>) => void;
+  /** Optional callback once action succeeds. */
+  onDone?: (result: AppsActionResult) => void;
+}
+
+/** Everything a mobile part renderer needs from the app screen. */
+export interface MobileAppHost {
+  appId: AppId;
+  doc: AppDoc;
+  isCompanyApp: boolean;
+  pageData?: AppsPageResult;
+  loading: boolean;
+  offline: boolean;
+  /** When the currently displayed snapshot was saved (ISO string). */
+  savedAt?: string;
+  entry: NavEntry;
+  params: Record<string, string | number>;
+  inputs: (cid: ComponentId) => InputValues | undefined;
+  setInputs: (cid: ComponentId, values: InputValues | undefined) => void;
+  setPage: (query: QueryId, page: number) => void;
+  setSort: (query: QueryId, field: string) => void;
+  resolve: (link: StudioLink, row?: StudioRow, value?: unknown) => StudioResolvedLink;
+  follow: (link: StudioLink, row?: StudioRow, value?: unknown) => void;
+  selected: (cid: ComponentId) => RowId[];
+  toggleSelected: (cid: ComponentId, id: RowId) => void;
+  clearSelected: (cid: ComponentId) => void;
+  runAction: (trigger: ActionTrigger) => void;
+  refresh: () => void;
+  reset: () => void;
+  retrySource: (queryId: QueryId) => void;
+  fixWithHelm: (context: { componentId?: ComponentId; queryId?: QueryId; label?: string; detail?: string }) => void;
+  tellOwner: (context: { componentId?: ComponentId; sourceId?: string; title: string; detail?: string }) => void;
+  bindSlot: (slot: string, connectionId: string) => Promise<void>;
+  loadRecordHistory: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[]>;
+  loadRecordComments: (input: { connection: string; resource: string; recordId: string; addText?: string }) => Promise<{ id: string; at: string; by: string; text: string }[]>;
+  /** Lookup records for a form's record picker field. */
+  lookupRecords: (input: { connection: string; resource: string; search?: string }) => Promise<StudioRow[]>;
+  /** Upload or read a photo/file for a form field. */
+  uploadFormFile?: (file: { uri: string; name: string; mimeType: string; sizeBytes?: number }) => Promise<{ id?: string; name: string; mimeType: string; url?: string; base64?: string }>;
+  /** Register actions that should pin to the bottom bar of the phone screen. */
+  registerFootActions?: (actions: FootActionItem[]) => void;
+  /** Open the Changing sheet pointing at a specific part. */
+  pointAtPart?: (cid: ComponentId, label: string) => void;
+}
+
+export interface FootActionItem {
+  key: string;
+  label: string;
+  tone?: "neutral" | "accent" | "danger";
+  disabled?: boolean;
+  onPress: () => void;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Plain-English formatting (never leaks raw enums, IDs, or jargon)          */
+/* ------------------------------------------------------------------------ */
+
+/** Turns raw snake_case, kebab-case, or SCREAMING_SNAKE values into clean sentence-case words. */
+export function humanizeValue(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  // Preserve human IDs like "ORD-1004" or "INV-2026-01".
+  if (/^[A-Z]{2,5}-\d[\w-]*$/.test(trimmed)) return trimmed;
+  const spaced = trimmed.replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  const isAllCaps = spaced === spaced.toUpperCase() && /[A-Z]/.test(spaced);
+  const base = isAllCaps ? spaced.toLowerCase() : spaced;
+  return base.charAt(0).toUpperCase() + base.slice(1);
+}
+
+export function toNumber(value: unknown): number | undefined {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
+  return Number.isFinite(n) ? n : undefined;
+}
+
+export function formatNumber(n: number): string {
+  return Math.abs(n) >= 1000 || Number.isInteger(n)
+    ? n.toLocaleString()
+    : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+export function displayValue(value: unknown, format?: StudioFormat): string {
+  if (value === undefined || value === null || value === "") return "—";
+  if (format === "date" || format === "datetime") {
+    const date = typeof value === "string" || typeof value === "number" ? parseDate(value) : undefined;
+    if (date && !Number.isNaN(date.getTime())) {
+      return format === "date"
+        ? date.toLocaleDateString()
+        : date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    }
+  }
+  if (format === "number") {
+    const n = toNumber(value);
+    if (n !== undefined) return formatNumber(n);
+  }
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "object") return JSON.stringify(value).slice(0, 300);
+  if (format === "badge") return humanizeValue(String(value));
+  const str = String(value);
+  // Humanize ALL_CAPS_ENUM strings even if not explicitly formatted as badge.
+  if (format !== "mono" && /^[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+$/.test(str)) {
+    return humanizeValue(str);
+  }
+  return str;
+}
+
+export function badgeToneFor(value: unknown): Tone {
+  const s = String(value ?? "").toLowerCase();
+  if (/(deliver|done|complete|paid|active|ready|approved|ok|pass|confirmed|attended)/.test(s)) return "green";
+  if (/(late|fail|cancel|overdue|urgent|error|reject|blocked|problem|missing|no_show|missed)/.test(s)) return "red";
+  if (/(pend|wait|hold|pickup|wash|fold|pack|transit|out_for|in_progress|scheduled|warning|high|rush)/.test(s)) return "gold";
+  return "accent";
+}
+
+export function toneOf(tone: StudioTone | undefined): Tone {
+  switch (tone) {
+    case "accent": return "accent";
+    case "success": return "green";
+    case "warning": return "gold";
+    case "danger": return "red";
+    default: return "neutral";
+  }
+}
+
+export function toneColor(c: ThemeColors, tone: StudioTone | undefined): string {
+  switch (tone) {
+    case "accent": return c.accent;
+    case "success": return c.green;
+    case "warning": return c.gold;
+    case "danger": return c.red;
+    default: return c.text;
+  }
+}
+
+export function timeAgo(iso?: string | null): string {
+  if (!iso) return "never";
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return iso;
+  if (ms < 60_000) return "just now";
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
+  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
+  return `${Math.floor(ms / 86_400_000)}d ago`;
+}
+
+export function shortClockTime(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+export function present(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== "";
+}
+
+/** Extract rows from an `AppSourceState` (whether live ok, cached, or error-with-cached-rows). */
+export function sourceRows(state: AppSourceState | undefined): StudioRow[] | undefined {
+  if (!state) return undefined;
+  if (Array.isArray(state.rows)) return state.rows;
+  if (Array.isArray(state.data)) return state.data as StudioRow[];
+  if (state.data && typeof state.data === "object") return [state.data as StudioRow];
+  return undefined;
+}
+
+/**
+ * Read a table cell value using either the row directly or a joined lookup/aggregate source.
+ */
+export function readTableCell(
+  doc: AppDoc,
+  column: StudioColumn,
+  row: StudioRow,
+  sources: Record<string, AppSourceState>,
+): unknown {
+  if (!column.from) return readField(row, column.field);
+  const joinQuery = doc.queries[column.from];
+  const joinRows = sourceRows(sources[column.from]);
+  if (!joinQuery || !joinRows || (joinQuery.kind !== "lookup" && joinQuery.kind !== "aggregate")) {
+    return undefined;
+  }
+  const key = readField(row, joinQuery.via.parentField);
+  if (key === undefined || key === null) return undefined;
+  const match = joinRows.find((candidate) => String(readField(candidate, joinQuery.via.field)) === String(key));
+  return match ? readField(match, column.field) : undefined;
+}
+
+/**
+ * Build a human-recognizable primary label for a table row (fixes UX fault #16:
+ * ALWAYS includes `mono` primary columns like `ORD-1004` + next plain-text column like `Grace Okafor`).
+ */
+export function primaryRowLabel(
+  doc: AppDoc,
+  table: StudioTableComponent,
+  row: StudioRow,
+  sources: Record<string, AppSourceState>,
+): string {
+  const parts: string[] = [];
+  for (const col of table.columns) {
+    if (col.format === "badge") continue;
+    const raw = readTableCell(doc, col, row, sources);
+    if (!present(raw)) continue;
+    const text = displayValue(raw, col.format);
+    if (text && text !== "—" && !parts.includes(text)) {
+      parts.push(text);
+      if (parts.length >= 2) break;
+    }
+  }
+  if (parts.length > 0) return parts.join(" · ");
+  const fallbackId = table.rowIdField ? readField(row, table.rowIdField) : readField(row, "id");
+  return present(fallbackId) ? String(fallbackId) : "this item";
+}
+
+/** Find a connection match for a given slot id. */
+export function connectionForSlot(
+  connections: readonly AppConnectionMatch[] | undefined,
+  slot: string | undefined,
+): AppConnectionMatch | undefined {
+  if (!connections || !slot) return undefined;
+  return connections.find((conn) => conn.slot === slot);
+}
+
+/** Generate a unique per-press requestId so an action is never silently sent twice. */
+export function newActionRequestId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `req_${Date.now().toString(36)}_${rand}`;
+}
+
+/** Build a stable actionKey for a component action. */
+export function actionKeyFor(componentId: ComponentId, kind: string, extra?: string): string {
+  return extra ? `${componentId}:${kind}:${extra}` : `${componentId}:${kind}`;
+}
+
+/** Summarize an AppAction into plain words for display. */
+export function describeAppAction(action: AppAction, doc: AppDoc): string {
+  const slot = doc.connections?.[action.connection];
+  const where = slot?.name ?? humanizeValue(action.connection);
+  return `${action.label} (${where})`;
+}

@@ -1,0 +1,206 @@
+import { useEffect, useMemo, useState } from "react";
+import { Pressable, Text, TextInput, View } from "react-native";
+import type { ComponentId, StudioFiltersComponent } from "@helm/protocol";
+import { useThemeColors } from "../../lib/theme";
+import { Button, Chip, ModalSheet, useUi } from "../ui";
+import type { InputValues, MobileAppHost } from "./types";
+
+/**
+ * Phone-native search & filters bar:
+ * - If the filter group has a text field, puts a thumb-friendly search box right on the page.
+ * - All filters open in a clean bottom sheet ("Filters") with an active-count pill and 1-tap removable chips.
+ */
+export function FiltersPart({
+  host,
+  cid,
+  component,
+}: {
+  host: MobileAppHost;
+  cid: ComponentId;
+  component: StudioFiltersComponent;
+}) {
+  const s = useUi();
+  const c = useThemeColors();
+  const current = host.inputs(cid);
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+
+  // Pick the first text field for inline quick search so the person can search without opening a sheet.
+  const searchField = useMemo(
+    () => component.fields.find((f) => f.input === "text"),
+    [component.fields],
+  );
+  const sheetFields = component.fields;
+
+  useEffect(() => {
+    setDraft(
+      Object.fromEntries(
+        Object.entries(current ?? {}).map(([k, v]) => [k, v === null || v === undefined ? "" : String(v)]),
+      ),
+    );
+  }, [current]);
+
+  if (component.fields.length === 0) return null;
+
+  const activeEntries = component.fields
+    .map((field) => {
+      const val = current?.[field.key];
+      if (val === undefined || val === null || val === "") return undefined;
+      const optionLabel = field.options?.find((o) => String(o.value) === String(val))?.label;
+      return { field, display: optionLabel ?? String(val) };
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
+
+  const nonSearchActiveCount = activeEntries.filter((e) => e.field.key !== searchField?.key).length;
+
+  function commitValues(source: Record<string, string>) {
+    const values: InputValues = {};
+    for (const field of component.fields) {
+      const raw = source[field.key]?.trim();
+      if (!raw) continue;
+      if (field.input === "number") {
+        const n = Number(raw);
+        if (Number.isFinite(n)) values[field.key] = n;
+      } else if (field.input === "select") {
+        const option = field.options?.find((entry) => String(entry.value) === raw);
+        values[field.key] = option ? option.value : raw;
+      } else {
+        values[field.key] = raw;
+      }
+    }
+    host.setInputs(cid, Object.keys(values).length ? values : undefined);
+  }
+
+  function applySheet() {
+    commitValues(draft);
+    setOpen(false);
+  }
+
+  function clearAll() {
+    setDraft({});
+    host.setInputs(cid, undefined);
+    setOpen(false);
+  }
+
+  function removeOne(key: string) {
+    const next = { ...draft };
+    delete next[key];
+    setDraft(next);
+    commitValues(next);
+  }
+
+  const filterButtonLabel = nonSearchActiveCount > 0
+    ? `Filters (${nonSearchActiveCount})`
+    : activeEntries.length > 0 && !searchField
+      ? `Filters (${activeEntries.length})`
+      : "Filters";
+
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        {searchField ? (
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 12, minHeight: 44 }}>
+            <Text style={{ color: c.muted, fontSize: 15, marginRight: 6 }}>⌕</Text>
+            <TextInput
+              value={draft[searchField.key] ?? ""}
+              onChangeText={(text) => setDraft((prev) => ({ ...prev, [searchField.key]: text }))}
+              placeholder={`Search ${searchField.label.toLowerCase()}…`}
+              placeholderTextColor={c.muted}
+              returnKeyType="search"
+              autoCapitalize="none"
+              autoCorrect={false}
+              onSubmitEditing={() => commitValues(draft)}
+              onBlur={() => commitValues(draft)}
+              accessibilityLabel={`Search ${searchField.label}`}
+              style={{ flex: 1, color: c.text, fontSize: 15, paddingVertical: 8 }}
+            />
+            {draft[searchField.key] ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Clear ${searchField.label}`}
+                hitSlop={8}
+                onPress={() => removeOne(searchField.key)}
+              >
+                <Text style={{ color: c.muted, fontSize: 15, fontWeight: "700", paddingHorizontal: 4 }}>✕</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {sheetFields.length > (searchField ? 1 : 0) ? (
+          <Button
+            label={filterButtonLabel}
+            tone={nonSearchActiveCount > 0 || (!searchField && activeEntries.length > 0) ? "accent" : "normal"}
+            onPress={() => setOpen(true)}
+            accessibilityLabel="Open filters"
+          />
+        ) : null}
+      </View>
+
+      {activeEntries.length > 0 ? (
+        <View style={s.actions}>
+          {activeEntries.map(({ field, display }) => (
+            <Chip
+              key={field.key}
+              label={`${field.label}: ${display} ✕`}
+              tone="accent"
+              selected
+              onPress={() => removeOne(field.key)}
+            />
+          ))}
+          {activeEntries.length > 1 ? (
+            <Chip label="Clear all" onPress={clearAll} />
+          ) : null}
+        </View>
+      ) : null}
+
+      <ModalSheet
+        visible={open}
+        onClose={() => setOpen(false)}
+        title="Filters"
+        footer={
+          <View style={[s.actions, { justifyContent: "space-between" }]}>
+            <Button label="Clear all" disabled={Object.values(draft).every((v) => !v)} onPress={clearAll} />
+            <Button tone="primary" label="Show results" onPress={applySheet} />
+          </View>
+        }
+      >
+        {sheetFields.map((field) => (
+          <View key={field.key} style={{ gap: 6 }}>
+            <Text style={s.label}>{field.label}</Text>
+            {field.input === "select" ? (
+              <View style={s.actions}>
+                {(field.options ?? []).map((option) => {
+                  const selected = draft[field.key] === String(option.value);
+                  return (
+                    <Chip
+                      key={String(option.value)}
+                      label={option.label}
+                      selected={selected}
+                      onPress={() =>
+                        setDraft((prev) => ({ ...prev, [field.key]: selected ? "" : String(option.value) }))
+                      }
+                    />
+                  );
+                })}
+              </View>
+            ) : (
+              <TextInput
+                value={draft[field.key] ?? ""}
+                onChangeText={(text) => setDraft((prev) => ({ ...prev, [field.key]: text }))}
+                placeholder={field.input === "date" ? "YYYY-MM-DD" : field.label}
+                placeholderTextColor={c.muted}
+                keyboardType={field.input === "number" ? "decimal-pad" : "default"}
+                autoCapitalize="none"
+                autoCorrect={false}
+                returnKeyType="done"
+                style={s.input}
+                accessibilityLabel={field.label}
+              />
+            )}
+          </View>
+        ))}
+      </ModalSheet>
+    </View>
+  );
+}

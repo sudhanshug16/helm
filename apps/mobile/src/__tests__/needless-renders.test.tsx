@@ -36,10 +36,12 @@ beforeEach(async () => {
     "tasks.list": () => ({ items: [], counts: {} }),
     "threads.changes": () => ({ full: true, threads: [trip], messages: [], runs: [], cursor: { pod_a: 1 }, more: false, behind: {} }),
     "threads.messages": () => ({ items: [] }),
-    "studio.list": () => ({ items: [{
-      id: "app_12345678", slug: "notes", name: "Notes", description: "", icon: "N", updatedAt: at, createdAt: at,
-      draftRevision: 1, publishedRevision: 1, publishedAt: at, hasUnpublishedChanges: false,
+    "apps.list": () => ({ items: [{
+      id: "app_12345678", name: "Notes", icon: "N", about: "", headVersionId: null, origin: null,
+      conflicts: [], slotBindings: {}, news: null, createdAt: at, updatedAt: at,
+      hasNews: false, conflictCount: 0, pageCount: 1,
     }] }),
+    "apps.catalogue": () => ({ items: [], role: null }),
   });
   streamStore.start();
   await pod.addPod("https://spare.example", "token", "Spare", false);
