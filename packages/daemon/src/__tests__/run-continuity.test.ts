@@ -311,7 +311,13 @@ describe("a turn goes on on another computer", () => {
 
   test("an agent that cannot know whether a step happened waits for the first computer, and ends the turn there", async () => {
     const letters: string[] = [];
-    const script: MockScript = (req) => (JSON.stringify(req.messages).includes("You are back on") ? { text: "Ada has it: I looked." } : (toolThenText as Extract<MockScript, Function>)(req, 0));
+    const wait = { text: "", toolCalls: [{ id: "wait-2", name: "helm_wait_for_computer", input: {} }] };
+    const script: MockScript = (req, i) => {
+      const asked = JSON.stringify(req.messages);
+      if (!asked.includes("You are back on")) return (toolThenText as Extract<MockScript, Function>)(req, i);
+      // It waits for nobody any more.
+      return asked.includes("no other computer to wait for") ? { text: "Ada has it: I looked." } : wait;
+    };
     const [laptop, cloud] = await pair({ script }, { script: [
       { text: "The letter may be out already.", toolCalls: [{ id: "wait-1", name: "helm_wait_for_computer", input: {} }] },
       { text: "We can go on when laptop is online again." },
@@ -349,7 +355,7 @@ describe("a turn goes on on another computer", () => {
     expect(plain(laptop, threadId).filter((m) => m.by === "agent").map((m) => m.text).filter(Boolean))
       .toEqual(["Writing to Ada.", "The letter may be out already.", "We can go on when laptop is online again.", "It is sunny.", "Ada has it: I looked."]);
     expect(letters).toEqual(["Ada"]);
-    const back = JSON.stringify(laptop.llm.requests.at(-1)!.messages);
+    const back = JSON.stringify(laptop.llm.requests.at(-2)!.messages);
     expect(back).toContain("until it had to wait for what is only here");
     expect(back).not.toContain("helm_wait_for_computer");
   }, 30_000);
@@ -358,7 +364,7 @@ describe("a turn goes on on another computer", () => {
     const t = await pod("laptop", { script: [{ text: "", toolCalls: [{ id: "wait-1", name: "helm_wait_for_computer", input: {} }] }, { text: "done" }] });
     const { threadId, runId } = await say(t, "Hi");
     await until(() => runOn(t, runId)?.status === "completed");
-    expect(transcript(t, threadId).flatMap((m) => m.toolCalls)).toMatchObject([{ status: "failed", error: expect.stringContaining("none to wait for") }]);
+    expect(transcript(t, threadId).flatMap((m) => m.toolCalls)).toMatchObject([{ status: "failed", error: expect.stringContaining("no other computer to wait for") }]);
   });
 
   test("a computer that runs no agents takes no turn: not a new one, not a moved one, and not one kept on it", async () => {

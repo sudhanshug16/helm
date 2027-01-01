@@ -11,7 +11,7 @@ export function registerWaitTool(tools: ToolRegistry, continuity: () => RunConti
     name: WAIT_TOOL, title: "Wait for a computer", description, input: z.object({}), readOnly: true,
     run: async (_input, { runId }) => {
       const name = runId && continuity().waitForBefore(runId);
-      if (!name) throw new Error("This turn did not come from another computer, so there is none to wait for.");
+      if (!name) throw new Error("There is no other computer to wait for: finish the turn here.");
       return {
         waitingFor: name,
         next: `Do nothing more here. End your turn now with one or two sentences to the owner: what has to wait, and that "We can go on when ${name} is online again." Helm goes on with this turn there by itself.`,

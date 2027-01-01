@@ -414,11 +414,11 @@ export class RunContinuity {
 
   /* -------------------------- waiting for a computer -------------------------- */
 
-  /** The agent needs the computer that had this run before. Its name, or undefined when there was none. */
+  /** The agent needs the computer that had this run before. Its name, or undefined when there was none, or the run came back to it already. */
   waitForBefore(runId: string): string | undefined {
     const { core } = this.deps;
     const run = core.runs.get(runId);
-    const before = run && run.podId === core.podId && podBefore(core, run);
+    const before = run && run.podId === core.podId && !run.stays && podBefore(core, run);
     if (!before) return undefined;
     this.waits.set(run.id, before);
     return core.podName(before) ?? "the other computer";
