@@ -7,7 +7,15 @@ export { AppStoreService, toAppSummary, toVersionSummary } from "./store-service
 export { AppRuntimeService } from "./runtime-service";
 export { AppSyncService, hubLocalAppId, type AppSyncDeps } from "./sync-service";
 export { CompanySetupEngine, COMPANY_SETUP_AUTHOR, type CompanySetupDeps } from "./company-setup";
-export { HubAppsClient, normalizeHubRole } from "./hub-apps-client";
+export {
+  HubAppsClient,
+  normalizeHubRole,
+  type HubAppRecallSpec,
+  type HubAppReleasePayload,
+  type HubSetupItemSpec,
+  type HubSetupRecallSpec,
+  type HubSetupReleasePayload,
+} from "./hub-apps-client";
 export { narrateUpdate, scrubPlainWords, deterministicConflictCopy, deterministicUpdateSummary } from "./update-words";
 
 /**

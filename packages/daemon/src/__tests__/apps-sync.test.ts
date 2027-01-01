@@ -10,7 +10,6 @@ import {
   type AppDoc,
   type AppId,
   type AppSummary,
-  type AppVersionId,
   type AppVersionSummaryDto,
   type CompanySetupStatus,
   type ComponentId,
@@ -852,7 +851,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
     await pushCompanyRelease({
       words: "Updated the Drivers page title.",
       mutateDoc: (d) => {
-        if (d.components.cmp_driversHead?.type === "widget") d.components.cmp_driversHead.text = "Drivers on Duty";
+        if (d.components.cmp_driversHead?.type === "widget" && d.components.cmp_driversHead.kind === "heading") d.components.cmp_driversHead.text = "Drivers on Duty";
       },
     });
     const afterR7 = await rpc<{ summary: AppSummary }>(desktop, "apps.get", { appId });
@@ -978,7 +977,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
       words: "Updated Orders title to Live Laundry Orders.",
       locks: ["components.cmp_heading.text"],
       mutateDoc: (d) => {
-        if (d.components.cmp_heading?.type === "widget") d.components.cmp_heading.text = "Live Laundry Orders";
+        if (d.components.cmp_heading?.type === "widget" && d.components.cmp_heading.kind === "heading") d.components.cmp_heading.text = "Live Laundry Orders";
       },
     });
 
@@ -1028,7 +1027,7 @@ describe("AppSyncService — Heart of the Owner's Wish (Ada, 2 computers, 20 rel
       words: "Updated the Orientations header.",
       mutateDoc: (d) => {
         const h = d.components["cmp_orientHead" as ComponentId];
-        if (h?.type === "widget") h.text = "Weekly Driver Orientations";
+        if (h?.type === "widget" && h.kind === "heading") h.text = "Weekly Driver Orientations";
       },
     });
 

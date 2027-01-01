@@ -281,7 +281,7 @@ export class AppSyncService {
   }
 
   /** Enforce active recalls on a local app (e.g. if an offline device merge resurrected a recalled part). */
-  private enforceActiveRecallsOnApp(app: AppRecord, hubAppId: HubAppId, recalls: readonly HubAppRecallSpec[], releaseNum: number): boolean {
+  private enforceActiveRecallsOnApp(app: AppRecord, _hubAppId: HubAppId, recalls: readonly HubAppRecallSpec[], releaseNum: number): boolean {
     if (recalls.length === 0) return false;
     const { deps, setup } = this.requireAttached();
     const curDoc = deps.core.apps.getDoc(app.id);

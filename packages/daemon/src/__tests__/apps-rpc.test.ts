@@ -112,14 +112,14 @@ describe("Unified apps.* and company.* RPCs", () => {
     if (del.ok) expect((del.result as { deleted: boolean }).deleted).toBe(true);
   });
 
-  test("unimplemented A3/A4 RPCs validate input and answer with plain unavailable errors", async () => {
+  test("unimplemented A4 RPCs validate input and answer with plain unavailable errors, while A3 RPCs handle offline/unconnected cleanly", async () => {
     const d = makeDaemon();
     const created = await rpc(d, "apps.create", { name: "Stub Check" });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
     const { doc } = created.result as { doc: { id: AppId; homePageId: PageId } };
 
-    const stubCalls: [string, unknown][] = [
+    const a4StubCalls: [string, unknown][] = [
       ["apps.page", { appId: doc.id, pageId: doc.homePageId }],
       ["apps.action", { appId: doc.id, actionKey: "run", requestId: "req_once_1" }],
       ["apps.autoPage", { connection: "erp", resource: "order", kind: "list" }],
@@ -129,27 +129,41 @@ describe("Unified apps.* and company.* RPCs", () => {
       ["apps.recordHistory", { connection: "erp", resource: "order", recordId: "42" }],
       ["apps.recordComments", { connection: "erp", resource: "order", recordId: "42" }],
       ["apps.flagIssue", { appId: doc.id, title: "Slow table" }],
-      ["apps.catalogue", {}],
-      ["apps.install", { hubAppId: "hub_orders1" as HubAppId }],
-      ["apps.share", { appId: doc.id, audience: "everybody" }],
-      ["apps.updateCheck", {}],
-      ["apps.resolveConflict", { appId: doc.id, answers: [{ conflictId: "c1", choice: "mine" }] }],
-      ["company.setup.status", {}],
-      ["company.setup.sync", {}],
-      ["company.setup.goBack", { kind: "skill", itemId: "skl_1" }],
-      ["company.setup.resolveConflict", { kind: "skill", itemId: "skl_1", answers: [{ conflictId: "c1", choice: "mine" }] }],
-      ["company.setup.give", { kind: "skill", itemId: "skl_1" }],
-      ["company.setup.releases", {}],
-      ["company.approvals.list", {}],
-      ["company.approvals.decide", { id: "apr_1", approve: true }],
     ];
 
-    for (const [method, params] of stubCalls) {
+    for (const [method, params] of a4StubCalls) {
       const res = await rpc(d, method, params);
       expect(res.ok).toBe(false);
       if (!res.ok) {
         expect(res.error.code).toBe("unavailable");
         expect(res.error.message).toContain("not available yet");
+      }
+    }
+
+    // A3 RPCs: offline/unconnected works cleanly for status & updateCheck, and gives plain Hub messages for Hub actions
+    const status = await rpc(d, "company.setup.status", {});
+    expect(status.ok).toBe(true);
+    if (status.ok) expect((status.result as { connected: boolean }).connected).toBe(false);
+
+    const check = await rpc(d, "apps.updateCheck", {});
+    expect(check.ok).toBe(true);
+    if (check.ok) expect(check.result).toEqual({ checked: 0, updated: [], conflicts: [] });
+
+    const hubRequired: [string, unknown][] = [
+      ["apps.catalogue", {}],
+      ["apps.install", { hubAppId: "hub_orders1" as HubAppId }],
+      ["apps.share", { appId: doc.id, audience: "everybody" }],
+      ["company.setup.sync", {}],
+      ["company.setup.releases", {}],
+      ["company.approvals.list", {}],
+      ["company.approvals.decide", { id: "apr_1", approve: true }],
+    ];
+    for (const [method, params] of hubRequired) {
+      const res = await rpc(d, method, params);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe("unavailable");
+        expect(res.error.message).toContain("company Hub");
       }
     }
   });
