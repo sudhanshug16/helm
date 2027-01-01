@@ -46,7 +46,7 @@ export const HubConfigSchema = z.object({
   cloudFolderEnabled: z.boolean().optional(),
   /** Optional override for the local synced Cloud folder path (defaults to `~/Helm/Cloud`). */
   cloudFolderPath: z.string().trim().optional(),
-  /** Preferred AWS region for this user's Cloud Pod (blank = auto-pick nearest). */
+  /** Preferred region for this user's Cloud Pod (blank = auto-pick nearest). */
   preferredRegion: z.string().trim().optional(),
 });
 export type HubConfig = z.infer<typeof HubConfigSchema>;
@@ -1227,7 +1227,7 @@ export const HubCloudFolderStatusSchema = z.object({
 export type HubCloudFolderStatus = z.infer<typeof HubCloudFolderStatusSchema>;
 
 /* -------------------------------------------------------------------------- */
-/* Multi-Region AWS Cloud Pods & Hosts                                        */
+/* Multi-Region Cloud Pods & Hosts                                            */
 /* -------------------------------------------------------------------------- */
 
 export const HubCloudPodStatusSchema = z.enum(["provisioning", "running", "stopped", "error"]);
@@ -1238,7 +1238,8 @@ export const HubCloudHostSchema = z.object({
   region: z.string().min(1).max(64),
   label: z.string().min(1).max(120),
   endpointUrl: z.string().url(),
-  maxPods: z.number().int().positive(),
+  /** As many as the host itself says it has room for; 0 until it was reached once. */
+  maxPods: z.number().int().nonnegative(),
   activePods: z.number().int().nonnegative().default(0),
   enabled: z.boolean(),
   lastHealthAt: z.string().nullable().optional(),

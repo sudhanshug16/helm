@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { SecretStore } from "../secrets";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
+import { untilStored } from "../util/until-stored";
 import { AnswerKeys, sealAnswer } from "./seal";
 
 const TTL = 30 * 60_000;
@@ -114,9 +115,12 @@ export class SecretRequestManager {
         finish: (result) => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", abort);
-          if (run && this.holds(run) && this.core.runs.get(run.id)?.status === "waiting_input") {
-            this.core.updateRunStatus(run.id, "running", { epoch: run.epoch, summary: run.summary ?? "" });
-          }
+          // What waits gets its answer also when this can't be stored.
+          if (run) void untilStored(() => {
+            if (this.holds(run) && this.core.runs.get(run.id)?.status === "waiting_input") {
+              this.core.updateRunStatus(run.id, "running", { epoch: run.epoch, summary: run.summary ?? "" });
+            }
+          }, () => !this.stopped);
           resolve(result);
         },
       });

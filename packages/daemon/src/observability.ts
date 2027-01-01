@@ -13,6 +13,7 @@
  */
 import { createSentryReporter, installProcessErrorHandlers, resolveSentryDsn, type SentryFetch, type SentryReporter } from "@helm/protocol";
 import { HELMD_RELEASE_BUILD, HELMD_VERSION } from "./config";
+import { errorMessage } from "./util/log";
 
 export interface DaemonReporterOptions {
   env?: Record<string, string | undefined>;
@@ -31,9 +32,25 @@ export function createDaemonReporter(opts: DaemonReporterOptions = {}): SentryRe
   });
 }
 
-/** Create the reporter and, when active, hook uncaught exceptions / unhandled rejections. */
+/** What a write says when the disk is full, or what one person may take of it. */
+const NO_ROOM = new Set<unknown>(["SQLITE_FULL", "SQLITE_IOERR_SHMSIZE", "ENOSPC", "EDQUOT"]);
+const SAY_AGAIN_MS = 10 * 60_000;
+
+/**
+ * Create the reporter, and hook uncaught exceptions / unhandled rejections. They end helmd, but not for a full disk: then every write in
+ * the background fails, nothing is half written, and the agents that run have to go on until somebody has made room.
+ */
 export function installDaemonErrorReporting(opts: DaemonReporterOptions = {}): SentryReporter {
   const reporter = createDaemonReporter(opts);
-  installProcessErrorHandlers(reporter, process, { log: (message) => console.error(`helmd: ${message}`) });
+  let saidAt = -Infinity;
+  const survives = (error: unknown) => {
+    if (!NO_ROOM.has((error as { code?: unknown } | undefined)?.code)) return false;
+    if (performance.now() - saidAt > SAY_AGAIN_MS) {
+      saidAt = performance.now();
+      console.error(`helmd: the disk is full, and nothing can be stored until there is room: ${errorMessage(error)}`);
+    }
+    return true;
+  };
+  installProcessErrorHandlers(reporter, process, { log: (message) => console.error(`helmd: ${message}`), survives });
   return reporter;
 }

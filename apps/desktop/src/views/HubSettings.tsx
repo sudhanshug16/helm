@@ -773,15 +773,15 @@ export function HubSettings({ initial, api: apiOverride }: {
       : <Pill tone="quiet">Not provisioned</Pill>}>
       <div className="flex flex-col gap-4 p-4">
         <p className="text-sm text-fg-2">
-          Your always-on AWS Cloud Pod keeps chats, tasks, encrypted secrets, attachments, and your local <span className="font-mono text-fg">~/Helm/Cloud</span> folder in sync through Helm Hub — so Helm works from your phone even when your laptop is closed.
+          Your always-on Cloud Pod keeps chats, tasks, encrypted secrets, attachments, and your local <span className="font-mono text-fg">~/Helm/Cloud</span> folder in sync through Helm Hub — so Helm works from your phone even when your laptop is closed.
         </p>
 
         <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/40 p-3">
           <div className="flex flex-wrap items-center gap-2">
             <Globe size={13} className="text-fg-3" />
-            <span className="text-xs font-medium text-fg">AWS Cloud Pod Region</span>
+            <span className="text-xs font-medium text-fg">Cloud Pod Region</span>
             <select
-              aria-label="Preferred AWS region"
+              aria-label="Preferred region"
               className="field ml-auto h-7 w-52 py-0 text-xs"
               value={draft.preferredRegion ?? ""}
               onChange={(e) => update({ preferredRegion: e.target.value })}
@@ -807,7 +807,7 @@ export function HubSettings({ initial, api: apiOverride }: {
               <span className="text-xs text-fg-3">
                 {cloudRegions.length > 0
                   ? `${cloudRegions.length} regional host${cloudRegions.length === 1 ? "" : "s"} available — auto-selects nearest region.`
-                  : "Register a regional AWS EC2 host in Hub Dashboard → Cloud Pods to enable auto-provisioning."}
+                  : "Register a host in Hub Dashboard → Cloud Pods to enable auto-provisioning."}
               </span>
               <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={cloudAct.busy || !status?.configured} onClick={() => void cloudAct.run(ensureCloudPod)}>
                 {cloudAct.busy ? <Spinner size={11} className="text-primary-ink" /> : <Server size={11} />} Provision Cloud Pod

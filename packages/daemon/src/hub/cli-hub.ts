@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import {
   HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin, templateCommands,
-  type HubAccountKind, type HubInvite, type HubInviteForPod, type HubJoinLink,
+  type HubAccountKind, type HubInvite, type HubInviteForPod, type HubJoinLink, type HubProviderAccess,
 } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
@@ -258,6 +258,8 @@ interface HubProviderItem {
   name: string;
   type: HubProviderType;
   enabled: boolean;
+  /** Whether this person can use it now. */
+  access?: HubProviderAccess;
   endpointUrl?: string;
   protocol?: string;
   models?: string[];
@@ -806,22 +808,33 @@ function providerTypeToTool(type: HubProviderType): CodingTool {
   return type === "openai_compatible" ? "openai" : type;
 }
 
-function pickProviderForTool(providers: HubProviderItem[], tool: CodingTool, explicitSlug?: string): HubProviderItem {
+/** The enabled ones for this tool that this person may use, those that answer now before the others. */
+function usable(providers: HubProviderItem[], tool: CodingTool, hasAccess = false): HubProviderItem[] {
+  const ready = (p: HubProviderItem) => p.access?.state === "ready";
+  return providers
+    .filter((p) => p.enabled && p.type === toolTypeMatch(tool) && (!hasAccess || !!p.access))
+    .sort((a, b) => Number(ready(b)) - Number(ready(a)));
+}
+
+function pickProviderForTool(providers: HubProviderItem[], tool: CodingTool, explicitSlug?: string, hasAccess = false): HubProviderItem {
   if (explicitSlug) {
     const found = providers.find((p) => p.slug === explicitSlug || p.id === explicitSlug);
     if (!found) {
       const available = providers.map((p) => p.slug).join(", ") || "(none)";
       throw new Error(`Provider '${explicitSlug}' not found on Hub. Available providers: ${available}`);
     }
+    if (hasAccess && !found.access) {
+      throw new Error(`Provider '${found.slug}' is not allowed for your account.`);
+    }
     return found;
   }
   const wantType = toolTypeMatch(tool);
-  const matching = providers.filter((p) => p.enabled && p.type === wantType);
+  const matching = usable(providers, tool, hasAccess);
   if (matching.length === 0) {
     const available = providers.map((p) => `${p.slug} (${p.type}${p.enabled ? "" : ", disabled"})`).join(", ") || "(none)";
     throw new Error(`No enabled '${wantType}' provider found on Hub for ${tool}. Available: ${available}`);
   }
-  return matching.find((p) => p.slug === tool || p.slug === wantType) ?? matching[0]!;
+  return matching.find((p) => (p.slug === tool || p.slug === wantType) && p.access?.state === matching[0]!.access?.state) ?? matching[0]!;
 }
 
 /* ----------------------------- Browser & Prompt ----------------------------- */
@@ -1521,11 +1534,12 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
   }
 
   const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
-  const provRes = await hubRequest<{ items: HubProviderItem[] }>(creds.url, "/api/providers", {
+  const provRes = await hubRequest<{ items: HubProviderItem[]; vendors?: unknown[] }>(creds.url, "/api/providers", {
     key: creds.apiKey,
     fetchImpl,
   });
   const providers = provRes.data.items ?? [];
+  const hasAccess = Array.isArray(provRes.data.vendors);
 
   const toolOpts = {
     homeDir: deps.homeDir,
@@ -1537,13 +1551,13 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
   let targets: Array<{ tool: CodingTool; provider: HubProviderItem }> = [];
   if (target === "all") {
     if (explicitSlug) {
-      const provider = pickProviderForTool(providers, "claude", explicitSlug);
+      const provider = pickProviderForTool(providers, "claude", explicitSlug, hasAccess);
       targets = [{ tool: providerTypeToTool(provider.type), provider }];
     } else {
       const detected = detectInstalledTools(toolOpts);
       for (const item of detected) {
         if (!item.installed) continue;
-        const match = providers.find((p) => p.enabled && p.type === toolTypeMatch(item.tool));
+        const [match] = usable(providers, item.tool, hasAccess);
         if (match) targets.push({ tool: item.tool, provider: match });
       }
       if (targets.length === 0) {
@@ -1558,7 +1572,7 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
       }
     }
   } else {
-    const provider = pickProviderForTool(providers, target, explicitSlug);
+    const provider = pickProviderForTool(providers, target, explicitSlug, hasAccess);
     targets = [{ tool: target, provider }];
   }
 

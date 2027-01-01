@@ -79,6 +79,10 @@ export class LlmRouter {
   }
 
   async complete(req: LlmRequest): Promise<LlmResult> {
+    return this.completeAttempt(req, false);
+  }
+
+  private async completeAttempt(req: LlmRequest, retried: boolean): Promise<LlmResult> {
     if (req.config.provider === "acp" && !this.providers.has("acp")) {
       throw new LlmError("acp roles run through the ACP runner (local agent harness), not the direct LLM router", undefined, "acp");
     }
@@ -88,8 +92,10 @@ export class LlmRouter {
     const cred = this.credential(req.config);
     if (cred.missing) throw new LlmError(cred.missing, undefined, req.config.provider);
     let res;
+    let shown = false;
+    const watched: LlmRequest = { ...req, ...(req.onTextDelta && { onTextDelta: (delta: string) => { shown = true; req.onTextDelta!(delta); } }) };
     try {
-      res = await provider.complete(cred.baseUrl ? { ...req, config: { ...req.config, baseUrl: cred.baseUrl } } : req, { apiKey: cred.apiKey, fetch: this.fetchImpl });
+      res = await provider.complete(cred.baseUrl ? { ...watched, config: { ...req.config, baseUrl: cred.baseUrl } } : watched, { apiKey: cred.apiKey, fetch: this.fetchImpl });
     } catch (e) {
       if (req.signal?.aborted) throw e;
       if (!cred.viaHub) {
@@ -97,11 +103,18 @@ export class LlmRouter {
         this.refused.set(cred.apiKey, Date.now() + REFUSED_MS);
         if (!this.mayUseHub(req.config)) throw e;
         await this.opts.hub?.refreshLlm(10_000);
-        if (this.credential(req.config).viaHub) return this.complete(req);
+        if (!retried && this.credential(req.config).viaHub) return this.completeAttempt(req, true);
         throw e;
       }
-      // The Hub knows better than a status code why it stopped the request.
+      // The Hub knows better than a status code why it stopped the request, and may have another provider ready now.
       await this.opts.hub?.refreshLlm(0);
+      // Not once a part of the answer is shown: it would stand there twice.
+      if (!retried && !shown) {
+        const next = this.credential(req.config);
+        if (!next.missing && next.apiKey && (next.baseUrl !== cred.baseUrl || next.viaHub !== cred.viaHub || next.apiKey !== cred.apiKey)) {
+          return this.completeAttempt(req, true);
+        }
+      }
       const now = this.opts.hub?.llmRoute(req.config.provider as HubProxiedLlmProvider);
       const reason = now?.ready ? now.unreachable : now?.message;
       throw reason ? new LlmError(reason, undefined, req.config.provider) : e;

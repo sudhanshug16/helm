@@ -119,7 +119,7 @@ async function act(request: { id: string; tabId: number; action: Step; timeoutMs
   item.busy = true; helm.changed();
   let timer: ReturnType<typeof setTimeout> | undefined, over = false, session: Session | undefined;
   // From the moment it was asked: helmd gives up on time too, and a step done after that would be done twice.
-  const late = new Promise<never>((_, fail) => { timer = setTimeout(() => { over = true; fail(new Error("Browser action timed out")); }, request.timeoutMs ?? 15_000); });
+  const late = new Promise<never>((_, fail) => { timer = setTimeout(() => { over = true; fail(new Error("Browser action timed out. It may have worked all the same: look at the page before you do it again.")); }, request.timeoutMs ?? 15_000); });
   late.catch(() => {});
   try {
     usable(id);

@@ -10,7 +10,7 @@ import { CLOUD_AGENT_TOKEN_HEADER, selectBestCloudHost } from "../routes/cloud";
 import { S3BlobStore } from "../blob-store";
 import { HUB_MIGRATIONS, HubStore } from "../db";
 import { createHubServer, type HubServer } from "../server";
-import { FakeDocker } from "./fake-docker";
+import { FakePodman } from "./fake-podman";
 import { createUser as newUser } from "./helpers";
 
 const dirs: string[] = [];
@@ -375,6 +375,58 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect(selectBestCloudHost(hosts, counts, { timezone: "Asia/Kolkata" })?.region).toBe("eu-west-1");
   });
 
+  test("a new pod goes where there is room: each host says so itself, and one that is full, in trouble or away gets none", async () => {
+    const health: Record<string, unknown> = { office: { ok: true, maxPods: 1 }, spare: { ok: true, maxPods: 3, problem: "the disk is almost full" } };
+    const ensured: string[] = [];
+    const tokens = new Set<string>();
+    const hub = createHubServer({
+      dataDir: tempDir("helm-hub-hosts-"), dbPath: ":memory:", log: () => {},
+      fetch: async (req) => {
+        const url = new URL(req.url);
+        const answer = health[url.hostname];
+        if (!answer) throw new Error("no route to host");
+        if (url.pathname === "/agent/health") return Response.json(answer);
+        ensured.push(url.hostname);
+        tokens.add(((await req.json()) as { ownerToken: string }).ownerToken);
+        return Response.json({ ok: true });
+      },
+    });
+    cleanups.push(() => hub.close());
+    const call = async (key: string, method: string, path: string, body?: unknown) => {
+      const res = await hub.fetch(new Request(`http://hub.local${path}`, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify(body) }));
+      return { status: res.status, json: (await res.json()) as any };
+    };
+    const added = [];
+    for (const region of ["office", "spare", "away"]) {
+      added.push((await call(hub.adminKey, "POST", "/api/admin/cloud/hosts", { region, label: region, endpointUrl: `http://${region}:4444`, agentToken: "hca_secret" })).json.host);
+    }
+    expect(added).toMatchObject([
+      { maxPods: 1, lastHealthError: null }, { maxPods: 3, lastHealthError: "the disk is almost full" }, { maxPods: 0, lastHealthError: "no route to host" },
+    ]);
+
+    const [ada, bob] = [await createUser(hub, "ada@example.com"), await createUser(hub, "bob@example.com")];
+    const ensure = (user: typeof ada) => call(user.apiKey.key, "POST", "/api/cloud/pod/ensure", {});
+    expect(await ensure(ada)).toMatchObject({ status: 201, json: { pod: { region: "office" } } });
+    const refused = await ensure(bob);
+    expect(refused.status).toBe(502);
+    expect(refused.json.error).toBe("No Cloud Pod host can take another pod. away: no route to host. office: all 1 places are taken. spare: the disk is almost full.");
+
+    // Not tied to the host that couldn't take it, and no check in the dashboard is needed first.
+    health.away = { ok: true, maxPods: 1 };
+    expect(await ensure(bob)).toMatchObject({ status: 201, json: { pod: { region: "away" } } });
+    health.office = { ok: true, maxPods: 1, problem: "the disk is almost full" };
+    expect((await ensure(ada)).status).toBe(200);
+    expect(ensured).toEqual(["office", "away", "office"]);
+
+    // Two devices of a new user at the same time get one pod with one token.
+    health.spare = { ok: true, maxPods: 3 };
+    health.away = { ok: true, maxPods: 9 };
+    tokens.clear();
+    const eve = await createUser(hub, "eve@example.com");
+    expect((await Promise.all([ensure(eve), ensure(eve)])).map(({ status }) => status).sort()).toEqual([200, 201]);
+    expect([tokens.size, new Set(ensured.slice(3)).size]).toEqual([1, 1]);
+  });
+
   test("end-to-end Hub -> regional Cloud Agent provisioning and /pods/me HTTP + WebSocket proxy", async () => {
     // 1. Start a fake per-user helmd backend (HTTP + WS echo).
     const fakePod = Bun.serve<{ auth: string | null }>({
@@ -402,16 +454,19 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     });
     cleanups.push(async () => { await fakePod.stop(true); });
 
-    // 2. Start regional Cloud Pod Agent on a fake Docker, pointing at fakePod's port.
-    const docker = new FakeDocker();
+    // 2. Start regional Cloud Pod Agent on a fake Podman, pointing at fakePod's port.
+    const podman = new FakePodman();
     const agentToken = "hca_test_secret_token_123456";
     const agent = createCloudAgentServer({
       region: "ap-south-1",
       agentToken,
       stateDir: tempDir("helm-agent-state-"),
       podsRootDir: tempDir("helm-agent-pods-"),
-      basePort: fakePod.port, // first allocated port hits fakePod!
-      docker: docker.run,
+      basePort: fakePod.port, // The first pod's port. The one made anew later has the next, and gets here too:
+      fetch: (req, init) => fetch(new Request(req.url.replace(/:\d+/, `:${fakePod.port}`), req), init),
+      podman: podman.run,
+      maxPods: 9,
+      diskSpace: () => ({ free: 900e9, total: 1000e9 }),
     });
     const agentSrv = agent.listen(0, "127.0.0.1");
     cleanups.push(() => agent.close());
@@ -431,7 +486,6 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
         label: "Mumbai EC2 #1",
         endpointUrl: agentUrl,
         agentToken,
-        maxPods: 40,
       }),
     });
     expect(regHost.status).toBe(201);
@@ -458,32 +512,32 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect(ensureJson.pod.proxyUrl).toBe(`${hubUrl}/pods/me`);
 
     // The pod gets a Hub key of its own, and asking again doesn't give it another: that would make a new container.
-    const container = [...docker.containers.values()].at(-1)!;
+    const container = [...podman.containers.values()].at(-1)!;
     expect(container.env).toContain(`HELM_HUB_URL=${hubUrl}\n`);
     const ownerToken = container.env.match(/^HELM_TOKEN=(.+)$/m)![1]!;
     const ensureAgain = () => fetch(`${hubUrl}/api/cloud/pod/ensure`, { method: "POST", headers: { authorization: `Bearer ${apiKey.key}` } });
     expect((await ensureAgain()).status).toBe(200);
-    expect(docker.did("run")).toHaveLength(2);
+    expect(podman.did("run")).toHaveLength(2);
 
-    // A provider added on the Hub reaches the pod the next time.
+    // A provider added on the Hub is no reason for a new container: the pod asks for them itself.
     await fetch(`${hubUrl}/api/admin/providers`, {
       method: "POST", headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
       body: JSON.stringify({ slug: "team-codex", type: "codex" }),
     });
     await ensureAgain();
-    expect([...docker.containers.values()].at(-1)!.env).toContain("HELM_HUB_TOOLS=codex=team-codex\n");
+    expect(podman.did("run")).toHaveLength(2);
 
     // Stopped by an admin, it starts again with the next request.
     const me = (await (await fetch(`${hubUrl}/api/me`, { headers: { authorization: `Bearer ${apiKey.key}` } })).json()) as { userId: string };
     await fetch(`${hubUrl}/api/admin/cloud/pods/${me.userId}/stop`, { method: "POST", headers: { authorization: `Bearer ${hub.adminKey}` } });
-    expect([...docker.containers.values()].some(({ running }) => running)).toBe(false);
+    expect([...podman.containers.values()].some(({ running }) => running)).toBe(false);
 
     // 5. Proxy HTTP request through /pods/me/api/health using user's Hub API key.
     const proxied = await fetch(`${hubUrl}/pods/me/api/health`, {
       headers: { authorization: `Bearer ${apiKey.key}` },
     });
     expect(proxied.status).toBe(200);
-    expect([...docker.containers.values()].every(({ running }) => running)).toBe(true);
+    expect([...podman.containers.values()].every(({ running }) => running)).toBe(true);
     const proxiedJson = (await proxied.json()) as { ok: boolean; path: string; authHeader: string };
     expect(proxiedJson.path).toBe("/api/health");
     expect(proxiedJson.authHeader).toBe(`Bearer ${ownerToken}`);

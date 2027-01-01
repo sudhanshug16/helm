@@ -6,8 +6,7 @@ import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
 import { readStoredHubCliCredentials, renewHubKey } from "./hub/cli-hub";
-import { setupHubKeys } from "./hub/tool-config";
-import { setupToolsFromEnv } from "./hub/tool-config";
+import { keepToolsOnHub, setupHubKeys } from "./hub/tool-config";
 import {
   claimNewFile,
   listWorkspaceDirectory,
@@ -74,6 +73,7 @@ import { CheckpointStore } from "./continuity/store";
 import type { RunHub } from "./continuity/hub-link";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
+import { cloudPodSection } from "./agents/cloud-pod";
 import { AgentRuntime, isSystemInternalEvent, LIVE_TOOL_BUDGET_CHARS } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
@@ -332,6 +332,9 @@ export class HelmDaemon {
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private harnessTimer?: ReturnType<typeof setInterval>;
+  private harnessChecking?: Promise<void>;
+  private harnessCheckAgain = false;
+  private readonly toolFailures = new Map<string, string>();
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
   /** The commands of the company's template that the person agreed to in `helm hub login`, when this start took over a login made while helmd was not running. */
@@ -372,8 +375,9 @@ export class HelmDaemon {
       env, clientVersion: HELMD_VERSION, logger: this.logger,
       hub: {
         agentMode: () => this.hubClient.agentMode(),
-        agentProvider: (type, maxAgeMs) => this.hubClient.agentProvider(type, maxAgeMs),
+        agentProvider: (type, maxAgeMs, prefer) => this.hubClient.agentProvider(type, maxAgeMs, prefer),
       },
+      dataDir: this.config.dataDir,
       onRefused: () => void this.checkHarnesses(),
     });
     this.acpModels = new AcpModelRegistry({ access: this.harnessAccess, clientVersion: HELMD_VERSION, logger: this.logger });
@@ -484,7 +488,7 @@ export class HelmDaemon {
       clock: () => this.core.clock(),
       isAnchor: () => this.mesh.isAnchor(),
     });
-    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
+    this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined, !!cloudPodSection(env));
     this.android = new AndroidCommandQueue(() => this.core.clock());
 
     this.ardiaHub = new ArdiaHub({
@@ -680,11 +684,7 @@ export class HelmDaemon {
     registerClipsTools(this.tools, this.clips);
     this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
     // Zero-config Cloud Pod bootstrap (HELM_HUB_URL + HELM_HUB_API_KEY) or prior `helm hub login` (`<dataDir>/hub-cli.json`).
-    if (this.hubClient.bootstrapFromEnv(env)) {
-      // A CLI without the Hub is a nuisance. A pod that doesn't start because of it can't be repaired from anywhere.
-      setupToolsFromEnv(env, (tool, error) => this.logger.warn(`${tool} is not set up for the Hub`, { error: error.message }));
-    }
-    else if (persistent) {
+    if (!this.hubClient.bootstrapFromEnv(env) && persistent) {
       if (this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets)) this.cliLoginAgreed = readStoredHubCliCredentials({ dataDir: this.config.dataDir })?.agreed ?? [];
     }
     this.hubSync = new HubSyncRelay({
@@ -728,6 +728,7 @@ export class HelmDaemon {
       ardiaHub: this.ardiaHub,
       mcp: this.mcpClients,
       cli: this.cli,
+      attachments: this.attachments,
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
       slackWorkspace: this.slackWorkspace,
@@ -777,6 +778,7 @@ export class HelmDaemon {
       },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),
+      computer: () => cloudPodSection(env),
       hubConnected: () => this.hubClient.isConnected,
       connectorSummary: () => {
         const slack = this.slack.configured;
@@ -1540,15 +1542,45 @@ export class HelmDaemon {
   private harnessesChecked = false;
 
   /** Look which harnesses can run here now, and put a change in this pod's record for the others. */
-  private async checkHarnesses(): Promise<void> {
-    if (!this.opts.probeHarnesses) return;
-    const before = JSON.stringify(this.harnessAccess.list());
-    try {
-      if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
-      this.harnessesChecked = true;
-    } catch (e) {
-      this.logger.warn("harness check failed", { error: errorMessage(e) });
+  private checkHarnesses(): Promise<void> {
+    if (!this.opts.probeHarnesses) return Promise.resolve();
+    if (this.harnessChecking) {
+      this.harnessCheckAgain = true;
+      return this.harnessChecking;
     }
+    const run = (async () => {
+      do {
+        this.harnessCheckAgain = false;
+        const tools = this.keepToolsOnHub();
+        const before = JSON.stringify(this.harnessAccess.list());
+        try {
+          if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
+          this.harnessesChecked = true;
+        } catch (e) {
+          this.logger.warn("harness check failed", { error: errorMessage(e) });
+        }
+        await tools;
+      } while (this.harnessCheckAgain && this.server);
+    })().finally(() => {
+      this.harnessChecking = undefined;
+    });
+    return (this.harnessChecking = run);
+  }
+
+  /** A CLI without the Hub is a nuisance, and no reason for helmd to stop. Said once, as this runs every few minutes. */
+  private async keepToolsOnHub(): Promise<void> {
+    if (!(this.env.HOME ?? this.env.USERPROFILE)) return;
+    await keepToolsOnHub({
+      env: { ...this.env, HELM_DATA_DIR: this.config.dataDir }, hub: this.hubClient, access: this.harnessAccess,
+      changed: (tool, url) => {
+        this.toolFailures.delete(tool);
+        this.logger.info(url ? "a coding CLI uses another provider of the Hub" : "a coding CLI has its own settings back", { area: "hub", tool, ...(url && { url }) });
+      },
+      failed: (tool, { message }) => {
+        if (this.toolFailures.get(tool) !== message) this.logger.warn(`${tool} is not set up for the Hub`, { area: "hub", error: message });
+        this.toolFailures.set(tool, message);
+      },
+    });
   }
 
   private pruneAutomationRuns(): void {

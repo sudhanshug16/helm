@@ -43,6 +43,7 @@ import { promptImagePaths } from "../attachments/prompt";
 import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
+import { killBeforeHelmd } from "../util/oom";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch, StartedWorkError, type HarnessLaunch } from "./access";
 import { sortEfforts, toReasoningEffort } from "./models";
@@ -197,6 +198,7 @@ export class CodexAppServerProcess {
     } catch (e) {
       throw new Error(`failed to start \`${opts.command} ${args.join(" ")}\`: ${(e as Error).message}`);
     }
+    killBeforeHelmd(this.proc.pid);
     void this.readStdout();
     void this.readStderr();
     this.exited = this.proc.exited.then((code) => {
@@ -481,9 +483,9 @@ export async function probeCodexAppServerModels(opts: CodexProbeOptions): Promis
 }
 
 /** Whether Codex can reach a model with the login or provider of its own config; `undefined` when it cannot say. */
-export async function codexSignedIn(opts: { command: string; env: Env; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
+export async function codexSignedIn(opts: { command: string; env: Env; args?: string[]; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
   const timeoutMs = opts.timeoutMs ?? 15_000;
-  const proc = new CodexAppServerProcess({ command: opts.command, cwd: tmpdir(), env: opts.env });
+  const proc = new CodexAppServerProcess({ command: opts.command, args: [...APP_SERVER_ARGS, ...(opts.args ?? [])], cwd: tmpdir(), env: opts.env });
   try {
     await proc.initialize(opts.clientVersion, timeoutMs);
     const res = await proc.request<{ account?: unknown; requiresOpenaiAuth?: unknown }>("account/read", {}, { timeoutMs });
@@ -952,10 +954,14 @@ export class CodexAppServerRunner {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
       const message = errorMessage(e);
-      const next = !(e instanceof StartedWorkError) && isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      const next = !(e instanceof StartedWorkError)
+        ? login.via === "hub"
+          ? await this.opts.access.afterHubFailure("codex-acp", login)
+          : isLoginError(message) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined
+        : undefined;
       const foreign = !(e instanceof StartedWorkError) && resumed && isForeignHistoryError(message);
       if (!next && !foreign) throw await this.opts.access.explain("codex-acp", login, e);
-      this.opts.logger.info(next ? "own Codex login refused; starting over on Helm Hub" : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
+      this.opts.logger.info(next ? (login.via === "hub" ? "Hub provider failed; starting over on new login" : "own Codex login refused; starting over on Helm Hub") : "codex thread belongs to another login; starting a fresh one", { threadId: input.thread.id });
       if (next) login = next;
       this.dropSession(input.thread.id);
     }

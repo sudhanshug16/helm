@@ -9,7 +9,7 @@ import { issueApiKey, sha256Hex } from "../auth";
 import { createCloudAgentServer } from "../cloud-agent/server";
 import { HUB_MIGRATIONS } from "../db";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
-import { FakeDocker } from "./fake-docker";
+import { FakePodman } from "./fake-podman";
 import { acceptInvite, call, createUser, type Json } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -32,13 +32,13 @@ const admin = (hub: HubServer, method: string, path: string, body?: unknown) => 
 const me = (hub: HubServer, key: string) => call(hub, "GET", "/api/me", { key });
 const log = async (hub: HubServer, key: string) => (await call(hub, "GET", "/api/me/audit", { key })).json.entries as Json[];
 
-/** A Hub with one cloud host: the real agent, on a fake Docker. */
+/** A Hub with one cloud host: the real agent, on a fake Podman. */
 async function hubWithCloud(opts: { upstream?: (req: Request) => Promise<Response> } = {}) {
-  const root = tempDir(), docker = new FakeDocker();
+  const root = tempDir(), podman = new FakePodman();
   const host = { down: false, beforeEnsured: async () => {}, beforeRemoved: async () => {}, beforeRestarted: async () => {}, busy: false };
   const agent = createCloudAgentServer({
     region: "ap-south-1", agentToken: "agent-token", stateDir: join(root, "state"), podsRootDir: join(root, "pods"), workspacesRootDir: join(root, "efs"), log: () => {},
-    docker: docker.run, startTimeoutMs: 1000,
+    podman: podman.run, startTimeoutMs: 1000, maxPods: 9, diskSpace: () => ({ free: 900e9, total: 1000e9 }),
     fetch: async (req) => req.url.endsWith("/health") ? Response.json({ activeRuns: host.busy ? 1 : 0 }) : opts.upstream!(req),
   });
   const hub = makeHub({ fetch: async (req) => {
@@ -50,9 +50,9 @@ async function hubWithCloud(opts: { upstream?: (req: Request) => Promise<Respons
   } });
   expect((await admin(hub, "POST", "/api/admin/cloud/hosts", { region: "ap-south-1", label: "Mumbai", endpointUrl: "http://agent.test", agentToken: "agent-token" })).status).toBe(201);
   /** The people's containers, without the public browser beside each. */
-  const containers = () => [...docker.containers].filter(([name]) => !name.endsWith("-browser")).map(([, { running }]) => running ? "running" : "stopped");
+  const containers = () => [...podman.containers].filter(([name]) => !name.endsWith("-browser")).map(([, { running }]) => running ? "running" : "stopped");
   const containerKey = (userId: string) => /HELM_HUB_API_KEY=(\S+)/.exec(readFileSync(join(root, "pods", userId, "pod.env"), "utf8"))![1]!;
-  return { hub, host, root, docker, containers, containerKey, ensure: (key: string) => call(hub, "POST", "/api/cloud/pod/ensure", { key }) };
+  return { hub, host, root, podman, containers, containerKey, ensure: (key: string) => call(hub, "POST", "/api/cloud/pod/ensure", { key }) };
 }
 
 /** What an upload of `content` in place of version `expectedVersion` has to say. */
@@ -500,7 +500,7 @@ describe("leaving", () => {
   });
 
   test("the data stays 30 days, then all of it goes, and nothing of anybody else", async () => {
-    const { hub, docker, root, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com"), bob = await createUser(hub, "bob@example.com");
+    const { hub, podman, root, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com"), bob = await createUser(hub, "bob@example.com");
     await putFile(hub, alice.key, "old.txt", "first version");
     await putFile(hub, alice.key, "old.txt", "only hers", 1);
     for (const { key } of [alice, bob]) await putFile(hub, key, "same.txt", "the same");
@@ -511,8 +511,6 @@ describe("leaving", () => {
     await call(hub, "POST", "/api/webhooks", { key: alice.key, body: { name: "PRs", kind: "github" } });
     hub.store.logUsage({ userId: alice.userId, kind: "llm", provider: "p", model: "m", inputTokens: 5, outputTokens: 5, audioSeconds: 0, estimatedCostUsd: 1 });
     await ensure(alice.key);
-    // A container from before all its files were outside it, which the host keeps beside the new one.
-    docker.containers.set(`helm-pod-${alice.userId.toLowerCase()}-old`, { running: false, label: "", args: [], env: "" });
     writeFileSync(join(root, "efs", alice.userId, "workspace", "notes.md"), "hers");
     const blobs = () => (readdirSync(join(hub.dir, "sync-blobs"), { recursive: true }) as string[]).filter((f) => f.includes("/")).length;
     // With the version the Hub keeps of what she replaced.
@@ -531,14 +529,14 @@ describe("leaving", () => {
     expect(left.sort()).toEqual(["hub_audit_log", "hub_usage_logs"]);
     expect(readdirSync(join(hub.dir, "clips"))).toEqual([]);
     expect(existsSync(join(hub.dir, "repos", "users", `${alice.userId}.git`))).toBe(false);
-    expect([docker.containers.size, existsSync(join(root, "pods", alice.userId)), existsSync(join(root, "efs", alice.userId))]).toEqual([0, false, false]);
+    expect([podman.containers.size, existsSync(join(root, "pods", alice.userId)), existsSync(join(root, "efs", alice.userId))]).toEqual([0, false, false]);
     expect(blobs()).toBe(1);
     expect((await call(hub, "GET", "/api/sync/files/content?namespace=workspace&path=same.txt", { key: bob.key })).text).toBe("the same");
     expect((await admin(hub, "GET", "/api/admin/audit")).json.entries[0]).toMatchObject({ actor: "Helm Hub", action: "Deleted the disabled account and its data", user: "alice@example.com" });
   });
 
   test("an admin can delete at once; when the cloud host does not answer, the account stays due and is deleted later", async () => {
-    const { hub, docker, host, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
+    const { hub, podman, host, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
     await ensure(alice.key);
     host.down = true;
     const res = await admin(hub, "DELETE", `/api/admin/users/${alice.userId}`);
@@ -546,7 +544,7 @@ describe("leaving", () => {
     expect((await me(hub, alice.key)).status).toBe(401);
     host.down = false;
     await sweepAccounts(hub.ctx);
-    expect([hub.store.getUser(alice.userId), docker.containers.size]).toEqual([null, 0]);
+    expect([hub.store.getUser(alice.userId), podman.containers.size]).toEqual([null, 0]);
     const bob = await createUser(hub, "bob@example.com");
     expect((await admin(hub, "DELETE", `/api/admin/users/${bob.userId}`)).status).toBe(200);
     expect(hub.store.getUser(bob.userId)).toBeNull();
@@ -630,7 +628,7 @@ describe("how far an admin reaches", () => {
     const id = hub.store.syncCloud.listCloudHosts()[0]!.id;
     for (const body of [{ endpointUrl: mine.endpointUrl }, { agentToken: mine.agentToken }]) expect((await as("PATCH", `/api/admin/cloud/hosts/${id}`, body)).status).toBe(403);
     expect(hub.store.syncCloud.getCloudHost(id)?.endpointUrl).toBe("http://agent.test");
-    expect((await as("PATCH", `/api/admin/cloud/hosts/${id}`, { maxPods: 7 })).status).toBe(200);
+    expect((await as("PATCH", `/api/admin/cloud/hosts/${id}`, { label: "Mine" })).status).toBe(200);
   });
 
   test("an admin's container is no admin", async () => {

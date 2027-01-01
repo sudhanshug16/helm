@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import type { HarnessAccess, HubAgents } from "../acp/access";
 
 export type CodingTool = "claude" | "codex" | "antigravity" | "openai";
 export type DetectableCodingTool = Exclude<CodingTool, "openai">;
@@ -37,6 +38,8 @@ export interface ToolSetupInput extends ToolConfigOptions {
   apiKey: string;
   /** Write shell exports to ~/.zshrc, ~/.bashrc, or fish config when supported (default: true). */
   writeShell?: boolean;
+  /** The shell profile to write to, when it is not that of the current shell. */
+  shellProfile?: string;
   /** Return planned actions without writing any files. */
   dryRun?: boolean;
   /** Optional custom model name for Antigravity (defaults to gemini-2.5-pro). */
@@ -56,6 +59,8 @@ export interface ToolSetupResult {
 }
 
 export interface ToolUnsetupInput extends ToolConfigOptions {
+  /** Claude Code goes on without its first-start questions, which would ask somebody who just signed in to do so again. */
+  keepOnboarding?: boolean;
   dryRun?: boolean;
 }
 
@@ -579,9 +584,10 @@ export function setupClaude(input: ToolSetupInput): ToolSetupResult {
   const hadEnvObject = existingEnvRaw !== undefined && typeof existingEnvRaw === "object" && !Array.isArray(existingEnvRaw);
   const existingEnv: Record<string, unknown> = hadEnvObject ? { ...(existingEnvRaw as Record<string, unknown>) } : {};
 
-  // Preserve original pre-Helm backup if already configured previously.
-  const previousEnv: Record<string, string | null> = state.tools.claude?.previousEnv ?? {};
-  if (!state.tools.claude) {
+  // What was there before the Hub, also when the person has changed it since.
+  const kept = extractSlugFromHubPath(String(existingEnv.ANTHROPIC_BASE_URL)) ? state.tools.claude : undefined;
+  const previousEnv: Record<string, string | null> = kept?.previousEnv ?? {};
+  if (!kept) {
     for (const key of CLAUDE_MANAGED_ENV_KEYS) {
       const val = existingEnv[key];
       previousEnv[key] = typeof val === "string" ? val : null;
@@ -717,7 +723,7 @@ export function unsetupClaude(input: ToolUnsetupInput = {}): ToolUnsetupResult {
     }
   }
 
-  if (saved && saved.previousOnboarding !== undefined && saved.previousOnboarding !== true && existsSync(claudeJsonFile)) {
+  if (saved && !input.keepOnboarding && saved.previousOnboarding !== undefined && saved.previousOnboarding !== true && existsSync(claudeJsonFile)) {
     const existing = readJsonObject(claudeJsonFile);
     const next = { ...existing.data };
     if (saved.previousOnboarding === null) {
@@ -760,12 +766,8 @@ export function setupCodex(input: ToolSetupInput): ToolSetupResult {
   const existing = existed ? readFileSync(configFile, "utf8") : "";
   const updated = updateCodexConfigToml(existing, { baseUrl: providerUrl, apiKey: input.apiKey });
 
-  // Preserve the original pre-Helm model_provider if already managed.
-  const previousModelProvider = state.tools.codex
-    ? state.tools.codex.previousModelProvider
-    : updated.previousModelProvider === "helm"
-      ? null
-      : updated.previousModelProvider;
+  // What was there before the Hub, also when the person has changed it since.
+  const previousModelProvider = updated.previousModelProvider === "helm" ? state.tools.codex?.previousModelProvider ?? null : updated.previousModelProvider;
 
   const previewLines = [
     'model_provider = "helm"',
@@ -902,7 +904,7 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
 
   const env = resolveEnv(input);
   const writeShell = input.writeShell ?? true;
-  const detectedProfile = detectShellProfile(input);
+  const detectedProfile = input.shellProfile ?? detectShellProfile(input);
   const shellExports = [
     formatShellExport(detectedProfile, "GEMINI_API_KEY", input.apiKey),
     formatShellExport(detectedProfile, "GOOGLE_GEMINI_BASE_URL", providerUrl),
@@ -1236,36 +1238,84 @@ export function replaceToolKeys(keys: readonly ToolKey[], newKey: string, failed
   return [...changed];
 }
 
+/** An address that can lead to the Hub, and the keys that go there. */
+const EXPORTED = [
+  ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"], ["OPENAI_BASE_URL", "OPENAI_API_KEY"], ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+] as const;
+
 /**
  * Every Hub key that `helm hub setup` left on this computer: in the tools' files, and in an environment that came from the
  * shell profile, beside the address of a Hub. It may be an older one than Helm has, and look like the key of any vendor.
  */
 export function setupHubKeys(env: Record<string, string | undefined>): string[] {
-  const exported = ([
-    ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"], ["OPENAI_BASE_URL", "OPENAI_API_KEY"],
-    ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"], ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"],
-  ] as const).flatMap(([address, name]) => extractSlugFromHubPath(env[address]) ? env[name]?.trim() || [] : []);
+  const exported = EXPORTED.flatMap(([address, ...keys]) => extractSlugFromHubPath(env[address]) ? keys.flatMap((name) => env[name]?.trim() || []) : []);
   return [...exported, ...(env.HOME ?? env.USERPROFILE ? readToolKeys({ env }).map(({ key }) => key) : [])];
 }
 
+/** The environment without what `helm hub setup` put in the shell profile. */
+export function withoutHubExports(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const out = { ...env };
+  for (const [address, ...keys] of EXPORTED) if (extractSlugFromHubPath(env[address])) for (const name of [address, ...keys]) delete out[name];
+  return out;
+}
+
+/** What `helm hub setup`, or helmd in a Cloud Pod, put in a tool's settings, as long as the tool goes by it. */
+function hubSetup(tool: CodingTool, opts: ToolConfigOptions): ToolKey | undefined {
+  const found = readToolKeys(opts).find((entry) => entry.tool === tool);
+  return tool !== "codex" || (found && inspectCodexConfig(resolveHomeDir(opts), loadCliToolsState(opts)).configured) ? found : undefined;
+}
+
 /**
- * Points a Cloud Pod's coding CLIs at its Hub: `HELM_HUB_TOOLS=claude=<slug>,codex=<slug>`, with the pod's own Hub key.
- * A CLI that isn't listed any more gets back what it had, such as a login of its own. In their settings files rather than
- * in `ANTHROPIC_*` / `OPENAI_*`, because Codex ignores those and helmd would send the Hub's key to the vendors.
- * A settings file that can't be read is left alone, for `failed` to report.
+ * What was there before the Hub, of each CLI whose settings name the Hub now: Claude Code's variables, empty where it had
+ * none, and Codex's model provider.
  */
-export function setupToolsFromEnv(env: Record<string, string | undefined>, failed: (tool: CodingTool, error: Error) => void): void {
-  const { HELM_HUB_TOOLS: list, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey } = env;
-  if (list === undefined || !hubUrl || !apiKey) return;
-  const slugs = new Map(list.split(",").map((entry) => entry.split("=") as [string, string | undefined]));
-  const saved = loadCliToolsState({ env }).tools;
-  for (const tool of ["claude", "codex"] as const) {
-    const slug = slugs.get(tool);
+export function beforeHubSetup(opts: ToolConfigOptions): { claude?: Record<string, string>; codex?: string } {
+  const home = resolveHomeDir(opts);
+  const state = loadCliToolsState(opts);
+  const { claude, codex } = state.tools;
+  return {
+    ...(inspectClaudeConfig(home, state).configured && { claude: Object.fromEntries(CLAUDE_MANAGED_ENV_KEYS.map((name) => [name, claude?.previousEnv[name] ?? ""])) }),
+    ...(inspectCodexConfig(home, state).configured && { codex: codex?.previousModelProvider ?? "openai" }),
+  };
+}
+
+const HARNESS = { claude: "claude-acp", codex: "codex-acp" } as const;
+
+/**
+ * Keeps the CLIs that people use in a terminal on a provider of the Hub that this person may use and that answers. In a
+ * Cloud Pod this sets up Claude Code and Codex, and gives them back what they had when somebody signs in to them there.
+ * Elsewhere it only changes what `helm hub setup` wrote with the same key, when that provider can't be used any more.
+ * In their settings files rather than in `ANTHROPIC_*` / `OPENAI_*`, because Codex ignores those and programs that run
+ * already would keep them. A file that can't be read is left alone, for `failed` to report.
+ */
+export async function keepToolsOnHub(opts: {
+  env: Record<string, string | undefined>;
+  hub: Pick<HubAgents, "agentMode" | "agentProvider">;
+  access: Pick<HarnessAccess, "forTerminal">;
+  changed: (tool: CodingTool, providerUrl: string | null) => void;
+  failed: (tool: CodingTool, error: Error) => void;
+}): Promise<void> {
+  const { env, hub, access } = opts;
+  await Promise.all((["claude", "codex", "antigravity"] as const).map(async (tool) => {
     try {
-      if (slug) setupTool(tool, { env, hubUrl, slug, apiKey });
-      else if (saved[tool]) unsetupTool(tool, { env });
+      const slug = extractSlugFromHubPath(hubSetup(tool, { env })?.providerUrl);
+      const inPod = env.HELM_CLOUD_POD === "1" && tool !== "antigravity";
+      if (!inPod && (!slug || hub.agentMode() === "never")) return;
+      const next = inPod ? await access.forTerminal(HARNESS[tool], slug) : await hub.agentProvider(tool, 10_000, slug);
+      // Read again: the person may have changed it meanwhile.
+      const now = hubSetup(tool, { env });
+      if (next === "own") {
+        if (now && unsetupTool(tool, { env, keepOnboarding: true }).changed) opts.changed(tool, null);
+        return;
+      }
+      const to = next?.ready ? next : inPod ? next?.at : undefined;
+      if (!to) return;
+      const cut = to.url.lastIndexOf("/p/"), hubUrl = to.url.slice(0, cut), ours = now?.key === to.apiKey && now.providerUrl.startsWith(`${hubUrl}/p/`);
+      if (ours ? [to.url, `${to.url}/v1`].includes(now.providerUrl) : !inPod) return;
+      setupTool(tool, { env, hubUrl, slug: to.url.slice(cut + 3), apiKey: to.apiKey, ...(tool === "antigravity" && { shellProfile: now?.file }) });
+      opts.changed(tool, to.url);
     } catch (error) {
-      failed(tool, error as Error);
+      opts.failed(tool, error as Error);
     }
-  }
+  }));
 }

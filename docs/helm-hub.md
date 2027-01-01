@@ -29,6 +29,8 @@ Once a computer is connected to the Hub (**Settings → Helm Hub**), the agents 
 | The Hub, then its own logins | The Hub is used first, and the computer's login when the Hub cannot help. |
 | Only its own logins | The Hub's accounts are never used here. |
 
+What `helm hub setup` wrote for your terminal does not count as a login of this computer, unless you chose the last one.
+
 Helm picks the provider by its type (`claude` for Claude Code and the Anthropic API, `codex` for Codex and the OpenAI API, `antigravity` for Gemini CLI and the Gemini API), the first one the person may use that is ready. When none is there, one is paused, or a budget is used up, the chat says so. On a computer without any harness Helm starts with Claude through the Anthropic API. As long as nobody has chosen another model there, and the Hub has no Claude for the person, OpenAI's or else Gemini's best model answers instead. The model button in the chat shows that one, and says which model it stands in for. Antigravity's own CLI (`agy`) and OpenCode can only be pointed at another address in their settings files, so Helm runs them with their own login only.
 
 Each pod tells the others which harnesses it can run, and by whose login (`capabilities.harnesses`).
@@ -165,6 +167,8 @@ Pass `--provider <slug>` if you have multiple providers of the same type (e.g., 
 | **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<your-hub-api-key>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your Hub API key) and any OpenAI SDK. |
 
 When this computer joins the Hub again with a new link, the files above and `~/.helm/hub-cli.json` get its new key, where Helm wrote an old one of the same person. Nothing else in them changes. `helm hub login` names a file whose key the Hub does not know.
+
+When the provider that Claude Code, Codex or `agy` was set up with can no longer be used by you (taken away, renamed, paused or at its limit) and the Hub has another one of that type that you can use, Helm puts that one in its place, as long as the key there is the one Helm has. What is running already, and for `agy` the terminal, has to be started again. `openai` is left as it is, because those providers are not the same as each other.
 
 Helm itself never takes a Hub key from `OPENAI_API_KEY` or `GEMINI_API_KEY` for a key of the vendor, so it is not sent to OpenAI or Google. It knows one by its `hk_`, by being a key that Helm, `helm hub login` or `helm hub setup` has on this computer, and by a Hub's address (`…/p/<slug>`) in `OPENAI_BASE_URL` or `GOOGLE_GEMINI_BASE_URL` beside it.
 

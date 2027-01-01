@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, isHubKey, type AcpPreset, type HubAccountKind, type HubConfigPatch, type ModelConfig } from "@helm/protocol";
-import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, isHubKey, type AcpPreset, type HubAccountKind, type HubAgentMode, type HubConfigPatch, type ModelConfig } from "@helm/protocol";
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
-import { setupTool } from "../hub/tool-config";
+import { HarnessAccess } from "../acp/access";
+import { setupTool, unsetupTool, type ToolSetupInput } from "../hub/tool-config";
 import { LlmRouter, type HubLlm } from "../llm/router";
+import { silentLogger } from "../util/log";
 import { SecretStore } from "../secrets";
 import { cleanupDirs, startDaemon, until } from "./helpers";
 import { fakeVendor, installFakeCli, makeMember } from "./hub-helper";
@@ -28,7 +30,7 @@ const PRESET: Record<Cli, Exclude<AcpPreset, "custom">> = { claude: "claude-acp"
 const TYPE = { claude: "claude", codex: "codex", gemini: "antigravity" } as const;
 interface Seen { cli: Cli; what: string; args: string[]; env: Record<string, string>; stdin: string; params?: any }
 
-async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Login>>; connect?: boolean; probeHarnesses?: boolean } = {}) {
+async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Login>>; connect?: boolean; probeHarnesses?: boolean; inPod?: boolean } = {}) {
   const work = mkdtempSync(join(tmpdir(), "helm-hub-agents-"));
   cleanups.push(() => rmSync(work, { recursive: true, force: true }));
   const [bin, home, log] = [join(work, "bin"), join(work, "home"), join(work, "cli.log")];
@@ -63,12 +65,12 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
   }
 
   const t = await startDaemon({
-    env: { PATH: bin, HOME: home, FAKE_CLI_LOG: log, HUB_KEY: key, HELM_TOKEN: "must-not-leak" },
-    probeHarnesses: opts.probeHarnesses ?? false,
+    env: { PATH: bin, HOME: home, FAKE_CLI_LOG: log, HUB_KEY: key, HELM_TOKEN: "must-not-leak", ...(opts.inPod && { HELM_CLOUD_POD: "1", HELM_HUB_URL: hub.ctx.publicUrl, HELM_HUB_API_KEY: key }) },
+    probeHarnesses: opts.probeHarnesses ?? opts.inPod ?? false,
   });
   cleanups.push(() => t.stop());
   const configure = (config: HubConfigPatch) => t.rpc("hub.configure", { config });
-  if (opts.connect !== false) expect((await configure({ url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true })).connected).toBe(true);
+  if (opts.connect !== false && !opts.inPod) expect((await configure({ url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true })).connected).toBe(true);
 
   const chats = new Map<string, Cli>();
   const thread = (cli: Cli) => {
@@ -90,7 +92,28 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
   const allow = (accountAccess: "any" | HubAccountKind) => admin("PATCH", `/api/admin/users/${userId}`, { accountAccess });
   /** Forget the Hub's last answer, as ten seconds would. */
   const later = () => t.daemon.hubClient.refreshLlm(0);
-  return { t, hub, home, key, userId, admin, allow, configure, thread, say, seen, turns, login, later };
+  /** Another provider of this type. */
+  const provide = (cli: Cli, slug: string) => {
+    const p = hub.store.createProvider({ slug, name: slug, type: TYPE[cli] });
+    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: "seat@example.com", accountId: "acct", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  };
+  /** What somebody gets who types `claude` in a terminal here. */
+  const typeClaude = async () => {
+    const proc = Bun.spawn([join(bin, "claude")], { env: { PATH: bin, HOME: home, FAKE_CLI_LOG: log }, stdin: new Blob([`${JSON.stringify({ message: { content: [{ text: "hi" }] } })}\n`]), stdout: "pipe" });
+    return JSON.parse((await new Response(proc.stdout).text()).trim().split("\n").at(-1)!).result as string;
+  };
+  /** Where the CLIs' own settings lead: a provider's slug, if any. */
+  const settings = () => {
+    const [claude, codex] = [join(home, ".claude/settings.json"), join(home, ".codex/config.toml")].map((file) => (existsSync(file) ? readFileSync(file, "utf8") : ""));
+    const toml = Bun.TOML.parse(codex!) as any;
+    return { claude: /\/p\/([\w-]+)"/.exec(claude!)?.[1], codex: /\/p\/([\w-]+)\/v1/.exec(toml.model_providers?.[toml.model_provider]?.base_url)?.[1] };
+  };
+  /** Some minutes later: helmd looks again who is signed in. */
+  const look = () => {
+    (t.daemon.harnessAccess as unknown as { logins: Map<string, unknown> }).logins.clear();
+    return (t.daemon as unknown as { checkHarnesses(): Promise<void> }).checkHarnesses();
+  };
+  return { t, hub, home, key, userId, admin, allow, configure, thread, say, seen, turns, login, later, provide, typeClaude, settings, look };
 }
 
 describe("agents on the Hub's accounts", () => {
@@ -482,5 +505,223 @@ describe("agents on the Hub's accounts", () => {
     s.hub.store.updateProvider("team-codex", { enabled: false });
     await s.later();
     await until(() => listed().length === 1);
+  }, 30_000);
+});
+
+test("a Hub address and key in helmd's environment, from `helm hub setup antigravity`, are no login of this computer", async () => {
+  const launch = async (mode: HubAgentMode) => (await new HarnessAccess({
+    env: { HOME: "/nowhere", PATH: "", GEMINI_API_KEY: "hk_PERSON", GOOGLE_GEMINI_BASE_URL: "https://hub.test/p/gone" }, clientVersion: "1", logger: silentLogger,
+    hub: { agentMode: () => mode, agentProvider: async () => ({ ready: true, url: "https://hub.test/p/team", apiKey: "hk_PERSON" }) },
+  }).launch("gemini-acp")).env.GOOGLE_GEMINI_BASE_URL;
+  expect(await launch("own_first")).toBe("https://hub.test/p/team");
+  expect(await launch("never")).toBe("https://hub.test/p/gone");
+});
+
+describe("the CLIs' own settings", () => {
+  const PAID = { status: "completed" as const, error: undefined, replies: ["paid by subscription"] };
+
+  test("in a Cloud Pod chats and terminals use a provider that this person may use, and follow the Hub", async () => {
+    const s = await setup({ accounts: [], inPod: true });
+    for (const slug of ["claude-exec", "claude-team"]) s.provide("claude", slug);
+    for (const slug of ["codex-exec", "codex-team"]) s.provide("codex", slug);
+    const allowed = (...allowedProviders: string[]) => s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders });
+    await allowed("claude-team", "codex-team");
+    await s.later();
+    await until(() => s.settings().claude === "claude-team" && s.settings().codex === "codex-team");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+    for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
+
+    // Taken from them, and others given.
+    const chat = s.thread("claude");
+    await s.say(chat, "hi");
+    await allowed("claude-exec", "codex-exec");
+    await s.later();
+    await until(() => s.settings().claude === "claude-exec" && s.settings().codex === "codex-exec");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+    expect(await s.say(chat, "and now?")).toEqual(PAID);
+
+    // One that stays usable is kept, whatever else there is now. One that can't answer isn't.
+    await allowed();
+    await s.later();
+    await s.look();
+    expect(s.settings()).toEqual({ claude: "claude-exec", codex: "codex-exec" });
+    s.hub.store.updateProvider("claude-exec", { enabled: false });
+    s.hub.store.updateProvider("codex-exec", { slug: "codex-new-name" });
+    await s.later();
+    await until(() => s.settings().claude === "claude-team" && s.settings().codex !== "codex-exec");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+
+    // None answers: the Hub says why, in the terminal too.
+    s.hub.store.updateProvider("claude-team", { enabled: false });
+    await s.later();
+    await s.look();
+    expect(s.settings().claude).toBe("claude-team");
+    expect(await s.typeClaude()).toContain("paused on your Hub");
+
+    // None left: the CLIs are as if there had been no Hub.
+    await allowed("nothing");
+    await s.later();
+    await until(() => !s.settings().claude && !s.settings().codex);
+    expect(readFileSync(join(s.home, ".claude/settings.json"), "utf8")).not.toContain(s.key);
+  }, 30_000);
+
+  test("somebody's own login in a Cloud Pod is used by chats and terminals, until it is refused or gone", async () => {
+    const s = await setup({ accounts: ["claude", "codex"], inPod: true });
+    await until(() => s.settings().claude === "team-claude" && s.settings().codex === "team-codex");
+    for (const cli of ["claude", "codex"] as const) s.login(cli, "ok");
+    (s.t.daemon.harnessAccess as unknown as { logins: Map<string, unknown> }).logins.clear();
+    // Right away, while the settings still name the Hub.
+    for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual([`${cli} with its own login`]);
+    await s.look();
+    await until(() => !s.settings().claude && !s.settings().codex);
+    expect(await s.typeClaude()).toBe("claude with its own login");
+    expect(JSON.parse(readFileSync(join(s.home, ".claude.json"), "utf8")).hasCompletedOnboarding).toBe(true);
+
+    await s.configure({ agentMode: "hub_first" });
+    await until(() => s.settings().claude === "team-claude");
+    await s.configure({ agentMode: "own_first" });
+    await until(() => !s.settings().claude);
+
+    // Refused by the vendor: the Hub, and no second try in a terminal, where nobody would see why, until somebody signs in again.
+    mkdirSync(join(s.home, ".claude"), { recursive: true });
+    const credentials = join(s.home, ".claude/.credentials.json");
+    writeFileSync(credentials, "{}");
+    utimesSync(credentials, new Date(), new Date(Date.now() - 3_600_000));
+    s.login("claude", "expired");
+    expect(await s.say(s.thread("claude"), "hi")).toEqual(PAID);
+    await until(() => s.settings().claude === "team-claude");
+    (s.t.daemon.harnessAccess as unknown as { refusedUntil: Map<string, number> }).refusedUntil.set("claude-acp", Date.now());
+    await s.look();
+    expect(s.settings().claude).toBe("team-claude");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+    s.login("claude", "ok");
+    utimesSync(credentials, new Date(), new Date());
+    await s.look();
+    expect(s.settings().claude).toBeUndefined();
+  }, 30_000);
+
+  test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
+    const s = await setup({ accounts: ["claude"], inPod: true });
+    await until(() => s.settings().claude === "team-claude");
+    writeFileSync(join(s.home, ".claude/settings.json"), '{ "model": "opus", }');
+    s.provide("codex", "team-codex");
+    await s.later();
+    await until(() => s.settings().codex === "team-codex");
+    expect(readFileSync(join(s.home, ".claude/settings.json"), "utf8")).toBe('{ "model": "opus", }');
+  }, 30_000);
+
+  test("on a computer that `helm hub setup` changed, chats take the right login, and only a provider that is gone is replaced", async () => {
+    const s = await setup({ accounts: ["claude", "codex"], probeHarnesses: true });
+    const wrote = (tool: "claude" | "codex" | "antigravity", slug: string, apiKey = s.key) => setupTool(tool, {
+      homeDir: s.home, env: { HOME: s.home, SHELL: "/bin/zsh", HELM_DATA_DIR: s.t.daemon.config.dataDir }, hubUrl: s.hub.ctx.publicUrl, slug, apiKey,
+    } satisfies ToolSetupInput);
+    for (const cli of ["claude", "codex"] as const) s.provide(cli, `${cli}-exec`);
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["team-claude", "team-codex"] });
+    wrote("claude", "claude-exec");
+    wrote("codex", "codex-exec");
+    expect(await s.typeClaude()).toContain("not allowed");
+    // Not a login of this computer: the chats take the Hub, and what this person may use there.
+    for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
+    await s.look();
+    await until(() => s.settings().claude === "team-claude" && s.settings().codex === "team-codex");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+
+    // Signed in here: chats use that. The terminal stays as the person set it up.
+    for (const cli of ["claude", "codex"] as const) s.login(cli, "ok");
+    await s.look();
+    for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual([`${cli} with its own login`]);
+    expect(s.settings()).toEqual({ claude: "team-claude", codex: "team-codex" });
+
+    // With a key that is not this Helm's it is not Helm's to change. Nor is a CLI that was never set up.
+    wrote("claude", "claude-exec", "hk_SOMEBODY_ELSE");
+    unsetupTool("codex", { homeDir: s.home, env: { HOME: s.home, HELM_DATA_DIR: s.t.daemon.config.dataDir } });
+    await s.look();
+    expect(s.settings()).toEqual({ claude: "claude-exec", codex: undefined });
+
+    // `agy` has its address in the shell profile it was written to, also when helmd knows no shell.
+    s.provide("gemini", "agy-team");
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: [] });
+    wrote("antigravity", "agy-gone");
+    await s.later();
+    await until(() => readFileSync(join(s.home, ".zshrc"), "utf8").includes("/p/agy-team\""));
+    expect(existsSync(join(s.home, ".bashrc"))).toBe(false);
+  }, 30_000);
+
+  test("two providers of one type: withdrawing the allowed one switches chats, direct API and terminal settings without waiting for cache expiry", async () => {
+    const s = await setup({ accounts: [], inPod: true });
+    for (const slug of ["claude-a", "claude-b"]) s.provide("claude", slug);
+    for (const slug of ["codex-a", "codex-b"]) s.provide("codex", slug);
+    const allowed = (...allowedProviders: string[]) => s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders });
+    await allowed("claude-a", "codex-a");
+    await s.later();
+    await until(() => s.settings().claude === "claude-a" && s.settings().codex === "codex-a");
+    const claudeChat = s.thread("claude");
+    const codexChat = s.thread("codex");
+    expect(await s.say(claudeChat, "first")).toEqual(PAID);
+    expect(await s.say(codexChat, "first")).toEqual(PAID);
+
+    // Withdraw claude-a and codex-a and allow claude-b and codex-b WITHOUT refreshing the 10-second cache first.
+    await allowed("claude-b", "codex-b");
+    expect(await s.say(claudeChat, "second")).toEqual(PAID);
+    expect(await s.say(codexChat, "second")).toEqual(PAID);
+    // Direct API call (LlmRouter) with a stale cache switches to claude-b on retry too.
+    await allowed("claude-a", "codex-b");
+    await s.later();
+    await allowed("claude-b", "codex-b");
+    const router = new LlmRouter({ secrets: s.t.daemon.secrets, hub: s.t.daemon.hubClient });
+    const apiRes = await router.complete({
+      system: "Be brief.",
+      config: DEFAULT_FLAGSHIP_MODEL,
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      tools: [],
+    });
+    expect(apiRes.content).toEqual([{ type: "text", text: "paid by subscription" }]);
+    // Refreshing providers during those turns also updated the terminal settings to claude-b / codex-b.
+    await until(() => s.settings().claude === "claude-b" && s.settings().codex === "codex-b");
+    expect(await s.typeClaude()).toBe("paid by subscription");
+  }, 30_000);
+
+  test("Hub settings in ~/.claude/settings.json or ~/.codex/config.toml without cli-tools-state.json are not treated as an own login, and a real vendor key in env survives", async () => {
+    const s = await setup({ accounts: ["claude", "codex"], probeHarnesses: true });
+    for (const cli of ["claude", "codex"] as const) s.provide(cli, `${cli}-exec`);
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["team-claude", "team-codex"] });
+    // Write Hub settings directly without any cli-tools-state.json (as after a changed HELM_DATA_DIR or manual edit).
+    mkdirSync(join(s.home, ".claude"), { recursive: true });
+    writeFileSync(join(s.home, ".claude/settings.json"), JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: `${s.hub.ctx.publicUrl}/p/claude-exec`, ANTHROPIC_AUTH_TOKEN: s.key, ANTHROPIC_API_KEY: "" },
+    }));
+    mkdirSync(join(s.home, ".codex"), { recursive: true });
+    writeFileSync(join(s.home, ".codex/config.toml"), `model_provider = "helm"\n\n[model_providers.helm]\nbase_url = "${s.hub.ctx.publicUrl}/p/codex-exec/v1"\nexperimental_bearer_token = "${s.key}"\n`);
+    for (const cli of ["claude", "codex"] as const) expect(await s.say(s.thread(cli), "hi")).toEqual(PAID);
+
+    // Real vendor ANTHROPIC_API_KEY in env is not wiped out by --settings claude.json when own login is chosen.
+    const access = new HarnessAccess({
+      env: { HOME: s.home, PATH: "", ANTHROPIC_API_KEY: "sk-ant-vendor-real" },
+      clientVersion: "1",
+      logger: silentLogger,
+      hub: { agentMode: () => "own_first", agentProvider: async () => ({ ready: false, message: "none", absent: true }) },
+    });
+    const own = await access.launch("claude-acp");
+    const settingsIdx = own.args.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThanOrEqual(0);
+    const override = JSON.parse(readFileSync(own.args[settingsIdx + 1]!, "utf8")) as { env: Record<string, string> };
+    expect(override.env).toEqual({ ANTHROPIC_BASE_URL: "", ANTHROPIC_AUTH_TOKEN: "", ANTHROPIC_API_KEY: "sk-ant-vendor-real" });
+    access.stop();
+  }, 30_000);
+
+  test("overlapping provider changes serialize checkHarnesses and settle on the latest allowed provider", async () => {
+    const s = await setup({ accounts: [], inPod: true });
+    for (const slug of ["claude-a", "claude-b"]) s.provide("claude", slug);
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude-a"] });
+    await s.later();
+    await until(() => s.settings().claude === "claude-a");
+    // Fire two overlapping checks while switching claude-a -> claude-b.
+    const first = s.look();
+    await s.admin("PATCH", `/api/admin/users/${s.userId}`, { allowedProviders: ["claude-b"] });
+    await s.later();
+    const second = s.look();
+    await Promise.all([first, second]);
+    await until(() => s.settings().claude === "claude-b");
+    expect(s.settings().claude).toBe("claude-b");
   }, 30_000);
 });

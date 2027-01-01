@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { HUB_SETTING_KEY } from "@helm/protocol";
+import { asRoot } from "../../../../deploy/cloud-pods/smoke-apart";
 import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
-import { setupToolsFromEnv } from "../hub/tool-config";
+import { childEnv } from "../util/child-path";
 import { podImage as stages, podImageEnv as imageEnv, startCloudHost } from "./cloud-host";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
 import { makeMember } from "./hub-helper";
@@ -16,8 +17,6 @@ import { makeMember } from "./hub-helper";
 
 const ROOT = resolve(import.meta.dir, "../../../..");
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
-
-const failed = (tool: string, error: Error) => { throw new Error(`${tool}: ${error.message}`); };
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -36,14 +35,13 @@ const image = stages.at(-1)!;
 const env = {
   ...imageEnv,
   ...podEnv({
-    userEmail: "ada@example.com", userName: "Ada", ownerToken: "hcp_owner_token", syncKey: "sync_key_1234", hubUrl: "http://127.0.0.1:9", hubApiKey: "hk_pod_key",
-    providers: [{ type: "claude", slug: "team-claude" }, { type: "codex", slug: "team-codex" }], browserToken: "t".repeat(64),
+    userEmail: "ada@example.com", userName: "Ada", ownerToken: "hcp_owner_token", syncKey: "sync_key_1234", hubUrl: "http://127.0.0.1:9", hubApiKey: "hk_pod_key", browserToken: "t".repeat(64),
   }),
 };
 
 test("helmd knows every setting a pod is given, and there is no way in without a token", () => {
   const src = join(ROOT, "packages/daemon/src");
-  const code = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts") && !file.includes("__tests__")).map((file) => readFileSync(join(src, file), "utf8")).join("\n");
+  const code = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts") && !file.includes("__tests__")).map((file) => readFileSync(join(src, file), "utf8")).join("\n") + read("deploy/cloud-pods/start.sh");
   const names = Object.keys(env).filter((name) => name.startsWith("HELM_"));
   expect(names).toContain("HELM_PUBLIC_BROWSER_TOKEN");
   expect(names.filter((name) => !new RegExp(`\\b${name}\\b`).test(code))).toEqual([]);
@@ -59,15 +57,61 @@ test("the pod runs as a user, with its home on the data volume, and its agents s
   expect(image).not.toMatch(/no-sandbox|\|\| true/);
 });
 
-test("the images and the deploy command have every folder they are built from", () => {
-  const archived = read("deploy/cloud-pods/provision-aws.sh").match(/git archive HEAD -- (.+?) \\/)![1]!.split(" ");
+test("what an agent installs at home comes before the image's own, in Claude's shell and in Codex's login shell", () => {
+  const atHome = [".local/bin", ".bun/bin", ".cargo/bin", "go/bin"].map((dir) => `${imageEnv.HOME}/${dir}`);
+  expect(childEnv(imageEnv, "/usr/local/bin/claude", "linux").PATH!.split(":").slice(0, 5)).toEqual([...atHome, "/usr/local/sbin"]);
+  // What Debian's /etc/profile sets, before it reads ours.
+  const profile = image.match(/echo '(.+)' >\/etc\/profile\.d\/helm\.sh/)![1]!;
+  const { stdout } = Bun.spawnSync(["/bin/sh", "-c", `${profile}; echo "$PATH"`], { env: { HOME: imageEnv.HOME!, PATH: "/usr/local/bin:/usr/bin:/bin" } });
+  expect(stdout.toString().trim().split(":")).toEqual([...atHome, "/usr/local/bin", "/usr/bin", "/bin"]);
+});
+
+test("an agent in a pod is told what it has there, and to install what is missing; on another computer it isn't", async () => {
+  const pod = await startDaemon({ env: { HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD } }), laptop = await startDaemon({ env: {} });
+  cleanups.push(() => pod.stop(), () => laptop.stop());
+  const [inPod, elsewhere] = [pod, laptop].map(({ daemon: { core, runtime, cli } }) => {
+    (cli as unknown as { missing: unknown }).missing = { at: Date.now(), names: ["kubectl"] };
+    const role = core.roles.list()[0]!;
+    return runtime.systemPrompt(role, core.createThread({ roleId: role.id, title: "x" })).volatile;
+  });
+  expect(inPod).toContain("## This computer: a Cloud Pod");
+  expect(inPod).toContain("sudo apt-get install");
+  expect(inPod).toContain("Docker and Podman can't run in here");
+  expect(inPod).toMatch(/run a database as yourself, with its files in your home folder/);
+  expect(inPod).toContain("the shell: kubectl. Where the job needs one and no MCP server does the same, install it.");
+  expect(elsewhere).not.toContain("Cloud Pod\n");
+  expect(elsewhere).toContain("the shell: kubectl. Do not try them");
+  const run = (t: typeof pod) => t.daemon.cli.run({ cli: "definitely-not-a-cli" });
+  await expect(run(pod)).rejects.toThrow("Install it if the job needs it");
+  await expect(run(laptop)).rejects.toThrow("tell the owner what is missing");
+});
+
+test("agents have sudo in a pod, and helmd none of what root may do", () => {
+  const start = read("deploy/cloud-pods/start.sh");
+  expect(image).toContain("helm ALL=(ALL:ALL) NOPASSWD: ALL");
+  expect(image).toMatch(/^CMD \["\/usr\/local\/bin\/helm-pod-start"\]$/m);
+  expect(start).toMatch(/^\/usr\/bin\/sudo \/usr\/local\/bin\/helm-packages start$/m);
+  expect(start).toMatch(/^exec \/usr\/bin\/setpriv --inh-caps=-all --ambient-caps=-all \/usr\/local\/bin\/helmd$/m);
+});
+
+test("what the smoke test tries as root at the same moment are the scripts it names, whatever quotes they have", async () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "sudo"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+  const root = asRoot(async (script) => {
+    const proc = Bun.spawn(["sh", "-c", script], { env: { PATH: `${dir}:${process.env.PATH}` }, stdout: "pipe" });
+    return (await new Response(proc.stdout).text()).trim();
+  });
+  const names = Array.from({ length: 12 }, (_, i) => `it's "${i}" $HOME`);
+  expect(await Promise.all(names.map((name) => root(`sleep 0.1; printf '%s' '${name.replace("'", `'"'"'`)}'`)))).toEqual(names);
+});
+
+test("the images have every folder they are built from", () => {
   for (const name of ["pod", "agent"]) {
     const copied = [...read(`deploy/cloud-pods/Dockerfile.${name}`).matchAll(/^COPY (?!--from)(.+) \S+$/gm)].flatMap(([, from]) => from!.split(" "));
     const allowed = read(`deploy/cloud-pods/Dockerfile.${name}.dockerignore`).split("\n").filter((line) => line.startsWith("!")).map((line) => line.slice(1));
     const inside = (folders: string[]) => (path: string) => folders.some((folder) => path === folder || path.startsWith(`${folder}/`));
     expect(copied.length).toBeGreaterThan(4);
     expect(copied.filter((path) => !existsSync(join(ROOT, path)))).toEqual([]);
-    expect(copied.filter((path) => !inside(archived)(path))).toEqual([]);
     expect(copied.filter((path) => !inside(allowed)(path))).toEqual([]);
     // CI builds the images when one of these changes. Of the packages themselves it only follows what is about pods.
     const followed = (path: string) => [...read(".github/workflows/cloud-pods.yml").matchAll(/^ {6}- "(.+)"$/gm)].some(([, glob]) => new Bun.Glob(glob!).match(path) || glob === `${path}/**`);
@@ -75,33 +119,166 @@ test("the images and the deploy command have every folder they are built from", 
   }
 });
 
-test("whoever follows the build commands gets a helmd that knows its version", () => {
-  for (const file of ["provision-aws.sh", "README.md", "docker-compose.yml", "smoke.ts", "Dockerfile.pod"]) {
-    const builds = read(`deploy/cloud-pods/${file}`).match(/docker build .*Dockerfile\.pod/g)!;
-    expect([file, builds.length > 0, builds.filter((command) => !command.includes("--build-arg HELM_BUILD_VERSION="))]).toEqual([file, true, []]);
+test("whoever follows the commands gets a helmd that knows its version", () => {
+  for (const [file, command, version] of [
+    ["setup-host.sh", /^build .*Dockerfile\.pod.*/gm, '--build-arg "HELM_BUILD_VERSION=$VERSION"'],
+    ["Dockerfile.pod", /podman build .*Dockerfile\.pod/g, "--build-arg HELM_BUILD_VERSION="],
+    ["provision-aws.sh", /git archive .*setup-host\.sh.*/g, "--version"],
+    ["README.md", /git archive .*setup-host\.sh.*/g, "--version $(git describe --tags)"],
+    ["smoke.ts", /sudo .*setup-host\.sh.*/g, "--version ${VERSION}"],
+  ] as const) {
+    const commands = read(`deploy/cloud-pods/${file}`).match(command) ?? [];
+    expect([file, commands.length > 0, commands.filter((line) => !line.includes(version))]).toEqual([file, true, []]);
   }
 });
 
-test("whoever follows the commands has the firewall before any pod, and it knows the pods' networks", async () => {
-  for (const file of ["provision-aws.sh", "README.md", "docker-compose.yml"]) {
-    const before = read(`deploy/cloud-pods/${file}`).split("docker compose -f deploy/cloud-pods/docker-compose.yml up").slice(0, -1);
-    expect([file, before.length > 0, before.filter((text) => !text.includes("sudo sh deploy/cloud-pods/firewall.sh"))]).toEqual([file, true, []]);
-  }
+test("a machine that is set up again without a version keeps the one it has", () => {
+  const dir = tempDir(), settings = join(dir, "helm-cloud.env"), setup = read("deploy/cloud-pods/setup-host.sh");
+  writeFileSync(settings, 'HELM_CLOUD_VERSION="v0.2.18"\n');
+  const lines = [/^saved\(\) \{[\s\S]*?^\}/m, /^VERSION="\$\{VERSION:-.*$/m].map((line) => setup.match(line)![0]);
+  const versionOf = (given: string) => Bun.spawnSync(["bash", "-euo", "pipefail", "-c", `SETTINGS=${settings}; VERSION="${given}"; ${lines.join("\n")}\necho "$VERSION"`], { cwd: dir }).stdout.toString().trim();
+  expect([versionOf(""), versionOf("v0.3.0")]).toEqual(["v0.2.18", "v0.3.0"]);
+  // Only what was built and started is in use.
+  expect(setup.indexOf('save HELM_CLOUD_VERSION "$VERSION"')).toBeGreaterThan(setup.indexOf("systemctl restart helm-cloud-agent.service"));
+});
+
+/** helm-packages in a folder of its own, with an apt that only keeps a list. */
+function packages() {
+  const dir = tempDir(), bin = join(dir, "bin"), store = join(dir, "data"), system = join(dir, "system");
+  for (const folder of [bin, store, system]) mkdirSync(folder);
+  const script = join(bin, "helm-packages");
+  writeFileSync(script, read("deploy/cloud-pods/helm-packages").replace("STORE=/data/apt", `STORE=${store}`)
+    .replace("IMAGE=/usr/local/share/helm/packages", `IMAGE=${dir}/image`).replace("DONE=/var/lib/helm-packages-restored", `DONE=${system}/done`));
+  const tools = {
+    // `hold` keeps it waiting, like a large package does.
+    "apt-get": `echo "apt-get $*" >> ${dir}/calls
+[ "$1" = install ] || exit 0; shift
+for package; do case "$package" in -*|Dpkg*) ;; *) while [ -e ${dir}/hold ]; do sleep 0.02; done; [ "$package" != gone ] || exit 100; echo "$package" >> ${system}/installed; esac; done
+helm-packages save`,
+    "apt-mark": `cat ${dir}/image; touch ${system}/installed; cat ${system}/installed`,
+    dpkg: `echo "dpkg $*" >> ${dir}/calls`,
+    tar: `while [ $# -gt 1 ] && [ "$1" != -cf ]; do shift; done; [ "$1" != -cf ] || touch "$2"`,
+    // macOS has none.
+    flock: `exec perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!' "$1"`,
+  };
+  for (const [name, body] of Object.entries(tools)) writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+  for (const name of readdirSync(bin)) chmodSync(join(bin, name), 0o755);
+  writeFileSync(join(dir, "image"), "bash\ncurl\n");
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const run = async (...command: string[]) => {
+    const proc = Bun.spawn(command, { env, stderr: "pipe" });
+    expect([await new Response(proc.stderr).text(), await proc.exited]).toEqual(["", 0]);
+  };
+  const lines = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : []);
+  return {
+    run, hold: join(dir, "hold"), calls: () => lines(join(dir, "calls")), kept: () => lines(join(store, "packages")), missing: () => lines(join(store, "missing")),
+    installed: () => lines(join(system, "installed")).sort(), done: () => existsSync(join(system, "done")),
+    newContainer: () => { rmSync(system, { recursive: true }); mkdirSync(system); },
+  };
+}
+
+test("what was installed with apt is not forgotten, whatever happens while it is put back", async () => {
+  const p = packages();
+  const start = () => p.run("helm-packages", "start");
+  await start();
+  await until(p.done);
+  await p.run("apt-get", "install", "jq", "tree", "gone-later");
+  expect(p.kept()).toEqual(["gone-later", "jq", "tree"]);
+
+  // Somebody installs another one meanwhile, and the container ends before the old ones are back.
+  p.newContainer();
+  writeFileSync(p.hold, "");
+  await start();
+  await until(() => p.calls().some((call) => call.includes("--no-download")));
+  await Bun.write(join(p.hold, "../system/installed"), "bc\n");
+  await p.run("helm-packages", "save");
+  expect(p.kept()).toEqual(["bc", "gone-later", "jq", "tree"]);
+  rmSync(p.hold);
+  await until(p.done);
+  await until(() => p.installed().length > 3);
+  expect(p.kept()).toEqual(["bc", "gone-later", "jq", "tree"]);
+  // A package that a restart cut off is finished first: until then apt installs nothing.
+  const calls = p.calls();
+  const last = calls.findLastIndex((call) => call.startsWith("dpkg"));
+  expect(calls[last]).toContain("--configure -a");
+  expect(calls[last + 1]).toContain("--no-download");
+
+  // What is removed when all are back stays away.
+  await Bun.write(join(p.hold, "../system/installed"), "bc\njq\n");
+  await p.run("helm-packages", "save");
+  expect(p.kept()).toEqual(["bc", "jq"]);
+});
+
+test("a host has the firewall before any pod, and it knows the pods' networks", async () => {
+  const setup = read("deploy/cloud-pods/setup-host.sh");
+  const [rules, start] = ["nft -f /etc/helm-pods.nft\n", "systemctl restart helm-cloud-agent.service"].map((command) => setup.indexOf(command));
+  expect(rules).toBeGreaterThan(0);
+  expect(start).toBeGreaterThan(rules!);
+  // After a start of the machine only the agent starts pods, and not without the rules or the disks.
+  expect(setup).toMatch(/^for unit in .*podman-restart\.service.*; do\n(  #.*\n)*  if .*; then systemctl disable -q --now "\$unit"; fi\ndone$/m);
+  expect(setup).toMatch(/^Requires=helm-pods-firewall\.service$/m);
+  expect(setup).toMatch(/^RequiresMountsFor=\$ROOT \$WORKSPACES$/m);
   const c = await cloud();
   await c.asOwner("POST", "/api/cloud/pod/ensure", {});
-  const create = c.docker.calls.find(([what, how]) => what === "network" && how === "create")!;
-  const [, prefix] = read("deploy/cloud-pods/firewall.sh").match(/ip saddr != (\d+\.\d+\.)0\.0\/16 accept/)!;
+  const create = c.podman.calls.find(([what, how]) => what === "network" && how === "create")!;
+  const [, prefix] = setup.match(/^PODS=(\d+\.\d+\.)0\.0\/16 /m)!;
   expect(create[create.indexOf("--subnet") + 1]).toStartWith(prefix!);
 });
 
-test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
-  const home = tempDir();
-  mkdirSync(join(home, ".claude"));
-  writeFileSync(join(home, ".claude/settings.json"), '{ "model": "opus", }');
-  const t = await startDaemon({ env: { HOME: home, HELM_DATA_DIR: home, HELM_HUB_URL: "http://127.0.0.1:9", HELM_HUB_API_KEY: "hk_first", HELM_HUB_TOOLS: "claude=c,codex=x" } });
-  cleanups.push(() => t.stop());
-  expect(readFileSync(join(home, ".claude/settings.json"), "utf8")).toBe('{ "model": "opus", }');
-  expect(readFileSync(join(home, ".codex/config.toml"), "utf8")).toContain("http://127.0.0.1:9/p/x/v1");
+test("nothing but the pods' own table is needed to keep them from each other, and ufw lets them out", () => {
+  const setup = read("deploy/cloud-pods/setup-host.sh");
+  // Podman's rules against it are gone after `iptables -F`. smoke-apart.ts tries that.
+  expect(setup.match(/^ *ip saddr \$PODS ip daddr \$PODS .*$/gm)?.map((rule) => rule.trim())).toEqual(["ip saddr $PODS ip daddr $PODS fib daddr . iif oif exists accept"]);
+  const ufw = setup.indexOf("ufw route allow from");
+  expect(ufw).toBeGreaterThan(0);
+  expect(setup.indexOf("\nbuild deploy/")).toBeGreaterThan(ufw); // Building needs the internet too.
+});
+
+test("a machine on AWS from before is no machine for these pods, and one that was stopped starts again", async () => {
+  const bin = tempDir(), home = tempDir(), log = join(home, "calls"), account = join(home, "account");
+  mkdirSync(join(home, ".ssh"));
+  writeFileSync(join(home, ".ssh/id_ed25519.pub"), "ssh-ed25519 AAAA test");
+  writeFileSync(join(bin, "curl"), "#!/bin/sh\necho 192.0.2.1\n");
+  // `account` has a line for each machine: name, id, state and the volume at /dev/sdf.
+  writeFileSync(join(bin, "aws"), `#!/bin/bash
+echo "$*" >> ${log}
+find() { while read -r name id state volume; do if [[ " $* " == *"$name"* || " $* " == *"$id"* ]]; then echo "\${!FIELD}"; return; fi; done < ${account}; echo None; }
+case "$*" in
+  *"describe-instances"*Values=pending*) [[ "$*" =~ tag:Name,Values=([^\ ]+) ]]; while read -r name id _; do [[ $name == "\${BASH_REMATCH[1]}" ]] && echo "$id" && exit; done < ${account}; echo None ;;
+  *"describe-instances"*State.Name*) FIELD=state find "$@" ;;
+  *"describe-instances"*VolumeId*) FIELD=volume find "$@" ;;
+  *"describe-instances"*) echo an-answer ;;
+  *"run-instances"*) echo "helm-pods-us-east-1 i-new running vol-0new" >> ${account}; echo i-new ;;
+  *) echo an-answer ;;
+esac
+`);
+  for (const tool of ["aws", "curl"]) chmodSync(join(bin, tool), 0o755);
+  const provision = async (machines: string) => {
+    writeFileSync(account, machines);
+    writeFileSync(log, "");
+    const script = Bun.spawn(["bash", join(ROOT, "deploy/cloud-pods/provision-aws.sh"), "--region", "us-east-1", "--no-efs"], {
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: home }, stdout: "pipe", stderr: "pipe",
+    });
+    const [out, err, code] = await Promise.all([new Response(script.stdout).text(), new Response(script.stderr).text(), script.exited]);
+    return { out, err, code, calls: readFileSync(log, "utf8") };
+  };
+  const old = "helm-cloud-host-us-east-1 i-old stopped None\n";
+
+  const first = await provision(old);
+  expect([first.err, first.code]).toEqual(["", 0]);
+  expect(first.calls).toContain("run-instances");
+  expect(first.calls).not.toContain("i-old");
+  expect(first.out).toContain("--disk /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol0new");
+
+  const again = await provision(`${old}helm-pods-us-east-1 i-ours stopped vol-0ours\n`);
+  expect(again.calls).not.toContain("run-instances");
+  expect(again.calls).toContain("start-instances --region us-east-1 --instance-ids i-ours");
+  expect(again.out).toContain("nvme-Amazon_Elastic_Block_Store_vol0ours");
+
+  const other = await provision("helm-pods-us-east-1 i-other running None\n");
+  expect(other.code).toBe(1);
+  expect(other.err).toContain("i-other is called helm-pods-us-east-1 and has no disk for the pods");
+  expect(other.out).not.toContain("setup-host.sh");
 });
 
 const workIn = async ({ daemon }: Awaited<ReturnType<typeof startDaemon>>) =>
@@ -144,26 +321,6 @@ test("a pod counts only its own runs as work, not those synced from other comput
   expect(await activeRuns()).toBe(1);
 });
 
-test("Claude Code and Codex work through the Hub, and get their own login back when the Hub stops offering it", () => {
-  const home = tempDir();
-  const pod = { ...env, HOME: home, HELM_DATA_DIR: home };
-  const claude = () => JSON.parse(readFileSync(join(home, ".claude/settings.json"), "utf8")).env ?? {};
-  const codex = () => readFileSync(join(home, ".codex/config.toml"), "utf8");
-  setupToolsFromEnv(pod, failed);
-  expect(claude()).toMatchObject({ ANTHROPIC_BASE_URL: "http://127.0.0.1:9/p/team-claude", ANTHROPIC_AUTH_TOKEN: "hk_pod_key" });
-  expect(Bun.TOML.parse(codex())).toMatchObject({
-    model_provider: "helm", model_providers: { helm: { base_url: "http://127.0.0.1:9/p/team-codex/v1", experimental_bearer_token: "hk_pod_key" } },
-  });
-  setupToolsFromEnv({ ...pod, HELM_HUB_API_KEY: "hk_next", HELM_HUB_TOOLS: "claude=team-claude" }, failed);
-  expect(claude().ANTHROPIC_AUTH_TOKEN).toBe("hk_next");
-  expect(Bun.TOML.parse(codex())).toEqual({});
-
-  // Only a pod has the variable. A computer's own CLI settings are its owner's.
-  const laptop = tempDir();
-  setupToolsFromEnv({ ...pod, HOME: laptop, HELM_DATA_DIR: laptop, HELM_HUB_TOOLS: undefined }, failed);
-  expect(readdirSync(laptop)).toEqual([]);
-});
-
 test("a pod uses the Hub key it was started with, also after another one, and keeps it out of the shared secrets", async () => {
   const home = tempDir();
   const t = await startDaemon({ env: { HOME: home, HELM_DATA_DIR: home, HELM_HUB_URL: "http://127.0.0.1:9", HELM_HUB_API_KEY: "hk_first" } });
@@ -193,7 +350,7 @@ test("a pod is on its Hub without changing the Hub settings it shares with the o
 /** A Hub, a Cloud Pod Agent and a laptop. */
 async function cloud() {
   const root = tempDir();
-  const { docker, agent, host, pod } = startCloudHost(root, cleanups);
+  const { podman, agent, host, pod } = startCloudHost(root, cleanups);
   const hub = createHubServer({ dataDir: join(root, "hub"), env: {}, log: () => {} });
   const hubUrl = `http://127.0.0.1:${hub.listen(0).port}`;
   cleanups.push(() => hub.close());
@@ -211,7 +368,7 @@ async function cloud() {
   const laptop = await startDaemon({ env: { HOME: home, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: userKey, HELM_CLOUD_WORKSPACE_DIR: laptopFolder } });
   cleanups.push(() => laptop.stop());
   return {
-    root, docker, agent, laptop, laptopFolder, hubUrl, userKey,
+    root, podman, agent, laptop, laptopFolder, hubUrl, userKey,
     workspace: join(root, "efs", userDir, "workspace"),
     asOwner: (method: string, path: string, body?: unknown) => call(userKey, method, path, body),
     /** Through the Hub and the agent, as an app does it. */
@@ -250,16 +407,16 @@ test("the pod's /workspace is the owner's Cloud folder, and its files survive a 
   writeFileSync(inPod("late.md"), "late");
   rmSync(onLaptop("plan.md"));
   writeFileSync(onLaptop("report.md"), "edited");
-  c.docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  c.podman.images["helm-cloud-pod:latest"] = "sha256:two";
   await c.agent.reconcile();
-  expect(c.docker.did("run").filter((name) => !name.endsWith("-browser"))).toHaveLength(2);
+  expect(c.podman.did("run").filter((name) => !name.endsWith("-browser"))).toHaveLength(2);
   await syncLaptop();
   expect(await c.syncPod()).toEqual({ uploaded: 1, downloaded: 1, deleted: 1, conflicts: 0 });
   expect([existsSync(inPod("plan.md")), readFileSync(inPod("report.md"), "utf8")]).toEqual([false, "edited"]);
   expect(await syncLaptop()).toEqual({ ...nothing, downloaded: 1 });
 
   // The network disk isn't mounted: the agent makes an empty folder in its place, which says nothing about the owner's files.
-  c.docker.images["helm-cloud-pod:latest"] = "sha256:three";
+  c.podman.images["helm-cloud-pod:latest"] = "sha256:three";
   renameSync(join(c.root, "efs"), join(c.root, "efs-away"));
   await c.agent.reconcile();
   expect(existsSync(c.workspace)).toBe(true);

@@ -6,7 +6,8 @@
  * from known install locations (`/opt/homebrew/bin/npx`) then fail as soon as
  * they re-resolve a sibling runtime: `#!/usr/bin/env node` exits 127 because
  * `node` is not on PATH. Every child gets the launched binary's own directory
- * first, the inherited PATH, then standard package-manager / user tool dirs.
+ * (before the system's), the inherited PATH, then standard package-manager /
+ * user tool dirs.
  */
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -24,6 +25,7 @@ const HOME_TOOL_DIRS = [
   ".mise/shims",
   ".local/share/mise/shims",
   ".cargo/bin",
+  "go/bin",
   ".npm-global/bin",
   ".opencode/bin",
 ];
@@ -66,11 +68,13 @@ function newestManagedNodeBin(home: string): string | undefined {
 
 /**
  * Child-process PATH, deduplicated in priority order:
- * 1. `dirname(command)` when `command` is absolute (sibling runtimes like `node` next to `npx`),
+ * 1. `dirname(command)` when `command` is absolute (sibling runtimes like `node` next to `npx`), unless `basePath` already has it
+ *    before the system dirs. An agent's shell inherits this, so an order the owner or the Cloud Pod's image chose stays as it is;
+ *    Helm.app opened from the Dock gives helmd launchd's system dirs first, and there Homebrew's `npx` has to find Homebrew's `python3`,
  * 2. every entry of `basePath`,
  * 3. on POSIX: Homebrew/local prefixes, existing per-user tool dirs, the newest nvm/fnm node
  *    (only if no dir so far contains `node`), and the system dirs.
- * Windows keeps the inherited PATH and only prepends the command's directory.
+ * Windows gets only the first two.
  */
 export function buildChildPath(
   basePath: string | undefined,
@@ -82,15 +86,20 @@ export function buildChildPath(
   const p = platform === "win32" ? win32 : posix;
   const dirs: string[] = [];
   const seen = new Set<string>();
+  const key = (dir: string) => (platform === "win32" ? dir.toLowerCase() : dir);
   const add = (dir: string | undefined) => {
-    if (!dir) return;
-    const key = platform === "win32" ? dir.toLowerCase() : dir;
-    if (seen.has(key)) return;
-    seen.add(key);
+    if (!dir || seen.has(key(dir))) return;
+    seen.add(key(dir));
     dirs.push(dir);
   };
-  if (command && p.isAbsolute(command)) add(p.dirname(command));
-  for (const dir of (basePath ?? "").split(p.delimiter)) add(dir);
+  const inherited = (basePath ?? "").split(p.delimiter);
+  if (command && p.isAbsolute(command)) {
+    const own = p.dirname(command);
+    const at = inherited.findIndex((dir) => key(dir) === key(own));
+    const isSystem = (dir: string) => POSIX_SYSTEM_DIRS.includes(dir);
+    if (at < 0 || (!isSystem(own) && inherited.slice(0, at).some(isSystem))) add(own);
+  }
+  for (const dir of inherited) add(dir);
   if (platform === "win32") return dirs.join(p.delimiter);
 
   for (const dir of options?.prefixDirs ?? POSIX_PREFIX_DIRS) add(dir);

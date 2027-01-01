@@ -20,9 +20,7 @@ import {
   RUN_BEAT_MS,
   IDLE_BEAT_MS,
   SLEEP_GAP_MS,
-  type AgentRun,
   type ModelConfig,
-  type OpLogEntry,
   type PodId,
   type RunBeatRequest,
   type RunClaimRequest,
@@ -394,15 +392,6 @@ export interface Scenario {
   actions: Action[];
 }
 
-interface ActiveWork {
-  podId: PodId;
-  runId: string;
-  epoch: number;
-  kind: "llm" | "tool";
-  startedAt: number;
-  pid?: number;
-}
-
 interface SentRecord {
   tag: string;
   messageId: string;
@@ -411,7 +400,7 @@ interface SentRecord {
   sentOnPod: PodId;
   delivery: "steer" | "followup";
   steered: boolean;
-  initialRunId?: string;
+  initialRunId?: RunId;
   knownTagsBeforeSend: Set<string>;
 }
 
@@ -692,7 +681,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
           return (pod.syncNext ??= pod.syncInflight.catch(() => undefined).then(() => {
             pod.syncNext = undefined;
             return makeRunHub(pod)?.sync();
-          }));
+          }).then(() => undefined));
         }
         const run = doPodSync(pod).finally(() => {
           pod.syncInflight = undefined;
@@ -880,6 +869,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
                 { type: "tool_use", id: toolCallId, name: "helm_wait_for_computer", input: {} },
               ],
               usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+              costUsd: 0,
             };
           } else if (alreadyCalledWait) {
             const handoffText = `WAITING_FOR_ORIGINAL(${unanswered.join(",")})`;
@@ -890,6 +880,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
               stopReason: "end_turn",
               content: [{ type: "text", text: handoffText }],
               usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+              costUsd: 0,
             };
           } else if (completedTools < prof.toolRounds) {
             const part1 = `WORK(${unanswered.join(",")}) `;
@@ -905,6 +896,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
                 { type: "tool_use", id: toolCallId, name: "work_tool", input: { step: completedTools + 1, durationMs: prof.toolMs, tag: primaryTag } },
               ],
               usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+              costUsd: 0,
             };
           } else {
             const ans = `ANS(${unanswered.join(",")})`;
@@ -918,6 +910,7 @@ export async function runScenario(scenario: Scenario, opts: { verbose?: boolean 
               stopReason: "end_turn",
               content: [{ type: "text", text: ans }],
               usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+              costUsd: 0,
             };
           }
         } finally {
