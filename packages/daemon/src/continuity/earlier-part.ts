@@ -74,7 +74,7 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
     "Rules:",
     "- Before you repeat a step with an unknown result, check the real state first (the file, the repository, the service).",
     "- A step that cannot be undone or that others see (a message, a payment, a deploy, a delete): do not repeat it. If you cannot check whether it happened, ask the owner.",
-    ...(moved ? ["- Only files in the synced Cloud folder came along. Other files and the processes of that computer are not here."] : []),
+    ...(moved ? ["- Only files in the synced Cloud folder came along, and the newest of them may have stayed behind: look whether a file is here, and as you expect it, before you build on it. Other files and the processes of that computer are not here."] : []),
     "</helm-go-on>",
   ].join("\n");
 }

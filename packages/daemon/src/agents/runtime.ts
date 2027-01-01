@@ -248,7 +248,7 @@ const LIVE_TEXT_CHARS = 8_000;
 /** Most tool calls per live run that keep their input and output, and most shown by debug inspection. */
 const LIVE_TOOL_CALLS = 100;
 /** Characters of tool input and output that `liveMessages` carries, newest call first: under a second at 1 Mbit/s. */
-const LIVE_TOOL_BUDGET_CHARS = 100_000;
+export const LIVE_TOOL_BUDGET_CHARS = 100_000;
 
 /** What a run has streamed so far (any harness), kept only while it is active. */
 interface LiveTrace {
@@ -383,6 +383,12 @@ export class AgentRuntime {
   /** Harness processes of this pod, with the runs each one works on. */
   harnessProcesses(): { pid: number; runIds: string[] }[] {
     return this.acp?.processes() ?? [];
+  }
+
+  /** The harness process that `run` would share with other runs when it starts now. */
+  harnessProcessFor(run: AgentRun): number | undefined {
+    const role = this.deps.core.getRole(run.agentId);
+    return role?.modelConfig.provider === "acp" ? this.acp?.processFor(this.deps.roleHere(role)) : undefined;
   }
 
   /**

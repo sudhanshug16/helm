@@ -21,6 +21,8 @@ const sizeOf = (step: RunStep): number => (step.kind === "text" ? step.text.leng
 export class RunRecorder {
   rev = 0;
   chars = 0;
+  private base = 0;
+  private movable = true;
   private readonly steps = new Map<string, RunStep>();
   private readonly sizes = new Map<string, number>();
   private lastId?: string;
@@ -34,7 +36,7 @@ export class RunRecorder {
     if (e.type === "message.tool_call") {
       const id = `tool:${e.toolCall.id}`;
       const known = this.steps.get(id);
-      this.put({ kind: "tool", id, messageId: e.messageId, call: previewToolCall(e.toolCall, CHECKPOINT_VALUE_CHARS) });
+      this.put({ kind: "tool", id, messageId: e.messageId, rev: this.rev, call: previewToolCall(e.toolCall, CHECKPOINT_VALUE_CHARS) });
       return known?.kind !== "tool" || known.call.status !== e.toolCall.status;
     }
     for (let rest = e.delta; rest;) {
@@ -42,14 +44,16 @@ export class RunRecorder {
       const open = last?.kind === "text" && last.messageId === e.messageId && last.text.length < CHECKPOINT_VALUE_CHARS ? last : undefined;
       const room = CHECKPOINT_VALUE_CHARS - (open?.text.length ?? 0);
       const text = (open?.text ?? "") + rest.slice(0, room);
-      this.put({ kind: "text", id: open?.id ?? `text:${++this.texts}`, messageId: e.messageId, text });
+      this.put({ kind: "text", id: open?.id ?? `text:${++this.texts}`, messageId: e.messageId, rev: this.rev, text });
       rest = rest.slice(room);
     }
     return false;
   }
 
   snapshot(movable: boolean): RunCheckpoint {
-    return { ...this.of, rev: this.rev, movable, steps: [...this.steps.values()] };
+    if (movable !== this.movable) this.rev++;
+    this.movable = movable;
+    return { ...this.of, rev: this.rev, base: this.base, after: 0, movable, steps: [...this.steps.values()] };
   }
 
   private put(step: RunStep): void {
@@ -70,11 +74,14 @@ export class RunRecorder {
     const enough = () => this.chars <= CHECKPOINT_MAX_CHARS * 0.9;
     for (const step of [...this.steps.values()]) {
       if (enough()) return;
-      if (step.kind === "tool" && step.id !== this.lastId) this.set({ ...step, call: withoutValues(step.call) });
+      if (step.kind !== "tool" || step.id === this.lastId) continue;
+      const smaller = { ...step, rev: this.rev, call: withoutValues(step.call) };
+      if (sizeOf(smaller) < sizeOf(step)) this.set(smaller);
     }
     for (const step of [...this.steps.values()]) {
       if (enough()) return;
       if (step.id === this.lastId) continue;
+      this.base = this.rev;
       this.chars -= this.sizes.get(step.id) ?? 0;
       this.sizes.delete(step.id);
       this.steps.delete(step.id);

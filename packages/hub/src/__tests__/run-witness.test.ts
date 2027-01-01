@@ -31,15 +31,17 @@ afterEach(async () => {
 });
 
 const checkpoint = (over: Partial<RunCheckpoint> = {}): RunCheckpoint => ({
-  runId: newId("run") as RunId, threadId: newId("thread") as ThreadId, podId: laptop, epoch: 1, rev: 1, movable: true, steps: [], ...over,
+  runId: newId("run") as RunId, threadId: newId("thread") as ThreadId, podId: laptop, epoch: 1, rev: 1, base: 0, after: 0, movable: true, steps: [], ...over,
 });
+let sent = 0;
 const beat = async (key: string, body: Json) => {
-  const res = await call(hub, "POST", HUB_RUN_BEAT_PATH, { key, body });
+  const res = await call(hub, "POST", HUB_RUN_BEAT_PATH, { key, body: { sentAt: ++sent, have: {}, ...body } });
   expect(res.status).toBe(200);
   return RunBeatResponse.parse(res.json);
 };
+/** `podId` claims epoch `epoch`, above the laptop's. */
 const claim = async (key: string, runId: string, epoch: number, podId: string) => {
-  const res = await call(hub, "POST", HUB_RUN_CLAIM_PATH, { key, body: { runId, epoch, podId } });
+  const res = await call(hub, "POST", HUB_RUN_CLAIM_PATH, { key, body: { runId, epoch, podId, sentAt: ++sent, from: { epoch: epoch - 1, podId: laptop }, silentMs: 0 } });
   expect(res.status).toBe(200);
   return RunClaimResponse.parse(res.json);
 };
@@ -55,7 +57,7 @@ const pull = async (key: string, cursor: Json, limit = 500) =>
 
 describe("runs on several computers, witnessed by the Hub", () => {
   test("a lid closes, another computer goes on, and the first one learns it when it wakes", async () => {
-    const c = checkpoint({ steps: [{ kind: "text", id: "t1", messageId: newId("message") as never, text: "half an ans" }] });
+    const c = checkpoint({ steps: [{ kind: "text", id: "t1", rev: 1, messageId: newId("message") as never, text: "half an ans" }] });
     const working = [{ runId: c.runId, epoch: 1 }];
     await beat(alice.key, { podId: laptop, podName: "Laptop", checkpoints: [c], working });
     await beat(alice.key, { podId: laptop, leaving: "sleep", working });
@@ -65,8 +67,9 @@ describe("runs on several computers, witnessed by the Hub", () => {
     expect(seen.checkpoints).toEqual([c]);
     expect((await claim(alice.key, c.runId, 2, server)).ok).toBe(true);
 
+    await beat(alice.key, { podId: server, working: [{ runId: c.runId, epoch: 2 }] });
     const woke = await beat(alice.key, { podId: laptop, working, checkpoints: [{ ...c, rev: 2 }] });
-    expect(woke.lost).toEqual([{ runId: c.runId, epoch: 2, podId: server }]);
+    expect(woke.lost).toEqual([{ runId: c.runId, epoch: 2, podId: server, decided: true }]);
   });
 
   test("one user's runs, computers and ops are nothing to another user, even with the same ids", async () => {
@@ -131,13 +134,13 @@ describe("runs on several computers, witnessed by the Hub", () => {
     const working = [{ runId: c.runId, epoch: 1 }];
     await beat(alice.key, { podId: laptop, checkpoints: [c], working });
     await push(alice.key, [op(server, c.runId, "agent_runs", { status: "queued", epoch: 2, pod_id: server })]);
-    expect((await beat(alice.key, { podId: laptop, working })).lost).toEqual([{ runId: c.runId, epoch: 2, podId: server }]);
+    expect((await beat(alice.key, { podId: laptop, working })).lost).toEqual([{ runId: c.runId, epoch: 2, podId: server, decided: true }]);
   });
 
   test("only a user's own valid key gets in, and no longer once the user is disabled", async () => {
     const send = (key?: string) => Promise.all([
-      call(hub, "POST", HUB_RUN_BEAT_PATH, { key, body: { podId: laptop } }),
-      call(hub, "POST", HUB_RUN_CLAIM_PATH, { key, body: { runId: newId("run"), epoch: 2, podId: laptop } }),
+      call(hub, "POST", HUB_RUN_BEAT_PATH, { key, body: { podId: laptop, sentAt: 1 } }),
+      call(hub, "POST", HUB_RUN_CLAIM_PATH, { key, body: { runId: newId("run"), epoch: 2, podId: laptop, sentAt: 2, from: { epoch: 1, podId: laptop }, silentMs: 0 } }),
     ]).then((r) => r.map((x) => x.status));
     expect(await send()).toEqual([401, 401]);
     expect(await send("hk_wrong")).toEqual([401, 401]);
@@ -149,10 +152,10 @@ describe("runs on several computers, witnessed by the Hub", () => {
   });
 
   test("a beat that is too large or malformed is refused and changes nothing", async () => {
-    const big = checkpoint({ steps: [{ kind: "text", id: "t", messageId: newId("message") as never, text: "x".repeat(RUN_BEAT_MAX_BYTES) }] });
-    expect((await call(hub, "POST", HUB_RUN_BEAT_PATH, { key: alice.key, body: { podId: laptop, checkpoints: [big] } })).status).toBe(413);
-    expect((await call(hub, "POST", HUB_RUN_BEAT_PATH, { key: alice.key, body: { podId: "laptop" } })).status).toBe(400);
-    expect((await call(hub, "POST", HUB_RUN_CLAIM_PATH, { key: alice.key, body: { runId: big.runId, epoch: 0, podId: laptop } })).status).toBe(400);
+    const big = checkpoint({ steps: [{ kind: "text", id: "t", rev: 1, messageId: newId("message") as never, text: "x".repeat(RUN_BEAT_MAX_BYTES) }] });
+    expect((await call(hub, "POST", HUB_RUN_BEAT_PATH, { key: alice.key, body: { podId: laptop, sentAt: 1, checkpoints: [big] } })).status).toBe(413);
+    expect((await call(hub, "POST", HUB_RUN_BEAT_PATH, { key: alice.key, body: { podId: "laptop", sentAt: 1 } })).status).toBe(400);
+    expect((await call(hub, "POST", HUB_RUN_CLAIM_PATH, { key: alice.key, body: { runId: big.runId, epoch: 0, podId: laptop, sentAt: 1, from: { epoch: 1, podId: laptop }, silentMs: 0 } })).status).toBe(400);
     const seen = await beat(alice.key, { podId: server });
     expect(seen.pods.map((p) => p.podId)).toEqual([server]);
     expect(seen.checkpoints).toEqual([]);
@@ -192,8 +195,8 @@ describe("what the Hub keeps for each user", () => {
   test("a disabled user's runs are dropped, and everybody's after a day of silence", () => {
     let now = 1_000_000;
     const w = new RunWitnesses(hub.store, () => now);
-    const see = (userId: string) => w.beat(userId, RunBeatRequest.parse({ podId: server })).checkpoints.length;
-    const work = (userId: string) => w.beat(userId, RunBeatRequest.parse({ podId: laptop, checkpoints: [checkpoint()] }));
+    const see = (userId: string) => w.beat(userId, RunBeatRequest.parse({ podId: server, sentAt: ++sent, have: {} })).checkpoints.length;
+    const work = (userId: string) => w.beat(userId, RunBeatRequest.parse({ podId: laptop, sentAt: ++sent, checkpoints: [checkpoint()] }));
     work(alice.userId);
     work(bob.userId);
     hub.store.updateUser(alice.userId, { disabled: true });

@@ -1,107 +1,151 @@
 import {
+  BEAT_RETRY_MS,
+  checkpointAfter,
+  holdKey,
+  OWNER_STOPS_MS,
+  POD_SILENT_MS,
   RUN_BEAT_MAX_BYTES,
   RunBeatResponse,
   RunClaimResponse,
+  WITNESS_KEEPS_MS,
+  type PodId,
+  type PodWord,
   type RunBeatRequest,
   type RunCheckpoint,
-  type RunHolder,
+  type RunClaimRequest,
   type RunWitness,
 } from "@helm/protocol";
 import { errorMessage, type Logger } from "../util/log";
+import type { Clock } from "./clock";
 
 /** The Hub, or a pod this one reaches directly. */
 export interface Witness {
   /** `hub`, or the pod's address. */
   id: string;
   podId?: string;
-  /** Sends a beat or a claim. Throws when no answer came; a `WitnessBusy` did reach it. */
+  /** Sends a beat or a claim. Throws when no answer came. */
   post(what: "beat" | "claim", body: unknown, timeoutMs: number): Promise<unknown>;
   /** Get the ops it has and this pod lacks, and the other way round. */
   sync(): Promise<unknown>;
 }
 
-/** It answered, but not now (429, 413). */
-export class WitnessBusy extends Error {}
+export const HUB = "hub";
 
-export interface Answer {
+export interface Answer extends Pick<RunBeatResponse, "lost" | "checkpoints" | "opsCursor"> {
   witness: Witness;
-  lost: RunHolder[];
+}
+
+/** What a beat says, before it is cut to what one witness still needs. */
+export interface BeatBody extends Pick<RunBeatRequest, "podName" | "leaving" | "working" | "claims"> {
   checkpoints: RunCheckpoint[];
-  opsCursor?: Record<string, number>;
+  /** `at`: when it ended. */
+  ended: (RunBeatRequest["ended"][number] & { at: number })[];
+}
+
+/** What must survive a restart of helmd: who might let somebody else go on with this pod's runs. */
+export interface KnownWitness {
+  name: string;
+  /** When the last beat it answered was sent. */
+  okAt: number;
+  alone: boolean;
+  /** Whom it takes for this pod's witnesses. */
+  names: string[];
 }
 
 interface State {
-  /** What it has of this pod's runs: `runId:epoch` → rev. */
-  sent: Map<string, number>;
-  /** When it may get checkpoints again, so that a long turn does not send megabytes every beat. */
-  sendAt: number;
-  resendAt: number;
+  /** `hub`, or its pod id once that is known. */
+  name?: string;
+  okAt: number;
+  alone: boolean;
+  /** Whom it was told are this pod's witnesses: the list it confirmed last, and later ones it may have got. */
+  lists: { n: number; names: string[] }[];
+  /** When that began, for one that never answered. */
+  toldAt: number;
+  /** What it has of this pod's runs, by `holdKey`. Unknown: it may have been restarted. */
+  got?: Record<string, number>;
   busy: boolean;
   failures: number;
   retryAt: number;
-  heard?: { at: number; pods: RunBeatResponse["pods"] };
-  /** Pods it said nothing about, and since when. Only the Hub hears every pod. */
-  absent: Map<string, number>;
+  heard?: { at: number; pods: PodWord[]; listeningMs: number };
 }
 
-const REQUEST_TIMEOUT_MS = 5_000;
-const MAX_RETRY_MS = 30_000;
 /** A beat holds at most this many characters of checkpoints; JSON in UTF-8 can take more bytes than characters. */
 const BEAT_CHARS = RUN_BEAT_MAX_BYTES / 3;
-/** Checkpoint characters for each millisecond of rest after sending them. */
-const PACE = 100;
-/** Everything again after this long: a witness that was restarted forgot it. */
-const RESEND_MS = 60_000;
 
-const keyOf = (c: Pick<RunHolder, "runId" | "epoch">) => `${c.runId}:${c.epoch}`;
+/** One witness's view, as it was when it answered. */
+interface View {
+  name: string;
+  pods: PodWord[];
+  listeningMs: number;
+}
 
-/** Talks to every witness, and keeps what they said last. */
+/** Talks to every witness, keeps what they said last, and says whether they still let this pod work (rules 2 to 5). */
 export class Witnesses {
   private readonly states = new Map<string, State>();
-  private awakeSince = Date.now();
+  /** Only answers to beats sent since then say that a run is still this pod's. */
+  private awakeSince: number;
+  private lastStamp = 0;
+  private lists = 0;
 
   constructor(private readonly deps: {
     podId: string;
-    /** What this pod heard itself, from pods that beat to it. */
+    /** What this pod heard itself. */
     own: RunWitness;
     targets: () => Witness[];
     silentMs: number;
     beatMs: number;
     logger: Logger;
-  }) {}
-
-  /** There is somebody who could know that a run went on elsewhere. */
-  get any(): boolean {
-    return this.deps.targets().length > 0;
+    clock: Clock;
+    /** From before a restart. */
+    known?: Record<string, KnownWitness>;
+  }) {
+    this.awakeSince = this.now;
+    for (const [id, { name, okAt, alone, names }] of Object.entries(deps.known ?? {})) {
+      this.states.set(id, { ...this.fresh(), name, okAt, alone, lists: [{ n: 0, names }] });
+    }
   }
+
+  private get now(): number {
+    return this.deps.clock.now();
+  }
+
+  /** As a fraction of POD_SILENT_MS: see the limits there. */
+  private scaled(ms: number): number {
+    return (ms / POD_SILENT_MS) * this.deps.silentMs;
+  }
+
+  /** Somebody could know that a run went on elsewhere. */
+  get any(): boolean {
+    return this.deps.targets().length > 0 || this.told().length > 0;
+  }
+
+  /** The time of a beat or a claim. It only grows, also when the computer's clock is set back. */
+  stamp(): number {
+    return this.lastStamp = Math.max(this.now, this.lastStamp + 0.001);
+  }
+
+  /* ---------------------------------- beats ---------------------------------- */
 
   /**
    * Beat to every witness that is due (`now`: to all of them), and hand each answer to `heard` as it comes. Resolves
-   * with the answers when all are in.
+   * with the answers when all are in. `bare`: no checkpoints in either direction, so that it is quick.
    */
-  async beat(
-    body: Pick<RunBeatRequest, "podName" | "leaving" | "working"> & { checkpoints: RunCheckpoint[] },
-    opts: { now?: boolean; timeoutMs?: number; heard?: (answer: Answer) => void } = {},
-  ): Promise<Answer[]> {
+  async beat(body: BeatBody, opts: { now?: boolean; bare?: boolean; timeoutMs?: number; heard?: (answer: Answer) => void } = {}): Promise<Answer[]> {
+    const at = this.now;
     const due = this.deps.targets().map((witness) => ({ witness, state: this.state(witness) }))
-      .filter(({ state }) => (opts.now ? true : !state.busy && Date.now() >= state.retryAt));
+      .filter(({ state }) => (opts.now ? true : !state.busy && at >= state.retryAt));
     const answers = await Promise.all(due.map(async ({ witness, state }) => {
       state.busy = true;
       try {
-        const answer = await this.beatOne(witness, state, body, opts);
+        const answer = await this.beatOne(witness, state, body, at, opts);
         state.failures = 0;
         state.retryAt = 0;
         opts.heard?.(answer);
         return answer;
       } catch (e) {
-        if (e instanceof WitnessBusy) {
-          state.retryAt = Date.now() + 2 * this.deps.beatMs;
-          return undefined;
-        }
         if (++state.failures === 1) this.deps.logger.info("a computer that keeps an eye on running turns does not answer", { area: "continuity", witness: witness.id, error: errorMessage(e) });
-        state.sent.clear();
-        state.heard = undefined;
-        state.retryAt = Date.now() + Math.min(MAX_RETRY_MS, this.deps.beatMs * 2 ** Math.min(state.failures - 1, 5));
+        state.got = undefined;
+        state.retryAt = this.now + Math.min(this.scaled(BEAT_RETRY_MS), this.deps.beatMs * 2 ** Math.min(state.failures - 1, 5));
         return undefined;
       } finally {
         state.busy = false;
@@ -110,18 +154,45 @@ export class Witnesses {
     return answers.filter((a) => a !== undefined);
   }
 
-  private async beatOne(witness: Witness, state: State, body: Parameters<Witnesses["beat"]>[0], opts: { now?: boolean; timeoutMs?: number }): Promise<Answer> {
+  private async beatOne(witness: Witness, state: State, body: BeatBody, at: number, opts: { bare?: boolean; timeoutMs?: number }): Promise<Answer> {
     const { podId, own } = this.deps;
-    if (Date.now() >= state.resendAt) {
-      state.sent.clear();
-      state.resendAt = Date.now() + RESEND_MS;
-    }
-    const news = opts.now || Date.now() >= state.sendAt
-      ? body.checkpoints.filter((c) => c.rev > (state.sent.get(keyOf(c)) ?? -1)).map((c) => ({ c, chars: JSON.stringify(c).length }))
-      : [];
+    const { checkpoints: all, ended, ...rest } = body;
+    const answer: Answer = { witness, lost: [], checkpoints: [] };
+    const send = async (checkpoints: RunCheckpoint[], bare: boolean) => {
+      const list = this.tell(state);
+      // A dead connection must be noticed soon, but a slow one needs time for checkpoints.
+      const timeoutMs = opts.timeoutMs ?? (bare && witness.podId && this.gone(witness.podId) ? 1_000 : Math.max(1_000, this.scaled(BEAT_RETRY_MS)) * (bare ? 1 : 3));
+      const res = RunBeatResponse.parse(await witness.post("beat", {
+        ...rest,
+        podId: podId as PodId,
+        sentAt: this.stamp(),
+        witnesses: list.names,
+        working: body.working.slice(0, 500),
+        ended: ended.filter((e) => e.at >= state.okAt).slice(-500).map(({ at: _, ...e }) => e),
+        checkpoints,
+        ...(!bare && { have: Object.fromEntries([...own.checkpoints(), ...answer.checkpoints].map((c) => [holdKey(c), c.rev])) }),
+      } satisfies RunBeatRequest, timeoutMs));
+      state.okAt = Math.max(state.okAt, at);
+      state.lists = state.lists.filter((l) => l.n >= list.n);
+      state.got = res.got;
+      state.alone = !!res.alone;
+      state.heard = { at: this.now, pods: res.pods, listeningMs: res.listeningMs };
+      if (witness.podId && res.sentAt !== undefined) own.saw(witness.podId, res.sentAt);
+      answer.lost = res.lost;
+      answer.opsCursor = res.opsCursor;
+      answer.checkpoints.push(...res.checkpoints);
+    };
+    // First a small beat after a failure: the large one may be what does not get through.
+    if (opts.bare || !state.got) await send([], true);
+    if (opts.bare) return answer;
+    const news = all.flatMap((c) => {
+      const rev = state.got![holdKey(c)];
+      return c.rev > (rev ?? -1) ? [checkpointAfter(c, rev)] : [];
+    });
     const parts: RunCheckpoint[][] = [[]];
     let chars = 0;
-    for (const { c, chars: size } of news) {
+    for (const c of news) {
+      const size = JSON.stringify(c).length;
       if (parts.at(-1)!.length && (chars + size > BEAT_CHARS || parts.at(-1)!.length >= 100)) {
         parts.push([]);
         chars = 0;
@@ -129,124 +200,180 @@ export class Witnesses {
       parts.at(-1)!.push(c);
       chars += size;
     }
-    const answer: Answer = { witness, lost: [], checkpoints: [] };
-    for (const checkpoints of parts) {
-      const res = RunBeatResponse.parse(await witness.post("beat", {
-        ...body,
-        podId,
-        working: body.working.slice(0, 500),
-        checkpoints,
-        have: Object.fromEntries([...own.checkpoints(), ...answer.checkpoints].map((c) => [keyOf(c), c.rev])),
-      }, opts.timeoutMs ?? REQUEST_TIMEOUT_MS));
-      for (const c of checkpoints) state.sent.set(keyOf(c), c.rev);
-      answer.lost = res.lost;
-      answer.checkpoints.push(...res.checkpoints);
-      answer.opsCursor = res.opsCursor;
-      const now = Date.now();
-      state.heard = { at: now, pods: res.pods };
-      const named = new Set<string>(res.pods.map((p) => p.podId));
-      for (const id of state.absent.keys()) if (named.has(id)) state.absent.delete(id);
-    }
-    state.sendAt = Date.now() + news.reduce((n, x) => n + x.chars, 0) / PACE;
+    for (const checkpoints of parts) await send(checkpoints, false);
     return answer;
   }
 
-  /** This computer slept: what it did not hear meanwhile says nothing. */
+  /* ---------------------------- may this pod go on? --------------------------- */
+
+  /** This computer slept: what was said before counts for nothing. */
   woke(): void {
-    this.awakeSince = Date.now();
+    this.awakeSince = this.now;
     for (const state of this.states.values()) {
-      state.absent.clear();
       state.heard = undefined;
       state.retryAt = 0;
     }
   }
 
-  /** What this pod heard itself. It cannot have missed anybody for longer than it was awake. */
-  ownPods(): RunBeatResponse["pods"] {
-    const awakeMs = Date.now() - this.awakeSince;
-    return this.deps.own.podList().map((p) => ({ ...p, silentMs: Math.min(p.silentMs, awakeMs) }));
+  /** Rule 2: this pod may work, for a witness answered not long ago, or nobody is there who could give its runs away. */
+  get permitted(): boolean {
+    const could = this.told().some((s) => !s.alone && !(s.name && this.deps.own.podList().some((p) => p.podId === s.name && p.leaving)));
+    return !could || this.confirmed;
   }
 
-  /** Exchange ops with every witness that can answer. */
-  async sync(): Promise<void> {
-    await Promise.all(this.answering().map((w) => w.sync().catch(() => undefined)));
+  /** A witness that counts answered not long ago. */
+  get confirmed(): boolean {
+    const after = Math.max(this.awakeSince, this.now - this.scaled(OWNER_STOPS_MS));
+    return [...this.states.values()].some((s) => s.okAt >= after && this.counts(s));
   }
 
-  /** Witnesses within reach. Not a pod that sleeps: it would keep everybody waiting until the request times out. */
-  private answering(): Witness[] {
-    const reachable = new Set([...this.reachable()].map(([id]) => id));
-    return this.deps.targets().filter((w) => reachable.has(w.id) && !(w.podId && this.gone(w.podId)));
+  /** Rule 4: everybody who was told about this pod's witnesses knows of this one. */
+  private counts({ name }: State): boolean {
+    return name !== undefined && this.told().every((s) => s.lists.every((l) => l.names.includes(name)));
   }
 
-  /**
-   * Every witness that can be asked says that this pod goes, or has not been heard for too long. One that heard it a
-   * moment ago is enough to say no; one that knows nothing of it says nothing, except the Hub after it waited as long.
-   */
-  gone(podId: string): boolean {
+  private told(): State[] {
+    return [...this.states.values()].filter((s) => s.lists.length && this.now - Math.max(s.okAt, s.toldAt) < WITNESS_KEEPS_MS);
+  }
+
+  /** Somebody answered the last time it was asked, and may hear the next beat even if its answer gets lost. */
+  get reaches(): boolean {
+    return this.views().length > 0;
+  }
+
+  /** The witnesses this pod names now. One that fails stays for as long as its last answer counts. */
+  private names(): string[] {
+    return this.deps.targets().flatMap((w) => {
+      const { name, okAt, failures } = this.state(w);
+      return name && (!failures || this.now - okAt < this.scaled(OWNER_STOPS_MS)) ? [name] : [];
+    });
+  }
+
+  /** Name this pod's witnesses to one of them. Until it answers, it may have this list, or still the one before. */
+  private tell(state: State): State["lists"][number] {
+    if (!state.lists.length) state.toldAt = this.now;
+    // A name is only taken back from who answers. Else nobody would count for as long as this one is away.
+    const before = state.failures || state.lists.length > 1 ? state.lists.flatMap((l) => l.names) : [];
+    const list = { n: ++this.lists, names: [...new Set([...this.names(), ...before])] };
+    state.lists.push(list);
+    if (state.lists.length >= 8) {
+      const [a, b] = state.lists.splice(0, 2);
+      state.lists.unshift({ n: a!.n, names: a!.names.filter((name) => b!.names.includes(name)) });
+    }
+    return list;
+  }
+
+  /** The owner of Helm decided to go on without those that do not answer. */
+  forgetSilent(): void {
+    for (const state of this.states.values()) if (state.failures) state.lists = [];
+  }
+
+  /** For the next helmd. */
+  known(): Record<string, KnownWitness> {
+    return Object.fromEntries([...this.states].flatMap(([id, { name, okAt, alone, lists }]) => (name && lists.length
+      ? [[id, { name, okAt, alone, names: lists.map((l) => l.names).reduce((a, b) => a.filter((x) => b.includes(x))) }]] : [])));
+  }
+
+  /* ----------------------------- is another one gone? ------------------------- */
+
+  /** What each witness said that answered since `since` (default: as long as a pod counts as there). */
+  private views(since = this.now - this.deps.silentMs): View[] {
+    return this.deps.targets().flatMap((w) => {
+      const { name, failures, heard } = this.state(w);
+      return !failures && heard && heard.at >= since ? [{ name: name ?? w.id, pods: heard.pods, listeningMs: heard.listeningMs }] : [];
+    });
+  }
+
+  private ownView(): View {
+    const { podId, own } = this.deps;
+    return { name: podId, pods: own.podList(), listeningMs: own.listeningMs };
+  }
+
+  /** Rule 3: nobody works on that pod's runs any more. `since`: by answers that came after it. */
+  gone(podId: string, since?: number): boolean {
     const { silentMs } = this.deps;
-    let evidence = false;
-    const ask = (pods: RunBeatResponse["pods"]): boolean | undefined => {
-      const pod = pods.find((p) => p.podId === podId);
-      return pod && (pod.leaving || pod.silentMs >= silentMs);
+    const others = this.deps.targets().filter((w) => w.podId !== podId);
+    const answers = this.views(since).filter((v) => v.name !== podId);
+    const own = this.ownView();
+    const about = (view: View) => view.pods.find((p) => p.podId === podId);
+    const newest = [own, ...answers].flatMap((view) => about(view) ?? []).reduce<PodWord | undefined>((a, b) => (a && a.sentAt >= b.sentAt ? a : b), undefined);
+    if (!newest) return false;
+    if (newest.leaving) {
+      const heardItself = about(own);
+      return !others.length || answers.length > 0 || (!!heardItself?.leaving && heardItself.silentMs < silentMs);
+    }
+    if (!answers.length) return false;
+    const needed = new Set([...newest.witnesses, ...others.filter((w) => w.id === HUB).map((w) => w.id)]);
+    needed.delete(podId);
+    const silent = (view: View) => {
+      const word = about(view);
+      return word ? word.silentMs >= silentMs : !needed.has(view.name) || view.listeningMs >= silentMs;
     };
-    const said = [ask(this.ownPods())];
-    for (const [id, state] of this.reachable()) {
-      const word = ask(state.heard!.pods);
-      if (word === undefined && id === "hub") {
-        const since = state.absent.get(podId) ?? Date.now();
-        state.absent.set(podId, since);
-        said.push(Date.now() - since >= silentMs);
-      } else said.push(word);
-    }
-    for (const word of said) {
-      if (word === false) return false;
-      evidence ||= word === true;
-    }
-    return evidence;
+    const views = [own, ...answers];
+    return views.every(silent) && [...needed].every((name) => views.some((v) => v.name === name));
   }
 
   /** Pods some witness heard a moment ago, with this one. */
   online(): Set<string> {
     const { podId, silentMs } = this.deps;
-    const out = new Set([podId]);
-    const add = (pods: RunBeatResponse["pods"], ageMs: number) => {
-      for (const p of pods) if (!p.leaving && p.silentMs + ageMs < silentMs) out.add(p.podId);
-    };
-    add(this.ownPods(), 0);
-    for (const [, state] of this.reachable()) add(state.heard!.pods, Date.now() - state.heard!.at);
-    return out;
+    const newest = new Map<string, PodWord>();
+    const views = this.deps.targets().flatMap((w) => {
+      const { failures, heard } = this.state(w);
+      return !failures && heard ? heard.pods.map((p) => ({ ...p, silentMs: p.silentMs + this.now - heard.at })) : [];
+    });
+    for (const p of [...this.ownView().pods, ...views]) {
+      const known = newest.get(p.podId);
+      if (!known || p.sentAt > known.sentAt || (p.sentAt === known.sentAt && p.silentMs < known.silentMs)) newest.set(p.podId, p);
+    }
+    return new Set([podId, ...[...newest.values()].filter((p) => !p.leaving && p.silentMs < silentMs).map((p) => p.podId)]);
+  }
+
+  /** The Hub is set up, and its last answer is from before `since`. */
+  hubSilent(since: number): boolean {
+    return this.deps.targets().some((w) => w.id === HUB && (this.state(w).heard?.at ?? 0) < since);
+  }
+
+  /* --------------------------------- everybody -------------------------------- */
+
+  /** Exchange ops with every witness that answers. Not with a pod that sleeps: it would keep everybody waiting. */
+  async sync(): Promise<void> {
+    const names = new Set(this.views().map((v) => v.name));
+    await Promise.all(this.deps.targets().filter((w) => names.has(this.state(w).name ?? w.id) && !(w.podId && this.gone(w.podId))).map((w) => w.sync().catch(() => undefined)));
   }
 
   /**
-   * Ask for a run: the Hub decides alone when it can be reached, else every other pod within reach and this one must
-   * agree. Undefined: nobody could decide now, try again.
+   * Rule 5: ask every witness that answered since `since`, and this pod itself, one after the other and in the same
+   * order on every pod. The first no decides. Undefined: somebody gave no answer, so nobody knows; try again.
    */
-  async claim(hold: RunHolder): Promise<RunClaimResponse | undefined> {
-    const targets = this.answering();
-    const hub = targets.find((w) => w.id === "hub");
-    for (const witness of hub ? [hub] : targets) {
+  async claim(claim: Omit<RunClaimRequest, "sentAt" | "silentMs">, since: number): Promise<RunClaimResponse | undefined> {
+    const { podId, own, silentMs, logger } = this.deps;
+    const req = { ...claim, sentAt: this.stamp(), silentMs };
+    const answering = new Set(this.views(since).map((v) => v.name));
+    const pods = this.deps.targets().map((w) => ({ name: this.state(w).name ?? w.id, ask: async () => RunClaimResponse.parse(await w.post("claim", req, Math.max(1_000, this.scaled(BEAT_RETRY_MS)))) }))
+      .filter((w) => answering.has(w.name));
+    const voters = [...pods, { name: podId, ask: async () => own.claim(req) }]
+      .sort((a, b) => Number(b.name === HUB) - Number(a.name === HUB) || (a.name < b.name ? -1 : 1));
+    let last: RunClaimResponse | undefined;
+    for (const { name, ask } of voters) {
       try {
-        const res = RunClaimResponse.parse(await witness.post("claim", hold, REQUEST_TIMEOUT_MS));
-        if (!res.ok) return res;
+        last = await ask();
       } catch (e) {
-        this.deps.logger.info("claim not decided", { area: "continuity", runId: hold.runId, witness: witness.id, error: errorMessage(e) });
+        logger.info("claim not decided", { area: "continuity", runId: claim.runId, witness: name, error: errorMessage(e) });
         return undefined;
       }
+      if (!last.ok) return last;
     }
-    return this.deps.own.claim(hold);
+    return last;
   }
 
-  /** Witnesses that answered their last beat not long ago. */
-  private *reachable(): Generator<[string, State]> {
-    const ids = new Set(this.deps.targets().map((w) => w.id));
-    for (const [id, state] of this.states) {
-      if (ids.has(id) && !state.failures && state.heard && Date.now() - state.heard.at < this.deps.silentMs) yield [id, state];
-    }
+  private fresh(): State {
+    return { okAt: 0, alone: false, lists: [], toldAt: 0, busy: false, failures: 0, retryAt: 0 };
   }
 
   private state(witness: Witness): State {
     let state = this.states.get(witness.id);
-    if (!state) this.states.set(witness.id, state = { sent: new Map(), sendAt: 0, resendAt: Date.now() + RESEND_MS, busy: false, failures: 0, retryAt: 0, absent: new Map() });
+    if (!state) this.states.set(witness.id, state = this.fresh());
+    if (witness.id === HUB || witness.podId) state.name = witness.podId ?? HUB;
     return state;
   }
 }

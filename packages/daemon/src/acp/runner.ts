@@ -132,6 +132,7 @@ interface Turn {
 }
 
 const MAX_PREVIEW = 4000;
+const connectionKey = (launch: AcpLaunch): string => JSON.stringify([launch.command, launch.args, launch.cwd]);
 
 /**
  * Runs Helm agent turns through local ACP harnesses. One agent process per
@@ -314,6 +315,13 @@ export class AcpRunner {
   processes(): { pid: number; runIds: string[] }[] {
     const own = [...this.conns.values()].map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
     return [...own, ...this.codex.processes(), ...this.claude.processes()];
+  }
+
+  /** The process that a turn of `role` would join, if it is there already. The `claude` CLI gets one for each turn. */
+  processFor(role: AgentRole): number | undefined {
+    const native = this.nativeRunnerFor(role);
+    if (native) return native === this.codex ? this.codex.processes()[0]?.pid : undefined;
+    return this.conns.get(connectionKey(resolveAcpLaunch({ ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] }, this.env())))?.proc.pid;
   }
 
   /** Other runs in the harness process of `runId`. */
@@ -635,7 +643,7 @@ export class AcpRunner {
   }
 
   private connection(launch: AcpLaunch, env: Env): Promise<Conn> {
-    const key = JSON.stringify([launch.command, launch.args, launch.cwd]);
+    const key = connectionKey(launch);
     const live = this.conns.get(key);
     if (live?.proc.alive) return Promise.resolve(live);
     const pending = this.connecting.get(key);

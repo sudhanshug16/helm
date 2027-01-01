@@ -66,7 +66,8 @@ import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
 import { runTiming, RunContinuity, type RunTiming } from "./continuity";
 import { Computers, harnessRuns } from "./continuity/computers";
-import { WitnessBusy, type Witness } from "./continuity/witnesses";
+import { CheckpointStore } from "./continuity/store";
+import { HUB, type Witness } from "./continuity/witnesses";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
 import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
@@ -757,12 +758,13 @@ export class HelmDaemon {
       hub: this.hub,
       logger: this.logger,
       podName: this.config.podName,
-      dir: persistent ? join(this.config.dataDir, "runs") : undefined,
+      store: new CheckpointStore(persistent ? join(this.config.dataDir, "runs") : undefined),
       runtime: () => this.runtime,
       computers,
       targets: () => this.runWitnesses(),
       toolProcesses: () => this.cli.processes(),
       watched: () => this.watchers > 0,
+      sendFiles: () => this.hubSync.flushAfterAgentTurn(),
       timing: runTiming(env, opts.runTiming),
     });
     this.memoryWriter = new MemoryWriter({
@@ -796,7 +798,6 @@ export class HelmDaemon {
   private runWitnesses(): Witness[] {
     const post = async (send: Promise<Response>): Promise<unknown> => {
       const res = await send;
-      if (res.status === 429 || res.status === 413) throw new WitnessBusy(`HTTP ${res.status}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     };
@@ -806,7 +807,7 @@ export class HelmDaemon {
     if (conn) {
       const paths = { beat: HUB_RUN_BEAT_PATH, claim: HUB_RUN_CLAIM_PATH };
       out.push({
-        id: "hub",
+        id: HUB,
         post: (what, body, timeoutMs) => post((this.opts.fetch ?? fetch)(`${conn.url}${paths[what]}`, {
           method: "POST", signal: AbortSignal.timeout(timeoutMs), body: JSON.stringify(body),
           headers: { "content-type": "application/json", authorization: `Bearer ${conn.apiKey}` },
@@ -2203,6 +2204,7 @@ export class HelmDaemon {
           return c.json({ error: "cursors must be JSON {podId: seq}" }, 400);
         }
       }
+      this.continuity.contact();
       // `remaining` / `totalAvailable` in the reply let pullers page and show progress.
       const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000));
       return compressReply(c.req.raw, signedJson(c, this.mesh.exportOps(cursor, limit, c.req.query("pod"))));
@@ -2230,7 +2232,8 @@ export class HelmDaemon {
       if (!r.ok) return r.res;
       const parsed = RunBeatRequest.safeParse(r.body);
       if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
-      return signedJson(c, this.continuity.answerBeat(parsed.data));
+      const answer = this.continuity.answerBeat(parsed.data);
+      return answer ? signedJson(c, answer) : c.json({ error: "this computer goes to sleep" }, 503);
     });
     app.post(MESH_RUN_CLAIM_PATH, async (c) => {
       const r = await meshBody(c);

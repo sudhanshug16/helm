@@ -1,11 +1,13 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, type AgentRun, type HelmStreamEvent, type ModelConfig, type PodId, type ThreadMessage } from "@helm/protocol";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { RunTiming } from "../continuity";
 import { UNKNOWN_RESULT } from "../continuity/earlier-part";
+import { RunRecorder } from "../continuity/recorder";
+import { CheckpointStore } from "../continuity/store";
 import type { MockScript } from "../llm/router";
 import { handleRpc } from "../rpc/daemon-rpc";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -78,6 +80,17 @@ async function pair(laptop: PodOptions = {}, cloud: PodOptions = {}): Promise<[T
   return [a, b];
 }
 
+/** With a third computer that reaches both: silence proves nothing to who reaches nobody else. */
+async function three(laptop: PodOptions, cloud: PodOptions): Promise<[TestDaemon, TestDaemon]> {
+  const [a, b] = await pair(laptop, cloud);
+  const c = await pod("desk", { model: laptop.model });
+  await connect(a, c);
+  await connect(b, c);
+  a.daemon.core.setRunPlacement({ order: ["here", podId(b), podId(c)] });
+  await until(() => [b, c].every((t) => t.daemon.core.getRunPlacement().order.length === 3));
+  return [a, b];
+}
+
 async function connect(a: TestDaemon, b: TestDaemon): Promise<void> {
   a.daemon.mesh.addPeer(b.url, "manual");
   b.daemon.mesh.addPeer(a.url, "manual");
@@ -132,7 +145,7 @@ const lineCount = (file: string) => (existsSync(file) ? readFileSync(file, "utf8
 describe("a turn goes on on another computer", () => {
   test("the owner falls silent in the middle of a tool; once awake it learns this, writes nothing and shows the new work", async () => {
     const letters: string[] = [];
-    const [laptop, cloud] = await pair({ script: toolThenText }, { script: [{ text: "Ada has the letter." }] });
+    const [laptop, cloud] = await three({ script: toolThenText }, { script: [{ text: "Ada has the letter." }] });
     const tool = slowTool(laptop, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada");
     await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
@@ -194,7 +207,7 @@ describe("a turn goes on on another computer", () => {
   }, 20_000);
 
   test("a computer that slept while a turn waited for its files asks whose it is before it starts", async () => {
-    const [laptop, cloud] = await pair({ script: [{ text: "from the laptop" }] }, { script: [{ text: "from the cloud" }] });
+    const [laptop, cloud] = await three({ script: [{ text: "from the laptop" }] }, { script: [{ text: "from the cloud" }] });
     let arrive!: () => void;
     let waiting = false;
     const files = new Promise<void>((done) => { arrive = done; });
@@ -234,6 +247,24 @@ describe("a turn goes on on another computer", () => {
     expect(lineCount(file)).toBe(12);
     expect(runOn(laptop, runId)).toMatchObject({ epoch: 1, podId: podId(laptop) });
     expect(plain(laptop, threadId).at(-1)).toMatchObject({ text: "Running it.\n\nThe shell is done.", tools: [["sh-1", "succeeded", undefined]] });
+  }, 20_000);
+
+  test("sleep leaves no process stopped: the next turn in an idle harness runs, and so does a command outside of any turn", async () => {
+    const [laptop] = await pair({ model: ACP });
+    const { threadId, runId } = await say(laptop, "Hello");
+    await until(() => runOn(laptop, runId)?.status === "completed");
+    const [harness] = laptop.daemon.runtime.harnessProcesses();
+    laptop.daemon.cli.register({ name: "sleep", path: "/bin/sleep" });
+    const sleeper = laptop.daemon.cli.run({ cli: "sleep", args: ["2"] });
+    const state = (pid: number) => Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)]).stdout.toString().trim();
+    await laptop.rpc("power.sleeping");
+    await Bun.sleep(200);
+    await laptop.rpc("power.woke");
+    const next = await laptop.rpc("threads.send", { threadId, content: "And again" });
+    await until(() => runOn(laptop, next.runId)?.status === "completed");
+    expect(laptop.daemon.runtime.harnessProcesses()[0]?.pid).toBe(harness!.pid);
+    expect(state(harness!.pid)).not.toContain("T");
+    expect(await sleeper).toMatchObject({ exitCode: 0, timedOut: false });
   }, 20_000);
 
   test("a pinned chat waits for its computer", async () => {
@@ -277,7 +308,7 @@ describe("a turn goes on on another computer", () => {
   test("a queued turn of a computer that is gone moves too, and keeps its place behind the one before it", async () => {
     const letters: string[] = [];
     const seen: string[] = [];
-    const [laptop, cloud] = await pair({ script: toolThenText }, { script: (req) => { const text = JSON.stringify(req.messages); seen.push(text); return { text: `answer ${seen.length}` }; } });
+    const [laptop, cloud] = await three({ script: toolThenText }, { script: (req) => { const text = JSON.stringify(req.messages); seen.push(text); return { text: `answer ${seen.length}` }; } });
     slowTool(laptop, letters);
     const { threadId, runId } = await say(laptop, "Write to Ada");
     await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.length && runOn(cloud, runId)?.status === "running");
@@ -338,6 +369,22 @@ describe("nobody can say who has the turn", () => {
     await expect(laptop.rpc("runs.continue_here", { runId })).rejects.toThrow("not held still");
   }, 20_000);
 
+  test("going on here continues both turns of one harness process, and a turn that came meanwhile", async () => {
+    const files = ["left", "right"].map((name) => join(work, name));
+    const [laptop, cloud] = await pair({ model: ACP, timing: { silentMs: 60_000 } });
+    const turns = [await say(laptop, ticks(40, files[0]!)), await say(laptop, ticks(40, files[1]!))];
+    await until(() => files.every((file) => lineCount(file) > 2));
+    expect(laptop.daemon.runtime.harnessProcesses()).toHaveLength(1);
+    cutOff.add(cloud.url);
+    (laptop.daemon.continuity as unknown as { lastTick: number }).lastTick -= 60_000;
+    await until(() => turns.every((t) => laptop.daemon.continuity.holds(t.runId)));
+    const third = await say(laptop, "Hello");
+    await until(() => laptop.daemon.continuity.holds(third.runId));
+    await laptop.rpc("runs.continue_here", { runId: turns[0]!.runId });
+    await until(() => [...turns, third].every((t) => runOn(laptop, t.runId)?.status === "completed"), 10_000);
+    expect(files.map(lineCount)).toEqual([40, 40]);
+  }, 20_000);
+
   test("only this computer may say that it sleeps", async () => {
     const t = await pod("laptop");
     for (const method of ["power.sleeping", "power.woke", "runs.continue_here"]) {
@@ -345,6 +392,33 @@ describe("nobody can say who has the turn", () => {
       expect(res).toMatchObject({ ok: false, error: { code: "forbidden" } });
     }
   });
+});
+
+test("what a turn did is on disk step by step, also when the last line was cut off by a crash", () => {
+  const dir = join(work, "store");
+  const store = new CheckpointStore(dir);
+  const of = { runId: "run_01MB6QTA25T4ZCYSVC430ZVR9S", threadId: "thr_01MB6QTA25T4ZCYSVC430ZVR9S", podId: "pod_01MB6QTA25T4ZCYSVC430ZVR9S", epoch: 1 } as unknown as RunCheckpoint;
+  const record = new RunRecorder(of);
+  const event = { type: "message.tool_call" as const, threadId: of.threadId, runId: of.runId, messageId: "msg_01MB6QTA25T4ZCYSVC430ZVR9S" as MessageId };
+  let written = 0;
+  const file = join(dir, `${of.runId}.jsonl`);
+  for (let n = 0; n < 200; n++) {
+    record.add({ ...event, toolCall: { id: `c${n}`, tool: "Bash", input: {}, status: "succeeded", output: "x".repeat(1_000) } });
+    const before = existsSync(file) ? statSync(file).size : 0;
+    store.save(record.snapshot(true));
+    written += Math.abs(statSync(file).size - before);
+  }
+  expect(store.load(of.runId)).toEqual(record.snapshot(true));
+  // Not all of it again with every step: that would be 20 MB.
+  expect(written).toBeLessThan(2_000_000);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  appendFileSync(file, '{"runId":"run_01');
+  expect(new CheckpointStore(dir).load(of.runId)).toEqual(record.snapshot(true));
+  writeFileSync(`${file}.tmp`, "half");
+  store.sweep(new Set([of.runId]));
+  expect([existsSync(file), existsSync(`${file}.tmp`)]).toEqual([true, false]);
+  store.sweep(new Set());
+  expect(existsSync(file)).toBe(false);
 });
 
 describe("a helmd that is started again", () => {
