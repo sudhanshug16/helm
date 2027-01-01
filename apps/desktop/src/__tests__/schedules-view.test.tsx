@@ -9,6 +9,7 @@ import {
 } from "../views/SchedulesView";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
+import { ThreadMessages } from "../components/ThreadMessages";
 import { triggersApi, type CallSystemFn } from "../lib/helm-client";
 import { postMessage } from "../lib/post-message";
 import { formatScheduleTime } from "../lib/presentation";
@@ -265,6 +266,44 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     await click(button(propSection, "Run on: Auto"));
     await click([...propSection.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((el) => el.textContent === "studio-server")!);
     expect(calls.find((c) => c.method === "threads.setPod")?.params).toEqual({ threadId: taskThreadId, podId: server, only: true });
+  });
+
+  test("ThreadMessages shows a missed turn banner with its reason and a Run now button, and stays quiet for called-off turns", async () => {
+    const trigger = makeTrigger({ name: "Standup summary" });
+    const thread: Thread = {
+      id: trigger.threadId, roleId: role.id, kind: "side_chat", title: trigger.name, status: "active",
+      autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso(),
+    };
+    const missed = makeRun({
+      triggerId: trigger.id, threadId: trigger.threadId, podId: NOBODY, status: "skipped",
+      startedAt: undefined, finishedAt: "2027-01-02T11:30:00.000Z", dueAt: "2027-01-02T09:30:00.000Z",
+      error: "Missed 2 times since Thu 31 December, 9:30: no computer was there.",
+    });
+    const systemCalls: { method: string; params: unknown }[] = [];
+    show({
+      threads: [thread],
+      messages: { [thread.id]: [] },
+      runs: [missed],
+      callSystem: (async (method: string, params: unknown) => {
+        systemCalls.push({ method, params });
+        return { threadId: thread.id, runId: newId("run") };
+      }) as unknown as CallSystemFn,
+    });
+    const { container } = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    expect(container.querySelector("[data-missed-run]")).not.toBeNull();
+    expect(container.textContent).toContain("Turn missed");
+    expect(container.textContent).toContain("Missed 2 times since Thu 31 December, 9:30: no computer was there.");
+    await click(button(container, "Run now"));
+    expect(systemCalls).toEqual([{ method: "triggers.runNow", params: { id: trigger.id } }]);
+
+    // Called off (`skipped` with no error) shows no missed banner.
+    const calledOff = makeRun({
+      triggerId: trigger.id, threadId: trigger.threadId, podId: NOBODY, status: "skipped",
+      startedAt: undefined, finishedAt: "2027-01-03T09:30:00.000Z", summary: "Called off", error: undefined,
+    });
+    show({ threads: [thread], messages: { [thread.id]: [] }, runs: [calledOff] });
+    const clean = await dom.mount(<ThreadMessages threadId={thread.id} />);
+    expect(clean.container.querySelector("[data-missed-run]")).toBeNull();
   });
 });
 

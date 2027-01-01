@@ -1,7 +1,7 @@
 import { createContext, Fragment, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, Laptop, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, Laptop, ListTodo, MessageSquare, Play, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import {
   cutShortText, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands, waitingMessages,
   type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
@@ -19,7 +19,7 @@ import {
   type ComposerQuote,
   type MessageCitation,
 } from "../lib/composer-quotes";
-import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
+import { dateTime, formatScheduleTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { podMachineLabel, type PodMachineLabel } from "../lib/pod-config";
 import { freshMove } from "../lib/run-place";
 import { useIsDeveloperMode } from "../lib/dev-mode";
@@ -1033,6 +1033,33 @@ export function FailedRunBanner({ run }: { run: AgentRun }) {
   </div>;
 }
 
+/** Quiet notice + Run now when the thread's most recent turn was missed (`skipped` with a reason). */
+export function MissedRunBanner({ run }: { run: AgentRun }) {
+  const { retryThread, callSystem, notify } = useHelmStore(useShallow((state) => ({
+    retryThread: state.retryThread, callSystem: state.callSystem, notify: state.notify,
+  })));
+  const action = useAction();
+  const when = run.dueAt ? formatScheduleTime(run.dueAt) : run.finishedAt ? dateTime(run.finishedAt) : undefined;
+  const runNow = () => void action.run(async () => {
+    if (run.triggerId) {
+      await callSystem("triggers.runNow", { id: run.triggerId });
+      notify("Started the schedule");
+    } else {
+      await retryThread(run.threadId);
+    }
+  });
+  return <div role="status" data-missed-run={run.id} className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)] bg-warn-soft px-4 py-3 shadow-card">
+    <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
+    <div className="min-w-0 flex-1">
+      <p className="text-sm font-semibold text-fg">Turn missed</p>
+      <p className="mt-0.5 text-sm whitespace-pre-wrap text-fg-2 selectable">{run.error?.trim()}</p>
+      {when && <p className="mt-1 text-2xs text-fg-3 tnum">{when}</p>}
+    </div>
+    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={runNow}>
+      {action.busy ? <Spinner size={11} /> : <Play size={11} />} Run now</button>
+  </div>;
+}
+
 /** Everything the transcript needs, selected so unrelated frames (other threads' deltas, sync progress) don't re-render it. */
 export function selectThreadView(threadId?: ThreadId) {
   return (state: HelmState) => {
@@ -1046,6 +1073,7 @@ export function selectThreadView(threadId?: ThreadId) {
       pendingIds: Object.keys(state.streaming).filter((id) => state.streaming[id]!.threadId === threadId).join("\n"),
       hasOlder: !!threadId && !!state.messageCursors[threadId],
       failedRun: run?.status === "failed" ? run : undefined,
+      missedRun: run?.status === "skipped" && run.error?.trim() ? run : undefined,
       loadOlder: state.loadOlderMessages,
     };
   };
@@ -1368,7 +1396,7 @@ export function ThreadMessages({
     t3Watches: s.t3Watches,
   })));
   const streamed = useHelmStore(selectStreamSignal(threadId));
-  const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun } = view;
+  const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun, missedRun } = view;
   const pending = useMemo(() => view.pendingIds ? view.pendingIds.split("\n") : [], [view.pendingIds]);
   const timeline = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -1382,7 +1410,7 @@ export function ThreadMessages({
     // Never under a pointer that selects, or away from what is selected. It follows again with the next words after that.
     if (Date.now() < pressed.current + SELECTION_MULTI_CLICK_INTERVAL_MS || selectedIn(node)) setAtBottom(node.scrollHeight - node.scrollTop - node.clientHeight < 80);
     else { node.scrollTop = node.scrollHeight; setAtBottom(true); }
-  }, [threadId, messagesForThread, streamed, failedRun]);
+  }, [threadId, messagesForThread, streamed, failedRun, missedRun]);
   useEffect(() => {
     const node = timeline.current;
     if (!node) return;
@@ -1505,8 +1533,9 @@ export function ThreadMessages({
   }, [items, allRuns]);
   const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
   const waiting = useMemo(() => threadId && going ? waitingMessages(allRuns, threadId) : undefined, [allRuns, going, threadId]);
-  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
+  // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure or miss.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
+  const showMissed = missedRun && !items.some((message) => message.createdAt > (missedRun.finishedAt ?? missedRun.dueAt ?? missedRun.startedAt ?? ""));
 
   const loadOlder = () => {
     if (!threadId) return;
@@ -1581,7 +1610,7 @@ export function ThreadMessages({
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
-    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
+    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && !showMissed && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
       Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
     {moved && <RunMovedRow {...moved} />}
@@ -1589,6 +1618,7 @@ export function ThreadMessages({
     {waitingRows.length > 0 && <div data-waiting-messages className="mt-3 flex min-w-0 flex-col gap-3">{waitingRows}</div>}
     {waitingRows.length > 0 && going && <WaitingNote run={going} />}
     {showFailure && <FailedRunBanner run={failedRun} />}
+    {showMissed && <MissedRunBanner run={missedRun} />}
   </div>;
 
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">
