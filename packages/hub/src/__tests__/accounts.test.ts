@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseHubJoinLink } from "@helm/protocol";
 import { KEEP_DISABLED_MS, sweepAccounts } from "../accounts";
-import { sha256Hex } from "../auth";
+import { issueApiKey, sha256Hex } from "../auth";
 import { createCloudAgentServer } from "../cloud-agent/server";
 import { HUB_MIGRATIONS } from "../db";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
@@ -737,6 +737,12 @@ test("a Hub from before: every key and account stays, and who was disabled then 
   expect(hub.store.syncCloud.getCloudPodByUser("usr_a")?.status).toBe("stopped");
   await admin(hub, "POST", "/api/admin/users/usr_a/disable");
   expect(asked).toEqual(["POST /agent/pods/usr_a/stop"]);
+  // Nor does a restart of one do: its host has to be told everything about it.
+  await admin(hub, "POST", "/api/admin/users/usr_a/enable");
+  hub.store.raw.exec("UPDATE hub_cloud_pods SET hub_api_key = ''");
+  issueApiKey(hub.store, "usr_a", "cloud-pod-us-east-1", "cloud");
+  expect((await admin(hub, "POST", "/api/admin/cloud/pods/usr_a/restart")).json.pod.status).toBe("running");
+  expect(asked.slice(1)).toEqual(["POST /agent/pods/ensure"]);
 });
 
 test("a Hub that has synced files and Cloud Pods already: a container goes on with the key it has", async () => {

@@ -249,9 +249,9 @@ export async function stopCloudPod(ctx: HubContext, userId: string): Promise<voi
 /** Restarts a user's container, with the files it has. Throws when that does not work, or when the account was signed out meanwhile. */
 async function restartCloudPod(ctx: HubContext, user: HubUser): Promise<StoredCloudPod> {
   allowCloudPod(ctx, user.id);
-  // With a key that has stopped it would come up signed out.
-  if (cloudKeys(ctx, user.id).length === 0) return (await ensureUserCloudPod(ctx, user)).pod;
-  const { host } = resolveProxyTarget(ctx, user.id)!;
+  const { host, pod: before } = resolveProxyTarget(ctx, user.id)!;
+  // With a key that has stopped it would come up signed out, and one from before the Hub kept its key has to be set up again.
+  if (cloudKeys(ctx, user.id).length === 0 || !before.hubApiKey) return (await ensureUserCloudPod(ctx, user)).pod;
   if ((await askHost(ctx, host, user.id, "POST", "/restart", RESTART_TIMEOUT_MS)).ok !== true) throw new Error(`The cloud host ${host.region} has no such container.`);
   const pod = ctx.store.syncCloud.updateCloudPodStatus(user.id, "running", { lastError: null, lastSeenAt: new Date().toISOString() });
   if (!pod || cloudKeys(ctx, user.id).length === 0) {
