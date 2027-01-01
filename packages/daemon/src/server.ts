@@ -897,7 +897,10 @@ export class HelmDaemon {
       triggers: this.triggers,
       secrets: this.secrets,
       hubConfig: this.hubClient,
-      automations: { has: (id) => !!this.automationStore.get(id) },
+      automations: {
+        has: (id) => !!this.automationStore.get(id),
+        get: (id) => this.automationStore.get(id),
+      },
       runtime: () => this.runtime,
       ...(this.opts.which ? { which: this.opts.which } : {}),
       dataDir: this.config.dataDir,

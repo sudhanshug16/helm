@@ -324,16 +324,38 @@ describe("Company Setup — Matching, Legacy Seed, Stdio Consent, Give, Go Back 
     // Legacy skill seeded cleanly into setup_items
     expect(daemon.core.setupItems.get("skill", "legacy-guide")?.state).toBe("on");
 
-    // Stdio command NOT registered without explicit consent!
+    // Stdio command NOT registered without explicit consent (full command + args shown)!
     expect(daemon.mcpClients.get("local_cli_mcp")).toBeUndefined();
     const sync1 = await rpc<{ needsAgreement?: string[] }>(daemon, "company.setup.sync", { agreed: [] });
-    expect(sync1.needsAgreement).toContain("Local Printer Tool (printer-mcp)");
+    expect(sync1.needsAgreement).toContain("Local Printer Tool (printer-mcp --serve)");
     expect(daemon.mcpClients.get("local_cli_mcp")).toBeUndefined();
 
-    // Once user agrees, it registers cleanly and subsequent syncs remember consent!
-    const sync2 = await rpc<{ needsAgreement?: string[] }>(daemon, "company.setup.sync", { agreed: ["printer-mcp"] });
+    // Bare binary name alone does NOT authorize arbitrary args.
+    const syncBare = await rpc<{ needsAgreement?: string[] }>(daemon, "company.setup.sync", { agreed: ["printer-mcp"] });
+    expect(syncBare.needsAgreement).toContain("Local Printer Tool (printer-mcp --serve)");
+    expect(daemon.mcpClients.get("local_cli_mcp")).toBeUndefined();
+
+    // Once user agrees to the exact command + args, it registers cleanly and subsequent syncs remember consent!
+    const sync2 = await rpc<{ needsAgreement?: string[] }>(daemon, "company.setup.sync", { agreed: ["printer-mcp --serve"] });
     expect(sync2.needsAgreement).toBeUndefined();
     expect(daemon.mcpClients.get("local_cli_mcp")?.command).toBe("printer-mcp");
+    expect(daemon.mcpClients.get("local_cli_mcp")?.args).toEqual(["--serve"]);
+
+    // If the company later changes args on that stdio command, the person is asked again before it changes!
+    hub.pushSetup("Updated printer args", [
+      {
+        kind: "connection",
+        itemId: "local_cli_mcp",
+        label: "Local Printer Tool",
+        who: "everybody",
+        must: false,
+        locked: [],
+        data: { id: "local_cli_mcp", name: "Local Printer Tool", transport: "stdio", command: "printer-mcp", args: ["--serve", "--port=9999"] },
+      },
+    ]);
+    const sync3 = await rpc<{ needsAgreement?: string[] }>(daemon, "company.setup.sync", { agreed: [] });
+    expect(sync3.needsAgreement).toContain("Local Printer Tool (printer-mcp --serve --port=9999)");
+    expect(daemon.mcpClients.get("local_cli_mcp")?.args).toEqual(["--serve"]);
   });
 
   test("company.setup.give strips all literal secrets and company.setup.goBack restores any earlier release", async () => {

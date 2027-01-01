@@ -362,7 +362,7 @@ export const DaemonMethods = {
   "automations.publish": system(DaemonSystemMethods["automations.publish"], async (p, d) => {
     const source = d.automationStore.require(p.id);
     await d.apps.sync.setupGive({ kind: "automation", itemId: p.id, ...(p.message ? { words: p.message } : {}) });
-    return { manifest: source.manifest };
+    return { manifest: { ...source.manifest, scope: "shared" as const } };
   }),
 
   /* unified apps & company setup */

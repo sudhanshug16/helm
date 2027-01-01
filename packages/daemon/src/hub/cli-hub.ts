@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import {
-  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin,
+  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin, setupCommandsFromItems,
   type HubAccountKind, type HubInvite, type HubInviteForPod, type HubJoinLink, type HubProviderAccess,
 } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
@@ -32,21 +32,16 @@ async function fetchSetupCommands(
   fetchImpl: typeof fetch,
 ): Promise<{ name: string; command: string }[]> {
   try {
-    const res = await hubRequest<{ doc?: { items?: { kind?: string; label?: string; data?: { transport?: string; command?: string; args?: unknown[] } }[] } }>(
+    const res = await hubRequest<{
+      items?: { kind?: unknown; id?: unknown; label?: unknown; data?: unknown }[];
+      doc?: { items?: { kind?: unknown; id?: unknown; label?: unknown; data?: unknown }[] };
+    }>(
       hubUrl,
       "/api/setup",
       { key: userKey, fetchImpl },
     );
-    const items = res.data?.doc?.items ?? [];
-    const out: { name: string; command: string }[] = [];
-    for (const item of items) {
-      if (item.kind !== "connection") continue;
-      if (item.data?.transport === "stdio" && typeof item.data.command === "string" && item.data.command.trim()) {
-        const args = Array.isArray(item.data.args) ? item.data.args.map(String) : [];
-        out.push({ name: item.label ?? "Connection", command: [item.data.command.trim(), ...args].join(" ") });
-      }
-    }
-    return out;
+    const items = res.data?.items ?? res.data?.doc?.items ?? [];
+    return setupCommandsFromItems(items);
   } catch {
     return [];
   }
