@@ -527,24 +527,26 @@ static void draw_request_ui(void *raw) {
     HelmWinPointRefreshTheme();
     HelmWinPillsRefreshTheme();
 
-    static const struct { const wchar_t *cls; const char *name; } TARGETS[] = {
-        { L"HelmSetupWindow",   "setup" },
-        { L"HelmSearchWindow",  "search" },
-        { L"HelmPointComposer", "ask-helm" },
-        { L"HelmDictationPill", "dictation-pill" },
-        { L"HelmClipsPanel",    "clips-panel" },
-        { L"HelmClipsPill",     "clips-pill" },
-    };
-    DWORD own = GetCurrentProcessId();
-    for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
-        HWND w = FindWindowW(TARGETS[i].cls, NULL);
-        if (!w || !IsWindowVisible(w)) continue;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(w, &pid);
-        if (pid != own) continue;
-        char out[2400];
-        snprintf(out, sizeof(out), "%s\\%s-%s.png", folder, prefix, TARGETS[i].name);
-        HelmWinCaptureHwndPng(w, out);
+    if (folder[0]) {
+        static const struct { const wchar_t *cls; const char *name; } TARGETS[] = {
+            { L"HelmSetupWindow",   "setup" },
+            { L"HelmSearchWindow",  "search" },
+            { L"HelmPointComposer", "ask-helm" },
+            { L"HelmDictationPill", "dictation-pill" },
+            { L"HelmClipsPanel",    "clips-panel" },
+            { L"HelmClipsPill",     "clips-pill" },
+        };
+        DWORD own = GetCurrentProcessId();
+        for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
+            HWND w = FindWindowW(TARGETS[i].cls, NULL);
+            if (!w || !IsWindowVisible(w)) continue;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            if (pid != own) continue;
+            char out[2400];
+            snprintf(out, sizeof(out), "%s\\%s-%s.png", folder, prefix, TARGETS[i].name);
+            HelmWinCaptureHwndPng(w, out);
+        }
     }
 
     free(r);

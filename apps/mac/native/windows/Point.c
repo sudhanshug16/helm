@@ -448,6 +448,11 @@ static DWORD WINAPI hit_uia_thread(LPVOID raw) {
 
     HelmUiaResult r;
     HelmWinUiaHit(pt, &r, 400);
+    if (!HelmWinIsReleased()) {
+        fprintf(stderr, "[helm-win] uia hit no=%d timed_out=%d is_helm=%d role=%s title=%s url=%s\n",
+                no, r.timed_out ? 1 : 0, r.is_helm ? 1 : 0, r.role, r.title, r.url);
+        fflush(stderr);
+    }
     if (r.is_helm) {
         char resp[96];
         snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"helm\"}", no);

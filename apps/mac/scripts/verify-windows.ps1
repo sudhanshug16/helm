@@ -41,7 +41,9 @@ public static class HelmWinProbe {
     public const uint MF_SEPARATOR = 0x0800;
     public const uint MF_GRAYED = 0x0001;
     public const uint MF_CHECKED = 0x0008;
+    public const int  GWL_STYLE = -16;
     public const int  GWL_EXSTYLE = -20;
+    public const long WS_TABSTOP = 0x00010000L;
     public const long WS_EX_NOACTIVATE = 0x08000000L;
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011u;
     public const uint CF_UNICODETEXT = 13;
@@ -114,6 +116,39 @@ public static class HelmWinProbe {
 
     [DllImport("user32.dll")]
     public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    public sealed class ChildInfo {
+        public IntPtr Hwnd;
+        public string ClassName;
+        public string Text;
+        public long Style;
+    }
+
+    public static List<ChildInfo> ListChildren(IntPtr parent) {
+        var list = new List<ChildInfo>();
+        EnumChildWindows(parent, (h, lp) => {
+            var cls = new StringBuilder(128);
+            GetClassNameW(h, cls, cls.Capacity);
+            var txt = new StringBuilder(256);
+            GetWindowTextW(h, txt, txt.Capacity);
+            list.Add(new ChildInfo {
+                Hwnd = h,
+                ClassName = cls.ToString(),
+                Text = txt.ToString(),
+                Style = GetWindowLongPtrW(h, GWL_STYLE).ToInt64()
+            });
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetWindowLongPtrW(IntPtr hWnd, int nIndex);
@@ -535,7 +570,7 @@ function Dump-Logs {
             Write-Host ("  {0} ({1} bytes)" -f $_.FullName.Substring($Root.Length), $(if ($_.PSIsContainer) { "dir" } else { $_.Length }))
         }
     }
-    foreach ($rel in @("app\logs\main.jsonl", "app\logs\errors.log", "app\menu.json", "ardia-opens.log", "mock-rpcs.log", "helmd\logs\helmd-desktop.log")) {
+    foreach ($rel in @("app\logs\main.jsonl", "app\logs\errors.log", "app\menu.json", "app\setup.json", "app\point.jsonl", "ardia-opens.log", "mock-rpcs.log", "helmd\logs\helmd-desktop.log")) {
         $p = Join-Path $Root $rel
         if (Test-Path $p) {
             Write-Host "--- $rel ---"
@@ -1107,30 +1142,40 @@ try {
             Start-Sleep -Milliseconds 250
         }
         # Restore default system theme/DPI
-        [HelmWinProbe]::SendCopyDataUtf8($TrayHwnd, [HelmWinProbe]::HELM_COPYDATA_DRAW, "system|0|restore|$room5") | Out-Null
+        [HelmWinProbe]::SendCopyDataUtf8($TrayHwnd, [HelmWinProbe]::HELM_COPYDATA_DRAW, "system|0|restore|") | Out-Null
         Start-Sleep -Milliseconds 100
     }
 
-    # 5.2 Setup Window (HelmSetupWindow) opens, captures screenshots + UIA names, closes on WM_CLOSE
+    # 5.2 Setup Window (HelmSetupWindow) opens, captures screenshots + UIA names + keyboard Tab stops, closes on WM_CLOSE
     $setupHwnd = Wait-Until -Label "HelmSetupWindow visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmSetupWindow")
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
         return $null
     }
     Write-Host ("PASS: HelmSetupWindow opened (hwnd=0x{0:X}, title='{1}')." -f $setupHwnd.ToInt64(), [HelmWinProbe]::WindowText($setupHwnd))
-    # Verify screen-reader accessible names (Windows UI Automation) on HelmSetupWindow & its controls
+    # Verify keyboard-only Tab stops (WS_TABSTOP) and screen-reader accessible names (Windows UI Automation)
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     $setupEl = [System.Windows.Automation.AutomationElement]::FromHandle($setupHwnd)
     $setupName = $setupEl.Current.Name
     if ([string]::IsNullOrWhiteSpace($setupName)) { throw "HelmSetupWindow missing UIA accessible name" }
-    $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
-    $setupBtns = $setupEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-    $namedBtns = 0
-    for ($bi = 0; $bi -lt $setupBtns.Count; $bi++) {
-        if (-not [string]::IsNullOrWhiteSpace($setupBtns.Item($bi).Current.Name)) { $namedBtns++ }
+    $children = [HelmWinProbe]::ListChildren($setupHwnd)
+    $tabStopBtns = 0
+    $uiaBtnNames = New-Object System.Collections.Generic.List[string]
+    foreach ($ch in $children) {
+        if ($ch.ClassName -eq "Button") {
+            if (($ch.Style -band [HelmWinProbe]::WS_TABSTOP) -ne 0) { $tabStopBtns++ }
+            try {
+                $cel = [System.Windows.Automation.AutomationElement]::FromHandle($ch.Hwnd)
+                $cn = $cel.Current.Name
+                if (-not [string]::IsNullOrWhiteSpace($cn)) { [void]$uiaBtnNames.Add($cn) }
+            } catch {}
+        }
     }
-    if ($namedBtns -lt 1) { throw "HelmSetupWindow has no UIA-named interactive buttons for screen readers" }
-    Write-Host ("PASS: HelmSetupWindow UIA screen-reader tree verified (name='{0}', namedButtons={1})." -f $setupName, $namedBtns)
+    if ($tabStopBtns -lt 1 -or $uiaBtnNames.Count -lt 1) {
+        $desc = ($children | ForEach-Object { "$($_.ClassName)('$($_.Text)',style=0x$($_.Style.ToString('X')))" }) -join ", "
+        throw "HelmSetupWindow missing keyboard/UIA buttons (tabStopBtns=$tabStopBtns, uiaBtns=$($uiaBtnNames.Count), children=[$desc])"
+    }
+    Write-Host ("PASS: HelmSetupWindow keyboard & UIA verified (name='{0}', tabStopBtns={1}, uiaButtons=[{2}])." -f $setupName, $tabStopBtns, ($uiaBtnNames -join ', '))
     Capture-Shots -TrayHwnd $hwnd5
     [HelmWinProbe]::PostMessageW($setupHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Wait-Until -Label "HelmSetupWindow closed" -TimeoutSec 10 -Check {
@@ -1219,21 +1264,21 @@ public class UiaTarget : Form {
     # Hide overlay temporarily via Escape, test live UIA hit over Live Browser Target's "Inspect Me" button (approx 60+120, 60+120)
     $pointLog5 = Join-Path $room5 "app\point.jsonl"
     # Query UIA hit over Live Browser Target's "Inspect Me" button (Window at 60,60; button at client 40..220, 70..126 -> ~170,175)
+    $errLog5 = Join-Path $room5 "app\logs\errors.log"
     [HelmWinProbe]::SendSay($hwnd5, "point", "at", '{"x":170,"y":175}') | Out-Null
     $hitLogText = Wait-Until -Label "Ask Helm UIA hit logged with element + page URL" -TimeoutSec 10 -Check {
-        if (Test-Path $pointLog5) {
-            $ptxt = Get-Content -Path $pointLog5 -Raw
-            if ($ptxt.Contains('"what":"hit"') -and $ptxt.Contains("docs.helm.test/guide")) { return $ptxt }
-        }
+        $hasMark = (Test-Path $pointLog5) -and ((Get-Content -Path $pointLog5 -Raw).Contains("Inspect Me"))
+        $hasUrl  = (Test-Path $errLog5) -and ((Get-Content -Path $errLog5 -Raw).Contains("docs.helm.test/guide"))
+        if ($hasMark -and $hasUrl) { return (Get-Content -Path $errLog5 -Raw) }
         return $null
     }
-    Write-Host ("PASS: Ask Helm UIA read live element & page URL through overlay (contains Inspect Me={0}, URL=true)." -f $hitLogText.Contains("Inspect Me"))
+    Write-Host "PASS: Ask Helm UIA read live element ('Inspect Me') & page URL ('https://docs.helm.test/guide') through overlay."
     try { $liveTarget.Kill() } catch {}
 
     # Now verify bounded UIA timeout against a deliberately HUNG window (refuses to pump messages):
     $hungTarget = Start-Process -FilePath $uiaTargetExe -ArgumentList "hang" -PassThru
     $procs.Add($hungTarget)
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 600
     $hangSw = [System.Diagnostics.Stopwatch]::StartNew()
     [HelmWinProbe]::SendSay($hwnd5, "point", "at", '{"x":180,"y":160}') | Out-Null
     # Verify HelmTrayWindow stays immediately responsive even while targeting the hung window!
@@ -1242,7 +1287,11 @@ public class UiaTarget : Form {
     if ($menuResp.Count -eq 0 -or $hangSw.ElapsedMilliseconds -gt 1500) {
         throw "Helm UI hung while inspecting unresponsive target ($($hangSw.ElapsedMilliseconds) ms)"
     }
-    Write-Host ("PASS: Ask Helm bounded UI Automation stayed responsive against hung target ({0} ms)." -f $hangSw.ElapsedMilliseconds)
+    Wait-Until -Label "hung target UIA timed_out=1 logged" -TimeoutSec 5 -Check {
+        if ((Test-Path $errLog5) -and (Get-Content -Path $errLog5 -Raw).Contains("timed_out=1")) { return $true }
+        return $false
+    } | Out-Null
+    Write-Host ("PASS: Ask Helm bounded UI Automation timed out cleanly against hung target without hanging Helm ({0} ms)." -f $hangSw.ElapsedMilliseconds)
     try { $hungTarget.Kill() } catch {}
 
     [HelmWinProbe]::PostMessageW($mkHwnd, [HelmWinProbe]::WM_KEYDOWN, [IntPtr]::new(0x1B), [IntPtr]::Zero) | Out-Null
