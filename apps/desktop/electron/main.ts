@@ -14,8 +14,7 @@ import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
 import { isNewerVersion, parseChatDebugUri, parseHubJoinLink, type UpdateApplyResult } from "@helm/protocol";
-import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, session, shell, webContents } from "electron";
-import { execFile } from "node:child_process";
+import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, session, shell, webContents } from "electron";
 import { homedir, release } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -31,10 +30,11 @@ import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlS
 import { collectProcessMemory, redactMemorySnapshot } from "./process-memory";
 import { DictationManager } from "./dictation";
 import { Engine } from "./engine";
-import { frontmostAppName, preventPanelActivation } from "./mac-panel";
+import { helmdRpc } from "./helmd-rpc";
 import { noticePlace, Notices } from "./notices";
 import { helmdCloudFolder, pageCalls } from "./page-calls";
 import { PermissionsManager } from "./permissions-manager";
+import { watchPower } from "./power";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { ensureCliInPathAuto, getCliInstallStatus, installCliInPath } from "./cli-install";
 import { chatsAtWork, quitQuestion } from "./quit-check";
@@ -136,9 +136,7 @@ async function openInArdia(url: string): Promise<void> {
 /** A web page the person needs before there is an Ardia. With Helm as the default browser the link would come straight back. */
 function openWeb(url: string): void {
   void openArdia(url).then((opened) => {
-    if (opened) return;
-    if (process.platform === "darwin" && app.isDefaultProtocolClient("https")) execFile("/usr/bin/open", ["-b", "com.apple.Safari", url], () => {});
-    else void shell.openExternal(url).catch(() => {});
+    if (!opened) void shell.openExternal(url).catch(() => {});
   });
 }
 
@@ -238,15 +236,12 @@ const loadPage = (win: BrowserWindow, file: string, query: Record<string, string
 
 /** The search panel, kept ready and hidden (`search-panel.ts`). */
 function createSearchPanel(): BrowserWindow {
-  const mac = process.platform === "darwin";
   const win = new BrowserWindow({
     title: "Search", show: false, ...SEARCH_WINDOW, frame: false, transparent: true, backgroundColor: "#00000000", hasShadow: false,
     resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
     // On Linux a window manager leaves this kind where it is put, also one that tiles.
-    type: mac ? "panel" : "splash", webPreferences: { ...pagePreferences("search-preload.cjs"), backgroundThrottling: false },
+    type: "splash", webPreferences: { ...pagePreferences("search-preload.cjs"), backgroundThrottling: false },
   });
-  // As with Ask Helm: over every desktop and a full-screen browser, and Helm doesn't come to the front.
-  if (mac) preventPanelActivation(win, { appRoot: appRoot() });
   win.setAlwaysOnTop(true, "screen-saver");
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -300,22 +295,17 @@ function createPage(): BrowserWindow {
 }
 
 function createSetupWindow(): BrowserWindow {
-  const mac = process.platform === "darwin";
   const win = new BrowserWindow({
     title: "Set Up Helm", width: SETUP_SIZE.width, height: SETUP_SIZE.height, useContentSize: true,
-    resizable: false, maximizable: false, fullscreenable: false, minimizable: !mac, center: true, show: false, autoHideMenuBar: true,
+    resizable: false, maximizable: false, fullscreenable: false, minimizable: true, center: true, show: false, autoHideMenuBar: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#1c2024" : "#f6f8fa",
-    ...(mac && { titleBarStyle: "hiddenInset" as const }),
     ...(process.platform === "linux" && { icon: join(appRoot(), "assets/icons/icon.png") }),
     webPreferences: pagePreferences("setup-preload.cjs"),
   });
   win.once("ready-to-show", () => {
-    // The app has no Dock icon. While this window is open it does, or the window could get lost behind others.
-    if (mac) void app.dock?.show();
     win.show();
     app.focus({ steal: true });
   });
-  win.on("closed", () => { if (mac) app.dock?.hide(); });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   void loadPage(win, "setup.html").catch((error: unknown) => diag.error("renderer", "setup window failed to load", { error }));
@@ -326,21 +316,16 @@ function openRecorder(): void {
   try { clipPanel?.show(); } catch (error) { notice(error instanceof Error ? error.message : String(error)); }
 }
 
-/** Above every window and space like the dictation pill, without a Dock icon, and never in a picture. */
 function createRecorderPanel(): BrowserWindow {
-  const mac = process.platform === "darwin";
   const win = new BrowserWindow({
     title: "Record a Clip", width: 440, height: 560, useContentSize: true, show: false, center: true, frame: false,
     resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#1c2024" : "#f6f8fa",
-    ...(mac && { type: "panel" as const }),
     webPreferences: { ...pagePreferences("recorder-preload.cjs"), sandbox: true },
   });
-  if (mac) preventPanelActivation(win, { appRoot: appRoot() });
   try {
     win.setContentProtection(true);
     win.setAlwaysOnTop(true, "floating");
-    if (mac) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   } catch { /* unsupported */ }
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
@@ -410,7 +395,7 @@ const notices = new Notices({
     if (at?.place === "chat") void showChatInArdia(at.id);
     else void (at ? openInArdia(placeUrl(pageUrl, at)) : openArdia());
   },
-  ardiaInFront: () => { const front = frontmostAppName({ appRoot: appRoot() }); return front === undefined ? undefined : /^Ardia\b/.test(front); },
+  ardiaInFront: () => undefined,
 });
 const notice = (text: string, at?: HelmPlace) => notices.show(text, at);
 
@@ -616,30 +601,17 @@ function shutdown(): Promise<void> {
   return shutdownPromise;
 }
 
-const canOpenAtLogin = () => app.isPackaged && process.platform === "darwin";
-
-/** The menus only matter while the setup window is in front: copy, paste, close, quit. */
 function buildMenu(): void {
-  Menu.setApplicationMenu(process.platform !== "darwin" ? null : Menu.buildFromTemplate([
-    { label: app.name, submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { label: "Quit Helm", accelerator: "Command+Q", click: () => { void quitFromMenu(); } }] },
-    { role: "editMenu" },
-    { label: "Window", submenu: [{ role: "close" }, { role: "minimize" }] },
-  ]));
+  Menu.setApplicationMenu(null);
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  // Only the menu bar item, no Dock icon. (The packaged app says so in its Info.plist too, so it never flashes.)
-  if (process.platform === "darwin") app.dock?.hide();
-
   app.on("second-instance", (_event, argv) => {
     if (openLink(deepLinkFromArgv(argv) ?? webUrlFromArgv(argv), "second-instance")) return;
     void setup?.openHelm();
   });
-  app.on("open-url", (event, url) => { if (openLink(url, "open-url")) event.preventDefault(); });
-  // Helm was opened again from Finder, Spotlight or the Dock.
-  app.on("activate", () => { if (setup?.open) setup.show(true); else if (started) void setup?.openHelm(); });
   // Only Quit ends Helm: closing the setup window must not stop helmd.
   app.on("window-all-closed", () => {});
   app.on("before-quit", (event) => {
@@ -724,27 +696,19 @@ if (!app.requestSingleInstanceLock()) {
     setup = new SetupController({
       platform: process.platform, ardia, engine,
       ardiaFound: () => hasArdia(homedir()), ardiaRuns: () => ardiaRuns(),
-      permissions: () => {
-        if (process.platform !== "darwin") return undefined;
-        const os = permissions().getOsPermissions();
-        return { accessibility: os.accessibility === true, microphone: os.microphone === "granted", screen: os.screen === "granted" };
-      },
+      permissions: () => undefined,
       requestPermission: (kind) => permissions().requestOsPermission(kind),
       createWindow: createSetupWindow, openWeb,
       openArdia,
       openHome: async (home = true) => { const url = wanted ?? (home ? setupHome : undefined); wanted = undefined; if (url) await openInArdia(url); },
-      onDone: () => {
-        // Chats in Ardia need helmd, so a Mac that restarts brings it back. Set once; from then on it is the person's switch.
-        if (canOpenAtLogin() && !ardia!.loginSet) { app.setLoginItemSettings({ openAtLogin: true }); ardia!.remember("loginSet"); }
-        tray?.refresh();
-      },
+      onDone: () => { tray?.refresh(); },
       onChange: () => tray?.refresh(),
     });
     tray = new ArdiaTray({
       appRoot: appRoot(),
       view: () => setup?.view, engine: () => engine.facts, connected: () => ardia?.connected ?? false,
-      opensAtLogin: () => (canOpenAtLogin() ? app.getLoginItemSettings().openAtLogin : undefined),
-      setOpensAtLogin: (value) => { app.setLoginItemSettings({ openAtLogin: value }); ardia?.remember("loginSet"); tray?.refresh(); },
+      opensAtLogin: () => undefined,
+      setOpensAtLogin: () => {},
       openArdia: () => { void openArdia().then(async (opened) => { if (!opened) { await setup?.refresh(); setup?.show(true); } }); },
       hotkey: () => dictation().hotkey,
       fixHotkey: () => {
@@ -788,9 +752,13 @@ if (!app.requestSingleInstanceLock()) {
 
     void engine.start();
     appLink.start();
-    // Started by a link, Helm goes where the link says. Otherwise setup or Ardia, but nothing at login or after an update.
+    watchPower(powerMonitor, (method) => {
+      diag.info("app", method);
+      return helmdRpc(localUrl(), readOwnerToken(), method, {});
+    });
+    // Started by a link, Helm goes where the link says. Otherwise setup or Ardia, but nothing after an update.
     const linked = openLink(deepLinkFromArgv(process.argv) ?? webUrlFromArgv(process.argv), "argv");
-    const quiet = linked || process.argv.includes(QUIET_START) || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin);
+    const quiet = linked || process.argv.includes(QUIET_START);
     await setup.openHelm(quiet);
     started = true;
     diag.info("app", "started", { ready: setup.view?.done, byLink: linked });

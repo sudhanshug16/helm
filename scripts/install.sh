@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Install or update Helm on Apple Silicon macOS or Linux (x86_64 desktop + CLI; arm64 CLI & daemon).
+Install or update Helm on Apple Silicon macOS (15+) or Linux (x86_64 desktop + CLI; arm64 CLI & daemon).
 
   --version <tag>    Release to install (default: latest stable release)
   --cli-only         Install the helm / helmd CLI & daemon only (alias: --daemon-only)
@@ -315,6 +315,14 @@ main() {
   if [[ $os == Darwin ]]; then
     require xattr
     if [[ $mode != daemon-only ]]; then
+      if command -v sw_vers >/dev/null 2>&1; then
+        local macos_version macos_major
+        macos_version=$(sw_vers -productVersion 2>/dev/null || true)
+        macos_major=${macos_version%%.*}
+        if [[ $macos_major =~ ^[0-9]+$ ]] && (( macos_major < 15 )); then
+          die "Helm for macOS requires macOS 15 or newer (this Mac is running macOS $macos_version). Re-run with --cli-only for helm/helmd alone."
+        fi
+      fi
       require hdiutil
       require ditto
     fi

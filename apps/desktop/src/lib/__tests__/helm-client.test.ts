@@ -203,7 +203,7 @@ describe("mesh pairing RPC", () => {
   const podId = newId("pod");
   const peerId = newId("pod");
   const peerPod = {
-    id: peerId, name: "jalebi", baseUrl: "http://100.75.158.99:4242", tailscaleIp: "100.75.158.99", status: "online", isAnchor: true,
+    id: peerId, name: "jalebi", baseUrl: "http://100.75.158.99:4242", tailscaleIp: "100.75.158.99", status: "online",
     lastHeartbeatAt: nowIso(), version: "0.1.0", capabilities: { browsers: ["chrome_extension"], os: "linux", arch: "x64" },
   };
   const joinCode = encodeMeshJoinCode({ url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456", podName: "jalebi" });
@@ -233,7 +233,7 @@ describe("mesh pairing RPC", () => {
     expect(info.joinCode).toBe(joinCode);
     const added = await client.callSystem("mesh.add_peer", { joinCode });
     expect(added).toMatchObject({ ok: true, podName: "jalebi", syncedOps: { pulled: 42, pushed: 7 } });
-    expect(added.pods[0]?.isAnchor).toBe(true);
+    expect(added.pods[0]?.name).toBe("jalebi");
     await client.callSystem("mesh.add_peer", { url: "http://100.75.158.99:4242", meshToken: "mesh-secret-123456" });
     const removed = await client.callSystem("mesh.remove_peer", { podId: peerId });
     expect(removed.removed).toEqual([peerPod.baseUrl]);

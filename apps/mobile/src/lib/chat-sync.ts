@@ -118,7 +118,7 @@ export class ChatSync implements StreamPod {
       case "run.finished": {
         // Progress and token counts arrive with every tool call.
         const known = this.store.run(event.run.threadId);
-        if (known?.id !== event.run.id || known.status !== event.run.status) this.store.save({ runs: [event.run] });
+        if (known?.id !== event.run.id || known.status !== event.run.status || known.epoch !== event.run.epoch) this.store.save({ runs: [event.run] });
       }
     }
   }

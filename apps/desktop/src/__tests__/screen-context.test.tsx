@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -12,7 +12,6 @@ import {
   formatPointMessage, parsePointContext, pointContextLabel, pointIconKind, pointSummary, type PointPopoverState, type PointTarget,
 } from "../lib/point-context";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { buildScreenPointRequest, normalizeHit, parseScreenPointLine, ScreenPointHelperError, type ScreenPointHit } from "../../electron/screen-point-helper";
 import { POINT_POPOVER_HTML } from "../../electron/screen-point-html";
 import { EVENTS } from "../../electron/channels";
 import type { FrontmostWindowInfo } from "../../electron/dictation";
@@ -20,7 +19,6 @@ import type { FrontmostWindowInfo } from "../../electron/dictation";
 installMockElectron();
 const electron = await import("electron") as unknown as Record<string, Record<string, unknown>>;
 const { ScreenPointManager, targetFromFrontWindow } = await import("../../electron/screen-point");
-const { parseFrontmostWindowOutput } = await import("../../electron/dictation");
 
 const wait = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean, ms = 1500) {
@@ -92,27 +90,7 @@ describe("<helm_point_context> for a whole screen", () => {
   });
 });
 
-describe("helper `front` command", () => {
-  test("request line and hits with, without and beyond Accessibility", () => {
-    expect(JSON.parse(buildScreenPointRequest(4, { cmd: "front", helmPid: 42, ignoreWindowIds: [9, 1.5] }))).toEqual({ id: 4, cmd: "front", helmPid: 42, ignoreWindowIds: [9] });
-    expect(buildScreenPointRequest(5, { cmd: "front" })).toBe('{"id":5,"cmd":"front"}\n');
-    const raw = { appName: "Slack", bundleId: "com.slack", pid: 5, windowTitle: "#ops", role: "AXWindow", bounds: { x: 1, y: 2, width: 900, height: 700 } };
-    expect(normalizeHit(raw)).toEqual(raw);
-    expect(normalizeHit({ ...raw, contextText: "x".repeat(9000), url: "https://a.test/" })).toMatchObject({ contextText: expect.stringMatching(/^x{5999}…$/), url: "https://a.test/" });
-    expect(normalizeHit({ ...raw, url: "file:///etc/passwd" })).toEqual(raw);
-    expect(parseScreenPointLine('{"id":4,"ok":true,"hit":{"helm":true}}')).toMatchObject({ hit: { helm: true } });
-    expect(parseScreenPointLine('{"id":4,"ok":false,"code":"bad_cmd","error":"Unknown cmd."}')).toMatchObject({ ok: false, code: "bad_cmd" });
-  });
-
-  test("the Swift helper answers `front` before it checks for Accessibility", () => {
-    const swift = readFileSync(join(import.meta.dir, "../../scripts/helm-screen-point.swift"), "utf8");
-    expect(swift).toContain('case "front":');
-    const fn = swift.slice(swift.indexOf("func handleFront("), swift.indexOf("/* --------------------------------- main"));
-    expect(fn).not.toContain("not_trusted");
-    expect(fn.indexOf('"bounds": bounds')).toBeLessThan(fn.indexOf("if AXIsProcessTrusted()"));
-    expect(fn).toContain("isSecure(focused)");
-  });
-
+describe("targetFromFrontWindow", () => {
   test("a target falls back to the display when nothing more is known", () => {
     const rect = { x: 10, y: 20, width: 300, height: 200 };
     expect(targetFromFrontWindow({}, rect)).toEqual({ kind: "screen", source: "os", bounds: rect });
@@ -164,17 +142,13 @@ interface HarnessOptions {
   /** One of Helm's own windows (setup, the recorder panel) has focus. */
   focused?: boolean;
   platform?: NodeJS.Platform;
-  front?: () => Promise<ScreenPointHit | null>;
-  hit?: ScreenPointHit;
-  helperAvailable?: boolean;
-  screenGranted?: boolean;
   frontmost?: () => Promise<FrontmostWindowInfo>;
   showThread?: (threadId: string) => boolean;
 }
 
 const managers: Array<{ dispose(): void }> = [];
 const env = { wayland: process.env.WAYLAND_DISPLAY, session: process.env.XDG_SESSION_TYPE };
-const saved = { getSources: electron.desktopCapturer!.getSources, status: electron.systemPreferences!.getMediaAccessStatus };
+const saved = { getSources: electron.desktopCapturer!.getSources };
 let sourceCalls = 0;
 
 afterEach(() => {
@@ -186,7 +160,6 @@ afterEach(() => {
   for (const name of ["getFocusedWindow", "getAllWindows"]) delete BrowserWindow[name];
   for (const name of ["getCursorScreenPoint", "getDisplayNearestPoint", "getDisplayMatching"]) delete screen[name];
   electron.desktopCapturer!.getSources = saved.getSources;
-  if (saved.status === undefined) delete electron.systemPreferences!.getMediaAccessStatus; else electron.systemPreferences!.getMediaAccessStatus = saved.status;
   for (const [key, value] of [["WAYLAND_DISPLAY", env.wayland], ["XDG_SESSION_TYPE", env.session]] as const) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
@@ -197,25 +170,17 @@ function harness(opts: HarnessOptions = {}) {
   const own = fakeWindow(12);
   const popover = fakeWindow(99);
   const overlay = fakeWindow(98);
-  const helperCalls: unknown[] = [];
-  const helper = {
-    available: opts.helperAvailable ?? true, trusted: true, stops: 0,
-    front: async (extra: unknown) => { helperCalls.push(["front", extra]); return opts.front ? opts.front() : null; },
-    hit: async (x: number, y: number) => { helperCalls.push(["hit", x, y]); return opts.hit ?? { role: "AXRow", appName: "Mail", windowTitle: "Inbox", contextText: "Dana: quotes?", bounds: { x: 5, y: 5, width: 50, height: 20 } }; },
-    permission: async () => true, stop() { this.stops++; }, dispose() {},
-  };
   Object.assign(electron.BrowserWindow!, {
     getFocusedWindow: () => (opts.focused ? own : null),
     getAllWindows: () => [main, own, popover],
   });
   Object.assign(electron.screen!, { getCursorScreenPoint: () => ({ x: 400, y: 300 }), getDisplayNearestPoint: () => display, getDisplayMatching: () => display });
   electron.desktopCapturer!.getSources = async () => { sourceCalls++; return [{ display_id: "1", thumbnail: image(1600, 1000) }]; };
-  electron.systemPreferences!.getMediaAccessStatus = () => (opts.screenGranted === false ? "denied" : "granted");
   delete process.env.WAYLAND_DISPLAY;
   delete process.env.XDG_SESSION_TYPE;
 
   const manager = new ScreenPointManager({
-    mainWindow: () => main as never, preloadPath: "/x/preload.cjs", platform: opts.platform ?? "darwin", helper: helper as never, screenshotDir: dir,
+    mainWindow: () => main as never, preloadPath: "/x/preload.cjs", platform: opts.platform ?? "linux", screenshotDir: dir,
     showThread: opts.showThread ?? (() => {}),
     frontmostWindow: opts.frontmost ?? (async () => ({})),
   });
@@ -227,25 +192,24 @@ function harness(opts: HarnessOptions = {}) {
   const invoke = (op: string, extra: object = {}) => manager.handleInvoke(popover.webContents as never, { op, ...extra }) as Promise<{ ok: boolean } | undefined>;
   const pointer = (op: string, extra: object = {}) => manager.handleInvoke(overlay.webContents as never, { op, ...extra });
   return {
-    manager, main, own, popover, helper, helperCalls, states, invoke, pointer,
+    manager, main, own, popover, states, invoke, pointer,
     state: () => states().at(-1)!,
     settled: () => until(() => !states().at(-1)!.capturing),
     submits: () => main.webContents.sent.filter(([channel]) => channel === EVENTS.pointAskSubmit).map(([, payload]) => payload as DesktopPointAskSubmit),
   };
 }
 
-const slackFront: ScreenPointHit = {
-  appName: "Slack", bundleId: "com.slack", pid: 5, windowTitle: "#ops - Slack", role: "AXWindow",
-  bounds: { x: 200, y: 100, width: 900, height: 700 }, contextText: "Dana: can you reply?",
+const slackFront: FrontmostWindowInfo = {
+  appName: "Slack", pid: 5, windowTitle: "#ops - Slack",
 };
 
-describe("⌘J attaches what is on screen", () => {
+describe("Ask Helm attaches what is on screen (Linux)", () => {
   test("a composer opened for a web page reads nothing on screen", async () => {
-    const h = harness({ front: async () => slackFront });
+    const h = harness({ frontmost: async () => slackFront });
     expect(await h.manager.start({ readScreen: false })).toEqual({ ok: true });
     await Bun.sleep(30);
     expect(h.state()).toMatchObject({ kind: "plain", capturing: false });
-    expect([h.helperCalls, sourceCalls, shots()]).toEqual([[], 0, []]);
+    expect([sourceCalls, shots()]).toEqual([0, []]);
     await h.invoke("send", { text: "Hello" });
     expect(h.submits()[0]!.target).toBeUndefined();
   });
@@ -277,19 +241,9 @@ describe("⌘J attaches what is on screen", () => {
   test("over a window of Helm's own (setup, the recorder panel) there is no context and no screenshot", async () => {
     const named = async () => ({ pid: process.pid, appName: "Helm", windowTitle: "Set Up Helm" });
     const cases: HarnessOptions[] = [
-      { focused: true, front: async () => ({ helm: true }) },
-      { focused: true, front: async () => slackFront }, // a floating panel over another app
-      { focused: true, helperAvailable: false, frontmost: named },
-      { focused: true, front: async () => { throw new ScreenPointHelperError("timeout", "Slow."); }, frontmost: named },
-      { focused: true, platform: "linux", helperAvailable: false, frontmost: named },
-      { focused: true, platform: "linux", helperAvailable: false }, // the system names no window
-      // In front without Electron calling it focused.
-      { front: async () => ({ helm: true }) },
-      { helperAvailable: false, frontmost: named },
-      { front: async () => { throw new ScreenPointHelperError("timeout", "Slow."); }, frontmost: named },
-      { front: async () => { throw new ScreenPointHelperError("bad_cmd", "Unknown cmd."); }, hit: { helm: true }, frontmost: named },
-      { helperAvailable: false, frontmost: async () => ({ pid: process.pid, appName: "Helm", windowTitle: "Helm Point & Ask" }) }, // the composer above it
-      { platform: "linux", helperAvailable: false, frontmost: named },
+      { focused: true, frontmost: named },
+      { focused: true },
+      { frontmost: named },
     ];
     for (const opts of cases) {
       const h = harness(opts);
@@ -300,100 +254,32 @@ describe("⌘J attaches what is on screen", () => {
     }
   });
 
-  test("pointing at a window of Helm's own finds nothing to pick", async () => {
-    for (const opts of [{ hit: { helm: true } }, { platform: "linux", helperAvailable: false }] satisfies HarnessOptions[]) {
-      const h = harness({ focused: true, front: async () => ({ helm: true }), ...opts });
-      await h.manager.start();
-      await h.settled();
-      await h.invoke("point");
-      const found = await h.pointer("hit", { x: 400, y: 300 }) as Record<string, unknown>;
-      expect(found).not.toHaveProperty("token");
-      expect(found).not.toHaveProperty("appLabel");
-      expect(await h.pointer("select", { token: 1 })).toEqual({ ok: false });
-      await h.pointer("cancel");
-      await expectNothing(h);
-      h.manager.closeSession("closed");
-    }
-  });
-
-  test("pointing at another app: its element, or a region named after it, with a crop of the screen", async () => {
-    const h = harness({ front: async () => slackFront });
-    await h.manager.start();
-    await h.settled();
-    await h.invoke("point");
-    const { token, appLabel } = await h.pointer("hit", { x: 10, y: 10 }) as { token: number; appLabel: string };
-    expect(appLabel).toBe("Mail");
-    crops.length = 0;
-    expect(await h.pointer("select", { token })).toEqual({ ok: true });
-    expect(crops).toEqual([{ x: 5, y: 5, width: 50, height: 20 }]);
-    await h.invoke("send", { text: "Who?" });
-    expect(h.submits()[0]).toMatchObject({ target: { kind: "element", source: "os", appName: "Mail", contextText: "Dana: quotes?" }, screenshot: { width: 50, height: 20 } });
-    h.manager.closeSession("closed");
-
-    const region = harness({ front: async () => slackFront });
+  test("pointing on Linux selects a dragged region with a crop of the screen", async () => {
+    const region = harness({ frontmost: async () => slackFront });
     await region.manager.start();
     await region.settled();
     await region.invoke("point");
+    const hover = await region.pointer("hit", { x: 400, y: 300 }) as Record<string, unknown>;
+    expect(hover).toEqual({ hint: "region-only" });
     crops.length = 0;
     expect(await region.pointer("select-region", { rect: { x: 20, y: 30, width: 300, height: 200 } })).toEqual({ ok: true });
     expect(crops).toEqual([{ x: 20, y: 30, width: 300, height: 200 }]);
     await region.invoke("send", { text: "What is this?" });
-    expect(region.submits()[0]!.target).toEqual({ kind: "region", source: "region", bounds: { x: 20, y: 30, width: 300, height: 200 }, appName: "Mail", windowTitle: "Inbox" });
+    expect(region.submits()[0]!.target).toEqual({ kind: "region", source: "region", bounds: { x: 20, y: 30, width: 300, height: 200 } });
   });
 
-  test("another app through the helper: its text and a crop of its window", async () => {
-    const h = harness({ front: async () => slackFront });
+  test("another app on X11: its name and a screenshot of the display", async () => {
+    const h = harness({ frontmost: async () => slackFront });
     expect(await h.manager.start()).toEqual({ ok: true });
-    // The composer is up before anything was read.
     expect(h.states()[0]).toMatchObject({ kind: "plain", capturing: true });
     await h.settled();
-    expect(h.helperCalls).toEqual([["front", { helmPid: process.pid, ignoreWindowIds: [99] }]]);
-    expect(h.helper.stops).toBeGreaterThan(0);
     expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Slack", snippet: "#ops", summary: 'Slack · "#ops"', icon: "chat", clearable: true, thumb: "data:image/png;base64,64x40" });
-    expect(crops).toEqual([{ x: 200, y: 100, width: 900, height: 700 }]);
+    expect(crops).toEqual([{ x: 0, y: 0, width: 1600, height: 1000 }]);
     await h.invoke("send", { text: "Draft a reply" });
     const [sent] = h.submits();
-    expect(sent).toMatchObject({ target: { source: "os", contextText: "Dana: can you reply?" }, screenshot: { width: 900, height: 700 } });
+    expect(sent).toMatchObject({ target: { source: "os", appName: "Slack" }, screenshot: { width: 1600, height: 1000 } });
     expect(new Uint8Array(sent!.screenshot!.bytes!)).toEqual(PNG);
     expect(sent!.screenshot).not.toHaveProperty("thumbDataUrl");
-  });
-
-  test("without Accessibility there is still a named window and its screenshot; without Screen Recording, no capture at all", async () => {
-    const { contextText: _text, ...untrusted } = slackFront as unknown as Record<string, unknown>;
-    const h = harness({ front: async () => untrusted as unknown as ScreenPointHit });
-    await h.manager.start();
-    await h.settled();
-    await h.invoke("send", { text: "What is this?" });
-    expect(h.submits()[0]!.target!.contextText).toBeUndefined();
-    expect(h.submits()[0]!.screenshot).toBeDefined();
-
-    sourceCalls = 0;
-    const denied = harness({ front: async () => slackFront, screenGranted: false });
-    await denied.manager.start();
-    await denied.settled();
-    expect(sourceCalls).toBe(0);
-    expect(denied.state()).toMatchObject({ kind: "screen", appLabel: "Slack" });
-    expect(denied.state().thumb).toBeUndefined();
-  });
-
-  test("an older helper falls back to what is under the cursor; a missing one to the frontmost app", async () => {
-    const old = harness({ front: async () => { throw new ScreenPointHelperError("bad_cmd", "Unknown cmd."); } });
-    await old.manager.start();
-    await old.settled();
-    expect(old.helperCalls[1]).toEqual(["hit", 400, 300]);
-    expect(old.state().summary).toBe('Mail · "Inbox"');
-    expect(crops).toEqual([{ x: 0, y: 0, width: 1600, height: 1000 }]); // the element's bounds are not the window's
-
-    const missing = harness({ helperAvailable: false, frontmost: async () => ({ pid: process.pid + 1, appName: "Finder", windowTitle: "Downloads" }) });
-    await missing.manager.start();
-    await missing.settled();
-    expect(missing.state().summary).toBe('Finder · "Downloads"');
-  });
-
-  test("the front app as macOS prints it: process id, name and title, each left out when unknown", () => {
-    expect(parseFrontmostWindowOutput("42\nFinder\nDownloads")).toEqual({ pid: 42, appName: "Finder", windowTitle: "Downloads" });
-    expect(parseFrontmostWindowOutput("42\nFinder\n")).toEqual({ pid: 42, appName: "Finder" });
-    expect(parseFrontmostWindowOutput("missing value\nFinder\nmissing value")).toEqual({ appName: "Finder" });
   });
 
   test("Linux: never opens the Wayland screen picker, and ignores the composer's own window", async () => {
@@ -409,14 +295,14 @@ describe("⌘J attaches what is on screen", () => {
     await wayland.manager.start();
     await wayland.settled();
     expect(sourceCalls).toBe(0);
-    expect(wayland.state()).toMatchObject({ kind: "plain", appLabel: "Ask Helm" }); // nothing known: nothing attached
+    expect(wayland.state()).toMatchObject({ kind: "plain", appLabel: "Ask Helm" });
   });
 });
 
-describe("⌘J: sending, clearing and pointing", () => {
+describe("Ask Helm: sending, clearing and pointing", () => {
   test("Enter right away waits for the screen that is still being read, and sends once", async () => {
-    let answer!: (hit: ScreenPointHit) => void;
-    const h = harness({ front: () => new Promise((resolve) => { answer = resolve; }) });
+    let answer!: (info: FrontmostWindowInfo) => void;
+    const h = harness({ frontmost: () => new Promise((resolve) => { answer = resolve; }) });
     await h.manager.start();
     const sending = h.invoke("send", { text: "What does Dana want?" });
     expect(await h.invoke("send", { text: "What does Dana want?" })).toEqual({ ok: false });
@@ -425,19 +311,18 @@ describe("⌘J: sending, clearing and pointing", () => {
     answer(slackFront);
     expect(await sending).toEqual({ ok: true });
     expect(h.submits()).toHaveLength(1);
-    expect(h.submits()[0]).toMatchObject({ target: { appName: "Slack" }, screenshot: { width: 900 } });
+    expect(h.submits()[0]).toMatchObject({ target: { appName: "Slack" }, screenshot: { width: 1600 } });
     expect(h.state()).toMatchObject({ phase: "chat", kind: "screen" });
   });
 
   test("a screen that never answers holds the question for about a second, then it goes out plain", async () => {
-    let answer!: (hit: ScreenPointHit) => void;
-    const h = harness({ front: () => new Promise((resolve) => { answer = resolve; }) });
+    let answer!: (info: FrontmostWindowInfo) => void;
+    const h = harness({ frontmost: () => new Promise((resolve) => { answer = resolve; }) });
     await h.manager.start();
     const started = Date.now();
     expect(await h.invoke("send", { text: "hi" })).toEqual({ ok: true });
     expect(Date.now() - started).toBeGreaterThanOrEqual(1100);
     expect(h.submits()[0]!.target).toBeUndefined();
-    // Too late: the chat it would describe has already started.
     answer(slackFront);
     await wait(30);
     expect(h.state().kind).toBe("plain");
@@ -445,7 +330,7 @@ describe("⌘J: sending, clearing and pointing", () => {
   });
 
   test("× drops the context and its file, also while it is still being read", async () => {
-    const h = harness({ front: async () => slackFront });
+    const h = harness({ frontmost: async () => slackFront });
     await h.manager.start();
     await h.settled();
     expect(shots()).toHaveLength(1);
@@ -457,8 +342,8 @@ describe("⌘J: sending, clearing and pointing", () => {
     await h.invoke("send", { text: "Unrelated" });
     expect(Object.keys(h.submits()[0]!).sort()).toEqual(["sessionId", "text"]);
 
-    let answer!: (hit: ScreenPointHit) => void;
-    const early = harness({ front: () => new Promise((resolve) => { answer = resolve; }) });
+    let answer!: (info: FrontmostWindowInfo) => void;
+    const early = harness({ frontmost: () => new Promise((resolve) => { answer = resolve; }) });
     await early.manager.start();
     await early.invoke("clear-context");
     answer(slackFront);
@@ -467,7 +352,7 @@ describe("⌘J: sending, clearing and pointing", () => {
   });
 
   test("pointing replaces the screen; cancelling brings it back; a late read never lands on the pointer", async () => {
-    const h = harness({ front: async () => slackFront });
+    const h = harness({ frontmost: async () => slackFront });
     await h.manager.start();
     await h.settled();
     const inner = h.manager as unknown as { session: { selected?: unknown; overlay?: unknown }; cancelPoint(): void };
@@ -477,24 +362,22 @@ describe("⌘J: sending, clearing and pointing", () => {
     expect(inner.session.selected).toMatchObject({ target: { appName: "Slack" } });
     expect(h.state().kind).toBe("screen");
 
-    let answer!: (hit: ScreenPointHit) => void;
-    const early = harness({ front: () => new Promise((resolve) => { answer = resolve; }) });
+    let answer!: (info: FrontmostWindowInfo) => void;
+    const early = harness({ frontmost: () => new Promise((resolve) => { answer = resolve; }) });
     await early.manager.start();
     await early.invoke("point");
-    const stops = early.helper.stops;
     answer(slackFront);
     await wait(20);
     expect((early.manager as unknown as { session: { selected?: unknown } }).session.selected).toBeUndefined();
-    expect(early.helper.stops).toBe(stops); // the pointer is using the helper now
   });
 
   test("closing without asking deletes the screenshot; asking keeps it", async () => {
-    const h = harness({ front: async () => slackFront });
+    const h = harness({ frontmost: async () => slackFront });
     await h.manager.start();
     await h.settled();
     h.manager.closeSession("closed");
     expect(shots()).toEqual([]);
-    const asked = harness({ front: async () => slackFront });
+    const asked = harness({ frontmost: async () => slackFront });
     await asked.manager.start();
     await asked.settled();
     await asked.invoke("send", { text: "Hm" });

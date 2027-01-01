@@ -81,12 +81,12 @@ import {
   MessageId,
   PodId,
   ProjectId,
-  RuleId,
   RunId,
   TaskId,
   TaskKey,
   ThreadId,
   ThreadLinkId,
+  TriggerId,
 } from "./ids";
 import {
   ModelConfig,
@@ -94,6 +94,7 @@ import {
   AgentRoleUpsertInput,
   AgentRun,
   AgentRunStatus,
+  RunOn,
   Thread,
   ThreadBulkAction,
   ThreadKind,
@@ -103,7 +104,7 @@ import {
 } from "./agents";
 import { AcpAgentInfo, AcpPreset } from "./acp";
 import { AcpModelsResult } from "./models";
-import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent, RoutingAction } from "./events";
+import { ConnectorConfig, ConnectorStatus } from "./events";
 import {
   Matter,
   MatterDetail,
@@ -115,6 +116,8 @@ import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus, SyncCursor } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
+import { RunComputer, RunPlacement } from "./run-continuity";
+import { TriggerInput, TriggerView } from "./triggers";
 import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
@@ -174,6 +177,11 @@ const method = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O, d
   output,
   description,
 });
+
+/** Who wrote it. A phone is no computer, so "here" in the owner's order does not mean the one it talks to. */
+const From = z.literal("phone").optional();
+/** The time zone of the app, for "tomorrow at 9". The last one that wrote counts (`HelmCore.ownerTimezone`). */
+const OwnerTimezone = z.string().max(100).optional();
 
 export const RunDispatchInput = z.object({
   /** Legacy (multi-agent pods): ignored, every run is Helm's. */
@@ -304,7 +312,7 @@ export const DaemonSystemMethods = {
     PodDiagnosticsBundle,
     "This pod's runtime facts plus the newest redacted lines of its local rotating diagnostic log (helmd.jsonl).",
   ),
-  "secrets.requests.list": method(z.object({ status: z.array(SecretRequestStatus).optional(), threadId: ThreadId.optional() }).default({}), z.object({ items: z.array(SecretRequest) }), "List pod-local secret input cards."),
+  "secrets.requests.list": method(z.object({ status: z.array(SecretRequestStatus).optional(), threadId: ThreadId.optional() }).default({}), z.object({ items: z.array(SecretRequest) }), "List secret input cards: of this pod, and of the pods within reach."),
   "secrets.requests.submit": method(z.object({ id: z.string().min(1), values: z.record(z.string(), z.string()) }), z.object({ request: SecretRequest }), "Submit values privately to a secret input card."),
   "secrets.requests.cancel": method(z.object({ id: z.string().min(1), reason: z.string().optional() }), z.object({ request: SecretRequest }), "Cancel a secret input card."),
   "board.dispatch": method(
@@ -313,12 +321,12 @@ export const DaemonSystemMethods = {
       body: z.string().optional(),
       /** Chosen by the client: repeating it answers with the first dispatch instead of starting another. Older pods ignore it. */
       requestId: z.string().min(1).max(64).optional(),
+      from: From,
+      /** Where the task's chat runs from now on. `null`: the owner's order. */
+      runOn: RunOn.nullable().optional(),
     }),
     z.object({
       task: Task,
-      event: InboundEvent,
-      matchedRuleId: RuleId.optional(),
-      action: RoutingAction.optional(),
       threadId: ThreadId.optional(),
       runId: RunId.optional(),
     }),
@@ -411,11 +419,22 @@ export const DaemonSystemMethods = {
       targetPodId: PodId.optional(),
       /** The new message's id, as in `threads.send`. */
       messageId: MessageId.optional(),
+      from: From,
+      timezone: OwnerTimezone,
     }),
     z.object({ runId: RunId, threadId: z.string(), messageId: z.string().optional() }),
     "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread, unless a run is already queued or running there. `agent` is legacy and ignored.",
   ),
+  "triggers.list": method(Empty, z.object({ items: z.array(TriggerView) }), "Schedules, reminders and events that start Helm, by next time, then by name."),
+  "triggers.save": method(TriggerInput, z.object({ item: TriggerView }), "Create a trigger, or change the named fields of one."),
+  "triggers.delete": method(z.object({ id: TriggerId }), Ok, "Delete a trigger. Its chat stays."),
+  "triggers.runNow": method(z.object({ id: TriggerId }), z.object({ threadId: ThreadId, runId: RunId }),
+    "Do what the trigger says now, also when it is switched off or the Hub does not answer."),
   "runs.get": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Fetch one run."),
+  "runs.continue_here": method(z.object({ runId: RunId }), z.object({}),
+    "Go on with a run this pod holds still (see the `run.checking` event) without waiting for the Hub's answer."),
+  "power.sleeping": method(Empty, z.object({}), "The Helm app: this computer is about to sleep."),
+  "power.woke": method(Empty, z.object({}), "The Helm app: this computer woke up."),
   "cli.list": method(Empty, z.object({
     clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
   }), "Discovered and registered CLIs."),
@@ -431,11 +450,9 @@ export const DaemonSystemMethods = {
     podName: z.string(),
     advertiseUrl: z.string(),
     mode: z.enum(["standalone", "mesh"]),
-    anchorPodId: z.string().optional(),
-    isAnchor: z.boolean(),
     peers: z.array(MeshPeerState),
     pods: z.array(PodNode),
-  }), "Mesh mode, peers, anchor."),
+  }), "Mesh mode and peers."),
   "mesh.sync": method(Empty, z.object({
     results: z.record(z.string(), z.union([MeshSyncStats, z.object({ error: z.string() })])),
   }), "Sync with all peers now."),
@@ -1090,6 +1107,10 @@ export const RpcMethods = {
       projectId: ProjectId.optional(),
       parentThreadId: ThreadId.optional(),
       branchFromMessageId: MessageId.optional(),
+      /** Run this chat only on that computer. A chat with a parent takes the parent's when this is missing. Not for a `task_thread`: use `threads.setPod`. */
+      pinnedPodId: PodId.optional(),
+      /** Like `pinnedPodId`, but without waiting for it: another computer runs the chat while that one is away. */
+      firstPodId: PodId.optional(),
     }),
     z.object({ thread: Thread }),
     "Open a side chat or task thread, optionally branched from a message.",
@@ -1139,6 +1160,8 @@ export const RpcMethods = {
        * ends nothing the agent has going; `followup` queues a run that starts after the active one finishes.
        */
       delivery: MessageDelivery.optional(),
+      from: From,
+      timezone: OwnerTimezone,
     }).refine((p) => p.content.length > 0 || p.attachments.length > 0, { path: ["content"], message: "Write a message or attach a file" }),
     z.object({ message: ThreadMessage, runId: RunId.optional(), /** True when the message went to the already-active run (steered) instead of waking a new one. */
       steered: z.boolean().optional(),
@@ -1190,6 +1213,11 @@ export const RpcMethods = {
     z.object({ thread: Thread }),
     "Restore an archived thread to active, keeping its last-activity time.",
   ),
+  "threads.setPod": method(
+    z.object({ threadId: ThreadId, podId: PodId.nullable(), /** False: on that computer while it is there, else on another one. */ only: z.boolean().default(true) }),
+    z.object({ thread: Thread }),
+    "Run a chat only (or first) on one computer, or (`podId: null`) let the owner's order decide. A turn that is already queued or running stays where it is.",
+  ),
   "threads.linkTask": method(
     z.object({ threadId: ThreadId, taskId: TaskId.nullable() }),
     z.object({ thread: Thread, task: Task.optional() }),
@@ -1236,6 +1264,7 @@ export const RpcMethods = {
     Page.extend({
       threadId: ThreadId.optional(),
       taskId: TaskId.optional(),
+      triggerId: TriggerId.optional(),
       /** A status this version does not know matches no run: the apps of older releases still ask for "waiting_decision". */
       status: z.array(AgentRunStatus.optional().catch(undefined)).transform((all) => all.filter((status) => status !== undefined)).optional(),
     }),
@@ -1243,6 +1272,8 @@ export const RpcMethods = {
     "List agent runs.",
   ),
   "runs.cancel": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Cancel a run."),
+  "runPlacement.get": method(Empty, z.object({ placement: RunPlacement }), "Read the order of computers that take a turn."),
+  "runPlacement.set": method(z.object({ placement: RunPlacement }), z.object({ placement: RunPlacement }), "Set the order of computers that take a turn."),
 
   /* quiet time */
   "quietTime.get": method(Empty, z.object({ config: QuietTimeConfig }), "Read quiet-time settings."),
@@ -1301,19 +1332,7 @@ export const RpcMethods = {
     "Archive (or restore with archived=false) a Matter. Archived Matters leave agent context and default search.",
   ),
 
-  /* events & connectors */
-  "events.list": method(
-    Page.extend({ source: EventSource.optional() }),
-    pageOut(InboundEvent),
-    "List inbound events.",
-  ),
-  "routing.rules.list": method(Empty, z.object({ rules: z.array(EventRoutingRule) }), "List routing rules."),
-  "routing.rules.upsert": method(
-    z.object({ rule: EventRoutingRule.partial({ id: true }) }),
-    z.object({ rule: EventRoutingRule }),
-    "Create or update a routing rule.",
-  ),
-  "routing.rules.delete": method(z.object({ id: RuleId }), Ok, "Delete a routing rule."),
+  /* connectors */
   "connectors.list": method(Empty, z.object({ connectors: z.array(ConnectorConfig) }), "List connectors."),
   "connectors.upsert": method(
     z.object({ connector: ConnectorConfig.partial({ id: true, status: true }) }),
@@ -1329,6 +1348,8 @@ export const RpcMethods = {
       pods: z.array(PodNode),
       /** Display names for all known pods (live mesh peers + replicated `mesh.pod.*` identities). */
       podNames: z.record(z.string(), z.string()).optional(),
+      /** Every computer of this account, with this one: the pods above, and those only the Hub connects. */
+      computers: z.array(RunComputer),
     }),
     "List known pods.",
   ),
@@ -1411,7 +1432,10 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task.created"), task: Task }),
   /** Helm Hub does not take this computer's key any more; `message` says why. */
   z.object({ type: z.literal("hub.signed_out"), message: z.string() }),
-  z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
+  /** Plain-English notice from Hub sync (e.g. a local workspace file kept alongside the Hub's copy). */
+  z.object({ type: z.literal("hub.notice"), message: z.string(), place: z.enum(["hub", "automations"]).optional() }),
+  /** `byRunId`: the turn whose tool made the change. Not for changes of another pod. */
+  z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()), byRunId: RunId.optional() }),
   z.object({ type: z.literal("breadcrumb.added"), breadcrumb: Breadcrumb }),
   z.object({ type: z.literal("thread.created"), thread: Thread }),
   z.object({ type: z.literal("thread.updated"), thread: Thread }),
@@ -1450,11 +1474,18 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("skill.updated"), skill: Skill }),
   z.object({ type: z.literal("habit.updated"), habit: UserHabit }),
   z.object({ type: z.literal("habit.deleted"), habitId: HabitId }),
+  /** Made, changed or deleted. Ask for the list again. */
+  z.object({ type: z.literal("trigger.updated"), triggerId: TriggerId }),
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),
+  /**
+   * Runs this pod holds still until the Hub says whether they are still its own. Always the whole list; empty: none. Also sent to every new subscriber while there are any.
+   */
+  z.object({ type: z.literal("run.checking"), runIds: z.array(RunId) }),
+  /** A computer came or went. Always the whole list, as in `mesh.pods.list`. */
+  z.object({ type: z.literal("run.computers"), computers: z.array(RunComputer) }),
   z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
-  z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),
   z.object({ type: z.literal("pod.status"), podId: PodId, status: PodStatus }),
   /** Chunked op-log sync progress with one peer (throttled; always sent on phase changes). */

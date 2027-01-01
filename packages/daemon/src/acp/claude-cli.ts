@@ -9,7 +9,7 @@
  *
  *   claude -p --output-format stream-json --verbose --include-partial-messages
  *          --input-format stream-json --replay-user-messages
- *          --mcp-config <file> --allowedTools mcp__helm
+ *          --mcp-config <file> --allowedTools mcp__helm --disallowedTools <clocks>
  *          --permission-mode bypassPermissions
  *          [--model <m>] [--effort low|medium|high|xhigh|max]
  *          [--session-id <uuid> --append-system-prompt <system>] | [--resume <session>]
@@ -27,7 +27,6 @@ import {
   ACP_DEFAULT_MODEL,
   DIRECT_PROVIDER_MODELS,
   isNewerVersion,
-  isTerminalRunStatus,
   isToolCallGoing,
   newId,
   toolCallText,
@@ -49,6 +48,7 @@ import { createInterface } from "node:readline";
 import { cutReply, finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
+import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { killBeforeHelmd } from "../util/oom";
@@ -56,7 +56,7 @@ import type { AcpStopReason } from "./client";
 import { isForeignHistoryError, isLoginError, sameLaunch, type HarnessLaunch } from "./access";
 import { findExecutable, type Env } from "./presets";
 import { endedNotice, markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
+import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult, type SteerMessage } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
 
@@ -281,6 +281,9 @@ export function claudePermissionArgs(): string[] {
   return ["--permission-mode", "bypassPermissions"];
 }
 
+/** Claude Code's own clocks end with its process, and the owner does not see them. Helm's are `helm_schedule_*`. */
+const CLAUDE_CLOCKS = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"];
+
 export interface ClaudeCliArgsInput {
   mcpConfigPath: string;
   model?: string;
@@ -294,8 +297,8 @@ export interface ClaudeCliArgsInput {
 
 export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--input-format", "stream-json", "--replay-user-messages"];
-  // Variadic options (`--mcp-config`, `--allowedTools`) are always followed by another flag.
-  args.push("--mcp-config", a.mcpConfigPath, "--allowedTools", "mcp__helm");
+  // Variadic options (`--mcp-config`, `--allowedTools`, `--disallowedTools`) are always followed by another flag.
+  args.push("--mcp-config", a.mcpConfigPath, "--allowedTools", "mcp__helm", "--disallowedTools", ...CLAUDE_CLOCKS);
   args.push(...claudePermissionArgs());
   if (a.model && a.model !== ACP_DEFAULT_MODEL) args.push("--model", a.model);
   if (a.effort && CLAUDE_CLI_EFFORTS.includes(a.effort)) args.push("--effort", a.effort);
@@ -438,9 +441,8 @@ export class ClaudeCliRunner {
     for (const turn of this.turnsByRun.values()) {
       turn.cancelled = true;
       turn.abort.abort();
-      if (turn.live) this.end(turn.live);
     }
-    for (const live of this.passedOn.values()) this.end(live);
+    killTrees(this.processes().map((p) => p.pid));
     this.passedOn.clear();
     this.sessions.clear();
   }
@@ -484,6 +486,26 @@ export class ClaudeCliRunner {
       ...(thread.taskId ? { taskId: thread.taskId } : {}),
       ...(turn ? { runId: turn.runId as ToolContext["runId"], requester: turn.requester, signal: turn.abort.signal } : {}),
     };
+  }
+
+  /** Every process, with the run it works for. One that goes on for the next turn works for that. */
+  processes(): { pid: number; runIds: string[] }[] {
+    const of = ({ child }: Live, runId?: string) => (child.pid && child.exitCode === null && child.signalCode === null ? [{ pid: child.pid, runIds: runId ? [runId] : [] }] : []);
+    return [...[...this.turnsByRun.values()].flatMap((t) => (t.live ? of(t.live, t.runId) : [])), ...[...this.passedOn].flatMap(([threadId, live]) => of(live, this.next(threadId)?.id))];
+  }
+
+  /** Kill the process of a run and everything it started, also one that it was to take over. */
+  abandon(runId: string): void {
+    const turn = this.turnsByRun.get(runId);
+    const threadId = this.opts.core.runs.get(runId)?.threadId;
+    const passed = threadId && [runId, undefined].includes(this.next(threadId)?.id) ? this.passedOn.get(threadId) : undefined;
+    const live = turn?.live ?? passed;
+    if (turn) {
+      turn.cancelled = true;
+      turn.abort.abort();
+    }
+    if (live) live.ended = true;
+    if (live?.child.pid) killTrees([live.child.pid]);
   }
 
   /** Hand a message to the running turn. Claude Code takes it up after the tools it is waiting for; commands go on. */
@@ -554,8 +576,12 @@ export class ClaudeCliRunner {
   }
 
   private hasNext(threadId: string): boolean {
+    return !!this.next(threadId);
+  }
+
+  private next(threadId: string): AgentRun | undefined {
     const { core } = this.opts;
-    return core.listActiveRuns().some((r) => r.threadId === threadId && r.podId === core.podId && r.status === "queued");
+    return core.listActiveRuns().find((r) => r.threadId === threadId && r.podId === core.podId && r.status === "queued");
   }
 
   /** The next run is for the process `turn` has: the owner has not chosen another agent or model since. */
@@ -585,7 +611,7 @@ export class ClaudeCliRunner {
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
-    core.updateRunStatus(current.id, "running");
+    core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     let login = await this.opts.access.launch("claude-acp");
     const command = this.resolveCommand(login.env);
@@ -599,8 +625,7 @@ export class ClaudeCliRunner {
     // It ended between the two runs: say what ended with it, in the chat and to Claude.
     const ended = passed?.ended ? finalizeCancelledToolCalls([...passed.turn.toolCalls.values()].filter(isToolCallGoing)) : [];
     if (ended.length) input = { ...input, notice: [input.notice, endedNotice(workEnded(ended))].filter(Boolean).join("\n\n") };
-    const latest = core.runs.get(input.run.id);
-    const over = !latest || isTerminalRunStatus(latest.status);
+    const over = !stillRuns(core, input.run);
     // Else it is for the run after this one.
     if (!over || ended.length) this.passedOn.delete(input.thread.id);
     if (over) return cancelled(ended);
@@ -661,8 +686,9 @@ export class ClaudeCliRunner {
       // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
       if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
       const refused = attemptError(attempt);
+      const nothingDone = () => turn.toolCalls.size === before && turn.messageId === messageId && !turn.text && !turn.assistantText && !turn.answer;
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
-      if (refused && !turn.cancelled && turn.toolCalls.size === before && turn.messageId === messageId) {
+      if (refused && !turn.cancelled && nothingDone()) {
         const next = login.via === "hub"
           ? await this.opts.access.afterHubFailure("claude-acp", login)
           : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
@@ -693,12 +719,13 @@ export class ClaudeCliRunner {
       }
       const failure = attemptError(attempt);
       const res = attempt.result;
-      if (!res) throw await this.opts.access.explain("claude-acp", login, new Error(failure));
+      if (!res) throw await this.opts.access.explain("claude-acp", login, new Error(failure), { started: !nothingDone() });
       const session = this.sessions.get(input.thread.id);
       const costUsd = turnCostUsd(session, res.costUsd, attempt.version);
       const u = turn.usage;
       if (u || costUsd) {
         core.updateRunTokens(input.run.id, {
+          epoch: input.run.epoch,
           inputTokens: (u?.input_tokens ?? 0) + (u?.cache_creation_input_tokens ?? 0),
           outputTokens: u?.output_tokens ?? 0,
           cachedTokens: u?.cache_read_input_tokens ?? 0,
@@ -707,7 +734,7 @@ export class ClaudeCliRunner {
       }
       if (failure) {
         if (session) session.interrupted = true;
-        throw await this.opts.access.explain("claude-acp", login, new Error(failure));
+        throw await this.opts.access.explain("claude-acp", login, new Error(failure), { started: !nothingDone() });
       }
       if (session) {
         markSeen(session, input.history, turn.steered);
@@ -793,7 +820,7 @@ export class ClaudeCliRunner {
     })];
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const prompt = this.prompt(input, existing, volatile);
-    const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"], ...OWN_GROUP });
     killBeforeHelmd(child.pid);
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });

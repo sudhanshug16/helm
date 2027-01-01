@@ -20,7 +20,7 @@ export function inboundEventFixture() {
 export function runFixture(patch: Partial<AgentRun> = {}): AgentRun {
   return {
     id: newId("run"), agentId: newId("agent"), threadId: newId("thread"), podId: newId("pod"), status: "running",
-    model: "test", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now(), ...patch,
+    model: "test", epoch: 1, inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now(), ...patch,
   };
 }
 

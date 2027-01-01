@@ -14,15 +14,11 @@ export const MASTER_TEMPLATE_SETTING_KEY = "master_template";
 export const STARTER_MASTER_TEMPLATE: HubMasterTemplateInput = {
   version: "1.0.0",
   name: "Workspace Template",
-  description: "Everything a new teammate's Helm pod should start with: apps, routing rules, tools, shared context, and dictation vocabulary.",
+  description: "Everything a new teammate's Helm pod should start with: apps, tools, shared context, and dictation vocabulary.",
   webApps: [
     { id: "team-chat", name: "Team Chat", url: "https://app.slack.com/client", showInTray: true, silentNotifications: true },
     { id: "issue-tracker", name: "Issue Tracker", url: "https://linear.app" },
     { id: "team-docs", name: "Team Docs", url: "https://docs.example.com" },
-  ],
-  routingRules: [
-    { id: "github-prs", name: "GitHub PRs", source: "github", pattern: "**", priority: 10 },
-    { id: "support-channel", name: "#support", source: "slack", pattern: "#support:**", priority: 5 },
   ],
   mcpServers: [
     {

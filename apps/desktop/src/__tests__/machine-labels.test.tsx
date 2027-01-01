@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { nowIso, type AgentRun, type MessageId, type PodId, type PodNode, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { NOBODY, nowIso, type AgentRun, type MessageId, type PodId, type PodNode, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { FailedRunBanner, ThreadMessages } from "../components/ThreadMessages";
 import { podMachineLabel } from "../lib/pod-config";
@@ -18,7 +18,6 @@ const podNode = (id: PodId, name: string, baseUrl: string): PodNode => ({
   baseUrl,
   capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "macos", arch: "arm64", labels: [] },
   status: "online",
-  isAnchor: false,
   lastHeartbeatAt: nowIso(),
   version: "0.1.140",
 });
@@ -44,6 +43,7 @@ function run(overrides: Partial<AgentRun> = {}): AgentRun {
     agentId: "agt_00000000000000000000000001" as AgentRun["agentId"],
     threadId,
     podId: podCloud,
+    epoch: 1,
     status: "completed",
     model: "gemini-4-neon",
     inputTokens: 0,
@@ -59,14 +59,14 @@ describe("podMachineLabel", () => {
     const state = {
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "sudhanshu-mba.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
       podNames: { [podHistorical]: "debian-vm" },
-      podConfig: { pods: [{ baseUrl: "http://127.0.0.1:4242", podId: podMac, name: "sudhanshu-mba.local", isLocal: true }] },
+      podConfig: { pods: [{ baseUrl: "http://127.0.0.1:4242", podId: podMac, name: "studio.local", isLocal: true }] },
     };
 
     expect(podMachineLabel(podMac, state)).toEqual({
       label: "this machine",
-      title: "This machine (sudhanshu-mba.local)",
+      title: "This machine (studio.local)",
       isLocal: true,
     });
     expect(podMachineLabel(podCloud, state)).toEqual({
@@ -88,6 +88,9 @@ describe("podMachineLabel", () => {
     // Thin client with no local pod never mislabels a remote pod as 'this machine'.
     const thinClient = { ...remoteConnected, podConfig: { pods: [] } };
     expect(podMachineLabel(podCloud, thinClient)?.label).toBe("cloud-pod");
+
+    // NOBODY is never a computer.
+    expect(podMachineLabel(NOBODY, state)).toBeUndefined();
   });
 });
 
@@ -103,7 +106,7 @@ describe("Machine labels across chat UI", () => {
     renderState({
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "sudhanshu-mba.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
       podNames: { [podHistorical]: "debian-vm" },
       threads: [{ id: threadId, kind: "side_chat", roleId: "agt_00000000000000000000000001", title: "Chat", status: "active", unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as never],
       messages: { [threadId]: [ownerLocal, agentRemote, agentLegacy, ownerHistorical] },
@@ -117,7 +120,7 @@ describe("Machine labels across chat UI", () => {
     expect(html.match(/data-message-machine="/g)).toHaveLength(4);
     expect(html).toContain('data-message-machine="local"');
     expect(html).toContain(">this machine<");
-    expect(html).toContain('title="This machine (sudhanshu-mba.local)"');
+    expect(html).toContain('title="This machine (studio.local)"');
     expect(html).toContain(">cloud-pod<");
     expect(html).toContain(">debian-vm<");
   });
@@ -140,7 +143,7 @@ describe("Machine labels across chat UI", () => {
     renderState({
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "sudhanshu-mba.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
       runs: [failed, active],
     });
 

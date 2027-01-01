@@ -166,8 +166,12 @@ export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCal
 /* Runs                                                                     */
 /* ------------------------------------------------------------------------ */
 
-/** `doing`: what its calls do right now, in words. */
-export function runStatusLabel(run: Pick<AgentRun, "status">, doing?: string): string {
+/** `doing`: what its calls do right now, in words. `pause`: why it waits (Hub, any able computer, or offline computer). */
+export function runStatusLabel(
+  run: Pick<AgentRun, "status"> & Partial<Pick<AgentRun, "error" | "summary">>,
+  { doing, pause }: { doing?: string; pause?: string } = {},
+): string {
+  if (pause) return pause;
   switch (run.status) {
     case "queued": return "Queued";
     case "running": return doing ?? "Thinking…";
@@ -175,31 +179,41 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, doing?: string): s
     case "completed": return "Completed";
     case "failed": return "Failed";
     case "cancelled": return "Stopped";
+    case "skipped": return run.error?.trim() ? "Missed" : "Called off";
   }
 }
 
 /** Active run status with a live elapsed timer, optional waiting-message row, and Stop (`runs.cancel`). */
-export function ActiveRunBar({ run, doing, machineLabel, waits, onCancel, cancelling = false }: {
-  run: AgentRun; doing?: { text: string; since?: string }; machineLabel?: string; waits?: { who: keyof typeof WAITS_WORDS; what: string }; onCancel?: () => void; cancelling?: boolean;
+export function ActiveRunBar({ run, doing, pause, machineLabel, waits, onCancel, cancelling = false, onContinue, continuing = false }: {
+  run: AgentRun;
+  doing?: { text: string; since?: string };
+  pause?: { checking: boolean; text: string };
+  machineLabel?: string;
+  waits?: { who: keyof typeof WAITS_WORDS; what: string };
+  onCancel?: () => void;
+  cancelling?: boolean;
+  onContinue?: () => void;
+  continuing?: boolean;
 }) {
   const c = useThemeColors();
   const [mountedAt] = useState(() => Date.now());
   const now = useNow(true);
   const started = run.startedAt ? Date.parse(run.startedAt) : mountedAt;
-  const waiting = run.status === "waiting_input";
+  const waiting = run.status === "waiting_input" || !!pause;
   const tone = waiting ? c.gold : run.status === "queued" ? c.muted : c.accent;
   return (
     <View style={{ borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel, overflow: "hidden" }}>
       <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12 }}>
-        <StatusDot color={tone} pulse />
+        <StatusDot color={tone} pulse={!pause || pause.checking} />
         <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
-          {runStatusLabel(run, doing?.text)}{run.status === "running" && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
+          {runStatusLabel(run, { doing: doing?.text, pause: pause?.text })}{run.status === "running" && !pause && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
         </Text>
-        {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
-        <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
+        {pause?.checking && onContinue ? <Button label={continuing ? "Starting…" : "Go on"} size="sm" disabled={continuing} onPress={onContinue} /> : null}
+        {machineLabel && !pause ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
+        {!pause ? <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text> : null}
         {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
       </View>
-      {run.status === "running" && waits && (
+      {run.status === "running" && !pause && waits && (
         <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8, paddingHorizontal: 12, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.panelAlt }}>
           <StatusDot color={c.muted} />
           <Text numberOfLines={2} style={{ flex: 1, color: c.text, fontSize: 12 }}>{WAITS_WORDS[waits.who].title}: {waits.what}</Text>
@@ -207,6 +221,21 @@ export function ActiveRunBar({ run, doing, machineLabel, waits, onCancel, cancel
         </View>
       )}
     </View>
+  );
+}
+
+/** Shown after a missed (`skipped` with error) run so the owner sees why it did not run. */
+export function RunMissedBanner({ run, onRetry, retrying = false, onDismiss }: {
+  run: AgentRun; onRetry: () => void; retrying?: boolean; onDismiss?: () => void;
+}) {
+  return (
+    <Banner
+      tone="gold"
+      title="Missed"
+      body={run.error}
+      onDismiss={onDismiss}
+      action={<View style={{ flexDirection: "row" }}><Button label="Run now" size="sm" tone="primary" loading={retrying} onPress={onRetry} /></View>}
+    />
   );
 }
 

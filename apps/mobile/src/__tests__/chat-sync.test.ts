@@ -1,6 +1,6 @@
 /** The phone's catch-up against real cores: what it stores must end up as the pods have it, whichever pod answers. */
 import { afterEach, expect, test } from "bun:test";
-import { helmAgentTemplate, type HelmStreamEvent, type RpcInput, type RpcMethod, type RpcOutput } from "@helm/protocol";
+import { helmAgentTemplate, newId, type HelmStreamEvent, type RpcInput, type RpcMethod, type RpcOutput } from "@helm/protocol";
 import { HelmCore, createRpcHandlers, dispatchRpc } from "../../../../packages/core/src/index";
 import { ChatStore, type Sql } from "../lib/chat-store";
 import "./helpers/native-mocks";
@@ -91,6 +91,17 @@ test("the first sync takes the newest chats and the messages of unread ones; the
   expect(t.store.thread(read.id)!.unreadCount).toBe(2);
   expect(t.store.run(read.id)).toMatchObject({ status: "failed", error: "No login" });
   expect(t.runs).toEqual([`${run.id} failed`]);
+});
+
+test("a turn that still waits says at once which computer has it now", async () => {
+  const core = newCore();
+  const thread = core.createThread({ title: "Moving", kind: "side_chat" });
+  const run = core.startRun({ agentId: core.getDefaultRoleId()!, threadId: thread.id });
+  const t = phone(core);
+  await t.catchUp();
+  const podId = newId("pod");
+  t.emit({ type: "run.updated", run: core.moveRun(run.id, { podId, epoch: 2 }) });
+  expect(t.store.run(thread.id)).toMatchObject({ status: "queued", podId, epoch: 2 });
 });
 
 test("the cursor outlives the app and works on another pod of the mesh", async () => {

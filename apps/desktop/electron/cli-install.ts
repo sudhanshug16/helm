@@ -1,10 +1,8 @@
 /**
- * Exposes the `helm` CLI binary bundled inside Helm Desktop (`Helm.app` on macOS,
- * packaged `.deb` on Linux) on the user's shell PATH via symlinks — never
- * overwriting a foreign `helm` binary (such as Kubernetes Helm) and never
- * symlinking to an ephemeral AppImage `/tmp/.mount_*` path.
+ * Exposes the `helm` CLI binary bundled inside Helm Desktop (packaged `.deb` on Linux)
+ * on the user's shell PATH via symlinks — never overwriting a foreign `helm` binary
+ * (such as Kubernetes Helm) and never symlinking to an ephemeral AppImage `/tmp/.mount_*` path.
  */
-import { execFile } from "node:child_process";
 import { accessSync, constants, lstatSync, mkdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -12,30 +10,15 @@ import type { DesktopCliInstallStatus } from "../src/lib/desktop-bridge";
 
 export type CliLinkState = "missing" | "same" | "helm" | "foreign";
 
-export type CliShellRunner = (program: string, args: string[]) => Promise<{ status: number | null; stdout: string; stderr: string; error?: Error }>;
-
 export interface CliInstallOptions {
-  /** Bundled `helmd` executable path (e.g. `/Applications/Helm.app/Contents/Resources/bin/helmd`). */
+  /** Bundled `helmd` executable path. */
   binaryPath?: string;
   platform?: NodeJS.Platform;
   home?: string;
   systemBinDir?: string;
   userBinDir?: string;
   env?: NodeJS.ProcessEnv;
-  run?: CliShellRunner;
 }
-
-const defaultRun: CliShellRunner = (program, args) =>
-  new Promise((resolveResult) => {
-    try {
-      execFile(program, args, { encoding: "utf8", timeout: 120_000 }, (error, stdout, stderr) => {
-        const status = !error ? 0 : typeof error.code === "number" ? error.code : null;
-        resolveResult({ status, stdout, stderr, ...(error ? { error } : {}) });
-      });
-    } catch (error) {
-      resolveResult({ status: null, stdout: "", stderr: "", error: error as Error });
-    }
-  });
 
 const isEphemeralMount = (filePath: string, env: NodeJS.ProcessEnv): boolean => {
   if (/^\/tmp\/\.mount_/i.test(filePath)) return true;
@@ -179,7 +162,7 @@ export function getCliInstallStatus(opts: CliInstallOptions = {}): DesktopCliIns
       linkedPaths,
       inSystemPath,
       ...(conflictPath ? { conflictPath } : {}),
-      detail: "Install Helm Desktop in /Applications (macOS) or via the system package to link the helm CLI.",
+      detail: "Install Helm Desktop via the system package to link the helm CLI.",
     };
   }
 
@@ -239,60 +222,11 @@ export function ensureCliInPathAuto(opts: CliInstallOptions = {}): DesktopCliIns
   return getCliInstallStatus(opts);
 }
 
-const shQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
-const appleScriptString = (value: string): string => `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-
 /**
- * Interactive install, from Settings → General → Set up the helm command. On macOS, requests native Touch ID / admin
- * privileges via `osascript` if `/usr/local/bin` is root-owned (unless a foreign binary occupies it).
+ * Interactive install, from Settings → General → Set up the helm command.
  */
 export async function installCliInPath(opts: CliInstallOptions = {}): Promise<DesktopCliInstallStatus> {
-  const { platform, systemBinDir } = resolveDirs(opts);
   const binary = stableCliBinary(opts.binaryPath, opts.env);
   if (!binary) return getCliInstallStatus(opts);
-
-  // First ensure every writable location silently (`~/.local/bin` + writable `/usr/local/bin`).
-  const afterAuto = ensureCliInPathAuto(opts);
-  if (afterAuto.inSystemPath) return afterAuto;
-
-  const systemHelm = join(systemBinDir, "helm");
-  const systemHelmState = inspectCliLink(systemHelm, binary);
-  if (systemHelmState === "foreign") {
-    return afterAuto;
-  }
-
-  // On macOS, elevate via native AppleScript admin dialog to create `/usr/local/bin/helm` (and `helmd` if safe).
-  if (platform === "darwin") {
-    const commands = [
-      `mkdir -p ${shQuote(systemBinDir)}`,
-      `ln -sfn ${shQuote(binary)} ${shQuote(systemHelm)}`,
-    ];
-    const systemHelmd = join(systemBinDir, "helmd");
-    const systemHelmdState = inspectCliLink(systemHelmd, binary);
-    if (systemHelmdState === "missing" || systemHelmdState === "helm") {
-      commands.push(`ln -sfn ${shQuote(binary)} ${shQuote(systemHelmd)}`);
-    }
-    const shellCmd = commands.join(" && ");
-    const runner = opts.run ?? defaultRun;
-    const result = await runner("/usr/bin/osascript", [
-      "-e",
-      `do shell script ${appleScriptString(shellCmd)} with administrator privileges`,
-    ]);
-    if (result.status !== 0) {
-      const msg = (result.stderr || result.error?.message || "Authorization failed").trim();
-      const canceled = /user cancel|-128/i.test(msg);
-      const current = getCliInstallStatus(opts);
-      return {
-        ...current,
-        detail: canceled
-          ? current.installed
-            ? `Canceled. Still linked at ${current.installedPath}.`
-            : "Canceled."
-          : `Could not link ${systemHelm}: ${msg}`,
-      };
-    }
-    return getCliInstallStatus(opts);
-  }
-
-  return getCliInstallStatus(opts);
+  return ensureCliInPathAuto(opts);
 }

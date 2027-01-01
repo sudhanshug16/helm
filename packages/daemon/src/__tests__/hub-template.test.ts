@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_FLAGSHIP_MODEL, HUB_TEMPLATE_APPLIED_KEY, HubConfigSchema, HubMasterTemplateSchema, McpServerConfig, type HubMasterTemplateInput } from "@helm/protocol";
+import { DEFAULT_FLAGSHIP_MODEL, HubConfigSchema, HubMasterTemplateSchema, McpServerConfig, type HubMasterTemplateInput } from "@helm/protocol";
 import { editBlock, oldBlock, oldFact } from "../../../core/src/__tests__/old-memory";
 import { WebAppsStore } from "../browser/web-apps";
 import { DictationService } from "../dictation/service";
@@ -56,25 +56,11 @@ describe("Hub Master Template engine", () => {
       .toEqual({ Authorization: "Bearer ${secret:tok}" });
   });
 
-  test("dry run validates routing rules against Helm; bad rules surface as checklist errors without blocking the rest", async () => {
-    const { core, deps } = setup();
-    const template = tpl({
-      routingRules: [
-        { id: "ok", name: "Alerts", source: "webhook", pattern: "**" },
-        { id: "bad-src", name: "Bad source", source: "carrier-pigeon", pattern: "**" },
-      ],
-    });
-    const dry = await applyHubMasterTemplate(template, deps, { dryRun: true });
-    expect(dry).toMatchObject({ dryRun: true, addedRoutingRules: 1 });
-    expect(dry.checklist.filter((i) => i.kind === "error").map((i) => i.refId)).toEqual(["rule:bad-src"]);
-    expect(core.settings.get(HUB_TEMPLATE_APPLIED_KEY, null)).toBeNull();
-
-    const real = await applyHubMasterTemplate(template, deps);
-    expect(real).toMatchObject({ addedRoutingRules: 1 });
-    expect(core.listRoutingRules().rules.find((r) => r.name === "Alerts")?.targetRoleId).toBe(core.getDefaultRoleId());
-    const state = core.settings.get<{ appliedIds: string[] }>(HUB_TEMPLATE_APPLIED_KEY, { appliedIds: [] });
-    expect(state.appliedIds).toContain("rule:ok");
-    expect(state.appliedIds).not.toContain("rule:bad-src"); // failed items are retried on the next sync
+  test("legacy routingRules from an older Hub are stripped by the schema and ignored on apply", async () => {
+    const { deps } = setup();
+    const template = HubMasterTemplateSchema.parse({ routingRules: [{ id: "alerts", name: "Alerts", source: "webhook", pattern: "**" }] });
+    expect(template).not.toHaveProperty("routingRules");
+    expect(await applyHubMasterTemplate(template, deps)).toMatchObject({ addedWebApps: 0, skippedExisting: 0, checklist: [] });
   });
 
   test("dictation caps and fill-only-unset defaults are respected; legacy template agents are ignored", async () => {
@@ -105,7 +91,7 @@ describe("Hub Master Template engine", () => {
   test("fetchHubTemplate parses the hub response and returns null when none is published", async () => {
     expect(await fetchHubTemplate({ requestJson: async <T,>() => ({ template: null }) as T })).toBeNull();
     const parsed = await fetchHubTemplate({ requestJson: async <T,>() => ({ template: { name: "X", extra: 1 } }) as T });
-    expect(parsed).toMatchObject({ name: "X", version: "1.0.0", routingRules: [] });
+    expect(parsed).toMatchObject({ name: "X", version: "1.0.0", webApps: [] });
   });
 });
 
@@ -124,9 +110,6 @@ function seedAuthorPod() {
   const { core, secrets, deps } = setup();
   deps.webApps.upsertApp({ id: "chat", name: "Team Chat", url: "https://chat.example.com/app?token=qp-token-value-123&tab=home", showInDock: true, silentNotifications: true });
   deps.webApps.upsertApp({ id: "docs", name: "Docs", url: "https://docs.example.com/" });
-  const main = core.roles.get(core.getDefaultRoleId()!)!;
-  core.upsertRoutingRule({ rule: { name: "#support", source: "slack", matchPattern: "#support:**", targetRoleId: main.id, action: "wake_role", priority: 5 } });
-  core.upsertRoutingRule({ rule: { name: "GitHub PRs", source: "github", matchPattern: "**", targetRoleId: main.id, action: "wake_role" } });
 
   // The real MCP manager only accepts references; the export must also survive hand-edited / legacy raw values.
   const mcpServers = [
@@ -162,13 +145,6 @@ describe("Hub Master Template export (snapshot this pod)", () => {
       { id: "docs", name: "Docs", url: "https://docs.example.com/" },
     ]);
 
-    // Non-catch-all routing rules export without role slugs (Helm is one assistant).
-    expect(template).not.toHaveProperty("agents");
-    expect(template.routingRules).toEqual([
-      { id: "support", name: "#support", source: "slack", pattern: "#support:**", priority: 5 },
-      { id: "github-prs", name: "GitHub PRs", source: "github", pattern: "**" },
-    ]);
-
     const byId = Object.fromEntries(template.mcpServers.map((s) => [s.id, s]));
     expect(Object.keys(byId)).toEqual(["tracker", "gh", "db", "notion"]);
     expect(byId.tracker).toEqual({
@@ -197,7 +173,7 @@ describe("Hub Master Template export (snapshot this pod)", () => {
 
     // web app token + gh api_key + gh Authorization + gh Cookie + db --token value + db --api-key + DB_PASSWORD
     expect(result.redactedSecrets).toBe(7);
-    expect(result.counts).toMatchObject({ webApps: 2, routingRules: 2, mcpServers: 4, requiredSecrets: 5, memoryFacts: 1, workingBlocks: 1, dictionaryWords: 2, snippets: 1, onboardingSteps: 8 });
+    expect(result.counts).toMatchObject({ webApps: 2, mcpServers: 4, requiredSecrets: 5, memoryFacts: 1, workingBlocks: 1, dictionaryWords: 2, snippets: 1, onboardingSteps: 8 });
     const serialized = JSON.stringify(result);
     for (const raw of [...RAW_SECRETS, "debug", "acme\""]) expect(serialized).not.toContain(raw);
   });
@@ -205,9 +181,9 @@ describe("Hub Master Template export (snapshot this pod)", () => {
   test("section flags limit what is exported", () => {
     const { exportDeps } = seedAuthorPod();
     const { template, counts } = exportHubMasterTemplate(exportDeps, {
-      include: { webApps: false, routingRules: false, mcpServers: false, memory: false, onboardingSteps: false },
+      include: { webApps: false, mcpServers: false, memory: false, onboardingSteps: false },
     });
-    expect(template).toMatchObject({ webApps: [], routingRules: [], mcpServers: [], memory: { facts: [], workingBlocks: [] }, onboardingSteps: [] });
+    expect(template).toMatchObject({ webApps: [], mcpServers: [], memory: { facts: [], workingBlocks: [] }, onboardingSteps: [] });
     expect(template.dictation.dictionaryWords).toEqual(["Helm", "Kubernetes"]);
     expect(counts.dictionaryWords).toBe(2);
     const proxyOnly = exportHubMasterTemplate(exportDeps, { include: { dictation: false } }).template.dictation;
@@ -220,13 +196,13 @@ describe("Hub Master Template export (snapshot this pod)", () => {
     const fresh = setup();
     const result = await applyHubMasterTemplate(template, fresh.deps);
     expect(result.checklist.filter((i) => i.kind === "error")).toEqual([]);
-    expect(result).toMatchObject({ addedWebApps: 2, addedRoutingRules: 2, addedMcpServers: 4, addedMemoryItems: 2, addedDictionaryWords: 2, addedSnippets: 1 });
+    expect(result).toMatchObject({ addedWebApps: 2, addedMcpServers: 4, addedMemoryItems: 2, addedDictionaryWords: 2, addedSnippets: 1 });
     expect(fresh.deps.mcp.get("gh")?.headers).toEqual({ Authorization: "Bearer ${secret:gh_authorization}", Cookie: "secret:gh_cookie" });
     expect(fresh.deps.mcp.get("db")?.env).toEqual({ DB_PASSWORD: "secret:db_db_password", LINEAR_KEY: "secret:linear_key" });
     expect(fresh.deps.mcp.get("notion")?.oauth).toMatchObject({ enabled: true, scopes: ["read"] });
     // Applying the same template again adds nothing.
     const again = await applyHubMasterTemplate(template, fresh.deps);
-    expect(again).toMatchObject({ addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0 });
+    expect(again).toMatchObject({ addedWebApps: 0, addedMcpServers: 0 });
     // What came from a template goes into the next one, until the owner archives it.
     const next = () => exportHubMasterTemplate({ ...exportDeps, core: fresh.core }).template.memory;
     expect(next()).toEqual({

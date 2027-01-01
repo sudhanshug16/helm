@@ -34,6 +34,11 @@ test("one mark per row, and waiting wins", () => {
   assert.equal(made.mark("a"), "running");
   made.apply({ type: "run.finished", run: { id: "1", threadId: "a", status: "completed" } });
   assert.equal(made.mark("a"), "unread");
+  // Skipped (missed or called off) is done too, never stuck as running.
+  made.apply({ type: "run.started", run: { id: "2", threadId: "a", status: "queued" } });
+  assert.equal(made.mark("a"), "running");
+  made.apply({ type: "run.finished", run: { id: "2", threadId: "a", status: "skipped" } });
+  assert.equal(made.mark("a"), "unread");
   assert.equal(made.apply({ type: "message.delta" }), false);
 });
 
@@ -66,7 +71,7 @@ test("inline images are correct base64", () => {
 test("only Helm's own places can be opened", () => {
   const base = "http://helm.localhost:4242", app = `${base}/app/?popout=section:`;
   const good: [string, string][] = [["agents&bare=1#thread=thr_1", "chat"], ["agents&bare=1#thread=thr_1&message=msg_1", "chat"], ["agents&bare=1#new", "new"], ["agents&bare=1#history", "chats"],
-    ["board&bare=1", "board"], ["board&bare=1#task=tsk_1", "board"], ["apps&bare=1#app=app_1&page=pg_1", "apps"], ["apps&bare=1#automations", "automations"], ["apps&bare=1#scripted=daily.sync", "automations"],
+    ["board&bare=1", "board"], ["board&bare=1#task=tsk_1", "board"], ["apps&bare=1#app=app_1&page=pg_1", "apps"], ["apps&bare=1#automations", "automations"], ["apps&bare=1#scripted=daily.sync", "automations"], ["apps&bare=1#schedules", "automations"],
     ["clips&bare=1#clip=clip_1", "clips"], ["memory&bare=1", "memory"], ["settings&bare=1#tab=secrets", "settings"],
     ["settings&bare=1#tab=hub&join=https%3A%2F%2Fhub.example.com%2Fjoin%2Fdevice%2Ftok_1-a", "settings"]];
   for (const [url, kind] of good) assert.equal(pageOf(base, app + url)?.kind, kind, url);

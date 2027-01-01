@@ -2,13 +2,14 @@ import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { HelmCore } from "@helm/core";
-import { EventBus } from "../events/bus";
-import { CronScheduler } from "../events/connectors/cron";
+import { LATE_MS } from "@helm/protocol";
 import { SlackConnector } from "../events/connectors/slack";
 import { SyncManager } from "../mesh/sync-manager";
 import { SecretStore } from "../secrets";
 import { SecretRequestManager } from "../secrets/secret-requests";
 import { EventHub } from "../stream/event-hub";
+import { Triggers } from "../triggers";
+import { TriggerEvents } from "../triggers/events";
 import { silentLogger } from "../util/log";
 import { cleanupDirs, MESH_TOKEN, OWNER_TOKEN, startDaemon, until } from "./helpers";
 
@@ -92,7 +93,7 @@ test("a run that ends while the disk is full is over once there is room, and the
 
 test("an agent that waits for a secret gets its answer while the disk is full", async () => {
   const core = new HelmCore();
-  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub());
+  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub(), silentLogger);
   cleanups.push(() => manager.stop());
   let status = "running";
   core.runs.get = (() => ({ id: "run_1", status })) as never;
@@ -128,8 +129,10 @@ test("an edit of an App whose end can't be stored is over once there is room", a
 });
 
 test("Slack connects again, and the schedule goes on, after a write that found the disk full", async () => {
-  const core = new HelmCore();
-  const bus = new EventBus(core, silentLogger);
+  let time = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const core = new HelmCore({ clock: () => new Date(time), seedDefaults: true });
+  const desk = { hubSetUp: () => false, decides: async () => "home" as const, leads: () => true, sync: async () => true };
+  const events = new TriggerEvents({ core, desk, logger: silentLogger });
   const warned: string[] = [];
   const logger = { ...silentLogger, warn: (message: string) => void warned.push(message) };
   const sockets: { onclose?: () => void; onmessage?: (event: { data: string }) => void; close(): void }[] = [];
@@ -138,27 +141,30 @@ test("Slack connects again, and the schedule goes on, after a write that found t
     close() {}
   }
   const slack = new SlackConnector({
-    core, bus, logger, secrets: new SecretStore(undefined, {}), isAnchor: () => true, appToken: "xapp-test", WebSocketImpl: Socket as never,
+    core, events, logger, secrets: new SecretStore(undefined, {}), leads: () => true, appToken: "xapp-test", WebSocketImpl: Socket as never,
     fetch: (async () => Response.json({ ok: true, url: "wss://slack.test" })) as never,
   });
   await slack.startSocketMode();
   sockets[0]!.onmessage!({ data: JSON.stringify({ type: "hello" }) });
-  // Each look at the clock is right before a full minute, and the timer fires right after it.
-  let minute = 0;
-  const cron = new CronScheduler({ core, bus, logger, isAnchor: () => true, clock: () => new Date(Date.UTC(2026, 0, 1, 0, minute++, 59, 999)) });
-  cron.upsert({ name: "often", schedule: "* * * * *" });
-  cleanups.push(() => slack.stop(), () => cron.stop());
+  const triggers = new Triggers({ core, desk, logger, lateMs: LATE_MS });
+  const saved = triggers.save({ name: "often", when: { kind: "repeat", cron: "*/5 * * * *", timezone: "UTC" }, say: "Check" });
+  cleanups.push(() => slack.stop(), () => triggers.stop());
 
-  const { setConnectorStatus, acquireLease } = core;
-  core.setConnectorStatus = core.acquireLease = () => { throw diskFull(); };
+  const { setConnectorStatus, startOnce } = core;
+  core.setConnectorStatus = () => { throw diskFull(); };
+  core.startOnce = () => { throw diskFull(); };
   sockets[0]!.onclose!();
-  cron.start();
+  time += 5 * 60_000;
+  await triggers.tick();
+  time += 5 * 60_000;
+  await triggers.tick();
   await until(() => sockets.length === 2);
-  expect(warned.filter((message) => message === "cron tick failed").length).toBeGreaterThan(1);
-  Object.assign(core, { setConnectorStatus, acquireLease });
+  expect(warned.length).toBeGreaterThanOrEqual(2);
+  Object.assign(core, { setConnectorStatus, startOnce });
   sockets[1]!.onmessage!({ data: JSON.stringify({ type: "hello" }) });
   expect(slack.connector?.status).toBe("connected");
-  await until(() => core.listEvents({ source: "cron" }).items.length);
+  await triggers.tick();
+  expect(core.runs.list({ triggerId: saved.id }).items.length).toBeGreaterThan(0);
 });
 
 /** Runs `code` in a process with helmd's handlers, after which it says that it is still there. */

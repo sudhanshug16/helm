@@ -365,7 +365,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       });
       const { runId } = core.sendToThread(thread.id, {
         authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
-        content: i.brief, targetPodId: core.podId, wake: true,
+        content: i.brief, targetPodId: core.podId, wake: true, runId: ctx.runId,
       });
       return { threadId: thread.id, runId, project: project?.name, status: "started" };
     },
@@ -531,7 +531,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
           ...patch,
           ...(projectId !== undefined ? { projectId } : {}),
           ...(pr !== undefined ? { pr } : {}),
-        }, actorOf(ctx))),
+        }, actorOf(ctx), ctx.runId)),
       };
     },
   });
@@ -545,7 +545,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to Work (the task board).",
     input: z.object({ task: TaskRef, status: TaskStatus, note: z.string().optional(), result: z.string().optional() }),
     run: async (i, ctx) => {
-      const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note);
+      const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note, ctx.runId);
       if (i.result) {
         const a = authorOf(core, ctx);
         core.postTaskResult(r.task.id, { ...a, content: i.result });
@@ -621,7 +621,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       if (!i.brief) return { thread, link };
       const { runId } = core.sendToThread(thread.id, {
         authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
-        content: i.brief, targetPodId: core.podId, wake: true,
+        content: i.brief, targetPodId: core.podId, wake: true, runId: ctx.runId,
       });
       return { thread, link, runId, status: "started" };
     },
@@ -1205,8 +1205,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       stdin: z.string().optional(),
       timeoutMs: z.number().int().positive().max(600_000).default(60_000),
     }),
-    // Stopping the run ends the command.
-    run: async (i, ctx) => s.cli.run({ ...i, ...(ctx.signal && { signal: ctx.signal }) }),
+    run: async (i, ctx) => s.cli.run(i, { runId: ctx.runId, signal: ctx.signal }),
   });
 
   /* ------------------------------- Slack --------------------------------- */

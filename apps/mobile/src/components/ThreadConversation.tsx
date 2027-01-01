@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import { callsInTheWay, cutShortNotes, runningCommands, toolCallName, waitingMessages, whoWaits, type AgentRun, type MessageId, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { AttachSheet, RunOnSheet, type Machine } from "./ComposerSheets";
+import { callsInTheWay, cutShortNotes, runningCommands, toolCallName, waitingMessages, whoWaits, type AgentRun, type MessageId, type RunOn, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { AttachSheet, RunOnSheet } from "./ComposerSheets";
 import {
-  ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
+  ActiveRunBar, LiveMessageBubble, MessageBubble, MessageNote, RunFailedBanner, RunMissedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
-import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useThreadLive } from "../lib/helm";
+import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunPause, useThreadLive, useThreadRunOn } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
@@ -40,6 +40,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const s = useUi();
   const { pod, connection, pods } = useHelm();
   const podNamesById = usePodNames();
+  const pauseFor = useRunPause();
   const machineLabelFor = useCallback((podId?: string) => resolveMobilePodLabel(podId, podNamesById, pods), [podNamesById, pods]);
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
@@ -54,9 +55,18 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const [error, setError] = useState<string>();
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<LocalFile[]>([]);
-  const [machine, setMachine] = useState<Machine>();
+  /** Where the chat runs from the next message on (`null`: wherever Helm picks), if the owner just chose. */
+  const [choice, setChoice] = useState<RunOn | null>();
   const [sheet, setSheet] = useState<"attach" | "runOn">();
+  const threadRunOn = useThreadRunOn(threadId);
+  const pendingEntry = entries.findLast((entry) => entry.threadId === threadId && entry.state !== "failed" && (entry.runOn !== undefined || entry.pinnedPodId !== undefined));
+  const pendingRunOn: RunOn | null | undefined = pendingEntry
+    ? (pendingEntry.runOn !== undefined ? pendingEntry.runOn : pendingEntry.pinnedPodId ? { podId: pendingEntry.pinnedPodId, only: true } : null)
+    : undefined;
+  const chosen = choice !== undefined ? choice : pendingRunOn;
+  const runOn: RunOn | undefined = (chosen === undefined ? threadRunOn : chosen) ?? undefined;
   const [cancelling, setCancelling] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
   const pagedOlder = useRef(false);
@@ -76,7 +86,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     pagedOlderRuns.current = false;
     setDraft("");
     setFiles([]);
-    setMachine(undefined);
+    setChoice(undefined);
     setError(undefined);
   }, [threadId]);
 
@@ -161,10 +171,11 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     const content = text.trim();
     if ((!content && !attached.length) || readOnly) return;
     try {
-      outbox.send({ threadId, content, files: attached, targetPodId: machine?.id });
+      outbox.send({ threadId, content, files: attached, ...(choice !== undefined && { runOn: choice }) });
       latest.current = { draft: "", files: [] };
       setDraft("");
       setFiles([]);
+      setChoice(undefined);
       setError(undefined);
     } catch (failure) {
       setError(errorText(failure));
@@ -176,6 +187,13 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     if (!run || cancelling) return;
     setCancelling(true);
     try { await streamStore.cancelRun(run.id); } catch (failure) { setError(errorText(failure)); } finally { setCancelling(false); }
+  }
+
+  async function continueRun() {
+    const run = threadLive.activeRun;
+    if (!run || continuing) return;
+    setContinuing(true);
+    try { await streamStore.continueRunHere(run.id); } catch (failure) { setError(errorText(failure)); } finally { setContinuing(false); }
   }
 
   async function retry() {
@@ -220,6 +238,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   }, [activeRun, commands, entries, knownRuns, liveStream, messages, queuedRuns, threadId]);
 
   const failedRun = !activeRun && lastRun?.status === "failed" && lastRun.id !== dismissedRunId ? lastRun : undefined;
+  const missedRun = !activeRun && lastRun?.status === "skipped" && Boolean(lastRun.error?.trim()) && lastRun.id !== dismissedRunId ? lastRun : undefined;
 
   const bottomOfHistory = threadLive.pendingSecrets.length > 0 ? (
     <View style={{ gap: 10, paddingTop: 6 }}>
@@ -274,12 +293,16 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         initialNumToRender={16}
         windowSize={11}
       />
-      <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
+      <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || missedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} doing={threadLive.doing} machineLabel={machineLabelFor(activeRun.podId)} waits={waits} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} doing={threadLive.doing} pause={pauseFor(activeRun)} waits={waits} machineLabel={machineLabelFor(activeRun.podId)}
+            cancelling={cancelling} onCancel={() => void cancelRun()} continuing={continuing} onContinue={() => void continueRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
+        )}
+        {missedRun && (
+          <RunMissedBanner run={missedRun} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(missedRun.id)} />
         )}
         {error && <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} />}
         {!live && <Banner tone="gold" title="Pod offline" body={connection.state === "unpaired" ? "Pair a pod to chat." : "Messages wait on this phone and are sent when a pod answers."} />}
@@ -295,10 +318,10 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         files={files}
         onRemoveFile={(file) => setFiles((current) => current.filter((other) => other !== file))}
         onAttach={canUseFiles ? () => setSheet("attach") : undefined}
-        runOn={machine?.name ?? "Auto"}
-        onRunOn={Object.keys(podNamesById).length > 1 || machine ? () => setSheet("runOn") : undefined}
+        runOn={runOn ? `${machineLabelFor(runOn.podId) ?? runOn.podId}${runOn.only ? "" : " (first)"}` : "Auto"}
+        onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setSheet("runOn") : undefined}
       />
-      <RunOnSheet visible={sheet === "runOn"} value={machine} onPick={setMachine} onClose={() => setSheet(undefined)} />
+      <RunOnSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
       <AttachSheet visible={sheet === "attach"} onFiles={(picked) => setFiles((current) => [...current, ...picked])} onError={setError} onClose={() => setSheet(undefined)} />
     </View>
   );

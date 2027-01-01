@@ -20,7 +20,6 @@ import { EVENTS } from "./channels";
 import { CLIP_HUD_HTML, CLIP_HUD_SIZE } from "./clip-hud-html";
 import { diag, urlSummary } from "./diagnostics";
 import { postMultipart, type UploadPart } from "./multipart-upload";
-import { preventPanelActivation } from "./mac-panel";
 import { sidecarPath } from "./sidecar";
 import { ClipCameraBubble, type CameraBubbleShowInput, type CameraBubbleShowResult } from "./clip-camera-bubble";
 
@@ -153,7 +152,7 @@ export class ClipsManager {
         focusable: false,
         hasShadow: false,
         backgroundColor: "#00000000",
-        ...(process.platform === "darwin" ? { type: "panel" as const } : process.platform === "linux" ? { type: "toolbar" as const } : {}),
+        ...(process.platform === "linux" ? { type: "toolbar" as const } : {}),
         webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
       }),
       screen,
@@ -467,7 +466,7 @@ export class ClipsManager {
     try {
       const encode = input.format === "mp4" || (input.trimStartMs ?? 0) > 0 || input.trimEndMs !== undefined;
       if (encode && !(await probeFfmpeg(this.ffmpeg))) {
-        throw new Error(process.platform === "darwin" ? "This needs ffmpeg: brew install ffmpeg. The whole WebM works without it." : "This needs ffmpeg. The whole WebM works without it.");
+        throw new Error("This needs ffmpeg. The whole WebM works without it.");
       }
       const { clip, headers } = await this.clip(input.id);
       void this.saveExport(input, clip, headers, encode)
@@ -528,19 +527,15 @@ export class ClipsManager {
       fullscreenable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
-      // As the dictation pill: one press works while another app is in front, and that app keeps the keyboard.
-      focusable: process.platform !== "darwin",
+      focusable: true,
       acceptFirstMouse: true,
       hasShadow: false,
-      ...(process.platform === "darwin" ? { type: "panel" as const } : {}),
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
       },
     });
-    // Pressing Pause must not bring Helm forward over what is being recorded.
-    if (process.platform === "darwin") preventPanelActivation(win, { appRoot: this.opts.appRoot });
     // Keep the HUD controls out of recorded screen frames where supported by the OS.
     try { win.setContentProtection(true); } catch { /* unsupported */ }
     try {

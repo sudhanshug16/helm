@@ -9,7 +9,6 @@ import {
   HubTemplateMcpServerSchema,
   HubTemplateMemorySchema,
   HubTemplateOnboardingStepSchema,
-  HubTemplateRoutingRuleSchema,
   HubTemplateWebAppSchema,
 } from "../index";
 
@@ -40,7 +39,6 @@ describe("Master Template JSON Schema", () => {
     const shapes: [string[], { shape: Record<string, unknown> }][] = [
       [[], HubMasterTemplateSchema],
       [["webApps", "[]"], HubTemplateWebAppSchema],
-      [["routingRules", "[]"], HubTemplateRoutingRuleSchema],
       [["mcpServers", "[]"], HubTemplateMcpServerSchema as unknown as { shape: Record<string, unknown> }],
       [["mcpServers", "[]", "requiredSecrets", "[]"], HubTemplateMcpSecretSchema],
       [["recommendedHarnesses", "[]"], HubTemplateHarnessSchema],
@@ -62,7 +60,6 @@ describe("Master Template JSON Schema", () => {
     expect(at(["memory"])).toMatchObject({ default: { facts: [], workingBlocks: [] }, title: "Memory", required: ["facts", "workingBlocks"] });
     expect(at(["webApps"])).toMatchObject({ type: "array", default: [], "x-ui": { itemLabel: "Web App", summaryFields: ["name", "url"] } });
     expect(at(["webApps", "[]", "url"])).toMatchObject({ type: "string", format: "uri" });
-    expect(at(["routingRules", "[]"]).required).toEqual(["id", "name", "source", "pattern"]);
     expect(at(["mcpServers", "[]", "transport"]).enum).toEqual(["http", "stdio"]);
     expect(at(["mcpServers", "[]", "args"])["x-ui"].visibleWhen).toEqual({ field: "transport", equals: "stdio" });
     expect(at(["mcpServers", "[]", "oauth"])["x-ui"]).toMatchObject({ optionalToggle: "Enable OAuth 2.1", visibleWhen: { field: "transport", equals: "http" } });

@@ -29,7 +29,7 @@ describe("hub migration v6 (Apps & Automations naming)", () => {
     expect(columns(store.raw, "hub_issues")).toContain("automation_id");
   });
 
-  test("a populated v4 hub database is renamed in place, keeping runs, claims, issues and the template's pinned list", () => {
+  test("a populated v4 hub database is renamed in place, keeping runs, issues and the template's pinned list", () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-hub-v5-"));
     dirs.push(dir);
     const path = join(dir, "hub.db");

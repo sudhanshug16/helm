@@ -160,7 +160,7 @@ test("offline quick-add queues with dispatch and flushes create + board.dispatch
   await waitFor(() => pod.getQueued().length === 0);
   // Mesh discovery also runs once the pod comes online; it is best-effort and unrelated to the queue.
   expect(rpc.calls.map((call) => call.method).filter((method) => !method.startsWith("mesh."))).toEqual(["system.health", "tasks.create", "board.dispatch"]);
-  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id, requestId: task.id });
+  expect(rpc.calls.find((call) => call.method === "board.dispatch")!.params).toEqual({ taskId: task.id, requestId: task.id, from: "phone" });
 });
 
 test("a failed dispatch keeps the created task and retry only re-dispatches it", async () => {
@@ -290,6 +290,7 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   socket.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s1", protocolVersion: 1 }) });
   const subscribe = JSON.parse(socket.sent[0]!);
   expect(subscribe.topics).toEqual([...STREAM_TOPICS]);
+  expect(subscribe.topics).toContain("trigger");
   expect(subscribe.sinceSeq).toBeUndefined();
   socket.onmessage?.({ data: JSON.stringify({ kind: "event", seq: 7, at: new Date().toISOString(), event: { type: "heartbeat" } }) });
   expect(events).toEqual(["heartbeat"]);
@@ -317,12 +318,12 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   const fourth = FakeSocket.instances[3]!;
   fourth.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s3", seq: 40, protocolVersion: 1 }) });
   expect(JSON.parse(fourth.sent[0]!).sinceSeq).toBe(40);
-  // The replies in progress carry the position already reached; events at or before it are still skipped.
+  // Live replies and held-run snapshots carry the position already reached; other events at or before it are still skipped.
   events.length = 0;
-  for (const event of [{ type: "message.live", messages: [] }, { type: "heartbeat" }]) {
+  for (const event of [{ type: "message.live", messages: [] }, { type: "run.checking", runIds: [] }, { type: "heartbeat" }]) {
     fourth.onmessage?.({ data: JSON.stringify({ kind: "event", seq: 40, at: new Date().toISOString(), event }) });
   }
-  expect(events).toEqual(["message.live"]);
+  expect(events).toEqual(["message.live", "run.checking"]);
 });
 
 
@@ -335,7 +336,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function podNode(patch: { id: string; name: string; baseUrl: string; tailscaleIp?: string }) {
   return {
     capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, os: "macos", arch: "arm64", labels: [] },
-    status: "online", isAnchor: false, lastHeartbeatAt: now(), version: "1.0.0", ...patch,
+    status: "online", lastHeartbeatAt: now(), version: "1.0.0", ...patch,
   };
 }
 
@@ -357,7 +358,7 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
   const rpc = installRpc({
     "system.health": () => health,
     "mesh.status": () => ({
-      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", mode: "mesh", isAnchor: true,
+      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", mode: "mesh",
       peers: [{ baseUrl: "http://100.64.0.20:4242", podId: mbaId, podName: "sudhanshu-mba", failures: 0, source: "tailscale" }],
       pods: [
         podNode({ id: selfId, name: "jalebi", baseUrl: "https://jalebi.example" }),

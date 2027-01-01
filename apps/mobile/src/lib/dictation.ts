@@ -10,7 +10,7 @@ import {
 import { File } from "expo-file-system";
 import { Platform } from "react-native";
 import type { AndroidBridge } from "./android-bridge";
-import { PodRpcError, type PodClient } from "./pod-client";
+import { localTimezone, PodRpcError, type PodClient } from "./pod-client";
 
 export type DictationMode = "dictate" | "agent";
 export type DictationPhase = "idle" | "recording" | "transcribing" | "sending" | "error";
@@ -479,7 +479,10 @@ export class DictationController {
       this.update({ phase: "sending", lastError: undefined, retryable: false, mode });
       try {
         // The transcript keeps its id, so a retry after a lost reply finds the message already sent.
-        ({ threadId } = await this.pod.callSystem("run.dispatch", { content: transcript.text, messageId: transcript.messageId }));
+        const timezone = localTimezone();
+        ({ threadId } = await this.pod.callSystem("run.dispatch", {
+          content: transcript.text, messageId: transcript.messageId, from: "phone", ...(timezone && { timezone }),
+        }));
       } catch (error) {
         recording.unconfirmed = !(error instanceof PodRpcError);
         return failed(error, "Could not reach the agent");

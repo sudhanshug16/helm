@@ -213,6 +213,17 @@ curl -X POST -H "Authorization: Bearer $KEY" "https://<hub>/api/sync/files/resto
 
 ---
 
+## Durable webhooks, schedules and events
+
+Incoming Slack, GitHub and custom webhooks terminate at Helm Hub (`/webhooks/<id>`), never directly at a pod. The Hub stores each event durably until one of the user's computers records the turns it starts and confirms them:
+
+- The leading online computer polls `GET /api/events/poll`, syncs ops with the Hub, creates the matching schedule/event turns or linked-chat turns (`startOnce` with deterministic ids), syncs again, and only then calls `POST /api/events/done`.
+- If that computer dies or disconnects before confirming, another computer polls the same events and writes the same turn ids — nothing is lost and nothing starts twice. Completed events are kept for 30 days (`done_at`) and then pruned.
+- Scheduled times and reminders are claimed through the Hub's `RunKeeper`, so exactly one online computer runs each due turn even across network splits or Hub restarts.
+- Automations do not trigger themselves on cron or webhooks; create a schedule or event trigger in Helm and have the agent run the automation during its turn.
+
+---
+
 ## Accounts, devices and invites
 
 **Getting in.** An admin invites you and sends you the link. It works once, within 7 days. Open it on your own computer: its page opens Helm, which trades the link for a key of its own. You can also paste the link in Helm under **Settings → Helm Hub**, or give it to `helm hub login`. Who only needs the dashboard can sign in that browser on the page instead. The key goes to your device only: no admin ever sees one or can make one for you. If the link says it was already used and that was not you, tell your admin at once: somebody else has a key to your account.

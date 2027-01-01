@@ -4,25 +4,32 @@ import {
   canTransitionTask,
   ArdiaMessage,
   compareHlc,
+  DaemonSystemMethods,
   decodeHlc,
+  DEFAULT_MAIN_AGENT_ID,
   encodeHlc,
-  EventRoutingRule,
   formatTaskKey,
   globMatch,
   HelmServerFrame,
   HelmStreamEvent,
+  HubEventsDoneRequest,
   isIdOf,
   isPRReadyToShip,
   isQuietTime,
-  matchRoutingRule,
+  isTerminalRunStatus,
   ModelConfig,
   newId,
+  NOBODY,
   parseRpcParams,
   parseTaskKey,
+  PodId,
   PROTOCOL_VERSION,
   QuietTimeConfig,
   RpcMethods,
   RpcResponse,
+  runOnOf,
+  SLACK_MENTIONS_TRIGGER_ID,
+  SLACK_TRIGGER_ID,
   Task,
   TaskCreateInput,
   TaskId,
@@ -30,6 +37,7 @@ import {
   TaskUpdateInput,
   Thread,
   tickHlc,
+  TriggerId,
   ulid,
   ulidTime,
 } from "../index";
@@ -166,19 +174,26 @@ describe("policy", () => {
   });
 });
 
-describe("events", () => {
-  test("routing picks highest-priority enabled match for the source", () => {
-    const role = newId("agent");
-    const mk = (over: Partial<EventRoutingRule>) =>
-      EventRoutingRule.parse({ id: newId("rule"), name: "r", source: "slack", matchPattern: "**", targetRoleId: role, action: "wake_role", ...over });
-    const catchAll = mk({ name: "catch-all", priority: 0 });
-    const support = mk({ name: "support", matchPattern: "#support:**", priority: 10 });
-    const disabled = mk({ name: "off", matchPattern: "#support:**", priority: 100, enabled: false });
-    const gh = mk({ name: "gh", source: "github", priority: 50 });
-    const rules = [catchAll, support, disabled, gh];
-    expect(matchRoutingRule(rules, { source: "slack", channelOrRepo: "#support", summary: "help" })?.name).toBe("support");
-    expect(matchRoutingRule(rules, { source: "slack", channelOrRepo: "#random", summary: "hi" })?.name).toBe("catch-all");
-    expect(matchRoutingRule(rules, { source: "cron", channelOrRepo: "daily", summary: "x" })).toBeUndefined();
+describe("triggers", () => {
+  test("a new status ends a run, and a chat names its computer in one of two ways", () => {
+    expect(isTerminalRunStatus("skipped")).toBe(true);
+    const [pinnedPodId, firstPodId] = [newId("pod"), newId("pod")] as [PodId, PodId];
+    expect(runOnOf({ pinnedPodId })).toEqual({ podId: pinnedPodId, only: true });
+    expect(runOnOf({ firstPodId })).toEqual({ podId: firstPodId, only: false });
+    expect(runOnOf({})).toBeUndefined();
+    expect(PodId.safeParse(NOBODY).success).toBe(true);
+    // The chat with the tail of a trigger's id is that trigger's own. Helm's main chat is nobody's.
+    for (const id of [SLACK_TRIGGER_ID, SLACK_MENTIONS_TRIGGER_ID]) expect(TriggerId.parse(id).slice(4)).not.toBe(DEFAULT_MAIN_AGENT_ID.slice(4));
+  });
+
+  test("a change names only what it changes, and a chat is kept on a computer unless said otherwise", () => {
+    const id = newId("trigger");
+    expect(DaemonSystemMethods["triggers.save"].input.parse({ id, enabled: false })).toEqual({ id, enabled: false });
+    expect(DaemonSystemMethods["triggers.save"].input.parse({ when: { kind: "event", topic: "helm.run.failed" }, runOn: null }))
+      .toEqual({ when: { kind: "event", topic: "helm.run.failed", about: [] }, runOn: null });
+    expect(DaemonSystemMethods["triggers.save"].input.safeParse({ when: { kind: "cron", cron: "0 9 * * *" } }).success).toBe(false);
+    expect(parseRpcParams("threads.setPod", { threadId: newId("thread"), podId: null })).toMatchObject({ only: true });
+    expect(HubEventsDoneRequest.safeParse({ ids: Array(101).fill("evt") }).success).toBe(false);
   });
 });
 

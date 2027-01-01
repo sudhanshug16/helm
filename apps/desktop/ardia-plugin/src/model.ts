@@ -11,7 +11,7 @@ export type Mark = "waiting" | "running" | "unread" | null;
 /** A chat whose tab the person closed: it stays away until something new happens in it. */
 export type Closed = { at: string; waiting: boolean };
 
-const DONE = new Set(["completed", "failed", "cancelled"]);
+const DONE = new Set(["completed", "failed", "cancelled", "skipped"]);
 const LANDED = new Set(["shipped", "archived"]);
 const RECENT = 4;
 
@@ -160,7 +160,7 @@ export function chatOf(base: string, url: string): string | undefined {
 const PAGES: Record<string, RegExp> = {
   agents: /^(?:new|history|thread=[\w-]{1,128}(?:&message=[\w-]{1,128})?)$/,
   board: /^(?:task=[\w-]{1,128})?$/,
-  apps: /^(?:(?:automations|scripted)(?:=[\w.-]{1,128})?|app=[\w-]{1,128}(?:&page=[\w-]{1,128})?)?$/,
+  apps: /^(?:(?:automations|scripted|schedules)(?:=[\w.-]{1,128})?|app=[\w-]{1,128}(?:&page=[\w-]{1,128})?)?$/,
   clips: /^(?:clip=[\w-]{1,128})?$/,
   memory: /^(?:matter=[\w-]{1,128})?$/,
   settings: /^(?:tab=[a-z]{1,32}(?:&join=[\w.%~-]{1,1024})?)?$/,
@@ -175,7 +175,7 @@ export function pageOf(base: string, url: string): Page | undefined {
   const [, section, hash = ""] = /^([a-z]+)&bare=1(?:#(.*))?$/.exec(url.slice(start.length)) ?? [];
   if (!section || !Object.hasOwn(PAGES, section) || !PAGES[section]!.test(hash)) return undefined;
   const kind = section === "agents" ? hash === "new" ? "new" : hash === "history" ? "chats" : "chat"
-    : section === "apps" && /^(automations|scripted)/.test(hash) ? "automations" : section as PageKind;
+    : section === "apps" && /^(automations|scripted|schedules)/.test(hash) ? "automations" : section as PageKind;
   return { kind, hash };
 }
 

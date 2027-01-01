@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Activity, AppWindow, Bot, Braces, Cable, CircleDot, Copy, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
-  Smartphone, Terminal, Timer, Trash2, Webhook,
+  Activity, AppWindow, Bot, Braces, Cable, CircleDot, Copy, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
+  Smartphone, Terminal, Trash2,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
-  EventSource, McpServerConfig, RoutingAction, RoutingSource,
-  type ConnectorConfig, type ConnectorKind, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent, type McpOAuthStatus, type ProjectId,
+  McpServerConfig,
+  type ConnectorConfig, type ConnectorKind, type DaemonSystemOutput, type McpOAuthStatus,
 } from "@helm/protocol";
 import { McpOAuthControls, parseScopes, showsMcpOAuth, useMcpOAuthSignIn } from "../components/McpOAuth";
 import { mcpOAuthApi } from "../lib/helm-client";
@@ -20,15 +20,16 @@ import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { useIsDeveloperMode } from "../lib/dev-mode";
-import { activeProjects, connectorLabel, placeLabel, projectById, shortTime, textLabel } from "../lib/presentation";
+import { connectorLabel, placeLabel, shortTime, textLabel } from "../lib/presentation";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 type Cli = DaemonSystemOutput<"cli.list">["clis"][number];
 
-const connectorIcons: Record<ConnectorKind, typeof Slack> = {
-  slack: Slack, github: Github, webhook: Webhook, cron: Timer, android: Smartphone, board: LayoutGrid, internal: Activity,
+const connectorIcons: Partial<Record<ConnectorKind, typeof Slack>> = {
+  slack: Slack, github: Github, android: Smartphone, board: LayoutGrid, internal: Activity,
 };
+const isVisibleConnector = (_item: ConnectorConfig) => true;
 const connectorTone = (item: ConnectorConfig): Tone => !item.enabled ? "quiet" : item.status === "connected" ? "ok" : item.status === "error" ? "bad" : item.status === "connecting" ? "warn" : "quiet";
 
 function Row({ icon: Icon, title, detail, children, mono = false }: { icon: typeof Bot; title: string; detail?: string; children?: React.ReactNode; mono?: boolean }) {
@@ -201,86 +202,6 @@ function BrowserControlPanel() {
   return <BrowserControlPanelBody />;
 }
 
-/** Label for a routing rule's source (`"all"` → "All sources"). */
-export const routingSourceLabel = (source: RoutingSource) => source === "all" ? "All sources" : placeLabel(source);
-
-/** Label for a routing rule's action. */
-export const routingActionLabel = (action: RoutingAction) => action === "create_task_and_wake" ? "Create task & wake" : textLabel(action);
-
-/** Routing sources for the editor: "All sources" first, then each event source. */
-const routingSources: RoutingSource[] = ["all", ...EventSource.options];
-
-type RuleDraft = Partial<Pick<EventRoutingRule, "name" | "source" | "matchPattern" | "targetRoleId" | "projectId">>;
-
-/** A new rule pre-filled from a Pending event: same source, everything in its channel / repo. */
-export function ruleDraftForEvent(event: Pick<InboundEvent, "source" | "channelOrRepo">): RuleDraft {
-  const where = event.channelOrRepo.trim();
-  return {
-    name: where ? `${placeLabel(event.source)} ${where}` : `All ${placeLabel(event.source)} events`,
-    source: event.source,
-    matchPattern: where ? `${where}:**` : "**",
-  };
-}
-
-function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?: RuleDraft; close: () => void }) {
-  const { call, roles, projects, defaultRoleId } = useHelmStore(useShallow((state) => ({
-    call: state.call, roles: state.roles, projects: state.projects, defaultRoleId: state.defaultRoleId,
-  })));
-  const initial = rule ?? draft;
-  const [source, setSource] = useState<RoutingSource>(initial?.source ?? "all");
-  const [enabled, setEnabled] = useState(rule?.enabled ?? true);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const action = useAction();
-  const projectList = activeProjects(projects);
-  const targetRole = defaultRoleOf({ roles, defaultRoleId }) ?? roles[0];
-  return <Modal title={rule ? "Edit routing rule" : "New routing rule"} description="Deterministic routes run before any model sees the event." onClose={close}>
-    <form className="flex flex-col gap-4" onSubmit={(event) => {
-      event.preventDefault();
-      const data = new FormData(event.currentTarget);
-      if (!targetRole) return;
-      const projectRaw = String(data.get("projectId") ?? "").trim();
-      void action.run(async () => {
-        const result = await call("routing.rules.upsert", { rule: {
-          id: rule?.id, name: String(data.get("name")).trim(), source: RoutingSource.parse(data.get("source")),
-          matchPattern: String(data.get("pattern")).trim(), targetRoleId: targetRole.id, action: RoutingAction.parse(data.get("action")),
-          ...(projectRaw ? { projectId: projectRaw as ProjectId } : {}),
-          priority: Number(data.get("priority")), enabled,
-        } });
-        useHelmStore.setState((state) => ({ rules: upsert(state.rules, result.rule) }));
-        close();
-      });
-    }}>
-      <label className="label">Name<input className="field" name="name" autoFocus required defaultValue={initial?.name} placeholder="Support escalations" /></label>
-      <div className="grid grid-cols-2 gap-3">
-        <label className="label">Source<select className="field" name="source" value={source} onChange={(e) => setSource(RoutingSource.parse(e.target.value))}>
-          {routingSources.map((item) => <option key={item} value={item}>{routingSourceLabel(item)}</option>)}</select></label>
-        <label className="label">Match glob<input className="field font-mono text-sm" name="pattern" required defaultValue={initial?.matchPattern ?? "**"} placeholder={source === "board" ? "global:**" : source === "internal" ? "run.failed:**" : "#support:**"} /></label>
-        <label className="label">Action<select className="field" name="action" defaultValue={rule?.action}>{RoutingAction.options.map((item) => <option key={item} value={item}>{routingActionLabel(item)}</option>)}</select></label>
-        <label className="label">Project (optional)<select className="field" name="projectId" defaultValue={initial?.projectId ?? ""}>
-          <option value="">None (Global)</option>
-          {projectList.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-        </select></label>
-        <label className="label">Priority<input className="field tnum" name="priority" type="number" step={1} defaultValue={rule?.priority ?? 0} /></label>
-      </div>
-      {source === "all" && <p className="-mt-2 text-2xs text-fg-3">Matches external &amp; Work events. Internal lifecycle events require an explicit Internal rule to prevent wake loops.</p>}
-      {source === "board" && <p className="-mt-2 text-2xs text-fg-3">Matches <span className="font-mono">&lt;project-slug-or-global&gt;:&lt;task-title&gt;</span> (e.g. <span className="font-mono">ops:**</span> or <span className="font-mono">**</span>).</p>}
-      {source === "internal" && <p className="-mt-2 text-2xs text-fg-3">Matches <span className="font-mono">run.failed:**</span>, <span className="font-mono">task.overdue:**</span>, <span className="font-mono">task.status.*:**</span>, or <span className="font-mono">pod.offline:**</span>.</p>}
-      <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
-      <div className="flex items-center justify-end gap-2 border-t border-line pt-4">
-        {rule && (confirmDelete
-          ? <button type="button" className="btn btn-danger mr-auto" autoFocus disabled={action.busy} onBlur={() => setConfirmDelete(false)} onClick={() => void action.run(async () => {
-            await call("routing.rules.delete", { id: rule.id });
-            useHelmStore.setState((state) => ({ rules: state.rules.filter((item) => item.id !== rule.id) }));
-            useHelmStore.getState().notify(`Deleted rule “${rule.name}”`);
-            close();
-          })}>Delete rule?</button>
-          : <button type="button" className="btn btn-ghost mr-auto hover:text-bad" disabled={action.busy} onClick={() => setConfirmDelete(true)}><Trash2 size={12} /> Delete</button>)}
-        <button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy || !roles.length}>Save rule</button></div>
-    </form>
-  </Modal>;
-}
-
 const loading = <div className="grid h-24 place-items-center"><Spinner /></div>;
 
 /** Detected ACP harnesses (`acp.discover`) with a Rescan action (Developer Mode only). */
@@ -337,13 +258,13 @@ export function CliPanel() {
 
 export { BrowserControlPanel, SecretsPanel };
 
-/** Settings → Integrations: connectors · routing · Hub webhooks · Slack · Developer Mode panels (GitHub PRs, T3 Code, Diagnostics, Recent events, MCP servers). */
+/** Settings → Integrations: connectors · Hub webhooks · Slack · Developer Mode panels (GitHub PRs, T3 Code, Diagnostics, MCP servers). */
 export function IntegrationsSettings() {
   const developerMode = useIsDeveloperMode();
-  const { callSystem, notify, connectors, rules, roles, projects, events, mcpServers } = useHelmStore(useShallow((state) => ({
-    callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
-    projects: state.projects, events: state.events, mcpServers: state.mcpServers,
+  const { callSystem, notify, connectors, mcpServers } = useHelmStore(useShallow((state) => ({
+    callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, mcpServers: state.mcpServers,
   })));
+  const visibleConnectors = connectors.filter(isVisibleConnector);
   const [serversLoaded, setServersLoaded] = useState(false);
   const servers = serversLoaded || mcpServers.length ? mcpServers : undefined;
   const [removing, setRemoving] = useState<string>();
@@ -374,7 +295,6 @@ export function IntegrationsSettings() {
     },
     onError: (error) => notify(errorText(error)),
   });
-  const [editRule, setEditRule] = useState<EventRoutingRule | { draft: RuleDraft }>();
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
 
   useEffect(() => {
@@ -384,30 +304,17 @@ export function IntegrationsSettings() {
     return () => controller.abort();
   }, [developerMode, reloadMcp]);
 
-  const pending = events.filter((event) => event.status === "pending").length;
   return <div className="flex flex-col gap-4">
     {developerMode && <DiagnosticsPanel />}
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-      <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
-        {connectors.length ? connectors.map((item) => {
-          const Icon = connectorIcons[item.kind];
-          return <Row key={item.id} icon={Icon} title={connectorLabel(item)} detail={`${placeLabel(item.kind)}${item.lastEventAt ? ` · last event ${shortTime(item.lastEventAt)}` : ""}${item.statusMessage ? ` · ${item.statusMessage}` : ""}`}>
-            <Pill tone={connectorTone(item)}><CircleDot size={9} />{item.enabled ? textLabel(item.status) : "Disabled"}</Pill>
-            <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
-        }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>
-          Slack, GitHub, webhooks, cron, and Android events flow through routing rules.</EmptyState>}
-      </Panel>
-      <Panel title="Routing rules" icon={GitFork} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditRule({ draft: {} })} disabled={!roles.length}><Plus size={12} /> New rule</button>}>
-        {rules.length ? [...rules].sort((a, b) => b.priority - a.priority).map((rule) => {
-          const project = projectById(projects, rule.projectId);
-          return <Row key={rule.id} icon={GitFork} title={rule.name} mono
-            detail={`${routingSourceLabel(rule.source)} · ${rule.matchPattern} → ${routingActionLabel(rule.action).toLowerCase()}${project ? ` · in ${project.name}` : ""}`}>
-            <span className="text-2xs text-fg-3 tnum">P{rule.priority}</span>{!rule.enabled && <Pill>Off</Pill>}
-            <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditRule(rule)}>Edit</button></Row>;
-        })
-          : <EmptyState compact icon={GitFork} title="No routing rules">Events stay Pending until a routing rule matches. Add a catch-all rule or route specific channels and repos into Helm.</EmptyState>}
-      </Panel>
-    </div>
+    <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
+      {visibleConnectors.length ? visibleConnectors.map((item) => {
+        const Icon = connectorIcons[item.kind] ?? Cable;
+        return <Row key={item.id} icon={Icon} title={connectorLabel(item)} detail={`${placeLabel(item.kind)}${item.lastEventAt ? ` · last event ${shortTime(item.lastEventAt)}` : ""}${item.statusMessage ? ` · ${item.statusMessage}` : ""}`}>
+          <Pill tone={connectorTone(item)}><CircleDot size={9} />{item.enabled ? textLabel(item.status) : "Disabled"}</Pill>
+          <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
+      }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>
+        Connect Slack, GitHub, or Android to receive events. Choose what starts Helm in Apps › Schedules.</EmptyState>}
+    </Panel>
 
     <HubWebhooksPanel />
 
@@ -416,16 +323,6 @@ export function IntegrationsSettings() {
     {developerMode && <GithubIntegrationPanel />}
 
     {developerMode && <T3CodeIntegrationPanel />}
-
-    {developerMode && <Panel title="Recent events" icon={CircleDot} actions={pending > 0 && <Pill tone="warn">{pending} pending</Pill>} bodyClassName="max-h-[320px] overflow-y-auto">
-      {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
-        title={event.summary} detail={`${placeLabel(event.source)} · ${event.channelOrRepo}`}>
-        {event.status === "pending" && roles.length > 0 && <button className="btn btn-ghost h-6 px-2 text-xs" title="Create a routing rule for events like this"
-          onClick={() => setEditRule({ draft: ruleDraftForEvent(event) })}>Route…</button>}
-        <Pill tone={event.status === "routed" ? "ok" : event.status === "failed" ? "bad" : "quiet"}>{textLabel(event.status)}</Pill>
-        <span className="w-14 text-right text-2xs text-fg-3 tnum">{shortTime(event.receivedAt)}</span></Row>)
-        : <EmptyState compact icon={CircleDot} title="No inbound events yet" />}
-    </Panel>}
 
     {developerMode && <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
       <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
@@ -472,7 +369,6 @@ export function IntegrationsSettings() {
       setServersLoaded(true);
       void oauthApi.mcpOAuthStatus().then((result) => setOAuthStatuses(Object.fromEntries(result.statuses.map((status) => [status.serverId, status]))), () => undefined);
     }} />}
-    {editRule && <RoutingEditor {...("draft" in editRule ? { draft: editRule.draft } : { rule: editRule })} close={() => setEditRule(undefined)} />}
     {editConnector && <ConnectorEditor connector={editConnector === "new" ? undefined : editConnector} close={() => setEditConnector(undefined)} />}
   </div>;
 }

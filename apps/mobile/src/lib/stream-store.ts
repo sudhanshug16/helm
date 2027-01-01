@@ -1,8 +1,9 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  REPLICATION_EVENT_LIMIT, runningCallsText, type AgentRun, type HelmStreamEvent, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingText, type AgentRun, type HelmStreamEvent, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
+import { localTimezone } from "./timezone";
 import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
 
 /** The slice of `PodClient` the live store needs (keeps the store unit-testable with a fake pod). */
@@ -43,6 +44,10 @@ export interface StreamSnapshot {
   badges: Badges;
   /** Display names for known pods (`mesh.pods.list`), kept stable across ticks unless changed. */
   podNamesById: Record<string, string>;
+  /** Computers that are off or asleep: a run on one of them waits. */
+  awayPods: readonly string[];
+  /** Runs the connected pod holds still until the Hub answers (`run.checking`). */
+  checkingRunIds: readonly string[];
   summaryAt?: number;
 }
 
@@ -58,8 +63,7 @@ export interface ThreadLive {
 }
 
 export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_input"] as const;
-const TERMINAL = new Set<AgentRun["status"]>(["completed", "failed", "cancelled"]);
-export const isActiveRun = (run: Pick<AgentRun, "status">) => !TERMINAL.has(run.status);
+export const isActiveRun = (run: Pick<AgentRun, "status">) => !isTerminalRunStatus(run.status);
 const SUMMARY_DEBOUNCE_MS = 300;
 /** A failed chat list download is tried again after this long. */
 const THREADS_RETRY_MS = 10_000;
@@ -141,7 +145,7 @@ export class HelmStreamStore {
       // Whether a run still goes on, only the pod knows.
       lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
       pendingSecrets: [], threads: active ? { active } : {},
-      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {},
+      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {}, awayPods: [], checkingRunIds: [],
     };
   }
 
@@ -272,6 +276,12 @@ export class HelmStreamStore {
         if (known?.id !== event.run.id || known.status !== event.run.status) this.scheduleRefresh();
         return;
       }
+      case "run.computers":
+        this.set(withComputers(state, event.computers));
+        return;
+      case "run.checking":
+        this.set(event.runIds.join() === state.checkingRunIds.join() ? state : { ...state, checkingRunIds: event.runIds });
+        return;
       case "secret_request.created":
       case "secret_request.resolved": {
         const request = event.request;
@@ -315,7 +325,7 @@ export class HelmStreamStore {
   private applyRun(run: AgentRun) {
     const state = this.snapshot;
     const previous = state.lastRunByThread[run.threadId];
-    const terminal = TERMINAL.has(run.status);
+    const terminal = isTerminalRunStatus(run.status);
     const active = state.activeRunsByThread[run.threadId];
     const queued = state.queuedRunsByThread[run.threadId] ?? [];
     const queue = (runs: AgentRun[]) => runs.length ? { ...state.queuedRunsByThread, [run.threadId]: runs } : without(state.queuedRunsByThread, run.threadId);
@@ -326,7 +336,7 @@ export class HelmStreamStore {
       return;
     }
     // A late terminal update for an older run must not hide the newer run that is still active.
-    if (previous && previous.id !== run.id && !TERMINAL.has(previous.status) && terminal) return;
+    if (previous && previous.id !== run.id && !isTerminalRunStatus(previous.status) && terminal) return;
     const activeRunsByThread = !terminal
       ? { ...state.activeRunsByThread, [run.threadId]: run }
       : active && active.id !== run.id ? state.activeRunsByThread
@@ -544,6 +554,7 @@ export class HelmStreamStore {
       const keys = Object.keys(nextNames);
       const unchanged = keys.length === Object.keys(prev).length && keys.every((k) => prev[k] === nextNames[k]);
       if (!unchanged) state = { ...state, podNamesById: nextNames };
+      state = withComputers(state, meshPods.value.computers ?? []);
     }
     this.set(withBadges({ ...state, summaryAt: Date.now() }));
   }
@@ -556,9 +567,15 @@ export class HelmStreamStore {
     return run;
   }
 
+  /** Lets a held run go on on the connected pod without waiting for the Hub's answer. */
+  async continueRunHere(runId: AgentRun["id"]) {
+    await this.pod.callSystem("runs.continue_here", { runId });
+  }
+
   /** Re-wakes a thread's agent (`run.dispatch` without content) after a failed or cancelled run. */
   async retryThread(threadId: string) {
-    const result = await this.pod.callSystem("run.dispatch", { threadId });
+    const timezone = localTimezone();
+    const result = await this.pod.callSystem("run.dispatch", { threadId, from: "phone", ...(timezone && { timezone }) });
     this.scheduleRefresh();
     return result;
   }
@@ -631,13 +648,31 @@ export function useBadges(store: HelmStreamStore): Badges {
   return useStreamSnapshot(store).badges;
 }
 
+function withComputers(state: StreamSnapshot, computers: readonly RunComputer[]): StreamSnapshot {
+  const awayPods = computers.filter((computer) => !computer.online).map((computer) => computer.podId);
+  return awayPods.join() === state.awayPods.join() ? state : { ...state, awayPods };
+}
+
+/** Why nothing happens in this run right now: waiting for the Hub (`run.checking`), for any able computer (`NOBODY`), or for a computer that is away. */
+export function runPause(
+  run: Pick<AgentRun, "id" | "podId"> & Partial<Pick<AgentRun, "status">>,
+  { awayPods, checkingRunIds, podNamesById }: Pick<StreamSnapshot, "awayPods" | "checkingRunIds" | "podNamesById">,
+): { checking: boolean; text: string } | undefined {
+  if (checkingRunIds.includes(run.id)) return { checking: true, text: RUN_CHECKING_TEXT };
+  if (run.podId === NOBODY && (!run.status || !isTerminalRunStatus(run.status))) {
+    return { checking: false, text: "Waits for a computer that can do this" };
+  }
+  const computer = awayPods.includes(run.podId) ? resolveMobilePodLabel(run.podId, podNamesById) : undefined;
+  return computer ? { checking: false, text: runWaitingText(computer) } : undefined;
+}
+
 /** Resolve a `podId` to a display name on Mobile (phones never run `helmd`, so always show the machine name). */
 export function resolveMobilePodLabel(
   podId: string | undefined,
   podNamesById: Record<string, string>,
   savedPods: readonly { podId?: string; name?: string }[] = [],
 ): string | undefined {
-  if (!podId) return undefined;
+  if (!podId || podId === NOBODY) return undefined;
   const name = podNamesById[podId]?.trim() || savedPods.find((p) => p.podId === podId && p.name?.trim())?.name?.trim();
   if (name) return name;
   return podId.length > 14 ? `${podId.slice(0, 12)}…` : podId;

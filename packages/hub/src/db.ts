@@ -30,7 +30,6 @@ import {
   type IssueReport,
   type IssueStatus,
   type ProviderQuotaSnapshot,
-  HUB_EVENT_HANDLERS,
   HubProviderSlugSchema,
   HubProviderTypeSchema,
   HubWebhookSchema,
@@ -614,7 +613,54 @@ ALTER TABLE hub_provider_accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'subscri
 ALTER TABLE hub_users ADD COLUMN account_access TEXT NOT NULL DEFAULT 'any';
 `,
   },
+  {
+    // Turns that go on on another computer (`run-keeper.ts`): the computers, with the goodbye of those that left, and
+    // the turns with what each one did. Times are milliseconds since 1970.
+    version: 18,
+    sql: `
+CREATE TABLE hub_run_pods (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  pod_id TEXT NOT NULL,
+  yields INTEGER NOT NULL,
+  seen_at INTEGER NOT NULL,
+  goodbye_json TEXT,
+  PRIMARY KEY (user_id, pod_id)
+);
+CREATE TABLE hub_runs (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  run_id TEXT NOT NULL,
+  run_json TEXT NOT NULL,
+  changed_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, run_id)
+);
+CREATE TABLE hub_run_steps (
+  n INTEGER PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  step_json TEXT NOT NULL,
+  UNIQUE (user_id, run_id, step_id),
+  FOREIGN KEY (user_id, run_id) REFERENCES hub_runs(user_id, run_id) ON DELETE CASCADE
+);
+`,
+  },
+  {
+    // An event waits until one of its user's computers says that it is done with it. What any computer had acked is done.
+    version: 19,
+    sql: `
+ALTER TABLE hub_events ADD COLUMN done_at TEXT;
+UPDATE hub_events SET done_at = received_at WHERE seq <= IFNULL(
+  (SELECT MAX(last_ack_seq) FROM hub_event_cursors c WHERE c.user_id = hub_events.user_id), 0);
+DROP TABLE hub_event_claims;
+DROP TABLE hub_event_cursors;
+CREATE INDEX hub_events_waiting ON hub_events(user_id, seq) WHERE done_at IS NULL;
+CREATE INDEX hub_events_done ON hub_events(user_id, done_at) WHERE done_at IS NOT NULL;
+`,
+  },
 ];
+
+/** Events are kept this long after they are done, so that a sender who repeats one is known, and for the dashboard. */
+const DONE_EVENTS_KEPT_MS = 30 * 24 * 3_600_000;
 
 export const nowIso = (): string => new Date().toISOString();
 export const newHubId = (prefix: string): string => `${prefix}_${ulid()}`;
@@ -1023,6 +1069,7 @@ interface EventRow {
   headers_json: string;
   dedupe_key: string | null;
   received_at: string;
+  done_at: string | null;
 }
 
 interface RunRow {
@@ -1175,6 +1222,8 @@ const toKey = (r: KeyRow): HubApiKey => ({
 
 export interface StoredHubEvent extends HubQueuedEvent {
   userId: string;
+  /** When one of the user's computers was done with it. Null while it waits. */
+  doneAt: string | null;
 }
 
 const toEvent = (r: EventRow): StoredHubEvent => ({
@@ -1188,6 +1237,7 @@ const toEvent = (r: EventRow): StoredHubEvent => ({
   headers: parseJson<Record<string, string>>(r.headers_json, {}),
   dedupeKey: r.dedupe_key,
   receivedAt: r.received_at,
+  doneAt: r.done_at,
 });
 
 const toRun = (r: RunRow): HubAutomationRunReport =>
@@ -1930,6 +1980,7 @@ export class HubStore {
     dedupeKey: string | null;
   }): { event: StoredHubEvent; duplicate: boolean } {
     const id = newHubId("evt");
+    this.raw.query("DELETE FROM hub_events WHERE user_id = ? AND done_at < ?").run(input.userId, new Date(Date.now() - DONE_EVENTS_KEPT_MS).toISOString());
     const result = this.raw
       .query(
         `INSERT OR IGNORE INTO hub_events (id, user_id, webhook_id, topic, source, payload_json, headers_json, dedupe_key, received_at)
@@ -1947,90 +1998,33 @@ export class HubStore {
         now: nowIso(),
       });
     if (result.changes === 0 && input.dedupeKey !== null) {
-      const existing = this.findEvent(input.webhookId, input.dedupeKey);
-      if (existing) return { event: existing, duplicate: true };
+      const existing = this.raw.query("SELECT * FROM hub_events WHERE webhook_id = ? AND dedupe_key = ?").get(input.webhookId, input.dedupeKey) as EventRow | null;
+      if (existing) return { event: toEvent(existing), duplicate: true };
     }
     return { event: toEvent(this.raw.query("SELECT * FROM hub_events WHERE id = ?").get(id) as EventRow), duplicate: false };
   }
 
-  findEvent(webhookId: string, dedupeKey: string): StoredHubEvent | null {
-    const row = this.raw.query("SELECT * FROM hub_events WHERE webhook_id = ? AND dedupe_key = ?").get(webhookId, dedupeKey) as EventRow | null;
-    return row ? toEvent(row) : null;
+  /** This user's oldest events that nobody is done with yet. */
+  waitingEvents(userId: string, limit: number): { events: StoredHubEvent[]; remainingCount: number } {
+    const rows = this.raw.query("SELECT * FROM hub_events WHERE user_id = ? AND done_at IS NULL ORDER BY seq LIMIT ?").all(userId, limit) as EventRow[];
+    return { events: rows.map(toEvent), remainingCount: this.countWaitingEvents(userId) - rows.length };
   }
 
-  /** One of this user's events; another user's is as good as missing. */
-  getEvent(userId: string, id: string): StoredHubEvent | null {
-    const row = this.raw.query("SELECT * FROM hub_events WHERE id = ? AND user_id = ?").get(id, userId) as EventRow | null;
-    return row ? toEvent(row) : null;
-  }
-
-  /** This user's events with `seq > afterSeq`, oldest first. */
-  pollEvents(userId: string, afterSeq: number, limit: number): { events: StoredHubEvent[]; remainingCount: number } {
-    const rows = this.raw
-      .query("SELECT * FROM hub_events WHERE seq > $after AND user_id = $user ORDER BY seq ASC LIMIT $limit")
-      .all({ after: afterSeq, user: userId, limit }) as EventRow[];
-    const last = rows.at(-1)?.seq ?? afterSeq;
-    const remaining = this.raw
-      .query("SELECT COUNT(*) AS n FROM hub_events WHERE seq > $after AND user_id = $user")
-      .get({ after: last, user: userId }) as { n: number };
-    return { events: rows.map(toEvent), remainingCount: remaining.n };
+  /** One of the user's computers is done with these. Those of another user, and those that were done before, stay as they are. */
+  eventsDone(userId: string, ids: readonly string[]): number {
+    const set = this.raw.query("UPDATE hub_events SET done_at = ? WHERE id = ? AND user_id = ? AND done_at IS NULL"), now = nowIso();
+    return this.raw.transaction(() => ids.reduce((n, id) => n + set.run(now, id, userId).changes, 0))();
   }
 
   /** This user's most recent events, newest first. */
-  recentEvents(userId: string, limit: number): (StoredHubEvent & { claims: number })[] {
-    const rows = this.raw.query("SELECT * FROM hub_events WHERE user_id = ? ORDER BY seq DESC LIMIT ?").all(userId, limit) as EventRow[];
-    const claimCount = this.raw.query("SELECT COUNT(*) AS n FROM hub_event_claims WHERE event_id = ?");
-    return rows.map((r) => ({ ...toEvent(r), claims: (claimCount.get(r.id) as { n: number }).n }));
+  recentEvents(userId: string, limit: number): StoredHubEvent[] {
+    return (this.raw.query("SELECT * FROM hub_events WHERE user_id = ? ORDER BY seq DESC LIMIT ?").all(userId, limit) as EventRow[]).map(toEvent);
   }
 
-  getCursor(userId: string, deviceId: string): number {
-    const row = this.raw
-      .query("SELECT last_ack_seq FROM hub_event_cursors WHERE user_id = ? AND device_id = ?")
-      .get(userId, deviceId) as { last_ack_seq: number } | null;
-    return row?.last_ack_seq ?? 0;
-  }
-
-  /** Advance (never rewind) a device's ack cursor; returns the stored value. */
-  ackEvents(userId: string, deviceId: string, lastSeq: number): number {
-    this.raw
-      .query(
-        `INSERT INTO hub_event_cursors (user_id, device_id, last_ack_seq, updated_at) VALUES ($user, $device, $seq, $now)
-         ON CONFLICT (user_id, device_id) DO UPDATE SET
-           last_ack_seq = MAX(hub_event_cursors.last_ack_seq, excluded.last_ack_seq),
-           updated_at = excluded.updated_at`,
-      )
-      .run({ user: userId, device: deviceId, seq: lastSeq, now: nowIso() });
-    return this.getCursor(userId, deviceId);
-  }
-
-  /**
-   * The first of a user's computers to ask gets the event for this handler; asking again is fine. `unlinked` gets none
-   * that a computer already has as `linked`.
-   */
-  claimEvent(input: { eventId: string; handler: string; deviceId: string }): { claimed: boolean; claimedBy: string } {
-    const holder = (handler: string) => (this.raw
-      .query("SELECT device_id FROM hub_event_claims WHERE event_id = ? AND handler = ?")
-      .get(input.eventId, handler) as { device_id: string } | null)?.device_id;
-    return this.raw.transaction(() => {
-      const linked = input.handler === HUB_EVENT_HANDLERS.unlinked ? holder(HUB_EVENT_HANDLERS.linked) : undefined;
-      if (linked !== undefined) return { claimed: false, claimedBy: linked };
-      this.raw
-        .query("INSERT OR IGNORE INTO hub_event_claims (event_id, handler, device_id, claimed_at) VALUES (?, ?, ?, ?)")
-        .run(input.eventId, input.handler, input.deviceId, nowIso());
-      const claimedBy = holder(input.handler)!;
-      return { claimed: claimedBy === input.deviceId, claimedBy };
-    })();
-  }
-
-  /** Lets go of a claim after a failure, so that this or another computer can take the event again. */
-  releaseClaim(input: { eventId: string; handler: string; deviceId: string }): boolean {
-    return this.raw
-      .query("DELETE FROM hub_event_claims WHERE event_id = ? AND handler = ? AND device_id = ?")
-      .run(input.eventId, input.handler, input.deviceId).changes > 0;
-  }
-
-  countEvents(): number {
-    return (this.raw.query("SELECT COUNT(*) AS n FROM hub_events").get() as { n: number }).n;
+  /** Of one user, or of all. */
+  countWaitingEvents(userId?: string): number {
+    const where = userId === undefined ? "" : " AND user_id = ?";
+    return (this.raw.query(`SELECT COUNT(*) AS n FROM hub_events WHERE done_at IS NULL${where}`).get(...(userId === undefined ? [] : [userId])) as { n: number }).n;
   }
 
   // -- webhooks --------------------------------------------------------------

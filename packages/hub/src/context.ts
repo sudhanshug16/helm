@@ -4,6 +4,7 @@ import type { z } from "zod";
 import { stoppedMeanwhile, type HubAuth } from "./auth";
 import type { HubBlobStore } from "./blob-store";
 import type { HubStore } from "./db";
+import type { RunKeepers } from "./run-keeper";
 import type { EnsuredPod } from "./routes/cloud";
 
 /** What the image was built from (`HELM_BUILD_VERSION`, see deploy/hub/README.md), such as `0.2.19`. */
@@ -62,6 +63,8 @@ export interface HubContext {
   blobStore: HubBlobStore;
   /** Live fleet-wide in-flight transfers per user (`userId -> Map<transferId, { transfer, expiresAt }>`). */
   activeTransfers?: Map<string, Map<string, { transfer: HubActiveTransfer; expiresAt: number }>>;
+  /** Decides which of a user's computers works on which turn. */
+  runKeepers: RunKeepers;
   /** Cloud containers being started right now, per user. */
   ensuringPods: Map<string, Promise<EnsuredPod>>;
   /** Accounts being deleted right now. It is too late to enable one of these. */

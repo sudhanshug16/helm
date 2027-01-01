@@ -1,0 +1,43 @@
+/** The Mac app (apps/mac) as the single macOS release artifact: its name, its compiler, and that Release requires it. */
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { desktopAsset, type Release } from "../../../packages/daemon/src/updates/release-client";
+
+const root = join(import.meta.dir, "../../..");
+const text = (path: string) => readFileSync(join(root, path), "utf8");
+
+test("the Mac app ships under Helm_<version>_aarch64.dmg everywhere and omits HelmSmallApp", () => {
+  const name = (version: string) => `Helm_${version}_aarch64.dmg`;
+  const release = { version: "1.2.3", assets: new Map([[name("1.2.3"), { name: name("1.2.3"), url: "" }]]) } as unknown as Release;
+  expect(desktopAsset(release, "darwin-arm64", "app")?.name).toBe(name("1.2.3"));
+  const shell = name("${version}"), workflow = name("${VERSION}");
+  expect(text("apps/mac/scripts/build.sh")).toContain(`image=$out/${shell}`);
+  expect(text("apps/mac/src/install.blood")).toContain(`pub fn asset(version: str) -> str { "${shell}" }`);
+  const yaml = text(".github/workflows/release.yml");
+  const job = yaml.slice(yaml.indexOf("  release-macos:"), yaml.indexOf("  release-android:"));
+  expect(job).toContain(workflow);
+  expect(job).not.toContain("Helm-Small");
+  expect(job).not.toContain("continue-on-error: true");
+  // Required for handover from v0.2.25 Electron, whose checkMacApp rejects any Info.plist mentioning HelmSmallApp.
+  expect(text("apps/mac/Info.plist")).not.toContain("HelmSmallApp");
+  expect(text("apps/mac/Info.plist")).toContain("<key>LSMinimumSystemVersion</key><string>15.0</string>");
+});
+
+test("Release requires release-macos and tests the Blood app before building it", () => {
+  const yaml = text(".github/workflows/release.yml");
+  const job = yaml.slice(yaml.indexOf("  release-macos:"), yaml.indexOf("  release-android:"));
+  expect(job).toContain("blood test\n");
+  expect(job.indexOf("blood test\n")).toBeLessThan(job.indexOf("apps/mac/scripts/build.sh"));
+  const publish = yaml.slice(yaml.indexOf("  publish-release:"));
+  expect(publish).toMatch(/needs:\s*\[[^\]]*release-macos[^\]]*\]/);
+});
+
+test("the compiler is the version that the app names, with a checksum for it", () => {
+  const version = /toolchain: "([\d.]+)"/.exec(text("apps/mac/package.blood"))![1]!;
+  const sums = text("apps/mac/blood.sha256");
+  const ver = version.replaceAll(".", "\\.");
+  for (const target of ["macos-arm64", "linux-x86_64", "linux-arm64"]) {
+    expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  blood-${ver}-${target}\\.tar\\.gz$`, "m"));
+  }
+});

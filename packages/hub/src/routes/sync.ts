@@ -1,5 +1,7 @@
 import { rmSync } from "node:fs";
 import {
+  HUB_RUN_BEAT_PATH,
+  HUB_RUN_CLAIM_PATH,
   HubMeshAnnounceRequestSchema,
   HubSyncFileNamespaceSchema,
   HubSyncTransferDirectionSchema,
@@ -7,11 +9,15 @@ import {
   MAX_SYNC_FILE_BYTES,
   normalizePodUrl,
   OpLogEntry,
+  RUN_BEAT_MAX_BYTES,
+  RunBeatRequest,
+  RunClaimRequest,
   type HubActiveTransfer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
 } from "@helm/protocol";
-import { Hono, type Context } from "hono";
+import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { receiveUpload, removeLeftoverUploads, withBlob } from "../blob-store";
@@ -20,6 +26,7 @@ import { intParam, parseJsonBody, type HubContext } from "../context";
 /**
  * Hub multi-device data sync relay:
  * - OpLog relay (`GET /api/sync/cursor`, `POST/GET /api/sync/ops`)
+ * - Runs (`POST /api/sync/runs/beat`, `POST /api/sync/runs/claim`): which computer works on which turn
  * - AES-256-GCM encrypted secrets relay (`GET /api/sync/key`, `GET/POST /api/sync/secrets`)
  * - Unified workspace + chat-attachment file sync backed by S3 (`HELM_HUB_S3_BUCKET`) or local disk
  * - Per-user storage quota enforcement (default 20 GiB, configurable per user)
@@ -249,6 +256,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, PushOpsSchema);
     if (!body.ok) return body.response;
     const result = ctx.store.syncCloud.insertSyncOps(user.id, body.data.ops);
+    ctx.runKeepers.learnFromOps(user.id, body.data.ops);
     return c.json({ ok: true, stored: result.stored, cursor: result.cursor });
   });
 
@@ -275,6 +283,34 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     const limit = intParam(c.req.query("limit"), 500, 2000);
     const result = ctx.store.syncCloud.pullSyncOps(user.id, cursor, limit);
     return c.json(result);
+  });
+
+  // -- Turns that go on on another computer (`run-continuity.ts` in @helm/protocol) --
+
+  const runLimits: MiddlewareHandler<HubEnv>[] = [
+    async (c, next) => {
+      const user = requireUser(c);
+      if (user instanceof Response) return user;
+      c.header("Cache-Control", "no-store");
+      if (ctx.runKeepers.admit(user.id)) return next();
+      c.header("Retry-After", "1");
+      return c.json({ error: "too many beats" }, 429);
+    },
+    bodyLimit({ maxSize: RUN_BEAT_MAX_BYTES, onError: (c) => c.json({ error: `beat too large (max ${RUN_BEAT_MAX_BYTES} bytes)` }, 413) }),
+  ];
+
+  app.post(HUB_RUN_BEAT_PATH, auth, ...runLimits, async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, RunBeatRequest);
+    return body.ok ? c.json(ctx.runKeepers.beat(user.id, body.data)) : body.response;
+  });
+
+  app.post(HUB_RUN_CLAIM_PATH, auth, ...runLimits, async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, RunClaimRequest);
+    return body.ok ? c.json(ctx.runKeepers.claim(user.id, body.data)) : body.response;
   });
 
   // -- Encrypted secrets relay ---------------------------------------------

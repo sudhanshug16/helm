@@ -204,7 +204,6 @@ export default function PodsScreen() {
                   <>
                     <View style={s.row}>
                       <Text style={s.label}>{mesh.podName}</Text>
-                      {mesh.isAnchor ? <Chip label="Anchor" tone="gold" selected /> : null}
                     </View>
                     <Text style={[s.muted, { fontFamily: monoFont, fontSize: 12 }]}>{mesh.advertiseUrl}</Text>
                     {mesh.peers.length === 0 ? <Text style={s.muted}>No peers. Pair another pod from Helm Desktop to sync across machines.</Text> : mesh.peers.map((peer) => (
@@ -213,7 +212,6 @@ export default function PodsScreen() {
                           <View style={s.row}>
                             <StatusDot tone={peer.lastError ? "red" : peer.lastOkAt ? "green" : "neutral"} />
                             <Text style={s.label} numberOfLines={1}>{peer.podName ?? host(peer.baseUrl)}</Text>
-                            {mesh.anchorPodId && peer.podId === mesh.anchorPodId ? <Chip label="Anchor" tone="gold" selected /> : null}
                           </View>
                           <Text style={s.muted} numberOfLines={2}>{peer.lastError ? peer.lastError : `Last sync ${ago(peer.lastOkAt)} · ${peer.source}`}</Text>
                         </View>

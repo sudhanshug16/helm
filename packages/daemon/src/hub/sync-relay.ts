@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { receivedSyncProgress, type HelmCore, type SyncCursor } from "@helm/core";
 import {
@@ -16,6 +17,7 @@ import {
   type PeerSyncProgress,
   type SyncProblem,
   type ThreadMessage,
+  type UnsentFile,
 } from "@helm/protocol";
 import {
   decryptSecretsPayload,
@@ -35,6 +37,7 @@ import {
   resolveSafeLocalPath,
   saveFile,
   syncDirectoryWithHub,
+  unsentFiles,
   VersionConflictError,
   wasSyncedHere,
   type DirectorySyncResult,
@@ -83,6 +86,8 @@ export interface HubSyncRelayDeps {
   podName?: string;
   env?: Record<string, string | undefined>;
   fetch?: typeof fetch;
+  /** Shorter limits for requests, for tests. */
+  limitScale?: number;
   logger?: Logger;
   onOpsApplied?: (count: number) => void;
   /** Tells clients to reload after a pull their events do not cover (as `MeshSyncManager` does). */
@@ -161,12 +166,32 @@ type HubRecordsResult = Pick<HubSyncRunResult, "opLog" | "secrets">;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** A request ends when nothing of it moved for this long. Its own size comes on top: a line of 50 KB/s, and a Hub that stores 5 MB/s. */
+const REQUEST_IDLE_MS = 15_000;
+const FILE_IDLE_MS = 30_000;
+const REPORT_IDLE_MS = 5_000;
+const LINE_BYTES_PER_MS = 50;
+const STORE_BYTES_PER_MS = 5_000;
+
+/** Nobody waits for a request longer than its limit. */
+interface Limit {
+  signal: AbortSignal;
+  /** Something came or went: the time starts again, for `ms` or as before. */
+  moved(ms?: number): void;
+  /** It goes on when the connection may be gone (`dropRequests`): a large file, which nobody waits for, would start over. */
+  keep(): void;
+  end(): void;
+}
+
 export class HubSyncRelay {
   private readonly fetchImpl: typeof fetch;
   private timer?: ReturnType<typeof setInterval>;
   private initialTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
+  private opsInflight?: Promise<{ pulled: number; pushed: number }>;
+  /** The exchange of ops that starts once `opsInflight` ends, for callers that asked during it. */
+  private opsNext?: Promise<{ pulled: number; pushed: number }>;
   /** `syncNow` was called during a round, which may have looked at the folders already: another one follows, with these options. */
   private next?: HubSyncOptions;
   /** The lanes for larger files that are at work. */
@@ -200,6 +225,25 @@ export class HubSyncRelay {
 
   constructor(private readonly deps: HubSyncRelayDeps) {
     this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  private readonly requests = new Set<AbortController>();
+
+  private limit(idleMs: number): Limit {
+    const control = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const moved = (ms = idleMs) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => control.abort(new Error("Helm Hub did not answer in time")), ms * (this.deps.limitScale ?? 1));
+    };
+    this.requests.add(control);
+    moved();
+    return { signal: control.signal, moved, keep: () => this.requests.delete(control), end: () => { clearTimeout(timer); this.requests.delete(control); } };
+  }
+
+  /** The computer woke up or is on another network: what was asked before may never be answered. The next sync asks again. */
+  dropRequests(): void {
+    for (const control of this.requests) control.abort(new Error("the connection to Helm Hub may be gone"));
   }
 
   private get podName(): string {
@@ -273,8 +317,35 @@ export class HubSyncRelay {
     this.initialTimer.unref?.();
   }
 
+  private cloudWatch?: { dir: string; watcher: FSWatcher; dirty: boolean; failed: boolean };
+  private cachedUnsent?: { dir: string; stateKey: string; files: UnsentFile[] };
+
+  private ensureCloudWatcher(dir: string): { dir: string; watcher: FSWatcher; dirty: boolean; failed: boolean } | undefined {
+    if (this.cloudWatch?.dir === dir) return this.cloudWatch;
+    this.closeCloudWatcher();
+    if (!existsSync(dir)) return undefined;
+    try {
+      const state = { dir, watcher: null as unknown as FSWatcher, dirty: true, failed: false };
+      const watcher = watch(dir, { recursive: true }, () => { state.dirty = true; });
+      watcher.on("error", () => { state.dirty = true; state.failed = true; });
+      watcher.unref?.();
+      state.watcher = watcher;
+      this.cloudWatch = state;
+      return state;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private closeCloudWatcher(): void {
+    this.cloudWatch?.watcher.close();
+    this.cloudWatch = undefined;
+    this.cachedUnsent = undefined;
+  }
+
   stop(): void {
     this.running = false;
+    this.closeCloudWatcher();
     if (this.initialTimer) {
       clearTimeout(this.initialTimer);
       this.initialTimer = undefined;
@@ -412,8 +483,7 @@ export class HubSyncRelay {
    * The turn starts after `timeoutMs` at the latest, also when many files are on their way or the Hub doesn't answer.
    */
   async prepareForAgentTurn(timeoutMs = 10_000): Promise<void> {
-    const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    if (!this.active) return;
     const sync = async () => {
       await this.waitForInFlightUploads({ maxBytes: LANES_UP_TO[0], timeoutMs: timeoutMs / 2 });
       await this.syncNow();
@@ -426,9 +496,8 @@ export class HubSyncRelay {
    * message so new that its upload may not have begun.
    */
   async fetchAttachments(messages: readonly Pick<ThreadMessage, "attachments" | "createdAt">[], timeoutMs = ATTACHMENTS_WAIT_MS): Promise<void> {
-    const cfg = this.deps.hubClient.getConfig();
     const conn = this.deps.hubClient.getActiveConnection();
-    if (!cfg.enabled || cfg.syncData === false || !conn) return;
+    if (!this.active || !conn) return;
     const store = new AttachmentStore(this.deps.attachmentsDir);
     const key = (id: string) => `${conn.url} ${id}`;
     let missing = messages.toReversed().flatMap(({ attachments, createdAt }) => attachments.flatMap((attachment) => {
@@ -461,10 +530,41 @@ export class HubSyncRelay {
     await Promise.race([fetchMissing().catch(() => undefined), sleep(timeoutMs)]);
   }
 
+  /** Data syncs with a Hub. */
+  get active(): boolean {
+    const cfg = this.deps.hubClient.getConfig();
+    return cfg.enabled && cfg.syncData !== false && !!this.deps.hubClient.getActiveConnection();
+  }
+
+  /** Files of the Cloud folder that the Hub does not have as they are here, the newest first. Skips scanning when the watcher saw no change unless `fresh`. */
+  async unsentFiles(opts: { fresh?: boolean } = {}): Promise<UnsentFile[]> {
+    if (!this.syncsCloudFolder) {
+      this.closeCloudWatcher();
+      return [];
+    }
+    const dir = this.getCloudFolderPath();
+    const watcher = this.ensureCloudWatcher(dir);
+    const stateKey = await stat(this.workspaceStateFile).then((st) => `${st.size}:${st.mtimeMs}`, () => "");
+    if (!opts.fresh && watcher && !watcher.failed && !watcher.dirty && this.cachedUnsent?.dir === dir && this.cachedUnsent.stateKey === stateKey) {
+      return this.cachedUnsent.files;
+    }
+    if (watcher) watcher.dirty = false;
+    const files = await unsentFiles(dir, this.workspaceStateFile, LANES_UP_TO[0]!);
+    if (watcher && !watcher.failed && !watcher.dirty) this.cachedUnsent = { dir, stateKey, files };
+    else this.cachedUnsent = undefined;
+    return files;
+  }
+
+  /** Whether the Cloud folder has the file as another pod had it: synced files keep their time. */
+  hasFile({ path, sizeBytes, mtimeMs }: UnsentFile): boolean {
+    const here = resolveSafeLocalPath(this.getCloudFolderPath(), path);
+    const stat = here && statSync(here, { throwIfNoEntry: false });
+    return !!stat && stat.size === sizeBytes && Math.abs(stat.mtimeMs - mtimeMs) < 2_000;
+  }
+
   /** Fire-and-forget immediate flush after an agent turn finishes so created files sync before a laptop closes. */
   flushAfterAgentTurn(): void {
-    const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    if (!this.active) return;
     void this.syncNow().catch((err) => {
       this.lastError = errorMessage(err);
       this.deps.logger?.warn("post-turn hub sync flush failed", { error: this.lastError });
@@ -472,8 +572,7 @@ export class HubSyncRelay {
   }
 
   private get syncsCloudFolder(): boolean {
-    const cfg = this.deps.hubClient.getConfig();
-    return cfg.enabled && cfg.syncData !== false && cfg.cloudFolderEnabled !== false && !!this.deps.hubClient.getActiveConnection();
+    return this.active && this.deps.hubClient.getConfig().cloudFolderEnabled !== false;
   }
 
   /** Volatile system prompt context so agents always write deliverables to the synced folder and translate cross-OS paths cleanly. */
@@ -572,9 +671,11 @@ export class HubSyncRelay {
       state: "active" | "completed" | "failed";
     },
   ): Promise<void> {
+    const limit = this.limit(REPORT_IDLE_MS);
     try {
       await this.fetchImpl(`${conn.url}/api/sync/transfers`, {
         method: "POST",
+        signal: limit.signal,
         headers: {
           authorization: `Bearer ${conn.apiKey}`,
           "content-type": "application/json",
@@ -587,6 +688,8 @@ export class HubSyncRelay {
       });
     } catch {
       /* best-effort telemetry; never fail the file transfer itself */
+    } finally {
+      limit.end();
     }
   }
 
@@ -595,15 +698,29 @@ export class HubSyncRelay {
     path: string,
     opts: { method?: string; body?: unknown; allowStatus?: number[] } = {},
   ): Promise<{ status: number; data: T }> {
-    const res = await this.fetchImpl(`${conn.url}${path}`, {
-      method: opts.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${conn.apiKey}`,
-        ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
-    const text = await res.text();
+    const body = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+    const limit = this.limit(REQUEST_IDLE_MS + (body?.length ?? 0) / LINE_BYTES_PER_MS);
+    let res: Response;
+    let text = "";
+    try {
+      res = await this.fetchImpl(`${conn.url}${path}`, {
+        method: opts.method ?? "GET",
+        signal: limit.signal,
+        headers: {
+          authorization: `Bearer ${conn.apiKey}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        body,
+      });
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body ?? []) {
+        limit.moved(REQUEST_IDLE_MS);
+        text += decoder.decode(chunk, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      limit.end();
+    }
     let parsed: unknown = {};
     try {
       parsed = text ? JSON.parse(text) : {};
@@ -624,6 +741,23 @@ export class HubSyncRelay {
     if (!data.syncKey) throw new Error("Hub did not return a per-user syncKey");
     this.syncKey = { ...conn, value: data.syncKey };
     return data.syncKey;
+  }
+
+  /**
+   * Exchange ops with the Hub now, without secrets, and with no files but the ones attached to the messages it sends. A call
+   * during another one waits for a round of its own, so what was written before the call is always part of it.
+   */
+  syncOps(): Promise<{ pulled: number; pushed: number }> {
+    if (this.opsInflight) {
+      return this.opsNext ??= this.opsInflight.catch(() => undefined).then(() => {
+        this.opsNext = undefined;
+        return this.syncOps();
+      });
+    }
+    const conn = this.deps.hubClient.getActiveConnection();
+    if (!conn) return Promise.reject(new Error("Helm Hub is not connected"));
+    const run = this.syncOpLog(conn).finally(() => { this.opsInflight = undefined; });
+    return this.opsInflight = run;
   }
 
   /** Step 1: Bidirectional OpLog sync through Hub. */
@@ -788,12 +922,18 @@ export class HubSyncRelay {
             podId,
           });
           const chunks = readFileChunks(file.absPath, file.sizeBytes);
+          const limit = this.limit(FILE_IDLE_MS);
+          if (file.sizeBytes > LANES_UP_TO[0]!) limit.keep();
           let readError: unknown;
           const body = new ReadableStream<Uint8Array>({
             async pull(controller) {
               try {
                 const next = await chunks.next();
-                if (next.done) return controller.close();
+                if (next.done) {
+                  limit.moved(FILE_IDLE_MS + file.sizeBytes / STORE_BYTES_PER_MS);
+                  return controller.close();
+                }
+                limit.moved();
                 progress(next.value.byteLength);
                 controller.enqueue(next.value);
               } catch (err) {
@@ -804,19 +944,23 @@ export class HubSyncRelay {
             async cancel() { await chunks.return(undefined); },
           });
           let res: Response;
+          let answer: FileAnswer;
           try {
             res = await this.fetchFile(`${conn.url}/api/sync/files/content?${qs}`, {
               method: "PUT",
+              signal: limit.signal,
               headers: { authorization: `Bearer ${conn.apiKey}`, "content-type": "application/octet-stream", "content-length": String(file.sizeBytes) },
               body,
               duplex: "half",
             } as RequestInit);
+            answer = (await res.json().catch(() => ({}))) as FileAnswer;
+            limit.signal.throwIfAborted();
           } catch (err) {
             throw readError ?? err;
           } finally {
+            limit.end();
             await chunks.return(undefined);
           }
-          const answer = (await res.json().catch(() => ({}))) as FileAnswer;
           if (!res.ok) throw refusal(res, answer);
           if (typeof answer.usedBytes === "number") this.usedBytes = answer.usedBytes;
           if (typeof answer.quotaBytes === "number") this.quotaBytes = answer.quotaBytes;
@@ -824,20 +968,24 @@ export class HubSyncRelay {
         })),
       downloadFile: (namespace, relPath, receive) =>
         this.withTransfer(conn, { namespace, path: relPath, direction: "download", totalBytes: 0 }, async (progress) => {
-          const res = await this.fetchFile(`${conn.url}/api/sync/files/content?${new URLSearchParams({ namespace, path: relPath })}`, {
-            headers: { authorization: `Bearer ${conn.apiKey}` },
-          });
-          if (res.status === 404) return null;
-          if (!res.ok) throw refusal(res, (await res.json().catch(() => ({}))) as FileAnswer);
-          const content = res.body;
-          const total = Number(res.headers.get("content-length")) || 0;
-          const chunks = async function* () {
-            for await (const chunk of content ?? []) { // an empty file has no body
-              progress(chunk.byteLength, total);
-              yield chunk;
-            }
-          };
+          const limit = this.limit(FILE_IDLE_MS);
+          let content: Response["body"] = null;
           try {
+            const res = await this.fetchFile(`${conn.url}/api/sync/files/content?${new URLSearchParams({ namespace, path: relPath })}`, {
+              headers: { authorization: `Bearer ${conn.apiKey}` }, signal: limit.signal,
+            });
+            if (res.status === 404) return null;
+            if (!res.ok) throw refusal(res, (await res.json().catch(() => ({}))) as FileAnswer);
+            content = res.body;
+            const total = Number(res.headers.get("content-length")) || 0;
+            if (total > LANES_UP_TO[0]!) limit.keep();
+            const chunks = async function* () {
+              for await (const chunk of content ?? []) { // an empty file has no body
+                limit.moved();
+                progress(chunk.byteLength, total);
+                yield chunk;
+              }
+            };
             const received = await receive({
               sha256: res.headers.get("x-helm-file-sha256") ?? "",
               mtimeMs: Number(res.headers.get("x-helm-file-mtime")),
@@ -847,15 +995,22 @@ export class HubSyncRelay {
             if (namespace === "workspace") this.expected.delete(relPath);
             return received;
           } finally {
+            limit.end();
             await content?.cancel().catch(() => undefined);
           }
         }),
       deleteFile: async (namespace, relPath, expectedVersion) => {
         const qs = new URLSearchParams({ namespace, path: relPath, expectedVersion: String(expectedVersion), podId });
-        const res = await this.fetchFile(`${conn.url}/api/sync/files/entry?${qs}`, { method: "DELETE", headers: { authorization: `Bearer ${conn.apiKey}` } });
-        const answer = (await res.json().catch(() => ({}))) as FileAnswer;
-        if (!res.ok) throw refusal(res, answer);
-        return answer.entry!;
+        const limit = this.limit(REQUEST_IDLE_MS);
+        try {
+          const res = await this.fetchFile(`${conn.url}/api/sync/files/entry?${qs}`, { method: "DELETE", headers: { authorization: `Bearer ${conn.apiKey}` }, signal: limit.signal });
+          const answer = (await res.json().catch(() => ({}))) as FileAnswer;
+          limit.signal.throwIfAborted();
+          if (!res.ok) throw refusal(res, answer);
+          return answer.entry!;
+        } finally {
+          limit.end();
+        }
       },
     };
   }
@@ -949,7 +1104,7 @@ export class HubSyncRelay {
   }
 
   private startRecords(conn: { url: string; apiKey: string }): Promise<HubRecordsResult> {
-    this.recordsInflight = (async () => ({ opLog: await this.syncOpLog(conn), secrets: await this.syncSecrets(conn) }))()
+    this.recordsInflight = (async () => ({ opLog: await this.syncOps(), secrets: await this.syncSecrets(conn) }))()
       .finally(() => { this.recordsInflight = undefined; });
     return this.recordsInflight;
   }

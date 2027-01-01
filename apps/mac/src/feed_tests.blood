@@ -135,7 +135,7 @@ test "a reply is said after a moment, once, and a chat that is on screen says it
     }
 }
 
-test "a failed run is always said; what Helm does by itself, or hands on, isn't" {
+test "a failed run is always said; handoffs, cancelled, and called-off skipped runs aren't" {
     provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
         let dir = std.r#test.TempDir.with_prefix("helm-feed")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -143,8 +143,8 @@ test "a failed run is always said; what Helm does by itself, or hands on, isn't"
         tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"x\",\"threadId\":\"a\",\"status\":\"failed\",\"error\":\" no key \"}}")
         assert said(app).text == "Agent run failed: no key"
         for run in [
-            "\"id\":\"y\",\"threadId\":\"a\",\"status\":\"failed\",\"triggerEventId\":\"e\"", "\"id\":\"z\",\"threadId\":\"w\",\"status\":\"failed\""
-            "\"id\":\"c\",\"threadId\":\"a\",\"status\":\"cancelled\"", "\"id\":\"u\",\"threadId\":\"a\",\"status\":\"completed\""
+            "\"id\":\"z\",\"threadId\":\"w\",\"status\":\"failed\"", "\"id\":\"c\",\"threadId\":\"a\",\"status\":\"cancelled\""
+            "\"id\":\"u\",\"threadId\":\"a\",\"status\":\"completed\"", "\"id\":\"s0\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_1\""
         ] { tell(mut app, "{\"type\":\"run.finished\",\"run\":{$run}}") }
         settle(mut app, 2_000)
         assert said(app).text == ""
@@ -157,6 +157,56 @@ test "a failed run is always said; what Helm does by itself, or hands on, isn't"
         tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"m2\",\"threadId\":\"a\",\"authorType\":\"agent\",\"runId\":\"r9\"}}")
         settle(mut app, 2_000)
         assert said(app).text == "Reply ready · Trip"
+    }
+}
+
+test "trigger turns announce like any reply; missed turns announce only the first in a row; once triggers break Quiet Time" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = with_app(dir.path())
+        app.feed.once = ["trg_once"]
+
+        // A completed trigger turn announces even though the wake message came from system, not owner.
+        tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"ms\",\"threadId\":\"a\",\"authorType\":\"system\"}}")
+        tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"rt1\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_rep\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rt1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"}}")
+        settle(mut app, 1_600)
+        assert said(app).text == "Reply ready · Trip"
+
+        // Missed turns (`skipped` with error): only the first consecutive miss announces.
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm1\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was offline\"}}")
+        assert said(app).text == "Missed: Laptop was offline"
+        // Duplicate delivery of the same skipped run is ignored (`skipped` is over).
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm1\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was offline\"}}")
+        assert said(app).text == ""
+        // Second consecutive miss for the same trigger stays quiet.
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm2\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was still offline\"}}")
+        assert said(app).text == ""
+        // After a completed run, a later miss announces again.
+        tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"rt2\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_rep\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rt2\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"}}")
+        settle(mut app, 1_600)
+        assert said(app).text == "Reply ready · Trip"
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm3\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Offline again\"}}")
+        assert said(app).text == "Missed: Offline again"
+
+        // Quiet Time holds back repeating trigger replies, failures and misses, but not `once` triggers.
+        tell(mut app, "{\"type\":\"quiet_time.changed\",\"config\":{\"enabled\":true,\"startHour\":5,\"endHour\":5,\"timezone\":\"Europe/Paris\"}}")
+        tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"rq1\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_rep\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq2\",\"threadId\":\"a\",\"status\":\"failed\",\"triggerId\":\"trg_rep\",\"error\":\"timeout\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq3\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep2\",\"error\":\"offline\"}}")
+        settle(mut app, 2_000)
+        assert said(app).text == ""
+
+        tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"ro1\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_once\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"ro1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_once\"}}")
+        settle(mut app, 1_600)
+        assert said(app).text == "Reply ready · Trip"
+
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"ro2\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_once\",\"error\":\"No computer online\"}}")
+        assert said(app).text == "Missed: No computer online"
     }
 }
 

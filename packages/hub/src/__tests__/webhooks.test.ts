@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
-import { HUB_EVENT_HANDLERS, HubQueuedEventSchema, HubWebhookSchema, HubWebhookWithSecretSchema, type HubWebhook } from "@helm/protocol";
+import { HubQueuedEventSchema, HubWebhookSchema, HubWebhookWithSecretSchema, type HubWebhook } from "@helm/protocol";
 import { renderDashboardHtml } from "../dashboard";
 import { HUB_MIGRATIONS, HubStore } from "../db";
 import { extractDotPath } from "../routes/webhooks";
@@ -40,8 +40,8 @@ async function create(hub: HubServer, user: User, body: Json) {
   return HubWebhookWithSecretSchema.parse(res.json) as { webhook: HubWebhook; secret: string };
 }
 const list = async (hub: HubServer, user: User) => (await call(hub, "GET", "/api/webhooks", { key: user.key })).json.webhooks as HubWebhook[];
-const poll = async (hub: HubServer, user: User, deviceId = "laptop") =>
-  ((await call(hub, "GET", `/api/events/poll?deviceId=${deviceId}`, { key: user.key })).json.events as unknown[]).map((e) => HubQueuedEventSchema.parse(e));
+const poll = async (hub: HubServer, user: User) =>
+  ((await call(hub, "GET", "/api/events/poll", { key: user.key })).json.events as unknown[]).map((e) => HubQueuedEventSchema.parse(e));
 
 const pull = (number = 7, extra: Json = {}) => ({ action: "opened", repository: { full_name: "acme/app" }, pull_request: { number }, ...extra });
 function github(hub: HubServer, target: { webhook: HubWebhook; secret: string }, body: Json, opts: { event?: string; delivery?: string; secret?: string; signature?: string } = {}) {
@@ -56,7 +56,7 @@ function github(hub: HubServer, target: { webhook: HubWebhook; secret: string },
 }
 
 describe("starting on the database of an earlier Hub", () => {
-  test("keeps users, keys, clips and each device's place; the old webhooks and what was queued go", () => {
+  test("keeps users, keys and clips; the old webhooks and what was queued go", () => {
     const file = join(tempDir(), "hub.db"), raw = new Database(file, { create: true }), at = "2026-12-25T10:00:00.000Z";
     raw.exec("PRAGMA foreign_keys = ON");
     for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 12)) raw.exec(m.sql);
@@ -75,15 +75,64 @@ describe("starting on the database of an earlier Hub", () => {
     cleanups.push(() => store.close());
     const count = (table: string) => (store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
     expect(store.getUser("usr_1")?.email).toBe("a@b.test");
-    expect([count("hub_users"), count("hub_api_keys"), count("hub_clips"), count("hub_events"), count("hub_event_claims"), count("hub_webhooks")]).toEqual([1, 1, 1, 0, 0, 0]);
+    expect([count("hub_users"), count("hub_api_keys"), count("hub_clips"), count("hub_events"), count("hub_webhooks")]).toEqual([1, 1, 1, 0, 0]);
     expect(store.raw.query("SELECT name FROM sqlite_master WHERE name = 'hub_webhook_sources'").get()).toBeNull();
     // A computer asks for what came after the last event it had, so numbers go on from there.
-    expect(store.getCursor("usr_1", "laptop")).toBe(3);
     const webhook = store.createWebhook({ userId: "usr_1", name: "New", kind: "github", secret: "s" });
     const { event } = store.enqueueEvent({ userId: "usr_1", webhookId: webhook.id, topic: "t", source: "github", payload: {}, headers: {}, dedupeKey: null });
     expect(event.seq).toBe(4);
-    expect(store.pollEvents("usr_1", 3, 10).events).toHaveLength(1);
+    expect(store.waitingEvents("usr_1", 10).events).toEqual([event]);
     expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  test("what any computer of a user had acked is done; the rest waits", () => {
+    const file = join(tempDir(), "hub.db"), raw = new Database(file, { create: true }), at = "2026-12-25T10:00:00.000Z";
+    raw.exec("PRAGMA foreign_keys = ON");
+    for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 18)) raw.exec(m.sql);
+    raw.exec("PRAGMA user_version = 18");
+    for (const user of ["usr_1", "usr_2"]) raw.run(`INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES (?, ?, 'A', 'member', ?, ?, ?)`, [user, `${user}@b.test`, user, at, at]);
+    for (let n = 1; n <= 6; n++) raw.run(`INSERT INTO hub_events (id, user_id, webhook_id, topic, source, payload_json, headers_json, received_at) VALUES (?, ?, 'w', 't', 's', '{}', '{}', ?)`, [`evt_${n}`, n % 2 ? "usr_1" : "usr_2", at]);
+    raw.run(`INSERT INTO hub_event_cursors (user_id, device_id, last_ack_seq, updated_at) VALUES ('usr_1', 'laptop', 1, ?), ('usr_1', 'server', 3, ?)`, [at, at]);
+    raw.run(`INSERT INTO hub_event_claims (event_id, handler, device_id, claimed_at) VALUES ('evt_5', 'hub:unlinked', 'laptop', ?)`, [at]);
+    raw.close();
+
+    const store = new HubStore(file);
+    cleanups.push(() => store.close());
+    const waiting = (user: string) => store.waitingEvents(user, 10).events.map((e) => e.id);
+    expect([waiting("usr_1"), waiting("usr_2")]).toEqual([["evt_5"], ["evt_2", "evt_4", "evt_6"]]);
+    expect(store.recentEvents("usr_1", 10).map((e) => e.doneAt)).toEqual([null, at, at]);
+    expect(store.raw.query("SELECT name FROM sqlite_master WHERE name LIKE 'hub_event_c%'").all()).toEqual([]);
+  });
+
+  test("a v0.2.25 Hub database (version 17) runs migrations 18 and 19 in order and keeps everything in it", () => {
+    const file = join(tempDir(), "hub-v17.db"), raw = new Database(file, { create: true }), at = "2026-12-20T09:00:00.000Z";
+    raw.exec("PRAGMA foreign_keys = ON");
+    for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 17)) raw.exec(m.sql);
+    raw.exec("PRAGMA user_version = 17");
+    raw.run(`INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES ('usr_1', 'a@b.test', 'Alice', 'member', 'tok_1', ?, ?)`, [at, at]);
+    raw.run(`INSERT INTO hub_webhooks (id, user_id, address, name, kind, secret, created_at, updated_at) VALUES ('whk_1', 'usr_1', 'addr_1', 'GitHub', 'github', 'whsec_1', ?, ?)`, [at, at]);
+    for (let n = 1; n <= 3; n++) {
+      raw.run(`INSERT INTO hub_events (id, user_id, webhook_id, topic, source, payload_json, headers_json, received_at) VALUES (?, 'usr_1', 'whk_1', 'github.push', 'github', '{}', '{}', ?)`, [`evt_${n}`, at]);
+    }
+    raw.run(`INSERT INTO hub_event_cursors (user_id, device_id, last_ack_seq, updated_at) VALUES ('usr_1', 'laptop', 2, ?)`, [at]);
+    raw.run(`INSERT INTO hub_event_claims (event_id, handler, device_id, claimed_at) VALUES ('evt_3', 'hub:unlinked', 'laptop', ?)`, [at]);
+    raw.close();
+
+    const store = new HubStore(file);
+    cleanups.push(() => store.close());
+    expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 19 });
+    expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(store.getUser("usr_1")).toMatchObject({ email: "a@b.test", name: "Alice" });
+    expect(store.listWebhooks("usr_1").map((w) => w.id)).toEqual(["whk_1"]);
+    expect(store.waitingEvents("usr_1", 10).events.map((e) => e.id)).toEqual(["evt_3"]);
+    expect(store.recentEvents("usr_1", 10).map((e) => [e.id, e.doneAt])).toEqual([["evt_3", null], ["evt_2", at], ["evt_1", at]]);
+    // Both migration 18 (`hub_run_*`) and migration 19 (`hub_event_c*` dropped) took effect cleanly.
+    const tables = (store.raw.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name);
+    expect(tables).toContain("hub_run_pods");
+    expect(tables).toContain("hub_runs");
+    expect(tables).toContain("hub_run_steps");
+    expect(tables).not.toContain("hub_event_claims");
+    expect(tables).not.toContain("hub_event_cursors");
   });
 });
 
@@ -138,7 +187,8 @@ describe("a webhook belongs to one user", () => {
     expect([(await poll(hub, alice)).length, mine!.webhookId, mine!.payload.sender]).toEqual([1, a.webhook.id, { login: "for-alice" }]);
     expect([(await poll(hub, bob)).length, theirs!.webhookId, theirs!.payload.sender]).toEqual([1, b.webhook.id, { login: "for-bob" }]);
     // Nor by id, nor for an admin, whose overview only counts.
-    for (const action of ["claim", "release"]) expect((await call(hub, "POST", `/api/events/${mine!.id}/${action}`, { key: bob.key, body: { handler: "x", deviceId: "d" } })).status).toBe(404);
+    expect((await call(hub, "POST", "/api/events/done", { key: bob.key, body: { ids: [mine!.id] } })).json).toEqual({ done: 0 });
+    expect(await poll(hub, alice)).toHaveLength(1);
     expect((await call(hub, "GET", "/api/events/recent", { key: alice.key })).json.events).toHaveLength(1);
     for (const key of [boss.key, hub.adminKey]) for (const url of ["/api/events/recent", "/api/admin/overview", "/api/admin/users"]) {
       const seen = await call(hub, "GET", url, { key });
@@ -184,41 +234,37 @@ describe("a webhook belongs to one user", () => {
 });
 
 describe("one user's computers", () => {
-  const claim = async (hub: HubServer, user: User, id: string, handler: string, deviceId: string) => (await call(hub, "POST", `/api/events/${id}/claim`, { key: user.key, body: { handler, deviceId } })).json.claimed as boolean;
+  const done = (hub: HubServer, user: User, ids: string[]) => call(hub, "POST", "/api/events/done", { key: user.key, body: { ids } });
 
-  test("an event is handled once, and the computer with the chat gets it whoever comes first", async () => {
-    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
-    const { linked, unlinked } = HUB_EVENT_HANDLERS;
-    await github(hub, made, pull(1)); await github(hub, made, pull(2));
-    const [first, second] = await poll(hub, alice, "laptop");
-    expect((await poll(hub, alice, "desktop")).map((e) => e.id)).toEqual([first!.id, second!.id]);
-    // The one with the chat was first: nobody else touches it.
-    expect(await claim(hub, alice, first!.id, linked, "laptop")).toBe(true);
-    expect(await claim(hub, alice, first!.id, linked, "laptop")).toBe(true);
-    expect(await claim(hub, alice, first!.id, linked, "desktop")).toBe(false);
-    expect(await claim(hub, alice, first!.id, unlinked, "desktop")).toBe(false);
-    // One without was first: the chat still gets it, once.
-    expect(await claim(hub, alice, second!.id, unlinked, "desktop")).toBe(true);
-    expect(await claim(hub, alice, second!.id, unlinked, "server")).toBe(false);
-    expect(await claim(hub, alice, second!.id, linked, "laptop")).toBe(true);
-    // Let go after a failure, another may take it.
-    expect((await call(hub, "POST", `/api/events/${second!.id}/release`, { key: alice.key, body: { handler: linked, deviceId: "laptop" } })).json.released).toBe(true);
-    expect(await claim(hub, alice, second!.id, linked, "server")).toBe(true);
-    // Automations are apart from that, each once.
-    expect([await claim(hub, alice, first!.id, "pr-triage", "laptop"), await claim(hub, alice, first!.id, "pr-triage", "desktop")]).toEqual([true, false]);
-  });
-
-  test("each has its own place in the queue", async () => {
+  test("an event waits, for whichever computer asks, until one is done with it", async () => {
     const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
     for (let n = 1; n <= 3; n++) await github(hub, made, pull(n));
-    const page = await call(hub, "GET", "/api/events/poll?deviceId=laptop&limit=2", { key: alice.key });
-    expect([page.json.events.length, page.json.remainingCount, page.json.nextSeq]).toEqual([2, 1, page.json.events[1].seq]);
-    const ack = (lastSeq: number) => call(hub, "POST", "/api/events/ack", { key: alice.key, body: { deviceId: "laptop", lastSeq } });
-    await ack(page.json.nextSeq); await ack(1);
-    expect(await poll(hub, alice)).toHaveLength(1);
-    expect(await poll(hub, alice, "desktop")).toHaveLength(3);
-    expect((await call(hub, "GET", "/api/events/poll?deviceId=d")).status).toBe(401);
-    expect((await call(hub, "GET", "/api/events/poll", { key: alice.key })).status).toBe(400);
+    const page = await call(hub, "GET", "/api/events/poll?limit=2", { key: alice.key });
+    expect([page.json.events.length, page.json.remainingCount]).toEqual([2, 1]);
+    const [first, second, third] = (await poll(hub, alice)).map((e) => e.id) as [string, string, string];
+    expect(page.json.events.map((e: Json) => e.id)).toEqual([first, second]);
+    // In any order: one that failed does not hold up the others.
+    expect((await done(hub, alice, [second, third, "evt_none"])).json).toEqual({ done: 2 });
+    expect((await done(hub, alice, [second])).json).toEqual({ done: 0 });
+    expect((await poll(hub, alice)).map((e) => e.id)).toEqual([first]);
+    const recent = (await call(hub, "GET", "/api/events/recent", { key: alice.key })).json.events as Json[];
+    expect(recent.map((e) => [e.id, !!e.doneAt])).toEqual([[third, true], [second, true], [first, false]]);
+    for (const ids of [[], Array.from({ length: 101 }, (_, n) => `evt_${n}`)]) expect((await done(hub, alice, ids)).status).toBe(400);
+    for (const [method, url] of [["GET", "/api/events/poll"], ["POST", "/api/events/done"]] as const) expect((await call(hub, method, url, method === "GET" ? {} : { body: { ids: [first] } })).status).toBe(401);
+  });
+
+  test("only what was done a month ago is deleted, when something new comes for that user", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    for (let n = 1; n <= 3; n++) await github(hub, made, pull(n), { delivery: `d${n}` });
+    const ids = (await poll(hub, alice)).map((e) => e.id), ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    hub.store.raw.run("UPDATE hub_events SET received_at = ?", [ago(90)]);
+    hub.store.raw.run("UPDATE hub_events SET done_at = ? WHERE id = ?", [ago(31), ids[0]!]);
+    hub.store.raw.run("UPDATE hub_events SET done_at = ? WHERE id = ?", [ago(29), ids[1]!]);
+    // Sent again after it was done, it is still known.
+    expect((await github(hub, made, pull(2), { delivery: "d2" })).json.deduped).toBe(true);
+    await github(hub, made, pull(4));
+    expect(hub.store.recentEvents(alice.userId, 10).map((e) => e.id).slice(1)).toEqual([ids[2]!, ids[1]!]);
+    expect((await poll(hub, alice))[0]!.id).toBe(ids[2]!);
   });
 });
 
@@ -265,7 +311,7 @@ describe("what comes in (POST /webhooks/<address>)", () => {
     // A mention comes twice, with an id each.
     expect((await send({ ...message, event_id: "Ev2", event: { ...message.event, type: "app_mention" } })).json.deduped).toBe(false);
     const [first, copy] = await poll(hub, alice);
-    expect([first, copy].map((e) => [e!.topic, e!.headers["x-helm-external-id"], e!.headers["x-helm-same-as"]])).toEqual([["slack.message", "C1:1.0", undefined], ["slack.app_mention", "C1:1.0", first!.id]]);
+    expect([first, copy].map((e) => [e!.topic, e!.headers["x-helm-external-id"]])).toEqual([["slack.message", "C1:1.0"], ["slack.app_mention", "C1:1.0"]]);
   });
 
   test("any other sender: always a secret, by signature, bearer or in the address; topics, ids, odd bodies and size", async () => {

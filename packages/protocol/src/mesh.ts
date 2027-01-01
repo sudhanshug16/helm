@@ -43,8 +43,6 @@ export const PodNode = z.object({
   baseUrl: z.url(),
   capabilities: PodCapabilities,
   status: PodStatus,
-  /** Holds the anchor lease: sequencing authority for the op log & owner of connectors. */
-  isAnchor: z.boolean().default(false),
   lastHeartbeatAt: Timestamp,
   version: z.string(),
 });

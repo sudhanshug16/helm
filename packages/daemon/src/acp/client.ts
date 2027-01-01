@@ -1,4 +1,5 @@
 import type { Subprocess } from "bun";
+import { OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { killBeforeHelmd } from "../util/oom";
 
@@ -182,6 +183,7 @@ export class AcpProcess {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        ...OWN_GROUP,
       });
     } catch (e) {
       throw new Error(`failed to start ACP agent \`${opts.command}\`: ${(e as Error).message}`);

@@ -3,8 +3,8 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { openScreen } from "./helpers/screen";
 import { resetNative } from "./helpers/native-mocks";
 import { createElement } from "react";
-import { newId, type MessageId, type ThreadId } from "@helm/protocol";
-import { FakeSocket, healthFixture, inboundEventFixture, installRpc, messageFixture, taskFixture } from "./helpers/fixtures";
+import { newId, type MessageId, type PodId, type ThreadId } from "@helm/protocol";
+import { FakeSocket, healthFixture, inboundEventFixture, installRpc, messageFixture, taskFixture, threadFixture } from "./helpers/fixtures";
 
 // Loading the DOM is slow on a busy machine. Every wait below ends as soon as its condition holds.
 setDefaultTimeout(30_000);
@@ -20,7 +20,8 @@ const pods = [["Laptop", "online"], ["Studio", "offline"]].map(([name, status]) 
 }));
 let screen: Awaited<ReturnType<typeof openScreen>> | undefined;
 let rpc: ReturnType<typeof installRpc>;
-let sends: { messageId?: string; content: string; targetPodId?: string }[];
+let sends: { messageId?: string; content: string }[];
+let pins: (string | null)[];
 let stored: Map<string, ReturnType<typeof messageFixture>>;
 /** "all": the reply and every later request are lost too. */
 let lose: "request" | "reply" | "all" | undefined;
@@ -30,12 +31,17 @@ beforeEach(async () => {
   resetNative();
   FakeSocket.instances = [];
   globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
-  [sends, stored, lose] = [[], new Map(), undefined];
+  [sends, pins, stored, lose] = [[], [], new Map(), undefined];
   rpc = installRpc({
     "system.health": () => healthFixture(),
     "threads.messages": () => ({ items: [] }),
     "threads.markRead": () => ({ ok: true }),
-    "mesh.pods.list": () => ({ pods }),
+    "mesh.pods.list": () => ({ pods, computers: pods.map(({ id, status }) => ({ podId: id, online: status === "online" })) }),
+    "threads.setPod": (params) => {
+      const { podId } = params as { podId: PodId | null };
+      pins.push(podId);
+      return { thread: threadFixture({ id: threadId, ...(podId && { pinnedPodId: podId }) }) };
+    },
     "threads.send": (params) => {
       const input = params as { messageId?: MessageId; content: string };
       sends.push(input);
@@ -137,7 +143,7 @@ test("written offline: it says so, and goes out once the pod is back", async () 
   expect(sends).toHaveLength(1);
 });
 
-test("Run on: a named machine goes with the message, also when it was written offline; Auto names none", async () => {
+test("Run on: the chat is kept on the chosen computer before the message goes, also one written offline, until Auto is chosen", async () => {
   streamStore.start();
   try {
     await open();
@@ -147,7 +153,7 @@ test("Run on: a named machine goes with the message, also when it was written of
     await until(() => stored.size === 1);
     screen!.labelled("Run on: Auto")[0]!.press!();
     await until(() => screen!.labelled("Studio").length === 1);
-    expect(screen!.text()).toContain("The run waits until this machine takes it.");
+    expect(screen!.text()).toContain("Offline. The chat waits for this computer.");
     screen!.labelled("Auto")[0]!.press!();
     const answer = globalThis.fetch;
     globalThis.fetch = (async () => { throw new TypeError("Network request failed"); }) as unknown as typeof fetch;
@@ -162,7 +168,21 @@ test("Run on: a named machine goes with the message, also when it was written of
     globalThis.fetch = answer;
     await pod.refreshHealth();
     await until(() => stored.size === 2);
-    expect(sends.map((send) => [send.content, send.targetPodId])).toEqual([["anywhere", undefined], ["there", pods[1]!.id]]);
+    expect(pins).toEqual([pods[1]!.id]);
+    expect(rpc.calls.map((call) => call.method).filter((method) => method === "threads.setPod" || method === "threads.send")).toEqual(["threads.send", "threads.setPod", "threads.send"]);
+    // The chat stays there, so the next message has nothing to say about it.
+    await until(() => outbox.getEntries().length === 0 && screen!.labelled("Run on: Studio").length === 1);
+    await write("there too");
+    press();
+    await until(() => stored.size === 3);
+    expect(pins).toHaveLength(1);
+    screen!.labelled("Run on: Studio")[0]!.press!();
+    await until(() => screen!.labelled("Auto").length === 1);
+    screen!.labelled("Auto")[0]!.press!();
+    await write("anywhere again");
+    press();
+    await until(() => stored.size === 4);
+    expect(pins).toEqual([pods[1]!.id, null]);
   } finally {
     streamStore.stop();
   }
@@ -235,7 +255,7 @@ test("the task queue: a retry sends the same task, and a lost dispatch reply is 
   await until(() => pod.getQueued().length === 0);
   expect(tasks.size).toBe(1);
   const [id] = tasks.keys();
-  expect(dispatches).toEqual([{ taskId: id, requestId: id }, { taskId: id, requestId: id }]);
+  expect(dispatches).toEqual([{ taskId: id, requestId: id, from: "phone" }, { taskId: id, requestId: id, from: "phone" }]);
 });
 
 async function until(check: () => boolean) {

@@ -5,7 +5,10 @@
  * behavior: MCPCHECK, PERMISSION:<kind>, SLOW, SLOWTOOLS (text + tool calls, then
  * waits for cancel), SLOWSTOP (takes a while to stop), SILENT (first turn: no output until cancel), FSWRITE:<abs path>, WORK:<abs path> (a background
  * command that is done once that file exists; THENWRITE keeps writing after it, until cancel), FETCH:<abs path> (the same with
- * a real command, which writes a line to that file every 0.1 s and is done after 600, or once <abs path>.end exists);
+ * a real command, which writes a line to that file every 0.1 s and is done after 600, or once <abs path>.end exists),
+ * BREAKS (a text and a tool call, and then it fails once it was stopped for a while, as a dead connection does),
+ * SHELL:<command>:END (a tool that runs it in a process group of its own); a prompt that goes on with a turn
+ * (<helm-go-on>) only says so;
  * anything else streams a greeting with thought/tool/plan/usage updates.
  */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -54,6 +57,32 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
   s.cancelled = false;
   const text: string = (params.prompt ?? []).map((b: any) => (b.type === "text" ? b.text : "")).join("\n");
   const done = (stopReason: string, extra: Record<string, unknown> = {}) => send({ jsonrpc: "2.0", id, result: { stopReason, ...extra } });
+
+  if (text.includes("<helm-go-on>")) {
+    chunk(sid, "Went on and finished.");
+    return done("end_turn");
+  }
+
+  const shell = text.match(/SHELL:(.+?):END/s)?.[1];
+  if (shell) {
+    chunk(sid, "Running it.");
+    const toolCallId = `sh-${s.turns}`;
+    update(sid, { sessionUpdate: "tool_call", toolCallId, title: "Bash", kind: "execute", status: "in_progress", rawInput: { command: shell } });
+    // As Claude Code and Codex do: the shell leads a group of its own.
+    await Bun.spawn(["/bin/sh", "-c", shell], { detached: true, stdout: "ignore" }).exited;
+    update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { exitCode: 0 } });
+    chunk(sid, "The shell is done.");
+    return done("end_turn");
+  }
+
+  if (text.includes("BREAKS")) {
+    chunk(sid, "A long report so far.");
+    const toolCallId = `report-${s.turns}`;
+    update(sid, { sessionUpdate: "tool_call", toolCallId, title: "Read", kind: "read", status: "in_progress", rawInput: { path: "a.txt" } });
+    update(sid, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: { ok: true } });
+    for (let last = Date.now(); Date.now() - last < 400; await Bun.sleep(20)) last = Date.now();
+    return send({ jsonrpc: "2.0", id, error: { code: -32000, message: "API Error: the connection was closed" } });
+  }
 
   if (text.includes("MCPCHECK")) {
     const http = s.mcpServers.find((m) => m.type === "http");

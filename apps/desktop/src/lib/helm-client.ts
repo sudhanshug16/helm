@@ -78,6 +78,17 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
 }
 export type HubAutomationsApi = ReturnType<typeof hubAutomationsApi>;
 
+/** Typed helpers for schedules, reminders and event triggers (`triggers.*`). */
+export function triggersApi(callSystem: CallSystemFn) {
+  return {
+    list: (signal?: AbortSignal) => callSystem("triggers.list", {}, signal),
+    save: (input: Params<"triggers.save">, signal?: AbortSignal) => callSystem("triggers.save", input, signal),
+    delete: (id: Params<"triggers.delete">["id"], signal?: AbortSignal) => callSystem("triggers.delete", { id }, signal),
+    runNow: (id: Params<"triggers.runNow">["id"], signal?: AbortSignal) => callSystem("triggers.runNow", { id }, signal),
+  };
+}
+export type TriggersApi = ReturnType<typeof triggersApi>;
+
 export class HelmRpcError extends Error {
   constructor(readonly code: RpcErrorCode, message: string, readonly data?: unknown) {
     super(message);
@@ -356,7 +367,8 @@ export class HelmClient implements HelmTransport {
       clearTimeout(watchdog);
       // helmd heartbeats every 25 s: >2 missed heartbeats (+10 s grace) means the pod is wedged.
       watchdog = setTimeout(() => socket.close(), 60_000);
-      if (frame.kind === "event" && (frame.event.type === "message.live" || this.sequence === undefined || frame.seq > this.sequence)) {
+      // These two say how things are now, to a new subscriber, with a number it may already have seen.
+      if (frame.kind === "event" && (frame.event.type === "message.live" || frame.event.type === "run.checking" || this.sequence === undefined || frame.seq > this.sequence)) {
         this.sequence = frame.seq;
         callbacks.event(frame.event);
       }

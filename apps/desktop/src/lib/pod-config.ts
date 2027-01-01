@@ -1,3 +1,4 @@
+import { NOBODY } from "@helm/protocol";
 import { getDesktopBridge } from "./desktop-bridge";
 import { normalizeDaemonUrl } from "./helm-client";
 
@@ -186,7 +187,7 @@ export function activePodName(state: { pods: { id: string; name: string }[]; con
 export interface PodMachineLabel {
   /** `"this machine"` for this computer's local pod, otherwise the pod's display name (or short id). */
   label: string;
-  /** Detailed hover text (e.g. `This machine (sudhanshu-mba.local)` or `cloud-pod (pod_01...)`). */
+  /** Detailed hover text (e.g. `This machine (studio.local)` or `cloud-pod (pod_01...)`). */
   title: string;
   isLocal: boolean;
 }
@@ -208,9 +209,15 @@ export function localPodId(state: Pick<PodLabelState, "origin" | "connectedPodId
   return undefined;
 }
 
+/** The computer's name where it stands alone, in a list or on a button. */
+export function computerName(podId: string, state: PodLabelState): string {
+  const { label, isLocal } = podMachineLabel(podId, state)!;
+  return isLocal ? "This machine" : label;
+}
+
 /** Resolve any `podId` to its quiet machine label (`"this machine"` for the local computer, else pod name). */
 export function podMachineLabel(podId: string | undefined, state: PodLabelState): PodMachineLabel | undefined {
-  if (!podId) return undefined;
+  if (!podId || podId === NOBODY) return undefined;
   const rawName = (
     state.pods.find((item) => item.id === podId)?.name
     ?? state.podNames?.[podId]

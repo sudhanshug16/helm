@@ -21,6 +21,7 @@ export * from "./repositories/thread-links";
 export * from "./repositories/tasks";
 export * from "./repositories/runs";
 export * from "./repositories/events";
+export * from "./repositories/triggers";
 export * from "./repositories/mesh";
 export * from "./repositories/automations";
 export * from "./repositories/issues";

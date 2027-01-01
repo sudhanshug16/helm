@@ -1,26 +1,33 @@
 import { createHash } from "node:crypto";
 import {
   DEFAULT_AGENT_SETTING_KEY,
-  DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_MAIN_AGENT_ID,
   DICTATION_HISTORY_SETTING_KEY,
   isIdOf,
   isTerminalRunStatus,
   helmAgentTemplate,
+  NOBODY,
   RETIRED_INSTRUCTION_HASHES,
   newId,
+  pickPod,
   projectThreadId,
   PROTOCOL_VERSION,
   QuietTimeConfig,
   REPLICATION_EVENT_LIMIT,
+  RUN_PLACEMENT_SETTING_KEY,
+  RUN_TAKEN_UP_SUMMARY,
+  RunPlacement,
+  SLACK_MENTIONS_TRIGGER_ID,
+  SLACK_TRIGGER_ID,
+  type RunComputer,
+  type RunPlacementInput,
   type AgentId,
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
+  type AuthorType,
   type Breadcrumb,
-  type EventRoutingRule,
   type HelmStreamEvent,
-  type InboundEvent,
   type MessageDelivery,
   type ModelConfig,
   type OpLogEntry,
@@ -31,6 +38,7 @@ import {
   type Project,
   type ProjectCreateInput,
   type ProjectUpdateInput,
+  type RunId,
   type RunWork,
   type Task,
   type TaskCreateInput,
@@ -39,11 +47,16 @@ import {
   type TaskUpdateInput,
   type Thread,
   type ThreadBulkAction,
+  type ThreadId,
   type ThreadLink,
   type ThreadLinkAttachInput,
   type ThreadLinkListInput,
   type ThreadLinkUpdateInput,
   type ThreadMessage,
+  type Trigger,
+  type TriggerId,
+  type TriggerInput,
+  type When,
 } from "@helm/protocol";
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
@@ -54,7 +67,7 @@ import {
   type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable,
 } from "./oplog/sync";
 import type { CoreContext } from "./repositories/context";
-import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
+import { EventRepository } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
 import { IssueReportsRepository } from "./repositories/issues";
 import { AutomationKvRepository, AutomationRunsRepository } from "./repositories/automations";
@@ -63,7 +76,7 @@ import { ProjectRepository } from "./repositories/projects";
 import { SkillStore } from "./skills/skill-store";
 import { HabitStore } from "./habits/habit-store";
 import { RoleRepository } from "./repositories/roles";
-import { RunRepository, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
+import { RunRepository, type RunStatusExtra, type NewRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
 import {
   TaskRepository,
@@ -77,10 +90,33 @@ import {
 import { threadChanges, type ThreadChanges } from "./repositories/thread-changes";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
 import { ThreadLinkRepository } from "./repositories/thread-links";
+import { dueKey, TriggerRepository } from "./repositories/triggers";
+import { canonicalJson, sourceId } from "./util/canonical";
 import { systemClock, type Clock } from "./util/clock";
 import { badRequest, conflict, HelmError, notFound } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
+
+/** `targetPodId`: the pod that must take the run, whatever the chat or the owner's order say. `fromPhone`: nobody is "here". */
+export type StartRunInput = Omit<NewRunInput, "podId" | "status" | "error"> & { status?: "queued" | "running"; targetPodId?: PodId; fromPhone?: boolean };
+
+/** How many waiting messages one turn of a trigger takes up (`joinQueued`). */
+export const MAX_JOINED_MESSAGES = 50;
+const OWNER_TIMEZONE_SETTING = "owner_timezone";
+
+const isTimezone = (timeZone: string): boolean => {
+  try {
+    return !!new Intl.DateTimeFormat("en-US", { timeZone });
+  } catch {
+    return false;
+  }
+};
+
+/** The clock or an event queued it for a trigger. Somebody asked for any other run. */
+const startedByItself = (run: AgentRun): boolean => !!run.triggerId && !!(run.dueAt || run.topic);
+
+/** For a trigger that is saved without a name. */
+const nameFor = (say: string, when: When): string => (say.trim().split("\n")[0] || (when.kind === "event" ? when.topic : "Schedule")).slice(0, 80);
 
 /** `HelmCore.setSteerHandler`: route a steering message to a thread's active run(s). */
 export type SteerHandler = (input: { thread: Thread; message: ThreadMessage; activeRuns: AgentRun[] }) => Pick<SentMessage, "waitsFor"> & { runId: AgentRun["id"] } | undefined;
@@ -119,7 +155,7 @@ const QUIET_TIME_SETTING = "quiet_time";
 const SEEDED_META = "seeded_default_roles";
 const ARCHIVED_LANDED_TASK_THREADS_META = "archived_landed_task_threads_v1";
 export { REPLICATION_EVENT_LIMIT };
-const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "connectors", "projects", "skills", "user_habits"]);
+const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "connectors", "projects", "skills", "user_habits", "triggers"]);
 const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "matters"]);
 
 /**
@@ -155,6 +191,7 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   matter_associations: "reload",
   matter_links: "reload",
   user_habits: "reload",
+  triggers: "events",
 };
 
 /** Open tabs shared by older versions, which still write and sync them. Read only for the name of a pod that left before `mesh.pod.*` existed. */
@@ -201,6 +238,7 @@ export class HelmCore {
   readonly tasks: TaskRepository;
   readonly runs: RunRepository;
   readonly events: EventRepository;
+  readonly triggers: TriggerRepository;
   readonly mesh: MeshRepository;
   /** Pod-local Deterministic Automation run history. */
   readonly automationRuns: AutomationRunsRepository;
@@ -249,14 +287,13 @@ export class HelmCore {
     this.threadLinks = new ThreadLinkRepository(ctx);
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles);
+    this.triggers = new TriggerRepository(ctx);
     this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
     this.automationRuns = new AutomationRunsRepository(ctx);
     this.automationKv = new AutomationKvRepository(ctx);
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
-    this.events = new EventRepository(ctx, {
-      routeTask: (event, rule) => this.routeTask(event, rule),
-    });
+    this.events = new EventRepository(ctx);
     this.matters = new MatterStore(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), {
       bump: () => this.bumpMemoryRev(),
       changed: (matter) => this.emit({ type: "memory.matter.updated", matter }),
@@ -485,10 +522,11 @@ export class HelmCore {
     return this.tasks.meta(idOrKey);
   }
 
-  updateTask(idOrKey: string, patch: TaskUpdateInput, actor = "owner"): Task {
+  /** `byRunId`: the turn that does it, for triggers that wait for such a change. */
+  updateTask(idOrKey: string, patch: TaskUpdateInput, actor = "owner", byRunId?: RunId): Task {
     const before = this.tasks.require(idOrKey);
     const task = this.tasks.update(before.id, patch, actor);
-    this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status) });
+    this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status), ...(byRunId && { byRunId }) });
     if (task.title !== before.title) {
       const nextTitle = `${task.key}: ${task.title}`;
       const toRetitle = new Set<string>(
@@ -506,14 +544,14 @@ export class HelmCore {
   }
 
   /** Validated transition + breadcrumb; shipping / archiving auto-archives linked side chats. */
-  moveTaskStatus(idOrKey: string, to: TaskStatus, actor = "owner", note?: string): MoveStatusResult {
+  moveTaskStatus(idOrKey: string, to: TaskStatus, actor = "owner", note?: string, byRunId?: RunId): MoveStatusResult {
     const result = this.tasks.moveStatus(this.tasks.require(idOrKey).id, to, actor, note);
-    if (result.breadcrumb) this.emitTaskTransition(result);
+    if (result.breadcrumb) this.emitTaskTransition(result, byRunId);
     return result;
   }
 
-  private emitTaskTransition(result: MoveStatusResult): void {
-    this.emit({ type: "task.updated", task: result.task, changed: ["status"] });
+  private emitTaskTransition(result: MoveStatusResult, byRunId?: RunId): void {
+    this.emit({ type: "task.updated", task: result.task, changed: ["status"], ...(byRunId && { byRunId }) });
     if (result.breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb: result.breadcrumb });
     for (const id of result.archivedThreadIds) {
       const thread = this.threads.get(id);
@@ -629,10 +667,12 @@ export class HelmCore {
    *
    * The message and its run are stored together or not at all. Clients whose reply got lost send again with the same
    * `id`: that returns the first attempt's message and run.
+   *
+   * `fromPhone`: nobody wrote it on this computer. `triggerId`: the trigger whose work somebody asked for now.
    */
   sendToThread(
     threadId: string,
-    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery; triggerEventId?: string },
+    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery; triggerId?: TriggerId; fromPhone?: boolean },
   ): SentMessage {
     const thread = this.threads.require(threadId);
     const sent = input.id && this.threads.getMessage(input.id);
@@ -677,7 +717,7 @@ export class HelmCore {
     if (input.wake !== false) {
       agentId = this.resolveThreadWakeRole(thread);
     }
-    const { delivery: _delivery, wake: _wake, targetPodId: _target, triggerEventId, ...post } = input;
+    const { delivery: _delivery, wake: _wake, targetPodId: _target, triggerId, fromPhone, ...post } = input;
     const message = this.replyToThread(threadId, post);
     if (!agentId) return { message };
     if (wakeDelivery(input) === "steer" && !input.targetPodId && this.steerHandler) {
@@ -691,7 +731,7 @@ export class HelmCore {
         }
       }
     }
-    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId, messageId: message.id });
+    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerId, fromPhone, messageId: message.id });
     return { message, runId: run.id };
   }
 
@@ -736,6 +776,13 @@ export class HelmCore {
 
   unarchiveThread(threadId: string): Thread {
     const thread = this.threads.unarchive(threadId);
+    this.emit({ type: "thread.updated", thread });
+    return thread;
+  }
+
+  /** Keep a chat on one computer (`only`), or run it there first; `null`: the owner's order decides. Emits `thread.updated`. */
+  setThreadPod(threadId: string, podId: PodId | null, only = true): Thread {
+    const thread = this.threads.setPod(threadId, podId, only);
     this.emit({ type: "thread.updated", thread });
     return thread;
   }
@@ -889,14 +936,14 @@ export class HelmCore {
   /**
    * Seed the out-of-the-box setup on a pod with no agents: the canonical Helm agent
    * (`DEFAULT_MAIN_AGENT_ID`) with its main thread, the default-agent setting,
-   * and the catch-all routing rule (`DEFAULT_CATCH_ALL_RULE_ID`) that wakes it.
+   * and the Slack trigger.
    *
-   * Idempotent, and never resurrects: once Helm or the catch-all rule existed
-   * (even if since deleted), it is not seeded again. Everything is written as
-   * seed ops under fixed ids, so pods that booted independently converge on
-   * one Helm agent and one rule, and any real edit or delete wins over a seed.
+   * Idempotent, and never resurrects: once Helm existed (even if since deleted),
+   * it is not seeded again. Everything is written as seed ops under fixed ids,
+   * so pods that booted independently converge on one Helm agent, and any real
+   * edit or delete wins over a seed.
    */
-  ensureDefaultMainAgent(opts: { modelConfig?: ModelConfig } = {}): { created: boolean; role?: AgentRole; rule?: EventRoutingRule } {
+  ensureDefaultMainAgent(opts: { modelConfig?: ModelConfig } = {}): { created: boolean; role?: AgentRole } {
     if (!this.needsDefaultMainAgent()) return { created: false };
     const before = this.getDefaultRoleId();
     const seeded = this.db.tx(() => {
@@ -908,18 +955,51 @@ export class HelmCore {
         value_json: JSON.stringify(role.id),
         updated_at: this.clock().toISOString(),
       }, { seed: true });
-      const rule = this.events.ruleEverExisted(DEFAULT_CATCH_ALL_RULE_ID) ? undefined : this.events.seedCatchAllRule(role.id);
-      return { role, rule, main };
+      return { role, main };
     });
     if (!seeded) return { created: false };
     if (seeded.main.created) this.emit({ type: "thread.created", thread: seeded.main.thread });
     this.emitDefaultChange(before);
-    return seeded.rule ? { created: true, role: seeded.role, rule: seeded.rule } : { created: true, role: seeded.role };
+    this.seedSlackTrigger();
+    return { created: true, role: seeded.role };
   }
 
-  startRun(input: StartRunInput): AgentRun {
+  /** The computers that take a turn, in the owner's order (replicated setting). */
+  getRunPlacement(): RunPlacement {
+    return RunPlacement.parse(this.settings.get(RUN_PLACEMENT_SETTING_KEY, {}));
+  }
+
+  setRunPlacement(placement: RunPlacementInput): RunPlacement {
+    return this.settings.set(RUN_PLACEMENT_SETTING_KEY, RunPlacement.parse(placement));
+  }
+
+  /**
+   * Installed by the daemon, which knows more than the registry: pods behind the Hub, who has the harness and the
+   * folder, who works on this chat now. `pick` chooses the pod for a new run, or `NOBODY` when the Hub shall give it
+   * away. `here`: somebody wrote on this computer, so "here" in the owner's order means it.
+   */
+  private runPlaces?: { pick: (thread: Thread, opts: { here: boolean }) => PodId; computers: () => RunComputer[] };
+
+  setRunPlaces(places: HelmCore["runPlaces"]): void {
+    this.runPlaces = places;
+  }
+
+  /** Where a new run of this chat goes: its own computer, even when that one is away, else the first one online in the owner's order. */
+  private podForThread(threadId: string, here: boolean): PodId {
+    const thread = this.threads.get(threadId);
+    if (thread && this.runPlaces) return this.runPlaces.pick(thread, { here });
+    const pinned = thread?.pinnedPodId;
+    if (pinned) return pinned;
+    const online = this.mesh.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
+    const { order, off } = this.getRunPlacement();
+    const wanted = { order: thread?.firstPodId ? [thread.firstPodId, ...order] : order, off };
+    return (pickPod(wanted, [...new Set([this.podId, ...online])], here ? this.podId : undefined) ?? this.podId) as PodId;
+  }
+
+  startRun({ targetPodId, fromPhone, ...input }: StartRunInput): AgentRun {
     return this.db.tx(() => {
-      const run = this.runs.start(input);
+      const here = !fromPhone && !input.triggerId && !input.topic;
+      const run = this.runs.start({ ...input, podId: targetPodId ?? this.podForThread(input.threadId, here) });
       if (run.taskId) {
         this.addBreadcrumb({
           taskId: run.taskId,
@@ -934,7 +1014,22 @@ export class HelmCore {
     });
   }
 
-  /** Which messages a queued run is to answer. */
+  /**
+   * A pod goes on with a run: `podId` took it over, or starts it again after a restart. The caller has claimed `epoch`.
+   * The run is queued there and `run.started` says so on that pod; for everyone else it is the same run, updated.
+   * `before` writes what the run did so far, in the same transaction: whoever sees the move sees that too.
+   */
+  moveRun(runId: string, to: { podId: PodId; epoch: number; stays?: boolean; progressed?: boolean }, before?: () => void): AgentRun {
+    return this.atomically(() => {
+      before?.();
+      const run = this.runs.move(runId, to);
+      if (isTerminalRunStatus(run.status)) this.runEnded(run);
+      else this.emit({ type: run.podId === this.podId ? "run.started" : "run.updated", run });
+      return run;
+    });
+  }
+
+  /** Which messages a run is to answer. */
   setRunWaiting(runId: string, messageIds: readonly string[]): AgentRun {
     const run = this.runs.setWaiting(runId, messageIds);
     this.emit({ type: "run.updated", run });
@@ -947,26 +1042,35 @@ export class HelmCore {
     return run;
   }
 
-  updateRunStatus(runId: string, status: AgentRunStatus, extra: { summary?: string; error?: string } = {}): AgentRun {
+  /** Only the pod that has the run may say how it goes. `cancelRun` works from anywhere. */
+  updateRunStatus(runId: string, status: AgentRunStatus, extra: RunStatusExtra = {}): AgentRun {
     return this.db.tx(() => {
       const run = this.runs.updateStatus(runId, status, extra);
-      const terminal = run.finishedAt !== undefined;
-      if (terminal && run.taskId) {
-        this.addBreadcrumb({
-          taskId: run.taskId,
-          kind: "agent_run_finished",
-          label: `Run ${run.id} ${run.status}${run.summary ? `: ${run.summary}` : ""}`,
-          actorId: run.agentId,
-          payload: { runId: run.id, status: run.status, costUsd: run.estimatedCostUsd },
-        });
-      }
-      this.emit({ type: terminal ? "run.finished" : "run.updated", run });
+      if (isTerminalRunStatus(run.status)) this.runEnded(run);
+      else this.emit({ type: "run.updated", run });
       return run;
     });
   }
 
   cancelRun(runId: string): AgentRun {
-    return this.updateRunStatus(runId, "cancelled");
+    return this.db.tx(() => {
+      const run = this.runs.cancel(runId);
+      this.runEnded(run);
+      return run;
+    });
+  }
+
+  private runEnded(run: AgentRun): void {
+    if (run.taskId) {
+      this.addBreadcrumb({
+        taskId: run.taskId,
+        kind: "agent_run_finished",
+        label: `Run ${run.id} ${run.status}${run.summary ? `: ${run.summary}` : ""}`,
+        actorId: run.agentId,
+        payload: { runId: run.id, status: run.status, costUsd: run.estimatedCostUsd },
+      });
+    }
+    this.emit({ type: "run.finished", run });
   }
 
   listRuns(q: Parameters<RunRepository["list"]>[0] = {}) {
@@ -975,6 +1079,241 @@ export class HelmCore {
 
   listActiveRuns(): AgentRun[] {
     return this.runs.listActive();
+  }
+
+  /* ======================================================================== */
+  /* Triggers: times and events that start a turn                             */
+  /* ======================================================================== */
+
+  listTriggers(): Trigger[] {
+    return this.triggers.list();
+  }
+
+  /** Deleted ones too: turns of it may still wait somewhere. */
+  getTrigger(id: string): Trigger | undefined {
+    return this.triggers.get(id);
+  }
+
+  /**
+   * Writes the fields that are named and differ. An `id` that is not there yet makes a new one. When `when` changes or it
+   * is switched off, the turns it started that no computer has yet are called off.
+   */
+  saveTrigger(input: Omit<TriggerInput, "runOn"> & { homePodId?: PodId }): Trigger {
+    return this.atomically(() => {
+      const id = input.id ?? newId("trigger");
+      const before = this.triggers.get(id);
+      if (before?.deletedAt) throw notFound("trigger", id);
+      const when = input.when ?? before?.when;
+      if (!when) throw badRequest("A new trigger needs `when`.");
+      const say = input.say ?? before?.say ?? "";
+      if (!say.trim() && when.kind !== "event") throw badRequest("Say what Helm should do at that time.");
+      const threadId = input.threadId ?? before?.threadId;
+      if (!threadId) throw badRequest("A new trigger needs a chat.");
+      this.threads.require(threadId);
+      const enabled = input.enabled ?? before?.enabled ?? true;
+      const otherwise = !before || canonicalJson(when) !== canonicalJson(before.when);
+      const written = this.triggers.write(id, {
+        name: input.name ?? before?.name ?? nameFor(say, when), enabled, when, say, threadId,
+        homePodId: input.homePodId ?? this.podForThread(threadId, true),
+        since: otherwise || (enabled && !before.enabled) ? this.clock().toISOString() : before.since,
+      });
+      if (before && (otherwise || !enabled)) this.callOff(id);
+      if (written) this.emit({ type: "trigger.updated", triggerId: id });
+      return this.triggers.get(id) as Trigger;
+    });
+  }
+
+  deleteTrigger(id: TriggerId): void {
+    const trigger = this.triggers.get(id);
+    if (!trigger || trigger.deletedAt) throw notFound("trigger", id);
+    this.atomically(() => {
+      this.triggers.delete(id);
+      this.callOff(id);
+      this.emit({ type: "trigger.updated", triggerId: id });
+    });
+  }
+
+  /** End the turns that a trigger started and no computer has yet. */
+  private callOff(id: TriggerId): void {
+    for (const run of this.listActiveRuns()) {
+      if (run.triggerId !== id || !startedByItself(run) || run.status !== "queued" || run.startedAt) continue;
+      if (run.podId !== NOBODY && run.podId !== this.podId) continue;
+      this.skipRun(run.id, { summary: "Called off" });
+      for (const message of (run.waiting ?? []).flatMap((mid) => this.threads.getMessage(mid) ?? [])) {
+        if (message.authorId !== run.triggerId) {
+          this.startRun({ agentId: run.agentId, threadId: run.threadId, taskId: run.taskId, messageId: message.id });
+        }
+      }
+    }
+  }
+
+  /**
+   * The trigger that hands Slack messages to Helm, in its main chat. Written as a seed, so every pod may do it and any
+   * change of the owner wins. Routing rules of earlier versions are carried over, until somebody changes the trigger.
+   */
+  seedSlackTrigger(): void {
+    const helm = this.getDefaultRoleId();
+    if (!helm || this.triggers.touched(SLACK_TRIGGER_ID)) return;
+    const { wakes, ignored, mentions } = this.triggers.oldSlackRules() ?? { wakes: true, ignored: [], mentions: [] };
+    const plain = wakes && !ignored.length;
+    if (plain && this.triggers.get(SLACK_TRIGGER_ID)) return;
+    this.atomically(() => {
+      const main = this.threads.ensureRoleMainThreadWithResult(helm, { seed: true });
+      if (main.created) this.emit({ type: "thread.created", thread: main.thread });
+      const slack = {
+        name: "Slack", enabled: wakes, say: "", threadId: main.thread.id, homePodId: this.podId,
+        // Messages that wait at the Hub since before the update count too.
+        since: new Date(0).toISOString(),
+        when: { kind: "event", topic: "slack.*", about: ignored.map((channel) => `!${channel}`) } satisfies When,
+      };
+      if (plain) this.triggers.seed(SLACK_TRIGGER_ID, slack);
+      else this.triggers.write(SLACK_TRIGGER_ID, slack);
+      this.emit({ type: "trigger.updated", triggerId: SLACK_TRIGGER_ID });
+      if (!mentions.length) return;
+      this.triggers.write(SLACK_MENTIONS_TRIGGER_ID, { ...slack, enabled: true, name: "Slack, when @helm is named", when: { kind: "event", topic: "slack.mention", about: mentions } });
+      this.emit({ type: "trigger.updated", triggerId: SLACK_MENTIONS_TRIGGER_ID });
+    });
+  }
+
+  /**
+   * A message and its turn, once, whoever writes it and how often: the ids of both are made from `key` alone (`dueKey`,
+   * `eventKey`). So `key` holds nothing that two computers could see differently, like when they heard of an event.
+   * Undefined when it is there already. An archived chat comes back.
+   */
+  startOnce({ key, message, podId, wake = true, threadId, ...of }: {
+    threadId: ThreadId;
+    key: string;
+    message: { content: string; authorType: AuthorType; authorId: string; authorName: string };
+    triggerId?: TriggerId;
+    dueAt?: string;
+    topic?: string;
+    /** `NOBODY` with a Hub. Without it the chat's computer is chosen, as for a message that nobody wrote on this one. */
+    podId?: PodId;
+    /** False: only the message. */
+    wake?: boolean;
+  }): AgentRun | undefined {
+    const messageId = sourceId("message", key);
+    const id = sourceId("run", key);
+    if (this.runs.get(id) || (!wake && this.threads.getMessage(messageId))) return undefined;
+    return this.atomically(() => {
+      if (this.threads.require(threadId).status === "archived") this.unarchiveThread(threadId);
+      let said = this.threads.getMessage(messageId);
+      if (!said) {
+        // Message ids are hashes, not ordered by time: keep each new message strictly after the newest in this chat.
+        const latest = this.threads.recentTranscript(threadId, 1)[0]?.createdAt;
+        const now = this.clock().getTime();
+        const createdAt = new Date(latest ? Math.max(now, Date.parse(latest) + 1) : now).toISOString();
+        said = this.replyToThread(threadId, { id: messageId, createdAt, ...message });
+      }
+      if (!wake) return undefined;
+      const thread = this.threads.require(said.threadId);
+      return this.startRun({ id, agentId: this.resolveThreadWakeRole(thread), threadId: thread.id, taskId: thread.taskId, targetPodId: podId, messageId, ...of });
+    });
+  }
+
+  /** One line for due times that nobody did, in place of the turn of `at`. Nothing when that turn is there. */
+  missRun({ trigger, at, error }: { trigger: Trigger; at: Date; error: string }): void {
+    const id = sourceId("run", dueKey(trigger.id, at));
+    if (this.runs.get(id)) return;
+    this.atomically(() => {
+      const thread = this.threads.require(trigger.threadId);
+      this.runEnded(this.runs.start({
+        id, agentId: this.resolveThreadWakeRole(thread), threadId: thread.id, taskId: thread.taskId, podId: NOBODY,
+        status: "skipped", error, triggerId: trigger.id, dueAt: at.toISOString(),
+      }));
+    });
+  }
+
+  /** End a queued run that never began and that `NOBODY` or this pod has. `error`: it was missed. `summary`: it was called off. */
+  skipRun(runId: string, why: { error: string } | { summary: string }): void {
+    this.db.tx(() => this.runEnded(this.runs.skip(runId, why)));
+  }
+
+  /**
+   * Before a turn of a trigger begins: it takes up the messages of that trigger's other turns too which wait in the same
+   * chat on this pod, the oldest first, and stands for the newest of their due times. Those turns are called off. A turn
+   * that somebody asked for, or that has no trigger, neither takes up others nor is taken up.
+   */
+  joinQueued(run: AgentRun): AgentRun {
+    if (!startedByItself(run) || !this.stillWanted(run)) return run;
+    return this.atomically(() => {
+      const messages = [...run.waiting ?? []];
+      const joined: AgentRun[] = [];
+      for (const other of this.listActiveRuns()) {
+        if (other.id === run.id || other.triggerId !== run.triggerId || other.threadId !== run.threadId || !startedByItself(other)
+          || other.podId !== this.podId || other.status !== "queued" || other.startedAt || !this.stillWanted(other)) continue;
+        const more = (other.waiting ?? []).filter((id) => !messages.includes(id));
+        if (messages.length + more.length > MAX_JOINED_MESSAGES) break;
+        messages.push(...more);
+        joined.push(other);
+      }
+      if (!joined.length) return run;
+      const all = this.runs.join(run.id, messages, [run, ...joined].flatMap((r) => r.dueAt ?? []).sort().at(-1));
+      for (const { id } of joined) this.updateRunStatus(id, "cancelled", { summary: RUN_TAKEN_UP_SUMMARY });
+      this.emit({ type: "run.updated", run: all });
+      return all;
+    });
+  }
+
+  /**
+   * False for a turn that its trigger started, when that is gone, is off, or counts only from a later time on. A turn
+   * without a trigger, or that somebody asked for, is always wanted.
+   */
+  stillWanted(run: AgentRun): boolean {
+    if (!startedByItself(run)) return true;
+    const trigger = this.triggers.get(run.triggerId!);
+    return !!trigger?.enabled && !trigger.deletedAt && !(run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt));
+  }
+
+  /**
+   * Walks from `runId` back through the turns that led to it: the worker that reported back, the turn that handed work
+   * over or wrote to this chat, or the turn in this chat that a system follow-up (such as a watcher) continues. A message
+   * a person wrote begins something new. Stops as soon as `match` says yes.
+   */
+  private causedByRun(runId: string, match: (run: AgentRun) => boolean): boolean {
+    const seen = new Set<string>();
+    const look: (string | undefined)[] = [runId];
+    while (look.length) {
+      const run = this.runs.get(look.pop() ?? "");
+      if (!run || seen.has(run.id)) continue;
+      seen.add(run.id);
+      const messages = (run.waiting ?? []).flatMap((id) => this.threads.getMessage(id) ?? []);
+      // A message the owner wrote begins something new, even when it arrived through a Slack trigger.
+      if (messages.some((m) => !m.runId && m.authorType === "owner")) continue;
+      if (match(run)) return true;
+      // A person in this chat (not an automated event trigger) begins something new too.
+      if (!run.triggerId && messages.some((m) => !m.runId && m.authorType === "team_member")) continue;
+      look.push(this.threads.get(run.threadId)?.handoff?.originRunId);
+      // A trigger or inbound event starts on its own, not as a follow-up to an earlier turn in that chat.
+      if (run.triggerId || run.topic) continue;
+      for (const m of messages) look.push(m.runId ?? this.beforeSystemMessage(run.id, m));
+    }
+    return false;
+  }
+
+  /** The turn in this chat that a system follow-up without a `runId` (such as a watcher) continues. */
+  private beforeSystemMessage(runId: RunId, { threadId, createdAt }: ThreadMessage): RunId | undefined {
+    const { items } = this.runs.list({ threadId, limit: 200 });
+    return items.find((r) => r.id !== runId && r.startedAt && r.startedAt <= createdAt)?.id;
+  }
+
+  /** The turn began because of an event of Helm itself, or works for one that did. What it causes starts no trigger. */
+  startedByHelm(runId: string): boolean {
+    return this.causedByRun(runId, (run) => !!run.topic?.startsWith("helm."));
+  }
+
+  /** A schedule, reminder or automated event is behind this turn (not a message the owner wrote). */
+  startedByTrigger(runId: string): boolean {
+    return this.causedByRun(runId, (run) => !!run.triggerId);
+  }
+
+  /** The time zone the owner means: that of the app he wrote in last, else this computer's. */
+  ownerTimezone(): string {
+    return this.settings.get<string | null>(OWNER_TIMEZONE_SETTING, null) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+
+  noteTimezone(timezone: string): void {
+    if (isTimezone(timezone) && this.settings.get<string | null>(OWNER_TIMEZONE_SETTING, null) !== timezone) this.settings.set(OWNER_TIMEZONE_SETTING, timezone);
   }
 
   /* ======================================================================== */
@@ -998,104 +1337,8 @@ export class HelmCore {
   }
 
   /* ======================================================================== */
-  /* Events & connectors                                                      */
+  /* Connectors                                                               */
   /* ======================================================================== */
-
-  ingestEvent(input: IngestEventInput): IngestEventResult {
-    const before = this.boardTask(input);
-    const r = this.events.ingest(input);
-    if (!r.duplicate) {
-      this.emit({ type: "event.received", event: r.event });
-      if (r.task && !before) this.emit({ type: "task.created", task: r.task });
-      if (r.task && before) {
-        const task = r.task;
-        const fields = ["ownerRoleId", "projectId", "status"] as const;
-        const changed = fields.filter((key) => before[key] !== task[key]);
-        if (changed.length) this.emit({ type: "task.updated", task, changed });
-      }
-    }
-    return r;
-  }
-
-  private boardTask(event: Pick<IngestEventInput, "source" | "payload">): Task | undefined {
-    const id = event.payload?.taskId;
-    return event.source === "board" && typeof id === "string" ? this.tasks.get(id) : undefined;
-  }
-
-  private routeTask(event: InboundEvent, rule?: EventRoutingRule): Task | undefined {
-    const existing = this.boardTask(event);
-    if (existing) {
-      if (!rule || rule.action === "ignore") {
-        return existing.status === "backlog" ? existing :
-          this.tasks.update(existing.id, { status: "backlog" }, "system", true);
-      }
-      return this.tasks.update(existing.id, {
-        ownerRoleId: this.getDefaultRoleId() ?? rule.targetRoleId,
-        ...(existing.projectId ? {} : { projectId: rule.projectId }),
-        status: rule.action === "create_task" ? "backlog" : "working",
-      }, "system", true);
-    }
-    if (rule?.action !== "create_task" && rule?.action !== "create_task_and_wake") return undefined;
-    const { threadTs, thread_ts, ts, prNumber, issueNumber } = event.payload;
-    const threadRef = threadTs ?? thread_ts ?? ts ?? prNumber ?? issueNumber;
-    const role = this.roles.get(DEFAULT_MAIN_AGENT_ID);
-    const title = (event.summary || `${event.source} event from ${event.actorName || event.actorId}`).slice(0, 300);
-    const description = [
-      `From ${event.actorName || event.actorId}${event.isOwner ? " (owner)" : ""} via ${event.source}`,
-      event.channelOrRepo ? `in ${event.channelOrRepo}` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    const task = this.tasks.create(
-      {
-        title,
-        description,
-        domain: role?.defaultDomain ?? "hybrid",
-        ownerRoleId: role?.id ?? rule.targetRoleId,
-        projectId: rule.projectId,
-        status: rule.action === "create_task_and_wake" ? "working" : "backlog",
-        origin: {
-          source: event.source,
-          connectorId: event.connectorId,
-          eventId: event.id,
-          channelOrRepo: event.channelOrRepo,
-          threadRef: typeof threadRef === "string" || typeof threadRef === "number" ? String(threadRef) : undefined,
-          actorId: event.actorId,
-          actorName: event.actorName,
-        },
-      },
-      {
-        actor: "system",
-        source: event.source,
-        sourceRef: `event:${event.id}`,
-        reporter: event.actorName || event.actorId,
-      },
-    );
-    this.tasks.addBreadcrumb({
-      taskId: task.id,
-      kind: "event_linked",
-      label: `Linked ${event.source} event ${event.dedupeKey} via rule "${rule.name}"`,
-      actorId: "system",
-      payload: { eventId: event.id, ruleId: rule.id },
-    });
-    return this.tasks.get(task.id) as Task;
-  }
-
-  listEvents(q: Parameters<EventRepository["list"]>[0] = {}) {
-    return this.events.list(q);
-  }
-
-  listRoutingRules(): { rules: EventRoutingRule[] } {
-    return this.events.listRules();
-  }
-
-  upsertRoutingRule(input: Parameters<EventRepository["upsertRule"]>[0]): { rule: EventRoutingRule } {
-    return this.events.upsertRule(input);
-  }
-
-  deleteRoutingRule(id: string): void {
-    this.events.deleteRule(id);
-  }
 
   listConnectors() {
     return this.events.listConnectors();
@@ -1140,12 +1383,31 @@ export class HelmCore {
   /** Replicated setting prefix storing each pod's display name (`mesh.pod.<podId>`). */
   private static readonly POD_IDENTITY_PREFIX = "mesh.pod.";
 
+  /** The status of each pod that clients know. */
+  private readonly podStatuses = new Map<string, PodStatus>();
+
+  /** Say which pods came or went. A pod that falls silent writes nothing, so somebody has to look now and then. */
+  announcePods(): void {
+    for (const { id, status } of this.mesh.listPods().pods) {
+      if (this.podStatuses.get(id) === status) continue;
+      this.podStatuses.set(id, status);
+      this.emit({ type: "pod.status", podId: id, status });
+    }
+  }
+
+  /** This pod is gone before its heartbeat went stale: it said so. */
+  podGone(podId: string): void {
+    if ((this.mesh.getPod(podId)?.status ?? "offline") === "offline") return;
+    this.mesh.setOffline(podId);
+    this.announcePods();
+  }
+
   registerPod(input: RegisterPodInput): PodNode {
-    // Heartbeats re-register every few seconds: only a status change is news. A pod whose heartbeat
-    // went stale already reads as `offline` here, so its recovery is still announced.
+    // What a client may have read meanwhile: a pod whose heartbeat went stale already reads as `offline`.
     const before = this.mesh.getPod(input.id)?.status;
+    if (before) this.podStatuses.set(input.id, before);
     const pod = this.mesh.registerPod(input);
-    if (pod.status !== before) this.emit({ type: "pod.status", podId: pod.id, status: pod.status });
+    this.announcePods();
     // Replicate our own pod name through synced settings so peers syncing via Hub (not only direct
     // Tailscale mesh) and historical messages from offline pods still resolve to a readable name.
     if (pod.id === this.podId && pod.name.trim()) {
@@ -1189,8 +1451,9 @@ export class HelmCore {
     return undefined;
   }
 
-  listPods(): { pods: PodNode[]; podNames: Record<string, string> } {
-    return { pods: this.mesh.listPods().pods, podNames: this.podNames() };
+  listPods(): { pods: PodNode[]; podNames: Record<string, string>; computers: RunComputer[] } {
+    const { pods } = this.mesh.listPods();
+    return { pods, podNames: this.podNames(), computers: this.runPlaces?.computers() ?? pods.map((pod) => ({ podId: pod.id, online: pod.status !== "offline" })) };
   }
 
   /** Forget a peer pod from this pod's local registry (never this pod itself). */
@@ -1284,10 +1547,21 @@ export class HelmCore {
           const run = this.runs.get(id);
           if (!run) break;
           if (isTerminalRunStatus(run.status) && before?.status !== run.status) events.push({ type: "run.finished", run });
-          else if (!before || (run.status === "queued" && before.status !== run.status)) events.push({ type: "run.started", run });
+          // A run that moved starts on its new pod only.
+          else if (!before || (run.status === "queued" && run.podId === this.podId && before.epoch !== run.epoch)) events.push({ type: "run.started", run });
           else events.push({ type: "run.updated", run });
           // Events about internal runs never reach clients, but `runs.list` returns them.
           if (this.threads.get(run.threadId)?.kind === "system_internal") needsReload = true;
+          break;
+        }
+        case "triggers":
+          if (isIdOf("trigger", id)) events.push({ type: "trigger.updated", triggerId: id });
+          break;
+        case "settings": {
+          if (id.startsWith("trigger.handover.")) {
+            const triggerId = id.slice("trigger.handover.".length);
+            if (isIdOf("trigger", triggerId)) events.push({ type: "trigger.updated", triggerId });
+          }
           break;
         }
         case "tasks": {

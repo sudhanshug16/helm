@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { PropsWithChildren } from "react";
 import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
-import type { ThreadStatus } from "@helm/protocol";
+import { runOnOf, type AgentRun, type PodId, type RunOn, type ThreadId, type ThreadStatus } from "@helm/protocol";
 import { AndroidBridge } from "./android-bridge";
 import { ChatStore } from "./chat-store";
 import { ChatSync } from "./chat-sync";
@@ -12,7 +12,7 @@ import { openDb } from "./open-db";
 import { ChatOutbox, type OutboxEntry } from "./outbox";
 import { PodClient } from "./pod-client";
 import {
-  HelmStreamStore, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
+  HelmStreamStore, runPause, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
 } from "./stream-store";
 import { ThemeProvider } from "./theme";
 import { THREAD_LIST_LIMIT } from "./thread-list";
@@ -237,16 +237,53 @@ export function useThreadLive(threadId: string | undefined): ThreadLive {
   return useStoreThreadLive(streamStore, threadId);
 }
 
+/** Where this chat runs (only on one computer, or on that one first), if the owner chose one. */
+export function useThreadRunOn(threadId: ThreadId): RunOn | undefined {
+  // The lists are not loaded when a chat is opened from a notification, say.
+  const [opened, setOpened] = useState(() => chats.thread(threadId));
+  useEffect(() => {
+    setOpened(chats.thread(threadId));
+    return chatSync.onEvent((event) => { if (event.type === "thread.updated" && event.thread.id === threadId) setOpened(event.thread); });
+  }, [threadId]);
+  const read = () => {
+    const { active, archived } = streamStore.getSnapshot().threads;
+    const listed = [active, archived].flatMap((list) => list?.items.find((thread) => thread.id === threadId) ?? [])[0];
+    if (!listed) return undefined;
+    const runOn = runOnOf(listed);
+    return runOn ? `${runOn.podId}:${runOn.only ? "1" : "0"}` : "";
+  };
+  const listed = useSyncExternalStore(streamStore.subscribe, read, read);
+  if (listed === undefined) return opened ? runOnOf(opened) : undefined;
+  if (!listed) return undefined;
+  const [podId, only] = listed.split(":");
+  return { podId: podId as PodId, only: only === "1" };
+}
+
+/** The only computer that runs this chat, if the owner chose one. */
+export function useThreadPin(threadId: ThreadId): PodId | undefined {
+  return useThreadRunOn(threadId)?.podId;
+}
+
 /** Messages this phone still has to send, oldest first. */
 export function useOutbox(): readonly OutboxEntry[] {
   return useSyncExternalStore(outbox.subscribe, outbox.getEntries, outbox.getEntries);
 }
 
+const getAwayPods = () => streamStore.getSnapshot().awayPods;
+const getCheckingRuns = () => streamStore.getSnapshot().checkingRunIds;
 const getPodNames = () => streamStore.getSnapshot().podNamesById;
 
 /** Display names of all known pods (`podId -> name`), kept current by stream summary refreshes. */
 export function usePodNames(): Record<string, string> {
   return useSyncExternalStore(streamStore.subscribe, getPodNames, getPodNames);
+}
+
+/** Says why a run waits right now: for the Hub (`run.checking`), or for a computer that is away. */
+export function useRunPause(): (run: Pick<AgentRun, "id" | "podId">) => { checking: boolean; text: string } | undefined {
+  const away = useSyncExternalStore(streamStore.subscribe, getAwayPods, getAwayPods);
+  const checkingRunIds = useSyncExternalStore(streamStore.subscribe, getCheckingRuns, getCheckingRuns);
+  const podNamesById = usePodNames();
+  return useCallback((run) => runPause(run, { awayPods: away, checkingRunIds, podNamesById }), [away, checkingRunIds, podNamesById]);
 }
 
 export function useBadges(): Badges {

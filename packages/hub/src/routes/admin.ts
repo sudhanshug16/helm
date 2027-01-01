@@ -344,7 +344,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         byUser: ctx.store.usageBy("user_id", month).map((r) => ({ ...r, userId: r.key, userName: names.get(r.key) ?? r.key })),
         byProvider: ctx.store.usageBy("provider", month).map((r) => ({ ...r, provider: r.key })),
       },
-      events: { total: ctx.store.countEvents() },
+      events: { waiting: ctx.store.countWaitingEvents() },
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
       /** Providers with a direct vendor key configured for `/proxy/llm/*` and `/proxy/dictation/*`. */
       directProviders: PROXY_PROVIDERS.filter((p) => ctx.upstreamKeys[p] !== undefined),

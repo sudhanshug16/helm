@@ -15,7 +15,7 @@ const at = (minute: number) => new Date(base + minute * 60_000).toISOString();
 
 const makeRun = (minute: number, overrides: Partial<AgentRun> = {}): AgentRun => ({
   id: newId("run"), agentId, threadId: newId("thread"), podId, status: "completed", model: `model-${minute % 3}`,
-  inputTokens: 1000, outputTokens: 200, cachedTokens: 0, estimatedCostUsd: 0.01, startedAt: at(minute), finishedAt: at(minute + 1), ...overrides,
+  epoch: 1, inputTokens: 1000, outputTokens: 200, cachedTokens: 0, estimatedCostUsd: 0.01, startedAt: at(minute), finishedAt: at(minute + 1), ...overrides,
 });
 const makeThread = (overrides: Partial<Thread> = {}): Thread => ({
   id: newId("thread"), roleId: agentId, title: "Synthetic chat", kind: "side_chat", status: "active",
@@ -346,14 +346,6 @@ describe("a background answer whose originating run is old", () => {
     expect(store().notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
     expect(store().messages[main.id]!.filter((item) => item.id === message.id)).toHaveLength(1);
     expect(pod.calls.filter(({ method }) => method === "runs.get")).toHaveLength(1);
-  });
-
-  test("stays quiet when an event, not the owner, started it", async () => {
-    const origin = makeRun(1, { triggerEventId: newId("event") });
-    const { answer } = await setup(origin);
-    answer("completed");
-    await waitFor(() => loaded(origin.id), "origin");
-    expect(store().notices).toEqual([]);
   });
 });
 

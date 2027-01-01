@@ -78,7 +78,7 @@ describe("quickAdd sends the full prompt", () => {
     const created = task({ status: "backlog", title: "Redesign the invoices table" });
     const calls = fakeTransport({
       "tasks.create": () => ({ task: created }),
-      "board.dispatch": () => ({ task: { ...created, status: "working" }, matchedRuleId: newId("rule"), action: "wake_role" }),
+      "board.dispatch": () => ({ task: { ...created, status: "working" }, runId: newId("run") }),
     });
     await useHelmStore.getState().quickAdd(`  ${prompt}\n`);
     expect(calls.map((c) => c.method)).toEqual(["tasks.create", "board.dispatch"]);

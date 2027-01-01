@@ -35,9 +35,10 @@ test("a run addressed to a remote pod executes there (tools included) and persis
   });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
-  const { role } = a.upsertRole({ role: { ...HELM_ROLE, preferredPodId: b.podId } });
+  const { role } = a.upsertRole({ role: HELM_ROLE });
   const task = a.createTask({ title: "Remote task", status: "working", ownerRoleId: role.id });
   const thread = a.createThread({ roleId: role.id, kind: "task_thread", taskId: task.id });
+  await owner.rpc("threads.setPod", { threadId: thread.id, podId: b.podId });
   const sent = await owner.rpc("threads.send", { threadId: thread.id, content: "Look up the task" });
   expect(a.runs.get(sent.runId)).toMatchObject({ podId: b.podId, status: "queued" });
   expect(owner.llm.callCount).toBe(0);
@@ -74,7 +75,7 @@ test("replicated cancellation aborts an in-flight model even when its running up
   });
   const a = owner.daemon.core;
   const b = execution.daemon.core;
-  const { role } = a.upsertRole({ role: { ...HELM_ROLE, preferredPodId: a.podId } });
+  const { role } = a.upsertRole({ role: HELM_ROLE });
   const { runId, threadId } = await owner.rpc("run.dispatch", { agent: role.slug, targetPodId: b.podId });
   pull(b, a);
   await until(() => receivedSignal);
@@ -137,12 +138,12 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
     const { role } = await owner.rpc("agents.upsert", {
       role: {
         ...HELM_ROLE,
-        preferredPodId: b.podId,
         podOverrides: overrides,
         modelConfig: { provider: "acp", model: "default", acpCommand: "/missing-binary", acpArgs: ["unused.ts"], acpCwd: "/missing-directory" },
         allowedTools: ["acp.*"],
       },
     });
+    a.setThreadPod(a.ensureRoleMainThread(role.id).id, b.podId);
     const { runId } = await owner.rpc("run.dispatch", { agent: role.slug, content: "Hello ACP" });
     expect(a.runs.get(runId)?.podId).toBe(b.podId);
     pull(b, a);

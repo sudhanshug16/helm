@@ -19,6 +19,8 @@ test("every place has an address that leads back to it", () => {
     [{ place: "apps" }, "apps&bare=1"],
     [{ place: "apps", id: "app_1", pageId: "pg_1" }, "apps&bare=1#app=app_1&page=pg_1"],
     [{ place: "automations" }, "apps&bare=1#automations"],
+    [{ place: "schedules" }, "apps&bare=1#schedules"],
+    [{ place: "schedules", id: "trg_1" }, "apps&bare=1#schedules=trg_1"],
     [{ place: "scripted", id: "daily" }, "apps&bare=1#scripted=daily"],
     [{ place: "clips", id: "clip_1" }, "clips&bare=1#clip=clip_1"],
     [{ place: "memory" }, "memory&bare=1"],
@@ -41,6 +43,7 @@ test("a page names what it shows", () => {
   const viewDetail = { section: "apps" as const, entityId: "app_1" };
   expect(shownPlace("apps", { ...state, viewDetail })).toEqual({ place: "apps", id: "app_1" });
   expect(shownPlace("apps", { ...state, appsMode: "automations", viewDetail })).toEqual({ place: "automations" });
+  expect(shownPlace("apps", { ...state, appsMode: "schedules", viewDetail })).toEqual({ place: "schedules" });
   expect(shownPlace("clips", { ...state, viewDetail })).toEqual({ place: "clips" });
 });
 

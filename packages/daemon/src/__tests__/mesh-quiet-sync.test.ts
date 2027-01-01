@@ -60,7 +60,7 @@ function fixture(source: TestDaemon) {
   const internal = core.createThread({ roleId: role.id, title: "internal", kind: "system_internal" });
   const task = core.createTask({ title: "Synthetic task", status: "working" });
   core.tasks.postMessage(task.id, { content: "first", authorType: "agent", authorId: role.id });
-  // No such pod, so neither daemon executes these runs.
+  // No such pod, so neither daemon executes these runs, and only plain ops can change them.
   const start = (threadId: string) => core.startRun({ agentId: role.id, threadId, targetPodId: newId("pod") });
   return {
     core, role, thread, untitled, internal, task, start,
@@ -86,8 +86,8 @@ const QUIET: Record<string, { write: (f: Fixture) => void; event?: HelmStreamEve
   "owner message in a titled chat": { write: (f) => void reply(f, f.thread.id, "owner"), event: "message.created" },
   "task message": { write: (f) => void f.core.tasks.postMessage(f.task.id, { content: "more", authorType: "agent", authorId: f.role.id }), event: "message.created" },
   "new run": { write: (f) => void f.start(f.thread.id), event: "run.started" },
-  "run patch": { write: (f) => void f.core.updateRunStatus(f.run.id, "running"), event: "run.updated" },
-  "run end": { write: (f) => void f.core.updateRunStatus(f.run.id, "completed"), event: "run.finished" },
+  "run patch": { write: (f) => f.commit("agent_runs", f.run.id, "patch", { status: "running" }), event: "run.updated" },
+  "run end": { write: (f) => f.commit("agent_runs", f.run.id, "patch", { status: "completed" }), event: "run.finished" },
   "new project": { write: (f) => void f.core.createProject({ name: "Second project" }), event: "project.created" },
   "project patch": { write: (f) => void f.core.updateProject({ id: f.project.id, name: "Renamed project" }), event: "project.updated" },
   skill: { write: (f) => f.commit("skills", f.core.skills.list()[0]!.id, "patch", { title: "Renamed skill" }), event: "skill.updated" },
@@ -106,7 +106,7 @@ const RELOAD: Record<string, (f: Fixture) => void> = {
     createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z",
   }),
   "an owner message in a chat titled by its first question": (f) => void reply(f, f.untitled.id, "owner"),
-  "a run on a hidden internal thread": (f) => void f.core.updateRunStatus(f.hiddenRun.id, "running"),
+  "a run on a hidden internal thread": (f) => f.commit("agent_runs", f.hiddenRun.id, "patch", { status: "running" }),
   "a soft-deleted project": (f) => f.commit("projects", f.project.id, "patch", { deleted_at: "2026-12-02T00:00:00.000Z" }),
   "a delete": (f) => f.commit("threads", f.untitled.id, "delete"),
   "a delete of a quiet setting": (f) => f.commit("settings", `setting:${DICTATION_HISTORY_SETTING_KEY}`, "delete"),

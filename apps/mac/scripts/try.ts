@@ -158,7 +158,7 @@ Bun.serve({
     if (method === "threads.create") return Response.json({ result: { thread: { id: params.id } } });
     if (method === "threads.send") return how === "loses" ? new Response("gone", { status: 502 }) : Response.json({ result: { message: { id: params.messageId } } });
     if (method === "threads.message") return Response.json({ result: { message: { id: params.messageId } } });
-    if (method.startsWith("system.update_")) return Response.json({ result: { repo: "example/helm", latestVersion: "9.9.9", autoUpdate: false, desktopPlatforms: ["darwin-arm64", "darwin-arm64-small"], pods: [{ phase: "available" }], clients: [] } });
+    if (method.startsWith("system.update_")) return Response.json({ result: { repo: "example/helm", latestVersion: "9.9.9", autoUpdate: false, desktopPlatforms: ["darwin-arm64"], pods: [{ phase: "available" }], clients: [] } });
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
@@ -250,14 +250,14 @@ const says = (label: string) => until(`the pill says ${label}`, () => pill()?.la
 const clipboard = () => run("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.pasteboardWithName("dev.helm.mac.test").stringForType("public.utf8-plain-text"))']).stdout.trim();
 const helmRuns = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && log().some((line) => line.msg === "hotkey" && line.data.who === "dictation"));
 /** GitHub with one release: the built app as 9.9.9. The connection breaks once, in the middle of the disk image. */
-function github(right = true, id = "dev.helm.mac.test", version = "9.9.9", small = true) {
-  const next = join(room, "next/Helm Test.app"), image = join(room, "next.dmg"), name = "Helm-Small_9.9.9_aarch64.dmg";
+function github(right = true, id = "dev.helm.mac.test", version = "9.9.9", minOs = "15.0") {
+  const next = join(room, "next/Helm Test.app"), image = join(room, "next.dmg"), name = "Helm_9.9.9_aarch64.dmg";
   mkdirSync(join(room, "next"));
   for (const [program, args] of [
     ["cp", ["-c", "-R", built, next]],
     ["plutil", ["-replace", "CFBundleShortVersionString", "-string", version, join(next, "Contents/Info.plist")]],
     ["plutil", ["-replace", "CFBundleIdentifier", "-string", id, join(next, "Contents/Info.plist")]],
-    ...(small ? [] : [["plutil", ["-remove", "HelmSmallApp", join(next, "Contents/Info.plist")]] as const]),
+    ["plutil", ["-replace", "LSMinimumSystemVersion", "-string", minOs, join(next, "Contents/Info.plist")]],
     ["codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", "--entitlements", join(mac, "Helm.entitlements"), next]],
     ["hdiutil", ["create", "-quiet", "-srcfolder", join(room, "next"), "-format", "ULFO", image]],
   ] as const) { const did = run(program, [...args]); if (did.status !== 0) throw new Error(`${program}: ${did.stderr}`); }
@@ -1082,7 +1082,7 @@ const parts: Record<string, () => Promise<void>> = {
   /** "Update entire network", or an automatic one: helmd tells every app that listens to its events. */
   told: () => update(undefined, () => {
     const from = "https://github.com/example/helm/releases/download/v9.9.9";
-    return happens({ type: "system.update.client_command", command: { commandId: "c1", targetVersion: "9.9.9", sha256SumsUrl: `${from}/SHA256SUMS.txt`, assets: [["darwin-arm64", "Helm"], ["darwin-arm64-small", "Helm-Small"]].map(([platform, app]) => ({ platform, name: `${app}_9.9.9_aarch64.dmg`, url: `${from}/${app}_9.9.9_aarch64.dmg` })) } });
+    return happens({ type: "system.update.client_command", command: { commandId: "c1", targetVersion: "9.9.9", sha256SumsUrl: `${from}/SHA256SUMS.txt`, assets: [{ platform: "darwin-arm64", name: "Helm_9.9.9_aarch64.dmg", url: `${from}/Helm_9.9.9_aarch64.dmg` }] } });
   }),
   /** An update waits for the end of a recording, and for its way to helmd. */
   async patient() {
@@ -1099,13 +1099,13 @@ const parts: Record<string, () => Promise<void>> = {
   },
   /** A download that isn't what the release says is never put in. */
   tampered: () => refused(/isn't what the release says/, false),
-  /** Nor is somebody else's app, or another version, or the Electron app, however right its checksum. */
+  /** Nor is somebody else's app, another version, or a build needing a newer macOS, however right its checksum. */
   async foreign() {
     await refused(/signature of the new Helm isn't right/, true, "com.example.somebody-else");
     await end();
     await refused(/another version of Helm/, true, "dev.helm.mac.test", "0.0.1");
     await end();
-    await refused(/Helm's other Mac app in it/, true, "dev.helm.mac.test", "9.9.9", false);
+    await refused(/requires macOS 99\.0 or newer/, true, "dev.helm.mac.test", "9.9.9", "99.0");
   },
   /** What a crash left behind is sent at the next start, once, and not when that is turned off. */
   async reports() {

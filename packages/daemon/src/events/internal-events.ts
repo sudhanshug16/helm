@@ -1,23 +1,28 @@
-import type { HelmCore, IngestEventInput } from "@helm/core";
-import type { AgentRun, PodId, PodStatus } from "@helm/protocol";
-import type { Logger } from "../util/log";
-import type { EventBus } from "./bus";
+import type { HelmCore } from "@helm/core";
+import type { AgentRun, PodId, Task } from "@helm/protocol";
+import type { TriggerEvent, TriggerEvents } from "../triggers/events";
+import { errorMessage, type Logger } from "../util/log";
 
 const OVERDUE_INTERVAL_MS = 5 * 60_000;
 const PEER_CHECK_INTERVAL_MS = 15_000;
-const COOLDOWN_MS = 10 * 60_000;
+/** Shorter than this, a computer was not away: one that wakes up, or loses its network, does not hear the others for a moment. */
+const AWAY_MS = 60_000;
+/** A computer that comes and goes is one event in this time. */
+const AWAY_AGAIN_MS = 10 * 60_000;
 
 interface InternalEventsOptions {
   core: HelmCore;
-  bus: EventBus;
+  events: TriggerEvents;
   logger: Logger;
-  isAnchor: () => boolean;
-  cooldownMs?: number;
+  /** Whether this pod tells what every pod can see. */
+  leads: () => boolean;
 }
 
-/** Converts local lifecycle changes and observed peer expiry into routable events. */
+/** What happens in Helm itself, for triggers: a turn that failed, a task that changed or is overdue, a computer that went away. */
 export class InternalEvents {
-  private readonly peerStatuses = new Map<PodId, PodStatus>();
+  private readonly online = new Map<PodId, boolean>();
+  /** Computers that went away and were not told of yet, and since when. */
+  private readonly gone = new Map<PodId, number>();
   private unsubscribe?: () => void;
   private overdueTimer?: ReturnType<typeof setInterval>;
   private peerTimer?: ReturnType<typeof setInterval>;
@@ -27,29 +32,24 @@ export class InternalEvents {
   start(background = true): void {
     if (this.unsubscribe) return;
     const { core } = this.opts;
-    for (const pod of core.listPods().pods) this.peerStatuses.set(pod.id, pod.status);
+    for (const { podId, online } of core.listPods().computers) this.online.set(podId, online);
     this.unsubscribe = core.subscribe((event, remote) => {
-      if (event.type === "run.finished" && event.run.status === "failed") {
-        const thread = core.getThread(event.run.threadId);
-        // Background handoffs report back in their parent chat; hidden internal requests surface to their caller.
-        if (!thread?.handoff && thread?.kind !== "system_internal") this.runFailed(event.run, remote);
-      }
+      // The computer where it happened tells it.
+      if (!remote && event.type === "run.finished" && event.run.status === "failed") this.runFailed(event.run);
       if (!remote && event.type === "task.updated" && event.changed.includes("status")) {
-        const { id, key, title, status, updatedAt, ownerRoleId, projectId } = event.task;
+        const { id, status, updatedAt } = event.task;
         if (status === "blocked" || status === "in_review") {
-          this.emit({
-            channelOrRepo: `task.status.${status}`,
-            dedupeKey: `task.status:${id}:${status}:${updatedAt}`,
-            summary: `${key} ${title} -> ${status}`,
-            payload: { taskId: id, key, status, ownerRoleId, projectId },
-          });
+          this.offer(`task.${status}`, `task.status:${id}:${status}:${updatedAt}`, this.project(event.task), `${event.task.key} ${event.task.title} -> ${status}`, event.byRunId);
         }
       }
       if (event.type === "pod.status") this.checkPeers();
     });
     if (background) {
       this.overdueTimer = setInterval(() => this.checkOverdue(), OVERDUE_INTERVAL_MS);
-      this.peerTimer = setInterval(() => this.checkPeers(), PEER_CHECK_INTERVAL_MS);
+      this.peerTimer = setInterval(() => {
+        core.announcePods();
+        this.checkPeers();
+      }, PEER_CHECK_INTERVAL_MS);
     }
   }
 
@@ -58,74 +58,60 @@ export class InternalEvents {
     this.unsubscribe = undefined;
     clearInterval(this.overdueTimer);
     clearInterval(this.peerTimer);
-    this.peerStatuses.clear();
+    this.online.clear();
+    this.gone.clear();
   }
 
   checkOverdue(): void {
-    if (!this.opts.isAnchor()) return;
-    const now = this.opts.core.clock().toISOString();
-    const day = now.slice(0, 10);
-    for (const task of this.opts.core.tasks.listOverdue(now)) {
-      this.emit({
-        channelOrRepo: "task.overdue",
-        dedupeKey: `task.overdue:${task.id}:${day}`,
-        summary: `${task.key} ${task.title} is overdue`,
-        payload: { taskId: task.id, key: task.key, status: task.status, projectId: task.projectId },
-      });
+    const { core, leads } = this.opts;
+    if (!leads()) return;
+    const now = core.clock().toISOString();
+    for (const task of core.tasks.listOverdue(now)) {
+      this.offer("task.overdue", `task.overdue:${task.id}:${now.slice(0, 10)}`, this.project(task), `${task.key} ${task.title} is overdue`);
     }
   }
 
   checkPeers(): void {
-    const { core } = this.opts;
+    const { core, leads } = this.opts;
     const now = core.clock().getTime();
-    for (const pod of core.listPods().pods) {
-      if (pod.id === core.podId) continue;
-      const previous = this.peerStatuses.get(pod.id);
-      this.peerStatuses.set(pod.id, pod.status);
-      if (previous !== "online" || pod.status !== "offline") continue;
-      this.emit({
-        channelOrRepo: "pod.offline",
-        dedupeKey: `pod.offline:${pod.id}:${Math.floor(now / (this.opts.cooldownMs || COOLDOWN_MS))}`,
-        summary: `Pod ${pod.name} went offline`,
-        payload: { podId: pod.id, podName: pod.name },
-      }, { field: "podId", key: pod.id });
+    for (const { podId, online } of core.listPods().computers) {
+      if (podId === core.podId) continue;
+      if (online) this.gone.delete(podId);
+      else if (this.online.get(podId)) this.gone.set(podId, now);
+      this.online.set(podId, online);
+    }
+    for (const [podId, since] of this.gone) {
+      // Keep the entry while this computer does not lead (e.g. while the Hub is silent) and look again once it does.
+      if (now - since < AWAY_MS || !leads()) continue;
+      this.gone.delete(podId);
+      const name = core.podName(podId) ?? podId;
+      this.offer("computer.offline", `pod.offline:${podId}:${Math.floor(since / AWAY_AGAIN_MS)}`, name, `${name} went offline`);
     }
   }
 
-  private runFailed(run: AgentRun, remote: boolean): void {
+  private runFailed(run: AgentRun): void {
     const { core } = this.opts;
-    // The trigger inbox is pod-local. Let the pod that ingested an event
-    // classify the failure, even when another pod executed the run.
-    if (run.triggerEventId) {
-      const trigger = core.events.getEvent(run.triggerEventId);
-      if (!trigger || trigger.source === "internal") return;
-    } else if (remote || run.podId !== core.podId) {
-      return;
-    }
-    const name = core.roles.get(run.agentId)?.name ?? run.agentId;
-    const error = run.error ?? "Unknown error";
-    this.emit({
-      channelOrRepo: "run.failed",
-      dedupeKey: `run.failed:${run.id}`,
-      summary: `${name} failed: ${error}`,
-      payload: { runId: run.id, agentId: run.agentId, threadId: run.threadId, taskId: run.taskId, error },
-    }, { field: "agentId", key: run.agentId });
+    const thread = core.getThread(run.threadId);
+    // A background agent reports back in the chat that started it, and a hidden request to what asked for it.
+    if (!thread || thread.handoff || thread.kind === "system_internal") return;
+    const task = run.taskId ? core.tasks.get(run.taskId) : undefined;
+    this.offer("run.failed", `run.failed:${run.id}`, this.project({ projectId: thread.projectId ?? task?.projectId }),
+      `A turn in "${thread.title || "Untitled"}" (${thread.id}, ${run.id}) failed: ${run.error ?? "Unknown error"}`, run.id);
   }
 
-  private emit(
-    event: Omit<IngestEventInput, "source" | "connectorId"> & { channelOrRepo: string },
-    scope?: { field: "agentId" | "podId"; key: string },
-  ): void {
-    const { bus, core, logger } = this.opts;
+  private project({ projectId }: Pick<Task, "projectId">): string {
+    return (projectId && this.opts.core.getProject(projectId)?.slug) || "global";
+  }
+
+  private offer(what: string, key: string, about: string, text: string, causedBy?: TriggerEvent["causedBy"]): void {
+    const { core, events, logger } = this.opts;
     try {
-      const connectorId = bus.ensureConnector("internal", "Internal").id;
-      if (scope) {
-        const since = new Date(core.clock().getTime() - (this.opts.cooldownMs ?? COOLDOWN_MS)).toISOString();
-        if (core.events.hasRecentInternalEvent(connectorId, event.channelOrRepo, scope, since)) return;
-      }
-      bus.ingest({ ...event, source: "internal", connectorId });
+      events.offer({
+        key, topic: `helm.${what}`, about, at: core.clock().toISOString(), causedBy,
+        author: { type: "system", id: "helm", name: "Helm" }, text: `[helm ${what}] ${text}`,
+      });
     } catch (error) {
-      logger.error("internal lifecycle event failed", { dedupeKey: event.dedupeKey, error: String(error) });
+      logger.error("an event of Helm itself was lost", { topic: what, key, error: errorMessage(error) });
     }
   }
 }

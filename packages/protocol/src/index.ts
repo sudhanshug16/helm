@@ -51,3 +51,6 @@ export * from "./studio";
 export * from "./observability";
 export * from "./sentry-envelope";
 export * from "./activity";
+export * from "./run-continuity";
+export * from "./when";
+export * from "./triggers";

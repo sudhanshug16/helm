@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import { matchRoutingRule, type DiagnosticIssue, type DiagnosticsResult, type McpServerConfig } from "@helm/protocol";
+import type { DiagnosticIssue, DiagnosticsResult, McpServerConfig } from "@helm/protocol";
 import { redactTokens } from "../agents/self-config-tools";
 import type { T3CodeIntegration } from "../integrations/t3-code";
 import { SecretStore } from "../secrets";
@@ -40,9 +40,10 @@ export async function diagnostics({ core, secrets, mcpServers, t3Code, memoryPro
   }
 
   for (const connector of core.listConnectors().connectors) {
-    if (!connector.enabled) continue;
+    // Only Slack signs in and keeps a connection. The others take what comes.
+    if (!connector.enabled || connector.kind !== "slack") continue;
     const target = `Connector ${connector.name}`;
-    const missing = checkRefs(target, connector.config);
+    const missing = checkRefs(target, [connector.config.appToken, connector.config.botToken]);
     if (connector.status === "error" || connector.status === "disconnected") {
       issues.push({
         kind: "connector_unavailable", target,
@@ -57,22 +58,7 @@ export async function diagnostics({ core, secrets, mcpServers, t3Code, memoryPro
     if (server.enabled) checkRefs(`MCP server ${server.name || server.id}`, [server.env, server.headers]);
   }
 
-  const rules = core.listRoutingRules().rules.filter((rule) => rule.action === "ignore" || core.getRole(rule.targetRoleId));
-  const events = core.listEvents({ status: "pending", limit: 30 }).items;
-  for (const event of events) {
-    if (event.source === "internal" && !rules.some((rule) => rule.enabled && rule.source === "internal")) continue;
-    const rule = matchRoutingRule(rules, event);
-    issues.push({
-      kind: "pending_event", target: event.id,
-      message: `A ${event.source} event from ${event.channelOrRepo || "(no channel)"} is waiting to be routed.`,
-      cause: rule ? `The rule "${rule.name}" matches this event now.` : "No enabled rule matches this source and channel.",
-    });
-  }
   if (!core.getDefaultRoleId()) issues.push({ kind: "missing_default_agent", target: core.podId, message: "Helm is not set up on this pod: choose Helm's model to receive general requests." });
-  if (core.listEvents({ limit: 50 }).items.some((event) => event.source !== "internal") &&
-      !rules.some((rule) => rule.enabled && rule.source === "all" && rule.matchPattern === "**" && core.getRole(rule.targetRoleId))) {
-    issues.push({ kind: "missing_catch_all", target: core.podId, message: "Events are arriving without a catch-all routing rule." });
-  }
 
   const recent = core.clock().getTime() - 24 * 60 * 60_000;
   for (const run of core.listRuns({ status: ["failed"], limit: 20 }).items) {

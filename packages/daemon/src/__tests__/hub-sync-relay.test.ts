@@ -71,6 +71,69 @@ async function twoPods(targetFetch?: typeof fetch, sourceFetch?: typeof fetch) {
   return { source: await pod(sourceFetch), target: await pod(targetFetch) };
 }
 
+describe("a request whose answer never comes", () => {
+  /** Of the requests that `hangs` names, the next one is never answered; it ends only when its sender gives up. */
+  function swallows() {
+    const state = { hangs: undefined as string | undefined, swallowed: 0, body: false };
+    const podFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!state.hangs || !url.includes(state.hangs)) return fetch(input, init);
+      state.hangs = undefined;
+      state.swallowed++;
+      const gaveUp = new Promise<never>((_, failed) => init?.signal?.addEventListener("abort", () => failed(init.signal!.reason), { once: true }));
+      if (!state.body) return gaveUp;
+      return new Response(new ReadableStream({ start: (c) => { c.enqueue(new TextEncoder().encode("{")); void gaveUp.catch((e) => c.error(e)); } }));
+    }) as typeof fetch;
+    return { state, podFetch };
+  }
+  const limits = (daemon: HelmDaemon, scale: number) => { (daemon.hubSync as unknown as { deps: { limitScale?: number } }).deps.limitScale = scale; };
+
+  for (const path of ["/api/sync/ops", "/api/sync/cursor", "/api/sync/files/manifest", "/api/sync/secrets"]) for (const body of [false, true]) {
+    test(`${path}${body ? ", which stops in the middle," : ""} holds up nothing for long`, async () => {
+      const { state, podFetch } = swallows();
+      const { source, target } = await twoPods(podFetch);
+      limits(target, 0.01); // 150 ms instead of 15 s
+      Object.assign(state, { hangs: path, body });
+      const first = target.hubSync.syncNow().catch(() => undefined);
+      await until(() => state.swallowed === 1);
+      const thread = source.core.createThread({ title: "Written meanwhile" });
+      await source.hubSync.syncNow();
+      const startedAt = Date.now();
+      await first;
+      await target.hubSync.prepareForAgentTurn();
+      expect(target.core.getThread(thread.id)?.title).toBe("Written meanwhile");
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+    });
+  }
+
+  test("what was asked before the computer slept is dropped, and the sync after it goes through", async () => {
+    const { state, podFetch } = swallows();
+    const { source, target } = await twoPods(podFetch);
+    state.hangs = "/api/sync/ops";
+    const first = target.hubSync.syncOps().then(() => "done", () => "dropped");
+    await until(() => state.swallowed === 1);
+    const thread = source.core.createThread({ title: "Written meanwhile" });
+    await source.hubSync.syncNow();
+    target.hubSync.dropRequests();
+    expect(await first).toBe("dropped");
+    await target.hubSync.syncOps();
+    expect(target.core.getThread(thread.id)?.title).toBe("Written meanwhile");
+  });
+
+  test("a file that stops coming is given up, and comes with the next sync", async () => {
+    const { state, podFetch } = swallows();
+    const { source, target } = await twoPods(podFetch);
+    limits(target, 0.01);
+    writeFileSync(join(source.hubSync.getCloudFolderPath(), "report.md"), "the report");
+    await source.hubSync.syncNow();
+    Object.assign(state, { hangs: "/api/sync/files/content", body: true });
+    await target.hubSync.syncNow();
+    expect(state.swallowed).toBe(1);
+    await target.hubSync.syncNow();
+    expect(readFileSync(join(target.hubSync.getCloudFolderPath(), "report.md"), "utf8")).toBe("the report");
+  });
+});
+
 describe("ops pulled from Helm Hub", () => {
   test("a turn, and the flush after one, have their messages synced while a sync is moving files", async () => {
     // Holds the target's sync once it is past its messages.
@@ -603,5 +666,24 @@ describe("what a message or a turn needs from another machine", () => {
     await expect(target.hubSync.syncNow()).rejects.toThrow("Update the Hub");
     expect(target.hubSync.getStatus().lastError).toContain("This Helm Hub is older than Helm on this computer");
     expect(target.hubSync.turnNotice()).toContain("Update the Hub");
+  });
+
+  test("unsentFiles reuses its result while the Cloud folder is unchanged and re-scans after edits or when fresh", async () => {
+    const { source } = await twoPods();
+    await source.hubSync.syncNow();
+    const first = await source.hubSync.unsentFiles();
+    expect(first).toEqual([]);
+    // Unchanged: returns the exact cached array when the watcher is active (no disk scan).
+    const second = await source.hubSync.unsentFiles();
+    expect(second).toEqual([]);
+    const watch = (source.hubSync as unknown as { cloudWatch?: { failed: boolean } }).cloudWatch;
+    if (watch && !watch.failed) expect(second).toBe(first);
+
+    // Writing a new file invalidates the watcher (or fresh scan sees it right away).
+    writeFileSync(join(source.hubSync.getCloudFolderPath(), "new-note.md"), "hello");
+    const fresh = await source.hubSync.unsentFiles({ fresh: true });
+    expect(fresh.map((f) => f.path)).toEqual(["new-note.md"]);
+    await source.hubSync.syncNow();
+    expect(await source.hubSync.unsentFiles()).toEqual([]);
   });
 });

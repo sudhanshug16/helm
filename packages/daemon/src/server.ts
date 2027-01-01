@@ -1,5 +1,7 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerAutomationAndHubTools } from "./agents/automation-tools";
+import { registerTriggerTools } from "./agents/trigger-tools";
+import { registerWaitTool } from "./continuity/wait-tool";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
@@ -14,7 +16,6 @@ import {
   saveFile,
 } from "./files/cloud-folder-sync";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, unseenCommands, type HubTemplateDeps } from "./hub/template";
-import { AutomationCronRunner } from "./automations/cron";
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
 import { StudioService } from "./studio/service";
@@ -42,7 +43,10 @@ import {
   MAX_CLIP_UPLOAD_BYTES,
   MAX_SYNC_FILE_BYTES,
   APP_KEY_HEADER,
+  HUB_RUN_BEAT_PATH,
+  HUB_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  toolValueBudget,
   templateCommands,
   type HelmServerFrame,
   type HelmStreamEvent,
@@ -59,14 +63,18 @@ import {
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, statSync } from "node:fs";
-import { arch, platform, tmpdir } from "node:os";
+import { arch, networkInterfaces, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessAccess } from "./acp/access";
 import { discoverAcpAgents } from "./acp/discover";
+import { runTiming, RunContinuity, type RunTiming } from "./continuity";
+import { Computers, harnessRuns } from "./continuity/computers";
+import { CheckpointStore } from "./continuity/store";
+import type { RunHub } from "./continuity/hub-link";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
 import { cloudPodSection } from "./agents/cloud-pod";
-import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
+import { AgentRuntime, isSystemInternalEvent, LIVE_TOOL_BUDGET_CHARS } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
@@ -78,15 +86,13 @@ import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
-import { EventBus } from "./events/bus";
 import { ChatTitler } from "./agents/chat-titler";
 import { InternalEvents } from "./events/internal-events";
-import { CronScheduler } from "./events/connectors/cron";
 import { GithubConnector } from "./events/connectors/github";
+import { seedConnector } from "./events/connectors/config";
 import { SlackConnector } from "./events/connectors/slack";
 import { SlackSessionStore } from "./slack/session";
 import { SlackWorkspaceClient, slackFilesDir } from "./slack/client";
-import { handleGenericWebhook } from "./events/connectors/webhook";
 import { LlmRouter, type LlmProvider } from "./llm/router";
 import { McpServer } from "./mcp/server";
 import { createMeshAwareMcpFetch, handleMeshMcpProxy, MESH_MCP_PROXY_PATH, MeshMcpProxyRejected } from "./mesh/mcp-proxy";
@@ -104,6 +110,8 @@ import {
 } from "./mesh/sync-manager";
 import { detectTailscaleIpv4 } from "./mesh/tailscale";
 import { handleRpc } from "./rpc/daemon-rpc";
+import { Triggers, type Desk } from "./triggers";
+import { TriggerEvents } from "./triggers/events";
 import { SecretStore } from "./secrets";
 import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
 import { STUDIO_MESH_SETTING_PREFIX } from "./studio/mesh-sync";
@@ -112,7 +120,7 @@ import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
-import { DEFAULT_MAX_BODY_BYTES, limitBody, MAX_WEBHOOK_BODY_BYTES, readJson } from "./util/body-limit";
+import { DEFAULT_MAX_BODY_BYTES, limitBody, readJson } from "./util/body-limit";
 import { compressReply } from "./util/compress-reply";
 import { escapeHtml } from "./util/html";
 import { createLogger, errorMessage, type Logger } from "./util/log";
@@ -150,7 +158,7 @@ export interface HelmDaemonOptions {
   oldMemorySettleMs?: number;
   slackWebSocket?: typeof WebSocket;
   logger?: Logger;
-  /** Start background loops (mesh sync, cron, Slack socket mode). Default true. */
+  /** Start background loops (mesh sync, triggers, Slack socket mode). Default true. */
   background?: boolean;
   /** This machine's Tailscale IPv4 (default: network interfaces, then `tailscale ip -4`). Injected by tests. */
   detectTailscaleIp?: () => Promise<string | undefined>;
@@ -184,6 +192,8 @@ export interface HelmDaemonOptions {
   probeHarnesses?: boolean;
   /** Report an unhandled HTTP handler error (5xx) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
+  /** How often this pod beats, and when it takes over (tests shorten these). Given: also without `background`. */
+  runTiming?: Partial<RunTiming>;
   /** Test-only: allow loopback `advertiseUrl`s in Hub automatic mesh discovery. */
   allowLoopbackHubMesh?: boolean;
 }
@@ -198,7 +208,8 @@ export interface DaemonListener {
 }
 
 type WsData =
-  | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  /** `local`: from this computer. */
+  | { kind: "events"; local: boolean; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "ardia" }
   /** Helm's former Chrome extension. */
   | { kind: "retired" }
@@ -255,6 +266,10 @@ export class HelmDaemon {
   /** Files attached to chat messages (`<dataDir>/attachments`; a temp dir for in-memory pods). */
   readonly attachments: AttachmentStore;
   readonly runtime: AgentRuntime;
+  /** Turns that go on when a computer sleeps or stops. */
+  readonly continuity: RunContinuity;
+  /** Which computers can run which harnesses and folders. */
+  private readonly computers: Computers;
   /** Which login each harness runs with, and which harnesses can run here. */
   readonly harnessAccess: HarnessAccess;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
@@ -265,7 +280,7 @@ export class HelmDaemon {
   readonly oldMemory: OldMemoryKeeper;
   /** Summarizes new side chats' placeholder titles after the first owner message (`chat_title`). */
   readonly chatTitler: ChatTitler;
-  readonly bus: EventBus;
+  readonly triggerEvents: TriggerEvents;
   readonly internalEvents: InternalEvents;
   readonly slack: SlackConnector;
   /** Owner's Slack browser session (pod-local secret) + bot-token fallback for the native `slack_*` tools. */
@@ -274,7 +289,10 @@ export class HelmDaemon {
   readonly github: GithubConnector;
   /** First-party GitHub PR watcher & shared webhook/poll event delivery pipeline. */
   readonly githubPrWatcher: GithubPrWatcher;
-  readonly cron: CronScheduler;
+  /** What the triggers may ask about computers. */
+  readonly desk: Desk;
+  /** Schedules, reminders and events that start Helm. */
+  readonly triggers: Triggers;
   readonly mesh: SyncManager;
   readonly updates: UpdateManager;
   readonly meshPeers: MeshPeerStore;
@@ -298,14 +316,13 @@ export class HelmDaemon {
   /** Git-backed Deterministic Automations workspace (`<dataDir>/workspace`). */
   readonly automationStore: AutomationStore;
   readonly automationRunner: AutomationRunner;
-  readonly automationCron: AutomationCronRunner;
   /** Helm Studio Apps: pod-local drafts, published copies and the Live runtime (`<dataDir>/studio`). */
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
   readonly hubClient: HubClient;
   /** Hub data sync relay (OpLog, AES-256-GCM encrypted secrets, chat attachments, and ~/Helm/Cloud). */
   readonly hubSync: HubSyncRelay;
-  /** Routes durable events pulled from Helm Hub (GitHub, Slack, generic webhook sources) into chats & EventBus. */
+  /** Hands what the webhooks at Helm Hub took in to chats, tasks and triggers. */
   readonly hubEventRouter: HubEventRouter;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
   readonly app: Hono<Env>;
@@ -412,7 +429,8 @@ export class HelmDaemon {
       secrets: this.secrets,
       fetch: opts.fetch,
       logger: this.logger,
-      isAnchor: () => this.mesh.isAnchor(),
+      desk: () => this.desk,
+      onEvent: (event) => this.hubEventRouter.handleEvent(event),
       deviceName: () => this.config.podName,
       onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
       cliKeys: () => {
@@ -429,14 +447,8 @@ export class HelmDaemon {
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
       },
-      listAutomations: () => this.automationStore.list().map((s) => s.manifest),
-      runWebhookAutomation: (manifest, event) => this.automationRunner.run(manifest.id, {
-        trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
-      }),
-      onEvent: async (event) => {
-        await this.hubEventRouter.handleEvent(event);
-      },
       syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
+      onSyncNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "automations" }),
       onProviders: () => void this.checkHarnesses(),
     });
     this.automationRunner = new AutomationRunner({
@@ -445,8 +457,6 @@ export class HelmDaemon {
       mcp: this.mcpClients,
       podName: this.config.podName,
       logger: this.logger,
-      notify: (n) => this.emitAutomationEvent("automation.notify", n.title, { ...n }, `automation.notify:${n.runId}:${n.title}`),
-      emit: (topic, payload, src) => this.emitAutomationEvent(`automation.${topic}`, `${src.automationId}: ${topic}`, { ...payload, automationId: src.automationId, runId: src.runId }),
       hub: {
         userId: () => this.hubClient.identity?.userId,
         deviceId: () => this.hubClient.deviceId(),
@@ -465,15 +475,6 @@ export class HelmDaemon {
       sites: () => this.webApps.listApps().map((app) => app.id),
       identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
       core: this.core,
-    });
-    this.automationCron = new AutomationCronRunner({
-      list: () => this.automationStore.list(),
-      run: (source, scheduledFor) => this.automationRunner.runScheduled(source, {
-        trigger: { kind: "cron", eventId: `cron:${source.manifest.id}@${scheduledFor}`, event: { scheduledFor } },
-      }),
-      logger: this.logger,
-      clock: () => this.core.clock(),
-      isAnchor: () => this.mesh.isAnchor(),
     });
     this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined, !!cloudPodSection(env));
     this.android = new AndroidCommandQueue(() => this.core.clock());
@@ -535,7 +536,6 @@ export class HelmDaemon {
       fetch: opts.fetch,
       sync: opts.meshSync,
       onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
-      onAnchorChanged: () => this.reloadConnectors(),
       secrets: this.secrets,
     });
 
@@ -558,7 +558,7 @@ export class HelmDaemon {
         return response.json();
       },
       releases, settings: this.core.settings, repo: env.HELM_UPDATE_REPO?.trim() || undefined,
-      installer: new UpdateInstaller(releases, { env, shutdown: () => this.stop(), ...opts.updateInstaller }),
+      installer: new UpdateInstaller(releases, { env, restarting: () => { this.restarting = true; }, shutdown: () => this.stop(), ...opts.updateInstaller }),
       publish: (event) => this.hub.publish(event),
     });
     // Studio Apps / personal Automations replicated by peers land in pod-local stores.
@@ -576,32 +576,36 @@ export class HelmDaemon {
       }
     }));
 
-    this.bus = new EventBus(this.core, this.logger);
-    this.internalEvents = new InternalEvents({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor() });
-    if (!this.core.events.hasConnectorKind("android")) this.bus.ensureConnector("android", "Android");
+    // `desk` is made below. Nobody asks it before helmd starts.
+    const desk = () => this.desk;
+    this.triggerEvents = new TriggerEvents({ core: this.core, logger: this.logger, get desk() { return desk(); } });
+    this.internalEvents = new InternalEvents({
+      core: this.core, events: this.triggerEvents, logger: this.logger, leads: () => !this.desk.hubSetUp() || this.desk.leads("hub"),
+    });
+    seedConnector(this.core, "android");
     this.slack = new SlackConnector({
       core: this.core,
       secrets: this.secrets,
-      isAnchor: () => this.mesh.isAnchor(),
+      leads: () => this.desk.leads(),
       socketMode: opts.config?.slack?.socketMode !== undefined || env.HELM_SLACK_SOCKET_MODE !== undefined
         ? this.config.slack.socketMode : undefined,
-      bus: this.bus,
+      events: this.triggerEvents,
       logger: this.logger,
       fetch: opts.fetch,
-      signingSecret: this.config.slack.signingSecret,
       botToken: this.config.slack.botToken,
       appToken: this.config.slack.appToken,
       ownerUserId: this.config.slack.ownerUserId,
       botUserId: this.config.slack.botUserId,
       apiBaseUrl: this.config.slack.apiBaseUrl,
       WebSocketImpl: opts.slackWebSocket,
-      clock: () => this.core.clock(),
     });
     this.slackSession = new SlackSessionStore(this.secrets, { botToken: () => this.slack.botToken(), clock: () => this.core.clock() });
     this.slackWorkspace = new SlackWorkspaceClient({
       session: this.slackSession,
       filesDir: slackFilesDir(this.config.dataDir),
       fetch: opts.fetch,
+      onMessageSending: (channel, text) => this.slack.noteSending(channel, text),
+      onMessagePosted: (msg) => this.slack.notePosted(msg),
       // A custom Slack API base (tests / proxies) also disables per-workspace browser endpoints.
       ...(this.config.slack.apiBaseUrl.replace(/\/$/, "") !== "https://slack.com/api" ? { apiBaseUrl: this.config.slack.apiBaseUrl } : {}),
     });
@@ -611,37 +615,43 @@ export class HelmDaemon {
       env,
       fetch: opts.fetch,
       logger: this.logger,
-      isAnchor: () => this.mesh.isAnchor(),
+      chats: this.triggerEvents,
+      leads: () => this.desk.leads(),
       reviewerLogin: () => this.github.reviewerLogin,
       apiBaseUrl: opts.githubApiBaseUrl,
       readGhToken: opts.readGhToken,
     });
     this.github = new GithubConnector({
       core: this.core,
-      bus: this.bus,
+      events: this.triggerEvents,
+      prs: this.githubPrWatcher,
       logger: this.logger,
-      secrets: this.secrets,
-      webhookSecret: this.config.github.webhookSecret,
       reviewerLogin: this.config.github.reviewerLogin,
-      deliverPrWebhook: (eventName, payload, delivery, opts) => this.githubPrWatcher.deliverWebhook(eventName, payload, delivery, opts),
     });
     this.hubEventRouter = new HubEventRouter({
-      core: this.core,
-      bus: this.bus,
-      hubClient: this.hubClient,
+      events: this.triggerEvents,
       github: this.github,
       slack: this.slack,
-      logger: this.logger,
     });
-    this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
+    const hubSetUp = () => {
+      const { enabled, url, syncData } = this.hubClient.getConfig();
+      return enabled && !!url && syncData !== false;
+    };
+    this.desk = {
+      hubSetUp,
+      decides: () => this.continuity.decides(),
+      leads: (among) => this.continuity.leads(among),
+      sync: () => this.continuity.sync(),
+    };
+    const timing = runTiming(env, opts.runTiming);
+    this.triggers = new Triggers({ core: this.core, desk: this.desk, logger: this.logger, lateMs: timing.lateMs });
 
-    this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub);
+    this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub, this.logger);
     this.autoCorrector = new AutoCorrector({
       core: this.core,
-      bus: this.bus,
       secrets: this.secrets,
       logger: this.logger,
-      isAnchor: () => this.mesh.isAnchor(),
+      leads: () => this.desk.leads(),
       slackConnector: () => this.slack.configured.socketMode ? this.slack.connector : undefined,
       reloadSlack: () => this.slack.reload(true),
     });
@@ -729,6 +739,8 @@ export class HelmDaemon {
       discoverAcp: (refresh) => this.discoverAcp(refresh),
       diagnostics: () => this.diagnostics(),
     });
+    registerWaitTool(this.tools, () => this.continuity);
+    registerTriggerTools(this.tools, { core: this.core, triggers: this.triggers });
     registerAutomationAndHubTools(this.tools, {
       core: this.core,
       store: this.automationStore,
@@ -737,7 +749,30 @@ export class HelmDaemon {
       mcpClients: this.mcpClients,
       mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
     });
+    const computers = new Computers({
+      core: this.core,
+      canRun: (config) => harnessRuns(config, {
+        env,
+        llm: this.llm,
+        refused: (preset) => this.harnessAccess.isRefused(preset),
+        ...(this.harnessesChecked && { harnesses: this.harnessAccess.list() }),
+      }),
+      canPublish: (config) => harnessRuns(config, {
+        env,
+        llm: this.llm,
+        refused: (preset) => this.harnessAccess.isRefused(preset),
+        ...(this.opts.probeHarnesses && { harnesses: this.harnessAccess.list() }),
+      }),
+      cloudFolder: () => {
+        const cloud = this.hubSync.getStatus();
+        return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
+      },
+      alwaysOn: env.HELM_CLOUD_POD === "1",
+    });
+    this.computers = computers;
     this.runtime = new AgentRuntime({
+      continuity: () => this.continuity,
+      roleHere: (role) => computers.roleHere(role),
       core: this.core,
       hub: this.hub,
       llm: this.llm,
@@ -746,7 +781,7 @@ export class HelmDaemon {
       maxTurns: this.config.maxAgentTurns,
       resolveAttachment: (attachment) => this.attachments.resolve(attachment),
       cloudWorkspace: {
-        prepareForTurn: () => this.hubSync.prepareForAgentTurn(),
+        prepareForTurn: async () => (this.continuity.hubSilent ? undefined : this.hubSync.prepareForAgentTurn()),
         flushAfterTurn: () => this.hubSync.flushAfterAgentTurn(),
         fetchAttachments: (messages) => this.hubSync.fetchAttachments(messages),
         promptSection: () => this.hubSync.promptSection(),
@@ -759,7 +794,7 @@ export class HelmDaemon {
       connectorSummary: () => {
         const slack = this.slack.configured;
         const slackState = slack.socketMode ? `${this.slack.connectionStatus}${slack.canPost ? "" : ", no bot token"}`
-          : slack.canPost || slack.events ? "configured" : "not configured";
+          : slack.canPost ? "configured" : "not configured";
         const owner = this.slack.ownerUserId;
         return [
           `Connectors: slack (${slackState}), github (${this.github.configured ? "configured" : "not configured"}). Check helm_connector_list only if this looks stale.`,
@@ -780,11 +815,50 @@ export class HelmDaemon {
         access: this.harnessAccess,
       },
     });
+    this.continuity = new RunContinuity({
+      core: this.core,
+      hub: this.hub,
+      logger: this.logger,
+      podName: this.config.podName,
+      store: new CheckpointStore(persistent ? join(this.config.dataDir, "runs") : undefined),
+      runtime: () => this.runtime,
+      computers,
+      runHub: () => this.runHub(),
+      hubSetUp,
+      onLeads: () => {
+        this.reloadConnectors();
+        this.internalEvents.checkPeers();
+      },
+      toolProcesses: () => this.cli.processes(),
+      files: {
+        unsent: (opts) => this.hubSync.unsentFiles(opts),
+        sync: async () => (this.hubSync.active ? this.hubSync.syncNow() : undefined),
+        has: (file) => this.hubSync.hasFile(file),
+      },
+      network: () => Object.values(networkInterfaces()).flatMap((list) => list ?? []).filter((a) => !a.internal && !a.address.startsWith("fe80:")).map((a) => a.address).sort().join(),
+      dropRequests: () => this.hubSync.dropRequests(),
+      forms: this.secretRequests,
+      harnessesReady: () => !this.opts.probeHarnesses || this.harnessesChecked,
+      ensureHarnessesReady: async () => {
+        if (!this.opts.probeHarnesses || this.harnessesChecked) return this.harnessesChecked;
+        await this.checkHarnesses();
+        return this.harnessesChecked;
+      },
+      onHarnessUnavailable: async (harness) => {
+        this.harnessAccess.markRefused(harness);
+        if (this.opts.probeHarnesses) await this.checkHarnesses();
+        this.computers.publish();
+      },
+      hubAccess: () => ({ connected: this.hubClient.isConnected, mode: this.hubClient.agentMode() }),
+      timing,
+    });
+    this.cli.held = (runId) => this.continuity.holds(runId);
+    this.secretRequests.onNews = () => this.continuity.news();
     this.memoryWriter = new MemoryWriter({
       core: this.core,
       complete: (input) => this.runtime.complete(input),
       logger: this.logger,
-      resolveSlackUsers: (ids, teamId) => this.slackWorkspace.lookupUserNames(ids, teamId),
+      resolveSlackUsers: (ids) => this.slackWorkspace.lookupUserNames(ids),
       settleMs: opts.memoryWriterSettleMs,
     });
     this.memoryWriter.start();
@@ -804,7 +878,27 @@ export class HelmDaemon {
       if (p.wake !== false && res.message.authorType === "owner") this.chatTitler.maybeSummarize(p.threadId, p.content);
       return res;
     };
+    handlers["threads.setPod"] = async (p) => ({ thread: this.triggers.setThreadPod(p.threadId, p.podId, p.only) });
     return handlers;
+  }
+
+  /** The Hub that decides which computer works on a turn, while data syncs with it. */
+  private runHub(): RunHub | undefined {
+    const conn = this.hubSync.active ? this.hubClient.getActiveConnection() : undefined;
+    if (!conn) return undefined;
+    const paths = { beat: HUB_RUN_BEAT_PATH, claim: HUB_RUN_CLAIM_PATH };
+    return {
+      id: Bun.hash(`${conn.url} ${conn.apiKey}`).toString(36),
+      post: async (what, body, timeoutMs) => {
+        const res = await (this.opts.fetch ?? fetch)(`${conn.url}${paths[what]}`, {
+          method: "POST", signal: AbortSignal.timeout(timeoutMs), body: JSON.stringify(body),
+          headers: { "content-type": "application/json", authorization: `Bearer ${conn.apiKey}` },
+        });
+        if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+        return res.json();
+      },
+      sync: () => this.hubSync.syncOps(),
+    };
   }
 
   /** Base URL this pod is reachable at (advertised to peers). */
@@ -1223,7 +1317,7 @@ export class HelmDaemon {
       removed.add(pod.baseUrl);
     }
     if (!removed.size) throw new MeshPeerError(`No peer matches ${url ?? podId}.`, "protocol");
-    this.mesh.electAnchor();
+    this.continuity.announceComputers();
     this.syncSharedPods([...[...removed].map((u) => ({ url: u })), ...(podId ? [{ podId }] : [])]);
     return { ok: true as const, removed: [...removed], peers: this.mesh.peerStates(), pods: this.core.listPods().pods };
   }
@@ -1361,26 +1455,6 @@ export class HelmDaemon {
     });
   }
 
-  /** Route an automation notification / emitted event into the event bus as an `internal` event. */
-  private emitAutomationEvent(channel: string, summary: string, payload: Record<string, unknown>, dedupeKey?: string): void {
-    try {
-      const connectorId = this.bus.ensureConnector("internal", "Internal").id;
-      this.bus.ingest({
-        source: "internal",
-        connectorId,
-        dedupeKey: dedupeKey ?? `${channel}:${crypto.randomUUID()}`,
-        actorId: typeof payload.automationId === "string" ? `automation:${payload.automationId}` : "automation",
-        actorName: typeof payload.automationName === "string" ? payload.automationName : "Automation",
-        isOwner: false,
-        channelOrRepo: channel.slice(0, 200),
-        summary: summary.slice(0, 300),
-        payload,
-      });
-    } catch (e) {
-      this.logger.warn("automation event emit failed", { channel, error: errorMessage(e) });
-    }
-  }
-
   /** Non-secret config exported into the automation workspace (`config/`) on hub sync. */
   private configSnapshot(): Record<string, unknown> {
     const hub = this.hubClient?.getConfig();
@@ -1395,7 +1469,6 @@ export class HelmDaemon {
   }
 
   reloadConnectors(): void {
-    this.github.reload();
     this.githubPrWatcher.reload();
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
   }
@@ -1423,7 +1496,6 @@ export class HelmDaemon {
     }
     if (!kind || kind === "automations") {
       try {
-        // The automation cron runner re-reads the store every tick, so imported schedules apply right away.
         this.automationStore.reconcilePersonalFromMesh();
       } catch (e) {
         this.logger.warn("automations mesh reconcile failed", { error: errorMessage(e) });
@@ -1439,10 +1511,10 @@ export class HelmDaemon {
     await this.seedMainAgent();
     this.internalEvents.start(this.opts.background !== false);
     this.runtime.start();
+    this.continuity.start(this.opts.background !== false || !!this.opts.runTiming);
     this.t3McpWatcher.start();
     await Promise.all([this.cdpBrowser.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
-    this.mesh.electAnchor();
     this.reconcileMesh();
     this.syncSharedPods();
     this.startTailscaleWatch();
@@ -1453,8 +1525,7 @@ export class HelmDaemon {
       this.autoCorrector.start();
       const interval = Number(this.env.HELM_UPDATE_CHECK_MS ?? 15 * 60_000);
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 15 * 60_000, process.env.NODE_ENV !== "test");
-      this.cron.start();
-      this.automationCron.start();
+      this.triggers.start();
       this.pruneAutomationRuns();
       this.retentionTimer = setInterval(() => this.pruneAutomationRuns(), 24 * 60 * 60_000);
       this.hubClient.start();
@@ -1473,6 +1544,8 @@ export class HelmDaemon {
     return this;
   }
 
+  private harnessesChecked = false;
+
   /** Look which harnesses can run here now, and put a change in this pod's record for the others. */
   private checkHarnesses(): Promise<void> {
     if (!this.opts.probeHarnesses) return Promise.resolve();
@@ -1484,9 +1557,16 @@ export class HelmDaemon {
       do {
         this.harnessCheckAgain = false;
         const tools = this.keepToolsOnHub();
+        const wasChecked = this.harnessesChecked;
         const before = JSON.stringify(this.harnessAccess.list());
         try {
-          if (JSON.stringify(await this.harnessAccess.refresh()) !== before) this.mesh.registerSelf();
+          const next = JSON.stringify(await this.harnessAccess.refresh());
+          this.harnessesChecked = true;
+          if (next !== before) this.mesh.registerSelf();
+          if (!wasChecked || next !== before) {
+            this.computers.publish();
+            this.continuity.news();
+          }
         } catch (e) {
           this.logger.warn("harness check failed", { error: errorMessage(e) });
         }
@@ -1529,6 +1609,7 @@ export class HelmDaemon {
     if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
     try {
       if (this.core.refreshShippedInstructions()) this.logger.info("updated Helm's instructions to the current shipped text");
+      this.core.seedSlackTrigger();
       if (!this.core.needsDefaultMainAgent()) return;
       const modelConfig = this.opts.mainAgentModel
         ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
@@ -1539,13 +1620,18 @@ export class HelmDaemon {
     }
   }
 
-  async stop(): Promise<void> {
+  /** A new helmd starts as soon as this one stops. */
+  private restarting = false;
+
+  /** `restarting`: a new helmd starts right away and goes on with the running turns; otherwise other computers may. */
+  async stop({ restarting = this.restarting }: { restarting?: boolean } = {}): Promise<void> {
     if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
     clearInterval(this.harnessTimer);
     clearInterval(this.retentionTimer);
     clearTimeout(this.tailscaleWatchTimer);
     this.tailscaleWatchTimer = undefined;
+    await this.continuity.stop({ restarting });
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();
     this.internalEvents.stop();
@@ -1554,13 +1640,11 @@ export class HelmDaemon {
     this.harnessAccess.stop();
     this.secretRequests.stop();
     this.mesh.stop();
-    this.cron.stop();
-    this.automationCron.stop();
+    this.triggers.stop();
     this.hubClient.stop();
     this.hubSync.stop();
     this.githubPrWatcher.stop();
     this.slack.stop();
-    this.github.stop();
     this.memoryWriter.stop();
     this.oldMemory.stop();
     this.chatTitler.stop();
@@ -1591,7 +1675,7 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (server.upgrade(req, { data: { kind: "events", client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -1705,8 +1789,12 @@ export class HelmDaemon {
       data.topics = new Set(frame.topics);
       this.appLink.plugin(ws, data.topics.has("desktop"));
       const missed = frame.sinceSeq === undefined ? [] : this.hub.replay(frame.sinceSeq, data.topics);
-      const live: HelmStreamEvent = { type: "message.live", messages: this.runtime.liveMessages() };
-      if (matchesTopics(live, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event: live });
+      const fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS);
+      const live: HelmStreamEvent = { type: "message.live", messages: [...this.runtime.liveMessages(fit), ...this.continuity.liveMessages(fit)] };
+      const held = this.continuity.heldEvent();
+      for (const event of held.runIds.length ? [live, held] : [live]) {
+        if (matchesTopics(event, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event });
+      }
       if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
       else if (missed.length) data.backlog = { queue: missed, liveChars: 0 };
       data.unsub = this.hub.subscribe((f, json) => {
@@ -1727,7 +1815,7 @@ export class HelmDaemon {
         for (const t of frame.topics) data.topics?.delete(t);
       }
     } else if (frame.kind === "rpc") {
-      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: data.client?.clientId }).then((response) =>
+      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner", local: data.local, updateClientId: data.client?.clientId }).then((response) =>
         this.sendFrame(ws, { kind: "rpc_result", response }),
       );
     }
@@ -1784,7 +1872,6 @@ export class HelmDaemon {
     app.use("*", limitBody((path) =>
       path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
       : path === "/api/files/content" ? MAX_SYNC_FILE_BYTES
-      : path.startsWith("/api/webhooks/") ? MAX_WEBHOOK_BODY_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
     const owner = (c: Context<Env>, opts: { requireBearer?: boolean } = {}) => authenticateOwner(c.req.raw, c.env?.ip, cfg, opts);
@@ -1811,7 +1898,6 @@ export class HelmDaemon {
         listen: this.listeners.map((l) => l.url),
         advertiseUrl: this.advertisedUrl,
         mode: this.mesh.mode,
-        anchorPodId: this.mesh.anchorPodId(),
         activeRuns: active.length,
         /** Work without a run of its own, which stopping helmd would also cut off. */
         activeJobs: this.studio.working + this.automationRunner.running,
@@ -1822,7 +1908,7 @@ export class HelmDaemon {
           managedPlaywright: { available: this.cdpBrowser.available, running: this.cdpBrowser.running },
         },
         peers: this.mesh.peerStates(),
-        pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, isAnchor: p.isAnchor, browsers: p.capabilities.browsers })),
+        pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, browsers: p.capabilities.browsers })),
         connectors: {
           slack: { ...this.slack.configured, socket: this.slack.connectionStatus },
           github: { configured: this.github.configured },
@@ -2103,6 +2189,7 @@ export class HelmDaemon {
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
       const response = await handleRpc(this, body, {
         actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,
+        local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
       });
       const status = response.id ? 200 : 400;
       if (!isCompressible(call?.method) || isLocalCaller(c.req.raw.headers, c.env?.ip, this.tailscaleIp)) return c.json(response, status);
@@ -2152,57 +2239,22 @@ export class HelmDaemon {
       }
       const connector = this.core.events.getConnectorByKind("android", "Android");
       if (!connector?.enabled) return c.json({ ok: false, error: "Android event connector is disabled" }, 403);
-      const r =
-        event.type === "notification_received"
-          ? this.bus.ingest({
-              source: "android_notification",
-              connectorId: connector.id,
-              dedupeKey: idem ?? `${event.notificationKey}@${event.postedAt}`,
-              actorId: event.packageName,
-              actorName: event.appName,
-              // The phone authenticates transport. The notification author is an app or its sender.
-              isOwner: false,
-              channelOrRepo: event.packageName,
-              summary: [event.title, event.text].filter(Boolean).join(" — ").slice(0, 500),
-              payload: { ...event },
-              receivedAt: event.postedAt,
-            })
-          : this.bus.ingest({
-              source: "android_sms",
-              connectorId: connector.id,
-              dedupeKey: idem ?? `${event.from}@${event.receivedAt}`,
-              actorId: event.from,
-              actorName: event.from,
-              isOwner: false,
-              channelOrRepo: event.from,
-              summary: event.body.slice(0, 500),
-              payload: { ...event },
-              receivedAt: event.receivedAt,
-            });
-      return c.json({ ok: true, duplicate: r.duplicate, eventId: r.event.id, status: r.event.status, runId: r.runId }, r.duplicate ? 200 : 202);
+      // The phone is the owner's. What it heard was written by an app or by whoever sent it.
+      const [about, name, at, key, body] = event.type === "notification_received"
+        ? [event.packageName, event.appName, event.postedAt, `${event.notificationKey}@${event.postedAt}`, [event.title, event.text].filter(Boolean).join(" — ")]
+        : [event.from, event.from, event.receivedAt, `${event.from}@${event.receivedAt}`, event.body];
+      const kind = event.type === "notification_received" ? "notification" : "sms";
+      const runIds = this.triggerEvents.offer({
+        key: `android:${idem ?? key}`, topic: `android.${kind}`, about, at,
+        author: { type: "team_member", id: about, name }, text: `[android ${kind} ${about}] ${body}`,
+      });
+      return c.json({ ok: true, runIds }, 202);
     });
     app.get("/api/events/android/commands", (c) => {
       if (!deviceAuth(c)) return unauthorized(c);
       const command = this.android.pickup();
       if (!command) return c.body(null, 204);
       return c.json(command);
-    });
-
-    /* ------------------------------ Webhooks ------------------------------ */
-    app.post("/api/webhooks/slack", async (c) => {
-      const raw = await c.req.text();
-      const r = this.slack.handleHttp(raw, c.req.raw.headers);
-      return c.json((r.body ?? {}) as Record<string, unknown>, r.status as 200);
-    });
-    app.post("/api/webhooks/github", async (c) => {
-      const raw = await c.req.text();
-      const r = this.github.handle(raw, c.req.raw.headers);
-      return c.json(r.body, r.status as 200);
-    });
-    app.post("/api/webhooks/:connectorId", async (c) => {
-      const raw = await c.req.text();
-      const r = handleGenericWebhook({ core: this.core, bus: this.bus, secrets: this.secrets }, c.req.param("connectorId"), raw, c.req.raw.headers);
-      return c.json(r.body, r.status as 200);
     });
 
     /* -------------------------------- Mesh -------------------------------- */

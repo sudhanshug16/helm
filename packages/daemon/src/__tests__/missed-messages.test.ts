@@ -242,26 +242,26 @@ test.each(["acp", "codex-app-server"])("%s: an owner who steers after an event w
   expect(await runtime.waitForRun(one)).toMatchObject({ status: "completed" });
   expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
   const [forOne, forTwo] = prompts().slice(-2);
-  expect(order(forOne!, "OWNER", "EVENT-ONE")).toEqual(["EVENT-ONE", "OWNER"]);
-  expect(forOne).not.toContain("EVENT-TWO");
-  // The first run took the owner's message, so the second has only its own.
-  expect(forTwo).toContain("EVENT-TWO");
-  for (const text of ["OWNER", "EVENT-ONE"]) expect(forTwo).not.toContain(text);
+  // The first queued run answers only its own event; the owner's steering message joins the last queued run so it stays last.
+  expect(forOne).toContain("EVENT-ONE");
+  for (const text of ["OWNER", "EVENT-TWO"]) expect(forOne).not.toContain(text);
+  expect(order(forTwo!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
+  expect(forTwo).not.toContain("EVENT-ONE");
 }, 20_000);
 
-test("a steering message whose queued run is stopped reaches the next run, still as the newest", async () => {
+test("a steering message whose queued run is stopped reaches the next run in order", async () => {
   const { core, runtime } = t.daemon;
   core.upsertRole({ role: template(HARNESSES.acp!.config) });
   const chat = core.createThread({ title: "Steered, then stopped" });
   const busy = event(chat.id, "SLOWSTOP job");
   await streaming(busy);
   const one = event(chat.id, "EVENT-ONE");
-  const two = event(chat.id, "EVENT-TWO");
   const sent = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER ignore events" });
   expect(sent.runId).toBe(one);
+  const two = event(chat.id, "EVENT-TWO");
   await t.rpc("runs.cancel", { runId: one });
   expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
-  expect(order(HARNESSES.acp!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
+  expect(order(HARNESSES.acp!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["OWNER", "EVENT-TWO"]);
 }, 20_000);
 
 test("a message steered into the running turn is not put after the event that waited behind that turn", async () => {
@@ -349,7 +349,7 @@ test("a run stopped, or a role changed, by the sync right before the turn takes 
   const before = lines(LOGS.claude).length;
   beforeTurn = () => {
     pull(cloud, core);
-    for (const run of cloud.listActiveRuns()) if (run.threadId === chat.id) cloud.updateRunStatus(run.id, "cancelled");
+    for (const run of cloud.listActiveRuns()) if (run.threadId === chat.id) cloud.cancelRun(run.id);
     pull(core, cloud);
   };
   const { runId } = await t.rpc("threads.send", { threadId: chat.id, content: "never mind" });
@@ -374,11 +374,10 @@ test("a run that another pod took over during the sync, or while it waited its t
     pull(cloud, core);
     if (model) cloud.upsertRole({ role: { ...helmAgentTemplate(), modelConfig: { ...helmAgentTemplate().modelConfig, model } } });
     const run = cloud.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued")!;
-    // Nothing moves a run yet, so write the change another pod would send.
-    (cloud.runs as any).ctx.oplog.commit("agent_runs", run.id, "patch", { pod_id: cloud.podId });
+    cloud.moveRun(run.id, { podId: cloud.podId, epoch: run.epoch + 1 });
     pull(core, cloud);
   };
-  const settled = (runId: string) => until(() => !(runtime as any).active.has(runId));
+  const settled = (runId: string) => until(() => !runtime.activeRunIds.includes(runId));
 
   // While it waits behind another run.
   const chat = core.createThread({ title: "Taken over" });

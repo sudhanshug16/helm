@@ -46,6 +46,10 @@ export interface SlackWorkspaceClientOptions {
   apiBaseUrl?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Called right before sending a message so Socket Mode echoes arriving mid-request are recognized as Helm's own. */
+  onMessageSending?: (channel: string, text: string) => () => void;
+  /** Called after posting or scheduling a message so Helm never treats its own Slack post as written by the owner. */
+  onMessagePosted?: (msg: { channel: string; ts?: string; text?: string; postAt?: number }) => void;
 }
 
 export interface SlackDownloadedFile {
@@ -699,12 +703,27 @@ export class SlackWorkspaceClient {
       if (input.postAt !== undefined) throw new Error("Slack cannot schedule messages with file attachments");
       const files = [];
       for (const path of input.attachments) files.push(await this.stageUpload(creds, path));
-      await this.call(creds, "files.completeUploadExternal", {
-        files: files.map((f) => ({ id: f.id, title: f.name })),
-        channel_id: channel,
-        thread_ts: threadTs,
-        initial_comment: text.trim() || undefined,
-      });
+      const done = text.trim() ? this.opts.onMessageSending?.(channel, text) : undefined;
+      try {
+        const res = await this.call(creds, "files.completeUploadExternal", {
+          files: files.map((f) => ({ id: f.id, title: f.name })),
+          channel_id: channel,
+          thread_ts: threadTs,
+          initial_comment: text.trim() || undefined,
+        });
+        for (const f of records(res.files)) {
+          const shares = isRecord(f.shares) ? f.shares : undefined;
+          for (const bucket of [shares?.public, shares?.private]) {
+            if (!isRecord(bucket)) continue;
+            for (const entry of records(bucket[channel])) {
+              const ts = str(entry.ts);
+              if (ts) this.opts.onMessagePosted?.({ channel, ts });
+            }
+          }
+        }
+      } finally {
+        done?.();
+      }
       return compactJson({ workspace: this.label(creds), ok: true, channel, threadTs, files: files.map((f) => ({ id: f.id, name: f.name })) });
     }
     const common = {
@@ -718,13 +737,23 @@ export class SlackWorkspaceClient {
     if (input.postAt !== undefined) {
       const postAt = parsePostAt(input.postAt, this.now());
       const res = await this.call(creds, "chat.scheduleMessage", { ...common, post_at: postAt });
+      const ch = str(res.channel) ?? channel;
+      this.opts.onMessagePosted?.({ channel: ch, text, postAt });
       return compactJson({
-        workspace: this.label(creds), ok: true, channel: str(res.channel) ?? channel, scheduledMessageId: str(res.scheduled_message_id),
+        workspace: this.label(creds), ok: true, channel: ch, scheduledMessageId: str(res.scheduled_message_id),
         postAt: new Date(postAt * 1000).toISOString(), threadTs,
       });
     }
-    const res = await this.call(creds, "chat.postMessage", common);
-    return compactJson({ workspace: this.label(creds), ok: true, channel: str(res.channel) ?? channel, ts: str(res.ts), threadTs });
+    const done = this.opts.onMessageSending?.(channel, text);
+    try {
+      const res = await this.call(creds, "chat.postMessage", common);
+      const ch = str(res.channel) ?? channel;
+      const ts = str(res.ts);
+      if (ts) this.opts.onMessagePosted?.({ channel: ch, ts });
+      return compactJson({ workspace: this.label(creds), ok: true, channel: ch, ts, threadTs });
+    } finally {
+      done?.();
+    }
   }
 
   private async stageUpload(creds: SlackCredentials, rawPath: string): Promise<{ id: string; name: string }> {

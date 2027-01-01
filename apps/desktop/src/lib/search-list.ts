@@ -38,7 +38,7 @@ export function placeKey(place: HelmPlace): string {
     case "settings": return place.tab ? `settings:${place.tab}` : "place:settings";
     case "new-chat": case "chats": return `place:${place.place}`;
     default: {
-      const kind = { board: "task", apps: "app", scripted: "automation", automations: "automation", clips: "clip", memory: "memory" }[place.place];
+      const kind = { board: "task", apps: "app", scripted: "automation", automations: "automation", schedules: "schedule", clips: "clip", memory: "memory" }[place.place];
       return place.id ? `${kind}:${place.id}` : `place:${place.place === "scripted" ? "apps" : place.place}`;
     }
   }

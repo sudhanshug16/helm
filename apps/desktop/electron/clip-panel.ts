@@ -78,8 +78,6 @@ export class ClipPanel {
   }
 
   async sources(): Promise<DesktopClipSource[]> {
-    // Asking macOS for pictures before it was allowed would open its prompt by itself.
-    if (this.host.platform === "darwin" && this.host.permissions().screen !== "granted") return [];
     const own = new Set(this.host.ownSources());
     return (await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 320, height: 180 }, fetchWindowIcons: false }))
       .filter((source) => source.name && !own.has(source.id))
@@ -99,13 +97,6 @@ export class ClipPanel {
     const limit = this.host.startMs ?? START_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (this.host.platform === "darwin") {
-        for (const kind of ["microphone", "camera"] as const) {
-          if (!(kind === "microphone" ? options.includeMic : options.mode !== "screen") || this.host.permissions()[kind] === "granted") continue;
-          if ((await this.allow(kind))[kind] !== "granted") throw new Error(`macOS doesn't let Helm use the ${kind}.`);
-        }
-      }
-      // Closed while macOS asked: nothing is recorded any more.
       if (!this.open) return;
       // Away before the first picture is taken.
       this.win!.hide();
@@ -124,9 +115,7 @@ export class ClipPanel {
     }
   }
 
-  /** macOS may open System Settings for this, which the panel must not cover. It comes back to the top when it is opened again. */
   private allow(kind: RecorderPermission): Promise<RecorderView["os"]> {
-    if (this.open && this.host.platform === "darwin") this.win!.setAlwaysOnTop(false);
     return this.host.requestPermission(kind);
   }
 

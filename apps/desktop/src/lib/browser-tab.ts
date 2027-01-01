@@ -103,7 +103,8 @@ function goTo(want: HelmPlace) {
   else if (want.place === "scripted" || want.place === "automations") {
     if (want.id) state.openAutomation(want.id, want.place === "scripted" ? "ui" : "headless");
     else state.setAppsMode(want.place);
-  } else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
+  } else if (want.place === "schedules") state.setAppsMode("schedules");
+  else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
   else if (want.place === "settings") {
     if (want.join) useHelmStore.setState({ hubJoinLink: want.join });
     state.openSettings((want.tab ?? "general") as SettingsTab);
@@ -113,7 +114,7 @@ function goTo(want: HelmPlace) {
 /** Icons by the words of a chat's title, as its tab would have. */
 const PLACE_ICONS: Partial<Record<HelmPlace["place"], [id: string, word: string]>> = {
   "new-chat": ["new", "chat"], board: ["board", "kanban"], settings: ["settings", "settings"], apps: ["apps", "grid"], scripted: ["apps", "grid"],
-  automations: ["automations", "automation"], clips: ["clips", "video"], memory: ["memory", "idea"], chats: ["chats", "timer"],
+  automations: ["automations", "automation"], schedules: ["schedules", "timer"], clips: ["clips", "video"], memory: ["memory", "idea"], chats: ["chats", "timer"],
 };
 
 export function useBrowserTab(target: PopoutTarget) {
@@ -143,7 +144,8 @@ export function useBrowserTab(target: PopoutTarget) {
         }
         const now = useHelmStore.getState(), shown = shownPlace(section, now);
         const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;
-        name(detail || (shown?.place === "automations" ? "Automations" : popoutLabel(target)), shown?.place ?? "board");
+        const label = detail || (shown?.place === "schedules" ? "Schedules" : shown?.place === "automations" ? "Automations" : popoutLabel(target));
+        name(label, shown?.place ?? "board");
         if (!shown || now.mode !== "live") return;
         // Written only when the page moves by itself: an App or clip from the address takes a moment to open.
         const hash = placeHash(shown);

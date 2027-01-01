@@ -29,6 +29,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   let registration: URLSearchParams | undefined;
   let streamId = crypto.randomUUID();
   let live: LiveMessage[] | undefined;
+  let checking: string[] | undefined;
   let syncStatus: DaemonSystemOutput<"mesh.sync_status"> | undefined;
   const page = <T,>(items: T[]) => ({ items });
   const handlers: Partial<Record<RpcMethod, (params: never) => unknown>> = {
@@ -102,12 +103,10 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       return { ok: true, link };
     },
     "runs.list": () => page([]),
-    "mesh.pods.list": () => ({ pods: [] }),
+    "mesh.pods.list": () => ({ pods: [], computers: [] }),
     "quietTime.get": () => ({ config: QuietTimeConfig.parse({}) }),
-    "routing.rules.list": () => ({ rules: [] }),
     "connectors.list": () => ({ connectors: [] }),
     "memory.matters.list": () => page([]),
-    "events.list": () => page([]),
     "tasks.create": (input: { title: string; domain: Task["domain"]; status: Task["status"]; ownerRoleId?: Task["ownerRoleId"]; projectId?: ProjectId }) => {
       const now = nowIso();
       const task: Task = {
@@ -146,12 +145,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       emit({ type: "message.created", message });
       return {
         task,
-        event: {
-          id: newId("event"), dedupeKey: `board:${task.id}`, source: "board", connectorId: "conn_00000000000000000000000006",
-          actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "routed",
-        },
-        matchedRuleId: newId("rule"),
-        action: "wake_role",
         threadId: thread.id,
         runId: newId("run"),
       };
@@ -209,6 +202,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       },
       close(ws) { sockets.delete(ws); },
       message(ws) {
+        if (checking) ws.send(JSON.stringify({ kind: "event", seq: sequence, at: nowIso(), event: { type: "run.checking", runIds: checking } }));
         if (live) ws.send(JSON.stringify({ kind: "event", seq: sequence, at: nowIso(), event: { type: "message.live", messages: live } }));
         ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event: { type: "heartbeat" } }));
       },
@@ -227,6 +221,8 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     },
     /** Replies sent to every new subscriber; `undefined`: a pod from before `message.live`. */
     set live(value: LiveMessage[] | undefined) { live = value; },
+    /** Runs held still, sent to every new subscriber. */
+    set checking(value: string[] | undefined) { checking = value; },
     dropSockets() { for (const ws of sockets) ws.close(); },
     restartStream() {
       streamId = crypto.randomUUID();
@@ -445,6 +441,24 @@ test("a dropped connection leaves no hole in a streaming reply: the pod sends it
     pod.live = [];
     pod.restartStream();
     await waitFor(() => !stream(), "live text of the old pod process to go");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("runs the pod holds still are known after a new connection, and forgotten when the pod names none", async () => {
+  const pod = mockPod();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streamOnline, "live stream");
+    pod.emit({ type: "heartbeat" });
+    const runId = newId("run");
+    pod.checking = [runId];
+    pod.dropSockets();
+    await waitFor(() => useHelmStore.getState().checkingRuns.includes(runId), "the held run");
+    pod.checking = undefined;
+    pod.dropSockets();
+    await waitFor(() => !useHelmStore.getState().checkingRuns.length, "nothing held any more");
   } finally {
     pod.stop();
   }

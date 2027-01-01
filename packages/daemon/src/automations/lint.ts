@@ -129,6 +129,7 @@ const FORBIDDEN: [RegExp, string][] = [
   [/\brequire\s*\(/g, "`require` is not available inside automations"],
   [/(?<![.\w])fetch\s*\(/g, "`fetch` is not available inside automations; call an MCP tool via ctx.mcp.call instead"],
   [/\bglobalThis\b/g, "`globalThis` is shadowed inside automations"],
+  [/\bctx\s*\.\s*emit\s*\(/g, "`ctx.emit` does not exist; return what was found, and the agent that runs the automation goes on with it"],
 ];
 
 /** Find `mcp.call` sites inside loops (N+1) — line numbers are deduped. */

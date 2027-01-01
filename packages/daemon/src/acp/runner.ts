@@ -18,6 +18,7 @@ import { cutReply, finalizeCancelledToolCalls, publishToolCall, statusAfterCance
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
+import { killTrees } from "../continuity/processes";
 import { errorMessage, type Logger } from "../util/log";
 import {
   ACP_ERRORS,
@@ -82,6 +83,8 @@ export interface AcpTurnInput {
   /** See {@link PromptInput}. */
   notice?: string;
   requester: ToolContext["requester"];
+  /** What the run did before it moved here or was started again (`goOnNote`); the last thing the harness reads. */
+  goOn?: string;
   /** Gets what the turn answered while it goes on, for a command in the background. Not part of its result then. */
   store: (part: ReplyPart) => void;
 }
@@ -339,6 +342,37 @@ export class AcpRunner {
     return true;
   }
 
+  /** Every harness process, with the runs it works on now. */
+  processes(): { pid: number; runIds: string[] }[] {
+    const own = [...this.conns.values()].map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
+    return [...own, ...this.codex.processes(), ...this.claude.processes()];
+  }
+
+  /** The process that a turn of `role` would join, if it is there already. The `claude` CLI gets one for each turn. */
+  processFor(role: AgentRole): number | undefined {
+    const native = this.nativeRunnerFor(role);
+    if (native) return native === this.codex ? this.codex.processes()[0]?.pid : undefined;
+    // With whatever login: which one the turn will get is known only when it starts.
+    const { command, args, cwd } = resolveAcpLaunch({ ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] }, this.opts.env ?? process.env);
+    return [...this.conns.values()].find(({ launch }) => launch.command === command && launch.cwd === cwd && args.every((arg, i) => launch.args[i] === arg))?.proc.pid;
+  }
+
+  /** Other runs in the harness process of `runId`. */
+  sharing(runId: string): string[] {
+    return this.processes().find((p) => p.runIds.includes(runId))?.runIds.filter((id) => id !== runId) ?? [];
+  }
+
+  /** Kill the harness process of a run and everything it started, now. Its turn returns as cancelled. */
+  abandon(runId: string): void {
+    this.codex.abandon(runId);
+    this.claude.abandon(runId);
+    const turn = this.turnsByRun.get(runId);
+    if (!turn) return;
+    this.releaseTurn(turn);
+    const conn = [...this.conns.values()].find((c) => [...c.turns.values()].includes(turn));
+    if (conn) killTrees([conn.proc.pid]);
+  }
+
   /**
    * Native mid-turn steering: deliver a message into the run's live turn without stopping it or its commands. Resolves
    * false when the harness rejected it. Returns `undefined` when the run has no live turn that can take input (an ACP
@@ -425,7 +459,7 @@ export class AcpRunner {
     const cancelled = (): AcpTurnResult => ({ text: "", messageId, toolCalls: [], stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
-    core.updateRunStatus(current.id, "running");
+    core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     const preset = this.harnessPreset(input.role);
     let login = await this.opts.access.launch(preset);
@@ -437,14 +471,14 @@ export class AcpRunner {
           ? await this.opts.access.afterHubFailure(preset, login)
           : isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined
         : undefined;
-      if (!next) throw await this.opts.access.explain(preset, login, e);
+      if (!next) throw await this.opts.access.explain(preset, login, e, { started: e instanceof StartedWorkError });
       login = next;
       this.dropAcpSession(input.thread.id);
     }
     try {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
-      throw await this.opts.access.explain(preset, login, e);
+      throw await this.opts.access.explain(preset, login, e, { started: e instanceof StartedWorkError });
     }
   }
 
@@ -469,8 +503,7 @@ export class AcpRunner {
       steered: new Set(),
       next: [],
     };
-    const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return { text: "", messageId, toolCalls: [], stopReason: "cancelled" };
+    if (!stillRuns(core, input.run)) return { text: "", messageId, toolCalls: [], stopReason: "cancelled" };
     conn.turns.set(session.sessionId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const prompt = this.buildPrompt(session, input);
@@ -497,6 +530,7 @@ export class AcpRunner {
       if (costUsd || results.some((r) => r?.usage)) {
         const sum = (key: keyof AcpUsage) => results.reduce((n, r) => n + (r?.usage?.[key] ?? 0), 0);
         core.updateRunTokens(input.run.id, {
+          epoch: input.run.epoch,
           inputTokens: sum("inputTokens") + sum("cachedWriteTokens"),
           outputTokens: sum("outputTokens") + sum("thoughtTokens"),
           cachedTokens: sum("cachedReadTokens"),
@@ -942,6 +976,12 @@ export class AcpRunner {
 }
 
 /* -------------------------------------------------------------------------- */
+
+/** The run did not end, move or start again since `run` was read. */
+export function stillRuns(core: HelmCore, run: AgentRun): boolean {
+  const now = core.runs.get(run.id);
+  return now?.podId === core.podId && now.epoch === run.epoch && !isTerminalRunStatus(now.status);
+}
 
 /** Live run telemetry via the run summary (`run.updated`), throttled. Shared by every harness runner. */
 export function updateRunSummary(core: HelmCore, turn: { runId: string; lastSummaryAt: number }, summary: string, important: boolean): void {
