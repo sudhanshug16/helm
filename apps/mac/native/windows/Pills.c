@@ -138,8 +138,9 @@ static LRESULT CALLBACK dp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void ensure_dp_window(void) {
@@ -323,8 +324,9 @@ static LRESULT CALLBACK cp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (!cp_prog_close) HelmWinPost("clips", "closed", "");
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void find_panel_val(const char *json, size_t len, const char *id, char *out, size_t cap) {
@@ -602,8 +604,9 @@ static LRESULT CALLBACK clp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void ensure_clp_window(void) {

@@ -136,8 +136,9 @@ static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             HelmWinPost("point", "close", "");
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void layout_pt_window(int dpi) {

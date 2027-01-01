@@ -95,8 +95,9 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (!programmatic_close) HelmWinPost("setup", "closed", "");
             return 0;
         default:
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            break;
     }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 static void add_label(HWND parent, const char *utf8, int x, int y, int w, int h, int font_style, int dpi, LONG_PTR ink_tag) {
