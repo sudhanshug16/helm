@@ -4,6 +4,7 @@ import {
   IDLE_BEAT_MS,
   idTime,
   isTerminalRunStatus,
+  MAX_UNSENT_FILES,
   outranks,
   pickPod,
   POD_SILENT_MS,
@@ -25,9 +26,11 @@ import {
   type RunComputer,
   type RunHolder,
   type Thread,
+  type UnsentFile,
 } from "@helm/protocol";
 import { LIVE_TOOL_BUDGET_CHARS, type AgentRuntime } from "../agents/runtime";
 import { isAhead } from "../mesh/sync-manager";
+import type { SecretRequestManager } from "../secrets/secret-requests";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { pause, systemClock, within, type Clock } from "./clock";
@@ -74,6 +77,25 @@ const QUEUED_FRESH_MS = 24 * 3_600_000;
 const HOUSEKEEPING_MS = 60_000;
 const SYNC_TIMEOUT_MS = 20_000;
 const LAST_WORDS_MS = 1_500;
+/** The last word says which files stay behind, if that is known this soon. */
+const LOOK_MS = 300;
+/** A helmd that stops waits this long for the files its turns wrote. */
+const LAST_FILES_MS = 5_000;
+/** During a turn, what a step wrote goes up this long after it, but no more often than that. */
+const FILES_AFTER_STEP_MS = 1_000;
+const FILES_EVERY_MS = 5_000;
+/** How long a turn waits for files that its first computer sends while it goes to sleep. */
+const FILES_WAIT_MS = 10_000;
+
+/** The synced Cloud folder of this pod. */
+export interface SyncedFiles {
+  /** What changed here and is not at the Hub yet. Empty when the folder does not sync. */
+  unsent(): Promise<UnsentFile[]>;
+  /** Sync now, with the secrets. Resolves when everything but large files is through. */
+  sync(): Promise<unknown>;
+  /** Whether the file is here as the other pod had it. */
+  has(file: UnsentFile): boolean;
+}
 
 /** How processes are stopped, continued and killed. Another one for tests. */
 export interface Signals {
@@ -127,6 +149,7 @@ export class RunContinuity {
   private timer?: () => void;
   private nudgeTimer?: () => void;
   private pushTimer?: () => void;
+  private filesTimer?: () => void;
   private lastTick: number;
   private lastBeat = 0;
   private lastOp = 0;
@@ -138,6 +161,14 @@ export class RunContinuity {
   private lastContact: number;
   /** When each run came to this pod. Nobody else can go on with one that came after `lastContact`. */
   private readonly came = new Map<string, number>();
+  /** Files in the Cloud folder that only this pod has. */
+  private unsent: UnsentFile[] = [];
+  private sending?: Promise<void>;
+  private sendNext?: Promise<void>;
+  private sendAll = false;
+  private filesAt = 0;
+  /** For runs that came from another pod: what it had not sent, and until when that may still come. */
+  private readonly behind = new Map<string, { files: UnsentFile[]; until: number }>();
   /** Runs the owner let go on without an answer. */
   private readonly free = new Set<string>();
   private settling = false;
@@ -157,8 +188,8 @@ export class RunContinuity {
     toolProcesses: () => number[];
     /** Somebody has this pod's chats open. */
     watched: () => boolean;
-    /** Send files that changed in the synced folder. */
-    sendFiles: () => void;
+    files: SyncedFiles;
+    forms: Pick<SecretRequestManager, "asks" | "answers" | "setForeign" | "receive">;
     timing: RunTiming;
     clock?: Clock;
     signals?: Signals;
@@ -211,6 +242,7 @@ export class RunContinuity {
     this.timer?.();
     this.nudgeTimer?.();
     this.pushTimer?.();
+    this.filesTimer?.();
     this.deps.core.setRunPlaces(undefined);
     for (const unsub of this.unsubs.splice(0)) unsub();
     this.save();
@@ -218,8 +250,8 @@ export class RunContinuity {
     // An idle harness ends by itself. Nothing may stay stopped.
     this.signals.kill([...new Set([...this.processes().filter((p) => p.runIds.length).map((p) => p.pid), ...this.frozen, ...this.frozenTools])]);
     if (looped && !opts.restarting && this.witnesses.any) {
-      this.deps.sendFiles();
-      await within(this.clock, this.witnesses.sync(), LAST_WORDS_MS);
+      // Whoever goes on needs them, and nothing writes here any more.
+      await within(this.clock, Promise.all([this.witnesses.reachesHub && this.sendFiles(true), within(this.clock, this.witnesses.sync(), LAST_WORDS_MS)]), LAST_FILES_MS);
       await within(this.clock, this.witnesses.beat(this.beatBody("shutdown"), { now: true, timeoutMs: LAST_WORDS_MS }), LAST_WORDS_MS);
     }
     for (const held of this.held.values()) held.decide();
@@ -326,11 +358,11 @@ export class RunContinuity {
     core.moveRun(run.id, { podId: core.podId, epoch: run.epoch + 1 }, () => postEarlierPart(core, run, checkpoint));
   }
 
-  /** The pod that works on this chat, when the run `before` (default: any new one) has to wait for it there. */
-  podAtWork(threadId: string, before?: AgentRun): PodId | undefined {
+  /** The last turn of this chat before `run` (default: before a new one) that some pod works on, or will. */
+  runBefore({ id, threadId }: { id?: AgentRun["id"]; threadId: string }): AgentRun | undefined {
     const active = this.deps.core.listActiveRuns().filter((run) => run.threadId === threadId);
-    const older = before ? active.slice(0, active.findIndex((run) => run.id === before.id)) : active;
-    return older.findLast((run) => this.waitsOrWorks(run))?.podId;
+    const older = id ? active.slice(0, active.findIndex((run) => run.id === id)) : active;
+    return older.findLast((run) => this.waitsOrWorks(run));
   }
 
   private freshlyQueued(run: AgentRun): boolean {
@@ -345,7 +377,7 @@ export class RunContinuity {
   /** The pod for a new run of `thread`: where it is worked on, its own computer, or the first in the owner's order that can. */
   private podFor(thread: Thread): PodId {
     const { core, computers } = this.deps;
-    const atWork = this.podAtWork(thread.id);
+    const atWork = this.runBefore({ threadId: thread.id })?.podId;
     if (atWork && (!thread.pinnedPodId || thread.pinnedPodId === atWork)) return atWork;
     if (thread.pinnedPodId) return thread.pinnedPodId;
     const role = core.getRole(core.getDefaultRoleId() ?? thread.roleId);
@@ -389,8 +421,57 @@ export class RunContinuity {
     this.holdAll();
     this.contact();
     // All at once, for there may be no time left: the word itself says which runs ended, should it overtake the ops.
-    this.deps.sendFiles();
-    await within(this.clock, Promise.all([this.beat({ now: true, timeoutMs: LAST_WORDS_MS }), this.witnesses.sync()]), LAST_WORDS_MS);
+    const { asleep } = this;
+    const word = async () => {
+      await within(this.clock, this.look(), LOOK_MS);
+      const files = this.sendFiles(true);
+      await this.beat({ now: true, timeoutMs: LAST_WORDS_MS });
+      // For as long as the computer is still awake. Then the others need not look for them.
+      const told = this.unsent.length;
+      void files.then(() => { if (told !== this.unsent.length && this.asleep === asleep) return this.beat({ now: true, bare: true }); });
+    };
+    await within(this.clock, Promise.all([word(), this.witnesses.sync()]), LAST_WORDS_MS);
+  }
+
+  /* ---------------------------------- files ---------------------------------- */
+
+  /** What is only here. */
+  private async look(): Promise<void> {
+    this.unsent = (await this.deps.files.unsent()).slice(0, MAX_UNSENT_FILES);
+  }
+
+  /** Send what turns wrote into the Cloud folder until now. `all`: also the secrets, and when no file is new. */
+  private sendFiles(all = false): Promise<void> {
+    this.sendAll ||= all;
+    // The one under way may have looked already.
+    if (this.sending) {
+      return this.sendNext ??= this.sending.then(() => {
+        this.sendNext = undefined;
+        return this.sendFiles();
+      });
+    }
+    this.filesAt = this.now;
+    return this.sending = (async () => {
+      await this.look();
+      if (!this.unsent.length && !this.sendAll) return;
+      this.sendAll = false;
+      await this.deps.files.sync();
+      await this.look();
+    })().catch((e) => this.deps.logger.warn("could not send new files of the Cloud folder", { area: "continuity", error: errorMessage(e) }))
+      .finally(() => { this.sending = undefined; });
+  }
+
+  /** Wait for files that the computer this run came from was still sending. */
+  async bringFiles(run: AgentRun): Promise<void> {
+    while (!this.stopped && this.filesBehind(run.id).length && this.now < (this.behind.get(run.id)?.until ?? 0)) {
+      await within(this.clock, this.deps.files.sync().catch(() => undefined), 2_000);
+      if (this.filesBehind(run.id).length) await pause(this.clock, 500);
+    }
+  }
+
+  /** Files that the computer a run came from had changed, and that are not here. */
+  filesBehind(runId: string): UnsentFile[] {
+    return this.behind.get(runId)?.files.filter((file) => !this.deps.files.has(file)) ?? [];
   }
 
   /** The Helm app: this computer woke up. */
@@ -446,6 +527,11 @@ export class RunContinuity {
 
   private knownElsewhere(run: AgentRun): boolean {
     return (this.came.get(run.id) ?? 0) <= this.lastContact;
+  }
+
+  /** Something the others should hear of soon. */
+  news(): void {
+    this.nudge();
   }
 
   /** Somebody heard from this pod, or may have. */
@@ -642,6 +728,9 @@ export class RunContinuity {
       working: this.own().filter((run) => !this.lost.has(run.id) && this.knownElsewhere(run)).map((run) => ({ runId: run.id, epoch: run.epoch })),
       ended: [...this.ended.values()],
       claims: [...this.claims],
+      unsent: this.unsent,
+      asks: this.deps.forms.asks(),
+      answers: this.deps.forms.answers(),
       checkpoints: [...this.records.values()].map((r) => this.snapshot(r)).filter((c) => (this.came.get(c.runId) ?? 0) <= this.lastContact),
     };
   }
@@ -669,8 +758,15 @@ export class RunContinuity {
     for (const holder of gone) this.letGo(holder.runId, holder);
     for (const { runId, decided } of answer.lost) if (!decided) this.onClaimed(runId);
     for (const checkpoint of answer.checkpoints) this.onCheckpoint(checkpoint);
+    for (const form of answer.answers ?? []) this.deps.forms.receive(form);
+    this.hearForms();
     this.syncIfDifferent(answer);
     void this.takeOver();
+  }
+
+  /** Show what agents on the other computers ask the owner. */
+  private hearForms(): void {
+    this.deps.forms.setForeign(this.witnesses.others().flatMap(({ podId, asks = [] }) => asks.map((ask) => ({ podId, ask }))));
   }
 
   /** The witness has ops this pod lacks, or the other way round. */
@@ -739,7 +835,7 @@ export class RunContinuity {
     if (lost && !outranks(lost, run)) this.lost.delete(run.id);
     if (isTerminalRunStatus(run.status)) {
       this.hasEnded(run, this.now);
-      for (const map of [this.records, this.shown, this.lost, this.given, this.goneSince, this.refused, this.came, this.workedAt]) map.delete(run.id);
+      for (const map of [this.records, this.shown, this.lost, this.given, this.goneSince, this.refused, this.came, this.workedAt, this.behind]) map.delete(run.id);
       this.free.delete(run.id);
       this.deps.store.drop(run.id);
       const held = this.held.get(run.id);
@@ -771,6 +867,11 @@ export class RunContinuity {
     // On disk before the tool does anything, so that a crash cannot hide that it had started.
     this.save();
     this.nudge();
+    if (e.type !== "message.tool_call" || e.toolCall.status === "running" || e.toolCall.status === "pending" || !this.timer) return;
+    this.filesTimer ??= this.clock.after(Math.max(FILES_AFTER_STEP_MS, this.filesAt + FILES_EVERY_MS - this.now), () => {
+      this.filesTimer = undefined;
+      void this.sendFiles();
+    });
   }
 
   private onOp(entry: OpLogEntry, origin: "local" | "remote"): void {
@@ -813,9 +914,8 @@ export class RunContinuity {
     }
   }
 
-  /** What other pods stream now, for a client that comes in the middle. */
-  liveMessages(): LiveMessage[] {
-    const fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS);
+  /** What other pods stream now, for a client that comes in the middle. `fit` leaves out what is too much. */
+  liveMessages(fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS)): LiveMessage[] {
     return [...this.shown.values()].flatMap(({ threadId, runId, steps }) => {
       // The newest calls keep their values.
       const calls = new Map(steps.toReversed().flatMap((step) => (step.kind === "tool" ? [[step.id, fit(step.call)]] : [])));
@@ -839,9 +939,12 @@ export class RunContinuity {
       const checkpoint = this.witness.checkpoint(runId);
       if (checkpoint?.podId === beat.podId) this.show(checkpoint);
     }
+    for (const form of beat.answers ?? []) if (form.podId === this.deps.core.podId) this.deps.forms.receive(form);
+    const answers = this.deps.forms.answers().filter((form) => form.podId === beat.podId);
+    this.hearForms();
     if (beat.leaving) this.nudge();
     return {
-      ...answer, opsCursor: this.deps.core.getSyncCursor(), sentAt: this.witnesses.stamp(),
+      ...answer, asks: this.deps.forms.asks(), ...(answers.length && { answers }), opsCursor: this.deps.core.getSyncCursor(), sentAt: this.witnesses.stamp(),
       ...(this.witnesses.reachesHub && { hub: true }),
       ...(this.deps.targets().every((w) => w.podId === beat.podId) && { alone: true }),
     };
@@ -923,7 +1026,7 @@ export class RunContinuity {
     const kept = thread.pinnedPodId ? thread.pinnedPodId !== core.podId : run.podId !== core.podId && checkpoint?.movable === false;
     if (kept || !computers.canRun(core.podId, role)) return false;
     // The first in the owner's order goes at once, the next ones only if it does not.
-    const rank = this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
+    const rank = thread.pinnedPodId ? 0 : this.rank(this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
     if (this.now - since < rank * 5 * timing.beatMs) return false;
 
     // The log knows runs that ended or moved, also when a restarted Hub has forgotten them.
@@ -932,6 +1035,9 @@ export class RunContinuity {
     // That took a while. Ask everybody again, also the one that seemed to be gone.
     return this.claim(run, from, gone, () => {
       this.goneSince.delete(run.id);
+      const word = this.witnesses.wordOf(from.podId);
+      // Silent for long, it sends nothing any more.
+      this.behind.set(run.id, { files: word?.unsent ?? [], until: word?.leaving ? this.now + FILES_WAIT_MS : 0 });
       logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch: from.epoch + 1, steps: checkpoint?.steps.length ?? 0 });
       core.moveRun(run.id, { podId: core.podId, epoch: from.epoch + 1 }, () => postEarlierPart(core, run, checkpoint));
     });

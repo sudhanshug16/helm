@@ -247,6 +247,8 @@ const MAX_HISTORY = 200;
 const LIVE_TEXT_CHARS = 8_000;
 /** Most tool calls per live run that keep their input and output, and most shown by debug inspection. */
 const LIVE_TOOL_CALLS = 100;
+/** How often a turn looks whether the one before it, on another computer, is through. */
+const TURN_BEFORE_MS = 300;
 /** Characters of tool input and output that `liveMessages` carries, newest call first: under a second at 1 Mbit/s. */
 export const LIVE_TOOL_BUDGET_CHARS = 100_000;
 
@@ -541,9 +543,8 @@ export class AgentRuntime {
     }
   }
 
-  /** Every reply streaming on this pod, for a client that missed some or all of its events. */
-  liveMessages(): LiveMessage[] {
-    const fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS);
+  /** Every reply streaming on this pod, for a client that missed some or all of its events. `fit` leaves out what is too much. */
+  liveMessages(fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS)): LiveMessage[] {
     return [...this.live].flatMap(([id, trace]) => {
       const run = this.deps.core.runs.get(id);
       if (!run || isTerminalRunStatus(run.status)) return [];
@@ -719,7 +720,7 @@ export class AgentRuntime {
     if (!thread || thread.status !== "active") return undefined;
     const agentId = running?.agentId ?? core.getDefaultRoleId();
     if (!agentId) return undefined;
-    const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId });
+    const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: thread.pinnedPodId ?? core.podId });
     logger.info("steering interrupted the active turn", { area: "steer", interruptedRunId: runningId, runId: next.id });
     return this.leaveFor(next, message);
   }
@@ -1059,25 +1060,20 @@ export class AgentRuntime {
         return;
       }
       // A follow-up queued behind an active run on this thread starts only once it finished, with what arrived meanwhile.
-      const release = await this.lockThread(thread.id);
+      let release = await this.lockThread(thread.id);
       try {
-        const stays = async (): Promise<boolean> => {
-          if (!(await this.mine(run)) || !ready()) return false;
-          // The lock is this pod's own: another pod may work on an earlier turn of this chat.
-          const elsewhere = this.deps.continuity().podAtWork(thread.id, run);
-          if (!elsewhere || elsewhere === core.podId) return true;
-          core.moveRun(run.id, { podId: elsewhere, epoch: run.epoch + 1 });
-          return false;
-        };
-        if (!(await stays())) return;
-        await this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined);
-        // That can take a while: the computer may have slept, or another one taken the chat.
-        if (!(await stays())) return;
+        for (let place = await this.placeWithFiles(run, ready); place !== "here"; place = await this.placeWithFiles(run, ready)) {
+          if (place === "gone") return;
+          // Not with the lock: the turn before it may come to this pod, and needs it then.
+          release();
+          await Bun.sleep(TURN_BEFORE_MS);
+          release = await this.lockThread(thread.id);
+        }
         startedAt = Date.now();
         const latest = this.turnHistory(run).history;
         const notice = this.deps.cloudWorkspace?.turnNotice();
         for (const m of latest) this.unread.delete(m.id);
-        const note = goOnNote(core, run, latest);
+        const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {
           await this.executeAcp(run, role, thread, latest, notice, note);
           return;
@@ -1114,6 +1110,30 @@ export class AgentRuntime {
       this.active.delete(attemptOf(first));
       this.deps.cloudWorkspace?.flushAfterTurn();
     }
+  }
+
+  /**
+   * Where a queued run goes on. The thread lock is this pod's own, but another pod may work on an earlier turn of the
+   * chat: then the run goes there. If the owner keeps the chat on one computer, it waits here for the other one instead.
+   */
+  private async placeOf(run: AgentRun, ready: () => AgentRun | undefined): Promise<"here" | "wait" | "gone"> {
+    const { core } = this.deps;
+    if (!(await this.mine(run)) || !ready()) return "gone";
+    const before = this.deps.continuity().runBefore(run);
+    // One of this pod that is not queued any more had the lock, and is through.
+    if (!before || (before.podId === core.podId && before.status !== "queued")) return "here";
+    if (before.podId === core.podId || core.getThread(run.threadId)?.pinnedPodId) return "wait";
+    core.moveRun(run.id, { podId: before.podId, epoch: run.epoch + 1 });
+    return "gone";
+  }
+
+  /** `placeOf` once the files that the turn needs are here, or cannot come. */
+  private async placeWithFiles(run: AgentRun, ready: () => AgentRun | undefined): Promise<"here" | "wait" | "gone"> {
+    const place = await this.placeOf(run, ready);
+    if (place !== "here") return place;
+    await Promise.all([this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined), this.deps.continuity().bringFiles(run)]);
+    // That can take a while: the computer may have slept, or another one taken the chat.
+    return this.placeOf(run, ready);
   }
 
   /** One ACP turn: the harness owns the tool loop; Helm streams, grants permission requests, and records the reply. */

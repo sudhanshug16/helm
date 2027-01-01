@@ -301,7 +301,7 @@ export const DaemonSystemMethods = {
     PodDiagnosticsBundle,
     "This pod's runtime facts plus the newest redacted lines of its local rotating diagnostic log (helmd.jsonl).",
   ),
-  "secrets.requests.list": method(z.object({ status: z.array(SecretRequestStatus).optional(), threadId: ThreadId.optional() }).default({}), z.object({ items: z.array(SecretRequest) }), "List pod-local secret input cards."),
+  "secrets.requests.list": method(z.object({ status: z.array(SecretRequestStatus).optional(), threadId: ThreadId.optional() }).default({}), z.object({ items: z.array(SecretRequest) }), "List secret input cards: of this pod, and of the pods within reach."),
   "secrets.requests.submit": method(z.object({ id: z.string().min(1), values: z.record(z.string(), z.string()) }), z.object({ request: SecretRequest }), "Submit values privately to a secret input card."),
   "secrets.requests.cancel": method(z.object({ id: z.string().min(1), reason: z.string().optional() }), z.object({ request: SecretRequest }), "Cancel a secret input card."),
   "board.dispatch": method(

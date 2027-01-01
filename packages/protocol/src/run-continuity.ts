@@ -2,6 +2,7 @@ import { z } from "zod";
 import { AgentRunStatus, isTerminalRunStatus } from "./agents";
 import { ToolCall } from "./common";
 import { MessageId, PodId, RunId, ThreadId } from "./ids";
+import { SecretRequest } from "./secret-requests";
 
 /**
  * A turn that outlives its computer.
@@ -110,6 +111,24 @@ type RunHold = Pick<RunHolder, "epoch" | "podId">;
 /** Names a hold in `have` and `got`. */
 export const holdKey = (h: RunHolder): string => `${h.runId}:${h.epoch}:${h.podId}`;
 
+/** A file of the synced Cloud folder as it is on one pod, before the Hub has it. */
+export const UnsentFile = z.object({ path: z.string().max(1024), sizeBytes: z.number(), mtimeMs: z.number() });
+export type UnsentFile = z.infer<typeof UnsentFile>;
+export const MAX_UNSENT_FILES = 20;
+
+/**
+ * A form that an agent on one pod waits for, so that the owner can fill it in on any other. Only what is asked for
+ * travels here. `key`: seal the answer with it (`sealAnswer` in helmd); only the pod that asks can open it.
+ */
+export const SecretAsk = z.object({ request: SecretRequest, key: z.string().max(200) })
+  .refine((ask) => JSON.stringify(ask).length <= SECRET_ASK_MAX_CHARS, "too long");
+export type SecretAsk = z.infer<typeof SecretAsk>;
+export const SECRET_ASK_MAX_CHARS = 20_000;
+export const MAX_SECRET_ASKS = 20;
+/** What the owner filled in on another pod than `podId`, which asks. It is passed on until that pod no longer asks. */
+export const SecretAnswer = z.object({ requestId: z.string().max(100), podId: PodId, sealed: z.string().max(200_000) });
+export type SecretAnswer = z.infer<typeof SecretAnswer>;
+
 export const RunBeatRequest = z.object({
   podId: PodId,
   podName: z.string().optional(),
@@ -127,6 +146,12 @@ export const RunBeatRequest = z.object({
   ended: z.array(z.object({ runId: RunId, epoch: z.number().int().positive(), status: AgentRunStatus })).max(500).default([]),
   /** Runs this pod claims right now. Other claims of it that it does not work on are free again. */
   claims: z.array(RunId).max(500).default([]),
+  /** Files of the Cloud folder that only this pod has in this version, the newest first. */
+  unsent: z.array(UnsentFile).max(MAX_UNSENT_FILES).optional(),
+  /** Forms that agents of this pod wait for. */
+  asks: z.array(SecretAsk).max(MAX_SECRET_ASKS).optional(),
+  /** For other pods. */
+  answers: z.array(SecretAnswer).max(MAX_SECRET_ASKS).optional(),
   /** The `rev` this pod has of other pods' runs, by `holdKey`. The answer has what is newer; without this, no checkpoints. */
   have: z.record(z.string(), z.number()).optional(),
 });
@@ -140,6 +165,8 @@ export const PodWord = z.object({
   silentMs: z.number().nonnegative(),
   leaving: z.boolean(),
   witnesses: z.array(z.string()),
+  unsent: z.array(UnsentFile).optional(),
+  asks: z.array(SecretAsk).optional(),
 });
 export type PodWord = z.infer<typeof PodWord>;
 
@@ -153,6 +180,8 @@ export const RunBeatResponse = z.object({
   checkpoints: z.array(RunCheckpoint),
   /** The `rev` this witness has of the sender's runs, by `holdKey`. */
   got: z.record(z.string(), z.number()),
+  /** For the forms in the sender's `asks`. */
+  answers: z.array(SecretAnswer).optional(),
   /**
    * The newest op this witness has from each pod, when it keeps an op log: a pod that has older ones pulls at once,
    * a pod that has newer ones pushes.
@@ -160,6 +189,8 @@ export const RunBeatResponse = z.object({
   opsCursor: z.record(z.string(), z.number()).optional(),
   /** Of a pod: its own `sentAt`, for an answer is a word from it too. */
   sentAt: z.number().optional(),
+  /** Of a pod: its own `asks`. */
+  asks: z.array(SecretAsk).optional(),
   /** Of a pod: it knows nobody but the sender, so it never takes a run because the sender is silent. */
   alone: z.boolean().optional(),
   /** Of a pod: the Hub answers it. */
@@ -223,6 +254,7 @@ const sizeOf = (steps: readonly RunStep[]): number => JSON.stringify(steps).leng
 export class RunWitness {
   private readonly pods = new Map<string, Omit<PodWord, "silentMs"> & { at: number }>();
   private readonly runs = new Map<string, WitnessedRun>();
+  private readonly answers = new Map<string, SecretAnswer>();
   private since: number;
 
   constructor(private readonly now: () => number = Date.now) {
@@ -240,25 +272,45 @@ export class RunWitness {
   }
 
   /** A word from a pod. False when a later one came before it. */
-  saw(podId: string, sentAt: number, word: { name?: string; leaving?: boolean; witnesses?: string[] } = {}): boolean {
+  saw(podId: string, sentAt: number, word: { name?: string; leaving?: boolean } & Partial<Pick<PodWord, "witnesses" | "unsent" | "asks">> = {}): boolean {
     const known = this.pods.get(podId);
     // For a while only: a computer's clock may have been set back.
     if (known && sentAt < known.sentAt && this.now() - known.at < OWNER_STOPS_MS) return false;
     this.pods.set(podId, {
       podId: podId as PodId, name: word.name ?? known?.name, sentAt, at: this.now(), leaving: !!word.leaving, witnesses: word.witnesses ?? known?.witnesses ?? [],
+      unsent: word.unsent ?? known?.unsent, asks: word.asks ?? known?.asks,
     });
     return true;
   }
 
+  /** The answer to a form goes to the pod that asks with the answer to its next beat. */
+  passOn(answer: SecretAnswer): void {
+    this.answers.set(answer.requestId, answer);
+  }
+
+  /** What the sender of a beat is told to its forms. Answers to forms that it no longer names have arrived. */
+  private answersFor({ podId, asks = [] }: RunBeatRequest): SecretAnswer[] {
+    return [...this.answers.values()].filter((answer) => {
+      if (answer.podId !== podId) return false;
+      const open = asks.some(({ request }) => request.id === answer.requestId);
+      if (!open) this.answers.delete(answer.requestId);
+      return open;
+    });
+  }
+
   beat(req: RunBeatRequest): RunBeatResponse {
     const { podId } = req;
-    const current = this.saw(podId, req.sentAt, { name: req.podName, leaving: !!req.leaving, witnesses: req.witnesses });
+    const current = this.saw(podId, req.sentAt, {
+      name: req.podName, leaving: !!req.leaving, witnesses: req.witnesses, unsent: req.unsent ?? [], asks: req.asks ?? [],
+    });
     if (current) {
       for (const { status, ...hold } of req.ended) this.learn({ ...hold, podId }, status);
       for (const w of req.working) this.hold({ ...w, podId });
       for (const c of req.checkpoints) if (c.podId === podId) this.record(c);
       for (const [runId, { claim }] of this.runs) if (claim && claim.sentAt < req.sentAt && !req.claims.includes(runId as RunId)) this.giveBack(runId, podId);
     }
+    for (const answer of req.answers ?? []) if (this.pods.get(answer.podId)?.asks?.some(({ request }) => request.id === answer.requestId)) this.passOn(answer);
+    const answers = current ? this.answersFor(req) : [];
     const lost: RunBeatResponse["lost"] = [];
     const got: Record<string, number> = {};
     for (const w of req.working) {
@@ -274,7 +326,7 @@ export class RunWitness {
       // One from before the run moved helps nobody who knows that it did.
       return c.podId !== podId && c.rev > (rev ?? -1) && sameHold(c, this.runs.get(c.runId)!.holder) ? [checkpointAfter(c, rev)] : [];
     });
-    return { pods: this.podList(), listeningMs: this.listeningMs, lost, checkpoints, got };
+    return { pods: this.podList(), listeningMs: this.listeningMs, lost, checkpoints, got, ...(answers.length && { answers }) };
   }
 
   claim(req: RunClaimRequest): RunClaimResponse {
@@ -368,6 +420,7 @@ export class RunWitness {
     }
     let pods = 0;
     for (const [id, p] of [...this.pods].sort(([, a], [, b]) => b.at - a.at)) if (p.at < before || ++pods > WITNESS_MAX_PODS) this.pods.delete(id);
+    for (const [id, { podId }] of this.answers) if (!this.pods.get(podId)?.asks?.some(({ request }) => request.id === id)) this.answers.delete(id);
   }
 
   /** The run with whoever works on it now that `by` says it does. */

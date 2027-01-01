@@ -18,7 +18,7 @@ import {
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
-import { MAX_SYNC_FILE_BYTES, type HubSyncFileEntry, type HubSyncFileNamespace, type SyncProblem, type WorkspaceFileEntry } from "@helm/protocol";
+import { MAX_SYNC_FILE_BYTES, type HubSyncFileEntry, type HubSyncFileNamespace, type SyncProblem, type UnsentFile, type WorkspaceFileEntry } from "@helm/protocol";
 import { attachmentMimeType } from "../attachments/store";
 
 /**
@@ -492,6 +492,15 @@ export function requireCloudFolder(dir: string, stateFile: string): void {
 /** Whether this pod had the file at the last sync. If it is not there now, it was deleted here. */
 export function wasSyncedHere(stateFile: string, relPath: string): boolean {
   return loadState(stateFile).files[relPath] !== undefined;
+}
+
+/** Files in the folder that are new or changed since the last sync with the Hub, the newest first. Changed ones over `hashUpTo` bytes are not read: they count. */
+export async function unsentFiles(dir: string, stateFile: string, hashUpTo: number): Promise<UnsentFile[]> {
+  const state = loadState(stateFile);
+  if (!state.hub || resolve(dir) !== state.dir || readMarker(dir) !== state.folderId) return [];
+  const { files } = await scanLocalDirectory(dir, { known: state.hashes, shouldHash: (bytes) => bytes <= hashUpTo });
+  return [...files.values()].filter(({ relPath, sha256 }) => !sha256 || state.files[relPath]?.sha256 !== sha256)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs).map(({ relPath: path, sizeBytes, mtimeMs }) => ({ path, sizeBytes, mtimeMs }));
 }
 
 /** Recognise the folder, or start afresh in one that is new to this pod (or when `restore` asks for that): then nothing counts as deleted. */

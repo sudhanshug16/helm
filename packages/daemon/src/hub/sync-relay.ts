@@ -16,6 +16,7 @@ import {
   type PeerSyncProgress,
   type SyncProblem,
   type ThreadMessage,
+  type UnsentFile,
 } from "@helm/protocol";
 import {
   decryptSecretsPayload,
@@ -35,6 +36,7 @@ import {
   resolveSafeLocalPath,
   saveFile,
   syncDirectoryWithHub,
+  unsentFiles,
   VersionConflictError,
   wasSyncedHere,
   type DirectorySyncResult,
@@ -404,8 +406,7 @@ export class HubSyncRelay {
    * The turn starts after `timeoutMs` at the latest, also when many files are on their way or the Hub doesn't answer.
    */
   async prepareForAgentTurn(timeoutMs = 10_000): Promise<void> {
-    const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    if (!this.active) return;
     const sync = async () => {
       await this.waitForInFlightUploads({ maxBytes: LANES_UP_TO[0], timeoutMs: timeoutMs / 2 });
       await this.syncNow();
@@ -418,8 +419,7 @@ export class HubSyncRelay {
    * message so new that its upload may not have begun.
    */
   async fetchAttachments(messages: readonly Pick<ThreadMessage, "attachments" | "createdAt">[], timeoutMs = ATTACHMENTS_WAIT_MS): Promise<void> {
-    const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    if (!this.active) return;
     const store = new AttachmentStore(this.deps.attachmentsDir);
     let missing = messages.toReversed().flatMap(({ attachments, createdAt }) => attachments.flatMap((attachment) => {
       const id = uploadedAttachmentId(attachment);
@@ -446,10 +446,27 @@ export class HubSyncRelay {
     await Promise.race([fetchMissing().catch(() => undefined), sleep(timeoutMs)]);
   }
 
+  /** Data syncs with a Hub. */
+  get active(): boolean {
+    const cfg = this.deps.hubClient.getConfig();
+    return cfg.enabled && cfg.syncData !== false && !!this.deps.hubClient.getActiveConnection();
+  }
+
+  /** Files of the Cloud folder that the Hub does not have as they are here, the newest first. */
+  async unsentFiles(): Promise<UnsentFile[]> {
+    return this.syncsCloudFolder ? unsentFiles(this.getCloudFolderPath(), this.workspaceStateFile, LANES_UP_TO[0]!) : [];
+  }
+
+  /** Whether the Cloud folder has the file as another pod had it: synced files keep their time. */
+  hasFile({ path, sizeBytes, mtimeMs }: UnsentFile): boolean {
+    const here = resolveSafeLocalPath(this.getCloudFolderPath(), path);
+    const stat = here && statSync(here, { throwIfNoEntry: false });
+    return !!stat && stat.size === sizeBytes && Math.abs(stat.mtimeMs - mtimeMs) < 2_000;
+  }
+
   /** Fire-and-forget immediate flush after an agent turn finishes so created files sync before a laptop closes. */
   flushAfterAgentTurn(): void {
-    const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    if (!this.active) return;
     void this.syncNow().catch((err) => {
       this.lastError = errorMessage(err);
       this.deps.logger?.warn("post-turn hub sync flush failed", { error: this.lastError });
@@ -457,8 +474,7 @@ export class HubSyncRelay {
   }
 
   private get syncsCloudFolder(): boolean {
-    const cfg = this.deps.hubClient.getConfig();
-    return cfg.enabled && cfg.syncData !== false && cfg.cloudFolderEnabled !== false && !!this.deps.hubClient.getActiveConnection();
+    return this.active && this.deps.hubClient.getConfig().cloudFolderEnabled !== false;
   }
 
   /** Volatile system prompt context so agents always write deliverables to the synced folder and translate cross-OS paths cleanly. */

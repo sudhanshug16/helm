@@ -45,6 +45,7 @@ import {
   MESH_RUN_BEAT_PATH,
   MESH_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  toolValueBudget,
   RunBeatRequest,
   RunClaimRequest,
   type HelmServerFrame,
@@ -70,7 +71,7 @@ import { CheckpointStore } from "./continuity/store";
 import { HUB, type Witness } from "./continuity/witnesses";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
-import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
+import { AgentRuntime, isSystemInternalEvent, LIVE_TOOL_BUDGET_CHARS } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
 import { OldMemoryKeeper } from "./memory/old-memory";
@@ -603,7 +604,7 @@ export class HelmDaemon {
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
 
-    this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub);
+    this.secretRequests = new SecretRequestManager(this.core, this.secrets, this.hub, this.logger);
     this.autoCorrector = new AutoCorrector({
       core: this.core,
       bus: this.bus,
@@ -764,9 +765,15 @@ export class HelmDaemon {
       targets: () => this.runWitnesses(),
       toolProcesses: () => this.cli.processes(),
       watched: () => this.watchers > 0,
-      sendFiles: () => this.hubSync.flushAfterAgentTurn(),
+      files: {
+        unsent: () => this.hubSync.unsentFiles(),
+        sync: async () => (this.hubSync.active ? this.hubSync.syncNow() : undefined),
+        has: (file) => this.hubSync.hasFile(file),
+      },
+      forms: this.secretRequests,
       timing: runTiming(env, opts.runTiming),
     });
+    this.secretRequests.onNews = () => this.continuity.news();
     this.memoryWriter = new MemoryWriter({
       core: this.core,
       complete: (input) => this.runtime.complete(input),
@@ -1647,7 +1654,8 @@ export class HelmDaemon {
       data.topics = new Set(frame.topics);
       this.appLink.plugin(ws, data.topics.has("desktop"));
       const missed = frame.sinceSeq === undefined ? [] : this.hub.replay(frame.sinceSeq, data.topics);
-      const live: HelmStreamEvent = { type: "message.live", messages: [...this.runtime.liveMessages(), ...this.continuity.liveMessages()] };
+      const fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS);
+      const live: HelmStreamEvent = { type: "message.live", messages: [...this.runtime.liveMessages(fit), ...this.continuity.liveMessages(fit)] };
       const held = this.continuity.heldEvent();
       for (const event of held.runIds.length ? [live, held] : [live]) {
         if (matchesTopics(event, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event });

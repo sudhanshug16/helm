@@ -31,12 +31,12 @@ export interface Witness {
 
 export const HUB = "hub";
 
-export interface Answer extends Pick<RunBeatResponse, "lost" | "checkpoints" | "opsCursor"> {
+export interface Answer extends Pick<RunBeatResponse, "lost" | "checkpoints" | "opsCursor" | "answers"> {
   witness: Witness;
 }
 
 /** What a beat says, before it is cut to what one witness still needs. */
-export interface BeatBody extends Pick<RunBeatRequest, "podName" | "leaving" | "working" | "claims"> {
+export interface BeatBody extends Pick<RunBeatRequest, "podName" | "leaving" | "working" | "claims" | "unsent" | "asks" | "answers"> {
   checkpoints: RunCheckpoint[];
   /** `at`: when it ended. */
   ended: (RunBeatRequest["ended"][number] & { at: number })[];
@@ -187,8 +187,9 @@ export class Witnesses {
       state.alone = !!res.alone;
       state.heard = { at: this.now, pods: res.pods, listeningMs: res.listeningMs, hub: !!res.hub };
       for (const word of res.pods) if (word.sentAt > (this.words.get(word.podId)?.sentAt ?? 0)) this.words.set(word.podId, { ...word, at: this.now });
-      if (witness.podId && res.sentAt !== undefined) own.saw(witness.podId, res.sentAt);
+      if (witness.podId && res.sentAt !== undefined) own.saw(witness.podId, res.sentAt, { asks: res.asks ?? [] });
       answer.lost = res.lost;
+      answer.answers = res.answers;
       answer.opsCursor = res.opsCursor;
       answer.checkpoints.push(...res.checkpoints);
     };
@@ -331,9 +332,8 @@ export class Witnesses {
     return newest.silentMs >= silentMs && views.every(silent) && [...needed].every((name) => views.some((v) => v.name === name));
   }
 
-  /** Pods some witness heard a moment ago, with this one. */
-  online(): Set<string> {
-    const { podId, silentMs } = this.deps;
+  /** The last word of every pod, by the witnesses that answer. */
+  private newest(): PodWord[] {
     const newest = new Map<string, PodWord>();
     const views = this.deps.targets().flatMap((w) => {
       const { failures, heard } = this.state(w);
@@ -343,7 +343,22 @@ export class Witnesses {
       const known = newest.get(p.podId);
       if (!known || p.sentAt > known.sentAt || (p.sentAt === known.sentAt && p.silentMs < known.silentMs)) newest.set(p.podId, p);
     }
-    return new Set([podId, ...[...newest.values()].filter((p) => !p.leaving && p.silentMs < silentMs).map((p) => p.podId)]);
+    return [...newest.values()];
+  }
+
+  /** The other pods that some witness heard a moment ago. */
+  others(): PodWord[] {
+    return this.newest().filter((p) => p.podId !== this.deps.podId && !p.leaving && p.silentMs < this.deps.silentMs);
+  }
+
+  /** Those, with this one. */
+  online(): Set<string> {
+    return new Set([this.deps.podId, ...this.others().map((p) => p.podId)]);
+  }
+
+  /** The last word of that pod. */
+  wordOf(podId: string): PodWord | undefined {
+    return this.newest().find((p) => p.podId === podId) ?? this.words.get(podId);
   }
 
   /** The Hub answered the last time it was asked. */

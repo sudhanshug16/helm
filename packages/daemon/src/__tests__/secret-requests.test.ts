@@ -6,6 +6,7 @@ import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, newId, type PodId } from "@
 import { SecretStore } from "../secrets";
 import { SecretRequestManager } from "../secrets/secret-requests";
 import { EventHub } from "../stream/event-hub";
+import { silentLogger } from "../util/log";
 import { cleanupDirs, openStream, startDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
@@ -72,7 +73,7 @@ test("file delivery protects credentials on disk and removes files on stop", asy
   const core = new HelmCore();
   const secrets = new SecretStore(undefined, {});
   const hub = new EventHub();
-  const manager = new SecretRequestManager(core, secrets, hub);
+  const manager = new SecretRequestManager(core, secrets, hub, silentLogger);
   try {
     const waiting = manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "file" });
     const [request] = manager.list();
@@ -116,7 +117,7 @@ test("owner cancellation resolves the tool call and cannot be overwritten", asyn
 
 test("abort and expiry resolve pending requests with distinct stream metadata", async () => {
   const core = new HelmCore();
-  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub());
+  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub(), silentLogger);
   try {
     const controller = new AbortController();
     const aborted = manager.createAndWait({ ...card, roleId: DEFAULT_MAIN_AGENT_ID }, controller.signal);
@@ -153,7 +154,7 @@ test("cancelling a run clears the card and preserves its terminal status", async
 
 test("the card goes away when another computer went on with the run, which stays as that one left it", async () => {
   const core = new HelmCore();
-  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub());
+  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub(), silentLogger);
   try {
     core.ensureDefaultMainAgent();
     const run = core.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: core.ensureRoleMainThread(DEFAULT_MAIN_AGENT_ID).id });

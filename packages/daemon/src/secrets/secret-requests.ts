@@ -2,10 +2,12 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmError, type HelmCore } from "@helm/core";
-import { SecretRequest, type AgentRun, type SecretRequestStatus, type ThreadId } from "@helm/protocol";
-import type { z } from "zod";
+import { MAX_SECRET_ASKS, SecretAnswer, SecretAsk, SecretRequest, type AgentRun, type PodId, type SecretRequestStatus, type ThreadId } from "@helm/protocol";
+import { z } from "zod";
 import type { SecretStore } from "../secrets";
 import type { EventHub } from "../stream/event-hub";
+import { errorMessage, type Logger } from "../util/log";
+import { AnswerKeys, sealAnswer } from "./seal";
 
 const TTL = 30 * 60_000;
 const MAX_RECENT = 200;
@@ -23,16 +25,33 @@ interface Waiter {
   finish(result: RequestResult): void;
 }
 
+/** What is inside of a `SecretAnswer`. */
+const Answer = z.union([z.object({ values: z.record(z.string(), z.string()) }), z.object({ cancel: z.string() })]);
+type Answer = z.infer<typeof Answer>;
+
+/** `id` of the pod that asks, and what it asks. */
+export interface ForeignAsk { podId: PodId; ask: SecretAsk }
+
+/**
+ * The forms that agents wait for. Those of this pod's agents live here, and the values stay on this pod. The owner can
+ * fill in the forms of other pods here as well (`setForeign`): then the values go there, sealed for that pod.
+ */
 export class SecretRequestManager {
   private readonly requests = new Map<string, SecretRequest>();
   private readonly waiters = new Map<string, Waiter>();
   private readonly files = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly keys = new AnswerKeys();
+  /** What agents on other pods ask, and what the owner answered here, until that pod has it. */
+  private readonly foreign = new Map<string, ForeignAsk & { answer?: SecretAnswer }>();
   private stopped = false;
+  /** Called when there is something new to tell other pods. */
+  onNews: () => void = () => undefined;
 
   constructor(
     private readonly core: HelmCore,
     private readonly secrets: SecretStore,
     private readonly hub: EventHub,
+    private readonly logger: Logger,
   ) {
     // Another computer went on with the run, or it started again: it asks again there.
     this.unsubscribe = core.subscribe((event) => {
@@ -51,7 +70,8 @@ export class SecretRequestManager {
   }
 
   list({ status, threadId }: { status?: SecretRequestStatus[]; threadId?: ThreadId } = {}): SecretRequest[] {
-    return [...this.requests.values()].reverse().filter((request) =>
+    const foreign = [...this.foreign.values()].flatMap(({ ask, answer }) => (answer ? [] : [ask.request]));
+    return [...foreign, ...[...this.requests.values()].reverse()].filter((request) =>
       (!status || status.includes(request.status)) && (!threadId || request.threadId === threadId));
   }
 
@@ -102,16 +122,77 @@ export class SecretRequestManager {
       });
       signal?.addEventListener("abort", abort, { once: true });
       this.hub.publish({ type: "secret_request.created", request });
+      this.onNews();
       if (signal?.aborted) abort();
     });
   }
 
+  /* ------------------------------- other pods ------------------------------- */
+
+  /** What this pod's agents wait for, for the others. */
+  asks(): SecretAsk[] {
+    return [...this.waiters.keys()].flatMap((id) => SecretAsk.safeParse({ request: this.requests.get(id), key: this.keys.key }).data ?? []).slice(-MAX_SECRET_ASKS);
+  }
+
+  /** What was filled in here for other pods, and did not arrive there yet. */
+  answers(): SecretAnswer[] {
+    return [...this.foreign.values()].flatMap(({ answer }) => answer ?? []).slice(-MAX_SECRET_ASKS);
+  }
+
+  /** Everything that agents on the pods within reach ask now. */
+  setForeign(asks: readonly ForeignAsk[]): void {
+    const now = new Map(asks.filter(({ ask }) => !this.requests.has(ask.request.id)).map((a) => [a.ask.request.id, a]));
+    for (const [id, { ask, answer }] of this.foreign) {
+      if (now.has(id)) continue;
+      this.foreign.delete(id);
+      if (!answer) this.hub.publish({ type: "secret_request.resolved", request: { ...ask.request, status: "cancelled", resolvedAt: this.core.clock().toISOString() } });
+    }
+    for (const [id, a] of now) {
+      if (this.foreign.has(id)) continue;
+      this.foreign.set(id, a);
+      this.hub.publish({ type: "secret_request.created", request: a.ask.request });
+    }
+  }
+
+  /** The owner filled in a form of this pod somewhere else. It comes again until `asks` no longer has the form. */
+  receive({ requestId, sealed }: SecretAnswer): void {
+    if (!this.waiters.has(requestId)) return;
+    try {
+      const answer = Answer.parse(this.keys.open(requestId, sealed));
+      if ("cancel" in answer) this.cancel(requestId, answer.cancel);
+      else this.submit(requestId, answer.values);
+    } catch (e) {
+      this.logger.warn("an answer to a secret request could not be used", { requestId, error: e instanceof z.ZodError ? "unreadable" : errorMessage(e) });
+    }
+  }
+
+  private sendAnswer({ podId, ask }: ForeignAsk, status: "submitted" | "cancelled", answer: Answer): SecretRequest {
+    const { request, key } = ask;
+    const sealed = SecretAnswer.safeParse({ requestId: request.id, podId, sealed: sealAnswer(key, request.id, answer) });
+    if (!sealed.success) throw new HelmError("bad_request", "This is too long to send to the computer that asks. Fill it in there.");
+    this.foreign.set(request.id, { podId, ask, answer: sealed.data });
+    const resolved: SecretRequest = { ...request, status, resolvedAt: this.core.clock().toISOString() };
+    this.hub.publish({ type: "secret_request.resolved", request: resolved });
+    this.onNews();
+    return resolved;
+  }
+
+  /** Another pod's form that nobody answered yet. */
+  private foreignAsk(id: string): ForeignAsk | undefined {
+    const foreign = this.foreign.get(id);
+    if (foreign?.answer) throw new HelmError("conflict", "This secret request is already resolved.");
+    return foreign;
+  }
+
+  /* -------------------------------- answering -------------------------------- */
+
   submit(id: string, values: Record<string, string>): SecretRequest {
-    const request = this.require(id);
+    const foreign = this.foreignAsk(id);
+    const request = foreign?.ask.request ?? this.require(id);
     if (request.status !== "pending") throw new HelmError("conflict", "This secret request is already resolved.");
     if (request.expiresAt && Date.parse(request.expiresAt) <= this.core.clock().getTime()) {
       const reason = "The secret request expired.";
-      this.resolve(request, "expired", { status: "cancelled", delivery: request.delivery, reason });
+      if (!foreign) this.resolve(request, "expired", { status: "cancelled", delivery: request.delivery, reason });
       throw new HelmError("conflict", reason);
     }
     const entries = request.fields.map((field) => {
@@ -119,6 +200,7 @@ export class SecretRequestManager {
       if (field.required && !value?.trim()) throw new HelmError("bad_request", `Missing required field: ${field.name}`);
       return { field, value };
     });
+    if (foreign) return this.sendAnswer(foreign, "submitted", { values: Object.fromEntries(entries.flatMap(({ field, value }) => (value ? [[field.name, value]] : []))) });
 
     const fields: [string, FieldResult][] = [];
     const secrets: [string, string][] = [];
@@ -160,6 +242,8 @@ export class SecretRequestManager {
   }
 
   cancel(id: string, reason = "The owner cancelled the secret request."): SecretRequest {
+    const foreign = this.foreignAsk(id);
+    if (foreign) return this.sendAnswer(foreign, "cancelled", { cancel: reason });
     const request = this.require(id);
     return this.resolve(request, "cancelled", { status: "cancelled", delivery: request.delivery, reason });
   }
@@ -179,7 +263,7 @@ export class SecretRequestManager {
 
   private require(id: string): SecretRequest {
     const request = this.requests.get(id);
-    if (!request) throw new HelmError("not_found", "Secret request not found on this pod.");
+    if (!request) throw new HelmError("not_found", "This secret request is gone.");
     return request;
   }
 
@@ -193,6 +277,7 @@ export class SecretRequestManager {
     for (const item of recent.slice(0, Math.max(0, recent.length - MAX_RECENT))) this.requests.delete(item.id);
     waiter.finish(result);
     this.hub.publish({ type: "secret_request.resolved", request: resolved });
+    this.onNews();
     return resolved;
   }
 }

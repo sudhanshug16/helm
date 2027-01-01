@@ -368,7 +368,8 @@ export class Helmd {
       core, hub: this.runtime.hub, podName: computer.name, store: disk,
       runtime: () => this.runtime as unknown as AgentRuntime,
       computers: { publish: () => undefined, canRun: (podId: string) => world.opts.able?.(world.pods.findIndex((p) => p.id === podId)) ?? true } as unknown as Computers,
-      targets: () => this.targets(), toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => p.pid), watched: () => false, sendFiles: () => undefined,
+      targets: () => this.targets(), toolProcesses: () => computer.processes.filter((p) => p.name === "tool").map((p) => p.pid), watched: () => false, files: { unsent: async () => [], sync: async () => undefined, has: () => true },
+      forms: { asks: () => [], answers: () => [], setForeign: () => undefined, receive: () => undefined },
       timing: TIMING, clock: this.clock, logger: { ...silentLogger, info: say, warn: say },
       signals: {
         freeze: (roots) => find(roots).forEach((p) => p.freeze()),
