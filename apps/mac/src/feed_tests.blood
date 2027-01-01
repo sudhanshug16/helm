@@ -7,7 +7,7 @@ priv fn state(threads: [Thread], asks: [Ask]) -> State {
     s.asks = asks.to_vec()
     s
 }
-priv fn named(s: State) -> Vec<News> { news(s, helm.search.State.new(), 0) }
+priv fn named(s: State) -> Vec<News> { news(s, 0) }
 priv fn seen(all: [News]) -> Vec<str> { all.to_vec().map { n => "${if n.waits { "waits" } else { "new" }} ${n.chat} ${n.title}" } }
 
 test "the number counts chats with something new, not messages or hidden chats, newest first" {
@@ -53,7 +53,7 @@ test "a run that waits on another computer counts as well, but not for more than
     s.runs.insert("r1", Run { id: "r1", thread: "a", status: "waiting_input", started: "2026-01-01T00:00:00Z", summary: "Waiting for secret input: Billing key" })
     let all = questions(s, day + 1_000)
     assert all.len() == 1 && all[0].elsewhere && !all[0].id.contains("Billing")
-    assert seen(news(s, helm.search.State.new(), day + 1_000)) == ["waits a a"]
+    assert seen(news(s, day + 1_000)) == ["waits a a"]
     assert questions(s, day + DAY_MS + 1).is_empty()
     // With its form it is one question, and can be answered here.
     s.asks.push(Ask { id: "q", thread: "a", run: "r1" })
@@ -100,7 +100,8 @@ priv fn said(app: helm.App) -> helm.notices.Notice needs { helm.Quick } {
 priv fn with_app(folder: str) -> helm.App {
     let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", own: folder.clone() })
     app.now = 100_000
-    app.feed = state([Thread { title: "Trip", ..thread("a", 0, "1") }, Thread { handoff: .Some(Handoff { origin: "r1" }), parent: "a", ..thread("w", 0, "1") }], [])
+    let trip_notices = Notices { short_title: "Trip", reply_ready: "Reply ready · Trip", waiting: "Waiting for you · Trip", handoff_failed: "Background work needs attention in Chat" }
+    app.feed = state([Thread { title: "Trip", notices: trip_notices, ..thread("a", 0, "1") }, Thread { handoff: .Some(Handoff { origin: "r1" }), parent: "a", ..thread("w", 0, "1") }], [])
     app
 }
 
@@ -111,7 +112,7 @@ test "a reply is said after a moment, once, and a chat that is on screen says it
         let app = with_app(dir.path())
         tell(mut app, "{\"type\":\"message.created\",\"message\":{\"id\":\"m1\",\"threadId\":\"a\",\"authorType\":\"owner\"}}")
         tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"running\"}}")
-        let over = "{\"type\":\"run.finished\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"completed\"}}"
+        let over = "{\"type\":\"run.finished\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"completed\"},\"noticeText\":\"Reply ready · Trip\"}"
         tell(mut app, over)
         settle(mut app, 1_000)
         assert said(app).text == ""
@@ -125,9 +126,9 @@ test "a reply is said after a moment, once, and a chat that is on screen says it
         // The next one is read at once.
         for json in [
             "{\"type\":\"run.updated\",\"run\":{\"id\":\"r3\",\"threadId\":\"a\",\"status\":\"running\"}}"
-            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"kind\":\"side_chat\",\"unreadCount\":1}}"
-            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"kind\":\"side_chat\",\"unreadCount\":0}}"
-            "{\"type\":\"run.finished\",\"run\":{\"id\":\"r3\",\"threadId\":\"a\",\"status\":\"completed\"}}"
+            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"kind\":\"side_chat\",\"unreadCount\":1,\"notices\":{\"shortTitle\":\"Trip\",\"replyReady\":\"Reply ready · Trip\",\"waiting\":\"Waiting for you · Trip\",\"handoffFailed\":\"Background work needs attention in Chat\"}}}"
+            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"kind\":\"side_chat\",\"unreadCount\":0,\"notices\":{\"shortTitle\":\"Trip\",\"replyReady\":\"Reply ready · Trip\",\"waiting\":\"Waiting for you · Trip\",\"handoffFailed\":\"Background work needs attention in Chat\"}}}"
+            "{\"type\":\"run.finished\",\"run\":{\"id\":\"r3\",\"threadId\":\"a\",\"status\":\"completed\"},\"noticeText\":\"Reply ready · Trip\"}"
         ] { tell(mut app, json) }
         assert count(app) == 0
         settle(mut app, 1_600)
@@ -140,7 +141,7 @@ test "a failed run is always said; handoffs, cancelled, and called-off skipped r
         let dir = std.r#test.TempDir.with_prefix("helm-feed")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let app = with_app(dir.path())
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"x\",\"threadId\":\"a\",\"status\":\"failed\",\"error\":\" no key \"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"x\",\"threadId\":\"a\",\"status\":\"failed\",\"error\":\" no key \"},\"noticeText\":\"Agent run failed: no key\"}")
         assert said(app).text == "Agent run failed: no key"
         for run in [
             "\"id\":\"z\",\"threadId\":\"w\",\"status\":\"failed\"", "\"id\":\"c\",\"threadId\":\"a\",\"status\":\"cancelled\""
@@ -175,37 +176,37 @@ test "trigger turns announce like any reply; missed turns announce only the firs
         assert said(app).text == "Reply ready · Trip"
 
         // Missed turns (`skipped` with error): only the first consecutive miss announces.
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm1\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was offline\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm1\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was offline\"},\"noticeText\":\"Missed: Laptop was offline\"}")
         assert said(app).text == "Missed: Laptop was offline"
         // Duplicate delivery of the same skipped run is ignored (`skipped` is over).
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm1\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was offline\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm1\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was offline\"},\"noticeText\":\"Missed: Laptop was offline\"}")
         assert said(app).text == ""
         // Second consecutive miss for the same trigger stays quiet.
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm2\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was still offline\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm2\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Laptop was still offline\"},\"noticeText\":\"Missed: Laptop was still offline\"}")
         assert said(app).text == ""
         // After a completed run, a later miss announces again.
         tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"rt2\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_rep\"}}")
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rt2\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rt2\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"},\"noticeText\":\"Reply ready · Trip\"}")
         settle(mut app, 1_600)
         assert said(app).text == "Reply ready · Trip"
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm3\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Offline again\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rm3\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep\",\"error\":\"Offline again\"},\"noticeText\":\"Missed: Offline again\"}")
         assert said(app).text == "Missed: Offline again"
 
         // Quiet Time holds back repeating trigger replies, failures and misses, but not `once` triggers.
         tell(mut app, "{\"type\":\"quiet_time.changed\",\"config\":{\"enabled\":true,\"startHour\":5,\"endHour\":5,\"timezone\":\"Europe/Paris\"}}")
         tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"rq1\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_rep\"}}")
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"}}")
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq2\",\"threadId\":\"a\",\"status\":\"failed\",\"triggerId\":\"trg_rep\",\"error\":\"timeout\"}}")
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq3\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep2\",\"error\":\"offline\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_rep\"},\"noticeText\":\"Reply ready · Trip\"}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq2\",\"threadId\":\"a\",\"status\":\"failed\",\"triggerId\":\"trg_rep\",\"error\":\"timeout\"},\"noticeText\":\"Agent run failed: timeout\"}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rq3\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_rep2\",\"error\":\"offline\"},\"noticeText\":\"Missed: offline\"}")
         settle(mut app, 2_000)
         assert said(app).text == ""
 
         tell(mut app, "{\"type\":\"run.started\",\"run\":{\"id\":\"ro1\",\"threadId\":\"a\",\"status\":\"running\",\"triggerId\":\"trg_once\"}}")
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"ro1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_once\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"ro1\",\"threadId\":\"a\",\"status\":\"completed\",\"triggerId\":\"trg_once\"},\"noticeText\":\"Reply ready · Trip\"}")
         settle(mut app, 1_600)
         assert said(app).text == "Reply ready · Trip"
 
-        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"ro2\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_once\",\"error\":\"No computer online\"}}")
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"ro2\",\"threadId\":\"a\",\"status\":\"skipped\",\"triggerId\":\"trg_once\",\"error\":\"No computer online\"},\"noticeText\":\"Missed: No computer online\"}")
         assert said(app).text == "Missed: No computer online"
     }
 }
@@ -248,8 +249,8 @@ test "a question is said once, by the chat's name and never by what is asked, an
         // A reply there adds none, and reading the chat doesn't answer it.
         for json in [
             "{\"type\":\"message.created\",\"message\":{\"id\":\"m1\",\"threadId\":\"a\",\"authorType\":\"owner\"}}", "{\"type\":\"run.started\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"running\"}}"
-            "{\"type\":\"run.finished\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"completed\"}}", "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"unreadCount\":1}}"
-            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"unreadCount\":0}}"
+            "{\"type\":\"run.finished\",\"run\":{\"id\":\"r2\",\"threadId\":\"a\",\"status\":\"completed\"},\"noticeText\":\"Reply ready · Trip\"}", "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"unreadCount\":1,\"notices\":{\"shortTitle\":\"Trip\",\"replyReady\":\"Reply ready · Trip\",\"waiting\":\"Waiting for you · Trip\",\"handoffFailed\":\"Background work needs attention in Chat\"}}}"
+            "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"a\",\"title\":\"Trip\",\"unreadCount\":0,\"notices\":{\"shortTitle\":\"Trip\",\"replyReady\":\"Reply ready · Trip\",\"waiting\":\"Waiting for you · Trip\",\"handoffFailed\":\"Background work needs attention in Chat\"}}}"
         ] { tell(mut app, json) }
         settle(mut app, 2_000)
         assert said(app).text == "" && gone(app) == ""
@@ -371,5 +372,22 @@ test "an update that helmd tells about goes to the module that knows it" {
         tell(mut app, "{\"type\":\"system.update.client_command\",\"command\":{\"targetVersion\":\"9.0.0\"}}")
         let .Some(m) = app.next() else { assert false; return }
         assert m.to == "updates" && m.kind == "command" && m.data == "{\"targetVersion\":\"9.0.0\"}"
+    }
+}
+
+test "feed uses finished menu and notification texts supplied by helmd instead of building its own" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = std.r#test.TempDir.with_prefix("helm-feed-helmd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", own: dir.path() })
+        app.now = 100_000
+        app.feed.known = true
+        tell(mut app, "{\"type\":\"thread.updated\",\"thread\":{\"id\":\"t1\",\"title\":\"T-42: Fix login\",\"kind\":\"task_thread\",\"unreadCount\":1,\"notices\":{\"shortTitle\":\"Fix login\",\"replyReady\":\"Reply ready · Fix login\",\"waiting\":\"Waiting for you · Fix login\",\"handoffFailed\":\"Background work needs attention in Chat\"}}}")
+        assert seen(news(app.feed, 0)) == ["new t1 Fix login"]
+        tell(mut app, "{\"type\":\"secret_request.created\",\"request\":{\"id\":\"q_h\",\"title\":\"Never shown\",\"threadId\":\"t1\",\"status\":\"pending\"},\"noticeText\":\"Waiting for you · Fix login\"}")
+        settle(mut app, 1_600)
+        assert said(app).text == "Waiting for you · Fix login"
+        tell(mut app, "{\"type\":\"run.finished\",\"run\":{\"id\":\"rf_h\",\"threadId\":\"t1\",\"status\":\"failed\",\"error\":\"raw **err**\"},\"noticeText\":\"Agent run failed: raw err\"}")
+        assert said(app).text == "Agent run failed: raw err"
     }
 }

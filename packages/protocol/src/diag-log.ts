@@ -58,37 +58,38 @@ const REDACTED = "[redacted]";
 export const DIAG_SENSITIVE_KEY =
   /(token|secret|password|passwd|passphrase|authorization|api[_-]?key|apikey|cookie|transcript|prompt|clipboard|signature|credential|private[_-]?key)/i;
 
-const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => string)][] = [
+const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => string), string?][] = [
   // Authorization headers / bearer tokens.
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, (_m, scheme: string) => `${scheme} ${REDACTED}`],
+  [/\b(Bearer|Basic)[ \t]{1,16}[A-Za-z0-9._~+/=-]{6,}/gi, (_m, scheme: string) => `${scheme} ${REDACTED}`],
   // JWTs.
-  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, REDACTED],
+  [/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, REDACTED, "eyJ"],
   // Provider keys: OpenAI / Anthropic (sk-, sk-ant-), Google (AIza), GitHub (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_), Slack (xox?-),
   // Helm (`helm_` + random body; Helm tool names and tags such as `helm_browser_action` / `<helm_point_context>` stay readable).
-  [/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED],
-  [/\bAIza[0-9A-Za-z_-]{16,}/g, REDACTED],
-  [/\bgh[pousr]_[A-Za-z0-9]{12,}/g, REDACTED],
-  [/\bgithub_pat_[A-Za-z0-9_]{12,}/g, REDACTED],
+  [/\bsk-[A-Za-z0-9_-]{8,}/g, REDACTED, "sk-"],
+  [/\bAIza[0-9A-Za-z_-]{16,}/g, REDACTED, "AIza"],
+  [/\bgh[pousr]_[A-Za-z0-9]{12,}/g, REDACTED, "gh"],
+  [/\bgithub_pat_[A-Za-z0-9_]{12,}/g, REDACTED, "github_pat_"],
   // Slack: `d` session cookies (`xoxd-`, often %-encoded) first, then every `xox?-` token (xoxc / xoxb / xoxp / xoxe / xoxa / xoxr …) and app tokens.
-  [/\bxoxd-[A-Za-z0-9%+/=_-]+/g, REDACTED],
-  [/\bxox[a-z]-[A-Za-z0-9-]+/g, REDACTED],
-  [/\bxapp-[A-Za-z0-9-]+/g, REDACTED],
-  [/\bhelm_[A-Za-z0-9_-]{8,}/g, (m) => (isHelmSecret(m) ? REDACTED : m)],
+  [/\bxoxd-[A-Za-z0-9%+/=_-]+/g, REDACTED, "xoxd-"],
+  [/\bxox[a-z]-[A-Za-z0-9-]+/g, REDACTED, "xox"],
+  [/\bxapp-[A-Za-z0-9-]+/g, REDACTED, "xapp-"],
+  [/\bhelm_[A-Za-z0-9_-]{8,}/g, (m) => (isHelmSecret(m) ? REDACTED : m), "helm_"],
   // Helm Hub user / admin keys and Groq keys. Checked in a callback, not a lookahead, so matching stays linear.
-  [/\b(?:hka?|gsk)_[A-Za-z0-9_-]{8,}/g, (m) => (looksRandom(m.slice(m.indexOf("_") + 1)) ? REDACTED : m)],
+  [/\b(?:hka?|gsk)_[A-Za-z0-9_-]{8,}/g, (m) => (looksRandom(m.slice(m.indexOf("_") + 1)) ? REDACTED : m), "_"],
   // URLs: drop credentials, query strings and fragments (keep scheme, host, path).
   [/\b([a-z][a-z0-9+.-]{1,20}):\/\/([^\s"'<>`/?#@]*@)?([^\s"'<>`?#]*)(\?[^\s"'<>`#]*)?(#[^\s"'<>`]*)?/gi,
     (_m, scheme: string, _cred: string | undefined, rest: string, query: string | undefined, hash: string | undefined) =>
-      `${scheme}://${rest}${query ? "?[redacted]" : ""}${hash ? "#[redacted]" : ""}`],
+      `${scheme}://${rest}${query ? "?[redacted]" : ""}${hash ? "#[redacted]" : ""}`, "://"],
   // `key=value` pairs that look like credentials (env dumps, query fragments outside a full URL).
-  [/\b([A-Za-z0-9_-]*(?:token|secret|password|api[_-]?key|apikey|signature)[A-Za-z0-9_-]*)=([^\s&"'<>]+)/gi,
-    (_m, key: string) => `${key}=${REDACTED}`],
+  // Lookbehind + bounded key affix keeps matching strictly O(N) on long hyphenated strings.
+  [/(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:token|secret|password|api[_-]?key|apikey|signature)[A-Za-z0-9_-]{0,64})=([^\s&"'<>]+)/gi,
+    (_m, key: string) => `${key}=${REDACTED}`, "="],
   // Home directories: keep the path, drop the user name.
-  [/\/Users\/(?!<user>|Shared\b)[^/\s"'`]+/g, "/Users/<user>"],
-  [/\/home\/(?!<user>)[^/\s"'`]+/g, "/home/<user>"],
-  [/\b([A-Za-z]:\\+Users\\+)(?!<user>|Public\b)[^\\\s"'`]+/gi, (_m, prefix: string) => `${prefix}<user>`],
-  // Email addresses.
-  [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "<email>"],
+  [/\/Users\/(?!<user>|Shared\b)[^/\s"'`]+/g, "/Users/<user>", "/Users/"],
+  [/\/home\/(?!<user>)[^/\s"'`]+/g, "/home/<user>", "/home/"],
+  [/\b([A-Za-z]:\\+Users\\+)(?!<user>|Public\b)[^\\\s"'`]+/gi, (_m, prefix: string) => `${prefix}<user>`, "\\"],
+  // Email addresses (lookbehind + RFC-bounded labels keep matching strictly O(N) on dotted runs).
+  [/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}\b/g, "<email>", "@"],
 ];
 
 /**
@@ -112,7 +113,8 @@ function looksRandom(body: string): boolean {
 /** Strip tokens, API keys, URL query strings, home-directory user names and emails from free text. */
 export function redactDiagText(text: string): string {
   let out = text;
-  for (const [pattern, replacement] of TEXT_RULES) {
+  for (const [pattern, replacement, hint] of TEXT_RULES) {
+    if (hint && !out.includes(hint)) continue;
     out = typeof replacement === "string" ? out.replace(pattern, replacement) : out.replace(pattern, replacement as (substring: string, ...args: unknown[]) => string);
   }
   return out;

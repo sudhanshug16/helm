@@ -10,6 +10,7 @@ priv struct Chat {
     @std.Json(rename: "taskId") task: str = ""
     handoff: Option<helm.feed.Handoff> = .None
     @std.Json(rename: "firstQuestion") question: str = ""
+    notices: helm.feed.Notices = helm.feed.Notices {}
     @std.Json(rename: "updatedAt") updated: str = ""
 }
 @derive(std.Json) priv struct Pr { repo: str = "", number: u64 = 0 }
@@ -151,6 +152,7 @@ fn Lists.items(l: Lists) -> Vec<Item> {
         let task: Option<Task> = if task_at.get_cloned(c.task) is .Some(n) { .Some(tasks[n].clone()) } else { .None }
         let archived = c.status == "archived"
         let (title, key) = without_key(label(c.title, c.kind, c.id, c.question, task), c.task, task)
+        if !c.notices.short_title.is_empty() { title = c.notices.short_title.clone() }
         let words: Vec<str> = []
         if task is .Some(t) { key = t.key.clone(); words.push(t.title.clone()) }
         if archived { key = if key.is_empty() { "Archived" } else { "$key · Archived" } }
@@ -195,7 +197,7 @@ fn ask_lists(c: helm.Config) -> Lists needs { Ask } {
     let out = Lists {}
     let (chats, at): (Vec<Chat>, str) = ([], "")
     for _ in 0..200 {
-        let .Some(p) = one<ChatPage>(c, "threads.list", "{\"limit\":500,\"includeQuestions\":true${after(at)}}") else { at = "?"; break }
+        let .Some(p) = one<ChatPage>(c, "threads.list", "{\"limit\":500,\"includeQuestions\":true,\"includeNotices\":true${after(at)}}") else { at = "?"; break }
         for x in p.items { chats.push(x.clone()) }
         if p.next.is_empty() || p.next == at { at = ""; break }
         at = p.next.clone()

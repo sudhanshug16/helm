@@ -1,5 +1,5 @@
 import { dispatchRpc, HelmError } from "@helm/core";
-import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
+import { chatPreview, DaemonSystemMethods, exportChatMarkdown, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
 import { modelForTurn } from "../agents/default-agent";
@@ -267,6 +267,16 @@ export const DaemonMethods = {
       status: "unavailable" as const,
       message: "Keeping chat views as apps is coming soon with the new Apps workspace.",
     };
+  }),
+  "chats.export": system(DaemonSystemMethods["chats.export"], (p, d) => {
+    const thread = d.core.getThread(p.threadId);
+    if (!thread || thread.kind === "system_internal") throw new HelmError("not_found", `thread not found: ${p.threadId}`);
+    const task = thread.taskId ? d.core.tasks.get(thread.taskId) : undefined;
+    const messages = d.core.threads.transcript(thread.id);
+    const uis = d.core.chatUis.listByThread(thread.id);
+    const title = chatPreview({ thread, ...(task && { task }), messages, uis }).title;
+    const markdown = exportChatMarkdown({ title, messages, uis, includeTools: p.includeTools, redact: p.redact });
+    return { threadId: thread.id, title, markdown };
   }),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {

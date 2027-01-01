@@ -1204,6 +1204,37 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_chat_uis_run ON chat_uis(run_id) WHERE run_id IS NOT NULL;
     `,
   },
+  {
+    version: 23,
+    name: "clean plain-text message search index",
+    sql: `
+      CREATE TABLE IF NOT EXISTS message_search (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        plain_text TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_search_recent ON message_search(created_at DESC, message_id DESC);
+      CREATE INDEX IF NOT EXISTS idx_message_search_thread ON message_search(thread_id);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts5(
+        plain_text,
+        content = 'message_search',
+        content_rowid = 'rowid',
+        tokenize = 'unicode61 remove_diacritics 0'
+      );
+      CREATE TRIGGER IF NOT EXISTS message_search_ai AFTER INSERT ON message_search BEGIN
+        INSERT INTO message_search_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text);
+      END;
+      CREATE TRIGGER IF NOT EXISTS message_search_ad AFTER DELETE ON message_search BEGIN
+        INSERT INTO message_search_fts(message_search_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text);
+      END;
+      CREATE TRIGGER IF NOT EXISTS message_search_au AFTER UPDATE OF plain_text ON message_search BEGIN
+        INSERT INTO message_search_fts(message_search_fts, rowid, plain_text) VALUES ('delete', old.rowid, old.plain_text);
+        INSERT INTO message_search_fts(rowid, plain_text) VALUES (new.rowid, new.plain_text);
+      END;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

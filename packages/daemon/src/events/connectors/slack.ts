@@ -1,6 +1,7 @@
 import type { HelmCore } from "@helm/core";
 import { SLACK_MENTIONS_TRIGGER_ID, SLACK_TRIGGER_ID, type ConnectorConfig, type ConnectorStatus } from "@helm/protocol";
 import type { SecretStore } from "../../secrets";
+import { toSlackMrkdwn } from "../../slack/compact";
 import type { TriggerEvents } from "../../triggers/events";
 import { errorMessage, type Logger } from "../../util/log";
 import { configString, connectorSecret, publishConnectorStatus, seedConnector } from "./config";
@@ -362,12 +363,13 @@ export class SlackConnector {
   async postMessage(input: { channel: string; text: string; threadTs?: string }): Promise<{ ok: boolean; ts?: string; channel?: string; error?: string }> {
     const token = this.secret(this.connector, "botToken");
     if (!token) throw new Error("Slack posting is disabled or missing a bot token");
-    const done = this.noteSending(input.channel, input.text);
+    const text = toSlackMrkdwn(input.text);
+    const done = this.noteSending(input.channel, text);
     try {
       const res = await this.fetchImpl(`${this.apiBase}/chat.postMessage`, {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ channel: input.channel, text: input.text, ...(input.threadTs ? { thread_ts: input.threadTs } : {}) }),
+        body: JSON.stringify({ channel: input.channel, text, ...(input.threadTs ? { thread_ts: input.threadTs } : {}) }),
       });
       const body = (await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))) as { ok: boolean; ts?: string; channel?: string; error?: string };
       if (!body.ok) throw new Error(`slack chat.postMessage failed: ${body.error ?? "unknown"}`);

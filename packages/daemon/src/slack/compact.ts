@@ -1,7 +1,9 @@
+import { markdownToSlack, messageParts, plainText, type MessageId } from "@helm/protocol";
+
 /**
  * Token-efficient Slack helpers (inspired by stablyai/agent-slack): JSON
  * compaction, target / canvas parsing, compact message shapes, outbound
- * Markdown → mrkdwn, and canvas HTML → Markdown. Pure, no I/O.
+ * Markdown → mrkdwn (via `chat-view.ts`), and canvas HTML → Markdown. Pure, no I/O.
  */
 
 type Raw = Record<string, unknown>;
@@ -238,33 +240,29 @@ function attachmentText(msg: Raw): string {
 
 /* ------------------------------ outbound ------------------------------ */
 
-/** Simple Markdown → Slack mrkdwn: bold, strikethrough, links, headings and bullet lists. Code spans stay untouched. */
+/** Markdown (or chat message content with `<helm_…>` blocks) → Slack mrkdwn, via `chat-view.ts`. */
 export function toSlackMrkdwn(markdown: string): string {
-  const out: string[] = [];
-  let inFence = false;
-  for (const line of markdown.replace(/\r\n/g, "\n").split("\n")) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      out.push(line);
-      continue;
-    }
-    if (inFence) {
-      out.push(line);
-      continue;
-    }
-    let next = line;
-    const heading = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(next);
-    if (heading) next = `*${heading[1]!.replace(/\*\*/g, "")}*`;
-    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(next);
-    if (bullet && !heading) next = `${bullet[1]!.replace(/ {2}/g, "    ")}• ${bullet[2]}`;
-    next = next.split(/(`[^`]*`)/).map((part, i) => (i % 2 ? part : part
-      .replace(/\*\*(.+?)\*\*/g, "*$1*")
-      .replace(/__(.+?)__/g, "*$1*")
-      .replace(/~~(.+?)~~/g, "~$1~")
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "<$2|$1>"))).join("");
-    out.push(next);
+  if (
+    markdown.includes("<helm_") ||
+    markdown.includes("</helm_") ||
+    markdown.includes("<HELM_") ||
+    markdown.includes("</HELM_") ||
+    markdown.startsWith("[Browser Tab #")
+  ) {
+    return plainText(
+      messageParts({
+        id: "msg_00000000000000000000000000" as MessageId,
+        authorType: "agent",
+        authorId: "agent",
+        authorName: "Helm",
+        content: markdown,
+        attachments: [],
+        toolCalls: [],
+      }),
+      { mode: "slack" },
+    );
   }
-  return out.join("\n");
+  return markdownToSlack(markdown);
 }
 
 /** Rich-text block wrapping plain text (Slack drafts store `blocks`). */

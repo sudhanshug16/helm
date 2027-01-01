@@ -1,8 +1,17 @@
 import type { HelmCore } from "@helm/core";
-import type { Thread } from "@helm/protocol";
+import {
+  cleanChatTitle,
+  isPlaceholderChatTitle,
+  messageParts,
+  stripChatContext,
+  type MessageId,
+  type Thread,
+} from "@helm/protocol";
 import { z } from "zod";
 import type { CompleteInput, CompleteResult } from "./runtime";
 import { errorMessage, type Logger } from "../util/log";
+
+export { stripChatContext };
 
 /**
  * Chat Titler: replaces a new side chat's placeholder title ("Ask · <source>", "New chat", or the raw
@@ -30,9 +39,6 @@ const PROMPT_MAX_CHARS = 4_000;
 const POINTED_AT_MAX_CHARS = 1_500;
 
 const SOURCE_TITLE = /^(?:Point & )?Ask · (.*)$/i;
-const PLACEHOLDER_TITLES = new Set(["", "new chat", "main"]);
-const JUNK_TITLES = new Set(["untitled", "untitled chat", "new chat", "chat", "title", "main", "conversation", "new conversation", "none", "n/a", "null"]);
-const CONTEXT_BLOCKS = /<(helm_point_context|helm_view_context|helm_citations)>[\s\S]*?(?:<\/\1>|$)/gi;
 
 export const CHAT_TITLE_SYSTEM = `You write the title for a chat in Helm, the owner's personal assistant, from the owner's first message.
 
@@ -50,71 +56,51 @@ const TitleReply = z.object({ title: z.string().min(1).max(80) });
 
 const squash = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** The owner's message without attached screen / view context blocks. */
-export function stripChatContext(content: string): string {
-  return content.replace(CONTEXT_BLOCKS, " ").trim();
-}
-
-/** What the owner pointed at: its window's title and its text, without the app, sizes and files beside them. */
+/** What the owner pointed at: its window's title and its text, parsed via `messageParts` (no raw XML regex). */
 function pointedAt(content: string): string | undefined {
-  const block = /<helm_point_context>\n([\s\S]*?)(?:\n<\/helm_point_context>|$)/i.exec(content)?.[1];
-  if (!block) return undefined;
-  const [head = "", ...text] = block.split(/^Context:\n/m);
-  const parts = [
+  const parts = messageParts({
+    id: "msg_00000000000000000000000000" as MessageId,
+    authorType: "owner",
+    authorId: "owner",
+    authorName: "Owner",
+    content,
+    attachments: [],
+    toolCalls: [],
+  });
+  const point = parts.find((p) => p.kind === "context" && p.source === "point");
+  if (!point || point.kind !== "context") return undefined;
+  const [head = "", ...text] = point.detail.split(/^Context:\n/m);
+  const items = [
     /^Source: .*? "(.*)"$/m.exec(head)?.[1],
     /^Element: .*? "(.*)"$/m.exec(head)?.[1],
     /^Value: (.*)$/m.exec(head)?.[1],
     text.join("Context:\n"),
   ];
-  return parts.map((part) => part?.trim()).filter(Boolean).join("\n").slice(0, POINTED_AT_MAX_CHARS) || undefined;
+  return items.map((part) => part?.trim()).filter(Boolean).join("\n").slice(0, POINTED_AT_MAX_CHARS) || undefined;
 }
 
-/** True when `title` is a placeholder the titler may replace (never a deliberate / custom title). */
-export function isPlaceholderTitle(title: string, firstOwnerContent: string): boolean {
-  const t = squash(title);
-  if (PLACEHOLDER_TITLES.has(t.toLowerCase())) return true;
-  if (SOURCE_TITLE.test(t)) return true;
-  // `+ New chat` drafts (`draftChatTitle`): the message's first non-empty line, or a "…"-cut prefix of it.
-  const truncated = /(?:…|\.\.\.)$/.test(t);
-  const prefix = squash(t.replace(/(?:…|\.\.\.)$/, "")).toLowerCase();
-  if (!prefix) return false;
-  const visible = stripChatContext(firstOwnerContent);
-  const line = (visible.split(/\r?\n/).map(squash).find(Boolean) ?? "").toLowerCase();
-  if (line === prefix) return true;
-  return truncated && (line.startsWith(prefix) || squash(visible).toLowerCase().startsWith(prefix));
-}
+/** True when `title` is a placeholder the titler may replace (delegates to `chat-view.ts`). */
+export const isPlaceholderTitle = isPlaceholderChatTitle;
 
 /** Whether a thread should get an automatic summary title for this first owner message. */
 export function shouldAutoTitle(thread: Thread, firstOwnerContent: string): boolean {
   if (thread.kind !== "side_chat" || thread.handoff || thread.taskId || thread.projectId) return false;
   if (thread.status === "archived") return false;
-  if (!squash(stripChatContext(firstOwnerContent))) return false;
-  return isPlaceholderTitle(thread.title, firstOwnerContent);
+  const parts = messageParts({
+    id: "msg_00000000000000000000000000" as MessageId,
+    authorType: "owner",
+    authorId: "owner",
+    authorName: "Owner",
+    content: firstOwnerContent,
+    attachments: [],
+    toolCalls: [],
+  });
+  if (!parts.some((p) => p.kind === "text" && squash(p.markdown))) return false;
+  return isPlaceholderChatTitle(thread.title, firstOwnerContent);
 }
 
-/** Normalize a model-written title; `undefined` when it is empty or placeholder junk. */
-export function cleanGeneratedTitle(raw: string): string | undefined {
-  let s = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
-  s = s.replace(/^(?:#+\s*|[-*•]\s+|>\s*)+/, "");
-  s = s.replace(/^\*\*(.*)\*\*$/, "$1").replace(/^__(.*)__$/, "$1");
-  s = s.replace(/^(?:chat\s+)?title\s*[:：-]\s*/i, "");
-  s = squash(s);
-  for (let i = 0; i < 3; i++) {
-    const unq = s.replace(/^["'`“”‘’«»]+|["'`“”‘’«»]+$/g, "").trim();
-    if (unq === s) break;
-    s = unq;
-  }
-  s = s.replace(/[.。!！\s]+$/u, "").trim();
-  if (s.length > CHAT_TITLE_MAX_CHARS) {
-    const cut = s.slice(0, CHAT_TITLE_MAX_CHARS + 1);
-    const word = cut.lastIndexOf(" ");
-    s = (word > CHAT_TITLE_MAX_CHARS / 2 ? cut.slice(0, word) : cut.slice(0, CHAT_TITLE_MAX_CHARS)).replace(/[\s,;:–—-]+$/u, "").trim();
-  }
-  if (!s || !/[\p{L}\p{N}]/u.test(s)) return undefined;
-  if (JUNK_TITLES.has(s.toLowerCase())) return undefined;
-  if (SOURCE_TITLE.test(s)) return undefined;
-  return s;
-}
+/** Normalize a model-written title; `undefined` when it is empty or placeholder junk (delegates to `chat-view.ts`). */
+export const cleanGeneratedTitle = (raw: string): string | undefined => cleanChatTitle(raw, CHAT_TITLE_MAX_CHARS);
 
 /** The `<source>` of an "Ask · <source>" title: the app the owner asked from. */
 function titleSource(title: string): string | undefined {
