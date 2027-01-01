@@ -15,6 +15,7 @@
  *     "peerUrl": "http://10.0.0.5:4242",                     how the other pods reach it (default: url)
  *     "stop": "docker pause x", "cont": "docker unpause x",  close and open its lid
  *     "kill": "docker kill x", "start": "docker start x",    kill -9 and start again
+ *     "cut": "docker network disconnect n x", "heal": "docker network connect n x",   nobody reaches it, and it nobody
  *     "localRpc": "docker exec -i x curl -sd @- -H content-type:application/json http://127.0.0.1:4242/api/rpc",
  *                                                            sends stdin as an RPC from that computer itself (power.*)
  *     "read": "docker exec x cat",                           prints a file of it, whose path is added
@@ -25,6 +26,7 @@
  * HELM_RUN_TIMING, SIM_STEP_MS and SIM_WAIT_MS change the pace.
  */
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createServer, request, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,6 +39,8 @@ interface Plan {
   steps: number;
   stepMs: number;
   effect: "early" | "late";
+  /** The message has a file that the agent reads before anything else. */
+  reads?: boolean;
 }
 
 const planOf = (text: string): Plan | undefined => {
@@ -77,6 +81,10 @@ function runAgent(pod: string, dir: string): void {
     const goesOn = text.includes("<helm-go-on>");
     log(token, goesOn ? "goes on" : "starts");
     if (!goesOn) appendFileSync(ledger, "");
+    if (plan.reads) {
+      const file = text.match(/ saved at: ([^\]\n]+)\]/)?.[1];
+      await say(file && existsSync(file) ? `Read ${readFileSync(file, "utf8").trim()}. ` : "The file is not here. ");
+    }
     for (let n = 1; n <= plan.steps; n++) {
       if (finished.includes(`# step ${n}.`)) continue;
       if (unknown.includes(`# step ${n}.`)) {
@@ -135,7 +143,7 @@ function runAgent(pod: string, dir: string): void {
 
 interface PodSpec {
   name: string; url: string; peerUrl?: string; tokenEnv?: string; stop?: string; cont?: string; kill?: string; start?: string;
-  localRpc?: string; read?: string; dir?: string; agent?: string[];
+  cut?: string; heal?: string; localRpc?: string; read?: string; dir?: string; agent?: string[];
 }
 interface HubSpec { url: string; adminKeyEnv: string; stop?: string; cont?: string }
 
@@ -152,6 +160,9 @@ interface Computer {
   cont(): Promise<void>;
   kill(): Promise<void>;
   start(): Promise<void>;
+  /** It stays awake, but reaches nobody, and nobody reaches it. */
+  cut(): Promise<void>;
+  heal(): Promise<void>;
   /** From that computer itself. */
   local(method: string, params?: object): Promise<any>;
   read(path: string): Promise<string>;
@@ -257,7 +268,30 @@ function localProcess(name: string, command: string[], health: string, env: Reco
   };
 }
 
-function localComputer(name: string, helmd: string, dir: string): Computer {
+/** Addresses that nobody reaches, and that reach nobody. */
+const cutOff = new Set<string>();
+const open = new Set<{ from: string; to: string; answer: ServerResponse }>();
+
+/** Everything that the computer `from` asks another one goes through this. Returns its address. */
+async function network(from: string): Promise<string> {
+  const server = createServer((req, answer) => {
+    const to = new URL(req.url!);
+    const ask = { from, to: to.origin, answer };
+    const drop = () => void answer.destroy();
+    if (cutOff.has(from) || cutOff.has(to.origin)) return drop();
+    open.add(ask);
+    answer.on("close", () => open.delete(ask));
+    req.pipe(request(to, { method: req.method, headers: req.headers }, (res) => {
+      answer.writeHead(res.statusCode!, res.headers);
+      res.pipe(answer);
+    }).on("error", drop));
+  }).listen(0, "127.0.0.1");
+  await new Promise((ready) => server.once("listening", ready));
+  cleanups.push(() => server.close());
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}
+
+async function localComputer(name: string, helmd: string, dir: string): Promise<Computer> {
   const home = join(dir, name);
   mkdirSync(home, { recursive: true });
   const port = freePort();
@@ -265,9 +299,15 @@ function localComputer(name: string, helmd: string, dir: string): Computer {
   const self = localProcess(name, [helmd, "d"], `${url}/health`, cleanEnv(home, {
     HELM_DATA_DIR: join(home, "data"), HELM_HOST: "127.0.0.1", HELM_PORT: String(port), HELM_POD_NAME: name, HELM_TAILSCALE: "0", HELM_PLAYWRIGHT: "0",
     HELM_UPDATE_CHECK_MS: "0", HELM_SYNC_INTERVAL_MS: "1000", HELM_RUN_TIMING: JSON.stringify(TIMING),
+    HTTP_PROXY: await network(url), NO_PROXY: "",
   }), home);
   const pod: Computer = {
     name, url, peerUrl: url, dir, agent: [process.execPath, join(root, "scripts", "simulate-handover.ts"), "agent"], id: "", ...self,
+    cut: async () => {
+      cutOff.add(url);
+      for (const { from, to, answer } of open) if (from === url || to === url) answer.destroy();
+    },
+    heal: async () => void cutOff.delete(url),
     local: (method, params) => rpc(pod, method, params),
     read: async (path) => (existsSync(path) ? readFileSync(path, "utf8") : ""),
   };
@@ -276,7 +316,7 @@ function localComputer(name: string, helmd: string, dir: string): Computer {
 
 function remoteComputer(spec: PodSpec): Computer {
   const token = spec.tokenEnv ? process.env[spec.tokenEnv] : undefined;
-  const run = (what: "stop" | "cont" | "kill" | "start") => async () => {
+  const run = (what: "stop" | "cont" | "kill" | "start" | "cut" | "heal") => async () => {
     if (!spec[what]) throw new Skip(`no "${what}" command for ${spec.name}`);
     await sh(spec[what]);
     if (what === "start") await healthy(`${spec.url.replace(/\/$/, "")}/health`);
@@ -284,7 +324,7 @@ function remoteComputer(spec: PodSpec): Computer {
   const pod: Computer = {
     name: spec.name, url: spec.url.replace(/\/$/, ""), peerUrl: (spec.peerUrl ?? spec.url).replace(/\/$/, ""), token,
     dir: spec.dir ?? "/tmp", agent: spec.agent ?? [], id: "",
-    stop: run("stop"), cont: run("cont"), kill: run("kill"), start: run("start"),
+    stop: run("stop"), cont: run("cont"), kill: run("kill"), start: run("start"), cut: run("cut"), heal: run("heal"),
     local: async (method, params = {}) => {
       if (!spec.localRpc) throw new Skip(`no "localRpc" command for ${spec.name}`);
       return resultOf(method, JSON.parse(await sh(spec.localRpc, JSON.stringify({ id: "sim", method, params }))));
@@ -323,11 +363,21 @@ async function agentLog(pod: Computer, turn: Turn): Promise<{ at: number; what: 
   return (await pod.read(join(pod.dir, `agent-${pod.name}.log`))).split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.token === turn.plan.token);
 }
 
+async function attach(pod: Computer, text: string): Promise<object> {
+  const form = new FormData();
+  form.set("file", new File([text], "note.txt", { type: "text/plain" }));
+  const res = await fetch(`${pod.url}/api/attachments/upload`, { method: "POST", body: form, headers: pod.token ? { authorization: `Bearer ${pod.token}` } : {} });
+  const { attachment, error } = await res.json() as { attachment?: object; error?: string };
+  check(attachment, `the file was not taken: ${error}`);
+  return attachment;
+}
+
 /** Sends the message on `pod`, and waits until step `during` runs there and the others know. */
-async function begin(pod: Computer, plan: Partial<Plan>, opts: { during?: number; pin?: boolean } = {}): Promise<Turn> {
+async function begin(pod: Computer, plan: Partial<Plan>, opts: { during?: number; pin?: boolean; file?: string } = {}): Promise<Turn> {
   const full: Plan = { token: `t${crypto.randomUUID().slice(0, 8)}`, steps: 4, stepMs: STEP_MS, effect: "early", ...plan };
   const { thread } = await rpc(pod, "threads.create", { title: `Simulation ${full.token}`, ...(opts.pin && { pinnedPodId: pod.id }) });
-  const { runId } = await rpc(pod, "threads.send", { threadId: thread.id, content: `Do this. PLAN:${JSON.stringify(full)}:END` });
+  const attachments = opts.file === undefined ? [] : [await attach(pod, opts.file)];
+  const { runId } = await rpc(pod, "threads.send", { threadId: thread.id, content: `Do this. PLAN:${JSON.stringify(full)}:END`, attachments });
   const turn = { threadId: thread.id, runId, plan: full };
   const step = `step ${opts.during ?? 2}`;
   await until(`${pod.name} does ${step}`, async () => (await agentLog(pod, turn)).some((l) => l.what === step));
@@ -515,6 +565,73 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
       return outcome;
     },
   },
+  idle: {
+    title: "Sleep with no turn running: the idle agent works afterwards",
+    play: async (world) => {
+      let outcome: Outcome = {};
+      for (const warned of [true, false]) {
+        await agree(world, await begin(world.laptop, { steps: 1 }, { during: 1 }), "completed");
+        const lid = await closeLid(world, warned);
+        await lid.open();
+        outcome = await finishedOnce(world, await begin(world.laptop, { steps: 2 }, { during: 1 }));
+        check(outcome.by === `${world.laptop.name}, epoch 1`, `the next turn went to ${outcome.by}`);
+      }
+      return outcome;
+    },
+  },
+  race: {
+    title: "Two computers wake up and want the same turn",
+    play: async (world) => {
+      const turn = await begin(world.laptop, {});
+      await Promise.all(world.others.map((pod) => pod.stop()));
+      const lid = await closeLid(world, true);
+      await Bun.sleep(1.5 * TIMING.gapMs);
+      const awakeAt = Date.now();
+      await Promise.all(world.others.map((pod) => pod.cont()));
+      const takenMs = await taken(world, turn, awakeAt);
+      await doneElsewhere(world, turn);
+      await lid.open();
+      const outcome = await finishedOnce(world, turn);
+      const did = await lid.didSince(turn);
+      check(!did.length, `the laptop's agent went on after waking: ${did.join(", ")}`);
+      check(!outcome.by!.startsWith(world.laptop.name), `the turn went to ${outcome.by}`);
+      return { ...outcome, takenMs };
+    },
+  },
+  "cut-off": {
+    title: "The laptop is cut off from everybody, but stays awake",
+    play: async (world) => {
+      // A step that began before the cut and would end after the others went on.
+      const turn = await begin(world.laptop, { steps: 3, stepMs: 2 * TIMING.silentMs });
+      const cutAt = Date.now();
+      await world.laptop.cut();
+      const takenMs = await taken(world, turn, cutAt);
+      await until("another computer finished the turn", async () => (await run(world.others[0]!, turn)).status === "completed", WAIT_MS + 6 * TIMING.silentMs);
+      check((await run(world.laptop, turn)).epoch === 1, "the laptop was not cut off");
+      await world.laptop.heal();
+      const outcome = await finishedOnce(world, turn);
+      const did = (await agentLog(world.laptop, turn)).filter((l) => l.at > cutAt);
+      check(!did.length, `the laptop's agent did more while it was cut off: ${did.map((l) => l.what).join(", ")}`);
+      check(outcome.by === `${world.others[0]!.name}, epoch 2`, `the turn went to ${outcome.by}`);
+      return { ...outcome, takenMs };
+    },
+  },
+  attachment: {
+    title: "The message has a file, which the other computer needs",
+    play: async (world) => {
+      const secondHand = `words-${crypto.randomUUID().slice(0, 8)}`;
+      const turn = await begin(world.laptop, { reads: true }, { file: secondHand });
+      const lid = await closeLid(world, true);
+      const takenMs = await taken(world, turn, lid.closedAt);
+      await doneElsewhere(world, turn);
+      await lid.open();
+      const outcome = await finishedOnce(world, turn);
+      const said = (await messages(world.laptop, turn)).filter((m) => m.authorType === "agent" && m.podId === world.others[0]!.id).map((m) => m.content).join("\n");
+      // Only a Hub carries files. Without one the agent is told that this one is not there.
+      check(said.includes(world.hub ? `Read ${secondHand}.` : "The file is not here."), `the other computer said: ${said}`);
+      return { ...outcome, takenMs, ...(!world.hub && { note: "without a Hub the file stays behind, and the agent is told" }) };
+    },
+  },
   cancel: { title: "Cancelled from another computer while it works", play: (w) => cancelled(w, false) },
   "cancel-asleep": { title: "Cancelled from another computer while the laptop sleeps", play: (w) => cancelled(w, true) },
 };
@@ -560,7 +677,7 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
     const built = Bun.spawnSync([process.execPath, "scripts/build-binary.ts", `--outfile=${helmd}`], { cwd: join(root, "packages/daemon"), stdout: "ignore", stderr: "pipe" });
     if (built.exitCode !== 0) throw new Error(`could not compile helmd: ${built.stderr.toString().slice(-500)}`);
   }
-  const all = names.map((name, i) => (flags.pods[i] ? remoteComputer({ ...flags.pods[i], name: flags.pods[i].name ?? name }) : localComputer(name, helmd!, dir)));
+  const all = await Promise.all(names.map(async (name, i) => (flags.pods[i] ? remoteComputer({ ...flags.pods[i], name: flags.pods[i].name ?? name }) : localComputer(name, helmd!, dir))));
   const given = flags.hub && { url: flags.hub.url.replace(/\/$/, ""), adminKey: process.env[flags.hub.adminKeyEnv] ?? "", down: () => hubCommand(flags.hub!.stop), up: () => hubCommand(flags.hub!.cont) };
   const [hub] = await Promise.all([given ?? (flags.noHub ? undefined : startLocalHub(dir)), ...all.map((pod, i) => (flags.pods[i] ? undefined : pod.start()))]);
   for (const pod of all) pod.id = (await rpc(pod, "mesh.status")).podId;
@@ -657,7 +774,10 @@ async function main(argv: string[]): Promise<number> {
         if (!skip) failed++;
         row = [skip ? "skipped" : "FAILED", title, "", "", e instanceof Error ? e.message : String(e)];
         // The next scenario needs an open lid and a Hub.
-        if (!skip) await Promise.all([world.laptop.cont().catch(() => undefined), world.laptop.local("power.woke").catch(() => undefined)]);
+        if (!skip) {
+          await world.laptop.heal().catch(() => undefined);
+          await Promise.all([...world.all.map((pod) => pod.cont().catch(() => undefined)), world.laptop.local("power.woke").catch(() => undefined)]);
+        }
       }
       rows.push([row[0]!, row[1]!, row[2]!, row[3]!, `${((Date.now() - at) / 1000).toFixed(1)} s`, row[4]!]);
       console.error(`${row[0]} ${name}${row[4] ? `: ${row[4]}` : ""}`);

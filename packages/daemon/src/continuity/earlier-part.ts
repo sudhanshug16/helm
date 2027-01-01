@@ -96,7 +96,7 @@ export function goOnNote(core: HelmCore, run: AgentRun, history: readonly Prompt
     ...(secrets.length ? ["", "Secrets that the owner gave as a file. Those files are deleted, so ask for the secret again if you still need it:", ...secrets.map((c) => `- ${c.tool} ${toolInputLine(c.input, NOTE_INPUT_CHARS)}`)] : []),
     "",
     "Rules:",
-    ...(moved && !back ? [`- Something may be left over on "${name(from)}": a file, a running process, a step that was half done. You cannot see it from here.`] : []),
+    ...(moved && !back ? [`- Something may be left over on "${name(from)}": a file, a running process, a step that was half done. Its last seconds may not be listed above. You cannot see it from here.`] : []),
     `- Before you repeat a step with an unknown result, check the real state first (the file, the repository, the service)${back ? ". You are on the computer now where you can" : ""}.`,
     ...(moved && !back ? [
       `- Do not go on here when that could do something twice that cannot be undone or that others see (a message, a payment, a deploy, a delete) and you cannot check whether it happened, or when you need something that is only on "${before}". First do what does not depend on it. Then call ${WAIT_TOOL} and end your turn, telling the owner what waits and that "We can go on when ${before} is online again." Helm goes on with the turn there by itself; the owner need not ask again.`,

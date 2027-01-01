@@ -1143,7 +1143,7 @@ export class RunContinuity {
     let left = able;
     for (let place = 0; left.length; place++) {
       const first = pickPod(placement, left);
-      if (first === core.podId) return place;
+      if (!first || first === core.podId) return place;
       left = left.filter((podId) => podId !== first);
     }
     return 0;

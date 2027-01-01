@@ -35,6 +35,8 @@ import { SecretRequest } from "./secret-requests";
  *   Both work until they meet, then rule 1 picks one.
  * - A run ends on a pod that is cut off, before rule 2 stops it. If that pod stays away, its last steps are done again
  *   elsewhere, and the chat has two endings.
+ * - In the same way, steps that an owner still does after it was cut off, before rule 2 stops it, are in no checkpoint:
+ *   whoever goes on may do them again. `goOnNote` tells the agent so.
  */
 
 /** How often a pod beats while it has work, and while it has none. */
