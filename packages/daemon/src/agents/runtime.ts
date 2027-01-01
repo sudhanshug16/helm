@@ -256,6 +256,10 @@ const LIVE_TOOL_BUDGET_CHARS = 100_000;
 
 /** How long a turn must have nothing going before a waiting message interrupts it: its next call can follow at once. */
 const WORK_OVER_MS = 300;
+/** How long a streaming closing remark may stay quiet before the waiting message interrupts it. */
+const REMARK_IDLE_MS = 1_500;
+/** Most time a closing remark gets to finish after its work ends before a waiting message interrupts it. */
+const REMARK_LIMIT_MS = 5_000;
 
 /** What a run has streamed so far (any harness), kept only while it is active. */
 interface LiveTrace {
@@ -268,6 +272,8 @@ interface LiveTrace {
   /** Every call of the run, least recently updated first. */
   toolCalls: Map<string, ToolCall>;
   lastEventAt: string;
+  /** Monotonic wall-clock time (ms) of the newest `message.delta`, for letting a closing remark finish. */
+  lastDeltaAt?: number;
 }
 
 /** `AgentRuntime.liveRunSnapshot`: the thread's active run plus what it has streamed so far. */
@@ -306,8 +312,9 @@ export class AgentRuntime {
   private readonly unread = new Set<string>();
   /** By run of a background chat: the answer it reported last. */
   private readonly reported = new Map<string, string>();
-  /** Runs to interrupt, for a message that waits, as soon as only the model's reply is going. */
-  private readonly interruptAfterWork = new Set<string>();
+  /** Runs to interrupt, for a message that waits, once their work (and any closing remark) is over. Value: active idle-wait token (0 while work runs). */
+  private readonly interruptAfterWork = new Map<string, number>();
+  private idleWaitSeq = 0;
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
   private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
@@ -379,6 +386,7 @@ export class AgentRuntime {
     this.unsubscribeLive?.();
     this.unsubscribeLive = undefined;
     this.live.clear();
+    this.interruptAfterWork.clear();
     for (const s of this.states.values()) s.abort.abort(new Error("daemon stopping"));
     this.states.clear();
     this.acp?.stop();
@@ -472,6 +480,7 @@ export class AgentRuntime {
       if (!message) trace.messages.set(e.messageId, message = { text: "", tools: new Map() });
       if (e.type === "message.delta") {
         message.text += e.delta;
+        trace.lastDeltaAt = Date.now();
       } else {
         const { id } = e.toolCall;
         if (!message.tools.has(id)) message.tools.set(id, message.text.length);
@@ -483,7 +492,14 @@ export class AgentRuntime {
           const [oldId, call] = [...trace.toolCalls][old - 1]!;
           if (!call.omitted && !isToolCallGoing(call)) trace.toolCalls.set(oldId, toolValueBudget(0)(call));
         }
-        if (this.interruptAfterWork.has(e.runId) && !this.workOf(e.runId).length) this.defer(() => this.interruptWhenIdle(e.runId));
+        if (this.interruptAfterWork.has(e.runId)) {
+          if (this.workOf(e.runId).length) this.interruptAfterWork.set(e.runId, 0);
+          else {
+            const token = ++this.idleWaitSeq;
+            this.interruptAfterWork.set(e.runId, token);
+            this.defer(() => this.interruptWhenIdle(e.runId, token));
+          }
+        }
       }
     } catch {
       // live telemetry only
@@ -688,7 +704,7 @@ export class AgentRuntime {
    */
   private interruptForSteer(message: ThreadMessage, runningId: string): { runId: RunId; waitsFor?: RunWork[] } | undefined {
     const waitsFor = this.workOf(runningId);
-    if (waitsFor.length) this.interruptAfterWork.add(runningId);
+    if (waitsFor.length) this.interruptAfterWork.set(runningId, this.interruptAfterWork.get(runningId) ?? 0);
     else this.interrupt(runningId);
     const next = this.queueFor(message, this.deps.core.runs.get(runningId)?.agentId);
     if (!next) return undefined;
@@ -739,10 +755,24 @@ export class AgentRuntime {
     }
   }
 
-  /** The work a waiting message waited for is over, and the turn goes on. */
-  private async interruptWhenIdle(runId: string): Promise<void> {
+  /**
+   * The work a waiting message waited for is over, and the turn goes on. Wait a beat for another tool call,
+   * and if it is already streaming a closing remark, let that remark finish (up to a limit) instead of cutting
+   * it off mid-sentence.
+   */
+  private async interruptWhenIdle(runId: string, token: number): Promise<void> {
+    const startedAt = Date.now();
     await Bun.sleep(WORK_OVER_MS);
-    if (!this.interruptAfterWork.has(runId) || this.workOf(runId).length) return;
+    while (this.interruptAfterWork.get(runId) === token && !this.workOf(runId).length) {
+      const trace = this.live.get(runId);
+      const writing = !!trace && [...trace.messages.values()].some((m) => m.text.trim());
+      const now = Date.now();
+      const idleLeft = trace?.lastDeltaAt !== undefined ? REMARK_IDLE_MS - (now - trace.lastDeltaAt) : 0;
+      const limitLeft = REMARK_LIMIT_MS - (now - startedAt);
+      if (!writing || idleLeft <= 0 || limitLeft <= 0) break;
+      await Bun.sleep(Math.min(WORK_OVER_MS, idleLeft, limitLeft));
+    }
+    if (this.interruptAfterWork.get(runId) !== token || this.workOf(runId).length) return;
     this.interruptAfterWork.delete(runId);
     const { core } = this.deps;
     const threadId = core.runs.get(runId)?.threadId;

@@ -98,8 +98,25 @@ if (stdin.includes("DEAF")) {
     if (!existsSync(file)) return;
     clearInterval(timer);
     ended();
-    stdin.includes("THENFAIL") ? step("", "You have hit your limit") : step("The download is done.");
-    if (stdin.includes("TWICE")) step("The other one too.");
+    if (stdin.includes("SLOWREMARK")) {
+      out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
+      out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+      out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "The download " } } });
+      await Bun.sleep(200);
+      out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "finished " } } });
+      await Bun.sleep(300);
+      out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "cleanly." } } });
+      out({ type: "result", subtype: "success", is_error: false, result: "The download finished cleanly.", total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 } });
+    } else if (stdin.includes("RAMBLE")) {
+      out({ type: "system", subtype: "init", model: "claude-sonnet-5-5" });
+      out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+      setInterval(() => {
+        out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Still talking. " } } });
+      }, 150);
+    } else {
+      stdin.includes("THENFAIL") ? step("", "You have hit your limit") : step("The download is done.");
+      if (stdin.includes("TWICE")) step("The other one too.");
+    }
   }, 20);
   await reply("Download started.", stdin);
   for (let more = await nextMessage(); more; more = await nextMessage()) {
@@ -463,6 +480,29 @@ describe("claude CLI: the message goes into the running turn", () => {
     expect(prompt).toContain("go on with this");
     expect(prompt).toContain("- fetch-model big (Download the big model)\nNone of it is running any more");
   });
+
+  test("when a background command ends while a message waits for another model, Claude finishes its closing remark first", async () => {
+    const { chat, file, r1 } = await inBackground("claude closing remark", "SLOWREMARK");
+    useClaude("opus");
+    const sent = await send(chat.id, "go on with opus");
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big" }]);
+    writeFileSync(file, "");
+    expect((await waitRun(sent.runId!)).status).toBe("completed");
+    expect(run(r1).status).toBe("completed");
+    expect(texts(chat.id)).toContain("The download finished cleanly.");
+    expect(claudeCalls().at(-1)!.args.join(" ")).toContain("--model opus");
+  });
+
+  test("a closing remark that keeps streaming past the time limit is still interrupted for the waiting message", async () => {
+    const { chat, file, r1 } = await inBackground("claude ramble", "RAMBLE");
+    useClaude("opus");
+    const sent = await send(chat.id, "take over opus");
+    expect(sent.waitsFor).toMatchObject([{ title: "fetch-model big" }]);
+    writeFileSync(file, "");
+    expect((await waitRun(sent.runId!, 15_000)).status).toBe("completed");
+    expect(run(r1).status).toBe("cancelled");
+    expect(claudeCalls().at(-1)!.args.join(" ")).toContain("--model opus");
+  }, 20_000);
 
   test("a follow-up for another agent waits for the command too, and goes to the agent that is chosen when its turn comes", async () => {
     const { chat, file, r1 } = await inBackground("claude there and back");
