@@ -71,6 +71,8 @@ export interface HubContext {
   deletingAccounts: Map<string, Promise<void>>;
   /** Per account, what the last sweep failed on: said once in the log, not every minute. */
   sweepErrors: Map<string, string>;
+  /** Per-repo serialized lock chains (`app:<id>`, `setup`) so git pushes and HTTP shares never race. */
+  repoLocks?: Map<string, Promise<void>>;
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;
@@ -96,6 +98,27 @@ export function hubId(ctx: HubContext): string {
 
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
+export const gitAppRepoUrl = (ctx: HubContext, appId: string): string => `${ctx.publicUrl}/git/apps/${appId}.git`;
+export const gitSetupRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/setup.git`;
+
+/** Serialize mutating operations for a single repository key (`app:<id>` or `setup`). */
+export async function withRepoLock<T>(ctx: HubContext, key: string, fn: () => Promise<T>): Promise<T> {
+  if (!ctx.repoLocks) ctx.repoLocks = new Map();
+  const prev = ctx.repoLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => mine);
+  ctx.repoLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (ctx.repoLocks.get(key) === tail) ctx.repoLocks.delete(key);
+  }
+}
 
 /** Two addresses on the same server. A key saved for one of them may go to the other; no other address gets it. */
 export const sameServer = (a: string, b: string): boolean => URL.canParse(a) && URL.canParse(b) && new URL(a).origin === new URL(b).origin;

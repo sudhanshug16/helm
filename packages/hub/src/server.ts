@@ -4,13 +4,16 @@ import type { Server, ServerWebSocket } from "bun";
 import { MAX_SYNC_FILE_BYTES } from "@helm/protocol";
 import { Hono, type MiddlewareHandler } from "hono";
 import { sweepAccounts } from "./accounts";
+import { reconcileAllAppRepos } from "./apps-git";
 import { HubAuth, resolveAdminKey, type HubEnv } from "./auth";
 import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
-import { renderDashboardHtml } from "./dashboard";
+import * as dashboardModule from "./dashboard";
 import { HubStore } from "./db";
 import { RunKeepers } from "./run-keeper";
 import { adminRoutes } from "./routes/admin";
+import { appRoutes } from "./routes/apps";
+import { approvalRoutes } from "./routes/approvals";
 import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import {
   CLOUD_AGENT_TOKEN_HEADER,
@@ -21,13 +24,16 @@ import {
 import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
+import { gitAppRoutes } from "./routes/git-apps";
 import { providerRoutes } from "./routes/providers";
 import { joinRoutes } from "./routes/join";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
+import { setupRoutes } from "./routes/setup";
 import { syncRoutes } from "./routes/sync";
 import { telemetryRoutes } from "./routes/telemetry";
 import { templateRoutes } from "./routes/template";
 import { webhookRoutes } from "./routes/webhooks";
+import { migrateLegacyTemplateAndSharedRepo, reconcileSetupRepoUnlocked } from "./setup-git";
 
 interface ProxyWsData {
   upstreamUrl: string;
@@ -70,6 +76,8 @@ export interface HubServerOptions {
   log?: (message: string) => void;
   /** Report an unhandled route error (HTTP 500) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
+  /** Optional extra Hono routes mounted on the Hub (hook for dashboard / extensions without editing `server.ts`). */
+  extraRoutes?: (ctx: HubContext) => Hono<HubEnv>;
 }
 
 export interface HubServer {
@@ -175,6 +183,16 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     ctx.log(`could not initialise org repo: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  // Crash recovery: reconcile any git commits written right before an unexpected shutdown,
+  // then run the one-time non-destructive migration of legacy `master_template` + `org/shared.git`.
+  try {
+    reconcileAllAppRepos(ctx);
+    reconcileSetupRepoUnlocked(ctx);
+    migrateLegacyTemplateAndSharedRepo(ctx);
+  } catch (err) {
+    ctx.log(`apps/setup startup reconciliation or migration failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   const app = new Hono<HubEnv>();
   app.onError((err, c) => {
     // A webhook's address is for its owner and its sender only.
@@ -202,8 +220,16 @@ export function createHubServer(opts: HubServerOptions): HubServer {
       "Content-Security-Policy",
       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     );
-    return c.html(renderDashboardHtml());
+    return c.html(dashboardModule.renderDashboardHtml());
   });
+
+  const maybeDashboardRoutes = (dashboardModule as { dashboardRoutes?: (ctx: HubContext) => Hono<HubEnv> }).dashboardRoutes;
+  if (typeof maybeDashboardRoutes === "function") {
+    app.route("/", maybeDashboardRoutes(ctx));
+  }
+  if (opts.extraRoutes) {
+    app.route("/", opts.extraRoutes(ctx));
+  }
 
   for (const path of ["/pods/me", "/pods/me/*", "/p/*", "/proxy/*", "/git/*"]) app.use(path, endWithKey(auth));
 
@@ -217,6 +243,10 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", cloudRoutes(ctx));
   app.route("/", telemetryRoutes(ctx));
   app.route("/", templateRoutes(ctx));
+  app.route("/", appRoutes(ctx));
+  app.route("/", approvalRoutes(ctx));
+  app.route("/", setupRoutes(ctx));
+  app.route("/", gitAppRoutes(ctx));
   app.route("/", gitRoutes(ctx));
   app.route("/", clipRoutes(ctx));
   app.route("/", debugRoutes(ctx));

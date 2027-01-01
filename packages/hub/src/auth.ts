@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { HubUserRole } from "@helm/protocol";
 import type { Context, MiddlewareHandler } from "hono";
 import type { HubApiKey, HubStore, HubUser, KeyStopReason } from "./db";
 import { nowIso } from "./db";
@@ -184,10 +185,11 @@ export class HubAuth {
     return this.store.getApiKey(keyId)?.revokedAt === null;
   }
 
-  private checkKey(c: Context<HubEnv>, key: string | null, need: { admin: boolean }): Response | null {
+  private checkKey(c: Context<HubEnv>, key: string | null, need: { minRole: "any" | "editor" | "admin" }): Response | null {
     const principal = this.resolve(key);
     if (!principal) return c.json(this.refusal(key), 401);
-    if (need.admin && !isAdmin(principal)) return c.json({ error: "admin access required" }, 403);
+    if (need.minRole === "admin" && !isAdmin(principal)) return c.json({ error: "admin access required" }, 403);
+    if (need.minRole === "editor" && !isEditor(principal)) return c.json({ error: "editor or admin access required" }, 403);
     c.set("principal", principal);
     c.set("checkKey", () => this.checkKey(c, key, need));
     return null;
@@ -200,9 +202,22 @@ export class HubAuth {
   requireAuth(opts: { queryParam?: string } = {}): MiddlewareHandler<HubEnv> {
     return async (c, next) => {
       const fromQuery = opts.queryParam ? c.req.query(opts.queryParam)?.trim() : undefined;
-      const refused = this.checkKey(c, extractPresentedKey(c.req.raw) ?? (fromQuery || null), { admin: false });
+      const refused = this.checkKey(c, extractPresentedKey(c.req.raw) ?? (fromQuery || null), { minRole: "any" });
       if (refused) return refused;
       await next();
+    };
+  }
+
+  /**
+   * Middleware: an editor's or admin's own device, or the server's admin key. Never a cloud container.
+   * Every non-GET change is recorded in the Hub audit log.
+   */
+  requireEditor(opts: { changes?: boolean } = {}): MiddlewareHandler<HubEnv> {
+    return async (c, next) => {
+      const refused = this.checkKey(c, extractPresentedKey(c.req.raw), { minRole: "editor" });
+      if (refused) return refused;
+      await next();
+      if (opts.changes !== false && c.req.method !== "GET" && c.res.ok && !c.get("audited")) this.audit(c, `${c.req.method} ${new URL(c.req.url).pathname}`);
     };
   }
 
@@ -212,7 +227,7 @@ export class HubAuth {
    */
   requireAdmin(opts: { changes?: boolean } = {}): MiddlewareHandler<HubEnv> {
     return async (c, next) => {
-      const refused = this.checkKey(c, extractPresentedKey(c.req.raw), { admin: true });
+      const refused = this.checkKey(c, extractPresentedKey(c.req.raw), { minRole: "admin" });
       if (refused) return refused;
       await next();
       if (opts.changes !== false && c.req.method !== "GET" && c.res.ok && !c.get("audited")) this.audit(c, `${c.req.method} ${new URL(c.req.url).pathname}`);
@@ -230,8 +245,23 @@ export class HubAuth {
   }
 }
 
+/** Effective Apps/Setup role (`person`, `editor`, `admin`). A user's cloud container is NEVER an editor or admin. */
+export function effectiveAppRole(p: Principal): HubUserRole {
+  if (p.kind === "admin") return "admin";
+  if (p.cloud) return "person";
+  if (p.user.role === "admin") return "admin";
+  if (p.user.role === "editor") return "editor";
+  return "person";
+}
+
 /** A container is no admin, also when its user is: agents run in it. */
-export const isAdmin = (p: Principal): boolean => p.kind === "admin" || (p.user.role === "admin" && !p.cloud);
+export const isAdmin = (p: Principal): boolean => effectiveAppRole(p) === "admin";
+
+/** An editor or admin on their own device, or the server's admin key. Never a cloud container. */
+export const isEditor = (p: Principal): boolean => {
+  const r = effectiveAppRole(p);
+  return r === "editor" || r === "admin";
+};
 
 /** The authenticated user, or null for the server's own admin key. */
 export const principalUser = (p: Principal): HubUser | null => (p.kind === "user" ? p.user : null);

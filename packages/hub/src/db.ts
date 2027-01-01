@@ -19,6 +19,7 @@ import {
   type HubProviderType,
   type HubQueuedEvent,
   type HubRole,
+  type HubUserRole,
   type HubUsageKind,
   type HubUsageSummaryRow,
   type HubUserBudgetStatus,
@@ -45,7 +46,7 @@ import { HubSyncCloudStore } from "./sync-cloud-store";
  */
 
 /** Ordered schema migrations; `PRAGMA user_version` records the last one applied. Exported for upgrade tests. */
-export const HUB_MIGRATIONS: readonly { version: number; sql: string }[] = [
+export const HUB_MIGRATIONS: readonly { version: number; sql: string; foreignKeysOff?: boolean }[] = [
   {
     version: 1,
     sql: `
@@ -657,6 +658,149 @@ CREATE INDEX hub_events_waiting ON hub_events(user_id, seq) WHERE done_at IS NUL
 CREATE INDEX hub_events_done ON hub_events(user_id, done_at) WHERE done_at IS NOT NULL;
 `,
   },
+  {
+    // Apps catalogue, immutable per-app releases, approval queue, installs, company setup releases,
+    // and expanded user roles (person / editor / admin, keeping legacy 'member') + trusted_app_author.
+    version: 20,
+    foreignKeysOff: true,
+    sql: `
+CREATE TABLE hub_users_new (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('member', 'person', 'editor', 'admin')),
+  webhook_token TEXT NOT NULL UNIQUE,
+  allowed_providers_json TEXT NOT NULL DEFAULT '[]',
+  monthly_token_limit INTEGER,
+  disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  limit_5h_usd REAL,
+  limit_weekly_usd REAL,
+  limit_monthly_usd REAL,
+  sync_key TEXT,
+  preferred_region TEXT,
+  storage_quota_bytes INTEGER,
+  mesh_token TEXT,
+  delete_at TEXT,
+  account_access TEXT NOT NULL DEFAULT 'any',
+  trusted_app_author INTEGER NOT NULL DEFAULT 0 CHECK (trusted_app_author IN (0, 1))
+);
+INSERT INTO hub_users_new (
+  id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit, disabled,
+  created_at, updated_at, limit_5h_usd, limit_weekly_usd, limit_monthly_usd, sync_key,
+  preferred_region, storage_quota_bytes, mesh_token, delete_at, account_access, trusted_app_author
+)
+SELECT
+  id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit, disabled,
+  created_at, updated_at, limit_5h_usd, limit_weekly_usd, limit_monthly_usd, sync_key,
+  preferred_region, storage_quota_bytes, mesh_token, delete_at, account_access, 0
+FROM hub_users;
+DROP TABLE hub_users;
+ALTER TABLE hub_users_new RENAME TO hub_users;
+
+CREATE TABLE hub_apps (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  about TEXT NOT NULL DEFAULT '',
+  icon TEXT NOT NULL DEFAULT '',
+  owner_id TEXT,
+  owner_name TEXT NOT NULL DEFAULT '',
+  audience TEXT NOT NULL DEFAULT 'opt_in' CHECK (audience IN ('everybody', 'opt_in')),
+  state TEXT NOT NULL CHECK (state IN ('waiting', 'live', 'withdrawn')),
+  recalled INTEGER NOT NULL DEFAULT 0 CHECK (recalled IN (0, 1)),
+  state_reason TEXT NOT NULL DEFAULT '',
+  release INTEGER NOT NULL DEFAULT 0,
+  latest_commit TEXT,
+  latest_hash TEXT,
+  locks_json TEXT NOT NULL DEFAULT '[]',
+  recalls_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_hub_apps_state ON hub_apps(state, recalled, updated_at DESC);
+CREATE INDEX idx_hub_apps_owner ON hub_apps(owner_id);
+
+CREATE TABLE hub_releases (
+  app_id TEXT NOT NULL REFERENCES hub_apps(id) ON DELETE CASCADE,
+  number INTEGER NOT NULL,
+  commit_sha TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  words TEXT NOT NULL DEFAULT '',
+  author_id TEXT,
+  author_name TEXT NOT NULL DEFAULT '',
+  approved_by TEXT,
+  at TEXT NOT NULL,
+  PRIMARY KEY (app_id, number)
+);
+CREATE UNIQUE INDEX idx_hub_releases_commit ON hub_releases(app_id, commit_sha);
+CREATE INDEX idx_hub_releases_app_num ON hub_releases(app_id, number DESC);
+
+CREATE TABLE hub_release_docs (
+  app_id TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  doc_json TEXT NOT NULL,
+  PRIMARY KEY (app_id, number),
+  FOREIGN KEY (app_id, number) REFERENCES hub_releases(app_id, number) ON DELETE CASCADE
+);
+
+CREATE TABLE hub_app_approvals (
+  id TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL REFERENCES hub_apps(id) ON DELETE CASCADE,
+  release_number INTEGER NOT NULL,
+  pending_ref TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  name TEXT NOT NULL,
+  about TEXT NOT NULL DEFAULT '',
+  icon TEXT NOT NULL DEFAULT '',
+  audience TEXT NOT NULL DEFAULT 'opt_in' CHECK (audience IN ('everybody', 'opt_in')),
+  author_id TEXT,
+  author_name TEXT NOT NULL DEFAULT '',
+  words TEXT NOT NULL DEFAULT '',
+  reads_json TEXT NOT NULL DEFAULT '[]',
+  writes_json TEXT NOT NULL DEFAULT '[]',
+  changes_json TEXT NOT NULL DEFAULT '[]',
+  screenshots_json TEXT NOT NULL DEFAULT '[]',
+  requires_approval_reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('waiting', 'approved', 'rejected')),
+  decided_by TEXT,
+  decision_word TEXT NOT NULL DEFAULT '',
+  decided_at TEXT,
+  doc_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_hub_app_approvals_status ON hub_app_approvals(status, created_at DESC);
+CREATE INDEX idx_hub_app_approvals_app ON hub_app_approvals(app_id, created_at DESC);
+CREATE INDEX idx_hub_app_approvals_ref ON hub_app_approvals(app_id, pending_ref);
+
+CREATE TABLE hub_installs (
+  app_id TEXT NOT NULL REFERENCES hub_apps(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  release INTEGER NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (app_id, user_id)
+);
+CREATE INDEX idx_hub_installs_user ON hub_installs(user_id);
+
+CREATE TABLE hub_setup_releases (
+  number INTEGER PRIMARY KEY,
+  commit_sha TEXT NOT NULL UNIQUE,
+  hash TEXT NOT NULL,
+  words TEXT NOT NULL DEFAULT '',
+  author_id TEXT,
+  author_name TEXT NOT NULL DEFAULT '',
+  item_count INTEGER NOT NULL DEFAULT 0,
+  rolled_back_from INTEGER,
+  at TEXT NOT NULL
+);
+
+CREATE TABLE hub_setup_release_docs (
+  number INTEGER PRIMARY KEY REFERENCES hub_setup_releases(number) ON DELETE CASCADE,
+  setup_json TEXT NOT NULL
+);
+`,
+  },
 ];
 
 /** Events are kept this long after they are done, so that a sender who repeats one is known, and for the dashboard. */
@@ -684,8 +828,114 @@ export interface HubUser {
   disabled: boolean;
   /** When a disabled account and its data are deleted. Null for one disabled before the Hub did this: an admin decides. */
   deleteAt: string | null;
+  /** Admin-granted trust allowing non-risky app releases without per-release approval. */
+  trustedAppAuthor: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export type HubAppState = "waiting" | "live" | "withdrawn";
+export type HubAppAudience = "everybody" | "opt_in";
+
+export interface HubAppPartRecall {
+  targetId: string;
+  reason: string;
+  at: string;
+}
+
+export interface HubAppRecord {
+  id: string;
+  name: string;
+  about: string;
+  icon: string;
+  ownerId: string | null;
+  ownerName: string;
+  audience: HubAppAudience;
+  state: HubAppState;
+  recalled: boolean;
+  stateReason: string;
+  release: number;
+  latestCommit: string | null;
+  latestHash: string | null;
+  locks: string[];
+  recalls: HubAppPartRecall[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HubAppReleaseRecord {
+  appId: string;
+  number: number;
+  commitSha: string;
+  hash: string;
+  words: string;
+  authorId: string | null;
+  authorName: string;
+  approvedBy: string | null;
+  at: string;
+}
+
+export interface HubAppReleaseWithDoc extends HubAppReleaseRecord {
+  docJson: string;
+}
+
+export type HubAppApprovalStatus = "waiting" | "approved" | "rejected";
+
+export interface HubAppApprovalRecord {
+  id: string;
+  appId: string;
+  releaseNumber: number;
+  pendingRef: string;
+  commitSha: string;
+  hash: string;
+  name: string;
+  about: string;
+  icon: string;
+  audience: HubAppAudience;
+  authorId: string | null;
+  authorName: string;
+  words: string;
+  reads: string[];
+  writes: string[];
+  changes: string[];
+  screenshots: string[];
+  requiresApprovalReason: string;
+  status: HubAppApprovalStatus;
+  decidedBy: string | null;
+  decisionWord: string;
+  decidedAt: string | null;
+  docJson: string;
+  createdAt: string;
+}
+
+export interface HubInstallRecord {
+  appId: string;
+  userId: string;
+  release: number;
+  at: string;
+}
+
+export interface HubSetupReleaseRecord {
+  number: number;
+  commitSha: string;
+  hash: string;
+  words: string;
+  authorId: string | null;
+  authorName: string;
+  itemCount: number;
+  rolledBackFrom: number | null;
+  at: string;
+}
+
+export interface HubSetupReleaseWithDoc extends HubSetupReleaseRecord {
+  setupJson: string;
+}
+
+/** Normalize stored `hub_users.role` into the canonical 3-role Apps/Setup model. */
+export function normalizeHubAppRole(role: string): HubUserRole {
+  if (role === "admin") return "admin";
+  if (role === "editor") return "editor";
+  return "person";
 }
 
 export interface HubProvider {
@@ -941,6 +1191,7 @@ interface UserRow {
   limit_monthly_usd: number | null;
   disabled: number;
   delete_at: string | null;
+  trusted_app_author: number;
   created_at: string;
   updated_at: string;
 }
@@ -1116,11 +1367,16 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 
+const toStoredRole = (raw: string): HubRole => {
+  if (raw === "admin" || raw === "editor" || raw === "person" || raw === "member") return raw;
+  return "member";
+};
+
 const toUser = (r: UserRow): HubUser => ({
   id: r.id,
   email: r.email,
   name: r.name,
-  role: r.role === "admin" ? "admin" : "member",
+  role: toStoredRole(r.role),
   allowedProviders: parseJson<string[]>(r.allowed_providers_json, []),
   accountAccess: HubAccountAccessSchema.parse(r.account_access),
   monthlyTokenLimit: r.monthly_token_limit,
@@ -1129,6 +1385,7 @@ const toUser = (r: UserRow): HubUser => ({
   limitMonthlyUsd: r.limit_monthly_usd ?? null,
   disabled: r.disabled === 1,
   deleteAt: r.delete_at,
+  trustedAppAuthor: r.trusted_app_author === 1,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -1626,10 +1883,15 @@ export class HubStore {
     const current = (this.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version;
     for (const m of HUB_MIGRATIONS) {
       if (m.version <= current) continue;
-      this.raw.transaction(() => {
-        this.raw.exec(m.sql);
-        this.raw.exec(`PRAGMA user_version = ${m.version}`);
-      })();
+      if (m.foreignKeysOff) this.raw.exec("PRAGMA foreign_keys = OFF");
+      try {
+        this.raw.transaction(() => {
+          this.raw.exec(m.sql);
+          this.raw.exec(`PRAGMA user_version = ${m.version}`);
+        })();
+      } finally {
+        if (m.foreignKeysOff) this.raw.exec("PRAGMA foreign_keys = ON");
+      }
     }
   }
 
@@ -1821,7 +2083,7 @@ export class HubStore {
     patch: Partial<
       Pick<
         HubUser,
-        "name" | "role" | "allowedProviders" | "accountAccess" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd"
+        "name" | "role" | "allowedProviders" | "accountAccess" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "trustedAppAuthor"
       >
     >,
   ): HubUser | null {
@@ -1833,7 +2095,7 @@ export class HubStore {
       .query(
         `UPDATE hub_users SET name = $name, role = $role, allowed_providers_json = $providers,
            account_access = $access, monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
-           limit_monthly_usd = $limitMonthly, updated_at = $now WHERE id = $id`,
+           limit_monthly_usd = $limitMonthly, trusted_app_author = $trusted, updated_at = $now WHERE id = $id`,
       )
       .run({
         id,
@@ -1845,9 +2107,14 @@ export class HubStore {
         limit5h: next.limit5hUsd,
         limitWeekly: next.limitWeeklyUsd,
         limitMonthly: next.limitMonthlyUsd,
+        trusted: next.trustedAppAuthor ? 1 : 0,
         now: nowIso(),
       });
     return this.getUser(id);
+  }
+
+  setUserTrustedAppAuthor(id: string, trusted: boolean): void {
+    this.raw.query("UPDATE hub_users SET trusted_app_author = ?, updated_at = ? WHERE id = ?").run(trusted ? 1 : 0, nowIso(), id);
   }
 
   /** `deleteAt`: when everything of a disabled user is deleted. */
@@ -2792,5 +3059,616 @@ export class HubStore {
    */
   birdseyeUsageOverview(opts: BirdseyeUsageOptions = {}): HubBirdseyeUsageOverview {
     return queryBirdseyeUsageOverview(this.raw, opts);
+  }
+
+  // -- apps catalogue, releases, approvals, installs -----------------------
+
+  private toHubApp(r: {
+    id: string;
+    name: string;
+    about: string;
+    icon: string;
+    owner_id: string | null;
+    owner_name: string;
+    audience: string;
+    state: string;
+    recalled: number;
+    state_reason: string;
+    release: number;
+    latest_commit: string | null;
+    latest_hash: string | null;
+    locks_json: string;
+    recalls_json: string;
+    created_at: string;
+    updated_at: string;
+  }): HubAppRecord {
+    return {
+      id: r.id,
+      name: r.name,
+      about: r.about,
+      icon: r.icon,
+      ownerId: r.owner_id,
+      ownerName: r.owner_name,
+      audience: r.audience === "everybody" ? "everybody" : "opt_in",
+      state: r.state === "live" || r.state === "withdrawn" ? r.state : "waiting",
+      recalled: r.recalled === 1,
+      stateReason: r.state_reason,
+      release: r.release,
+      latestCommit: r.latest_commit,
+      latestHash: r.latest_hash,
+      locks: parseJson<string[]>(r.locks_json, []),
+      recalls: parseJson<HubAppPartRecall[]>(r.recalls_json, []),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  private toHubAppRelease(r: {
+    app_id: string;
+    number: number;
+    commit_sha: string;
+    hash: string;
+    words: string;
+    author_id: string | null;
+    author_name: string;
+    approved_by: string | null;
+    at: string;
+  }): HubAppReleaseRecord {
+    return {
+      appId: r.app_id,
+      number: r.number,
+      commitSha: r.commit_sha,
+      hash: r.hash,
+      words: r.words,
+      authorId: r.author_id,
+      authorName: r.author_name,
+      approvedBy: r.approved_by,
+      at: r.at,
+    };
+  }
+
+  private toHubAppApproval(r: {
+    id: string;
+    app_id: string;
+    release_number: number;
+    pending_ref: string;
+    commit_sha: string;
+    hash: string;
+    name: string;
+    about: string;
+    icon: string;
+    audience: string;
+    author_id: string | null;
+    author_name: string;
+    words: string;
+    reads_json: string;
+    writes_json: string;
+    changes_json: string;
+    screenshots_json: string;
+    requires_approval_reason: string;
+    status: string;
+    decided_by: string | null;
+    decision_word: string;
+    decided_at: string | null;
+    doc_json: string;
+    created_at: string;
+  }): HubAppApprovalRecord {
+    return {
+      id: r.id,
+      appId: r.app_id,
+      releaseNumber: r.release_number,
+      pendingRef: r.pending_ref,
+      commitSha: r.commit_sha,
+      hash: r.hash,
+      name: r.name,
+      about: r.about,
+      icon: r.icon,
+      audience: r.audience === "everybody" ? "everybody" : "opt_in",
+      authorId: r.author_id,
+      authorName: r.author_name,
+      words: r.words,
+      reads: parseJson<string[]>(r.reads_json, []),
+      writes: parseJson<string[]>(r.writes_json, []),
+      changes: parseJson<string[]>(r.changes_json, []),
+      screenshots: parseJson<string[]>(r.screenshots_json, []),
+      requiresApprovalReason: r.requires_approval_reason,
+      status: r.status === "approved" || r.status === "rejected" ? r.status : "waiting",
+      decidedBy: r.decided_by,
+      decisionWord: r.decision_word,
+      decidedAt: r.decided_at,
+      docJson: r.doc_json,
+      createdAt: r.created_at,
+    };
+  }
+
+  private toHubSetupRelease(r: {
+    number: number;
+    commit_sha: string;
+    hash: string;
+    words: string;
+    author_id: string | null;
+    author_name: string;
+    item_count: number;
+    rolled_back_from: number | null;
+    at: string;
+  }): HubSetupReleaseRecord {
+    return {
+      number: r.number,
+      commitSha: r.commit_sha,
+      hash: r.hash,
+      words: r.words,
+      authorId: r.author_id,
+      authorName: r.author_name,
+      itemCount: r.item_count,
+      rolledBackFrom: r.rolled_back_from,
+      at: r.at,
+    };
+  }
+
+  upsertHubApp(input: {
+    id: string;
+    name: string;
+    about: string;
+    icon: string;
+    ownerId: string | null;
+    ownerName: string;
+    audience: HubAppAudience;
+    state: HubAppState;
+    recalled?: boolean;
+    stateReason?: string;
+    release: number;
+    latestCommit: string | null;
+    latestHash: string | null;
+    locks?: string[];
+    recalls?: HubAppPartRecall[];
+    at?: string;
+  }): HubAppRecord {
+    const at = input.at ?? nowIso();
+    const existing = this.getHubApp(input.id);
+    if (!existing) {
+      this.raw
+        .query(
+          `INSERT INTO hub_apps (
+             id, name, about, icon, owner_id, owner_name, audience, state, recalled, state_reason,
+             release, latest_commit, latest_hash, locks_json, recalls_json, created_at, updated_at
+           ) VALUES ($id, $name, $about, $icon, $ownerId, $ownerName, $audience, $state, $recalled, $reason,
+             $release, $commit, $hash, $locks, $recalls, $at, $at)`,
+        )
+        .run({
+          id: input.id,
+          name: input.name,
+          about: input.about,
+          icon: input.icon,
+          ownerId: input.ownerId,
+          ownerName: input.ownerName,
+          audience: input.audience,
+          state: input.state,
+          recalled: input.recalled ? 1 : 0,
+          reason: input.stateReason ?? "",
+          release: input.release,
+          commit: input.latestCommit,
+          hash: input.latestHash,
+          locks: JSON.stringify(input.locks ?? []),
+          recalls: JSON.stringify(input.recalls ?? []),
+          at,
+        });
+    } else {
+      this.raw
+        .query(
+          `UPDATE hub_apps SET
+             name = $name, about = $about, icon = $icon, owner_id = $ownerId, owner_name = $ownerName,
+             audience = $audience, state = $state, recalled = $recalled, state_reason = $reason,
+             release = $release, latest_commit = $commit, latest_hash = $hash,
+             locks_json = $locks, recalls_json = $recalls, updated_at = $at
+           WHERE id = $id`,
+        )
+        .run({
+          id: input.id,
+          name: input.name,
+          about: input.about,
+          icon: input.icon,
+          ownerId: input.ownerId,
+          ownerName: input.ownerName,
+          audience: input.audience,
+          state: input.state,
+          recalled: (input.recalled ?? existing.recalled) ? 1 : 0,
+          reason: input.stateReason ?? existing.stateReason,
+          release: input.release,
+          commit: input.latestCommit,
+          hash: input.latestHash,
+          locks: JSON.stringify(input.locks ?? existing.locks),
+          recalls: JSON.stringify(input.recalls ?? existing.recalls),
+          at,
+        });
+    }
+    return this.getHubApp(input.id)!;
+  }
+
+  getHubApp(id: string): HubAppRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_apps WHERE id = ?").get(id) as Parameters<HubStore["toHubApp"]>[0] | null;
+    return row ? this.toHubApp(row) : null;
+  }
+
+  listHubApps(opts: { includeHidden?: boolean; limit?: number; offset?: number } = {}): HubAppRecord[] {
+    const where = opts.includeHidden ? "" : "WHERE state != 'waiting' AND recalled = 0";
+    const limit = opts.limit ?? 500;
+    const offset = opts.offset ?? 0;
+    const rows = this.raw
+      .query(`SELECT * FROM hub_apps ${where} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?`)
+      .all(limit, offset) as Parameters<HubStore["toHubApp"]>[0][];
+    return rows.map((r) => this.toHubApp(r));
+  }
+
+  listHubAppsByOwner(ownerId: string): HubAppRecord[] {
+    const rows = this.raw
+      .query("SELECT * FROM hub_apps WHERE owner_id = ? ORDER BY updated_at DESC, id ASC")
+      .all(ownerId) as Parameters<HubStore["toHubApp"]>[0][];
+    return rows.map((r) => this.toHubApp(r));
+  }
+
+  listRecalledAppsForUser(userId: string): { hubAppId: string; name: string; reason: string; at: string }[] {
+    const rows = this.raw
+      .query(
+        `SELECT a.id, a.name, a.state_reason, a.updated_at
+         FROM hub_apps a
+         JOIN hub_installs i ON i.app_id = a.id
+         WHERE i.user_id = ? AND a.recalled = 1
+         ORDER BY a.updated_at DESC`,
+      )
+      .all(userId) as { id: string; name: string; state_reason: string; updated_at: string }[];
+    return rows.map((r) => ({ hubAppId: r.id, name: r.name, reason: r.state_reason, at: r.updated_at }));
+  }
+
+  /** Cheap aggregate fingerprint for `GET /api/apps` ETag computation without loading app docs. */
+  hubAppsCatalogFingerprint(opts: { includeHidden: boolean; userId: string | null }): string {
+    const where = opts.includeHidden ? "" : "WHERE state != 'waiting' AND recalled = 0";
+    const agg = this.raw
+      .query(`SELECT COUNT(*) AS cnt, COALESCE(SUM(release), 0) AS rels, COALESCE(MAX(updated_at), '') AS max_at FROM hub_apps ${where}`)
+      .get() as { cnt: number; rels: number; max_at: string };
+    let installPart = "anon";
+    if (opts.userId) {
+      const inst = this.raw
+        .query("SELECT COUNT(*) AS cnt, COALESCE(SUM(release), 0) AS rels, COALESCE(MAX(at), '') AS max_at FROM hub_installs WHERE user_id = ?")
+        .get(opts.userId) as { cnt: number; rels: number; max_at: string };
+      const rec = this.raw
+        .query(
+          `SELECT COUNT(*) AS cnt, COALESCE(MAX(a.updated_at), '') AS max_at
+           FROM hub_apps a JOIN hub_installs i ON i.app_id = a.id WHERE i.user_id = ? AND a.recalled = 1`,
+        )
+        .get(opts.userId) as { cnt: number; max_at: string };
+      installPart = `${inst.cnt}:${inst.rels}:${inst.max_at}|rec:${rec.cnt}:${rec.max_at}`;
+    }
+    return `${opts.includeHidden ? "adm" : "usr"}|${agg.cnt}:${agg.rels}:${agg.max_at}|${installPart}`;
+  }
+
+  updateHubAppState(id: string, state: HubAppState, opts: { recalled?: boolean; reason?: string } = {}): HubAppRecord | null {
+    const existing = this.getHubApp(id);
+    if (!existing) return null;
+    this.raw
+      .query("UPDATE hub_apps SET state = ?, recalled = ?, state_reason = ?, updated_at = ? WHERE id = ?")
+      .run(state, (opts.recalled ?? existing.recalled) ? 1 : 0, opts.reason ?? existing.stateReason, nowIso(), id);
+    return this.getHubApp(id);
+  }
+
+  updateHubAppLocks(id: string, locks: readonly string[]): HubAppRecord | null {
+    const existing = this.getHubApp(id);
+    if (!existing) return null;
+    const sorted = [...new Set(locks)].sort();
+    this.raw
+      .query("UPDATE hub_apps SET locks_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(sorted), nowIso(), id);
+    return this.getHubApp(id);
+  }
+
+  updateHubAppRecalls(id: string, recalls: readonly HubAppPartRecall[]): HubAppRecord | null {
+    const existing = this.getHubApp(id);
+    if (!existing) return null;
+    this.raw
+      .query("UPDATE hub_apps SET recalls_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(recalls), nowIso(), id);
+    return this.getHubApp(id);
+  }
+
+  transferHubAppOwner(id: string, newOwnerId: string, newOwnerName: string): HubAppRecord | null {
+    const existing = this.getHubApp(id);
+    if (!existing) return null;
+    this.raw
+      .query("UPDATE hub_apps SET owner_id = ?, owner_name = ?, updated_at = ? WHERE id = ?")
+      .run(newOwnerId, newOwnerName, nowIso(), id);
+    return this.getHubApp(id);
+  }
+
+  insertHubAppRelease(input: {
+    appId: string;
+    number: number;
+    commitSha: string;
+    hash: string;
+    words: string;
+    authorId: string | null;
+    authorName: string;
+    approvedBy: string | null;
+    docJson: string;
+    at?: string;
+  }): HubAppReleaseRecord {
+    const at = input.at ?? nowIso();
+    this.raw.transaction(() => {
+      this.raw
+        .query(
+          `INSERT OR REPLACE INTO hub_releases (app_id, number, commit_sha, hash, words, author_id, author_name, approved_by, at)
+           VALUES ($appId, $number, $commitSha, $hash, $words, $authorId, $authorName, $approvedBy, $at)`,
+        )
+        .run({
+          appId: input.appId,
+          number: input.number,
+          commitSha: input.commitSha,
+          hash: input.hash,
+          words: input.words,
+          authorId: input.authorId,
+          authorName: input.authorName,
+          approvedBy: input.approvedBy,
+          at,
+        });
+      this.raw
+        .query(
+          `INSERT OR REPLACE INTO hub_release_docs (app_id, number, doc_json)
+           VALUES ($appId, $number, $docJson)`,
+        )
+        .run({ appId: input.appId, number: input.number, docJson: input.docJson });
+    })();
+    return this.getHubAppReleaseMeta(input.appId, input.number)!;
+  }
+
+  getHubAppReleaseMeta(appId: string, number: number): HubAppReleaseRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_releases WHERE app_id = ? AND number = ?")
+      .get(appId, number) as Parameters<HubStore["toHubAppRelease"]>[0] | null;
+    return row ? this.toHubAppRelease(row) : null;
+  }
+
+  getHubAppReleaseWithDoc(appId: string, number: number): HubAppReleaseWithDoc | null {
+    const row = this.raw
+      .query(
+        `SELECT r.*, d.doc_json
+         FROM hub_releases r
+         JOIN hub_release_docs d ON d.app_id = r.app_id AND d.number = r.number
+         WHERE r.app_id = ? AND r.number = ?`,
+      )
+      .get(appId, number) as (Parameters<HubStore["toHubAppRelease"]>[0] & { doc_json: string }) | null;
+    if (!row) return null;
+    return { ...this.toHubAppRelease(row), docJson: row.doc_json };
+  }
+
+  getHubAppReleaseByCommit(appId: string, commitSha: string): HubAppReleaseRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_releases WHERE app_id = ? AND commit_sha = ?")
+      .get(appId, commitSha) as Parameters<HubStore["toHubAppRelease"]>[0] | null;
+    return row ? this.toHubAppRelease(row) : null;
+  }
+
+  listHubAppReleases(appId: string, opts: { limit?: number; offset?: number } = {}): HubAppReleaseRecord[] {
+    const limit = opts.limit ?? 50;
+    const offset = opts.offset ?? 0;
+    const rows = this.raw
+      .query("SELECT * FROM hub_releases WHERE app_id = ? ORDER BY number DESC LIMIT ? OFFSET ?")
+      .all(appId, limit, offset) as Parameters<HubStore["toHubAppRelease"]>[0][];
+    return rows.map((r) => this.toHubAppRelease(r));
+  }
+
+  getMaxHubAppReleaseNumber(appId: string): number {
+    const row = this.raw
+      .query("SELECT COALESCE(MAX(number), 0) AS max_num FROM hub_releases WHERE app_id = ?")
+      .get(appId) as { max_num: number };
+    return row.max_num;
+  }
+
+  insertHubAppApproval(input: {
+    id?: string;
+    appId: string;
+    releaseNumber: number;
+    pendingRef: string;
+    commitSha: string;
+    hash: string;
+    name: string;
+    about: string;
+    icon: string;
+    audience: HubAppAudience;
+    authorId: string | null;
+    authorName: string;
+    words: string;
+    reads: string[];
+    writes: string[];
+    changes: string[];
+    screenshots: string[];
+    requiresApprovalReason: string;
+    docJson: string;
+    createdAt?: string;
+  }): HubAppApprovalRecord {
+    const id = input.id ?? newHubId("apr");
+    const createdAt = input.createdAt ?? nowIso();
+    this.raw
+      .query(
+        `INSERT INTO hub_app_approvals (
+           id, app_id, release_number, pending_ref, commit_sha, hash, name, about, icon, audience,
+           author_id, author_name, words, reads_json, writes_json, changes_json, screenshots_json,
+           requires_approval_reason, status, doc_json, created_at
+         ) VALUES (
+           $id, $appId, $releaseNumber, $pendingRef, $commitSha, $hash, $name, $about, $icon, $audience,
+           $authorId, $authorName, $words, $reads, $writes, $changes, $screenshots,
+           $reason, 'waiting', $docJson, $createdAt
+         )`,
+      )
+      .run({
+        id,
+        appId: input.appId,
+        releaseNumber: input.releaseNumber,
+        pendingRef: input.pendingRef,
+        commitSha: input.commitSha,
+        hash: input.hash,
+        name: input.name,
+        about: input.about,
+        icon: input.icon,
+        audience: input.audience,
+        authorId: input.authorId,
+        authorName: input.authorName,
+        words: input.words,
+        reads: JSON.stringify(input.reads),
+        writes: JSON.stringify(input.writes),
+        changes: JSON.stringify(input.changes),
+        screenshots: JSON.stringify(input.screenshots),
+        reason: input.requiresApprovalReason,
+        docJson: input.docJson,
+        createdAt,
+      });
+    return this.getHubAppApproval(id)!;
+  }
+
+  getHubAppApproval(id: string): HubAppApprovalRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_app_approvals WHERE id = ?")
+      .get(id) as Parameters<HubStore["toHubAppApproval"]>[0] | null;
+    return row ? this.toHubAppApproval(row) : null;
+  }
+
+  getHubAppApprovalByPendingRef(appId: string, pendingRef: string): HubAppApprovalRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_app_approvals WHERE app_id = ? AND pending_ref = ?")
+      .get(appId, pendingRef) as Parameters<HubStore["toHubAppApproval"]>[0] | null;
+    return row ? this.toHubAppApproval(row) : null;
+  }
+
+  listHubAppApprovals(opts: { status?: HubAppApprovalStatus | "all"; appId?: string; limit?: number } = {}): HubAppApprovalRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts.status && opts.status !== "all") {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    if (opts.appId) {
+      clauses.push("app_id = ?");
+      params.push(opts.appId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = opts.limit ?? 100;
+    params.push(limit);
+    const rows = this.raw
+      .query(`SELECT * FROM hub_app_approvals ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as Parameters<HubStore["toHubAppApproval"]>[0][];
+    return rows.map((r) => this.toHubAppApproval(r));
+  }
+
+  decideHubAppApproval(id: string, status: "approved" | "rejected", decidedBy: string, decisionWord: string): HubAppApprovalRecord | null {
+    const at = nowIso();
+    this.raw
+      .query("UPDATE hub_app_approvals SET status = ?, decided_by = ?, decision_word = ?, decided_at = ? WHERE id = ?")
+      .run(status, decidedBy, decisionWord, at, id);
+    return this.getHubAppApproval(id);
+  }
+
+  upsertHubInstall(appId: string, userId: string, release: number): HubInstallRecord {
+    const at = nowIso();
+    this.raw
+      .query(
+        `INSERT INTO hub_installs (app_id, user_id, release, at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(app_id, user_id) DO UPDATE SET release = excluded.release, at = excluded.at`,
+      )
+      .run(appId, userId, release, at);
+    return { appId, userId, release, at };
+  }
+
+  deleteHubInstall(appId: string, userId: string): boolean {
+    return this.raw.query("DELETE FROM hub_installs WHERE app_id = ? AND user_id = ?").run(appId, userId).changes > 0;
+  }
+
+  listUserHubInstalls(userId: string): HubInstallRecord[] {
+    const rows = this.raw
+      .query("SELECT app_id, user_id, release, at FROM hub_installs WHERE user_id = ? ORDER BY at DESC")
+      .all(userId) as { app_id: string; user_id: string; release: number; at: string }[];
+    return rows.map((r) => ({ appId: r.app_id, userId: r.user_id, release: r.release, at: r.at }));
+  }
+
+  countHubAppInstalls(appId: string): number {
+    const row = this.raw.query("SELECT COUNT(*) AS cnt FROM hub_installs WHERE app_id = ?").get(appId) as { cnt: number };
+    return row.cnt;
+  }
+
+  insertHubSetupRelease(input: {
+    number: number;
+    commitSha: string;
+    hash: string;
+    words: string;
+    authorId: string | null;
+    authorName: string;
+    itemCount: number;
+    rolledBackFrom?: number | null;
+    setupJson: string;
+    at?: string;
+  }): HubSetupReleaseRecord {
+    const at = input.at ?? nowIso();
+    this.raw.transaction(() => {
+      this.raw
+        .query(
+          `INSERT OR REPLACE INTO hub_setup_releases (
+             number, commit_sha, hash, words, author_id, author_name, item_count, rolled_back_from, at
+           ) VALUES ($number, $commitSha, $hash, $words, $authorId, $authorName, $itemCount, $rolledBackFrom, $at)`,
+        )
+        .run({
+          number: input.number,
+          commitSha: input.commitSha,
+          hash: input.hash,
+          words: input.words,
+          authorId: input.authorId,
+          authorName: input.authorName,
+          itemCount: input.itemCount,
+          rolledBackFrom: input.rolledBackFrom ?? null,
+          at,
+        });
+      this.raw
+        .query("INSERT OR REPLACE INTO hub_setup_release_docs (number, setup_json) VALUES ($number, $setupJson)")
+        .run({ number: input.number, setupJson: input.setupJson });
+    })();
+    return this.getHubSetupReleaseMeta(input.number)!;
+  }
+
+  getLatestHubSetupReleaseMeta(): HubSetupReleaseRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_setup_releases ORDER BY number DESC LIMIT 1")
+      .get() as Parameters<HubStore["toHubSetupRelease"]>[0] | null;
+    return row ? this.toHubSetupRelease(row) : null;
+  }
+
+  getHubSetupReleaseMeta(number: number): HubSetupReleaseRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_setup_releases WHERE number = ?")
+      .get(number) as Parameters<HubStore["toHubSetupRelease"]>[0] | null;
+    return row ? this.toHubSetupRelease(row) : null;
+  }
+
+  getHubSetupReleaseWithDoc(number: number): HubSetupReleaseWithDoc | null {
+    const row = this.raw
+      .query(
+        `SELECT r.*, d.setup_json
+         FROM hub_setup_releases r
+         JOIN hub_setup_release_docs d ON d.number = r.number
+         WHERE r.number = ?`,
+      )
+      .get(number) as (Parameters<HubStore["toHubSetupRelease"]>[0] & { setup_json: string }) | null;
+    if (!row) return null;
+    return { ...this.toHubSetupRelease(row), setupJson: row.setup_json };
+  }
+
+  getHubSetupReleaseByCommit(commitSha: string): HubSetupReleaseRecord | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_setup_releases WHERE commit_sha = ?")
+      .get(commitSha) as Parameters<HubStore["toHubSetupRelease"]>[0] | null;
+    return row ? this.toHubSetupRelease(row) : null;
+  }
+
+  listHubSetupReleases(opts: { limit?: number; offset?: number } = {}): HubSetupReleaseRecord[] {
+    const limit = opts.limit ?? 50;
+    const offset = opts.offset ?? 0;
+    const rows = this.raw
+      .query("SELECT * FROM hub_setup_releases ORDER BY number DESC LIMIT ? OFFSET ?")
+      .all(limit, offset) as Parameters<HubStore["toHubSetupRelease"]>[0][];
+    return rows.map((r) => this.toHubSetupRelease(r));
   }
 }

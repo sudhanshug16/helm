@@ -111,7 +111,7 @@ export const HubPersonSchema = z.object({
   userId: z.string(),
   name: z.string(),
   email: z.string(),
-  role: z.enum(["member", "admin"]),
+  role: z.enum(["member", "person", "editor", "admin"]),
   disabled: z.boolean(),
   /** First device or key that was used; null: has not joined yet. */
   joinedAt: z.string().nullable(),
