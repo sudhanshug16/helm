@@ -20,6 +20,7 @@ import {
   type ChatUiPayload,
   MessageId,
   type MessageOrder,
+  type MessageVersion,
   type PodId,
   type ProjectId,
   type RunId,
@@ -27,6 +28,7 @@ import {
   type TaskThreadMessage,
   type Thread,
   type ThreadBulkAction,
+  type ThreadFindHit,
   type ThreadId,
   type ThreadKind,
   type ThreadMessage,
@@ -73,6 +75,8 @@ interface ThreadMessageRow {
   order_json?: string | null;
   run_id: string | null;
   pod_id?: string | null;
+  edited_at?: string | null;
+  previous_versions_json?: string | null;
   copied_from_message_id: string | null;
   created_at: string;
 }
@@ -91,6 +95,8 @@ export interface TaskMessageRow {
   order_json?: string | null;
   run_id: string | null;
   pod_id?: string | null;
+  edited_at?: string | null;
+  previous_versions_json?: string | null;
   source_ref: string | null;
   created_at: string;
 }
@@ -129,6 +135,8 @@ const messageFromRow = (r: Omit<ThreadMessageRow, "copied_from_message_id">): Th
     order: r.order_json ? parseJson<MessageOrder | undefined>(r.order_json, undefined) : undefined,
     runId: opt(r.run_id) as RunId | undefined,
     podId: opt(r.pod_id ?? null) as PodId | undefined,
+    editedAt: opt(r.edited_at ?? null),
+    previousVersions: r.previous_versions_json ? parseJson<MessageVersion[] | undefined>(r.previous_versions_json, undefined) : undefined,
     createdAt: r.created_at,
   });
 
@@ -167,6 +175,8 @@ const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "cop
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
     runId: opt(r.run_id) as RunId | undefined,
     podId: opt(r.pod_id ?? null) as PodId | undefined,
+    editedAt: opt(r.edited_at ?? null),
+    previousVersions: r.previous_versions_json ? parseJson<MessageVersion[] | undefined>(r.previous_versions_json, undefined) : undefined,
     createdAt: r.created_at,
   });
 
@@ -550,6 +560,102 @@ export class ThreadRepository {
       snippet: message ? searchSnippet(message.plain_text, tokens, THREAD_SNIPPET_CHARS) : undefined,
       updatedAt: row.updated_at,
     }) as ThreadSearchHit);
+  }
+
+  /**
+   * `threads.find`: find every matching message inside one chat (including messages not loaded yet),
+   * ordered chronologically (`created_at ASC, message_id ASC`).
+   */
+  findInThread(q: { threadId: string; query: string; limit?: number }): { items: ThreadFindHit[]; total: number } {
+    this.require(q.threadId);
+    const tokens = threadSearchTokens(q.query);
+    if (!tokens.length) return { items: [], total: 0 };
+    const limit = Math.max(1, Math.min(200, q.limit ?? 100));
+    const all = (column: string) => tokens.map(() => `${column} LIKE ? ESCAPE '\\'`).join(" AND ");
+    const patterns = tokens.map((token) => `%${likeEscape(token)}%`);
+    const allPureWords = tokens.every((t) => WORD_TOKEN_RE.test(t));
+    const wordParts = tokens.flatMap((t) => t.match(WORD_PARTS_RE) ?? []);
+    let rows: { id: string; plain_text: string; created_at: string }[];
+    if (wordParts.length > 0) {
+      const fts = ftsMatchQuery(allPureWords ? tokens : wordParts);
+      rows = this.ctx.db.all(
+        `SELECT ms.message_id AS id, ms.plain_text, ms.created_at
+         FROM message_search_fts f
+         JOIN message_search ms ON ms.rowid = f.rowid
+         WHERE ms.thread_id = ? AND message_search_fts MATCH ? AND ${all("ms.plain_text")}
+         ORDER BY ms.created_at ASC, ms.message_id ASC`,
+        q.threadId,
+        fts,
+        ...patterns,
+      );
+    } else {
+      rows = this.ctx.db.all(
+        `SELECT message_id AS id, plain_text, created_at
+         FROM message_search
+         WHERE thread_id = ? AND ${all("plain_text")}
+         ORDER BY created_at ASC, message_id ASC`,
+        q.threadId,
+        ...patterns,
+      );
+    }
+    return {
+      total: rows.length,
+      items: rows.slice(0, limit).map((row) => ({
+        messageId: row.id as MessageId,
+        createdAt: row.created_at,
+        snippet: searchSnippet(row.plain_text, tokens, THREAD_SNIPPET_CHARS),
+      })),
+    };
+  }
+
+  /**
+   * Edit the owner's last message in `threadId`, appending its prior text to `previousVersions`
+   * so the old version stays readable. Refuses if the message is not by the owner or is no longer
+   * the latest owner message in the thread.
+   */
+  editMessage(threadId: string, messageId: string, content: string): ThreadMessage {
+    const thread = this.require(threadId);
+    if (thread.status === "archived") throw conflict(`thread ${threadId} is archived`);
+    const existing = this.getMessage(messageId, { threadId });
+    if (!existing) throw notFound("message", messageId);
+    if (existing.authorType !== "owner") throw badRequest("Only your own messages can be edited.");
+    const table = thread.kind === "task_thread" ? "task_messages" : "thread_messages";
+    const newerOwner = this.ctx.db.get<{ id: string }>(
+      `SELECT id FROM ${table}
+       WHERE thread_id = ? AND author_type = 'owner'
+         AND (created_at > ? OR (created_at = ? AND id > ?))
+       LIMIT 1`,
+      threadId,
+      existing.createdAt,
+      existing.createdAt,
+      existing.id,
+    );
+    if (newerOwner) throw conflict("Only your last message in this chat can be edited.");
+    return this.ctx.db.tx(() => {
+      const now = nowOf(this.ctx);
+      const nextPrevious: MessageVersion[] = [
+        ...(existing.previousVersions ?? []),
+        { content: existing.content, editedAt: now },
+      ];
+      this.ctx.oplog.commit(table, messageId, "patch", {
+        content,
+        edited_at: now,
+        previous_versions_json: toJson(nextPrevious),
+      });
+      const updated = this.getMessage(messageId, { threadId }) as ThreadMessage;
+      this.indexMessageRow({
+        id: updated.id,
+        thread_id: updated.threadId,
+        author_type: updated.authorType,
+        author_id: updated.authorId,
+        author_name: updated.authorName,
+        content: updated.content,
+        attachments_json: toJson(updated.attachments),
+        tool_calls_json: toJson(updated.toolCalls),
+        created_at: updated.createdAt,
+      });
+      return updated;
+    });
   }
 
   /* --------------------------- search index ------------------------------ */

@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Globe, Link2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronUp, Globe, Link2, Search, X } from "lucide-react";
 import {
-  runOnOf, type AgentRole, type Attachment, type MessageDelivery, type MessageId, type PodBrowserTab, type RunOn, type TaskId, type ThreadId, type ThreadMessage, type WebApp,
+  messageParts, plainText, runOnOf, type AgentRole, type Attachment, type MessageDelivery, type MessageId, type PodBrowserTab, type RunOn, type TaskId, type ThreadFindHit, type ThreadId, type ThreadMessage, type WebApp,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop } from "../../lib/attachments";
@@ -11,6 +11,7 @@ import { pulseCitationHighlight } from "../../lib/citation-highlight";
 import { addQuoteDraft, moveQuoteDrafts, type MessageCitation } from "../../lib/composer-quotes";
 import { useIsDeveloperMode } from "../../lib/dev-mode";
 import { appendDraftFromView, clearSendId, getDraft, moveDraft, sendIdFor, setDraft } from "../../lib/drafts";
+import { isMac } from "../../lib/presentation";
 import { uploadWhenLive } from "../../lib/when-live";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun, selectRunningCommands } from "../ActiveRunBar";
@@ -21,7 +22,7 @@ import { ModelSwitcher } from "../ModelSwitcher";
 import { useNewChatLine } from "../NewChatLine";
 import { RunOnPicker } from "../RunOnPicker";
 import { selectThreadSecretRequests } from "../SecretRequestCard";
-import { Composer, cx, useDismiss, type ComposerSeed } from "../ui";
+import { Composer, cx, Spinner, useDismiss, type ComposerSeed } from "../ui";
 import { Transcript } from "./Transcript";
 
 /** The tab a message references, if any. */
@@ -243,6 +244,115 @@ export function ChatSurface({
 
   const pane = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
+  const findInput = useRef<HTMLInputElement>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findRemote, setFindRemote] = useState<{ query: string; hits: ThreadFindHit[]; total: number; loading: boolean }>({ query: "", hits: [], total: 0, loading: false });
+  const [findIndex, setFindIndex] = useState(0);
+  const [findFocusId, setFindFocusId] = useState<MessageId | undefined>();
+  const loadedMessages = useHelmStore((state) => (threadId ? state.messages[threadId] : undefined));
+
+  // Reset find state when switching chats.
+  useEffect(() => {
+    setFindOpen(false);
+    setFindQuery("");
+    setFindRemote({ query: "", hits: [], total: 0, loading: false });
+    setFindIndex(0);
+    setFindFocusId(undefined);
+  }, [threadId]);
+
+  const trimmedFind = findQuery.trim();
+  const localFindHits = useMemo<ThreadFindHit[]>(() => {
+    if (!findOpen || !trimmedFind || !loadedMessages?.length) return [];
+    const tokens = trimmedFind.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return [];
+    return [...loadedMessages]
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .filter((msg) => {
+        const text = plainText(messageParts(msg), { mode: "plain" }).toLowerCase();
+        return tokens.every((tok) => text.includes(tok));
+      })
+      .map((msg) => ({ messageId: msg.id, createdAt: msg.createdAt, snippet: "" }));
+  }, [findOpen, trimmedFind, loadedMessages]);
+
+  // Query helmd (`threads.find`) so matches in unloaded older messages are found too.
+  useEffect(() => {
+    if (!findOpen || !threadId || !trimmedFind) {
+      setFindRemote({ query: "", hits: [], total: 0, loading: false });
+      return;
+    }
+    let cancelled = false;
+    setFindRemote((prev) => ({ ...prev, loading: true }));
+    const timer = setTimeout(() => {
+      void useHelmStore.getState().call("threads.find", { threadId, query: trimmedFind, limit: 100 }).then((res) => {
+        if (!cancelled) setFindRemote({ query: trimmedFind, hits: res.items, total: res.total, loading: false });
+      }).catch(() => {
+        if (!cancelled) setFindRemote({ query: trimmedFind, hits: [], total: 0, loading: false });
+      });
+    }, 120);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [findOpen, threadId, trimmedFind]);
+
+  const findHits = useMemo(() => {
+    if (findRemote.query === trimmedFind && findRemote.hits.length > 0) return findRemote.hits;
+    if (findRemote.query === trimmedFind && !findRemote.loading && localFindHits.length === 0) return [];
+    return localFindHits;
+  }, [findRemote, trimmedFind, localFindHits]);
+  const findTotal = findRemote.query === trimmedFind && findRemote.total >= findHits.length ? findRemote.total : findHits.length;
+
+  useEffect(() => {
+    setFindIndex(0);
+  }, [trimmedFind]);
+
+  const jumpToFindMatch = useCallback(async (idx: number) => {
+    if (!threadId || !findHits.length) { setFindFocusId(undefined); return; }
+    const wrapped = ((idx % findHits.length) + findHits.length) % findHits.length;
+    setFindIndex(wrapped);
+    const hit = findHits[wrapped]!;
+    await useHelmStore.getState().loadMessagesUntil(threadId, hit.messageId);
+    setFindFocusId(hit.messageId);
+    requestAnimationFrame(() => {
+      const node = document.getElementById(hit.messageId);
+      node?.scrollIntoView({ block: "center" });
+    });
+  }, [threadId, findHits]);
+
+  useEffect(() => {
+    if (!findOpen || !trimmedFind || !findHits.length) {
+      setFindFocusId(undefined);
+      return;
+    }
+    const clamped = Math.min(findIndex, findHits.length - 1);
+    const hit = findHits[clamped];
+    if (hit && hit.messageId !== findFocusId) {
+      void jumpToFindMatch(clamped);
+    }
+  }, [findOpen, trimmedFind, findHits]);
+
+  // Cmd+F (macOS) / Ctrl+F (other) opens in-chat find for this thread (including unloaded messages).
+  useEffect(() => {
+    if (!threadId || body) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.shiftKey) return;
+      const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!mod || event.key.toLowerCase() !== "f") return;
+      if (document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setFindOpen(true);
+      requestAnimationFrame(() => {
+        findInput.current?.focus();
+        findInput.current?.select();
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [threadId, body]);
+
+  const editOwnerMessage = useCallback(async (message: ThreadMessage, nextContent: string) => {
+    if (!threadId) return;
+    await useHelmStore.getState().editMessage(threadId, message.id, nextContent);
+  }, [threadId]);
   const draftFromView = useCallback((text: string) => {
     if (readOnly) return;
     const clean = text.trim();
@@ -357,14 +467,57 @@ export function ChatSurface({
           </div>
         </div>
       ) : <>
+        {findOpen && threadId && !body && (
+          <div
+            role="search"
+            aria-label="Find in this chat"
+            data-chat-find-bar
+            className="absolute top-2.5 right-4 z-30 flex items-center gap-1.5 rounded-xl border border-line-2 bg-raised px-2.5 py-1.5 shadow-pop animate-pop-in"
+          >
+            <Search size={13} className="shrink-0 text-fg-3" />
+            <input
+              ref={findInput}
+              type="search"
+              aria-label="Find in this chat"
+              placeholder="Find in chat…"
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setFindOpen(false); setFindFocusId(undefined); }
+                else if (e.key === "Enter") { e.preventDefault(); void jumpToFindMatch(findIndex + (e.shiftKey ? -1 : 1)); }
+              }}
+              className="h-6 w-[180px] bg-transparent text-xs text-fg outline-none placeholder:text-fg-3 sm:w-[220px]"
+            />
+            {findRemote.loading ? (
+              <Spinner size={11} />
+            ) : trimmedFind ? (
+              <span data-chat-find-count className="px-1 text-2xs text-fg-3 tnum">
+                {findHits.length > 0 ? `${Math.min(findIndex + 1, findHits.length)} of ${findTotal}` : "0 matches"}
+              </span>
+            ) : null}
+            <button type="button" className="icon-btn size-6" aria-label="Previous match" title="Previous match (Shift+Enter)"
+              disabled={!findHits.length} onClick={() => void jumpToFindMatch(findIndex - 1)}>
+              <ChevronUp size={13} />
+            </button>
+            <button type="button" className="icon-btn size-6" aria-label="Next match" title="Next match (Enter)"
+              disabled={!findHits.length} onClick={() => void jumpToFindMatch(findIndex + 1)}>
+              <ChevronDown size={13} />
+            </button>
+            <button type="button" className="icon-btn size-6" aria-label="Close find" title="Close (Esc)"
+              onClick={() => { setFindOpen(false); setFindFocusId(undefined); }}>
+              <X size={13} />
+            </button>
+          </div>
+        )}
         {body ?? (threadId
           ? (
             <Transcript
               key={transcriptKey ?? threadId}
               threadId={threadId}
               size={size}
+              onEditMessage={readOnly ? undefined : editOwnerMessage}
               onFork={onFork}
-              focusMessageId={focusMessageId}
+              focusMessageId={findFocusId ?? focusMessageId}
               emptyState={emptyState}
               docked={docked}
               hideRoutineTools={hideRoutineTools}

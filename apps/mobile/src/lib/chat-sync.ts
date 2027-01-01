@@ -111,6 +111,7 @@ export class ChatSync implements StreamPod {
         if (event.thread.kind !== "system_internal") this.store.save({ threads: [event.thread] }, { behind });
         return;
       case "message.created":
+      case "message.updated":
         this.store.save({ messages: [event.message] });
         return;
       case "message.ui":

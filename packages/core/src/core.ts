@@ -691,6 +691,35 @@ export class HelmCore {
     return { items: this.threads.search(q) };
   }
 
+  /** `threads.find`: matching messages within one chat (including messages not loaded by the client). */
+  findInThread(q: { threadId: string; query: string; limit?: number }) {
+    return this.threads.findInThread(q);
+  }
+
+  /**
+   * `threads.editMessage`: edit the owner's last message while keeping its previous version(s),
+   * and optionally cancel any in-flight run and start a fresh turn for the edited prompt.
+   */
+  editThreadMessage(threadId: string, messageId: string, content: string, opts: { wake?: boolean } = {}): { message: ThreadMessage; runId?: RunId } {
+    const wake = opts.wake ?? true;
+    return this.atomically(() => {
+      const thread = this.threads.require(threadId);
+      const message = this.threads.editMessage(threadId, messageId, content);
+      this.emit({ type: "message.updated", message });
+      if (!wake) return { message };
+      for (const active of this.listActiveRuns().filter((run) => run.threadId === threadId)) {
+        this.cancelRun(active.id);
+      }
+      const run = this.startRun({
+        agentId: thread.roleId,
+        threadId: thread.id,
+        taskId: thread.taskId,
+        messageId: message.id,
+      });
+      return { message, runId: run.id };
+    });
+  }
+
   replyToThread(threadId: string, input: PostMessageInput): ThreadMessage {
     const message = this.threads.reply(threadId, input);
     this.emit({ type: "message.created", message });
@@ -1685,10 +1714,14 @@ export class HelmCore {
         }
         case "thread_messages":
         case "task_messages": {
-          const message = !before && this.threads.getMessage(id);
+          const message = this.threads.getMessage(id);
           if (message) {
-            events.push({ type: "message.created", message });
-            if (message.authorType === "owner" && TITLED_BY_QUESTION.test(this.threads.get(message.threadId)?.title ?? "")) needsReload = true;
+            if (before) {
+              events.push({ type: "message.updated", message });
+            } else {
+              events.push({ type: "message.created", message });
+              if (message.authorType === "owner" && TITLED_BY_QUESTION.test(this.threads.get(message.threadId)?.title ?? "")) needsReload = true;
+            }
           }
           break;
         }

@@ -456,6 +456,8 @@ interface HelmStore extends Snapshot {
   loadMessages(id: ThreadId): Promise<void>;
   /** Fetch the next older page of a thread's history (no-op once everything is loaded). */
   loadOlderMessages(id: ThreadId): Promise<void>;
+  loadMessagesUntil(id: ThreadId, targetMessageId: MessageId): Promise<boolean>;
+  editMessage(threadId: ThreadId, messageId: MessageId, content: string): Promise<ThreadMessage>;
   /** Load the values a page left out of one tool call into `toolDetails` (no-op once they are there). */
   loadToolDetails(threadId: ThreadId, messageId: ThreadMessage["id"], call: Pick<ToolCall, "id" | "status">): Promise<void>;
   /** Wake a thread's agent again without re-posting a message (e.g. after a failed run). */
@@ -872,6 +874,14 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       };
     case "thread.link.removed":
       return { threadLinks: state.threadLinks.filter((item) => item.id !== event.linkId) };
+    case "message.updated": {
+      const { threadId } = event.message;
+      const list = state.messages[threadId];
+      if (!list?.some((item) => item.id === event.message.id)) return {};
+      return {
+        messages: withCachedMessages(state.messages, threadId, upsert(list, event.message), state.threadId),
+      };
+    }
     case "message.created": {
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };
@@ -1714,6 +1724,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       } finally {
         loadingOlder.delete(threadId);
       }
+    },
+    loadMessagesUntil: async (threadId, targetMessageId) => {
+      for (let page = 0; page < 40; page++) {
+        const current = get();
+        if (current.messages[threadId]?.some((m) => m.id === targetMessageId)) return true;
+        if (!current.messageCursors[threadId]) return false;
+        await current.loadOlderMessages(threadId);
+      }
+      return Boolean(get().messages[threadId]?.some((m) => m.id === targetMessageId));
+    },
+    editMessage: async (threadId, messageId, content) => {
+      const { message } = await get().call("threads.editMessage", { threadId, messageId, content, wake: true });
+      set((state) => applyEvent(state, { type: "message.updated", message }));
+      return message;
     },
     loadToolDetails: (threadId, messageId, { id, status }) => {
       const { session, call: request } = get();

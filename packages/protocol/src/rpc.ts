@@ -161,6 +161,14 @@ const pageOut = <T extends z.ZodType>(item: T) =>
 
 const Empty = z.object({}).default({});
 
+/** One `threads.find` match inside a single chat (including messages not yet loaded by the client). */
+export const ThreadFindHit = z.object({
+  messageId: MessageId,
+  createdAt: Timestamp,
+  snippet: z.string(),
+});
+export type ThreadFindHit = z.infer<typeof ThreadFindHit>;
+
 /** One `threads.search` hit: a thread matched by title and/or one of its messages (`messageId` + `snippet`). */
 export const ThreadSearchHit = z.object({
   threadId: ThreadId,
@@ -1363,6 +1371,25 @@ export const RpcMethods = {
     z.object({ items: z.array(ThreadSearchHit) }),
     "Search chats by title and message contents (every query word must match). One hit per thread, newest first, with the best matching message and a short redacted excerpt.",
   ),
+  "threads.find": method(
+    z.object({
+      threadId: ThreadId,
+      query: z.string().trim().min(1).max(200),
+      limit: z.number().int().min(1).max(200).default(100),
+    }),
+    z.object({ items: z.array(ThreadFindHit), total: z.number().int().nonnegative() }),
+    "Find matching messages within a single chat (including messages not loaded yet), ordered oldest to newest.",
+  ),
+  "threads.editMessage": method(
+    z.object({
+      threadId: ThreadId,
+      messageId: MessageId,
+      content: z.string().trim().min(1).max(200_000),
+      wake: z.boolean().default(true),
+    }),
+    z.object({ message: ThreadMessage, runId: RunId.optional() }),
+    "Edit the owner's last message in a chat while keeping previous versions readable, and optionally send it again.",
+  ),
   "threads.markRead": method(z.object({ threadId: ThreadId }), Ok, "Reset unread count."),
   "threads.archive": method(z.object({ threadId: ThreadId }), Ok, "Archive a thread (also clears its unread count)."),
   "threads.unarchive": method(
@@ -1601,6 +1628,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thread.created"), thread: Thread }),
   z.object({ type: z.literal("thread.updated"), thread: Thread }),
   z.object({ type: z.literal("message.created"), message: ThreadMessage }),
+  z.object({ type: z.literal("message.updated"), message: ThreadMessage }),
   /** An inline UI snapshot was created for a chat (from `helm_show` or an MCP App result). */
   z.object({ type: z.literal("message.ui"), ui: ChatUi }),
   /** Incremental assistant text while a run streams; finalized by `message.created`. */

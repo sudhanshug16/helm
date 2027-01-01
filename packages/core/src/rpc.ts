@@ -119,6 +119,8 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       });
     },
     "threads.search": async (p) => core.searchThreads(p),
+    "threads.find": async (p) => core.findInThread(p),
+    "threads.editMessage": async (p) => core.editThreadMessage(p.threadId, p.messageId, p.content, { wake: p.wake }),
     "threads.markRead": async (p) => {
       core.markThreadRead(p.threadId);
       return { ok: true as const };

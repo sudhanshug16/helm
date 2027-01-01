@@ -186,6 +186,12 @@ export type MessageOrderEntry = z.infer<typeof MessageOrderEntry>;
 export const MessageOrder = z.array(MessageOrderEntry);
 export type MessageOrder = z.infer<typeof MessageOrder>;
 
+export const MessageVersion = z.object({
+  content: z.string(),
+  editedAt: Timestamp,
+});
+export type MessageVersion = z.infer<typeof MessageVersion>;
+
 export const ThreadMessage = z.object({
   id: MessageId,
   threadId: ThreadId,
@@ -201,6 +207,10 @@ export const ThreadMessage = z.object({
   runId: RunId.optional(),
   /** Pod on which this message originated (owner send or agent reply). */
   podId: PodId.optional(),
+  /** When the owner last edited this message (keeps `previousVersions` readable). */
+  editedAt: Timestamp.optional(),
+  /** Earlier versions of this message before edits, oldest first. */
+  previousVersions: z.array(MessageVersion).optional(),
   createdAt: Timestamp,
 });
 export type ThreadMessage = z.infer<typeof ThreadMessage>;

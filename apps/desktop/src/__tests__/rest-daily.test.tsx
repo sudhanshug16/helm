@@ -1,12 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import {
   chatPreview, cleanPreviewText, helmAgentTemplate, newId, nowIso, searchSnippet,
-  type AgentRole, type AgentRun, type PodId, type PodNode, type Project, type ProjectId, type RunId, type Task, type TaskId, type Thread, type ThreadId,
+  type AgentRole, type AgentRun, type MessageId, type PodId, type PodNode, type Project, type ProjectId, type RunId, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
+import { ChatSurface } from "../components/chat";
 import { AgentsView } from "../views/AgentsView";
 import { BoardView } from "../views/BoardView";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { button, click, installDom, type TestDom } from "./helpers/dom";
+import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 import { fakeTransport, storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
@@ -217,5 +218,117 @@ describe("Findings 16 & 25: Work board columns, single Filter menu, and narrow q
     expect(container.querySelectorAll("[data-task]")).toHaveLength(0);
     await click(button(container, "Clear filters"));
     expect(container.querySelectorAll("[data-task]")).toHaveLength(3);
+  });
+});
+
+describe("Finding 19: In-chat Cmd/Ctrl+F (unloaded messages) & edit last own message", () => {
+  const msg = (threadId: ThreadId, n: number, over: Partial<ThreadMessage> = {}): ThreadMessage => ({
+    id: `msg_01F1ND3D1T00000000000000${String(n).padStart(2, "0")}` as MessageId,
+    threadId,
+    authorType: "owner",
+    authorId: "owner",
+    authorName: "Owner",
+    content: `Message ${n}`,
+    attachments: [],
+    toolCalls: [],
+    createdAt: new Date(Date.UTC(2027, 0, 1, 10, 0, n)).toISOString(),
+    ...over,
+  });
+
+  test("Cmd/Ctrl+F opens in-chat find, searches unloaded messages via threads.find, and loads older pages to focus the match", async () => {
+    const thread = makeThread({ title: "Long audit" });
+    const olderMsg = msg(thread.id, 1, { content: "Early clue: golden-token-99" });
+    const recentMsg = msg(thread.id, 2, { content: "Latest status update" });
+
+    renderState({
+      mode: "live",
+      origin: "http://127.0.0.1:4242",
+      connectedPodId: mac,
+      roles: [role],
+      threads: [thread],
+      messages: { [thread.id]: [recentMsg] },
+      messageCursors: { [thread.id]: "cursor-page-2" },
+    } as Partial<HelmState>);
+    const calls = fakeTransport({
+      "threads.find": () => ({ items: [{ messageId: olderMsg.id, createdAt: olderMsg.createdAt, snippet: "Early clue: golden-token-99" }], total: 1 }),
+      "threads.messages": () => ({ items: [olderMsg], nextCursor: undefined }),
+    });
+
+    const { container } = await dom.mount(<ChatSurface threadId={thread.id} role={role} send={async () => {}} />);
+    expect(container.querySelector("[data-chat-find-bar]")).toBeNull();
+
+    // Press Ctrl+F / Cmd+F to open find bar.
+    const { act } = await import("react");
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, ctrlKey: false, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, metaKey: false, bubbles: true, cancelable: true }));
+    });
+    const findBar = container.querySelector("[data-chat-find-bar]");
+    expect(findBar).not.toBeNull();
+
+    await type(field(container, "Find in this chat"), "golden-token-99");
+    await act(async () => { await new Promise((r) => setTimeout(r, 180)); });
+
+    expect(calls.some((c) => c.method === "threads.find")).toBe(true);
+    expect(calls.some((c) => c.method === "threads.messages")).toBe(true);
+    expect(container.querySelector("[data-chat-find-count]")?.textContent).toBe("1 of 1");
+    expect(container.textContent).toContain("Early clue: golden-token-99");
+
+    // Escape closes the find bar.
+    await press(field(container, "Find in this chat"), "Escape");
+    expect(container.querySelector("[data-chat-find-bar]")).toBeNull();
+  });
+
+  test("only the last owner message can be edited, and previous versions stay readable", async () => {
+    const thread = makeThread({ title: "Quick edit" });
+    const earlier = msg(thread.id, 1, { content: "First prompt" });
+    const reply1 = msg(thread.id, 2, { authorType: "agent", authorId: role.id, authorName: "Helm", content: "First answer" });
+    const latest = msg(thread.id, 3, { content: "Second prompt with typo" });
+
+    renderState({
+      mode: "live",
+      origin: "http://127.0.0.1:4242",
+      connectedPodId: mac,
+      roles: [role],
+      threads: [thread],
+      messages: { [thread.id]: [earlier, reply1, latest] },
+    } as Partial<HelmState>);
+    const calls = fakeTransport({
+      "threads.editMessage": ({ messageId, content }: { messageId: MessageId; content: string }) => ({
+        message: {
+          ...latest,
+          id: messageId,
+          content,
+          editedAt: nowIso(),
+          previousVersions: [{ content: latest.content, editedAt: nowIso() }],
+        },
+        runId: newId("run"),
+      }),
+    });
+
+    const { container } = await dom.mount(<ChatSurface threadId={thread.id} role={role} send={async () => {}} />);
+    // Only the last owner message has the edit button (earlier owner message and agent reply do not).
+    expect(container.querySelector(`#${earlier.id} [data-edit-message]`)).toBeNull();
+    expect(container.querySelector(`#${reply1.id} [data-edit-message]`)).toBeNull();
+    const editBtn = container.querySelector<HTMLElement>(`#${latest.id} [data-edit-message]`)!;
+    expect(editBtn).not.toBeNull();
+
+    await click(editBtn);
+    const editor = container.querySelector<HTMLTextAreaElement>("[data-edit-message-input]")!;
+    await type(editor, "Second prompt fixed");
+    await click(container.querySelector<HTMLElement>("[data-save-edit-message]")!);
+
+    expect(calls.find((c) => c.method === "threads.editMessage")?.params).toMatchObject({
+      threadId: thread.id,
+      messageId: latest.id,
+      content: "Second prompt fixed",
+      wake: true,
+    });
+    expect(container.querySelector(`#${latest.id}`)?.textContent).toContain("Second prompt fixed");
+    // Previous version toggle reveals the original text.
+    const toggle = container.querySelector<HTMLElement>(`#${latest.id} [data-message-versions-toggle]`)!;
+    expect(toggle.textContent).toContain("Previous version");
+    await click(toggle);
+    expect(container.querySelector(`#${latest.id} [data-message-versions]`)?.textContent).toContain("Second prompt with typo");
   });
 });
