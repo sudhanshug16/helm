@@ -471,14 +471,14 @@ export class AcpRunner {
           ? await this.opts.access.afterHubFailure(preset, login)
           : isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined
         : undefined;
-      if (!next) throw await this.opts.access.explain(preset, login, e);
+      if (!next) throw await this.opts.access.explain(preset, login, e, { started: e instanceof StartedWorkError });
       login = next;
       this.dropAcpSession(input.thread.id);
     }
     try {
       return await this.turnOn(input, login, messageId);
     } catch (e) {
-      throw await this.opts.access.explain(preset, login, e);
+      throw await this.opts.access.explain(preset, login, e, { started: e instanceof StartedWorkError });
     }
   }
 

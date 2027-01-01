@@ -45,6 +45,7 @@ import {
   RUN_TAKEN_UP_SUMMARY,
 } from "@helm/protocol";
 import { z } from "zod";
+import { HarnessLoginError } from "../acp/access";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { endedNotice, messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import type { RunContinuity } from "../continuity";
@@ -1062,7 +1063,7 @@ export class AgentRuntime {
           backend = candidate;
           break;
         } catch (e) {
-          if (!(e instanceof InternalBackendUnavailableError) || signal.aborted) throw e;
+          if (!(e instanceof InternalBackendUnavailableError || e instanceof HarnessLoginError) || signal.aborted) throw e;
           lastUnavailable = e;
           logger.info("internal model backend unavailable; trying the next", { area: "internal", purpose: input.purpose, runId: run.id, backend: candidate.mode, error: errorMessage(e) });
         }
@@ -1117,7 +1118,7 @@ export class AgentRuntime {
     if (ctx.caller?.aborted || ctx.stop.aborted) return new InternalCompleteError("cancelled", "Internal request cancelled.", ctx.run);
     if (ctx.timeout.aborted) return new InternalCompleteError("timeout", `Internal request timed out after ${ctx.timeoutMs}ms (last error: ${errorMessage(e)})`, ctx.run);
     if (e instanceof InternalToolUseError) return new InternalCompleteError("tool_use", e.message, ctx.run);
-    if (e instanceof InternalBackendUnavailableError) return new InternalCompleteError("unavailable", e.message, ctx.run);
+    if (e instanceof InternalBackendUnavailableError || e instanceof HarnessLoginError) return new InternalCompleteError("unavailable", e.message, ctx.run);
     return new InternalCompleteError("failed", e instanceof LlmError ? e.message : errorMessage(e), ctx.run);
   }
 
@@ -1263,6 +1264,8 @@ export class AgentRuntime {
     if (!ready()) return;
     this.active.add(attemptOf(first));
     let startedAt = this.deps.continuity().now;
+    let currentThread: Thread | undefined;
+    let currentRole: AgentRole | undefined;
     try {
       // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices and pull
       // what they wrote. It can bring in messages, settings or a Stop, so everything about the turn is read after it.
@@ -1271,8 +1274,9 @@ export class AgentRuntime {
       if (!run) return;
       const thread = core.getThread(run.threadId);
       if (!thread || !core.getRole(run.agentId)) throw new Error("run role or thread no longer exists");
+      currentThread = thread;
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");
-      if (!this.deps.continuity().allow(run, thread)) return;
+      if (!(await this.deps.continuity().allow(run, thread))) return;
       const { history, wake } = this.turnHistory(run);
       const hop = this.hopFor(run, wake, history);
       this.hops.set(run.id, hop);
@@ -1316,6 +1320,7 @@ export class AgentRuntime {
         // The pod that had it before may know of more messages than this one: it must see which ones are answered here.
         if (run.epoch > 1) core.setRunWaiting(run.id, [...new Set([...run.waiting ?? [], ...open])]);
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
+        currentRole = role;
         if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
         this.agents.set(run.id, this.agentKey(saved));
         const now = core.clock();
@@ -1353,6 +1358,19 @@ export class AgentRuntime {
       }
     } catch (e) {
       if (!(await this.mine(first))) return;
+      if (e instanceof HarnessLoginError) {
+        const now = core.runs.get(runId);
+        const thread = currentThread ?? core.getThread(first.threadId);
+        const role = currentRole ?? core.getRole(first.agentId);
+        if (now && !isTerminalRunStatus(now.status) && thread && role
+            && await this.deps.continuity().handOffMissingLogin(now, thread, role, e)) {
+          return;
+        }
+        const formatted = this.deps.continuity().formatMissingLoginError(e, thread);
+        logger.warn("run failed", { runId, error: errorMessage(formatted) });
+        this.fail(first, formatted);
+        return;
+      }
       logger.warn("run failed", { runId, error: errorMessage(e) });
       const now = core.runs.get(runId);
       if (now && !isTerminalRunStatus(now.status) && this.deps.continuity().brokenBySleep(now, startedAt)) return;

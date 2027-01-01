@@ -10,6 +10,8 @@ import { findNPlusOneCalls, lintAutomationCode } from "../automations/lint";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { AutomationRunner } from "../automations/runner";
 import { AutomationStore, defaultGitAsyncRunner, type GitResult } from "../automations/store";
+import { HubClient } from "../hub/client";
+import { SecretStore } from "../secrets";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import { cleanupDirs, startDaemon } from "./helpers";
 
@@ -371,6 +373,140 @@ describe("AutomationStore", () => {
     await new Promise((r) => setTimeout(r, 3_300));
     expect(existsSync(marker)).toBe(false); // the child was killed, not left running
   }, 10_000);
+
+  test.skipIf(!hasGit)("first sync on a new computer pulls automations when remote tracks .gitignore, and repairs already-stuck computers", async () => {
+    const remotes = tmp();
+    const userRepo = join(remotes, "user.git");
+    const orgRepo = join(remotes, "org.git");
+    for (const r of [userRepo, orgRepo]) {
+      mkdirSync(r);
+      Bun.spawnSync(["git", "init", "-q", "--bare", "-b", "main"], { cwd: r });
+    }
+    const identity = {
+      hubId: "hub_1", userId: "usr_1", email: "a@b.c", name: "A", role: "admin",
+      gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
+    } satisfies HubIdentity;
+    const config = {
+      url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, agentMode: "own_first" as const, proxyDictation: false,
+      syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30,
+    };
+
+    // Computer 1 seeds the Hub with a tracked .gitignore, personal automation, and shared automation.
+    const first = new AutomationStore({ dataDir: tmp(), configSnapshot: () => ({ podName: "first" }) });
+    first.save({ manifest: manifest({ id: "nightly" }), code: "export async function run() { return 'from-first' }\n" });
+    first.save({ manifest: manifest({ id: "team-job" }), code: "export async function run() { return 'shared-job' }\n" });
+    expect(await first.publishToShared("team-job", { config, apiKey: "hk_test123456", identity })).toMatchObject({ pushed: true });
+    expect(await first.syncWithHub(config, "hk_test123456", identity)).toMatchObject({ ok: true, personal: { pulled: true, pushed: true } });
+    // Confirm the remote actually tracks .gitignore (what triggered the v0.2.25 bug).
+    expect(Bun.spawnSync(["git", "ls-tree", "--name-only", "main"], { cwd: userRepo }).stdout.toString().split("\n")).toContain(".gitignore");
+
+    // 1) Brand-new Computer 2: helmd created workspace/ and untracked .gitignore before first sync.
+    const secondDir = tmp();
+    const notices2: string[] = [];
+    const second = new AutomationStore({ dataDir: secondDir, configSnapshot: () => ({ podName: "second" }), onNotice: (m) => notices2.push(m) });
+    expect(existsSync(join(secondDir, "workspace/.gitignore"))).toBe(true);
+    const res2 = await second.syncWithHub(config, "hk_test123456", identity);
+    expect(res2).toMatchObject({ ok: true, personal: { pulled: true, pushed: true }, shared: { pulled: true } });
+    expect(notices2).toEqual([]); // untouched Helm .gitignore gave way silently
+    expect(second.get("nightly")?.code).toContain("from-first");
+    expect(second.get("team-job")?.manifest.scope).toBe("shared");
+    expect(readFileSync(join(secondDir, "workspace/.gitignore"), "utf8")).toContain("automations/shared/");
+
+    // 2) Already-stuck Computer 3 (v0.2.25 state): local commit with config/helm-config.json AND untracked .gitignore.
+    const stuckDir = tmp();
+    const stuck = new AutomationStore({ dataDir: stuckDir, configSnapshot: () => ({ podName: "stuck" }) });
+    stuck.exportConfig(); // creates the unrelated local commit while .gitignore stays untracked
+    expect(Bun.spawnSync(["git", "status", "--porcelain"], { cwd: join(stuckDir, "workspace") }).stdout.toString()).toContain("?? .gitignore");
+    const res3 = await stuck.syncWithHub(config, "hk_test123456", identity);
+    expect(res3).toMatchObject({ ok: true, personal: { pulled: true, pushed: true }, shared: { pulled: true } });
+    expect(stuck.get("nightly")?.code).toContain("from-first");
+    expect(stuck.get("team-job")?.manifest.scope).toBe("shared");
+    expect(Bun.spawnSync(["git", "status", "--porcelain"], { cwd: join(stuckDir, "workspace") }).stdout.toString().trim()).toBe("");
+  }, 20_000);
+
+  test.skipIf(!hasGit)("first sync never loses user-made files or custom .gitignore entries, keeps or merges both, and tells the person", async () => {
+    const remotes = tmp();
+    const userRepo = join(remotes, "user.git");
+    const orgRepo = join(remotes, "org.git");
+    for (const r of [userRepo, orgRepo]) {
+      mkdirSync(r);
+      Bun.spawnSync(["git", "init", "-q", "--bare", "-b", "main"], { cwd: r });
+    }
+    const identity = {
+      hubId: "hub_1", userId: "usr_1", email: "a@b.c", name: "A", role: "admin",
+      gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
+    } satisfies HubIdentity;
+    const config = {
+      url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, agentMode: "own_first" as const, proxyDictation: false,
+      syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30,
+    };
+
+    // Seed remote with .gitignore (with a remote entry), README.md, personal automation, and shared README.
+    const seed = tmp();
+    const git = (cwd: string, ...args: string[]) => {
+      const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+    };
+    const seedUser = join(seed, "user-work");
+    mkdirSync(join(seedUser, "automations/personal/demo"), { recursive: true });
+    writeFileSync(join(seedUser, ".gitignore"), "automations/shared/\n*.remote-ignore\n");
+    writeFileSync(join(seedUser, "README.md"), "hub readme\n");
+    writeFileSync(join(seedUser, "automations/personal/demo/automation.json"), JSON.stringify({ id: "demo", name: "Demo", kind: "headless" }));
+    writeFileSync(join(seedUser, "automations/personal/demo/index.ts"), "export async function run() { return 'hub' }\n");
+    git(seedUser, "init", "-q", "-b", "main");
+    git(seedUser, "add", "-A");
+    git(seedUser, "commit", "-q", "-m", "seed user");
+    git(seedUser, "push", "-q", `file://${userRepo}`, "HEAD:refs/heads/main");
+
+    const seedOrg = join(seed, "org-work");
+    mkdirSync(seedOrg, { recursive: true });
+    writeFileSync(join(seedOrg, "SHARED.md"), "hub shared\n");
+    git(seedOrg, "init", "-q", "-b", "main");
+    git(seedOrg, "add", "-A");
+    git(seedOrg, "commit", "-q", "-m", "seed org");
+    git(seedOrg, "push", "-q", `file://${orgRepo}`, "HEAD:refs/heads/main");
+
+    // New Mac where the person customized .gitignore, dropped a colliding file, a non-colliding file, and a colliding shared file.
+    const newDir = tmp();
+    const notices: string[] = [];
+    const store = new AutomationStore({ dataDir: newDir, configSnapshot: () => ({ podName: "mac" }), onNotice: (m) => notices.push(m) });
+    writeFileSync(join(newDir, "workspace/.gitignore"), "automations/shared/\nmy-scratch/\n");
+    writeFileSync(join(newDir, "workspace/README.md"), "my local readme\n");
+    writeFileSync(join(newDir, "workspace/my-notes.txt"), "keep untouched\n");
+    writeFileSync(join(newDir, "workspace/automations/shared/SHARED.md"), "my local shared note\n");
+
+    const res = await store.syncWithHub(config, "hk_test123456", identity);
+    expect(res.ok).toBe(true);
+    // Custom .gitignore entries were merged with remote's entries, keeping automations/shared/.
+    const ignoreLines = readFileSync(join(newDir, "workspace/.gitignore"), "utf8").split("\n");
+    expect(ignoreLines).toEqual(expect.arrayContaining(["automations/shared/", "*.remote-ignore", "my-scratch/"]));
+    // Both copies of README.md and SHARED.md are kept; non-colliding my-notes.txt stays intact.
+    expect(readFileSync(join(newDir, "workspace/README.md"), "utf8")).toBe("hub readme\n");
+    expect(readFileSync(join(newDir, "workspace/README.local.md"), "utf8")).toBe("my local readme\n");
+    expect(readFileSync(join(newDir, "workspace/my-notes.txt"), "utf8")).toBe("keep untouched\n");
+    expect(readFileSync(join(newDir, "workspace/automations/shared/SHARED.md"), "utf8")).toBe("hub shared\n");
+    expect(readFileSync(join(newDir, "workspace/automations/shared/SHARED.local.md"), "utf8")).toBe("my local shared note\n");
+    expect(store.get("demo")?.code).toContain("hub");
+    // The person was told about every kept / merged file.
+    expect(notices).toEqual(expect.arrayContaining([
+      expect.stringContaining("README.md"),
+      expect.stringContaining("README.local.md"),
+      expect.stringContaining(".gitignore"),
+      expect.stringContaining("SHARED.local.md"),
+    ]));
+    expect(res.notices).toEqual(notices);
+
+    // Also test a committed conflict on unrelated histories (person saved `demo` locally before first sync).
+    const committedDir = tmp();
+    const noticesCommitted: string[] = [];
+    const storeCommitted = new AutomationStore({ dataDir: committedDir, configSnapshot: () => ({ podName: "mac2" }), onNotice: (m) => noticesCommitted.push(m) });
+    storeCommitted.save({ manifest: manifest({ id: "demo" }), code: "export async function run() { return 'local-draft' }\n" });
+    const resCommitted = await storeCommitted.syncWithHub(config, "hk_test123456", identity);
+    expect(resCommitted.ok).toBe(true);
+    expect(readFileSync(join(committedDir, "workspace/automations/personal/demo/index.ts"), "utf8")).toContain("hub");
+    expect(readFileSync(join(committedDir, "workspace/automations/personal/demo/index.local.ts"), "utf8")).toContain("local-draft");
+    expect(noticesCommitted.some((m) => m.includes("index.local.ts"))).toBe(true);
+  }, 20_000);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -582,6 +718,51 @@ describe("AutomationRunner", () => {
     expect(sbx).toMatchObject({ mode: "sandbox", html: "<!doctype html><html><body>hello</body></html>", initialData: { n: 1 } });
   });
 
+  test("automation git sync logs once when it begins to fail and once when it works again", async () => {
+    const core = newCore();
+    const secrets = new SecretStore(undefined, { HUB_KEY: "hk_test_key_123" });
+        const logs: { level: string; msg: string }[] = [];
+    const notices: string[] = [];
+    let failing = true;
+    const logger = {
+      debug: () => {},
+      info: (msg: string) => logs.push({ level: "info", msg }),
+      warn: (msg: string) => logs.push({ level: "warn", msg }),
+      error: (msg: string) => logs.push({ level: "error", msg }),
+    };
+    const client = new HubClient({
+      core,
+      secrets,
+      fetch: fakeHub(),
+      logger: logger as never,
+      syncAutomations: async () => failing
+        ? { ok: false, personal: { pulled: false, pushed: false, error: "merge failed" }, shared: { pulled: true, pushed: false } }
+        : { ok: true, personal: { pulled: true, pushed: true }, shared: { pulled: true, pushed: false }, notices: ["Kept local copy"] },
+      onSyncNotice: (m) => notices.push(m),
+    });
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
+
+    // Repeated 30s failures only log once.
+    await client.syncNow();
+    await client.syncNow();
+    await client.syncNow();
+    expect(logs.filter((l) => l.msg.includes("hub automation git sync"))).toEqual([
+      { level: "warn", msg: "hub automation git sync incomplete" },
+    ]);
+
+    // Recovery logs once and forwards sync notices.
+    failing = false;
+    await client.syncNow();
+    await client.syncNow();
+    expect(logs.filter((l) => l.msg === "hub automation git sync recovered")).toHaveLength(1);
+    expect(notices).toEqual(["Kept local copy", "Kept local copy"]);
+
+    // Failing again later logs one new warning line.
+    failing = true;
+    await client.syncNow();
+    await client.syncNow();
+    expect(logs.filter((l) => l.msg === "hub automation git sync incomplete")).toHaveLength(2);
+  });
 });
 
 /* -------------------------------------------------------------------------- */

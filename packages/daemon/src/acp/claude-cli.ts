@@ -686,8 +686,9 @@ export class ClaudeCliRunner {
       // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
       if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
       const refused = attemptError(attempt);
+      const nothingDone = () => turn.toolCalls.size === before && turn.messageId === messageId && !turn.text && !turn.assistantText && !turn.answer;
       // Not once it did something, which a stored part of its reply can hold: that must not happen twice.
-      if (refused && !turn.cancelled && turn.toolCalls.size === before && turn.messageId === messageId) {
+      if (refused && !turn.cancelled && nothingDone()) {
         const next = login.via === "hub"
           ? await this.opts.access.afterHubFailure("claude-acp", login)
           : isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
@@ -718,7 +719,7 @@ export class ClaudeCliRunner {
       }
       const failure = attemptError(attempt);
       const res = attempt.result;
-      if (!res) throw await this.opts.access.explain("claude-acp", login, new Error(failure));
+      if (!res) throw await this.opts.access.explain("claude-acp", login, new Error(failure), { started: !nothingDone() });
       const session = this.sessions.get(input.thread.id);
       const costUsd = turnCostUsd(session, res.costUsd, attempt.version);
       const u = turn.usage;
@@ -733,7 +734,7 @@ export class ClaudeCliRunner {
       }
       if (failure) {
         if (session) session.interrupted = true;
-        throw await this.opts.access.explain("claude-acp", login, new Error(failure));
+        throw await this.opts.access.explain("claude-acp", login, new Error(failure), { started: !nothingDone() });
       }
       if (session) {
         markSeen(session, input.history, turn.steered);

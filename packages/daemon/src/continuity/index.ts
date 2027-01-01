@@ -18,8 +18,10 @@ import {
   sameHold,
   SLEEP_GAP_MS,
   toolValueBudget,
+  type AgentRole,
   type AgentRun,
   type HelmStreamEvent,
+  type HubAgentMode,
   type LiveMessage,
   type OpLogEntry,
   type PodId,
@@ -32,6 +34,7 @@ import {
   type Thread,
   type UnsentFile,
 } from "@helm/protocol";
+import { HARNESS_LABEL, hubSupportsHarness, type Harness, type HarnessLoginError } from "../acp/access";
 import { LIVE_TOOL_BUDGET_CHARS, type AgentRuntime } from "../agents/runtime";
 import { finalizeCancelledToolCalls } from "../agents/tool-call-stream";
 import { isAhead } from "../mesh/sync-manager";
@@ -212,6 +215,14 @@ export class RunContinuity {
     /** What was asked of the Hub before may never be answered. */
     dropRequests?: () => void;
     forms: Pick<SecretRequestManager, "asks" | "answers" | "setForeign" | "receive">;
+    /** False while startup harness probing is still running, so this pod does not claim unverified ACP turns. */
+    harnessesReady?: () => boolean;
+    /** Wait for startup harness probing to finish before running an ACP turn here. */
+    ensureHarnessesReady?: () => Promise<boolean>;
+    /** Called when a harness login is found missing on this pod so other pods stop routing to it. */
+    onHarnessUnavailable?: (harness: Harness) => Promise<void> | void;
+    /** Hub connection and AI-account mode, for actionable sign-in guidance when no computer can run a turn. */
+    hubAccess?: () => { connected: boolean; mode: HubAgentMode };
     timing: RunTiming;
     clock?: Clock;
     signals?: Signals;
@@ -507,17 +518,101 @@ export class RunContinuity {
   }
 
   /**
-   * A fresh run of this pod, which the owner may have told to run no agents: it goes to another computer, or throws when
-   * none can have it. What already worked here finishes here.
+   * A fresh run of this pod: move it to another computer if this pod runs no agents or if startup harness probing
+   * just revealed this pod cannot run its harness. What already worked here finishes here.
    */
-  allow(run: AgentRun, thread: Thread): boolean {
+  async allow(run: AgentRun, thread: Thread): Promise<boolean> {
+    const { core, computers } = this.deps;
+    if (!this.runsAgents && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
+      const to = thread.pinnedPodId ?? this.first(thread, true);
+      const off = `"${this.deps.podName}" runs no agents (Settings, Pods & Mesh)`;
+      if (to === core.podId || to === NOBODY) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
+      core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
+      return false;
+    }
+    const role = core.getRole(run.agentId);
+    if (role?.modelConfig.provider === "acp" && !thread.pinnedPodId && run.epoch <= 1 && this.runBefore(run)?.podId !== core.podId) {
+      await this.deps.ensureHarnessesReady?.();
+      const current = core.runs.get(run.id);
+      if (!current || current.podId !== core.podId || current.epoch !== run.epoch || isTerminalRunStatus(current.status)) return false;
+      if (!computers.canRun(core.podId, role)) {
+        const candidates = this.online().filter((podId) => podId !== core.podId && computers.canRun(podId, role));
+        const to = this.pick(thread, candidates, core.podId);
+        if (to && to !== core.podId) {
+          core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
+          this.nudge();
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Sign-in turned out to be missing as the turn began (nothing was done yet): stop advertising the harness here, and
+   * move the turn to the first other online computer that can run it and has not already failed login on it, posting a
+   * note in the chat.
+   */
+  async handOffMissingLogin(run: AgentRun, thread: Thread, role: AgentRole, err: HarnessLoginError): Promise<boolean> {
+    const { core, computers } = this.deps;
+    await this.deps.onHarnessUnavailable?.(err.harness);
+    if (thread.pinnedPodId === core.podId) return false;
+    if (!(await this.clear(run))) return false;
+    const current = core.runs.get(run.id);
+    if (!current || current.podId !== core.podId || current.epoch !== run.epoch || isTerminalRunStatus(current.status) || this.hasLost(current)) return false;
+    const tried = new Set<string>(
+      core.threads.recentTranscript(run.threadId, 100)
+        .filter((m) => m.authorType === "system" && m.authorId === "helm-continuity" && m.runId === run.id && m.podId)
+        .map((m) => m.podId!),
+    );
+    tried.add(core.podId);
+    const candidates = this.online().filter((podId) => !tried.has(podId) && computers.canRun(podId, role));
+    const to = this.pick(thread, candidates, core.podId);
+    if (!to || to === core.podId) return false;
+    this.records.delete(run.id);
+    this.deps.store.drop(run.id);
+    const tool = HARNESS_LABEL[err.harness];
+    const fromName = core.podName(core.podId) ?? this.deps.podName;
+    const toName = core.podName(to) ?? "another computer";
+    const note = err.hubReason
+      ? `${tool} could not start on ${fromName} (${err.message}); moved this turn to ${toName}.`
+      : `${tool} is not signed in on ${fromName}; moved this turn to ${toName}.`;
+    this.deps.logger.info("moved turn to another computer after missing harness sign-in", {
+      area: "continuity", runId: run.id, harness: err.harness, from: core.podId, to,
+    });
+    core.moveRun(run.id, { podId: to, epoch: run.epoch + 1 }, () => {
+      core.replyToThread(run.threadId, {
+        authorType: "system",
+        authorId: "helm-continuity",
+        authorName: "Helm",
+        runId: run.id,
+        podId: core.podId,
+        content: note,
+      });
+    });
+    this.nudge();
+    return true;
+  }
+
+  /** Plain-English error in Helm's words when no computer can run a harness because sign-in is missing. */
+  formatMissingLoginError(err: HarnessLoginError, thread?: Thread): Error {
+    if (err.hubReason) return new Error(err.message);
     const { core } = this.deps;
-    if (this.runsAgents || run.epoch > 1 || this.runBefore(run)?.podId === core.podId) return true;
-    const to = thread.pinnedPodId ?? this.first(thread, true);
-    const off = `"${this.deps.podName}" runs no agents (Settings, Pods & Mesh)`;
-    if (to === core.podId || to === NOBODY) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
-    core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
-    return false;
+    const tool = HARNESS_LABEL[err.harness];
+    const computer = core.podName(core.podId) ?? this.deps.podName;
+    const pinned = thread?.pinnedPodId === core.podId;
+    const hub = this.deps.hubAccess?.();
+    const hubAction = hubSupportsHarness(err.harness)
+      ? hub?.connected && hub.mode === "never"
+        ? "turn on the Hub's AI accounts in Settings › Helm Hub"
+        : hub?.connected
+          ? "add an account under the Hub's AI accounts in Settings › Helm Hub"
+          : "use the Hub's AI accounts in Settings › Helm Hub"
+      : "switch models in the chat (or use the Hub's AI accounts in Settings › Helm Hub)";
+    if (pinned) {
+      return new Error(`${tool} is not signed in on ${computer}, and this chat is kept on ${computer}. Sign in to ${tool} on ${computer}, ${hubAction}, or choose another computer under "Run on" (Settings › Pods & Mesh).`);
+    }
+    return new Error(`${tool} is not signed in on ${computer}, and no other online computer can run it. Sign in to ${tool} on ${computer}, ${hubAction}, or bring a signed-in computer online in Settings › Pods & Mesh.`);
   }
 
   /* -------------------------- waiting for a computer -------------------------- */
@@ -1296,7 +1391,10 @@ export class RunContinuity {
     if (free && this.chatIsElsewhere(run)) return false;
     // Nobody knows what it did: only its own computer can go on.
     if (!free && !checkpoint && !this.isWanted(run, () => !!this.runBefore(run))) return false;
-    if ((thread.pinnedPodId && thread.pinnedPodId !== core.podId) || !computers.canRun(core.podId, role)) return false;
+    const needsProbe = role.modelConfig.provider === "acp" && !role.modelConfig.acpCommand && (role.modelConfig.acpPreset ?? "custom") !== "custom";
+    if ((thread.pinnedPodId && thread.pinnedPodId !== core.podId)
+      || (needsProbe && this.deps.harnessesReady && !this.deps.harnessesReady())
+      || !computers.canRun(core.podId, role)) return false;
     // The first in the owner's order goes at once, the next ones only if it does not.
     const rank = thread.pinnedPodId ? 0 : this.rank(thread, this.online().filter((podId) => podId !== from.podId && computers.canRun(podId, role)));
     if (this.now - since < rank * 5 * timing.beatMs) return false;

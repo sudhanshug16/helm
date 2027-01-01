@@ -111,6 +111,8 @@ export interface HubClientDeps {
   onProviders?: () => void;
   /** Git sync hook (`AutomationStore.syncWithHub`). */
   syncAutomations?: (sync: AutomationHubSync) => AutomationSyncResult | Promise<AutomationSyncResult>;
+  /** Plain-English notice from automation git sync (e.g. a local file kept alongside the Hub's copy). */
+  onSyncNotice?: (message: string) => void;
 }
 
 /** Secret-looking substrings scrubbed from issue reports before they are stored or uploaded. */
@@ -237,6 +239,7 @@ export class HubClient implements HubAgents, HubLlm {
   private providers?: { at: number; list?: HubProviderList; error?: string };
   private providersLoading?: Promise<void>;
   private lastError: string | null = null;
+  private lastGitSyncError: string | null = null;
   private signedOut: string | null = null;
   private lastSyncAt: string | null = null;
   private lastEventPollAt: string | null = null;
@@ -677,9 +680,27 @@ export class HubClient implements HubAgents, HubLlm {
     if (!base || !this.identityCache || !this.deps.syncAutomations) return;
     try {
       const res = await this.deps.syncAutomations({ config: this.getConfig(), apiKey: base.apiKey, identity: this.identityCache });
-      if (!res.ok) this.deps.logger?.warn("hub automation git sync incomplete", { personal: res.personal.error, shared: res.shared.error });
+      if (res.notices?.length) {
+        for (const message of res.notices) {
+          this.deps.logger?.info("hub automation git sync notice", { area: "hub", message });
+          this.deps.onSyncNotice?.(message);
+        }
+      }
+      if (!res.ok) {
+        if (this.lastGitSyncError === null) {
+          this.lastGitSyncError = JSON.stringify([res.personal.error ?? null, res.shared.error ?? null]);
+          this.deps.logger?.warn("hub automation git sync incomplete", { area: "hub", personal: res.personal.error, shared: res.shared.error });
+        }
+      } else if (this.lastGitSyncError !== null) {
+        this.lastGitSyncError = null;
+        this.deps.logger?.info("hub automation git sync recovered", { area: "hub" });
+      }
     } catch (e) {
-      this.deps.logger?.warn("hub automation git sync failed", { error: redactSecrets(errorMessage(e)) });
+      const error = redactSecrets(errorMessage(e));
+      if (this.lastGitSyncError === null) {
+        this.lastGitSyncError = error;
+        this.deps.logger?.warn("hub automation git sync failed", { area: "hub", error });
+      }
     }
   }
 

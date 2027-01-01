@@ -904,6 +904,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     }
     // A notice, see `onEvent`.
     case "hub.signed_out":
+    case "hub.notice":
     case "system.update.client_command":
     // For Helm's browser plugin.
     case "desktop.show_chat":
@@ -996,6 +997,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       }).catch(() => {});
     }
     if (event.type === "hub.signed_out") get().notify(event.message, { place: "settings", tab: "hub" });
+    if (event.type === "hub.notice") get().notify(event.message, event.place === "automations" ? { place: "automations" } : { place: "settings", tab: "hub" });
     if (event.type === "t3.watch.updated") {
       useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
     }

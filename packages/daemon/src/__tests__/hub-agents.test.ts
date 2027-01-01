@@ -416,7 +416,8 @@ describe("agents on the Hub's accounts", () => {
     const s = await setup({ logins: { gemini: "asks" } });
     expect(await s.say(s.thread("gemini"), "hi")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
     await s.configure({ agentMode: "never" });
-    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("sign in first");
+    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Gemini CLI is not signed in on test-pod");
+    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Settings › Helm Hub");
     s.login("gemini", "ok");
     expect((await s.say(s.thread("gemini"), "hi")).replies).toEqual(["gemini with its own login"]);
     await s.configure({ agentMode: "hub_first" });
@@ -434,7 +435,7 @@ describe("agents on the Hub's accounts", () => {
     const s = await setup({ logins: { gemini: "expired" }, connect: false, probeHarnesses: true });
     const listed = () => s.t.daemon.core.listPods().pods.find((p) => p.id === s.t.daemon.core.podId)!.capabilities.harnesses;
     await until(() => listed().length === 1);
-    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Not logged in");
+    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Gemini CLI is not signed in on test-pod");
     await until(() => listed().length === 0);
   }, 30_000);
 
