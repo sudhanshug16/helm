@@ -36,6 +36,8 @@ export interface HelmTool<I = Record<string, unknown>> {
   title: string;
   description: string;
   input: z.ZodType<I>;
+  /** Optional custom validator when a tool wants single-line actionable errors while keeping `input` for JSON Schema. */
+  validate?: (raw: unknown) => { ok: true; data: I } | { ok: false; error: string };
   readOnly?: boolean;
   /** Never callable by agents (e.g. owner-only settings). */
   ownerOnly?: boolean;
@@ -145,11 +147,18 @@ export class ToolRegistry {
       };
     }
     if (tool.enabled?.() === false) return { status: "error", error: tool.disabledMessage ?? `${name} is disabled` };
-    const parsed = tool.input.safeParse(rawInput ?? {});
-    if (!parsed.success) {
-      return { status: "error", error: `invalid input for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"} ${i.message}`).join("; ")}` };
+    let input: unknown;
+    if (tool.validate) {
+      const checked = tool.validate(rawInput ?? {});
+      if (!checked.ok) return { status: "error", error: checked.error };
+      input = checked.data;
+    } else {
+      const parsed = tool.input.safeParse(rawInput ?? {});
+      if (!parsed.success) {
+        return { status: "error", error: `invalid input for ${name}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"} ${i.message}`).join("; ")}` };
+      }
+      input = parsed.data;
     }
-    const input = parsed.data;
     if (ctx.roleId && tool.ownerOnly) return { status: "denied", reason: `${name} is owner-only` };
 
     try {

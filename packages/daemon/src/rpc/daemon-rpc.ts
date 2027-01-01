@@ -5,6 +5,7 @@ import type { HelmDaemon } from "../server";
 import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
+import { resolveChatUiPayload } from "../agents/chat-ui-tools";
 import { dispatchTask } from "../triggers/board";
 import { TriggerMethods } from "../triggers/rpc";
 import { MeshPeerError } from "../mesh/sync-manager";
@@ -242,6 +243,15 @@ export const DaemonMethods = {
   }),
   "debug.inspectChat": system(DaemonSystemMethods["debug.inspectChat"], (p, d) => inspectChat(d, p.ref)),
   "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
+  "chats.uis": system(DaemonSystemMethods["chats.uis"], (p, d) => {
+    const raw = p.ids?.length
+      ? d.core.chatUis.listByIds(p.ids).filter((ui) => !p.threadId || ui.threadId === p.threadId)
+      : p.threadId
+        ? d.core.chatUis.listByThread(p.threadId)
+        : [];
+    const items = p.includePayloads ? raw.map((ui) => resolveChatUiPayload(ui, d.attachments)) : raw;
+    return { items };
+  }),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
   "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {
     const status = await d.hubClient.configure(p.config, p.apiKey);

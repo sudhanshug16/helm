@@ -73,9 +73,28 @@ export class AttachmentStore {
   constructor(readonly dir: string, private readonly maxBytes = MAX_ATTACHMENT_BYTES) {}
 
   save(input: { bytes: Uint8Array; name: string; mimeType?: string }): Attachment {
+    return this.saveById(`${ATTACHMENT_ID_PREFIX}${ulid()}`, input);
+  }
+
+  /**
+   * Save under a caller-chosen valid attachment id (e.g. content-addressed `att_ui_<sha256>`).
+   * Idempotent when that id is already stored on disk.
+   */
+  saveById(id: string, input: { bytes: Uint8Array; name: string; mimeType?: string }): Attachment {
+    if (!isAttachmentId(id)) throw new Error(`Invalid attachment id "${id}".`);
     if (!input.bytes.byteLength) throw new Error("The file is empty.");
     if (input.bytes.byteLength > this.maxBytes) throw new AttachmentTooLargeError(this.maxBytes);
-    const id = `${ATTACHMENT_ID_PREFIX}${ulid()}`;
+    const existing = this.get(id);
+    if (existing) {
+      return {
+        id,
+        kind: existing.mimeType.startsWith("image/") ? "image" : "file",
+        name: existing.name,
+        mimeType: existing.mimeType,
+        url: `/api/attachments/${id}`,
+        sizeBytes: existing.sizeBytes ?? input.bytes.byteLength,
+      };
+    }
     const given = sanitizeAttachmentName(input.name);
     const mimeType = attachmentMimeType(given, input.mimeType);
     const givenExt = extname(given).slice(1).toLowerCase();

@@ -24,6 +24,7 @@ import {
   encryptSecretsPayload,
   type EncryptedSecretsEnvelope,
 } from "../mesh/secrets-sync";
+import { chatUiBlobAttachmentId } from "../agents/chat-ui-tools";
 import { AttachmentStore, uploadedAttachmentId } from "../attachments/store";
 import type { SecretStore } from "../secrets";
 import {
@@ -139,9 +140,14 @@ interface FileAnswer {
   error?: string;
 }
 
-/** The uploaded files that a message in an op names. */
+/** The uploaded files that a message or `chat_uis` op names. */
 function attachmentIdsIn(payload: OpLogEntry["payload"]): string[] {
-  const json = (payload.fields as { attachments_json?: unknown } | undefined)?.attachments_json;
+  const fields = payload.fields as { attachments_json?: unknown; payload_json?: unknown } | undefined;
+  if (payload.table === "chat_uis") {
+    const blobId = chatUiBlobAttachmentId(fields?.payload_json);
+    return blobId ? [blobId] : [];
+  }
+  const json = fields?.attachments_json;
   if (typeof json !== "string" || json === "[]") return [];
   try {
     return (JSON.parse(json) as Attachment[]).flatMap((attachment) => uploadedAttachmentId(attachment) ?? []);
