@@ -5,7 +5,7 @@ import { RELEASES_PAGE, type System } from "./downloads";
  * it up. The Hub never sees the token here: the page's own script asks who the link is for, and gives it to Helm.
  */
 export const JOIN_PAGE_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const esc = (text: string): string => text.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 const button = (href: string, text: string) => `<a class="btn" href="${href}">${text}</a>`;
@@ -17,9 +17,10 @@ function getHelm(system: System): string {
     case "mac": return `${button("download/mac", "Download for Mac")}<p class="small">For Macs with an Apple chip and macOS 15 or newer. ${all}</p>`;
     case "linux": return `${button("download/linux", "Download for Linux")}<p class="small"><a href="download/deb">Debian and Ubuntu package</a> (installs GTK4 &amp; system libraries automatically) · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
     case "linux-arm64": return `${button("download/linux-arm64", "Download for Linux (ARM64)")}<p class="small"><a href="download/deb-arm64">Debian and Ubuntu package</a> (installs GTK4 &amp; system libraries automatically) · ${all}</p><p class="small">On a computer without a screen, run:</p>${copy("cli")}`;
+    case "windows": return `${button("download/windows", "Download for Windows")}<p class="small">Windows 10 (2004+) or Windows 11, per-user installer (no administrator rights needed). <a href="download/windows-zip">Portable ZIP</a> · ${all}</p><p class="small">If Windows SmartScreen warns about an unrecognized app, click <strong>More info</strong> and then <strong>Run anyway</strong>.</p><p class="small">From PowerShell or Command Prompt:</p>${copy("cli")}`;
     case "android": return `${button("download/android", "Download for Android")}<p class="small">Android asks once if this browser may install apps.</p>`;
     case "iphone": return `<p>There is no Helm download for iPhone and iPad yet. Open this link on your computer instead.</p>`;
-    default: return `<p>There is no Helm app for ${system === "windows" ? "Windows" : "this system"} yet, only its command line. ${all}</p>${copy("cli")}`;
+    default: return `<p>There is no Helm app for this system yet, only its command line. ${all}</p>${copy("cli")}`;
   }
 }
 
@@ -69,17 +70,26 @@ const SCRIPT = `
 `;
 
 /** `hubName`: shown to whoever joins. `system`: the one the reader's browser runs on. */
-export function renderJoinPage(hubName: string, system: System): string {
+export function renderJoinPage(hubName: string, system: System, hubIcon = ""): string {
   const name = esc(hubName);
-  // On Windows the download holds one program, `helmd.exe`.
-  const get = getHelm(system).replace('<code id="cli">', `<code id="cli" data-program="${system === "windows" ? "helmd" : "helm"}">`);
+  const icon = hubIcon.trim();
+  const iconHtml = !icon
+    ? ""
+    : icon.startsWith("data:image/")
+      ? `<img class="co-pic" alt="" src="${esc(icon)}">`
+      : `<span class="co-mark" aria-hidden="true">${esc(icon)}</span>`;
+  // Helm's Windows installer adds `helm` (shim to `helmd.exe`) to user PATH.
+  const get = getHelm(system).replace('<code id="cli">', '<code id="cli" data-program="helm">');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>Join ${name} on Helm</title><style>
 :root { color-scheme: light dark; --bg: #f7f7f8; --card: #fff; --line: #e2e4e8; --text: #16181d; --soft: #5d6470; --main: #16181d; --on-main: #fff; }
 @media (prefers-color-scheme: dark) { :root { --bg: #08090b; --card: #13161b; --line: #2a303a; --text: #e6e9ee; --soft: #a0a8b6; --main: #dfe3ea; --on-main: #0b0c0f; } }
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 main { width: 100%; max-width: 480px; padding: 28px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; overflow-wrap: anywhere; }
-h1 { margin: 0 0 6px; font-size: 24px; line-height: 1.25; } h2 { margin: 0 0 10px; font-size: 16px; } p { margin: 0 0 10px; }
+.co-head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.co-pic { width: 38px; height: 38px; border-radius: 10px; object-fit: cover; border: 1px solid var(--line); flex-shrink: 0; }
+.co-mark { width: 38px; height: 38px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; background: var(--bg); border: 1px solid var(--line); font-size: 20px; flex-shrink: 0; }
+h1 { margin: 0; font-size: 24px; line-height: 1.25; } h2 { margin: 0 0 10px; font-size: 16px; } p { margin: 0 0 10px; }
 ol { margin: 24px 0; padding-left: 22px; display: grid; gap: 24px; } li::marker { color: var(--soft); font-weight: 600; }
 .small { margin: 10px 0; font-size: 14px; color: var(--soft); } a { color: inherit; } summary { cursor: pointer; }
 .btn { display: block; background: var(--main); color: var(--on-main); padding: 12px 16px; border-radius: 10px; text-align: center; text-decoration: none; font-weight: 600; }
@@ -90,13 +100,13 @@ input, button { font: inherit; font-size: 14px; color: inherit; background: tran
 input { flex: 1 1 180px; min-width: 0; } button { cursor: pointer; }
 :focus-visible { outline: 3px solid #6b9bff; outline-offset: 2px; }
 </style></head><body><main>
-<section id="loading"><noscript>This page needs JavaScript. Or paste the link in Helm, under Settings, Helm Hub.</noscript></section>
+<section id="loading"><noscript>This page needs JavaScript. Or paste the link in Helm, under Settings › Company.</noscript></section>
 <section id="problem" hidden><h1>This link does not work</h1><p id="problem-text" role="alert"></p></section>
 <section id="open" hidden>
-<h1>Join ${name}</h1>
+<div class="co-head">${iconHtml}<h1>Join ${name}</h1></div>
 <p>This link signs in one device of <strong id="who"></strong>.</p>
 <ol><li><h2>Get Helm</h2>${get}</li>
-<li><h2>Open Helm and join</h2><a class="btn" id="helm">Open Helm</a><p class="small">Nothing happens? Install and open Helm once, then come back here. Or paste this link in Helm, under Settings, Helm Hub:</p>${copy("link")}</li></ol>
+<li><h2>Open Helm and join</h2><a class="btn" id="helm">Open Helm</a><p class="small">Nothing happens? Install and open Helm once, then come back here. Or paste this link in Helm, under Settings › Company:</p>${copy("link")}</li></ol>
 <p class="small">The link works once, until <span id="until"></span>. Do not share it.</p>
 <details class="small"><summary>Only the Hub's dashboard, in this browser</summary>
 <p class="small">This uses the link up. You can add Helm on your computer and phone from the dashboard.</p>

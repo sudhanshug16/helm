@@ -5,6 +5,8 @@ namespace helm.install
 pub shareable extern service Native {
     fn fetch(ask: [u8], mut out: [u8]) -> i64 = "helm_updates_fetch"
     fn sha256(path: [u8], mut out: [u8]) -> i64 = "helm_updates_sha256"
+    /// Unpacks a ZIP archive to `dst` using UTF-16 Win32 APIs (Windows only; returns 1 on success).
+    fn unpack(zip: [u8], dst: [u8]) -> i32 = "helm_updates_unpack"
 }
 
 /// Why there is no update, for the person.
@@ -36,6 +38,7 @@ pub shareable service Tools {
     fn fetch(ask: Ask) -> Got
     /// Empty when the file can't be read.
     fn sha256(path: str) -> str
+    fn unpack(zip: str, dst: str) -> bool
 }
 pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
     fn run(program: str, args: [str], env: [str], seconds: u64) -> Ran {
@@ -56,6 +59,7 @@ pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
         let room: Vec<u8> = Vec.filled(64, 0)
         if Native.sha256(path, mut room) == 64 { std.text.from_utf8_lossy(room) } else { "" }
     }
+    fn unpack(zip: str, dst: str) -> bool { Native.unpack(zip, dst) == 1 }
 }
 
 layer helm.install.Needs = { Tools, std.sys.Fs, std.sys.Process, std.sys.Clock }
@@ -71,10 +75,10 @@ pub struct Want {
 /// This app's file, as `desktopFiles` in packages/daemon/src/updates/release-client.ts has it.
 pub fn asset(version: str) -> str { "Helm_${version}_aarch64.dmg" }
 pub fn asset_for(version: str, arch: str) -> str {
-    if std.os.target() is .Linux {
-        if arch == "arm64" { "Helm_${version}_aarch64.AppImage" } else { "Helm_${version}_amd64.AppImage" }
-    } else {
-        asset(version)
+    match std.os.target() {
+        .Linux => if arch == "arm64" { "Helm_${version}_aarch64.AppImage" } else { "Helm_${version}_amd64.AppImage" }
+        .Windows => "Helm_${version}_x64.zip"
+        _ => asset(version)
     }
 }
 pub const SUMS: str = "SHA256SUMS.txt"
@@ -197,7 +201,7 @@ pub fn tidy(c: helm.Config) needs { helm.install.Needs } {
     let dir = stage(c)
     if !(std.sys.Fs.exists(dir) ?? false) { return }
     // A disk image that is still open can't be deleted, nor what is in it.
-    if !(std.os.target() is .Linux) && (std.sys.Fs.list("$dir/mount") ?? []).len() > 0 {
+    if std.os.target() is .MacOs && (std.sys.Fs.list("$dir/mount") ?? []).len() > 0 {
         let _ = Tools.run("/usr/bin/hdiutil", ["detach", "-force", "$dir/mount"], [], 60)
     }
     let _: Option<()> = try std.sys.Fs.remove_tree(dir)
@@ -228,8 +232,118 @@ pub fn put_in(c: helm.Config, want: Want) needs { helm.install.Needs } fails { F
         put_in_linux(c, want)?
         return
     }
+    if std.os.target() is .Windows {
+        put_in_windows(c, want)?
+        return
+    }
     let mount = "${stage(c)}/mount"
     mounted(c, want, mount)?
+}
+
+/// Unpacks a verified Windows ZIP release, swaps the running `helm.exe` (via rename-while-running) and its sibling
+/// `resources/` directory while holding the shared update lock, and records the desktop version marker.
+priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } {
+    let zip = "${stage(c)}/${asset_for(want.version, c.arch)}"
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(zip, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 4, mut head)?
+    } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't read the download: ${std.text.show(kind)}." } }
+    let is_zip = head.len() >= 4 && head.byte(0) == 80 && head.byte(1) == 75 && head.byte(2) == 3 && head.byte(3) == 4
+    if !is_zip { fail Failed { why: "The download isn't a Windows Helm package." } }
+
+    let unpacked = "${stage(c)}/unpacked"
+    try { std.sys.Fs.make_dir_all(unpacked)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't unpack the download: ${std.text.show(kind)}." } }
+    if !Tools.unpack(zip, unpacked) { fail Failed { why: "Helm couldn't unpack the Windows update archive." } }
+
+    let new_exe = "$unpacked/helm.exe"
+    let pe = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(new_exe, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 2, mut pe)?
+    } catch { std.sys.IoError { .. } => fail Failed { why: "The Windows package doesn't contain helm.exe." } }
+    if pe.len() < 2 || pe.byte(0) != 77 || pe.byte(1) != 90 {
+        fail Failed { why: "The package's helm.exe isn't a Windows executable." }
+    }
+
+    let lock = helm.lock.take(want.target)?
+    defer helm.lock.release(lock, want.target)
+
+    let install_dir = want.target[0..want.target.len() - helm.lock.name(want.target).len()].clone()
+    let trimmed_dir = if install_dir.ends_with("/") || install_dir.ends_with("\\") { install_dir[0..install_dir.len() - 1].clone() } else { install_dir.clone() }
+    let marker = "${c.home}/.helm/desktop-version"
+    let local = helm.engine.env_value(c.env, "LOCALAPPDATA")
+    let at_default = !local.is_empty() && std.text.eq_ignore_ascii_case(want.target.replace("/", "\\"), "${local.replace("/", "\\")}\\Programs\\Helm\\helm.exe")
+    if at_default {
+        let current = (std.sys.Fs.read_text(marker) ?? "").trim().clone()
+        if !current.is_empty() && helm.updates.is_at_least(current, want.version) { return }
+    }
+
+    // Windows allows renaming a running .exe in place; the new process cleans up *.old on startup.
+    let staged_exe = "${lock.dir}/helm.exe"
+    try { let _ = std.sys.Fs.copy_file(new_exe, staged_exe)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't stage the update: ${std.text.show(kind)}." } }
+
+    let backup = "${want.target}.old"
+    if std.sys.Fs.exists(backup) ?? false {
+        let _: Option<()> = try std.sys.Fs.remove(backup)
+        if std.sys.Fs.exists(backup) ?? false { backup = "${want.target}.${std.sys.Process.pid()}.old" }
+    }
+    let had_old = std.sys.Fs.exists(want.target) ?? false
+    if had_old {
+        try { std.sys.Fs.rename(want.target, backup)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Windows didn't let Helm be replaced: ${std.text.show(kind)}." } }
+    }
+    try { std.sys.Fs.rename(staged_exe, want.target)? } catch { std.sys.IoError { kind, .. } => {
+        if had_old { let _: Option<()> = try std.sys.Fs.rename(backup, want.target) }
+        fail Failed { why: "The new Helm couldn't be put in: ${std.text.show(kind)}." }
+    } }
+
+    // Update sibling resources/ (VERSION, BUNDLE_ID, web/, ardia-plugin/, and bin/helmd.exe via rename-while-running).
+    if std.sys.Fs.exists("$unpacked/resources") ?? false {
+        let dst_res = "$trimmed_dir/resources"
+        let _: Option<()> = try std.sys.Fs.make_dir_all(dst_res)
+        sync_win_tree("$unpacked/resources", dst_res)?
+    }
+
+    if at_default {
+        let _: Option<()> = try std.sys.Fs.make_dir_all("${c.home}/.helm")
+        let _: Option<()> = try std.sys.Fs.write_atomic(marker, "${want.version}\n")
+    }
+}
+
+/// Recursively copies updated Windows resource files into place, renaming any locked running `.exe` (such as `helmd.exe`)
+/// to `.old` before writing the replacement.
+priv fn sync_win_tree(src: str, dst: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    try { std.sys.Fs.make_dir_all(dst)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't update resources: ${std.text.show(kind)}." } }
+    let entries = std.sys.Fs.list(src) catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't read unpacked resources: ${std.text.show(kind)}." } }
+    for e in entries {
+        let s = "$src/${e.name}"
+        let d = "$dst/${e.name}"
+        let st = std.sys.Fs.stat(s) catch { std.sys.IoError { .. } => continue }
+        if st.kind == .Dir {
+            sync_win_tree(s, d)?
+        } else {
+            let tmp = "$d.new"
+            let _: Option<()> = try std.sys.Fs.remove(tmp)
+            try { let _ = std.sys.Fs.copy_file(s, tmp)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't copy ${e.name}: ${std.text.show(kind)}." } }
+            if std.sys.Fs.exists(d) ?? false {
+                let renamed = try { std.sys.Fs.rename(tmp, d)?; true } catch { std.sys.IoError { .. } => false }
+                if !renamed {
+                    let old = "$d.old"
+                    let _: Option<()> = try std.sys.Fs.remove(old)
+                    if std.sys.Fs.exists(old) ?? false { old = "$d.${std.sys.Process.pid()}.old" }
+                    try { std.sys.Fs.rename(d, old)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't replace ${e.name}: ${std.text.show(kind)}." } }
+                    try { std.sys.Fs.rename(tmp, d)? } catch { std.sys.IoError { kind, .. } => {
+                        let _: Option<()> = try std.sys.Fs.rename(old, d)
+                        fail Failed { why: "Helm couldn't install ${e.name}: ${std.text.show(kind)}." }
+                    } }
+                }
+            } else {
+                try { std.sys.Fs.rename(tmp, d)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't place ${e.name}: ${std.text.show(kind)}." } }
+            }
+        }
+    }
 }
 
 /// Atomically swaps a downloaded Linux AppImage over `want.target` while holding the shared update lock.

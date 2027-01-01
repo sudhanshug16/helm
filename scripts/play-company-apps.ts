@@ -453,20 +453,6 @@ class PageDriver {
   }
 }
 
-async function waitForRunDone(daemon: TestDaemon, threadId: string, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const runs = daemon.daemon.core.listRuns({ threadId: threadId as never });
-    if (runs.length > 0 && runs.every((r) => ["completed", "failed", "cancelled"].includes(r.status))) {
-      const failed = runs.find((r) => r.status === "failed");
-      if (failed) throw new Error(`Agent run failed: ${failed.error ?? "unknown"}`);
-      return;
-    }
-    await Bun.sleep(100);
-  }
-  throw new Error(`Timed out waiting for agent run on thread ${threadId}`);
-}
-
 async function main() {
   const startedAt = Date.now();
   const { outDir, skipBuild } = parseArgs();
@@ -543,7 +529,7 @@ async function main() {
       });
       cleanups.push(() => pod.stop());
       if (opts.hubKey) {
-        await pod.rpc("hub.configure", { config: { enabled: true, url: hubUrl }, apiKey: opts.hubKey });
+        await pod.rpc("hub.configure", { config: { enabled: true, url: hubUrl, agentMode: "never" }, apiKey: opts.hubKey });
         const st = await pod.rpc("hub.status");
         assert(st.connected === true, `${name} failed to connect to Hub`);
       }
@@ -613,10 +599,15 @@ async function main() {
         words: "Optional route planning board for dispatchers.",
       });
 
-      // Publish Company Setup (Orders Desk + Laundry connection + refund-rules skill + first step)
+      // Name the company ("BrightFold Laundry") and publish Company Setup (baseRelease: 1 because sharing Orders Desk for "everybody" created r1 automatically!)
+      await hubCall(hub, "PUT", "/api/company", {
+        key: adminUser.key,
+        body: { name: "BrightFold Laundry", icon: "🧺" },
+      });
       const putSetup = await hubCall(hub, "PUT", "/api/setup", {
         key: adminUser.key,
         body: {
+          baseRelease: 1,
           words: "BrightFold Laundry company setup",
           items: [
             {
@@ -686,7 +677,7 @@ async function main() {
         await pod.rpc("apps.bindSlot", { appId, slot: "laundry", connectionId: "laundry" });
       }
       // Verify real live rows arrive from Laundry MCP
-      const page = await mayaPod.rpc("apps.page", { appId: mayaOrdersId });
+      const page = await mayaPod.rpc("apps.page", { appId: mayaOrdersId, pageId: ordersV1.homePageId });
       assert(page.sources["qry_orders01"]?.rows?.length === 20, "Maya did not load 20 orders from Laundry MCP");
       assert(page.sources["qry_orders01"]?.total === 45, "Expected 45 total orders from Laundry MCP");
 
@@ -761,10 +752,6 @@ async function main() {
     // -------------------------------------------------------------------------
     let rushThreadId!: string;
     await step("Scene 3: Played agent invokes helm_show via real AgentRuntime turn", async () => {
-      const roleId = mayaPod.daemon.core.getDefaultRoleId()!;
-      const thread = mayaPod.daemon.core.createThread({ roleId, title: "Today's rush summary" });
-      rushThreadId = thread.id;
-
       let turn = 0;
       mayaPod.llm.setScript(() => {
         turn++;
@@ -815,10 +802,15 @@ async function main() {
         };
       });
 
-      await mayaPod.rpc("threads.send", { threadId: rushThreadId, content: "Show me today's rush orders by zone." });
-      await waitForRunDone(mayaPod, rushThreadId);
+      const dispatched = await mayaPod.rpc("run.dispatch", {
+        agent: "helm",
+        content: "Show me today's rush orders by zone.",
+      });
+      rushThreadId = dispatched.threadId;
+      const run = await mayaPod.daemon.runtime.waitForRun(dispatched.runId);
+      assert(run.status === "completed", `Expected completed run, got ${run.status}: ${run.error ?? ""}`);
 
-      const uis = mayaPod.daemon.core.chatUis.listForThread(rushThreadId as never);
+      const uis = mayaPod.daemon.core.chatUis.listByThread(rushThreadId as never);
       assert(uis.length === 1 && uis[0]!.title === "Rush orders by zone", "Expected 1 ChatUi attached to agent turn");
       assert(Boolean(uis[0]!.toolCallId), "ChatUi missing toolCallId link to message");
       return `ChatUi ${uis[0]!.id} rendered via real AgentRun`;
@@ -877,8 +869,8 @@ async function main() {
 
       const mayaAfter = await mayaPod.rpc("apps.get", { appId: mayaOrdersId });
       const samAfter = await samPod.rpc("apps.get", { appId: samOrdersId });
-      assert(mayaAfter.conflicts.length === 1, `Expected 1 conflict on Maya, got ${mayaAfter.conflicts.length}`);
-      assert(samAfter.conflicts.length === 0, `Expected 0 conflicts on Sam, got ${samAfter.conflicts.length}`);
+      assert(mayaAfter.summary.conflicts.length === 1, `Expected 1 conflict on Maya, got ${mayaAfter.summary.conflicts.length}`);
+      assert(samAfter.summary.conflicts.length === 0, `Expected 0 conflicts on Sam, got ${samAfter.summary.conflicts.length}`);
       assert(
         mayaAfter.doc.components["cmp_table001"].columns.some((c: { field: string }) => c.field === "notes"),
         "Maya lost her Notes column during v2 merge",
@@ -952,10 +944,13 @@ async function main() {
 
     // Dana approves Driver Check-In via Hub now so it goes live for everyone!
     await step("Scene 2b: Dana approves Driver Check-In -> live in Hub catalogue", async () => {
+      const list = await adminPod.rpc("company.approvals.list", {});
+      const pending = list.items.find((a: { id?: string; hubAppId?: string }) => a.hubAppId === driverHubId || a.id === driverHubId);
+      assert(pending?.id, `Missing pending approval for ${driverHubId}`);
       await adminPod.rpc("company.approvals.decide", {
-        hubAppId: driverHubId,
-        decision: "approve",
-        note: "Looks great for morning dispatch.",
+        id: pending.id,
+        approve: true,
+        words: "Looks great for morning dispatch.",
       });
       const cat = await mayaPod.rpc("apps.catalogue", {});
       assert(
@@ -969,7 +964,8 @@ async function main() {
     await step("Chrome [Desktop]: Apps Home dark/light/narrow (personal vs company badges, 0px overflow)", async () => {
       await page.goto(`${mayaPod.url}/app/?popout=section:apps&bare=1`);
       await page.waitForText("What should it do?");
-      await page.waitForText("From your company");
+      await page.waitForText("From BrightFold Laundry");
+      await page.waitForText("More from BrightFold Laundry");
       await page.waitForText("Your own");
       await page.waitForText("Company copy");
       await page.waitForText("Route Planner");
@@ -1003,7 +999,7 @@ async function main() {
       await page.clickByText("Keep mine");
       await Bun.sleep(500);
       const after = await mayaPod.rpc("apps.get", { appId: mayaOrdersId });
-      assert(after.conflicts.length === 0, `Expected 0 conflicts after clicking Keep mine, got ${after.conflicts.length}`);
+      assert(after.summary.conflicts.length === 0, `Expected 0 conflicts after clicking Keep mine, got ${after.summary.conflicts.length}`);
       assert(
         String(after.doc.components["cmp_head0001"].text).includes("Maya's desk note"),
         "Maya's note was not kept after clicking Keep mine",
@@ -1043,31 +1039,45 @@ async function main() {
       return "auto record page verified";
     });
 
-    await step("Chrome [Desktop]: Click Mark ready (real MCP mutation) & Refund (real Confirm sheet)", async () => {
-      const beforeReady = laundry.callLog.filter((c) => c.tool === "orders_mark_ready").length;
-      const beforeRefund = laundry.callLog.filter((c) => c.tool === "orders_refund").length;
+    await step("Chrome [Desktop]: Click Mark ready (confirm -> real MCP mutation) & Refund (real Confirm sheet)", async () => {
+      const beforeReady = laundry.toolCalls("orders_mark_ready").length;
+      const beforeRefund = laundry.toolCalls("orders_refund").length;
 
-      // Undoable row action: Mark ready
-      await page.clickByText("Mark ready");
-      await Bun.sleep(500);
-      const afterReady = laundry.callLog.filter((c) => c.tool === "orders_mark_ready").length;
+      // Write row action: Mark ready -> opens unforgeable Confirm sheet first, then runs on confirm!
+      await page.clickSelector('[data-row-button]');
+      await page.waitForText("orders_mark_ready", 5_000);
+      assert(
+        laundry.toolCalls("orders_mark_ready").length === beforeReady,
+        "Mark ready called MCP BEFORE user confirmed!",
+      );
+      const confirmedReady = await page.eval<boolean>(`(() => {
+        const dlg = document.querySelector('[role="dialog"]');
+        if (!dlg) return false;
+        const btn = [...dlg.querySelectorAll("button")].find(b => (b.textContent || "").trim() === "Mark ready");
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert(confirmedReady, "Could not click confirm button inside Mark ready dialog");
+      await Bun.sleep(600);
+      const afterReady = laundry.toolCalls("orders_mark_ready").length;
       assert(
         afterReady === beforeReady + 1,
-        `Clicking "Mark ready" did not call Laundry MCP orders_mark_ready (calls=${afterReady}, body=${(await page.bodyText()).slice(0, 350)})`,
+        `Confirming "Mark ready" did not call Laundry MCP orders_mark_ready (calls=${afterReady})`,
       );
 
       // Destructive row action: Refund -> MUST open Confirm sheet without calling MCP yet!
       await page.clickByText("Refund");
       await page.waitForText("Refund this order?", 5_000);
       assert(
-        laundry.callLog.filter((c) => c.tool === "orders_refund").length === beforeRefund,
+        laundry.toolCalls("orders_refund").length === beforeRefund,
         "Refund called MCP BEFORE user confirmed!",
       );
       const cShot = await page.screenshot("all-app-confirm.png");
       assert(cShot.overflow === 0, `Confirm sheet overflow=${cShot.overflow}px`);
       await page.clickByText("Cancel");
       await Bun.sleep(250);
-      return "Mark ready mutated MCP; Refund gated by Confirm sheet";
+      return "Mark ready confirmed + mutated MCP; Refund gated by Confirm sheet";
     });
 
     await step("Chrome [Desktop]: Changing mode (real AppPageView + side ChatSurface + point at part)", async () => {
@@ -1194,21 +1204,18 @@ async function main() {
     // 8. Scene 5: Releases v3..v20, remembered answer, bad release + rollback, Go back, outage, uncertain write
     // -------------------------------------------------------------------------
     await step("Scene 5: Releases v3..v20 (Sam 0 conflicts/0 LLM calls; Maya remembered answer, rollback, Go back)", async () => {
-      const samLlmBefore = samPod.llm.calls.length;
+      const samLlmBefore = samPod.llm.requests.length;
       for (let r = 3; r <= 20; r++) {
         const cur = await adminPod.rpc("apps.get", { appId: adminOrdersId });
         const nextDoc = buildOrdersDoc({
           id: adminOrdersId,
           title: "Orders Desk",
-          notes:
-            r === 10
-              ? "Company update r10: rush cutoff moved to 10:30 AM."
-              : r === 20
-                ? "Company update r20: evening dispatch opens at 5 PM."
-                : cur.doc.components["cmp_head0001"].text,
+          // Keep the same v2 notice text Maya already answered "Keep mine" on so we verify Helm remembers her answer!
+          notes: "Company update: rush pickups before 11 AM now use Priority filter.",
           addPriorityFilter: true,
           dropColumnId: r === 15 ? "itm_coladdr1" : undefined,
         });
+        nextDoc.description = `Daily BrightFold Laundry pickups, wash queue, and driver dispatch (release ${r}).`;
         await adminPod.rpc("apps.saveDoc", {
           appId: adminOrdersId,
           baseRevision: cur.doc.revision,
@@ -1227,14 +1234,14 @@ async function main() {
 
       const samFinal = await samPod.rpc("apps.get", { appId: samOrdersId });
       const mayaFinal = await mayaPod.rpc("apps.get", { appId: mayaOrdersId });
-      assert(samFinal.origin?.release === 20, `Expected Sam at release 20, got ${samFinal.origin?.release}`);
-      assert(samFinal.conflicts.length === 0, `Sam had ${samFinal.conflicts.length} conflicts`);
-      assert(samPod.llm.calls.length === samLlmBefore, `Unedited Sam made LLM calls (${samPod.llm.calls.length - samLlmBefore})`);
+      assert(samFinal.summary.origin?.release === 20, `Expected Sam at release 20, got ${samFinal.summary.origin?.release}`);
+      assert(samFinal.summary.conflicts.length === 0, `Sam had ${samFinal.summary.conflicts.length} conflicts`);
+      assert(samPod.llm.requests.length === samLlmBefore, `Unedited Sam made LLM calls (${samPod.llm.requests.length - samLlmBefore})`);
 
-      assert(mayaFinal.origin?.release === 20, `Expected Maya at release 20, got ${mayaFinal.origin?.release}`);
+      assert(mayaFinal.summary.origin?.release === 20, `Expected Maya at release 20, got ${mayaFinal.summary.origin?.release}`);
       assert(
-        mayaFinal.conflicts.length === 0,
-        `Maya was re-asked on a conflict she already answered (conflicts=${mayaFinal.conflicts.length})`,
+        mayaFinal.summary.conflicts.length === 0,
+        `Maya was re-asked on a conflict she already answered (conflicts=${mayaFinal.summary.conflicts.length})`,
       );
       assert(
         mayaFinal.doc.components["cmp_table001"].columns.some((c: { field: string }) => c.field === "notes"),
@@ -1257,22 +1264,26 @@ async function main() {
     });
 
     await step("Scene 5b: Outage keeps cached rows with fetchedAt; dropped reply reports uncertain without retry", async () => {
+      const homePageId = "pg_home0001" as PageId;
       // Prime cache then take Laundry MCP offline
-      const livePage = await mayaPod.rpc("apps.page", { appId: mayaOrdersId });
+      const livePage = await mayaPod.rpc("apps.page", { appId: mayaOrdersId, pageId: homePageId, fresh: true });
       assert(livePage.sources["qry_orders01"]?.rows?.length === 20, "Expected 20 live rows");
 
-      laundry.setFailTool("records_list", "Upstream laundry database offline");
+      laundry.setOffline(true);
       try {
-        const offlinePage = await mayaPod.rpc("apps.page", { appId: mayaOrdersId });
+        const offlinePage = await mayaPod.rpc("apps.page", { appId: mayaOrdersId, pageId: homePageId, fresh: true });
         const src = offlinePage.sources["qry_orders01"];
-        assert(src?.rows?.length === 20 && src?.stale === true && Boolean(src?.fetchedAt), "Outage did not serve cached rows with stale+fetchedAt");
+        assert(
+          src?.rows?.length === 20 && src?.stale === true && Boolean(src?.fetchedAt),
+          `Outage did not serve cached rows with stale+fetchedAt: ${JSON.stringify(src)}`,
+        );
       } finally {
-        laundry.setFailTool("records_list", null);
+        laundry.setOffline(false);
       }
 
       // Uncertain write without re-sending
-      const callsBefore = laundry.callLog.filter((c) => c.tool === "orders_mark_ready").length;
-      laundry.dropNextReplyAfterApply();
+      const callsBefore = laundry.toolCalls("orders_mark_ready").length;
+      laundry.dropNextReplyAfterApply("orders_mark_ready", 1);
       const firstRow = livePage.sources["qry_orders01"].rows[0];
       const actRes = await mayaPod.rpc("apps.action", {
         appId: mayaOrdersId,
@@ -1283,7 +1294,7 @@ async function main() {
         confirmed: true,
       });
       assert(actRes.status === "uncertain", `Expected uncertain write status, got ${actRes.status}`);
-      const callsAfter = laundry.callLog.filter((c) => c.tool === "orders_mark_ready").length;
+      const callsAfter = laundry.toolCalls("orders_mark_ready").length;
       assert(callsAfter === callsBefore + 1, `Expected exactly 1 MCP write call (no auto-retry), got ${callsAfter - callsBefore}`);
 
       return "Cached outage fallback + single-shot uncertain write verified";
@@ -1293,18 +1304,22 @@ async function main() {
     // 9. Scene 6: New hire (Nora) joins at v20 & Offboarding (Eli) revokes immediately
     // -------------------------------------------------------------------------
     await step("Scene 6: New hire Nora joins via Hub invite & gets setup + Orders Desk v20", async () => {
-      const invRes = await hubCall(hub, "POST", "/api/admin/invites", {
+      const invRes = await hubCall(hub, "POST", "/api/admin/users", {
         key: adminUser.key,
         body: { email: "nora@brightfold.test", name: "Nora Newhire", role: "person" },
       });
       assert(invRes.status === 200 || invRes.status === 201, `Create invite failed (${invRes.status})`);
-      const joinLink = invRes.json?.link ?? invRes.json?.url ?? invRes.json?.invite?.url;
+      const joinLink = invRes.json?.invite?.link ?? invRes.json?.invite?.url ?? invRes.json?.link ?? invRes.json?.url;
       assert(typeof joinLink === "string" && joinLink.length > 0, `Missing join link in ${JSON.stringify(invRes.json)}`);
 
       const noraPod = await bootPod("nora-mac");
       const preview = await noraPod.rpc("hub.invite", { link: joinLink });
       assert(preview.email === "nora@brightfold.test", `Unexpected invite preview: ${JSON.stringify(preview)}`);
-      await noraPod.rpc("hub.join", { link: joinLink, agreed: preview.willConfigure ?? [] });
+      assert(preview.hubName === "BrightFold Laundry", `Expected hubName BrightFold Laundry, got ${preview.hubName}`);
+      await noraPod.rpc("hub.join", {
+        link: joinLink,
+        agreed: (preview.commands ?? []).map((c: { id?: string; command?: string }) => c.id ?? c.command ?? "").filter(Boolean),
+      });
       await noraPod.rpc("company.setup.sync", {});
       await noraPod.rpc("apps.updateCheck", {});
 
@@ -1315,7 +1330,7 @@ async function main() {
     });
 
     await step("Scene 6b: Offboarding Eli revokes Hub key immediately while keeping Eli's personal app", async () => {
-      const disableRes = await hubCall(hub, "POST", `/api/admin/users/${encodeURIComponent(eliUser.id)}/disable`, {
+      const disableRes = await hubCall(hub, "POST", `/api/admin/users/${encodeURIComponent(eliUser.userId)}/disable`, {
         key: adminUser.key,
         body: {},
       });

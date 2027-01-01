@@ -20,7 +20,7 @@ pub fn Places.address(p: Places) -> str { "${p.config}/helm.json" }
 pub fn config_dir(c: helm.Config) -> str {
     if c.bundle != helm.RELEASED { return "${c.own}/ardia-config" }
     let base = helm.engine.env_value(c.env, "XDG_CONFIG_HOME")
-    "${if std.path.is_abs(base) { base } else { "${c.home}/.config" }}/ardia"
+    "${if std.path.is_abs_in(std.path.host_flavor(), base) { base } else { "${c.home}/.config" }}/ardia"
 }
 
 /// Every file below `root` with a fingerprint of what is in it; none when there is no folder. Links are never followed.
@@ -132,7 +132,7 @@ priv fn place(p: Places) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.I
     std.sys.Fs.make_dir_all("${p.config}/plugins")?
     for name in files.keys() {
         let to = "$next/$name"
-        std.sys.Fs.make_dir_all(std.path.parent(to) ?? next)?
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), to) ?? next)?
         let _ = std.sys.Fs.copy_file("${p.source}/$name", to)?
     }
     std.sys.Fs.remove_tree(p.dir())?

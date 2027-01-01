@@ -50,6 +50,13 @@ export const APPS_DASHBOARD_STYLE = `
 .ap-card-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-left: auto; }
 .ap-drawer { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; display: grid; gap: 10px; }
 .ap-drawer.danger { border-color: rgba(255,138,138,0.55); background: var(--danger-soft); }
+.ap-choice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 8px; }
+.ap-choice { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line-strong); background: var(--panel); cursor: pointer; font-size: 12.5px; }
+.ap-choice.on { border-color: var(--accent); background: var(--accent-soft); }
+.ap-choice.danger.on { border-color: rgba(255,138,138,0.65); background: var(--danger-soft); }
+.ap-choice input { margin-top: 3px; flex-shrink: 0; }
+.ap-choice strong { display: block; color: var(--text); margin-bottom: 2px; }
+.ap-choice span { color: var(--text-2); line-height: 1.4; }
 .ap-rel-item { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .ap-rel-item:last-child { border-bottom: 0; padding-bottom: 0; }
 .ap-lightbox { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,0.82); display: flex; align-items: center; justify-content: center; padding: 20px; }
@@ -125,14 +132,14 @@ var HelmApps = (function () {
 
     var connsHtml = conns.length
       ? '<ul class="ap-fact-list">' + conns.map(function (c) {
-          var name = typeof c === "string" ? c : (c.name || c.url || "Connection");
+          var name = typeof c === "string" ? c : (c.name || c.url || "Tool");
           var url = typeof c === "object" && c && c.url ? c.url : "";
           var known = typeof c === "object" && c && c.inCompanySetup === false;
           return "<li><strong>" + esc(name) + "</strong>" +
-            (known ? ' <span class="badge warn">New connection</span>' : ' <span class="badge ok">Company connection</span>') +
+            (known ? ' <span class="badge warn">New tool</span>' : ' <span class="badge ok">Company tool</span>') +
             (url ? '<div class="mono muted">' + esc(url) + "</div>" : "") + "</li>";
         }).join("") + "</ul>"
-      : '<div class="muted" style="font-size:12.5px">Uses existing company connections.</div>';
+      : '<div class="muted" style="font-size:12.5px">Uses existing company tools.</div>';
 
     var readsHtml = reads.length
       ? '<ul class="ap-fact-list">' + reads.map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul>"
@@ -166,6 +173,7 @@ var HelmApps = (function () {
         '<span class="badge warn">Waiting for approval</span>' +
         '<h3>' + esc(item.name) + '</h3>' +
         '<span class="badge accent">Release ' + esc(item.release) + "</span>" +
+        (item.audience ? '<span class="badge">' + esc(audienceLabel(item.audience)) + "</span>" : "") +
         '<span class="spacer"></span>' +
         '<span class="muted" style="font-size:12px">Shared by <strong>' + esc(item.authorName) + "</strong>" + DOT + '<span title="' + esc(item.submittedAt ? new Date(item.submittedAt).toLocaleString() : "") + '">' + (item.submittedAt ? h.ago(item.submittedAt) : "") + "</span></span>" +
       "</div>" +
@@ -215,21 +223,44 @@ var HelmApps = (function () {
       "</div>";
     }
 
-    if (mode === "withdraw") {
-      return '<div class="ap-drawer">' +
-        '<div><strong>Withdraw ' + esc(app.name) + '?</strong><div class="dim" style="font-size:12.5px;margin-top:3px">People who have not changed this app will no longer see it. People who made their own changes keep their copy, without future company updates.</div></div>' +
-        '<input class="field" data-apps-reason="' + esc(app.hubAppId) + '" value="' + esc(state.actionReason[app.hubAppId] || "") + '" placeholder="Why is this being withdrawn? (shown to teammates)">' +
-        '<div class="form-row"><button type="button" class="btn small danger" data-apps-act="withdraw-confirm" data-app="' + esc(app.hubAppId) + '">Withdraw app</button>' +
-        '<button type="button" class="btn small ghost" data-apps-act="close-drawer" data-app="' + esc(app.hubAppId) + '">Cancel</button></div>' +
-      "</div>";
-    }
-
-    if (mode === "recall") {
-      return '<div class="ap-drawer danger">' +
-        '<div><strong style="color:var(--danger)">Recall ' + esc(app.name) + ' (must go)</strong><div class="dim" style="font-size:12.5px;margin-top:3px">Removes this app for everybody right away, including copies that were changed. Each person\u2019s own changes stay in their history so nothing is lost silently.</div></div>' +
-        '<input class="field" data-apps-reason="' + esc(app.hubAppId) + '" value="' + esc(state.actionReason[app.hubAppId] || "") + '" placeholder="Reason for recall (required, shown to teammates)">' +
-        '<div class="form-row"><button type="button" class="btn small danger" data-apps-act="recall-confirm" data-app="' + esc(app.hubAppId) + '">Recall from everybody</button>' +
-        '<button type="button" class="btn small ghost" data-apps-act="close-drawer" data-app="' + esc(app.hubAppId) + '">Cancel</button></div>' +
+    if (mode === "turnoff" || mode === "withdraw" || mode === "recall") {
+      if (app.recalled || app.state === "recalled") {
+        return '<div class="ap-drawer">' +
+          '<div><strong>Bring back ' + esc(app.name) + '?</strong><div class="dim" style="font-size:12.5px;margin-top:3px">Clears the recall so this app can be used and updated again.</div></div>' +
+          '<input class="field" data-apps-reason="' + esc(app.hubAppId) + '" value="' + esc(state.actionReason[app.hubAppId] || "") + '" placeholder="Optional note for the audit log">' +
+          '<div class="form-row"><button type="button" class="btn small primary" data-apps-act="restore-confirm" data-app="' + esc(app.hubAppId) + '">Bring back app</button>' +
+          '<button type="button" class="btn small ghost" data-apps-act="close-drawer" data-app="' + esc(app.hubAppId) + '">Cancel</button></div>' +
+        "</div>";
+      }
+      var canStop = state.canEdit && app.state === "live";
+      var canRemove = state.isAdmin && (app.state === "live" || app.state === "withdrawn");
+      var savedMode = (state.turnOffMode && state.turnOffMode[app.hubAppId]) || (mode === "recall" ? "remove" : canStop ? "stop" : "remove");
+      var choice = savedMode === "remove" && canRemove ? "remove" : canStop ? "stop" : "remove";
+      var isRemove = choice === "remove";
+      return '<div class="ap-drawer ' + (isRemove ? "danger" : "") + '">' +
+        '<div><strong>Turn off ' + esc(app.name) + '</strong>' +
+          '<div class="dim" style="font-size:12.5px;margin-top:2px">Choose what happens to people who already have this app, and tell them why.</div></div>' +
+        '<div class="ap-choice-grid">' +
+          (canStop
+            ? '<label class="ap-choice ' + (!isRemove ? "on" : "") + '">' +
+                '<input type="radio" name="turnoff-' + esc(app.hubAppId) + '" value="stop" data-apps-turnoff-mode="' + esc(app.hubAppId) + '"' + (!isRemove ? " checked" : "") + '>' +
+                '<div><strong>Stop offering it</strong><span>New people won\u2019t see it. Unchanged copies are removed with your reason below; people who made changes keep their copy.</span></div>' +
+              '</label>'
+            : "") +
+          (canRemove
+            ? '<label class="ap-choice danger ' + (isRemove ? "on" : "") + '">' +
+                '<input type="radio" name="turnoff-' + esc(app.hubAppId) + '" value="remove" data-apps-turnoff-mode="' + esc(app.hubAppId) + '"' + (isRemove ? " checked" : "") + '>' +
+                '<div><strong>Remove it from everyone now</strong><span>Takes this app out of everyone\u2019s Helm right away, even copies that were changed. Earlier versions stay in history.</span></div>' +
+              '</label>'
+            : "") +
+        "</div>" +
+        '<label class="st-field-lbl"><span>Reason (shown to people in Apps)</span>' +
+          '<input class="field" data-apps-reason="' + esc(app.hubAppId) + '" value="' + esc(state.actionReason[app.hubAppId] || "") + '" placeholder="e.g. Replaced by the Drivers tab inside Orders Desk">' +
+        "</label>" +
+        '<div class="form-row">' +
+          '<button type="button" class="btn small danger" data-apps-act="' + (isRemove ? "recall-confirm" : "withdraw-confirm") + '" data-app="' + esc(app.hubAppId) + '">' + (isRemove ? "Remove from everyone now" : "Stop offering app") + "</button>" +
+          '<button type="button" class="btn small ghost" data-apps-act="close-drawer" data-app="' + esc(app.hubAppId) + '">Cancel</button>' +
+        "</div>" +
       "</div>";
     }
 
@@ -282,9 +313,12 @@ var HelmApps = (function () {
         '<div class="ap-card-acts">' +
           '<button type="button" class="btn small" data-apps-act="toggle-drawer" data-drawer="releases" data-app="' + esc(app.hubAppId) + '">Releases</button>' +
           (state.isAdmin && app.ownerDisabled ? '<button type="button" class="btn small primary" data-apps-act="toggle-drawer" data-drawer="takeover" data-app="' + esc(app.hubAppId) + '">Take over</button>' : "") +
-          (state.canEdit && !app.recalled && app.state === "live" ? '<button type="button" class="btn small" data-apps-act="toggle-drawer" data-drawer="withdraw" data-app="' + esc(app.hubAppId) + '">Withdraw</button>' : "") +
-          (state.isAdmin && !app.recalled && (app.state === "live" || app.state === "withdrawn") ? '<button type="button" class="btn small danger ghost" data-apps-act="toggle-drawer" data-drawer="recall" data-app="' + esc(app.hubAppId) + '">Recall</button>' : "") +
-          (state.isAdmin && (app.recalled || app.state === "recalled") ? '<button type="button" class="btn small primary" data-apps-act="toggle-drawer" data-drawer="restore" data-app="' + esc(app.hubAppId) + '">Bring back</button>' : "") +
+          ((state.canEdit && !app.recalled && app.state === "live") || (state.isAdmin && app.state === "withdrawn" && !app.recalled)
+            ? '<button type="button" class="btn small danger ghost" data-apps-act="toggle-drawer" data-drawer="turnoff" data-app="' + esc(app.hubAppId) + '">Turn off\u2026</button>'
+            : "") +
+          (state.isAdmin && (app.recalled || app.state === "recalled")
+            ? '<button type="button" class="btn small primary" data-apps-act="toggle-drawer" data-drawer="restore" data-app="' + esc(app.hubAppId) + '">Bring back</button>'
+            : "") +
         "</div>" +
       "</div>" +
       renderAppDrawer(app, state, h) +
@@ -329,12 +363,6 @@ var HelmApps = (function () {
         "</div>" +
         '<p class="ap-head-sub">Apps teammates share with the company appear here. Approved apps update automatically while keeping each person\u2019s own changes.</p>' +
       "</div>" +
-    "</div>";
-
-    html += '<div class="grid kpis">' +
-      h.kpi("Live apps", h.num(liveCount), "available in Helm") +
-      h.kpi("Waiting for approval", h.num(waitingCount), waitingCount ? "needs admin review" : "all caught up", waitingCount ? "warn" : "") +
-      h.kpi("Withdrawn", h.num(withdrawnCount), "no longer offered to new people") +
     "</div>";
 
     if (approvals.length > 0) {

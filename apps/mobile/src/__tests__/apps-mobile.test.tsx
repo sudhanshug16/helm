@@ -891,7 +891,7 @@ test("Company settings screen renders first steps, items, what's new, approvals,
   await until(() => wentBack.length === 1);
 
   // Approve waiting shared app
-  screen.labelled("Approve")[0]!.press!();
+  screen.labelled("Approve & make live")[0]!.press!();
   await until(() => decided.length === 1);
   expect(decided[0]).toMatchObject({ id: "apr_1", approve: true });
 });

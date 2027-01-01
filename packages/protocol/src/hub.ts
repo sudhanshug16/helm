@@ -108,6 +108,8 @@ export const HubIdentitySchema = z.object({
   cloudPod: z.lazy(() => HubCloudPodSchema).nullable().optional(),
   availableRegions: z.array(z.lazy(() => HubCloudRegionInfoSchema)).optional(),
   hubVersion: z.string().optional(),
+  companyName: z.string().optional(),
+  companyIcon: z.string().optional(),
 });
 export type HubIdentity = z.infer<typeof HubIdentitySchema>;
 

@@ -1,18 +1,21 @@
-# Helm Desktop (macOS & Linux)
+# Helm Desktop (macOS, Linux & Windows)
 
-Helm's single desktop app for macOS and Linux, written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that version; `~/.blood/bin/blood`) with a thin native layer per platform: Objective-C/AppKit (`native/`) on macOS, and C with GTK4, `gtk4-layer-shell`, D-Bus, and PipeWire (`native/linux/`) on Linux.
+Helm's single desktop app for macOS, Linux, and Windows, written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that version; `~/.blood/bin/blood`) with a thin native layer per platform: Objective-C/AppKit (`native/`) on macOS, C with GTK4 / `gtk4-layer-shell` / D-Bus / PipeWire (`native/linux/`) on Linux, and C with Win32 / DWM / WASAPI / Windows.Graphics.Capture / Media Foundation / UI Automation (`native/windows/`) on Windows.
 
 It ships with every release as:
 - **macOS (Apple silicon, macOS 15+):** `Helm_<version>_aarch64.dmg`
 - **Linux (`amd64` & `arm64`):** `Helm_<version>_amd64.AppImage`, `Helm_<version>_amd64.deb`, `Helm_<version>_aarch64.AppImage`, and `Helm_<version>_arm64.deb`
+- **Windows (`x64`, Windows 10 2004+ / Windows 11):** `Helm_<version>_x64.exe` (single-file per-user installer) and `Helm_<version>_x64.zip` (portable / self-update archive)
 
 The menu bar / tray item, setup window, dictation, Ask Helm, clip recorder, search, updates, sleep/wake handoff, and bundled `helmd`. Helm's interface isn't here: it is web pages that `helmd` serves inside the Ardia browser ([docs/ardia](../../docs/ardia/README.md)).
 
 ```
 scripts/build.sh                 macOS test build: build/Helm Test.app (--release --dmg: release)
 scripts/build-linux.sh           Linux build (--release --version X --arch amd64|arm64 --appimage --deb)
+scripts/build-windows.ps1        Windows build (-Release -Version X -> Helm_<ver>_x64.exe + .zip)
 bun scripts/try.ts [part]        runs macOS app for real, with its own helmd, folders and port
 bun scripts/try-linux.ts         Linux private D-Bus check (also try-wayland-linux.ts, try-step5-linux.ts, try-handover-linux.ts)
+scripts/verify-windows.ps1       Windows end-to-end verification (helmd, installer, Unicode/spaces, UIA, Media Foundation, screenshots)
 blood check && blood test        in this folder
 bun test apps/mac                the list of calls and settings tabs against protocol & SettingsView
 scripts/prepare.sh               macOS helmd and web pages into apps/desktop/resources

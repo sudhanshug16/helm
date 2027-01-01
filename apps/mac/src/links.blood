@@ -76,7 +76,12 @@ priv fn fits(query: str, name: str) -> bool {
 }
 
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
-    if msg.kind == "started" { if app.config.bundle == helm.RELEASED { Native.register() }; return }
+    if msg.kind == "started" {
+        if app.config.bundle == helm.RELEASED || (std.os.target() is .Windows && !helm.engine.env_value(app.config.env, "HELM_PROTOCOL_REG_KEY").is_empty()) {
+            Native.register()
+        }
+        return
+    }
     if msg.kind == "refused" { helm.log.warn(app.config, "app", "could not register helm:// protocol handler", "{\"error\":${helm.quote(msg.data)}}"); return }
     if msg.kind == "open" { open(mut app, msg.data); return }
     // An answer a page waits for.
@@ -118,7 +123,7 @@ pub fn work(config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http
     let unknown = "Helm could not tell where the Cloud folder is."
     let status = match helm.helmd.rpc(config, "hub.files.status", "{}", 5000) { .Ok(s) => s, .Err(_) => return unknown }
     let folder = std.json.Cursor.new(status).str_or("folderPath", "") ?? ""
-    if !std.path.is_abs(folder) { return unknown }
+    if !std.path.is_abs_in(std.path.host_flavor(), folder) { return unknown }
     let real = try {
         std.sys.Fs.make_dir_all(folder)?
         std.sys.Fs.resolve(folder)?
@@ -131,8 +136,9 @@ pub fn work(config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http
 }
 /// helmd's settings name that folder, and pages can change those. On a Mac a "folder" may be an app: it is shown, never started.
 pub fn is_plain(path: str) -> bool {
-    let w = path.split("/")
-    !w[w.len() - 1].contains(".")
+    let a = path.split("/")
+    let b = a[a.len() - 1].split("\\")
+    !b[b.len() - 1].contains(".")
 }
 
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {

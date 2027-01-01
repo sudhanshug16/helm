@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commitFilesFastImport, ensureHookedBareRepo, gitBaseEnv, readRefOidFast } from "../apps-git";
+import { canonicalAppDoc, createBlankApp } from "@helm/protocol";
+import { commitFilesFastImport, ensureHookedBareRepo, getCommitSealKey, gitBaseEnv, readRefOidFast, verifyCommitSeal } from "../apps-git";
 import { HubStore } from "../db";
 import { createHubServer, type HubServer } from "../server";
 import {
@@ -618,5 +619,185 @@ describe("Setup 3-way merge with hidden admin-only items, merged lock checks, an
     expect(pruned).toBe(1);
     expect(hub.store.getIdempotencyRecord("app.share", "u1", "req_old")).toBeNull();
     expect(hub.store.getIdempotencyRecord("app.share", "u1", "req_recent")).not.toBeNull();
+  });
+
+  test("automatic everybody-app setup releases are sealed, merge cleanly with concurrent baseRelease edits, and never resurrect recalled or waiting apps", async () => {
+    const { hub } = makeListeningHub();
+    const editor = await createUser(hub, "ed@every.test", { name: "Ed Editor", role: "editor" });
+    const person = await createUser(hub, "pat@every.test", { name: "Pat Person", role: "person" });
+
+    // Setup r1: one locked skill + one editable skill
+    const r1 = await reqJson(hub, "PUT", "/api/setup", {
+      token: hub.adminKey,
+      body: {
+        words: "Initial setup",
+        items: [
+          {
+            kind: "skill",
+            id: "locked-rule",
+            label: "Locked Rule",
+            who: "everybody",
+            must: true,
+            locked: ["data.body"],
+            data: { body: "Never skip confirm." },
+          },
+          {
+            kind: "skill",
+            id: "notes-rule",
+            label: "Notes Rule",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "v1 notes" },
+          },
+        ],
+      },
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.json.release).toBe(1);
+
+    // 1. A non-editor shares an app for "everybody" -> WAITING for approval -> MUST NOT enter Company Setup!
+    const waitingDoc = canonicalAppDoc(createBlankApp({ name: "Waiting App", description: "Needs approval" }));
+    const shareWaiting = await reqJson(hub, "POST", "/api/apps/share", {
+      token: person.key,
+      body: { name: "Waiting App", about: "Needs approval", audience: "everybody", words: "v1", doc: waitingDoc },
+    });
+    expect(shareWaiting.status).toBe(201);
+    expect(shareWaiting.json.state).toBe("waiting");
+    const waitingHubId = shareWaiting.json.hubAppId as string;
+
+    const setupAfterWaiting = await reqJson(hub, "GET", "/api/setup", { token: hub.adminKey });
+    expect(setupAfterWaiting.json.release).toBe(1);
+    expect((setupAfterWaiting.json.items as { id: string }[]).some((i) => i.id === waitingHubId)).toBe(false);
+
+    // Attempting to manually add that waiting app into Company Setup MUST be refused (400)!
+    const addWaiting = await reqJson(hub, "PUT", "/api/setup", {
+      token: hub.adminKey,
+      body: {
+        baseRelease: 1,
+        words: "Try adding waiting app",
+        items: [
+          ...(setupAfterWaiting.json.items as unknown[]),
+          { kind: "app", id: waitingHubId, label: "Waiting App", who: "everybody", must: false, locked: [], data: { hubAppId: waitingHubId } },
+        ],
+      },
+    });
+    expect(addWaiting.status).toBe(400);
+
+    // 2. Editor reads setup at r1 (baseRelease=1); meanwhile Admin shares a live app for "everybody" -> automatic setup r2!
+    const liveDoc = canonicalAppDoc(createBlankApp({ name: "Orders Live", description: "Live for all" }));
+    const shareLive = await reqJson(hub, "POST", "/api/apps/share", {
+      token: hub.adminKey,
+      body: { name: "Orders Live", about: "Live for all", audience: "everybody", words: "v1", doc: liveDoc },
+    });
+    expect(shareLive.status).toBe(201);
+    expect(shareLive.json.state).toBe("live");
+    const liveHubId = shareLive.json.hubAppId as string;
+
+    const setupAfterLive = await reqJson(hub, "GET", "/api/setup", { token: hub.adminKey });
+    expect(setupAfterLive.json.release).toBe(2);
+    expect((setupAfterLive.json.items as { id: string }[]).some((i) => i.id === liveHubId)).toBe(true);
+
+    // Verify automatic setup r2 commit in /git/setup.git is cryptographically SEALED by the Hub!
+    const repoPath = setupRepoPath(hub.ctx);
+    const headOid = readRefOidFast(repoPath, "refs/heads/main")!;
+    const rawCommit = Bun.spawnSync(["git", "--git-dir", repoPath, "cat-file", "commit", headOid], { env: gitBaseEnv() });
+    const commitText = new TextDecoder().decode(rawCommit.stdout);
+    const sep = commitText.indexOf("\n\n");
+    const headerLines = commitText.slice(0, sep).split("\n");
+    const treeOid = headerLines.find((l) => l.startsWith("tree "))!.slice(5);
+    const parentOids = headerLines.filter((l) => l.startsWith("parent ")).map((l) => l.slice(7));
+    const body = commitText.slice(sep + 2);
+    expect(verifyCommitSeal(getCommitSealKey(hub.ctx), treeOid, parentOids, body)).toBe(true);
+
+    // 3. Editor saves their edit to notes-rule using old baseRelease=1 -> 3-way merges cleanly with automatic r2!
+    const edMerge = await reqJson(hub, "PUT", "/api/setup", {
+      token: editor.key,
+      body: {
+        baseRelease: 1,
+        words: "Editor updates notes-rule from r1",
+        items: [
+          {
+            kind: "skill",
+            id: "locked-rule",
+            label: "Locked Rule",
+            who: "everybody",
+            must: true,
+            locked: ["data.body"],
+            data: { body: "Never skip confirm." },
+          },
+          {
+            kind: "skill",
+            id: "notes-rule",
+            label: "Notes Rule",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "v2 editor notes" },
+          },
+        ],
+      },
+    });
+    expect(edMerge.status).toBe(200);
+    expect(edMerge.json.merged).toBe(true);
+    expect(edMerge.json.release).toBe(3);
+    expect((edMerge.json.items as { id: string }[]).some((i) => i.id === liveHubId)).toBe(true);
+    expect(
+      (edMerge.json.items as { id: string; data: { body: string } }[]).find((i) => i.id === "notes-rule")?.data.body,
+    ).toBe("v2 editor notes");
+
+    // Editor still cannot tamper with locked-rule on top of the automatic release (403)!
+    const edTamperLock = await reqJson(hub, "PUT", "/api/setup", {
+      token: editor.key,
+      body: {
+        baseRelease: 1,
+        words: "Editor tampers locked rule",
+        items: [
+          {
+            kind: "skill",
+            id: "locked-rule",
+            label: "Locked Rule",
+            who: "everybody",
+            must: true,
+            locked: ["data.body"],
+            data: { body: "Bypassed!" },
+          },
+          {
+            kind: "skill",
+            id: "notes-rule",
+            label: "Notes Rule",
+            who: "everybody",
+            must: false,
+            locked: [],
+            data: { body: "v1 notes" },
+          },
+        ],
+      },
+    });
+    expect(edTamperLock.status).toBe(403);
+
+    // 4. Admin recalls Orders Live -> automatically removed from Company Setup; re-adding it via Setup is REFUSED and never brings it back!
+    const recallRes = await reqJson(hub, "POST", `/api/apps/${encodeURIComponent(liveHubId)}/recall`, {
+      token: hub.adminKey,
+      body: { reason: "Critical defect" },
+    });
+    expect(recallRes.status).toBe(200);
+
+    const setupAfterRecall = await reqJson(hub, "GET", "/api/setup", { token: hub.adminKey });
+    expect((setupAfterRecall.json.items as { id: string }[]).some((i) => i.id === liveHubId)).toBe(false);
+
+    const reAddRecalled = await reqJson(hub, "PUT", "/api/setup", {
+      token: hub.adminKey,
+      body: {
+        baseRelease: setupAfterRecall.json.release,
+        words: "Try sneaking recalled app back via setup",
+        items: [
+          ...(setupAfterRecall.json.items as unknown[]),
+          { kind: "app", id: liveHubId, label: "Orders Live", who: "everybody", must: false, locked: [], data: { hubAppId: liveHubId } },
+        ],
+      },
+    });
+    expect(reAddRecalled.status).toBe(400);
+    expect(hub.store.getHubApp(liveHubId)!.recalled).toBe(true);
   });
 });

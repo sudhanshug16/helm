@@ -3,7 +3,7 @@ namespace helm.plugin
 const SOURCE: str = "one"
 priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 priv fn put(path: str, what: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? "/")?
     std.sys.Fs.write(path, std.bytes.of_str(what))?
 }
 priv fn places(room: str) -> Places needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -38,7 +38,7 @@ test "adding writes the plugin and a private address with its key" {
         assert in_place(p, saved)
         assert !taken(p)
         assert text(p.address()).contains("\"key\":\"k1\"")
-        assert mode(p.address())? == 384
+        if !(std.os.target() is .Windows) { assert mode(p.address())? == 384 }
         // The person switches it on again; the rest they chose stays.
         assert !saved.turned_on && saved.permissions_seen && saved.login_set
         assert !std.sys.Fs.exists("${p.config}/.helm-plugin-new")?
@@ -74,6 +74,23 @@ test "an update replaces our copy, and leaves one that was edited or taken out" 
 }
 
 test "a changed copy or a developer's link is kept beside the plugins, never deleted" {
+    if std.os.target() is .Windows {
+        // Blood's SystemFs.symlink returns ENOSYS on Windows; verify the symlink retention logic on MemFs.
+        provide { std.sys.MemFs } {
+            let room = "/mem-helm-plugin"
+            let p = places(room)?
+            put("$room/work/keep", "x")?
+            std.sys.Fs.make_dir_all("${p.config}/plugins")?
+            std.sys.Fs.symlink("$room/work", p.dir())?
+            let saved = add(p, helm.ardia.Saved {}, "k")?
+            assert std.sys.Fs.stat("${p.config}/helm-plugin-kept")?.kind == .Symlink
+            put("${p.dir()}/src/main.ts", "mine")?
+            let _ = add(p, saved, "k")?
+            assert text("${p.config}/helm-plugin-kept-2/src/main.ts") == "mine"
+            assert text("$room/work/keep") == "x"
+        }
+        return
+    }
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("helm-test")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -128,7 +145,7 @@ test "what is remembered is private, and what an older Helm wrote more is no har
         let path = "$room/ardia.json"
         put(path, "x")?
         helm.ardia.write_private(path, std.json.encode(helm.ardia.Saved { added: true, key: "k", turned_on: true }))?
-        assert mode(path)? == 384
+        if !(std.os.target() is .Windows) { assert mode(path)? == 384 }
         assert text(path).contains("\"turnedOn\":true")
         put(path, "{\"added\":true,\"key\":\"k\",\"mode\":true,\"turnedOn\":true,\"files\":{\"plugin.json\":\"00\"}}")?
         let saved = helm.ardia.load(helm.Config { own: room })
@@ -139,8 +156,13 @@ test "what is remembered is private, and what an older Helm wrote more is no har
 test "Ardia's folder, where Ardia looks, and never the person's own in a test build" {
     let c = helm.Config { bundle: helm.RELEASED, home: "/h", own: "/h/app" }
     assert config_dir(c) == "/h/.config/ardia"
-    c.env = ["XDG_CONFIG_HOME=/x"]
-    assert config_dir(c) == "/x/ardia"
+    if std.os.target() is .Windows {
+        c.env = ["XDG_CONFIG_HOME=C:\\x"]
+        assert config_dir(c) == "C:\\x/ardia"
+    } else {
+        c.env = ["XDG_CONFIG_HOME=/x"]
+        assert config_dir(c) == "/x/ardia"
+    }
     c.env = ["XDG_CONFIG_HOME=relative"]
     assert config_dir(c) == "/h/.config/ardia"
     c.bundle = "dev.helm.mac.test"

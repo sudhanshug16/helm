@@ -940,6 +940,9 @@ export async function releaseSetupLocked(
       });
     }
 
+    // Never let company setup re-activate a recalled app or distribute an app that is still waiting for approval.
+    assertSetupAppsAllowed(ctx, targetDoc);
+
     const diff = diffSetupDocs(prevDoc, targetDoc);
 
     if (!callerIsAdmin && diff.adminOnlyChanged) {
@@ -1011,6 +1014,8 @@ export async function releaseSetupLocked(
       at,
     });
 
+    syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
+
     const result = {
       release: record,
       doc: canonical,
@@ -1078,6 +1083,7 @@ export async function giveSetupItemLocked(
     const nextItems = prevDoc.items.filter((i) => setupItemKey(i) !== key);
     nextItems.push(parsed.data);
     const nextDoc = canonicalSetupDoc({ ...prevDoc, items: nextItems });
+    assertSetupAppsAllowed(ctx, nextDoc);
     const diff = diffSetupDocs(prevDoc, nextDoc);
 
     if (!isAdmin(input.principal) && diff.lockedChanged) {
@@ -1139,12 +1145,150 @@ export async function giveSetupItemLocked(
       at,
     });
 
+    syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
+
     const result = { release: record, item: parsed.data, strippedSecrets: stripped, doc: canonical };
     if (reqId) {
       ctx.store.putIdempotencyRecord("setup.give", actorKey, reqId, 201, JSON.stringify(result), at);
     }
     return result;
   });
+}
+
+/** Refuse putting a recalled or unapproved (waiting) app into Company Setup. */
+function assertSetupAppsAllowed(ctx: HubContext, doc: SetupDoc): void {
+  const issues: string[] = [];
+  for (const item of doc.items) {
+    if (item.kind !== "app") continue;
+    const hubAppId = typeof item.data.hubAppId === "string" && item.data.hubAppId ? item.data.hubAppId : item.id;
+    const app = ctx.store.getHubApp(hubAppId);
+    if (!app) continue;
+    if (app.recalled) {
+      issues.push(`App "${app.name}" was recalled by an admin. Bring it back before adding it to company setup.`);
+    } else if (app.state === "waiting") {
+      issues.push(`App "${app.name}" is still waiting for admin approval and cannot be given to everybody yet.`);
+    }
+  }
+  if (issues.length > 0) throw new AppValidationError(issues);
+}
+
+/** Keep `hub_apps.audience` in lockstep with Company Setup so there is one truth, not two lists. */
+function syncHubAppAudiencesWithSetup(ctx: HubContext, prevDoc: SetupDoc, nextDoc: SetupDoc): void {
+  const nextByApp = new Map<string, SetupItem>();
+  for (const item of nextDoc.items) {
+    if (item.kind === "app") {
+      const hubAppId = typeof item.data.hubAppId === "string" && item.data.hubAppId ? item.data.hubAppId : item.id;
+      nextByApp.set(hubAppId, item);
+    }
+  }
+  const prevByApp = new Map<string, SetupItem>();
+  for (const item of prevDoc.items) {
+    if (item.kind === "app") {
+      const hubAppId = typeof item.data.hubAppId === "string" && item.data.hubAppId ? item.data.hubAppId : item.id;
+      prevByApp.set(hubAppId, item);
+    }
+  }
+  for (const [hubAppId, item] of nextByApp) {
+    const app = ctx.store.getHubApp(hubAppId);
+    if (!app || app.recalled || app.state !== "live") continue;
+    const desired = item.who === "everybody" ? "everybody" : "opt_in";
+    if (app.audience !== desired) ctx.store.updateHubAppAudience(hubAppId, desired);
+  }
+  for (const hubAppId of prevByApp.keys()) {
+    if (nextByApp.has(hubAppId)) continue;
+    const app = ctx.store.getHubApp(hubAppId);
+    if (app && !app.recalled && app.state === "live" && app.audience === "everybody") {
+      ctx.store.updateHubAppAudience(hubAppId, "opt_in");
+    }
+  }
+}
+
+/**
+ * Ensure a live app shared for `"everybody"` is part of Company Setup automatically (one truth).
+ * Preserves existing `must` and `locked` rules if the app is already in Company Setup.
+ * Never adds a recalled or waiting (unapproved) app to Company Setup.
+ * Must be called outside any `app:<id>` repo lock so locks are never nested.
+ */
+export async function ensureEverybodyAppInSetupLocked(
+  ctx: HubContext,
+  input: {
+    hubAppId: string;
+    name: string;
+    about?: string;
+    icon?: string;
+    principal: Principal;
+    authorUser: HubUser | null;
+  },
+): Promise<{ changed: boolean; release?: number }> {
+  const hubApp = ctx.store.getHubApp(input.hubAppId);
+  if (!hubApp || hubApp.recalled || hubApp.state !== "live") {
+    return { changed: false };
+  }
+  const { doc: current } = getCurrentSetupDoc(ctx);
+  const existing = current.items.find(
+    (i) => i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId),
+  );
+  if (
+    existing &&
+    existing.who === "everybody" &&
+    existing.label === input.name &&
+    existing.data.hubAppId === input.hubAppId
+  ) {
+    return { changed: false };
+  }
+  const item: SetupItem = {
+    kind: "app",
+    id: existing?.id ?? input.hubAppId,
+    label: input.name,
+    who: "everybody",
+    must: existing?.must ?? false,
+    locked: existing?.locked ?? [],
+    data: {
+      ...(existing?.data ?? {}),
+      hubAppId: input.hubAppId,
+      ...(input.about ? { about: input.about } : {}),
+      ...(input.icon ? { icon: input.icon } : {}),
+    },
+  };
+  const res = await giveSetupItemLocked(ctx, {
+    item,
+    words: existing ? `Updated "${input.name}" in company setup.` : `Added "${input.name}" for everybody.`,
+    principal: input.principal,
+    authorUser: input.authorUser,
+  });
+  return { changed: true, release: res.release.number };
+}
+
+/**
+ * Remove an app from Company Setup when it is withdrawn, recalled, or changed from `"everybody"` to `"opt_in"`.
+ * Must be called outside any `app:<id>` repo lock so locks are never nested.
+ */
+export async function removeAppFromSetupLocked(
+  ctx: HubContext,
+  input: {
+    hubAppId: string;
+    words?: string;
+    principal: Principal;
+    authorUser: HubUser | null;
+  },
+): Promise<{ changed: boolean; release?: number }> {
+  const { release: prevMeta, doc: current } = getCurrentSetupDoc(ctx);
+  const matching = current.items.filter(
+    (i) => i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId),
+  );
+  if (matching.length === 0) return { changed: false };
+  const nextItems = current.items.filter(
+    (i) => !(i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId)),
+  );
+  const res = await releaseSetupLocked(ctx, {
+    doc: { ...current, items: nextItems },
+    ...(prevMeta ? { baseRelease: prevMeta.number } : {}),
+    words: input.words || `Removed "${matching[0]!.label}" from company setup.`,
+    confirmRemovals: true,
+    principal: input.principal,
+    authorUser: input.authorUser,
+  });
+  return { changed: true, release: res.release.number };
 }
 
 /** One-click rollback to any prior release (commits a new fast-forward release restoring that snapshot). */

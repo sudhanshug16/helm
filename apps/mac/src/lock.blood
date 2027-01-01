@@ -23,16 +23,38 @@ pub struct Lock { pub dir: str, token: str }
 
 layer helm.lock.Needs = { helm.install.Tools, std.sys.Fs, std.sys.Process, std.sys.Clock }
 
-pub fn name(target: str) -> str { let p = target.split("/"); p[p.len() - 1].clone() }
+pub fn name(target: str) -> str {
+    let a = target.split("/")
+    let b = a[a.len() - 1].split("\\")
+    b[b.len() - 1].clone()
+}
 pub fn folder(target: str) -> str { "${target[0..target.len() - name(target).len()]}.${name(target)}.helm-update" }
+
+/// Writes owner metadata atomically: symlink on POSIX, claim-directory + file on Windows (where Blood's SystemFs.symlink is ENOSYS).
+priv fn write_owner(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        std.sys.Fs.create_dir_mode("$path.claim", 448)?
+        std.sys.Fs.write_atomic(path, text)?
+    } else {
+        std.sys.Fs.symlink(text, path)?
+    }
+}
+
+priv fn read_owner(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    } else {
+        std.sys.Fs.read_link(path)?
+    }
+}
 
 /// Waits about five seconds for somebody else.
 pub fn take(target: str) -> Lock needs { helm.lock.Needs } fails { helm.install.Failed } {
     let dir = folder(target)
-    let boot = if std.os.target() is .Linux {
-        (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().clone()
-    } else {
-        helm.install.Tools.run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], [], 30).out.trim().clone()
+    let boot = match std.os.target() {
+        .Linux => (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().clone()
+        .Windows => ""
+        _ => helm.install.Tools.run("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], [], 30).out.trim().clone()
     }
     let me = Owner {
         token: "${std.sys.Process.pid()}-${std.sys.Clock.wall().ns}-${std.sys.Clock.now()}", pid: std.sys.Process.pid().to_u64()
@@ -42,7 +64,7 @@ pub fn take(target: str) -> Lock needs { helm.lock.Needs } fails { helm.install.
         try {
             std.sys.Fs.create_dir_mode(dir, 448)?
             // Without it the lock works, too. It only can't be taken over.
-            let _: Option<()> = try std.sys.Fs.symlink(std.json.encode(me), "$dir/$OWNER")
+            let _: Option<()> = try write_owner("$dir/$OWNER", std.json.encode(me))
             break
         } catch { std.sys.IoError { kind, .. } => {
             if kind != .Exists { fail helm.install.Failed { why: "Helm couldn't be replaced: ${std.text.show(kind)}." } }
@@ -71,14 +93,14 @@ priv fn clear(dir: str, target: str) needs { std.sys.Fs } {
         if back.is_none() { return }
     }
     for e in std.sys.Fs.list(dir) ?? [] {
-        if e.name != OWNER && !e.name.starts_with("after-") { let _: Option<()> = try std.sys.Fs.remove_tree("$dir/${e.name}") }
+        if e.name != OWNER && e.name != "$OWNER.claim" && !e.name.starts_with("after-") { let _: Option<()> = try std.sys.Fs.remove_tree("$dir/${e.name}") }
     }
 }
 
 /// None when there is no such name.
 priv fn read(path: str) -> Option<Owner> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if !std.sys.Fs.exists(path)? { return .None }
-    .Some(std.json.decode<Owner>(std.sys.Fs.read_link(path)?)?)
+    .Some(std.json.decode<Owner>(read_owner(path)?)?)
 }
 /// Each one who took over is named after the one before.
 priv fn last(dir: str) -> Option<Owner> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
@@ -93,7 +115,7 @@ priv fn take_over(dir: str, me: Owner) -> bool needs { helm.lock.Needs } {
         let .Some(owner) = last(dir)? else { return false }
         if !is_dead(dir, owner, me) { return false }
         let mine = "$dir/after-${owner.token}"
-        std.sys.Fs.symlink(std.json.encode(me), mine)?
+        write_owner(mine, std.json.encode(me))?
         // It may have been let go of and taken anew meanwhile. Then this name belongs to nothing.
         if last(dir)? is .Some(now) { if now.token == me.token { return true } }
         std.sys.Fs.remove(mine)?
@@ -111,6 +133,7 @@ priv fn is_dead(dir: str, owner: Owner, me: Owner) -> bool needs { helm.lock.Nee
         let gone = try { std.sys.Process.kill(owner.pid, 0)?; false } catch { std.os.Errno { code } => code == std.os.ESRCH }
         if !gone { return false }
     }
+    if std.os.target() is .Windows { return true }
     // What a dead owner started may still be copying, and names this folder.
     let all = helm.install.Tools.run("/bin/ps", ["-axww", "-o", "command="], [], 30)
     all.code == 0 && !all.out.trim().is_empty() && !all.out.contains(dir)
