@@ -450,6 +450,7 @@ export class HelmDaemon {
         await this.hubEventRouter.handleEvent(event);
       },
       syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
+      onSyncNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "automations" }),
       onProviders: () => void this.checkHarnesses(),
     });
     this.automationRunner = new AutomationRunner({

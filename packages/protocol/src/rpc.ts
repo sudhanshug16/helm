@@ -1427,6 +1427,8 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task.created"), task: Task }),
   /** Helm Hub does not take this computer's key any more; `message` says why. */
   z.object({ type: z.literal("hub.signed_out"), message: z.string() }),
+  /** Plain-English notice from Hub sync (e.g. a local workspace file kept alongside the Hub's copy). */
+  z.object({ type: z.literal("hub.notice"), message: z.string(), place: z.enum(["hub", "automations"]).optional() }),
   z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
   z.object({ type: z.literal("breadcrumb.added"), breadcrumb: Breadcrumb }),
   z.object({ type: z.literal("thread.created"), thread: Thread }),

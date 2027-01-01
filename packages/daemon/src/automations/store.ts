@@ -10,7 +10,7 @@ import {
   type AutomationSource,
 } from "@helm/protocol";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, normalize, relative, sep } from "node:path";
+import { basename, dirname, join, normalize, relative, sep } from "node:path";
 import type { z } from "zod";
 import { childEnv } from "../util/child-path";
 import type { Logger } from "../util/log";
@@ -38,6 +38,8 @@ export interface AutomationSyncResult {
   ok: boolean;
   personal: { pulled: boolean; pushed: boolean; error?: string };
   shared: { pulled: boolean; pushed: boolean; error?: string };
+  /** Plain-English notices when local files were kept or merged during sync. */
+  notices?: string[];
 }
 
 /** Hub credentials and identity for Git sync; pass one to `publishToShared` to push right away. */
@@ -138,7 +140,97 @@ const WORKSPACE_DIR = "automations";
 /** Pre-rename layout adopted once on startup (see `adoptPreviousLayout`). */
 const PREVIOUS_WORKSPACE_DIR = "macros";
 const PREVIOUS_MANIFEST_FILE = "macro.json";
+const CONFIG_DIR = "config";
 const CONFIG_SNAPSHOT_FILE = "helm-config.json";
+const CONFIG_SNAPSHOT_PATH = `${CONFIG_DIR}/${CONFIG_SNAPSHOT_FILE}`;
+const WORKSPACE_IGNORE_ENTRY = `${WORKSPACE_DIR}/shared/`;
+const PREVIOUS_IGNORE_ENTRY = `${PREVIOUS_WORKSPACE_DIR}/shared/`;
+
+function isUntouchedHelmIgnore(content: string): boolean {
+  const lines = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return lines.every((line) => line === WORKSPACE_IGNORE_ENTRY || line === PREVIOUS_IGNORE_ENTRY);
+}
+
+function mergeIgnoreLines(base: string, extra: readonly string[], required: readonly string[]): { content: string; addedUserLines: string[] } {
+  const lines = base.length ? base.replace(/\r\n/g, "\n").split("\n") : [];
+  if (lines.at(-1) === "") lines.pop();
+  const seen = new Set(lines.map((line) => line.trim()));
+  const addedUserLines: string[] = [];
+  for (const raw of extra) {
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    lines.push(raw.replace(/\r$/, ""));
+    if (!required.includes(trimmed)) addedUserLines.push(trimmed);
+  }
+  for (const req of required) {
+    if (!seen.has(req)) {
+      seen.add(req);
+      lines.push(req);
+    }
+  }
+  return { content: lines.length ? `${lines.join("\n")}\n` : "", addedUserLines };
+}
+
+function conflictCopyPath(repo: string, relPath: string, reserved: ReadonlySet<string>): string {
+  const dir = dirname(relPath);
+  const base = basename(relPath);
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : "";
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? `${stem}.local${ext}` : `${stem}.local-${n}${ext}`;
+    const candidate = dir === "." ? name : `${dir}/${name}`;
+    if (!reserved.has(candidate) && !existsSync(join(repo, candidate))) return candidate;
+  }
+}
+
+/** Parse `git status --porcelain=v1 -z --untracked-files=all` into `{ xy, path }` records. */
+function parseStatusZ(stdout: string): { xy: string; path: string }[] {
+  const tokens = stdout.split("\0");
+  const out: { xy: string; path: string }[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const path = entry.slice(3);
+    out.push({ xy, path });
+    // Renames/copies carry a second NUL-terminated source path.
+    if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") i++;
+  }
+  return out;
+}
+
+/** Parse `git ls-tree -r -z <ref>` into a map of `path -> blob oid` and the set of parent directory prefixes. */
+function parseLsTreeZ(stdout: string): { files: Map<string, string>; dirs: Set<string> } {
+  const files = new Map<string, string>();
+  const dirs = new Set<string>();
+  for (const entry of stdout.split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = entry.slice(0, tab).split(" ");
+    const oid = meta[2] ?? "";
+    const path = entry.slice(tab + 1);
+    files.set(path, oid);
+    let idx = path.indexOf("/");
+    while (idx > 0) {
+      dirs.add(path.slice(0, idx));
+      idx = path.indexOf("/", idx + 1);
+    }
+  }
+  return { files, dirs };
+}
+
+function dirAncestors(path: string): string[] {
+  const out: string[] = [];
+  let idx = path.indexOf("/");
+  while (idx > 0) {
+    out.push(path.slice(0, idx));
+    idx = path.indexOf("/", idx + 1);
+  }
+  return out;
+}
 
 export interface AutomationStoreOptions {
   dataDir: string;
@@ -157,6 +249,8 @@ export interface AutomationStoreOptions {
    * mirrored to `automations.mesh.<id>` and `reconcilePersonalFromMesh` imports peers' copies.
    */
   core?: AutomationMeshCore;
+  /** Called with a plain-English notice whenever a sync keeps or merges local files. */
+  onNotice?: (message: string) => void;
 }
 
 /** Strip anything that looks like a credential from a git error before it is logged or returned. */
@@ -197,7 +291,7 @@ export class AutomationStore {
     this.root = join(opts.dataDir, "workspace");
     this.personalDir = join(this.root, WORKSPACE_DIR, "personal");
     this.sharedDir = join(this.root, WORKSPACE_DIR, "shared");
-    this.configDir = join(this.root, "config");
+    this.configDir = join(this.root, CONFIG_DIR);
     this.git = opts.git ?? defaultGitRunner;
     const injected = opts.git;
     this.gitAsync = opts.gitAsync ?? (injected ? async (args, cwd, env) => injected(args, cwd, env) : defaultGitAsyncRunner);
@@ -510,7 +604,7 @@ export class AutomationStore {
     const from = join(this.personalDir, id);
     const to = join(this.sharedDir, id);
     this.ensureRepo(this.sharedDir);
-    if (hubSync) await this.pullRepo(this.sharedDir, hubSync.identity.gitOrgRepoUrl, hubSync);
+    if (hubSync) await this.pullRepo(this.sharedDir, hubSync.identity.gitOrgRepoUrl, hubSync, false);
     // The personal copy may have moved while the pull was in flight.
     if (!existsSync(join(from, MANIFEST_FILE))) throw new HelmError("not_found", `personal automation not found: ${id}`);
     rmSync(to, { recursive: true, force: true });
@@ -646,28 +740,46 @@ export class AutomationStore {
   private async syncWithHubNow(config: HubConfig, apiKey: string, identity: HubIdentity): Promise<AutomationSyncResult> {
     const sync: AutomationHubSync = { config, apiKey, identity };
     const result: AutomationSyncResult = { ok: true, personal: { pulled: false, pushed: false }, shared: { pulled: false, pushed: false } };
+    const notices: string[] = [];
     if (!this.ensureRepo(this.root)) {
       return { ok: false, personal: { pulled: false, pushed: false, error: "git unavailable" }, shared: { pulled: false, pushed: false, error: "git unavailable" } };
     }
-    this.exportConfig();
     if (identity.gitUserRepoUrl) {
-      const pull = await this.pullRepo(this.root, identity.gitUserRepoUrl, sync);
+      const pull = await this.pullRepo(this.root, identity.gitUserRepoUrl, sync, true);
       result.personal.pulled = pull.ok;
+      if (pull.notices?.length) notices.push(...pull.notices);
+      this.exportConfig();
+      if (pull.ok) this.commitWorkspaceIgnoreIfNeeded();
       const push = pull.ok ? await this.pushRepo(this.root, identity.gitUserRepoUrl, sync) : { ok: false, error: pull.error };
       result.personal.pushed = push.ok;
       if (!push.ok) result.personal.error = push.error;
+    } else {
+      this.exportConfig();
     }
     if (identity.gitOrgRepoUrl) {
       this.ensureRepo(this.sharedDir);
-      const pull = await this.pullRepo(this.sharedDir, identity.gitOrgRepoUrl, sync);
+      const pull = await this.pullRepo(this.sharedDir, identity.gitOrgRepoUrl, sync, false);
       result.shared.pulled = pull.ok;
+      if (pull.notices?.length) notices.push(...pull.notices);
       // Only an admin's changes go to the team; the Hub takes no others.
       const push = pull.ok && identity.role === "admin" ? await this.pushRepo(this.sharedDir, identity.gitOrgRepoUrl, sync) : pull;
       result.shared.pushed = push.ok && identity.role === "admin";
       if (!push.ok) result.shared.error = push.error;
     }
     result.ok = !result.personal.error && !result.shared.error;
+    if (notices.length) {
+      result.notices = notices;
+      for (const notice of notices) this.opts.onNotice?.(notice);
+    }
     return result;
+  }
+
+  /** Keep `.gitignore` tracked once the workspace repo has a history so it never blocks future merges. */
+  private commitWorkspaceIgnoreIfNeeded(): void {
+    const ignore = join(this.root, ".gitignore");
+    if (!existsSync(ignore) || !this.head(this.root)) return;
+    const status = this.run(["status", "--porcelain", "--", ".gitignore"], this.root);
+    if (status.ok && status.stdout.trim()) this.commit(this.root, [".gitignore"], "chore(automations): track workspace .gitignore");
   }
 
   private authEnv(sync: AutomationHubSync): Record<string, string> {
@@ -678,28 +790,245 @@ export class AutomationStore {
     };
   }
 
-  /** Fetch `main` from `url` and merge it (local changes win conflicts). An empty remote is fine. */
-  private async pullRepo(repo: string, url: string, sync: AutomationHubSync): Promise<{ ok: boolean; error?: string }> {
+  private blobOid(repo: string, relPath: string): string | undefined {
+    const res = this.run(["hash-object", "--", relPath], repo);
+    return res.ok ? res.stdout.trim() : undefined;
+  }
+
+  /**
+   * Clear working-tree collisions before checking out or merging `refs/remotes/hub/main`:
+   * - Untouched Helm files (`.gitignore` with only `automations/shared/`, `config/helm-config.json`) give way.
+   * - User-edited `.gitignore` lines are remembered so they can be merged after the pull.
+   * - Files identical to the remote copy give way silently.
+   * - Any other user file or directory that collides with the remote is preserved at a `.local` sibling path and reported.
+   */
+  private prepareWorkingTreeForPull(
+    repo: string,
+    remoteRef: string,
+    isRoot: boolean,
+    hasHead: boolean,
+  ): { savedIgnoreLines?: string[]; notices: string[]; remoteFiles: Map<string, string> } {
+    const notices: string[] = [];
+    const tree = this.run(["ls-tree", "-r", "-z", remoteRef], repo);
+    const { files: remoteFiles, dirs: remoteDirs } = tree.ok ? parseLsTreeZ(tree.stdout) : { files: new Map<string, string>(), dirs: new Set<string>() };
+    const status = this.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo);
+    if (!status.ok || !status.stdout) return { notices, remoteFiles };
+
+    const reserved = new Set<string>(remoteFiles.keys());
+    const movedDirs = new Set<string>();
+    let savedIgnoreLines: string[] | undefined;
+    const scopeLabel = isRoot ? "personal automations" : "shared automations";
+
+    // On a repo with an existing HEAD, tracked files modified locally only block merge if remote also changed them.
+    let changedByRemote: Set<string> | undefined;
+    if (hasHead) {
+      const diff = this.run(["diff", "--name-only", "-z", "HEAD", remoteRef], repo);
+      if (diff.ok) changedByRemote = new Set(diff.stdout.split("\0").filter(Boolean));
+    }
+
+    for (const { xy, path } of parseStatusZ(status.stdout)) {
+      const untracked = xy === "??";
+      if (!untracked && hasHead && changedByRemote && !changedByRemote.has(path) && !remoteDirs.has(path)) continue;
+
+      // File/directory prefix collision: remote has a regular file at an ancestor of this local path.
+      const blockingAncestor = dirAncestors(path).find((anc) => remoteFiles.has(anc));
+      if (blockingAncestor) {
+        if (!movedDirs.has(blockingAncestor)) {
+          movedDirs.add(blockingAncestor);
+          const absAnc = join(repo, blockingAncestor);
+          if (existsSync(absAnc)) {
+            const backup = conflictCopyPath(repo, blockingAncestor, reserved);
+            reserved.add(backup);
+            renameSync(absAnc, join(repo, backup));
+            notices.push(`Kept your local folder "${blockingAncestor}" as "${backup}" while syncing ${scopeLabel} with Helm Hub.`);
+          }
+        }
+        continue;
+      }
+
+      const collides = remoteFiles.has(path) || remoteDirs.has(path);
+      if (!collides) continue;
+      const abs = join(repo, path);
+
+      // Untouched or user-edited `.gitignore` in the workspace root.
+      if (isRoot && path === ".gitignore" && existsSync(abs)) {
+        const content = readFileSync(abs, "utf8");
+        if (!isUntouchedHelmIgnore(content)) savedIgnoreLines = content.split(/\r?\n/);
+        this.yieldPath(repo, path, untracked, hasHead);
+        continue;
+      }
+
+      // Helm's generated config snapshot is rewritten by `exportConfig()` right after pull.
+      if (isRoot && path === CONFIG_SNAPSHOT_PATH && untracked) {
+        this.yieldPath(repo, path, true, hasHead);
+        continue;
+      }
+
+      // Byte-for-byte identical to the remote file: nothing would be lost.
+      const remoteOid = remoteFiles.get(path);
+      if (remoteOid && existsSync(abs) && this.blobOid(repo, path) === remoteOid) {
+        this.yieldPath(repo, path, untracked, hasHead);
+        continue;
+      }
+
+      // Preserve the person's file next to the synced copy so nothing is ever lost.
+      if (existsSync(abs)) {
+        const backup = conflictCopyPath(repo, path, reserved);
+        reserved.add(backup);
+        mkdirSync(dirname(join(repo, backup)), { recursive: true });
+        if (untracked) renameSync(abs, join(repo, backup));
+        else {
+          cpSync(abs, join(repo, backup), { recursive: true });
+          this.yieldPath(repo, path, false, hasHead);
+        }
+        notices.push(`Kept your local "${path}" as "${backup}" while syncing ${scopeLabel} with Helm Hub.`);
+      } else {
+        this.yieldPath(repo, path, untracked, hasHead);
+      }
+    }
+
+    return { ...(savedIgnoreLines ? { savedIgnoreLines } : {}), notices, remoteFiles };
+  }
+
+  /** Clear `path` from the working tree (and index if staged) so checkout / merge can write the remote version. */
+  private yieldPath(repo: string, path: string, untracked: boolean, hasHead: boolean): void {
+    const abs = join(repo, path);
+    if (untracked) {
+      rmSync(abs, { recursive: true, force: true });
+      return;
+    }
+    if (hasHead) {
+      this.run(["reset", "-q", "HEAD", "--", path], repo);
+      const tracked = this.run(["ls-files", "--error-unmatch", "--", path], repo).ok;
+      if (tracked) this.run(["checkout", "-q", "--", path], repo);
+      else rmSync(abs, { recursive: true, force: true });
+    } else {
+      this.run(["rm", "-q", "-f", "--cached", "--", path], repo);
+      rmSync(abs, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Resolve unmerged paths left by `git merge` without losing the person's files:
+   * - `config/helm-config.json` keeps local (Helm's own snapshot).
+   * - `.gitignore` union-merges local + remote lines and ensures `automations/shared/`.
+   * - Any other conflicted file keeps the Hub's copy at `<path>` and preserves the local copy as `<stem>.local<ext>`.
+   */
+  private resolveMergeConflicts(repo: string, isRoot: boolean, remoteFiles: ReadonlyMap<string, string>): { ok: boolean; notices: string[]; error?: string } {
+    const unmerged = this.run(["diff", "--name-only", "--diff-filter=U", "-z"], repo);
+    const paths = unmerged.ok ? unmerged.stdout.split("\0").filter(Boolean) : [];
+    if (!paths.length) return { ok: false, notices: [], error: "git merge failed" };
+
+    const reserved = new Set<string>(remoteFiles.keys());
+    const notices: string[] = [];
+    const scopeLabel = isRoot ? "personal automations" : "shared automations";
+
+    for (const path of paths) {
+      if (isRoot && path === CONFIG_SNAPSHOT_PATH) {
+        this.run(["checkout", "--ours", "--", path], repo);
+        this.run(["add", "--", path], repo);
+        continue;
+      }
+      if (isRoot && path === ".gitignore") {
+        const ours = this.run(["show", `:2:${path}`], repo);
+        const theirs = this.run(["show", `:3:${path}`], repo);
+        const merged = mergeIgnoreLines(theirs.ok ? theirs.stdout : "", ours.ok ? ours.stdout.split(/\r?\n/) : [], [WORKSPACE_IGNORE_ENTRY]);
+        writeFileSync(join(repo, ".gitignore"), merged.content);
+        this.run(["add", "--", ".gitignore"], repo);
+        if (merged.addedUserLines.length) {
+          notices.push(`Merged your local .gitignore entries with Helm Hub's ${scopeLabel} repository.`);
+        }
+        continue;
+      }
+      const oursOid = this.run(["rev-parse", "-q", "--verify", `:2:${path}`], repo);
+      const theirsOid = this.run(["rev-parse", "-q", "--verify", `:3:${path}`], repo);
+      if (oursOid.ok && theirsOid.ok) {
+        if (oursOid.stdout.trim() !== theirsOid.stdout.trim()) {
+          this.run(["checkout", "--ours", "--", path], repo);
+          const backup = conflictCopyPath(repo, path, reserved);
+          reserved.add(backup);
+          mkdirSync(dirname(join(repo, backup)), { recursive: true });
+          cpSync(join(repo, path), join(repo, backup), { recursive: true });
+          notices.push(`Kept your local "${path}" as "${backup}" while syncing ${scopeLabel} with Helm Hub.`);
+        }
+        this.run(["checkout", "--theirs", "--", path], repo);
+        this.run(["add", "--", path], repo);
+      } else if (oursOid.ok) {
+        this.run(["checkout", "--ours", "--", path], repo);
+        this.run(["add", "--", path], repo);
+      } else if (theirsOid.ok) {
+        this.run(["checkout", "--theirs", "--", path], repo);
+        this.run(["add", "--", path], repo);
+      }
+    }
+
+    const commit = this.run([...GIT_AUTHOR, "commit", "-q", "--no-edit"], repo);
+    if (!commit.ok) return { ok: false, notices, error: scrubGitOutput(commit.stderr || commit.stdout || "git merge commit failed") };
+    return { ok: true, notices };
+  }
+
+  /** Ensure `.gitignore` in the workspace root keeps `automations/shared/` and any saved user lines. */
+  private restoreWorkspaceIgnore(savedIgnoreLines: readonly string[] | undefined, notices: string[]): void {
+    const file = join(this.root, ".gitignore");
+    const current = existsSync(file) ? readFileSync(file, "utf8") : "";
+    const merged = mergeIgnoreLines(current, savedIgnoreLines ?? [], [WORKSPACE_IGNORE_ENTRY]);
+    if (merged.content !== current) {
+      writeFileSync(file, merged.content);
+      if (this.head(this.root)) this.commit(this.root, [".gitignore"], "chore(automations): merge workspace .gitignore");
+    }
+    if (merged.addedUserLines.length) {
+      notices.push("Merged your local .gitignore entries with Helm Hub's personal automations repository.");
+    }
+  }
+
+  /** Fetch `main` from `url` and pull/merge it without losing local user files. An empty remote is fine. */
+  private async pullRepo(repo: string, url: string, sync: AutomationHubSync, isRoot: boolean): Promise<{ ok: boolean; error?: string; notices?: string[] }> {
     if (!url) return { ok: true };
     const env = this.authEnv(sync);
     const ls = await this.runRemote(["ls-remote", "--heads", url, BRANCH], repo, env);
     if (!ls.ok) return { ok: false, error: scrubGitOutput(ls.stderr || "git ls-remote failed") };
     if (!ls.stdout.trim()) return { ok: true };
-    const fetch = await this.runRemote(["fetch", "-q", url, `${BRANCH}:refs/remotes/hub/${BRANCH}`], repo, env);
+    const remoteRef = `refs/remotes/hub/${BRANCH}`;
+    const fetch = await this.runRemote(["fetch", "-q", url, `${BRANCH}:${remoteRef}`], repo, env);
     if (!fetch.ok) return { ok: false, error: scrubGitOutput(fetch.stderr || "git fetch failed") };
-    if (!this.head(repo)) {
-      const reset = this.run(["reset", "-q", "--hard", `refs/remotes/hub/${BRANCH}`], repo);
-      return reset.ok ? { ok: true } : { ok: false, error: scrubGitOutput(reset.stderr) };
+
+    // Repair any interrupted merge left behind by an earlier crash or failed sync.
+    if (existsSync(join(repo, ".git", "MERGE_HEAD"))) this.run(["merge", "--abort"], repo);
+
+    const hasHead = !!this.head(repo);
+    const { savedIgnoreLines, notices, remoteFiles } = this.prepareWorkingTreeForPull(repo, remoteRef, isRoot, hasHead);
+
+    if (!hasHead) {
+      const checkout = this.run(["checkout", "-q", "-B", BRANCH, remoteRef], repo);
+      if (!checkout.ok) {
+        if (isRoot) this.restoreWorkspaceIgnore(savedIgnoreLines, notices);
+        return { ok: false, error: scrubGitOutput(checkout.stderr || checkout.stdout || "git checkout failed") };
+      }
+      if (isRoot) this.restoreWorkspaceIgnore(savedIgnoreLines, notices);
+      return { ok: true, ...(notices.length ? { notices } : {}) };
     }
+
+    if (this.run(["merge-base", "--is-ancestor", remoteRef, "HEAD"], repo).ok) {
+      if (isRoot) this.restoreWorkspaceIgnore(savedIgnoreLines, notices);
+      return { ok: true, ...(notices.length ? { notices } : {}) };
+    }
+
     const merge = this.run(
-      [...GIT_AUTHOR, "merge", "-q", "--no-edit", "--allow-unrelated-histories", "-X", "ours", `refs/remotes/hub/${BRANCH}`],
+      [...GIT_AUTHOR, "merge", "-q", "--no-edit", "--allow-unrelated-histories", remoteRef],
       repo,
     );
     if (!merge.ok) {
-      this.run(["merge", "--abort"], repo);
-      return { ok: false, error: scrubGitOutput(merge.stderr || merge.stdout || "git merge failed") };
+      const resolved = this.resolveMergeConflicts(repo, isRoot, remoteFiles);
+      if (!resolved.ok) {
+        this.run(["merge", "--abort"], repo);
+        if (isRoot) this.restoreWorkspaceIgnore(savedIgnoreLines, notices);
+        return { ok: false, error: scrubGitOutput(merge.stderr || merge.stdout || resolved.error || "git merge failed") };
+      }
+      notices.push(...resolved.notices);
     }
-    return { ok: true };
+
+    if (isRoot) this.restoreWorkspaceIgnore(savedIgnoreLines, notices);
+    return { ok: true, ...(notices.length ? { notices } : {}) };
   }
 
   private async pushRepo(repo: string, url: string, sync: AutomationHubSync): Promise<{ ok: boolean; error?: string }> {
