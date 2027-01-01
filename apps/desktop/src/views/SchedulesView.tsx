@@ -262,7 +262,13 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
   const [aboutText, setAboutText] = useState(trigger?.when.kind === "event" ? trigger.when.about.join(", ") : "");
   const [runOn, setRunOn] = useState<RunOn | undefined>(trigger?.runOn);
   const [error, setError] = useState("");
+  const nameRef = useRef<HTMLInputElement>(null);
   const saving = useAction();
+
+  useEffect(() => {
+    const id = requestAnimationFrame(() => nameRef.current?.focus());
+    return () => cancelAnimationFrame(id);
+  }, []);
 
   const toggleDay = (day: number) => {
     const next = days.includes(day) ? days.filter((d) => d !== day) : [...days, day];
@@ -346,7 +352,7 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
       </div>
 
       <label className="label">Name
-        <input className="field text-sm" aria-label="Name" autoFocus value={name} maxLength={120}
+        <input ref={nameRef} className="field text-sm" aria-label="Name" autoFocus value={name} maxLength={120}
           placeholder={kind === "once" ? "Follow up with Alex" : kind === "event" ? "Merged PRs" : "Morning brief"}
           onChange={(e) => setName(e.target.value)} />
       </label>

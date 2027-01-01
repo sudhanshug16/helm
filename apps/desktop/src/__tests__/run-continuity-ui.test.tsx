@@ -99,9 +99,8 @@ inBothThemes("Run on", () => {
     show();
     const { container } = await dom.mount(pane());
     const trigger = button(container, "Run on: Auto");
-    await click(trigger);
-    const menu = container.querySelector<HTMLElement>("[role=menu]")!;
-    await press(menu, "ArrowDown");
+    await press(trigger, "ArrowDown");
+    await new Promise((r) => setTimeout(r, 20));
     expect(document.activeElement?.getAttribute("role")).toBe("menuitemradio");
     await press(document.activeElement as HTMLElement, "Escape");
     expect(container.querySelector("[role=menu]")).toBeNull();

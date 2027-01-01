@@ -161,6 +161,15 @@ export function RunOnPicker({
     </button>;
   };
 
+  const onTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== "ArrowDown") return;
+    event.preventDefault();
+    if (!open) setOpen(true);
+    requestAnimationFrame(() => {
+      menuRef.current?.querySelector<HTMLElement>('[role="menuitemradio"]')?.focus();
+    });
+  };
+
   const fallbackClass = placement === "down"
     ? "absolute right-0 top-[calc(100%+4px)] w-[264px] max-w-[calc(100vw-24px)]"
     : "absolute right-2 bottom-12 w-[264px] max-w-[calc(100%-16px)]";
@@ -168,7 +177,7 @@ export function RunOnPicker({
   return <div ref={root} className={placement === "down" ? "relative inline-block" : undefined} data-run-on={value ? `${value.podId}:${value.only ? "only" : "first"}` : "auto"}>
     <button ref={triggerRef} type="button" disabled={disabled || saving.busy} aria-haspopup="menu" aria-expanded={open}
       aria-label={`Run on: ${label}${value && !value.only ? " (first)" : ""}${value && away(value.podId) ? " (offline)" : ""}`}
-      title={waits || "Run on: the first computer of your order that is online"} onClick={() => setOpen((shown) => !shown)}
+      title={waits || "Run on: the first computer of your order that is online"} onClick={() => setOpen((shown) => !shown)} onKeyDown={onTriggerKeyDown}
       className={cx(
         placement === "down"
           ? "field inline-flex h-7 max-w-full items-center gap-1.5 px-2 text-xs text-fg-2 transition-colors hover:text-fg disabled:opacity-50"
