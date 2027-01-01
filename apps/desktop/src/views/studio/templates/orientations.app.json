@@ -19,7 +19,9 @@
   },
   "components": {
     "cmp_homeintro": {
-      "type": "text",
+      "type": "widget",
+      "kind": "markdown",
+      "label": "Upcoming sessions",
       "text": "# Upcoming sessions\nOpen Roll call to take attendance. The scheduled count includes applicants who have already attended."
     },
     "cmp_sessionfilters": {
@@ -81,7 +83,9 @@
       ]
     },
     "cmp_rollintro": {
-      "type": "text",
+      "type": "widget",
+      "kind": "markdown",
+      "label": "Attendance instructions",
       "text": "Select the scheduled applicants who are here, then mark them attended. Attendance opens 30 minutes before the start. Applicants you leave unchecked stay as they are."
     },
     "cmp_roster": {

@@ -42,7 +42,7 @@ function examples(doc: AppDoc, anchor: Anchor) {
   const c = doc.components[anchor.componentId];
   if (c?.type === "table") return c.query ? ["Sort newest first", "Add a status column"] : ["Show delivered and undelivered orders"];
   if (c?.type === "filters") return ["Search by name", "Filter by date"];
-  if (c?.type === "text") return ["Make it a short heading"];
+  if (c?.type === "widget" && c.kind === "markdown") return ["Make it a short heading"];
   if (c?.type === "widget" && c.kind === "map") return ["Show pins for each location", "Connect the pins with a route"];
   return [];
 }

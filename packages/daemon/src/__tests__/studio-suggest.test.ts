@@ -267,7 +267,7 @@ describe("App Builder proposals", () => {
     // Accepting goes through the normal save path with the same base revision.
     const saved = applyStudioEdit(doc, { baseRevision: proposal.baseRevision, ops: proposal.ops }, { metadata: [backendMeta] });
     expect(saved.ok).toBe(true);
-    if (saved.ok) expect((saved.doc.components[TABLE] as any).columns.at(-1)).toEqual({ label: "Region", field: "region.name" });
+    if (saved.ok) expect((saved.doc.components[TABLE] as any).columns.at(-1)).toMatchObject({ label: "Region", field: "region.name" });
   });
 
   test("blank App: app anchor builds pages with the fresh ids it was given (code-fenced reply)", async () => {

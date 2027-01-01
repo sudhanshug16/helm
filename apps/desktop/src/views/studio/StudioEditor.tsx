@@ -14,7 +14,6 @@ import {
   type StudioAskTurn,
   type StudioConnectionMetadata,
   type StudioIssue,
-  type StudioTextComponent,
   STUDIO_LIMITS,
   studioAttachedIds,
   validateApp,
@@ -38,7 +37,7 @@ import {
   reconnectOptions,
   requiredParams,
 } from "./model";
-import { Callout, PageView, TextView, type ViewMode } from "./PageView";
+import { Callout, PageView, type ViewMode } from "./PageView";
 import { PageRunner, type RunnerState } from "./runner";
 import { STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata, studioSampleParams } from "./starters";
 
@@ -270,7 +269,7 @@ export function StudioEditor(props: EditorProps) {
     const { ops, componentId } = insertOps(draft, pageId, item, at, name);
     if (apply(ops, `Add ${entry.label.toLowerCase()}`)) {
       setPalette(false);
-      if (item.type !== "text") askComponent(componentId);
+      if (item.type !== "markdown") askComponent(componentId);
       else {
         showComponent(componentId);
         setBuilder(undefined);
@@ -415,7 +414,7 @@ export function StudioEditor(props: EditorProps) {
         isSelected || active ? "before:shadow-[inset_0_0_0_1.5px_var(--c-info)]" : "hover:before:shadow-[inset_0_0_0_1px_var(--c-line-2)] focus-within:before:shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--c-info)_60%,transparent)]",
         isSelected && "z-20")}>
       {isSelected && <span className="pointer-events-none absolute -top-[21px] -left-[7px] flex max-w-[calc(100%-132px)] items-center gap-1 truncate text-[10.5px] leading-3 font-semibold tracking-[0.01em] text-info">
-        <Icon size={11} />{label}{component.type === "text" && <span className="font-normal text-fg-3">· double-click to edit</span>}
+        <Icon size={11} />{label}{component.type === "widget" && component.kind === "markdown" && <span className="font-normal text-fg-3">· double-click to edit</span>}
       </span>}
       <div className={cx("absolute -top-[23px] -right-[10px] z-10 flex items-center gap-1", !isSelected && !active && !unbound && !running && !failed && !ask.drafts[componentId] && "opacity-0 group-hover/comp:opacity-100 group-focus-within/comp:opacity-100")}>
         {issues && <span className="grid size-5 place-items-center rounded-full bg-warn-soft text-warn" title={issues.map((i) => i.message).join("\n")}><TriangleAlert size={11} /><span className="sr-only">{issues.length} issue(s)</span></span>}
@@ -441,16 +440,16 @@ export function StudioEditor(props: EditorProps) {
         className="absolute inset-0 z-[1] min-h-3 cursor-pointer rounded-lg focus-visible:outline-none"
         onFocus={() => setSelected(componentId)}
         onClick={() => askComponent(componentId)}
-        onDoubleClick={() => { if (component.type === "text") { setBuilder(undefined); setEditingText(componentId); } }} />}
+        onDoubleClick={() => { if (component.type === "widget" && component.kind === "markdown") { setBuilder(undefined); setEditingText(componentId); } }} />}
     </div>;
   };
 
-  const textEditor = (componentId: ComponentId, component: StudioTextComponent) => editingText === componentId
+  const textEditor = (componentId: ComponentId, component: Extract<StudioComponent, { type: "widget" }> & { text: string }) => editingText === componentId
     ? <InlineText value={component.text} onDone={(text) => {
         setEditingText(undefined);
-        if (text !== component.text) apply([{ op: "updateComponent", componentId, component: { type: "text", text } }], "Edit text");
+        if (text !== component.text) apply([{ op: "updateComponent", componentId, component: { type: "widget", kind: "markdown", label: component.label, text } }], "Edit text");
       }} />
-    : <TextView component={component} />;
+    : undefined;
 
   const sources = studioConnections(draft).filter((id) => id !== STUDIO_SAMPLE_CONNECTION).map((id) => props.servers.find((s) => s.id === id)?.name ?? id).join(", ");
   const publishedLabel = state.summary.publishedRevision === null ? "Not published" : state.summary.hasUnpublishedChanges ? `Live r${state.summary.publishedRevision} · draft has changes` : `Live r${state.summary.publishedRevision} · up to date`;
@@ -590,7 +589,7 @@ function EmptyCanvas({ over, onInsert }: { over: boolean; onInsert(item: InsertI
   return <div className={cx("flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-xl border-[1.5px] border-dashed px-5 py-8 text-center transition-colors",
     over ? "border-info bg-info-soft" : "border-line-2")}>
     <div><p className="text-sm font-medium text-fg">Drop a component here</p><p className="mt-0.5 text-xs text-fg-2">Pick a starting point or describe the page in Chat.</p></div>
-    <div className="flex flex-wrap justify-center gap-1.5">{(["table", "text", "filters", "barChart", "map"] as const).map((type) => <PaletteButton key={type} item={{ type }} compact onInsert={onInsert} />)}</div>
+    <div className="flex flex-wrap justify-center gap-1.5">{(["table", "markdown", "filters", "barChart", "map"] as const).map((type) => <PaletteButton key={type} item={{ type }} compact onInsert={onInsert} />)}</div>
   </div>;
 }
 
@@ -763,7 +762,7 @@ function ComponentMenu({ doc, id, pageId, component, onMove, onText, onSelect, a
           </span>
         </label>
       </form>}
-      {component.type === "text" && <MenuItem icon={<Pencil size={13} />} title="Edit text" onClick={() => { close(); onText(); }} />}
+      {component.type === "widget" && component.kind === "markdown" && <MenuItem icon={<Pencil size={13} />} title="Edit text" onClick={() => { close(); onText(); }} />}
       <MenuItem icon={<ArrowUp size={13} />} title="Move up" disabled={index <= 0} onClick={() => { close(); onMove(id, index - 1); }} />
       <MenuItem icon={<ArrowDown size={13} />} title="Move down" disabled={index >= (page?.components.length ?? 0) - 1} onClick={() => { close(); onMove(id, index + 1); }} />
       <MenuItem icon={<Copy size={13} />} title="Duplicate" disabled={!!reason} detail={reason} onClick={() => {

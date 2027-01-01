@@ -33,7 +33,7 @@ import { STUDIO_SAMPLE_CONNECTION, studioConnections } from "../../views/studio/
 /** What helmd's publish does to sample queries: the same doc on `to`, as ops. */
 function rebindOps(doc: AppDoc, to: string, from: string): StudioOp[] {
   const ops: StudioOp[] = [];
-  for (const [queryId, q] of Object.entries(doc.queries) as [QueryId, StudioQuery][]) if (q.connection === from) ops.push({ op: "upsertQuery", queryId, query: { ...q, connection: to } });
+  for (const [queryId, q] of Object.entries(doc.queries) as [QueryId, StudioQuery][]) if (q.kind !== "script" && q.connection === from) ops.push({ op: "upsertQuery", queryId, query: { ...q, connection: to } });
   for (const [componentId, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
     if (c.type === "table" && c.batchAction?.connection === from) ops.push({ op: "updateComponent", componentId, component: { ...c, batchAction: { ...c.batchAction, connection: to } } });
   }
@@ -118,7 +118,7 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
     if (attended.size > 0) {
       for (const [queryId, result] of Object.entries(run.results)) {
         const query = published.queries[queryId as QueryId];
-        if (query?.resource !== "scrubbers" || query.kind !== "list" || result?.status !== "ok") continue;
+        if (query?.kind !== "list" || query.resource !== "scrubbers" || result?.status !== "ok") continue;
         for (const row of result.rows) {
           if (!attended.has(attendanceKey(query.connection, run.params.sessionId, row.id))) continue;
           row.applicant_detail = { ...(row.applicant_detail as StudioRow), application_status: "ORIENTATION_ATTENDED" };

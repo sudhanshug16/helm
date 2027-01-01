@@ -478,7 +478,7 @@ describe("Studio Edit and Preview stay offline", () => {
     // Row button → Roll call with the row's id as sessionId; Back keeps the sort.
     const first = rows()[0] as Record<string, unknown>;
     const button = (doc.components[sessions] as StudioTableComponent).rowButtons?.[0];
-    expect(await runner.follow(button!.link, { row: first, fromRow: "x" })).toBe(true);
+    expect(await runner.follow(button!.link!, { row: first, fromRow: "x" })).toBe(true);
     expect(runner.current).toMatchObject({ pageId: rollCall, params: { sessionId: first.id } });
 
     // Nothing is preselected; ineligible rows can't be selected; confirming is a dry run.
@@ -748,7 +748,7 @@ describe("Studio Live", () => {
     const result = runner.current.run?.results[p.sessionsQuery];
     const row = result?.status === "ok" ? result.rows[0] : undefined;
     const button = (doc.components[p.sessions] as StudioTableComponent).rowButtons?.[0];
-    expect(await runner.follow(button!.link, { row: row!, fromRow: "number:1" })).toBe(true);
+    expect(await runner.follow(button!.link!, { row: row!, fromRow: "number:1" })).toBe(true);
     expect(fake.calls.at(-1)?.input).toMatchObject({ pageId: p.rollCall, params: { sessionId: row?.id } });
     expect(runner.back()).toBe(true);
     await settle();
@@ -848,7 +848,7 @@ describe("Studio rendering", () => {
     expect(html).toContain("Drag onto the page, or click to add");
     expect(html).toContain("Eastside Training Room");
     expect(html).toContain("Roll call for");
-    expect(html).toContain(">Upcoming sessions</h2>");
+    expect(html).toContain(">Upcoming sessions</h1>");
 
     const p = parts(doc);
     const roll = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { mode: "preview", pageId: p.rollCall, now: NOW } }} />);

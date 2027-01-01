@@ -5,6 +5,7 @@ import {
   ArrowUpRight, ChevronLeft, ChevronRight, ImageIcon, LayoutTemplate, RefreshCw, RotateCcw, Search, Star, X,
 } from "lucide-react";
 import {
+  type AppMediaComponent,
   type ComponentId,
   isStudioRecordWidget,
   readField,
@@ -81,8 +82,6 @@ export function WidgetView({ host, componentId, component: c }: Props<StudioWidg
     case "badge":
     case "alert":
       return <ContentView host={host} componentId={componentId} component={c} />;
-    case "image":
-      return <ImageView host={host} componentId={componentId} component={c} />;
     case "divider":
       return <div role="separator" className="flex items-center" style={{ paddingBlock: Math.round((c.height ?? 8) / 2) }}><span className="h-px flex-1 bg-line" /></div>;
     case "spacer":
@@ -158,7 +157,10 @@ function Skeleton({ lines = 3, label }: { lines?: number; label: string }) {
 /** Loading, failure and unbound states for a widget that reads rows; `undefined` when rows are ready. */
 function rowsState(host: PageHost, data: WidgetRows, noun: string): ReactNode | undefined {
   if (data.status === "loading") return <Skeleton label={`Loading ${noun}`} />;
-  if (data.status === "problem") return queryProblem(data.result, host.doc.queries[data.queryId]?.connection, host.mode, host.openIntegrations);
+  if (data.status === "problem") {
+    const q = host.doc.queries[data.queryId];
+    return queryProblem(data.result, q && q.kind !== "script" ? q.connection : undefined, host.mode, host.openIntegrations);
+  }
   if (data.status === "unbound") return <div className="rounded-[10px] border border-dashed border-line-2 px-4 py-6 text-center text-sm text-fg-3">This {noun} isn’t connected to data yet.</div>;
   return undefined;
 }
@@ -479,12 +481,12 @@ function ContentView({ host, component: c }: Props<Widget<"heading" | "markdown"
   }
 }
 
-function ImageView({ host, componentId, component: c }: Props<Widget<"image">>) {
-  const data = c.query ? widgetRows(c, host.entry.run, host.mode) : undefined;
+export function MediaView({ host, componentId, component: c }: Props<AppMediaComponent>) {
+  const data = c.query ? widgetRows({ query: c.query }, host.entry.run, host.mode) : undefined;
   const height = c.height ?? 180;
   if (data && data.status !== "ok") {
     if (data.status === "loading") return <div className="rounded-[10px] bg-active" style={{ height }} aria-busy="true" aria-label={`Loading ${c.label}`} />;
-    return rowsState(host, data, "image") ?? null;
+    return rowsState(host, data, c.kind) ?? null;
   }
   const src = studioImageSource(scalarOf(data?.status === "ok" ? data.rows : undefined, c.valueField)) ?? studioImageSource(c.src);
   const host_ = src ? new URL(src).host : "";
@@ -493,7 +495,6 @@ function ImageView({ host, componentId, component: c }: Props<Widget<"image">>) 
       <img src={src} alt={c.label} loading="lazy" referrerPolicy="no-referrer" className="w-full rounded-[10px] object-cover shadow-[inset_0_0_0_1px_var(--c-line)]" style={{ height }} />
     </figure>;
   }
-  // Edit and Preview never contact image hosts: a framed placeholder names the image and where it loads from.
   return <div role="img" aria-label={c.label} className="flex flex-col items-center justify-center gap-1.5 rounded-[10px] bg-field px-4 text-center shadow-[inset_0_0_0_1px_var(--c-line)]" style={{ height }}>
     <ImageIcon size={20} className="text-fg-3" aria-hidden />
     <span className="text-sm font-medium text-fg">{c.label}</span>

@@ -6,6 +6,7 @@ import {
 import {
   cellValue,
   type ComponentId,
+  isRecordsQuery,
   isRowSelectable,
   type PageId,
   type QueryId,
@@ -20,18 +21,16 @@ import {
   type StudioFiltersComponent,
   type StudioFormat,
   type StudioLink,
-  type StudioLinkComponent,
   type StudioQueryResult,
   type StudioRow,
   type StudioScalar,
   type StudioTableComponent,
-  type StudioTextComponent,
 } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
-import { componentTitle, effectiveSort, formatValue, initials, rowKey, splitDateTime, textBlocks } from "./model";
+import { componentTitle, effectiveSort, formatValue, initials, rowKey, splitDateTime } from "./model";
 import { AskHint, Bar, Callout, queryProblem, targetName, type PageHost, type ViewMode } from "./PageParts";
 import type { NavEntry } from "./runner";
-import { CustomView, WidgetView } from "./StudioWidgets";
+import { CustomView, MediaView, WidgetView } from "./StudioWidgets";
 import { anyInputActive } from "./widget-data";
 
 export { Callout, type ViewMode };
@@ -46,8 +45,8 @@ export { Callout, type ViewMode };
 export type PageViewProps = Omit<PageHost, "entry"> & {
   /** Edit mode: wrap each component with selection chrome. */
   wrap?(componentId: ComponentId, component: StudioComponent, body: ReactNode, index: number): ReactNode;
-  /** Edit mode: edit a text component in place. */
-  textEditor?(componentId: ComponentId, component: StudioTextComponent): ReactNode | undefined;
+  /** Edit mode: edit a markdown component in place. */
+  textEditor?(componentId: ComponentId, component: Extract<StudioComponent, { type: "widget" }> & { text: string }): ReactNode | undefined;
   /** Shown when the page has no components (Edit supplies a drop zone). */
   empty?: ReactNode;
 };
@@ -92,57 +91,25 @@ export function PageView(input: Omit<PageViewProps, "doc">) {
 function ComponentBody(props: PageViewProps & { componentId: ComponentId; component: StudioComponent; entry: NavEntry }) {
   const { component } = props;
   switch (component.type) {
-    case "text":
-      return props.textEditor?.(props.componentId, component) ?? <TextView component={component} />;
-    case "link":
-      return <LinkView {...props} component={component} />;
     case "filters":
       return <FiltersView {...props} component={component} />;
     case "detail":
       return <DetailView {...props} component={component} />;
     case "table":
       return <TableView {...props} component={component} />;
+    case "media":
+      return <MediaView host={props} componentId={props.componentId} component={component} />;
     case "widget":
+      if (component.kind === "markdown" && props.textEditor) {
+        const custom = props.textEditor(props.componentId, component);
+        if (custom) return custom;
+      }
       return <WidgetView host={props} componentId={props.componentId} component={component} />;
     case "custom":
       return <CustomView host={props} componentId={props.componentId} component={component} />;
+    default:
+      return <div className="rounded-lg border border-dashed border-line-2 px-3 py-2 text-xs text-fg-3">Part ({component.type})</div>;
   }
-}
-
-// ---------------------------------------------------------------------------
-// Small pieces
-// ---------------------------------------------------------------------------
-
-export function TextView({ component }: { component: StudioTextComponent }) {
-  const blocks = textBlocks(component.text);
-  if (blocks.length === 0) return <p className="text-sm text-fg-3">Empty text</p>;
-  return <div className="flex flex-col gap-1.5 selectable">
-    {blocks.map((block, i) => block.kind === "h1"
-      ? <h2 key={i} className="text-[20px] leading-[27px] font-semibold tracking-[-0.018em] text-fg">{block.text}</h2>
-      : block.kind === "h2" ? <h3 key={i} className="mt-1 text-base font-semibold text-fg">{block.text}</h3>
-      : <p key={i} className="max-w-[68ch] text-[13px] leading-5 text-fg-2 text-pretty">{block.text}</p>)}
-  </div>;
-}
-
-function LinkView(props: PageViewProps & { componentId: ComponentId; component: StudioLinkComponent; entry: NavEntry }) {
-  const { component, mode, entry } = props;
-  const target = targetName(props, component.link);
-  const resolved = resolveLink(props.doc, component.link, { params: entry.run?.params ?? {} });
-  const disabled = resolved.kind === "disabled" ? resolved.reason : undefined;
-  const inert = mode === "edit";
-  return <div className="flex flex-wrap items-center gap-2">
-    <button type="button" className={cx("group inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface pr-3 pl-2.5 text-sm font-medium text-fg shadow-card transition-colors hover:border-line-2 hover:bg-hover", (disabled || inert) && "cursor-default")}
-      disabled={!!disabled && !inert} aria-disabled={inert || undefined} title={disabled ?? (inert ? `Opens ${target.name} in Preview and Live` : undefined)}
-      onClick={(event) => {
-        if (inert) return;
-        event.stopPropagation();
-        void props.runner.follow(component.link, { ...(props.openSite ? { openSite: props.openSite } : {}) });
-      }}>
-      {target.outside ? <ArrowUpRight size={14} className="text-fg-3" /> : <FileText size={14} className="text-fg-3" />}
-      {component.label}
-    </button>
-    {mode === "edit" && <span className="text-xs text-fg-3">{disabled ? <span className="text-warn">{disabled}</span> : <>Opens <b className="font-medium text-fg-2">{target.name}</b>{target.outside ? " · outside this App" : ""}</>}</span>}
-  </div>;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +231,7 @@ function DetailView(props: PageViewProps & { componentId: ComponentId; component
   if (!component.query) return <Unbound kind="detail" host={props} componentId={componentId} />;
   const result = entry.run?.results[component.query];
   const query = props.doc.queries[component.query];
-  const blocked = queryProblem(result, query?.connection, mode, props.openIntegrations);
+  const blocked = queryProblem(result, query && query.kind !== "script" ? query.connection : undefined, mode, props.openIntegrations);
   if (!result) return <DetailSkeleton />;
   if (blocked) return blocked;
   const record = result.status === "ok" ? result.rows[0] : undefined;
@@ -342,7 +309,7 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
   const header = title ? <div className="flex items-baseline gap-2"><h3 className="text-[13px] font-semibold text-fg">{title}</h3></div> : null;
 
   if (!result) return <div className="flex flex-col gap-2">{header}<TableSkeleton cols={Math.min(Math.max(columns.length, 3), 6)} label={`Loading ${title ?? "table"}`} /></div>;
-  const problem = queryProblem(result, query?.connection, mode, props.openIntegrations);
+  const problem = queryProblem(result, query && query.kind !== "script" ? query.connection : undefined, mode, props.openIntegrations);
   if (problem) return <div className="flex flex-col gap-2">{header}{problem}</div>;
   const ok = result as Extract<StudioQueryResult, { status: "ok" }>;
   const results = entry.run?.results ?? {};
@@ -448,14 +415,14 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
               {rowButtons.length > 0 && <td className={cx(td, "studio-actions sticky right-0 w-px bg-surface px-2 text-right whitespace-nowrap")} onClick={(e) => e.stopPropagation()}>
                 <span className="inline-flex gap-1.5">
                   {rowButtons.map((button, b) => {
-                    const resolved = resolveLink(doc, button.link, { params: entry.run?.params ?? {}, row });
-                    const disabled = resolved.kind === "disabled" ? resolved.reason : undefined;
+                    const resolved = button.link ? resolveLink(doc, button.link, { params: entry.run?.params ?? {}, row }) : undefined;
+                    const disabled = resolved?.kind === "disabled" ? resolved.reason : undefined;
                     return <button key={b} type="button" className="inline-flex min-h-7 items-center gap-1 rounded-[7px] border border-line-2 bg-surface pr-1.5 pl-2.5 text-xs font-medium text-fg transition-colors hover:bg-hover disabled:opacity-45"
                       disabled={mode !== "edit" && !!disabled} aria-disabled={mode === "edit" || undefined}
-                      title={disabled ?? (mode === "edit" ? `Opens ${targetName(props, button.link).name} in Preview and Live` : undefined)}
+                      title={disabled ?? (mode === "edit" && button.link ? `Opens ${targetName(props, button.link).name} in Preview and Live` : undefined)}
                       aria-label={`${button.label} for ${rowLabel}`}
                       onKeyDown={(e) => e.stopPropagation()}
-                      onClick={() => follow(button.link, row, key)}>
+                      onClick={() => { if (button.link) follow(button.link, row, key); }}>
                       {button.label}<ChevronRight size={13} className="shrink-0 text-fg-2" aria-hidden />
                     </button>;
                   })}
@@ -471,7 +438,7 @@ function TableView(props: PageViewProps & { componentId: ComponentId; component:
     </div>
     <TableFooter {...props} queryId={queryId} result={ok} rowTarget={rowTarget} />
     {brokenJoins.map(({ id, result: r }) => <p key={id} className="flex items-center gap-1.5 px-0.5 text-xs text-warn" role="status">
-      <TriangleAlert size={12} /> Some columns couldn’t load ({doc.queries[id]?.resource ?? "joined data"}): {r && "message" in r ? r.message : "unavailable"}. The rest of the table is current.
+      <TriangleAlert size={12} /> Some columns couldn’t load ({(() => { const q = doc.queries[id]; return q && isRecordsQuery(q) ? q.resource : "joined data"; })()}): {r && "message" in r ? r.message : "unavailable"}. The rest of the table is current.
     </p>)}
     {action && !actionHidden && <ActionBar {...props} componentId={componentId} table={table} selected={selected}
       selectedNames={rows.filter((row) => {

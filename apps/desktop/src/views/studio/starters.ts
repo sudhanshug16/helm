@@ -3,6 +3,7 @@ import {
   AppDocSchema,
   componentLinks,
   distinctKeys,
+  isRecordsQuery,
   localLinkTarget,
   newStudioId,
   type PageId,
@@ -136,22 +137,16 @@ export const STUDIO_STARTERS: readonly StudioStarter[] = [
 /** Distinct MCP connections an App reads or writes, in document order. */
 export function studioConnections(doc: AppDoc): string[] {
   const out = new Set<string>();
-  for (const q of Object.values(doc.queries)) out.add(q.connection);
+  for (const q of Object.values(doc.queries)) if (q.kind !== "script") out.add(q.connection);
   for (const c of Object.values(doc.components)) if (c.type === "table" && c.batchAction) out.add(c.batchAction.connection);
   return [...out];
 }
 
-/**
- * Point every query and batch action of a single-connection App at
- * `connection` (e.g. when the author picks a real server for a starter).
- * Returns a new document; ids and revision are unchanged. Throws on an invalid
- * connection id or when the App already uses more than one connection.
- */
 export function rebindStudioConnection(doc: AppDoc, connection: string): AppDoc {
   if (!StudioConnectionIdSchema.safeParse(connection).success) throw new Error(`"${connection}" is not a valid connection id.`);
   const used = studioConnections(doc);
   if (used.length > 1) throw new Error(`This App uses ${used.length} connections (${used.join(", ")}); rebind works on single-connection Apps.`);
-  const queries = Object.fromEntries(Object.entries(doc.queries).map(([id, q]) => [id, { ...q, connection }]));
+  const queries = Object.fromEntries(Object.entries(doc.queries).map(([id, q]) => [id, q.kind === "script" ? q : { ...q, connection }]));
   const components = Object.fromEntries(
     Object.entries(doc.components).map(([id, c]): [string, StudioComponent] => [
       id,
@@ -285,8 +280,8 @@ function rowsFor(ctx: SampleCtx, queryId: QueryId, params: StudioParamValues): S
   if (!q) return [];
   const parentRows = q.kind === "lookup" || q.kind === "aggregate" ? rowsFor(ctx, q.via.parent, params) : undefined;
   const generic = genericRows(ctx, queryId, q, params, parentRows);
-  const fixture = FIXTURES.resources[q.resource];
-  if (!fixture) return generic;
+  const fixture = isRecordsQuery(q) ? FIXTURES.resources[q.resource] : undefined;
+  if (!fixture || !isRecordsQuery(q)) return generic;
   const rows = fixtureRows(ctx, fixture, q, params, parentRows);
   if (q.kind === "aggregate") return rows;
   if (q.kind === "get" && rows.length === 0) return generic;
@@ -297,7 +292,8 @@ function rowsFor(ctx: SampleCtx, queryId: QueryId, params: StudioParamValues): S
 /** Rows from the query's own fields when no fixture knows the resource (protocol's synthetic generator), re-keyed onto the real parent rows. */
 function genericRows(ctx: SampleCtx, queryId: QueryId, q: StudioQuery, params: StudioParamValues, parentRows?: StudioRow[]): StudioRow[] {
   const result = sampleQueryResults(ctx.doc, q.pageId, { params, now: ctx.now, rows: GENERIC_LIST_ROWS, ...(ctx.metadata ? { metadata: ctx.metadata } : {}) })[queryId];
-  const rows = result?.status === "ok" ? result.rows.map((row) => realisticRow(row, q.resource)) : [];
+  const resName = isRecordsQuery(q) ? q.resource : q.kind === "tool" ? q.tool : q.automationId;
+  const rows = result?.status === "ok" ? result.rows.map((row) => realisticRow(row, resName)) : [];
   if (q.kind !== "lookup" && q.kind !== "aggregate") return satisfyFilters(rows, q, params);
   const keys = distinctKeys(parentRows ?? [], q.via.parentField);
   return keys.map((key, i) => {
@@ -417,7 +413,7 @@ function realisticRow(row: StudioRow, resource: string, prefix = ""): StudioRow 
 function fixtureRows(
   ctx: SampleCtx,
   res: FixtureResource,
-  q: StudioQuery,
+  q: Extract<StudioQuery, { kind: "list" | "lookup" | "aggregate" | "get" }>,
   params: StudioParamValues,
   parentRows: StudioRow[] | undefined,
 ): StudioRow[] {

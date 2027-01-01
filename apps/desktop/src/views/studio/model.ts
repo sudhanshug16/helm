@@ -3,6 +3,7 @@ import {
   type AppId,
   type ComponentId,
   componentLinks,
+  isRecordsQuery,
   type PageId,
   type QueryId,
   analyzeAppLinks,
@@ -152,20 +153,32 @@ export function componentTitle(doc: AppDoc, componentId: ComponentId): string {
     case "table": {
       if (c.title) return c.title;
       const q = c.query ? doc.queries[c.query] : undefined;
-      return q ? fieldLabel(q.resource) : "Table";
+      return q && isRecordsQuery(q) ? fieldLabel(q.resource) : "Table";
     }
-    case "text": {
-      const first = textBlocks(c.text)[0]?.text ?? "";
-      return first ? (first.length > 32 ? `${first.slice(0, 31)}…` : first) : "Text";
-    }
-    case "link":
-      return c.label;
     case "filters":
       return "Filters";
     case "detail": {
       const q = c.query ? doc.queries[c.query] : undefined;
-      return q ? `${fieldLabel(q.resource)} detail` : "Detail";
+      return q && isRecordsQuery(q) ? `${fieldLabel(q.resource)} detail` : "Detail";
     }
+    case "form":
+      return c.title ?? "Form";
+    case "section":
+      return c.title ?? "Section";
+    case "tabs":
+      return c.label ?? "Tabs";
+    case "columns":
+      return "Columns";
+    case "dialog":
+      return c.title;
+    case "code":
+      return c.title ?? "Custom view";
+    case "recordHistory":
+      return c.label ?? "History";
+    case "recordComments":
+      return c.label ?? "Comments";
+    case "media":
+      return c.label;
     case "widget":
       return c.label;
     case "custom":
@@ -291,6 +304,10 @@ function sampleQueryResult(
     const pageNo = Math.max(1, state.pages?.[queryId] ?? 1);
     const start = (pageNo - 1) * pageSize;
     return { status: "ok", rows: rows.slice(start, start + pageSize), page: pageNo, pageSize, hasMore: rows.length > start + pageSize };
+  }
+  if (q.kind === "tool" || q.kind === "script") {
+    const rows = studioSampleRows(doc, queryId, run.params, run.now, metadata);
+    return { status: "ok", rows };
   }
   const parent = run.results[q.via.parent];
   if (parent?.status !== "ok") return { status: "skipped", reason: "parent_unavailable" };
@@ -441,7 +458,7 @@ export function incomingLinks(doc: AppDoc): Map<PageId, IncomingLink[]> {
         if (!target || target === pageId) continue;
         const where = site.path === "rowLink" ? "row click"
           : site.path.startsWith("rowButtons.") && c.type === "table" ? `${c.rowButtons?.[Number(site.path.split(".")[1])]?.label ?? "Row"} button`
-          : c.type === "link" ? "link" : "cell link";
+          : c.type === "widget" && c.kind === "button" ? "button link" : "cell link";
         const list = out.get(target) ?? [];
         list.push({ pageId, componentId, where });
         out.set(target, list);
@@ -488,7 +505,7 @@ export function reconnectOptions(doc: AppDoc, pageId: PageId): ReconnectOption[]
     options.push({
       label: `Add a link on ${doc.pages[doc.homePageId]?.name ?? "Home"}`,
       detail: `A “${page.name}” link at the end of the page.`,
-      ops: [{ op: "addComponent", pageId: doc.homePageId, componentId: newComponentId(), component: { type: "link", label: `Open ${page.name}`.slice(0, 80), link: { kind: "page", pageId } } }],
+      ops: [{ op: "addComponent", pageId: doc.homePageId, componentId: newComponentId(), component: { type: "widget", kind: "button", label: `Open ${page.name}`.slice(0, 80), action: "link", link: { kind: "page", pageId } } }],
     });
   }
   return options;

@@ -283,6 +283,10 @@ export class PageRunner {
       if (!opened) this.set({ notice: { tone: "warn", text: "That Site is not installed." } });
       return opened;
     }
+    if (resolved.kind !== "page" || !resolved.appId) {
+      this.set({ loading: false, notice: { tone: "warn", text: "This link target isn’t available yet." } });
+      return false;
+    }
     let target = this.deps.docFor(resolved.appId);
     if (target === undefined && this.deps.loadDoc) {
       clearTimeout(this.debounce);

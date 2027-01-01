@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   type AppDoc,
   AppDocSchema,
+  ensureStableIds,
   type PageId,
   type StudioLivePageResult,
   type StudioOp,
@@ -492,7 +493,7 @@ function rebindOps(doc: AppDoc, connection: string): StudioOp[] {
 }
 
 const connectionsOf = (doc: AppDoc) =>
-  new Set([...Object.values(doc.queries).map((q) => q.connection), ...Object.values(doc.components).flatMap((c) => (c.type === "table" && c.batchAction ? [c.batchAction.connection] : []))]);
+  new Set([...Object.values(doc.queries).flatMap((q) => (q.kind !== "script" ? [q.connection] : [])), ...Object.values(doc.components).flatMap((c) => (c.type === "table" && c.batchAction ? [c.batchAction.connection] : []))]);
 
 // ---------------------------------------------------------------------------
 // The pilot
@@ -501,7 +502,7 @@ const connectionsOf = (doc: AppDoc) =>
 describe("Studio pilot: Orientations template against a No Scrubs-shaped MCP server", () => {
   let t: TestDaemon;
   let ns: Awaited<ReturnType<typeof startNoScrubs>>;
-  const template = AppDocSchema.parse(JSON.parse(readFileSync(TEMPLATE_PATH, "utf8")));
+  const template = ensureStableIds(AppDocSchema.parse(JSON.parse(readFileSync(TEMPLATE_PATH, "utf8"))));
   const ROLL = "pg_rollcall" as PageId;
   const ROSTER = "cmp_roster";
   let appId = "";

@@ -6,6 +6,7 @@
  * `node:` modules (`diag-log-node.ts` is left out for that reason).
  */
 export * from "./common";
+export * from "./canonical";
 export * from "./tool-format";
 export * from "./ids";
 export * from "./pending-id";

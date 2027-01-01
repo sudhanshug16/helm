@@ -4,9 +4,12 @@ import {
   type AppId,
   type ComponentId,
   ComponentIdSchema,
+  type HubAppId,
   type PageId,
+  pageAllComponentIds,
   type QueryId,
   QueryIdSchema,
+  isRecordsQuery,
   type StudioBatchAction,
   type StudioColumn,
   type StudioConnectionMetadata,
@@ -265,6 +268,21 @@ export function buildQueryCall(
   const q = doc.queries[queryId];
   if (!q) throw new Error(`Query ${queryId} does not exist.`);
   const state = ctx.state ?? {};
+  if (q.kind === "tool" || q.kind === "script") {
+    const args: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(q.args ?? {})) {
+      const resolved = resolveQueryValue(v, ctx.params, state);
+      if ("const" in v || !isEmptyValue(resolved)) args[k] = resolved;
+    }
+    if (q.kind === "tool") {
+      if (q.paging?.mode === "page") {
+        if (q.paging.pageArg) args[q.paging.pageArg] = state.pages?.[queryId] ?? 1;
+        if (q.paging.pageSizeArg) args[q.paging.pageSizeArg] = q.paging.pageSize ?? STUDIO_DEFAULT_PAGE_SIZE;
+      }
+      return { kind: "call", call: { connection: q.connection, tool: q.tool, args } };
+    }
+    return { kind: "call", call: { connection: "automation", tool: q.automationId, args } };
+  }
   const tool = STUDIO_READ_TOOLS[q.kind];
   const call = (args: Record<string, unknown>): StudioQueryCallPlan => ({ kind: "call", call: { connection: q.connection, tool, args } });
 
@@ -333,7 +351,24 @@ function effectiveSort(doc: AppDoc, queryId: QueryId, state: StudioPageState) {
  * `rows`, `records_get` returns the record itself.
  */
 export function normalizeQueryResult(query: StudioQuery, content: unknown): StudioQueryResult {
-  if (content === null || typeof content !== "object" || Array.isArray(content)) return { status: "error", message: "Tool returned no structured content." };
+  if (content === null || typeof content !== "object") return { status: "error", message: "Tool returned no structured content." };
+  if (query.kind === "tool" || query.kind === "script") {
+    const picked = query.resultPath ? readField(content, query.resultPath) : content;
+    if (Array.isArray(picked)) {
+      const rows = picked.filter((r): r is StudioRow => r !== null && typeof r === "object" && !Array.isArray(r));
+      return { status: "ok", rows };
+    }
+    if (picked && typeof picked === "object") {
+      const obj = picked as Record<string, unknown>;
+      const list = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.rows) ? obj.rows : null;
+      if (list && list.every((r) => r !== null && typeof r === "object" && !Array.isArray(r))) {
+        return { status: "ok", rows: list as StudioRow[], ...(obj.hasMore === true ? { hasMore: true } : {}) };
+      }
+      return { status: "ok", rows: [obj] };
+    }
+    return { status: "error", message: "Source reply had no rows." };
+  }
+  if (Array.isArray(content)) return { status: "error", message: "Tool returned no structured content." };
   const body = content as Record<string, unknown>;
   if (query.kind === "get") return { status: "ok", rows: [body] };
   const rows = Array.isArray(body.items) ? body.items : Array.isArray(body.rows) ? body.rows : null;
@@ -501,7 +536,8 @@ export function buildBatchActionCall(
 // ---------------------------------------------------------------------------
 
 export type StudioResolvedLink =
-  | { kind: "page"; appId: AppId; pageId?: PageId; params: Record<string, StudioScalar> }
+  | { kind: "page"; appId?: AppId; hubAppId?: HubAppId; pageId?: PageId; params: Record<string, StudioScalar> }
+  | { kind: "record"; connection: string; resource: string; id: StudioScalar }
   | { kind: "site"; siteId: string }
   | { kind: "url"; url: string }
   | { kind: "disabled"; reason: string };
@@ -520,12 +556,17 @@ export function resolveLink(
   ctx: { params: StudioParamValues; row?: StudioRow; value?: unknown },
 ): StudioResolvedLink {
   if (link.kind === "site") return { kind: "site", siteId: link.siteId };
+  if (link.kind === "record") {
+    const id = resolveLinkValue(link.id, ctx);
+    if (id === undefined || isEmptyValue(id)) return { kind: "disabled", reason: "Missing record id." };
+    return { kind: "record", connection: link.connection, resource: link.resource, id };
+  }
   if (link.kind === "mailto" || link.kind === "tel") {
     const value = typeof ctx.value === "string" ? ctx.value.trim() : typeof ctx.value === "number" ? String(ctx.value) : "";
     if (link.kind === "mailto") return EMAIL.test(value) ? { kind: "url", url: `mailto:${value}` } : { kind: "disabled", reason: "No email address." };
     return PHONE.test(value) ? { kind: "url", url: `tel:${value.replace(/[^0-9+]/g, "")}` } : { kind: "disabled", reason: "No phone number." };
   }
-  const local = link.kind === "page" || link.appId === doc.id;
+  const local = link.kind === "page" || (link.appId !== undefined && link.appId === doc.id);
   const pageId = link.kind === "page" ? link.pageId : (link.pageId ?? (local ? doc.homePageId : undefined));
   if (local && (!pageId || !doc.pages[pageId])) return { kind: "disabled", reason: "This page was removed." };
   const params: Record<string, StudioScalar> = {};
@@ -539,7 +580,13 @@ export function resolveLink(
       if (param.required !== false && isEmptyValue(params[name])) return { kind: "disabled", reason: `Missing ${name}.` };
     }
   }
-  return { kind: "page", appId: link.kind === "app" ? link.appId : doc.id, ...(pageId ? { pageId } : {}), params };
+  return {
+    kind: "page",
+    ...(link.kind === "app" ? (link.appId ? { appId: link.appId } : {}) : { appId: doc.id }),
+    ...(link.kind === "app" && link.hubAppId ? { hubAppId: link.hubAppId } : {}),
+    ...(pageId ? { pageId } : {}),
+    params,
+  };
 }
 
 function resolveLinkValue(value: StudioLinkValue, ctx: { params: StudioParamValues; row?: StudioRow }): StudioScalar | undefined {
@@ -566,12 +613,12 @@ export function sampleQueryResults(
   const random = mulberry32(1);
   const reads = pathsReadOnPage(doc, pageId);
   const results: Record<QueryId, StudioQueryResult> = {};
-  const metaOf = (q: StudioQuery) => opts.metadata?.find((m) => m.connection === q.connection);
+  const metaOf = (q: StudioQuery) => isRecordsQuery(q) || q.kind === "tool" ? opts.metadata?.find((m) => m.connection === q.connection) : undefined;
 
   const value = (q: StudioQuery, path: string, i: number): unknown => {
     const [first = "", second] = path.split(".");
     const meta = metaOf(q);
-    let resource = meta?.resources.find((r) => r.resource === q.resource);
+    let resource = isRecordsQuery(q) ? meta?.resources.find((r) => r.resource === q.resource) : undefined;
     let column = first;
     if (second !== undefined) {
       const include = resource?.includes.find((inc) => inc.name === first);
@@ -611,8 +658,8 @@ export function sampleQueryResults(
   for (const stage of planPageQueries(doc, pageId).stages) {
     for (const queryId of stage) {
       const q = doc.queries[queryId] as StudioQuery;
-      if (q.kind === "list") {
-        const pageSize = q.pageSize ?? STUDIO_DEFAULT_PAGE_SIZE;
+      if (q.kind === "list" || q.kind === "tool" || q.kind === "script") {
+        const pageSize = (q.kind === "list" ? q.pageSize : q.kind === "tool" ? q.paging?.pageSize : undefined) ?? STUDIO_DEFAULT_PAGE_SIZE;
         const count = Math.min(opts.rows ?? 5, pageSize);
         results[queryId] = { status: "ok", rows: Array.from({ length: count }, (_, i) => makeRow(queryId, q, i)), page: 1, pageSize, hasMore: false };
       } else if (q.kind === "get") {
@@ -655,8 +702,8 @@ function pathsReadOnPage(doc: AppDoc, pageId: PageId) {
     if (!set) byQuery.set(queryId, (set = new Set()));
     set.add(path);
   };
-  for (const q of Object.values(doc.queries)) if (q.pageId === pageId && q.kind !== "list" && q.kind !== "get") read(q.via.parent, q.via.parentField);
-  for (const componentId of doc.pages[pageId]?.components ?? []) {
+  for (const q of Object.values(doc.queries)) if (q.pageId === pageId && (q.kind === "lookup" || q.kind === "aggregate")) read(q.via.parent, q.via.parentField);
+  for (const componentId of pageAllComponentIds(doc, pageId)) {
     const c = doc.components[componentId];
     if (!c) continue;
     const rowSource = "query" in c ? c.query : undefined;

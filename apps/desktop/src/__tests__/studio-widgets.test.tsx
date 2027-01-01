@@ -276,7 +276,7 @@ describe("Studio bindings, displays and custom compositions", () => {
   test("markdown renders formatting without links, images or HTML; images load only in Live", async () => {
     const doc = makeDoc({
       [cmp("notes0001")]: { type: "widget", kind: "markdown", label: "Notes", text: "**Bold** [site](https://evil.example) ![x](https://img.example/a.png) <script>alert(1)</script>" },
-      [cmp("image0001")]: { type: "widget", kind: "image", label: "Store front", src: "https://images.example.com/store.png", height: 120 },
+      [cmp("image0001")]: { type: "media", kind: "photo", label: "Store front", src: "https://images.example.com/store.png", height: 120 },
     });
     const preview = render(sampleRunner(doc), "preview");
     expect(preview).toContain("<strong>Bold</strong>");

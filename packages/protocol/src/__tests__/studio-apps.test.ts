@@ -177,7 +177,7 @@ const exampleOps: StudioOp[] = [
       },
     },
   },
-  { op: "addComponent", pageId: ROLL, componentId: C.back, component: { type: "link", label: "All sessions", link: { kind: "page", pageId: HOME } } },
+  { op: "addComponent", pageId: ROLL, componentId: C.back, component: { type: "widget", kind: "button", label: "All sessions", action: "link", link: { kind: "page", pageId: HOME } } },
 ];
 
 const metadata: StudioConnectionMetadata = StudioConnectionMetadataSchema.parse({
@@ -365,8 +365,8 @@ describe("validator rejects unsafe or broken documents", () => {
         componentId: C.roster,
         component: { ...roster, batchAction: { ...roster.batchAction!, tool: "records_query", input: { a: { selection: true }, b: { selection: true } } } },
       },
-      { op: "updateComponent", componentId: C.back, component: { type: "link", label: "Mail", link: { kind: "mailto" } } },
-      { op: "addComponent", pageId: ROLL, componentId: "cmp_rowlink1", component: { type: "link", label: "x", link: { kind: "page", pageId: ROLL, params: { sessionId: { row: "id" } } } } },
+      { op: "updateComponent", componentId: C.back, component: { type: "widget", kind: "button", label: "Mail", action: "link", link: { kind: "mailto" } } },
+      { op: "addComponent", pageId: ROLL, componentId: "cmp_rowlink1", component: { type: "widget", kind: "button", label: "x", action: "link", link: { kind: "page", pageId: ROLL, params: { sessionId: { row: "id" } } } } },
     ]);
     expect(codes(doc)).toEqual(
       expect.arrayContaining(["error:unsafe_action_tool", "error:invalid_action", "error:link_not_allowed", "error:row_outside_row_context"]),
@@ -389,8 +389,8 @@ describe("validator rejects unsafe or broken documents", () => {
 
   test("cross-app and site links to unknown targets warn", () => {
     const doc = withOps([
-      { op: "addComponent", pageId: HOME, componentId: "cmp_xapp0001", component: { type: "link", label: "Other", link: { kind: "app", appId: "app_other001" } } },
-      { op: "addComponent", pageId: HOME, componentId: "cmp_site0001", component: { type: "link", label: "Docs", link: { kind: "site", siteId: "docs" } } },
+      { op: "addComponent", pageId: HOME, componentId: "cmp_xapp0001", component: { type: "widget", kind: "button", label: "Other", action: "link", link: { kind: "app", appId: "app_other001" } } },
+      { op: "addComponent", pageId: HOME, componentId: "cmp_site0001", component: { type: "widget", kind: "button", label: "Docs", action: "link", link: { kind: "site", siteId: "docs" } } },
     ]);
     expect(codes(doc, { apps: {}, sites: [] })).toEqual(["warning:link_target_unknown", "warning:link_target_unknown"]);
   });

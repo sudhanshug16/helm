@@ -7,7 +7,7 @@ export const SAMPLE_CONNECTION = "sample-data";
 /** This is the only automatic rewrite. Existing real bindings stay intact. */
 export function bindSample(draft: AppDoc, connection: string): AppDoc {
   const doc = structuredClone(draft);
-  for (const query of Object.values(doc.queries)) if (query.connection === SAMPLE_CONNECTION) query.connection = connection;
+  for (const query of Object.values(doc.queries)) if (query.kind !== "script" && query.connection === SAMPLE_CONNECTION) query.connection = connection;
   for (const c of Object.values(doc.components)) {
     if (c.type === "table" && c.batchAction?.connection === SAMPLE_CONNECTION) c.batchAction.connection = connection;
   }

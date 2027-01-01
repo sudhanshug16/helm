@@ -341,7 +341,7 @@ function exampleOps(home: string): StudioOp[] {
         },
       },
     },
-    { op: "addComponent", pageId: ROLL, componentId: C.back, component: { type: "link", label: "All sessions", link: { kind: "page", pageId: home as `pg_${string}` } } },
+    { op: "addComponent", pageId: ROLL, componentId: C.back, component: { type: "widget", kind: "button", label: "All sessions", action: "link", link: { kind: "page", pageId: home as `pg_${string}` } } },
   ];
 }
 

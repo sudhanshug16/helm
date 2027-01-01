@@ -203,7 +203,7 @@ describe("Reusable custom definitions", () => {
 
   test("an anchored edit can create or update its own definition, shared edits need app scope", () => {
     expect(checkProposalScope(doc, anchor, [update]).ok).toBe(true);
-    const blank = build({ cmp_card: { type: "text", text: "" } });
+    const blank = build({ cmp_card: { type: "widget", kind: "markdown", label: "Note", text: "" } });
     expect(checkProposalScope(blank, anchor, [define]).ok).toBe(false);
     expect(checkProposalScope(blank, anchor, [define, { op: "updateComponent", componentId: anchor.componentId, component: instance }]).ok).toBe(true);
     const shared = build({ cmp_card: instance, cmp_copy: instance }, {}, doc.definitions);

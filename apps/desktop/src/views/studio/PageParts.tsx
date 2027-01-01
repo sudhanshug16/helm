@@ -46,9 +46,10 @@ export function targetName(props: Pick<PageHost, "doc" | "appNames" | "siteNames
   const { doc } = props;
   if (link.kind === "page") return { name: doc.pages[link.pageId]?.name ?? "Removed page", outside: false };
   if (link.kind === "app") {
-    if (link.appId === doc.id) return { name: doc.pages[link.pageId ?? doc.homePageId]?.name ?? "Removed page", outside: false };
-    return { name: props.appNames?.[link.appId] ?? "Another App", outside: true };
+    if (link.appId && link.appId === doc.id) return { name: doc.pages[link.pageId ?? doc.homePageId]?.name ?? "Removed page", outside: false };
+    return { name: (link.appId ? props.appNames?.[link.appId] : undefined) ?? link.hubAppId ?? "Another App", outside: true };
   }
+  if (link.kind === "record") return { name: link.resource, outside: false };
   if (link.kind === "site") return { name: props.siteNames?.[link.siteId] ?? link.siteId, outside: true };
   return { name: link.kind === "mailto" ? "Email" : "Phone", outside: true };
 }

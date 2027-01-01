@@ -8,6 +8,7 @@ import {
   checkProposalScope,
   type ComponentId,
   componentQueryRefs,
+  isRecordsQuery,
   studioAttachedIds,
   describeStudioOp,
   type ModelConfig,
@@ -323,14 +324,20 @@ function checkGrants(doc: AppDoc, ops: readonly StudioOp[], ctx: ProposalCheckCo
     const op = ops[i] as StudioOp;
     if (op.op === "upsertQuery") {
       const prev = queries.get(op.queryId);
-      if (!allowed.has(op.query.connection) && (ctx.automatic || prev?.connection !== op.query.connection)) {
-        return { opIndex: i, message: `The App Builder is not granted MCP connection "${op.query.connection}".` };
-      }
-      if (ctx.automatic && prev && prev.connection !== op.query.connection) {
-        return { opIndex: i, message: "The edit tried to switch an existing query to a different MCP server. Keep its current connection." };
-      }
-      if (ctx.automatic && !prev && !ctx.namedConnectionIds?.includes(op.query.connection) && ctx.metadata.filter((m) => m.resources.some((r) => r.resource === op.query.resource)).length > 1) {
-        return { opIndex: i, message: `Several MCP servers have ${op.query.resource}. Name the server to use in Chat.` };
+      if (op.query.kind !== "script") {
+        const prevConn = prev && prev.kind !== "script" ? prev.connection : undefined;
+        if (!allowed.has(op.query.connection) && (ctx.automatic || prevConn !== op.query.connection)) {
+          return { opIndex: i, message: `The App Builder is not granted MCP connection "${op.query.connection}".` };
+        }
+        if (ctx.automatic && prevConn && prevConn !== op.query.connection) {
+          return { opIndex: i, message: "The edit tried to switch an existing query to a different MCP server. Keep its current connection." };
+        }
+        if (ctx.automatic && !prev && isRecordsQuery(op.query) && !ctx.namedConnectionIds?.includes(op.query.connection)) {
+          const resName = op.query.resource;
+          if (ctx.metadata.filter((m) => m.resources.some((r) => r.resource === resName)).length > 1) {
+            return { opIndex: i, message: `Several MCP servers have ${resName}. Name the server to use in Chat.` };
+          }
+        }
       }
       queries.set(op.queryId, op.query);
     }
@@ -342,8 +349,9 @@ function checkGrants(doc: AppDoc, ops: readonly StudioOp[], ctx: ProposalCheckCo
       if (ctx.automatic) {
         for (const ref of componentQueryRefs(op.component)) {
           const query = queries.get(ref);
-          const existingSample = query?.connection === SAMPLE_CONNECTION && prev && componentQueryRefs(prev).includes(ref);
-          if (query && !existingSample && !allowed.has(query.connection)) {
+          if (!query || query.kind === "script") continue;
+          const existingSample = query.connection === SAMPLE_CONNECTION && prev && componentQueryRefs(prev).includes(ref);
+          if (!existingSample && !allowed.has(query.connection)) {
             return { opIndex: i, message: `The App Builder cannot use MCP connection "${query.connection}". Check the agent’s access and try again.` };
           }
         }
@@ -416,7 +424,7 @@ function fitMetadata<T>(items: T[], budget: number, compact?: (item: T) => T): T
 
 /** Bound metadata so the request stays small. Resources the App uses come first. */
 function trimMetadata(doc: AppDoc, meta: StudioConnectionMetadata, budget: number): unknown {
-  const used = new Set(Object.values(doc.queries).filter((q) => q.connection === meta.connection).map((q) => q.resource));
+  const used = new Set(Object.values(doc.queries).filter(isRecordsQuery).filter((q) => q.connection === meta.connection).map((q) => q.resource));
   const priority = new Set(STUDIO_RESERVED_TOOLS);
   for (const c of Object.values(doc.components)) {
     if (c.type === "table" && c.batchAction?.connection === meta.connection) priority.add(c.batchAction.tool);

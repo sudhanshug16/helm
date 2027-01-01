@@ -2,9 +2,9 @@ import { useState } from "react";
 import {
   ALargeSmall, AlignJustify, Badge, Calendar, CalendarClock, CalendarRange, ChartArea, ChartColumn, ChartLine, ChartPie, ChevronRight, ChevronsUpDown,
   CircleAlert, CircleDot, Clock, Columns3, Component, Donut, FileText, Gauge, GripVertical, Hash, Heading, Image, Kanban, LayoutGrid,
-  Link2, List, ListChecks, ListFilter, Mail, Map, Minus, MousePointerClick, Palette, Search, SeparatorVertical, SlidersHorizontal,
-  SquareCheck, Star, Table2, TextCursorInput, ToggleLeft, TrendingUp, Type,
-  Braces, CalendarDays, FileCode2, History, ListCollapse, PanelTop, Tags,
+  List, ListChecks, ListFilter, Mail, Map, MessageSquare, Minus, MousePointerClick, Palette, Search, SeparatorVertical, SlidersHorizontal,
+  SquareCheck, Star, Table2, TextCursorInput, ToggleLeft, TrendingUp,
+  Braces, CalendarDays, FileCode2, History, ListCollapse, PanelTop, Tags, LayoutPanelTop, SquareStack, ClipboardList,
 } from "lucide-react";
 import {
   createStudioComponent, createStudioDefinition, newStudioId, STUDIO_COMPONENT_CATALOG, STUDIO_LIMITS, studioCatalogType,
@@ -14,11 +14,13 @@ import { cx, Modal } from "../../components/ui";
 import { componentTitle, newComponentId, requiredParams } from "./model";
 
 const icons = {
-  table: Table2, detail: FileText, filters: ListFilter, text: Type, link: Link2, switch: ToggleLeft, checkbox: SquareCheck,
+  table: Table2, detail: FileText, filters: ListFilter, form: ClipboardList, section: LayoutPanelTop, tabs: PanelTop, columns: Columns3, dialog: SquareStack,
+  code: FileCode2, recordHistory: History, recordComments: MessageSquare, media: Image,
+  switch: ToggleLeft, checkbox: SquareCheck,
   textInput: TextCursorInput, search: Search, textarea: AlignJustify, email: Mail, color: Palette, number: Hash, slider: SlidersHorizontal,
   rating: Star, date: Calendar, time: Clock, dateTime: CalendarClock, dateRange: CalendarRange, select: ChevronsUpDown,
   multiselect: ListChecks, radio: CircleDot, segmented: Columns3, button: MousePointerClick, heading: Heading, markdown: ALargeSmall,
-  badge: Badge, alert: CircleAlert, image: Image, divider: Minus, spacer: SeparatorVertical, progress: Gauge, stat: TrendingUp,
+  badge: Badge, alert: CircleAlert, divider: Minus, spacer: SeparatorVertical, progress: Gauge, stat: TrendingUp,
   list: List, cards: LayoutGrid, kanban: Kanban, barChart: ChartColumn, lineChart: ChartLine, areaChart: ChartArea, pieChart: ChartPie,
   donutChart: Donut, map: Map, custom: Component,
   calendar: CalendarDays, timeline: History, recordTabs: PanelTop, accordion: ListCollapse, tagList: Tags, jsonExplorer: Braces, codeViewer: FileCode2,
@@ -45,8 +47,8 @@ export function insertOps(doc: AppDoc, pageId: PageId, item: InsertItem, index: 
   }
   const componentId = newComponentId();
   const component = createStudioComponent(type, pageId, definitionId);
-  if (component.type === "text" && !doc.pages[pageId]?.components.length) component.text = `# ${doc.pages[pageId]?.name}`;
-  if (component.type === "link") {
+  if (component.type === "widget" && component.kind === "markdown" && !doc.pages[pageId]?.components.length) component.text = `# ${doc.pages[pageId]?.name}`;
+  if (component.type === "widget" && component.kind === "button" && component.action === "link") {
     const target = (Object.keys(doc.pages) as PageId[]).find((id) => id !== pageId && !requiredParams(doc, id).length) ?? doc.homePageId;
     component.link = { kind: "page", pageId: target };
     component.label = `Open ${doc.pages[target]?.name ?? "Home"}`.slice(0, 80);

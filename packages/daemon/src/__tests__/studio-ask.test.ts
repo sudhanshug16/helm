@@ -16,7 +16,7 @@ afterEach(async () => {
 
 const app = { kind: "app" } as const;
 const anchor = { kind: "component", componentId: "cmp_title" } as const;
-const change = (text: string): StudioOp => ({ op: "updateComponent", componentId: anchor.componentId, component: { type: "text", text } });
+const change = (text: string): StudioOp => ({ op: "updateComponent", componentId: anchor.componentId, component: { type: "widget", kind: "markdown", label: "Title", text } });
 const reply = (summary: string, ...ops: StudioOp[]) => ({ text: JSON.stringify({ summary, ops }) });
 const context = (req: LlmRequest) => {
   const content = req.messages[0]!.content[0]!;
@@ -29,7 +29,7 @@ async function setup() {
   active = true;
   const { draft } = t.daemon.studio.create({ name: "Home" });
   const { id: appId, homePageId: pageId } = draft;
-  const add = (componentId: `cmp_${string}`): StudioOp => ({ op: "addComponent", componentId, pageId, component: { type: "text", text: "Untitled" } });
+  const add = (componentId: `cmp_${string}`): StudioOp => ({ op: "addComponent", componentId, pageId, component: { type: "widget", kind: "markdown", label: "Note", text: "Untitled" } });
   const save = (...ops: StudioOp[]) => t.daemon.studio.save({ appId, baseRevision: t.daemon.studio.draft(appId).revision, ops });
   const ask = async (prompt: string, target: StudioSuggestAnchor = anchor) => {
     const input = { prompt, appId, anchor: target, baseRevision: t.daemon.studio.draft(appId).revision };
@@ -192,7 +192,7 @@ describe("studio.ask and studio.chat", () => {
     const first = await ask("First");
     const second = await ask("Second");
     const other = await ask("Other", { kind: "component", componentId: "cmp_other" });
-    save(add("cmp_footer"), { op: "updateComponent", componentId: "cmp_other", component: { type: "text", text: "Manual" } });
+    save(add("cmp_footer"), { op: "updateComponent", componentId: "cmp_other", component: { type: "widget", kind: "markdown", label: "Note", text: "Manual" } });
     model.release();
     expect(await wait(first.id)).toMatchObject({ status: "applied", revision: 3 });
     expect(await wait(second.id)).toMatchObject({ status: "applied", baseRevision: 3, revision: 4 });
@@ -282,7 +282,7 @@ describe("Ask source selection", () => {
     save({ op: "addComponent", componentId: "cmp_title", pageId, component: { type: "table", columns: [] } });
     expect(await wait((await ask("Show payments from alternate MCP")).id)).toMatchObject({ status: "applied" });
     expect(get().draft.queries.qry_orders).toEqual(original);
-    expect(get().draft.queries.qry_payments?.connection).toBe("alternate");
+    expect(get().draft.queries.qry_payments).toMatchObject({ connection: "alternate" });
     const revision = get().draft.revision;
     expect((await t.rpc("studio.publish", { appId, revision })).ok).toBe(true);
     expect(calls.every((c) => c.startsWith("schema_describe "))).toBe(true);
@@ -374,15 +374,15 @@ describe("Ask source selection", () => {
   test("several attachments allow only selected components on the current page", async () => {
     const { appId, add, ask, save, wait, get } = await setup();
     save(add("cmp_title"), add("cmp_footer"), add("cmp_other"), { op: "addPage", pageId: "pg_second", name: "Second" },
-      { op: "addComponent", pageId: "pg_second", componentId: "cmp_remote", component: { type: "text", text: "Other page" } });
+      { op: "addComponent", pageId: "pg_second", componentId: "cmp_remote", component: { type: "widget", kind: "markdown", label: "Other", text: "Other page" } });
     const both = { ...anchor, additionalComponentIds: ["cmp_footer"] } satisfies StudioSuggestAnchor;
     for (const additionalComponentIds of [["cmp_remote"], ["cmp_title"]]) {
       const result = await t.rpcRaw("studio.ask", { appId, baseRevision: 1, prompt: "Update both", anchor: { ...anchor, additionalComponentIds } });
       expect(result.body.ok).toBe(false);
     }
     t.llm.setScript([
-      reply("Both edited.", change("One"), { op: "updateComponent", componentId: "cmp_footer", component: { type: "text", text: "Two" } }),
-      reply("Outside", { op: "updateComponent", componentId: "cmp_other", component: { type: "text", text: "Three" } }),
+      reply("Both edited.", change("One"), { op: "updateComponent", componentId: "cmp_footer", component: { type: "widget", kind: "markdown", label: "Footer", text: "Two" } }),
+      reply("Outside", { op: "updateComponent", componentId: "cmp_other", component: { type: "widget", kind: "markdown", label: "Other", text: "Three" } }),
     ]);
     expect(await wait((await ask("Update both", both)).id)).toMatchObject({ status: "applied", anchor: both });
     expect(context(t.llm.requests[0]!).anchor.selectedComponents.map((c: { id: string }) => c.id)).toEqual(["cmp_title", "cmp_footer"]);
@@ -426,7 +426,7 @@ describe("Ask source selection", () => {
     expect(await wait((await ask(prompt, app)).id)).toMatchObject({ status: "failed", error: expect.stringContaining("imaginary") });
     expect(get().draft.revision).toBe(0);
     expect(await wait((await ask(prompt, app)).id)).toMatchObject({ status: "applied", revision: 1 });
-    expect(get().draft.queries.qry_orders?.connection).toBe("primary");
+    expect(get().draft.queries.qry_orders).toMatchObject({ connection: "primary" });
     expect(new Set(tools)).toEqual(new Set(["unrelated", "primary"]));
     expect(calls.every((c) => c.startsWith("schema_describe "))).toBe(true);
     expect(calls).toContain("schema_describe primary orders");
@@ -450,7 +450,7 @@ describe("Ask source selection", () => {
     expect(await wait((await ask("Use alternate", app)).id)).toMatchObject({ status: "applied" });
     expect(context(t.llm.requests[0]!).previous[0].prompt).toBe(first.prompt);
     expect(await wait((await ask("Rename it", app)).id)).toMatchObject({ status: "applied" });
-    expect(get().draft.queries.qry_orders?.connection).toBe("alternate");
+    expect(get().draft.queries.qry_orders).toMatchObject({ connection: "alternate" });
     expect(tools).toEqual(["alternate", "alternate"]);
   });
 
@@ -493,7 +493,7 @@ describe("Ask source selection", () => {
     expect(get().draft.revision).toBe(1);
     expect(await wait((await ask(prompt)).id)).toMatchObject({ status: "applied", revision: 2 });
     expect(context(t.llm.requests[0]!).connections).toEqual([{ id: "primary", name: "primary" }]);
-    expect(get().draft.queries.qry_orders?.connection).toBe("primary");
+    expect(get().draft.queries.qry_orders).toMatchObject({ connection: "primary" });
   });
 
   test("widget anchors may read a table's list but cannot rewrite that shared query", async () => {

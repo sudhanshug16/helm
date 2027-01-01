@@ -360,7 +360,7 @@ function TableView({ host, cid, component }: { host: Host; cid: ComponentId; com
                 {component.rowButtons?.length ? (
                   <View style={s.actions}>
                     {component.rowButtons.map((button, buttonIndex) => (
-                      <LinkButton key={buttonIndex} host={host} link={button.link} label={button.label} row={row} size="sm" />
+                      button.link ? <LinkButton key={buttonIndex} host={host} link={button.link} label={button.label} row={row} size="sm" /> : null
                     ))}
                   </View>
                 ) : null}
@@ -697,12 +697,6 @@ function WidgetView({ host, cid, c: widget }: { host: Host; cid: ComponentId; c:
       if (widget.kind === "badge") return <View style={{ alignItems: "flex-start" }}><Chip label={text || "—"} tone={toneOf(widget.tone)} selected /></View>;
       return <Banner tone={toneOf(widget.tone ?? "accent")} title={widget.label} body={text} />;
     }
-    case "image": {
-      if (notice) return notice;
-      const src = studioImageSource(bound) ?? studioImageSource(widget.src);
-      if (!src) return <Text style={s.muted}>{widget.label}: no image.</Text>;
-      return <Image accessibilityLabel={widget.label} source={{ uri: src }} resizeMode="cover" style={{ width: "100%", height: widget.height ?? 180, borderRadius: 12, backgroundColor: c.panelAlt }} />;
-    }
     case "divider":
       return <View style={{ paddingVertical: Math.round((widget.height ?? 8) / 2) }}><View style={{ height: 1, backgroundColor: c.line }} /></View>;
     case "spacer":
@@ -918,13 +912,17 @@ function ComponentView({ host, cid }: { host: Host; cid: ComponentId }) {
   const component = host.doc.components[cid];
   if (!component) return null;
   switch (component.type) {
-    case "text": return <MarkdownText text={component.text} />;
-    case "link": return <View style={{ alignItems: "flex-start" }}><LinkButton host={host} link={component.link} label={component.label} /></View>;
     case "filters": return <FiltersView host={host} cid={cid} component={component} />;
     case "detail": return <DetailView host={host} component={component} />;
     case "table": return <TableView host={host} cid={cid} component={component} />;
+    case "media": {
+      const src = studioImageSource(component.src);
+      if (!src) return <Text style={{ opacity: 0.7 }}>{component.label}: no image.</Text>;
+      return <Image accessibilityLabel={component.label} source={{ uri: src }} resizeMode="cover" style={{ width: "100%", height: component.height ?? 180, borderRadius: 12 }} />;
+    }
     case "widget": return <WidgetView host={host} cid={cid} c={component} />;
     case "custom": return <CustomView host={host} c={component} />;
+    default: return null;
   }
 }
 
@@ -1034,6 +1032,8 @@ export default function StudioAppScreen() {
           Linking.openURL(resolved.url).catch(() => setFeedback({ text: "No app can open that link", error: true }));
         } else if (resolved.kind === "site") {
           setFeedback({ text: "Web Apps open in Helm Desktop" });
+        } else if (resolved.kind === "record") {
+          setFeedback({ text: `Open ${resolved.resource} #${resolved.id}` });
         } else {
           setFeedback({ text: resolved.reason, error: true });
         }

@@ -12,6 +12,7 @@ import {
   createBlankApp,
   describeStudioOp,
   HELM_MCP_META_KEY,
+  isRecordsQuery,
   isRowSelectable,
   isWindowOpen,
   normalizeQueryResult,
@@ -674,7 +675,7 @@ export class StudioService {
       .map((id) => [id, doc.components[id]] as const)
       .filter((entry): entry is readonly [ComponentId, StudioTableComponent] => entry[1]?.type === "table");
     const connections = unique([
-      ...plan.stages.flat().map((id) => doc.queries[id]!.connection),
+      ...plan.stages.flat().flatMap((id) => { const q = doc.queries[id]; return q && q.kind !== "script" ? [q.connection] : []; }),
       ...tables.flatMap(([, t]) => (t.batchAction ? [t.batchAction.connection] : [])),
     ]);
     const access = new Map<string, ToolAccess>();
@@ -686,6 +687,9 @@ export class StudioService {
     const results: Partial<Record<QueryId, StudioQueryResult>> = {};
     const runQuery = async (queryId: QueryId): Promise<StudioQueryResult> => {
       const q = doc.queries[queryId]!;
+      if (q.kind === "script") {
+        return { status: "unavailable", reason: "tool_missing", message: `Script source "${q.automationId}" requires the apps runtime.` };
+      }
       const acc = access.get(q.connection);
       if (!acc || acc.status === "unavailable") {
         return { status: "unavailable", reason: acc?.reason ?? "connection_missing", message: acc?.message ?? `No MCP connection "${q.connection}".` };
@@ -1024,20 +1028,20 @@ const unique = <T>(values: Iterable<T>): T[] => [...new Set(values)];
 /** Connections an App reads from or acts on. */
 export function appConnections(doc: AppDoc): string[] {
   return unique([
-    ...Object.values(doc.queries).map((q) => q.connection),
+    ...Object.values(doc.queries).flatMap((q) => (q.kind !== "script" ? [q.connection] : [])),
     ...Object.values(doc.components).flatMap((c) => (c.type === "table" && c.batchAction ? [c.batchAction.connection] : [])),
   ]).sort();
 }
 
 function resourcesUsed(doc: AppDoc, connection: string): string[] {
-  return unique(Object.values(doc.queries).filter((q) => q.connection === connection).map((q) => q.resource));
+  return unique(Object.values(doc.queries).filter(isRecordsQuery).filter((q) => q.connection === connection).map((q) => q.resource));
 }
 
 /** Per resource, the includes the App's queries load or filter/join/aggregate through (e.g. `applicant_detail.application_status`). */
 function includesUsed(doc: AppDoc, connection: string): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
   for (const q of Object.values(doc.queries)) {
-    if (q.connection !== connection) continue;
+    if (!isRecordsQuery(q) || q.connection !== connection) continue;
     const names = out.get(q.resource) ?? new Set<string>();
     const through = (path: string | undefined) => {
       const [head, rest] = (path ?? "").split(".");
@@ -1055,7 +1059,7 @@ function includesUsed(doc: AppDoc, connection: string): Map<string, Set<string>>
 /** Where a publish issue about `connection` (optionally one resource) points: its first query, else its first action. */
 function firstUse(doc: AppDoc, connection: string, resource?: string): Pick<StudioIssue, "path" | "queryId" | "componentId"> {
   const query = (Object.entries(doc.queries) as [QueryId, AppDoc["queries"][QueryId]][])
-    .find(([, q]) => q.connection === connection && (resource === undefined || q.resource === resource));
+    .find(([, q]) => q.kind !== "script" && q.connection === connection && (resource === undefined || (isRecordsQuery(q) && q.resource === resource)));
   if (query) return { path: `queries.${query[0]}`, queryId: query[0] };
   const action = (Object.entries(doc.components) as [ComponentId, AppDoc["components"][ComponentId]][])
     .find(([, c]) => c.type === "table" && c.batchAction?.connection === connection);
@@ -1066,7 +1070,7 @@ function firstUse(doc: AppDoc, connection: string, resource?: string): Pick<Stud
 function issueConnections(doc: AppDoc, issue: StudioIssue): string[] {
   const query = issue.queryId ? doc.queries[issue.queryId] : undefined;
   const component = issue.componentId ? doc.components[issue.componentId] : undefined;
-  return [...(query ? [query.connection] : []), ...(component?.type === "table" && component.batchAction ? [component.batchAction.connection] : [])];
+  return [...(query && query.kind !== "script" ? [query.connection] : []), ...(component?.type === "table" && component.batchAction ? [component.batchAction.connection] : [])];
 }
 
 /**

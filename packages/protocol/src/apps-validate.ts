@@ -1,8 +1,16 @@
 import {
+  type AppAction,
   type AppDoc,
+  AppDocSchema,
   type ComponentId,
+  componentChildSlots,
+  componentParentMap,
+  isContainerComponent,
+  isRecordsQuery,
   type PageId,
+  pageAllComponentIds,
   type QueryId,
+  queryInputValues,
   type StudioComponent,
   type StudioConnectionMetadata,
   type StudioFilterOp,
@@ -35,17 +43,19 @@ const RECORD_VALUE_HINT: Record<StudioRecordWidgetKind, string> = {
 };
 
 /**
- * Pure validation and analysis of an App document. Callers parse with
- * `AppDocSchema` first; this layer checks what a schema cannot: references,
- * paths against what each query loads, budgets, cycles, link targets,
- * reachability and (optionally) the connection's discovered metadata.
+ * Pure validation and static analysis of an App document. Runs everywhere
+ * (editor, daemon, Hub git pre-receive hooks) with zero I/O or network calls.
  */
 
 export type StudioValidateContext = {
   /** Discovered metadata per connection. Fields, includes, scopes and tools are checked against it when present. */
   metadata?: readonly StudioConnectionMetadata[];
-  /** Publish: every connection the App uses must have metadata. */
+  /** Publish / release: every connection the App uses must have metadata. */
   requireMetadata?: boolean;
+  /** Release check: every referenced connection slot must be declared in `doc.connections`. */
+  requireConnections?: boolean;
+  /** Release check: data views must provide empty/error copy. */
+  requireCopy?: boolean;
   /** Installed Apps, for cross-app link checks. Unknown targets are warnings (they render disabled). */
   apps?: Readonly<Record<string, { homePageId: PageId; pages: Readonly<Record<string, { params?: Readonly<Record<string, StudioPageParam>> }>> }>>;
   /** Known Site (Web App) ids. */
@@ -54,18 +64,80 @@ export type StudioValidateContext = {
 
 export type StudioValidation = {
   issues: StudioIssue[];
-  /** No `error` issues: a draft save may store it. */
+  /** No `error` issues: a save may store it. */
   saveable: boolean;
-  /** No `error` or `blocker` issues: it may be published. */
+  /** No `error` or `blocker` issues: it may be released / published. */
   publishable: boolean;
   /** Pages reachable from Home through local links (Home first). */
   reachablePageIds: PageId[];
-  /** Pages no link from Home reaches. Studio alerts on them; Publish lists them. */
+  /** Pages no link from Home reaches (still shown in the app's own menu). */
+  disconnectedPageIds: PageId[];
+};
+
+export type StaticCheckResult = {
+  ok: boolean;
+  releaseReady: boolean;
+  issues: StudioIssue[];
+  /** Plain one-line description for each error or blocker. */
+  oneLineIssues: string[];
+  reachablePageIds: PageId[];
   disconnectedPageIds: PageId[];
 };
 
 // ---------------------------------------------------------------------------
-// Shared structural helpers (used by ops and runtime too)
+// Secret scanning (runs on every static check & Hub pre-receive)
+// ---------------------------------------------------------------------------
+
+const SECRET_VALUE_PATTERNS: readonly { name: string; re: RegExp }[] = [
+  { name: "private key", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+  { name: "OpenAI/Stripe-style key", re: /\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|pk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,})\b/ },
+  { name: "GitHub token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/ },
+  { name: "Slack token", re: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/ },
+  { name: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { name: "AWS access key", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  { name: "Bearer token", re: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/ },
+];
+
+const URL_CREDENTIALS_RE = /^https?:\/\/[^/\s:@]+:[^/\s@]+@/i;
+const SENSITIVE_QUERY_PARAM_RE = /[?&](?:api_?key|token|access_token|secret|password|passwd|auth|bearer|client_secret)=[^&\s]+/i;
+
+/** Scan an AppDoc for embedded secrets, API keys, private keys, or URL credentials. */
+export function scanAppSecrets(doc: AppDoc): StudioIssue[] {
+  const issues: StudioIssue[] = [];
+  const visit = (value: unknown, path: string) => {
+    if (typeof value === "string") {
+      if (URL_CREDENTIALS_RE.test(value)) {
+        issues.push({ severity: "error", code: "embedded_secret", message: `Remove credentials embedded in URL at ${path}.`, path });
+        return;
+      }
+      if (/^https?:\/\//i.test(value) && SENSITIVE_QUERY_PARAM_RE.test(value)) {
+        issues.push({ severity: "error", code: "embedded_secret", message: `Remove secret query parameter in URL at ${path}.`, path });
+        return;
+      }
+      for (const pat of SECRET_VALUE_PATTERNS) {
+        if (pat.re.test(value)) {
+          issues.push({ severity: "error", code: "embedded_secret", message: `Remove embedded ${pat.name} at ${path}.`, path });
+          return;
+        }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((v, i) => visit(v, `${path}.${i}`));
+      return;
+    }
+    if (value && typeof value === "object") {
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        visit(v, path ? `${path}.${k}` : k);
+      }
+    }
+  };
+  visit(doc, "");
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
+// Shared structural helpers (used by ops, merge, and runtime too)
 // ---------------------------------------------------------------------------
 
 const entries = <T extends Record<string, unknown>>(record: T) => Object.entries(record) as [Extract<keyof T, string>, T[keyof T]][];
@@ -77,6 +149,15 @@ export function componentQueryRefs(component: StudioComponent): QueryId[] {
   if (component.type === "table") {
     for (const column of component.columns) if (column.from) refs.push(column.from);
     if (component.batchAction?.record) refs.push(component.batchAction.record);
+    for (const btn of component.rowButtons ?? []) if (btn.action?.record) refs.push(btn.action.record);
+  } else if (component.type === "detail") {
+    for (const act of component.actions ?? []) if (act.record) refs.push(act.record);
+  } else if (component.type === "form") {
+    if (component.record) refs.push(component.record);
+  } else if (component.type === "code") {
+    for (const qid of Object.values(component.sources ?? {})) refs.push(qid);
+  } else if (component.type === "widget" && component.kind === "button" && component.toolAction?.record) {
+    refs.push(component.toolAction.record);
   }
   return [...new Set(refs)];
 }
@@ -94,13 +175,19 @@ export type StudioLinkSite = {
 /** Every link a component carries, with its context. */
 export function componentLinks(component: StudioComponent): StudioLinkSite[] {
   const sites: StudioLinkSite[] = [];
-  if (component.type === "link") sites.push({ link: component.link, path: "link", rowSource: null, cell: false });
   if (component.type === "widget" && "link" in component && component.link) {
     sites.push({ link: component.link, path: "link", rowSource: "query" in component ? component.query ?? null : null, cell: false });
   }
+  if (component.type === "widget" && component.kind === "button" && component.toolAction?.after?.goTo) {
+    sites.push({ link: component.toolAction.after.goTo, path: "toolAction.after.goTo", rowSource: null, cell: false });
+  }
   if (component.type === "detail") {
+    const row = component.query ?? null;
     component.fields.forEach((field, i) => {
-      if (field.link) sites.push({ link: field.link, path: `fields.${i}.link`, rowSource: component.query ?? null, cell: true });
+      if (field.link) sites.push({ link: field.link, path: `fields.${i}.link`, rowSource: row, cell: true });
+    });
+    component.actions?.forEach((act, i) => {
+      if (act.after?.goTo) sites.push({ link: act.after.goTo, path: `actions.${i}.after.goTo`, rowSource: row, cell: false });
     });
   }
   if (component.type === "table") {
@@ -109,7 +196,13 @@ export function componentLinks(component: StudioComponent): StudioLinkSite[] {
       if (column.link) sites.push({ link: column.link, path: `columns.${i}.link`, rowSource: row, cell: true });
     });
     if (component.rowLink) sites.push({ link: component.rowLink, path: "rowLink", rowSource: row, cell: false });
-    component.rowButtons?.forEach((button, i) => sites.push({ link: button.link, path: `rowButtons.${i}.link`, rowSource: row, cell: false }));
+    component.rowButtons?.forEach((button, i) => {
+      if (button.link) sites.push({ link: button.link, path: `rowButtons.${i}.link`, rowSource: row, cell: false });
+      if (button.action?.after?.goTo) sites.push({ link: button.action.after.goTo, path: `rowButtons.${i}.action.after.goTo`, rowSource: row, cell: false });
+    });
+  }
+  if (component.type === "form" && component.after?.goTo) {
+    sites.push({ link: component.after.goTo, path: "after.goTo", rowSource: component.record ?? null, cell: false });
   }
   return sites;
 }
@@ -121,10 +214,9 @@ export function localLinkTarget(doc: AppDoc, link: StudioLink): PageId | null {
   return null;
 }
 
-/** The page that lists a component, if any. */
+/** The page that holds a component (directly or inside any container), if any. */
 export function pageOfComponent(doc: AppDoc, componentId: ComponentId): PageId | null {
-  for (const [pageId, page] of entries(doc.pages)) if (page.components.includes(componentId)) return pageId;
-  return null;
+  return componentParentMap(doc).get(componentId)?.parent.pageId ?? null;
 }
 
 export type StudioQueryPlan = {
@@ -141,7 +233,7 @@ export function planPageQueries(doc: AppDoc, pageId: PageId): StudioQueryPlan {
   const ids = entries(doc.queries).filter(([, q]) => q.pageId === pageId).map(([id]) => id);
   const parentOf = (id: QueryId): QueryId | null => {
     const q = doc.queries[id];
-    return q && q.kind !== "list" && q.kind !== "get" ? q.via.parent : null;
+    return q && (q.kind === "lookup" || q.kind === "aggregate") ? q.via.parent : null;
   };
   const stages: QueryId[][] = [];
   const done = new Set<QueryId>();
@@ -159,7 +251,7 @@ export function planPageQueries(doc: AppDoc, pageId: PageId): StudioQueryPlan {
   return { stages, cycle: pending, calls: ids.length };
 }
 
-/** Local pages reachable from Home by following links on reachable pages. */
+/** Local pages reachable from Home by following links on reachable pages (including inside containers). */
 export function analyzeAppLinks(doc: AppDoc): { reachablePageIds: PageId[]; disconnectedPageIds: PageId[] } {
   const reachable: PageId[] = [];
   const seen = new Set<PageId>();
@@ -168,7 +260,7 @@ export function analyzeAppLinks(doc: AppDoc): { reachablePageIds: PageId[]; disc
   while (queue.length > 0) {
     const pageId = queue.shift() as PageId;
     reachable.push(pageId);
-    for (const componentId of doc.pages[pageId]?.components ?? []) {
+    for (const componentId of pageAllComponentIds(doc, pageId)) {
       const component = doc.components[componentId];
       if (!component) continue;
       for (const site of componentLinks(component)) {
@@ -184,7 +276,7 @@ export function analyzeAppLinks(doc: AppDoc): { reachablePageIds: PageId[]; disc
   return { reachablePageIds: reachable, disconnectedPageIds: disconnected };
 }
 
-/** Placeholders used in batch action confirm text. */
+/** Placeholders used in action confirm text. */
 export const STUDIO_CONFIRM_TOKEN_REGEX = /\{(count|record\.[A-Za-z0-9_.]+)\}/g;
 
 // ---------------------------------------------------------------------------
@@ -202,9 +294,17 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     ids: { pageId?: PageId; componentId?: ComponentId; queryId?: QueryId } = {},
   ) => issues.push({ severity, code, message, path, ...ids });
 
+  // Always scan for embedded secrets.
+  for (const secretIssue of scanAppSecrets(doc)) issues.push(secretIssue);
+
   const metaByConnection = new Map((ctx.metadata ?? []).map((m) => [m.connection, m]));
   const missingMetaReported = new Set<string>();
+  const missingSlotReported = new Set<string>();
   const connectionMeta = (connection: string, path: string, ids: { componentId?: ComponentId; queryId?: QueryId }) => {
+    if (ctx.requireConnections && !doc.connections?.[connection] && !missingSlotReported.has(connection)) {
+      missingSlotReported.add(connection);
+      add("blocker", "undeclared_connection", `Declare connection "${connection}" in app connections.`, path, ids);
+    }
     const meta = metaByConnection.get(connection);
     if (!meta && ctx.requireMetadata && !missingMetaReported.has(connection)) {
       missingMetaReported.add(connection);
@@ -215,19 +315,68 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
   const resourceMeta = (meta: StudioConnectionMetadata | undefined, resource: string) =>
     meta?.resources.find((r) => r.resource === resource);
 
-  // --- pages, placement ----------------------------------------------------
+  // Check declared connections count & structure.
+  const connEntries = Object.entries(doc.connections ?? {});
+  if (connEntries.length > STUDIO_LIMITS.maxConnections) {
+    add("error", "too_many_connections", `An App can use at most ${STUDIO_LIMITS.maxConnections} connections.`, "connections");
+  }
+
+  // --- pages, containers, and placement ------------------------------------
   const pageIds = Object.keys(doc.pages) as PageId[];
   if (!doc.pages[doc.homePageId]) add("error", "dangling_ref", `Home page ${doc.homePageId} does not exist.`, "homePageId");
   if (pageIds.length > STUDIO_LIMITS.maxPages) add("error", "too_many_pages", `An App has at most ${STUDIO_LIMITS.maxPages} pages.`, "pages");
 
   const placement = new Map<ComponentId, PageId>();
+  const pageCount = new Map<PageId, number>();
+
+  const walkContainer = (pageId: PageId, containerId: ComponentId, c: StudioComponent, depth: number, ancestors: Set<ComponentId>) => {
+    if (depth > STUDIO_LIMITS.maxContainerDepth) {
+      add("error", "container_too_deep", `Containers can be nested at most ${STUDIO_LIMITS.maxContainerDepth} levels deep.`, `components.${containerId}`, { pageId, componentId: containerId });
+      return;
+    }
+    const slots = componentChildSlots(c);
+    slots.forEach((slot, sIdx) => {
+      slot.children.forEach((childId, i) => {
+        const path = slot.slotId ? `components.${containerId}.${c.type === "tabs" ? "tabs" : "columns"}.${sIdx}.children.${i}` : `components.${containerId}.children.${i}`;
+        if (ancestors.has(childId)) {
+          add("error", "container_cycle", `Component ${childId} cannot be placed inside itself.`, path, { pageId, componentId: childId });
+          return;
+        }
+        if (!doc.components[childId]) {
+          add("error", "dangling_ref", `Component ${childId} does not exist.`, path, { pageId });
+          return;
+        }
+        if (placement.has(childId)) {
+          add("error", "duplicate_component", `Component ${childId} is placed twice.`, path, { pageId, componentId: childId });
+          return;
+        }
+        placement.set(childId, pageId);
+        pageCount.set(pageId, (pageCount.get(pageId) ?? 0) + 1);
+        const child = doc.components[childId]!;
+        if (isContainerComponent(child)) {
+          const nextAnc = new Set(ancestors);
+          nextAnc.add(childId);
+          walkContainer(pageId, childId, child, depth + 1, nextAnc);
+        }
+      });
+    });
+  };
+
   for (const [pageId, page] of entries(doc.pages)) {
     page.components.forEach((componentId, i) => {
       const path = `pages.${pageId}.components.${i}`;
       if (!doc.components[componentId]) add("error", "dangling_ref", `Component ${componentId} does not exist.`, path, { pageId });
       else if (placement.has(componentId)) add("error", "duplicate_component", `Component ${componentId} is placed twice.`, path, { pageId, componentId });
-      else placement.set(componentId, pageId);
+      else {
+        placement.set(componentId, pageId);
+        pageCount.set(pageId, (pageCount.get(pageId) ?? 0) + 1);
+        const c = doc.components[componentId]!;
+        if (isContainerComponent(c)) walkContainer(pageId, componentId, c, 1, new Set([componentId]));
+      }
     });
+    if ((pageCount.get(pageId) ?? 0) > STUDIO_LIMITS.maxComponentsPerPage) {
+      add("error", "too_many_components", `A page can hold up to ${STUDIO_LIMITS.maxComponentsPerPage} components.`, `pages.${pageId}.components`, { pageId });
+    }
     if (page.returnTo && !doc.pages[page.returnTo]) {
       add("error", "dangling_ref", `Back target ${page.returnTo} does not exist.`, `pages.${pageId}.returnTo`, { pageId });
     }
@@ -236,12 +385,30 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       if (required.length > 0) add("blocker", "home_requires_params", `Home cannot require params (${required.join(", ")}).`, `pages.${pageId}.params`, { pageId });
     }
   }
-  for (const componentId of Object.keys(doc.components) as ComponentId[]) {
-    if (!placement.has(componentId)) add("error", "unplaced_component", `Component ${componentId} is not on any page.`, `components.${componentId}`, { componentId });
+  // Check for disconnected container cycles among unplaced components too.
+  for (const [componentId, comp] of entries(doc.components)) {
+    if (!placement.has(componentId)) {
+      if (isContainerComponent(comp)) {
+        const visited = new Set<ComponentId>([componentId]);
+        const stack = [...componentChildSlots(comp).flatMap((s) => s.children)];
+        let hasCycle = false;
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          if (cur === componentId) { hasCycle = true; break; }
+          if (visited.has(cur)) continue;
+          visited.add(cur);
+          const child = doc.components[cur];
+          if (child && isContainerComponent(child)) stack.push(...componentChildSlots(child).flatMap((s) => s.children));
+        }
+        if (hasCycle) {
+          add("error", "container_cycle", `Component ${componentId} is part of a container cycle.`, `components.${componentId}`, { componentId });
+        }
+      }
+      add("error", "unplaced_component", `Component ${componentId} is not on any page.`, `components.${componentId}`, { componentId });
+    }
   }
 
-  // Definitions are app-wide. Check even unused templates so later instances
-  // can safely share them without inheriting missing or incompatible parts.
+  // Definitions
   const definitions = entries(doc.definitions ?? {});
   if (definitions.length > STUDIO_LIMITS.maxDefinitions) {
     add("error", "too_many_definitions", `Use at most ${STUDIO_LIMITS.maxDefinitions} custom component definitions.`, "definitions");
@@ -268,26 +435,30 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
   const checkParam = (pageId: PageId, name: string, path: string, ids: { componentId?: ComponentId; queryId?: QueryId }) => {
     if (!doc.pages[pageId]?.params?.[name]) add("error", "dangling_param", `Page has no param "${name}".`, path, { pageId, ...ids });
   };
-  const checkQueryValue = (pageId: PageId, value: StudioQueryValue, op: StudioFilterOp, path: string, queryId: QueryId) => {
-    if ("param" in value) checkParam(pageId, value.param, path, { queryId });
+  const checkQueryValue = (pageId: PageId, value: StudioQueryValue, op: StudioFilterOp | undefined, path: string, queryId?: QueryId) => {
+    if ("param" in value) checkParam(pageId, value.param, path, { ...(queryId ? { queryId } : {}) });
     if ("input" in value) {
       const input = doc.components[value.input];
-      if (!input || !studioInputKeys(input).length) add("error", "dangling_ref", `Filter input ${value.input} does not exist.`, path, { pageId, queryId });
-      else if (placement.get(value.input) !== pageId) add("error", "cross_page_ref", `Filter input ${value.input} is on another page.`, path, { pageId, queryId });
-      else if (!studioInputKeys(input).includes(value.key)) add("error", "dangling_ref", `Filter input has no field "${value.key}".`, path, { pageId, queryId });
+      if (!input || !studioInputKeys(input).length) add("error", "dangling_ref", `Filter input ${value.input} does not exist.`, path, { pageId, ...(queryId ? { queryId } : {}) });
+      else if (placement.get(value.input) !== pageId) add("error", "cross_page_ref", `Filter input ${value.input} is on another page.`, path, { pageId, ...(queryId ? { queryId } : {}) });
+      else if (!studioInputKeys(input).includes(value.key)) add("error", "dangling_ref", `Filter input has no field "${value.key}".`, path, { pageId, ...(queryId ? { queryId } : {}) });
       else if (input.type === "widget") {
-        if ("query" in input && input.query === queryId) add("error", "input_cycle", "A choice control cannot filter its own options query.", path, { pageId, queryId });
-        if (input.kind === "multiselect" && op !== "in") add("error", "invalid_filter", "A multiselect needs an in filter.", path, { pageId, queryId });
-        if ((input.kind === "checkbox" || input.kind === "switch") && !["eq", "neq", "in"].includes(op)) {
-          add("error", "invalid_filter", "A boolean control needs eq, neq or in.", path, { pageId, queryId });
+        if (queryId && "query" in input && input.query === queryId) add("error", "input_cycle", "A choice control cannot filter its own options query.", path, { pageId, queryId });
+        if (op && input.kind === "multiselect" && op !== "in") add("error", "invalid_filter", "A multiselect needs an in filter.", path, { pageId, ...(queryId ? { queryId } : {}) });
+        if (op && (input.kind === "checkbox" || input.kind === "switch") && !["eq", "neq", "in"].includes(op)) {
+          add("error", "invalid_filter", "A boolean control needs eq, neq or in.", path, { pageId, ...(queryId ? { queryId } : {}) });
         }
       }
     }
   };
 
-  /** Check a field path read from rows of `q` (a cell, condition, link value or join key). */
+  /** Check a field path read from rows of `q`. */
   const checkRowPath = (q: StudioQuery, queryId: QueryId, field: string, path: string, ids: { pageId?: PageId; componentId?: ComponentId }) => {
     const at = { ...ids, queryId };
+    if (q.kind === "tool" || q.kind === "script") {
+      if (!STUDIO_FIELD_PATH_REGEX.test(field)) add("error", "invalid_path", `"${field}" is not a field path.`, path, at);
+      return;
+    }
     if (q.kind === "aggregate") {
       if (field !== q.via.field && !q.metrics.includes(field)) {
         add("error", "field_not_loaded", `"${field}" is not a metric or group key of the aggregate.`, path, at);
@@ -316,7 +487,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     }
   };
 
-  // --- queries ------------------------------------------------------------------
+  // --- queries (sources) ----------------------------------------------------
   for (const [queryId, q] of entries(doc.queries)) {
     const base = `queries.${queryId}`;
     const at = { queryId, pageId: q.pageId };
@@ -324,15 +495,30 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       add("error", "dangling_ref", `Query page ${q.pageId} does not exist.`, `${base}.pageId`, { queryId });
       continue;
     }
+    for (const ref of queryInputValues(q)) {
+      checkQueryValue(q.pageId, ref.value, ref.op, `${base}.${ref.path}`, queryId);
+    }
+    if (q.kind === "tool") {
+      const meta = connectionMeta(q.connection, base, { queryId });
+      if (meta) {
+        const tool = meta.tools.find((t) => t.name === q.tool);
+        if (!tool) add("blocker", "tool_unavailable", `Connection "${q.connection}" does not offer ${q.tool}.`, `${base}.tool`, at);
+        else if (tool.readOnlyHint === false) add("error", "unsafe_source_tool", `Source tool "${q.tool}" is not read-only.`, `${base}.tool`, at);
+      }
+      continue;
+    }
+    if (q.kind === "script") {
+      continue;
+    }
     studioQueryFilters(q).forEach((filter, i) => {
-      checkQueryValue(q.pageId, filter.value, filter.op, `${base}.filters.${i}.value`, queryId);
       if (filter.op === "is_null" && !("const" in filter.value && typeof filter.value.const === "boolean")) {
         add("error", "invalid_filter", "is_null takes a constant true or false.", `${base}.filters.${i}.value`, at);
       }
     });
     if (q.kind === "get") {
-      if ("param" in q.id) checkParam(q.pageId, q.id.param, `${base}.id`, { queryId });
-      else if (q.id.const === null || Array.isArray(q.id.const) || q.id.const === "") add("error", "invalid_value", "A record id must be one non-empty value.", `${base}.id`, at);
+      if ("const" in q.id && (q.id.const === null || Array.isArray(q.id.const) || q.id.const === "")) {
+        add("error", "invalid_value", "A record id must be one non-empty value.", `${base}.id`, at);
+      }
     }
     if (q.kind === "list" && q.sort?.field.includes(".")) add("error", "unsafe_sort", "Sort only on the resource's own fields.", `${base}.sort.field`, at);
     if (q.kind === "lookup" || q.kind === "aggregate") {
@@ -346,7 +532,6 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       }
     }
 
-    // Connection metadata: tool, resource, fields, includes, scopes.
     const meta = connectionMeta(q.connection, base, { queryId });
     if (meta) {
       const rm = resourceMeta(meta, q.resource);
@@ -373,7 +558,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
         });
         if (q.kind === "list" && q.sort && !hasColumn(rm, q.sort.field)) add("blocker", "unknown_field", `"${q.sort.field}" is not a field of ${q.resource}.`, `${base}.sort.field`, at);
         if ((q.kind === "lookup" || q.kind === "aggregate") && !filterFieldKnown(meta, rm, q.via.field)) {
-          add("blocker", "unknown_field", `"${q.via.field}" is not a field of ${q.resource}.`, `${base}.via.field`, at);
+          add("blocker", "unknown_field", `"${q.via.field}" is not a filterable field of ${q.resource}.`, `${base}.via.field`, at);
         }
         if (q.kind === "aggregate") {
           q.metrics.forEach((metric, i) => {
@@ -392,13 +577,65 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     }
   }
 
-  // --- links ----------------------------------------------------------------------
+  // --- declared app actions ------------------------------------------------
+  const declaredActions = entries(doc.actions ?? {});
+  if (declaredActions.length > STUDIO_LIMITS.maxActions) {
+    add("error", "too_many_actions", `An App can declare at most ${STUDIO_LIMITS.maxActions} actions.`, "actions");
+  }
+  const checkAction = (
+    action: AppAction,
+    path: string,
+    opts: { pageId?: PageId; componentId?: ComponentId; rowSource?: QueryId | null; allowForm?: ReadonlySet<string> },
+  ) => {
+    const ids = { ...(opts.pageId ? { pageId: opts.pageId } : {}), ...(opts.componentId ? { componentId: opts.componentId } : {}) };
+    if (STUDIO_RESERVED_TOOLS.includes(action.tool)) {
+      add("error", "unsafe_action_tool", `${action.tool} cannot be an action.`, `${path}.tool`, ids);
+    }
+    for (const [name, value] of Object.entries(action.input)) {
+      const valuePath = `${path}.input.${name}`;
+      if ("param" in value && opts.pageId) checkParam(opts.pageId, value.param, valuePath, ids);
+      if ("input" in value && opts.pageId) checkQueryValue(opts.pageId, value, undefined, valuePath);
+      if ("row" in value) {
+        if (!opts.rowSource) add("error", "row_outside_row_context", "Only row or detail actions can read row fields.", valuePath, ids);
+        else {
+          const src = doc.queries[opts.rowSource];
+          if (src) checkRowPath(src, opts.rowSource, value.row, valuePath, ids);
+        }
+      }
+      if ("form" in value && (!opts.allowForm || !opts.allowForm.has(value.form))) {
+        add("error", "invalid_action", `Form field "${value.form}" does not exist.`, valuePath, ids);
+      }
+      if ("selection" in value) {
+        add("error", "invalid_action", "Selection input is only allowed in a table batch action.", valuePath, ids);
+      }
+    }
+    const meta = connectionMeta(action.connection, path, ids);
+    if (meta) {
+      const tool = meta.tools.find((t) => t.name === action.tool);
+      if (!tool) add("blocker", "tool_unavailable", `Connection "${action.connection}" does not offer ${action.tool}.`, `${path}.tool`, ids);
+    }
+  };
+  for (const [actId, act] of declaredActions) {
+    checkAction(act, `actions.${actId}`, {});
+  }
+
+  // --- links ----------------------------------------------------------------
   const checkLink = (pageId: PageId, componentId: ComponentId, site: StudioLinkSite, base: string) => {
     const path = `${base}.${site.path}`;
     const ids = { pageId, componentId };
     const { link } = site;
     if ((link.kind === "mailto" || link.kind === "tel") && !site.cell) {
       add("error", "link_not_allowed", `${link.kind} links only sit on a cell or detail field.`, path, ids);
+      return;
+    }
+    if (link.kind === "record") {
+      connectionMeta(link.connection, path, ids);
+      if ("param" in link.id) checkParam(pageId, link.id.param, `${path}.id`, { componentId });
+      if ("row" in link.id) {
+        const source = site.rowSource ? doc.queries[site.rowSource] : undefined;
+        if (!site.rowSource) add("error", "row_outside_row_context", "Only links on a row or record can read row fields.", `${path}.id`, ids);
+        else if (source) checkRowPath(source, site.rowSource, link.id.row, `${path}.id`, ids);
+      }
       return;
     }
     if (link.kind !== "page" && link.kind !== "app") {
@@ -424,10 +661,11 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       }
       targetParams = target.params ?? {};
     } else if (link.kind === "app") {
-      const app = ctx.apps?.[link.appId];
+      if (link.hubAppId) return; // Shared app addressed by hubAppId — resolved on teammates' computers.
+      const app = link.appId ? ctx.apps?.[link.appId] : undefined;
       if (!ctx.apps) return;
       if (!app) {
-        add("warning", "link_target_unknown", `App ${link.appId} is not installed; the link renders disabled.`, path, ids);
+        add("warning", "link_target_unknown", `App ${link.appId ?? "(unknown)"} is not installed; the link renders disabled.`, path, ids);
         return;
       }
       const target = app.pages[link.pageId ?? app.homePageId];
@@ -447,11 +685,11 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     }
   };
 
-  // --- components -----------------------------------------------------------------
+  // --- components -----------------------------------------------------------
   const referenced = new Set<QueryId>();
   const inputsRead = new Set<ComponentId>();
   for (const q of Object.values(doc.queries)) {
-    for (const filter of studioQueryFilters(q)) if ("input" in filter.value) inputsRead.add(filter.value.input);
+    for (const ref of queryInputValues(q)) if ("input" in ref.value) inputsRead.add(ref.value.input);
     if (q.kind === "lookup" || q.kind === "aggregate") referenced.add(q.via.parent);
   }
   const tableOfQuery = new Map<QueryId, ComponentId>();
@@ -463,7 +701,6 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     const ids = { pageId, componentId };
     for (const ref of componentQueryRefs(component)) referenced.add(ref);
 
-    /** Resolve a query ref of this component; reports dangling / kind / page problems. */
     const ownQuery = (queryId: QueryId | undefined, kinds: readonly StudioQuery["kind"][], path: string, label: string) => {
       if (!queryId) {
         add("blocker", "incomplete_component", `Choose a ${label}.`, path, ids);
@@ -479,11 +716,11 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
 
     for (const site of componentLinks(component)) checkLink(pageId, componentId, site, base);
 
-    if (component.type === "widget" || component.type === "custom") {
+    if (component.type === "widget" || component.type === "custom" || component.type === "media") {
       const queryId = "query" in component ? component.query : undefined;
       const bindings = studioFieldBindings(component);
       if (queryId || bindings.length) {
-        const q = ownQuery(queryId, ["list", "get"], `${base}.query`, "list or record query");
+        const q = ownQuery(queryId, ["list", "get", "tool", "script"], `${base}.query`, "list or record query");
         if (q && queryId) {
           for (const [key, field] of bindings) checkRowPath(q, queryId, field, `${base}.${key}`, ids);
         }
@@ -491,9 +728,83 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     }
 
     switch (component.type) {
-      case "text":
-      case "link":
+      case "section":
+      case "dialog":
         break;
+      case "tabs": {
+        const seenTab = new Set<string>();
+        component.tabs.forEach((t, i) => {
+          if (seenTab.has(t.id)) add("error", "duplicate_key", `Tab id "${t.id}" is used twice.`, `${base}.tabs.${i}.id`, ids);
+          seenTab.add(t.id);
+        });
+        break;
+      }
+      case "columns": {
+        const seenCol = new Set<string>();
+        component.columns.forEach((col, i) => {
+          if (seenCol.has(col.id)) add("error", "duplicate_key", `Column panel id "${col.id}" is used twice.`, `${base}.columns.${i}.id`, ids);
+          seenCol.add(col.id);
+        });
+        break;
+      }
+      case "code": {
+        for (const [name, qid] of Object.entries(component.sources ?? {})) {
+          ownQuery(qid, ["list", "get", "tool", "script", "lookup", "aggregate"], `${base}.sources.${name}`, "source");
+        }
+        (component.actions ?? []).forEach((actId, i) => {
+          if (!doc.actions?.[actId]) add("error", "dangling_ref", `Declared action ${actId} does not exist.`, `${base}.actions.${i}`, ids);
+        });
+        if (!component.html && !component.js) {
+          add("blocker", "incomplete_component", "Add HTML or JS for this code part.", base, ids);
+        }
+        break;
+      }
+      case "form": {
+        connectionMeta(component.connection, base, ids);
+        if (STUDIO_RESERVED_TOOLS.includes(component.tool)) {
+          add("error", "unsafe_action_tool", `${component.tool} cannot be a form target.`, `${base}.tool`, ids);
+        }
+        if (component.record) ownQuery(component.record, ["get", "tool", "script"], `${base}.record`, "record query");
+        if (component.fields.length === 0) add("blocker", "incomplete_component", "Add at least one form field.", `${base}.fields`, ids);
+        const seenNames = new Set<string>();
+        const seenIds = new Set<string>();
+        component.fields.forEach((f, i) => {
+          if (seenIds.has(f.id)) add("error", "duplicate_key", `Form field id "${f.id}" is used twice.`, `${base}.fields.${i}.id`, ids);
+          seenIds.add(f.id);
+          if (seenNames.has(f.name)) add("error", "duplicate_key", `Form field "${f.name}" is used twice.`, `${base}.fields.${i}.name`, ids);
+          seenNames.add(f.name);
+          if ((f.input === "select" || f.input === "multiselect") && !f.options?.length && !f.lookup) {
+            add("blocker", "incomplete_component", `Add options for "${f.label}".`, `${base}.fields.${i}.options`, ids);
+          }
+          if (f.input === "record" && !f.lookup) {
+            add("blocker", "incomplete_component", `Choose a lookup resource for "${f.label}".`, `${base}.fields.${i}.lookup`, ids);
+          }
+          if (f.lookup) connectionMeta(f.lookup.connection, `${base}.fields.${i}.lookup`, ids);
+        });
+        for (const [k, v] of Object.entries(component.fixedInput ?? {})) {
+          if ("param" in v) checkParam(pageId, v.param, `${base}.fixedInput.${k}`, ids);
+          if ("row" in v) {
+            if (!component.record) add("error", "row_outside_row_context", "Row values in a form need a record query.", `${base}.fixedInput.${k}`, ids);
+            else {
+              const rec = doc.queries[component.record];
+              if (rec) checkRowPath(rec, component.record, v.row, `${base}.fixedInput.${k}`, ids);
+            }
+          }
+        }
+        break;
+      }
+      case "recordHistory":
+      case "recordComments": {
+        connectionMeta(component.connection, base, ids);
+        if (component.query) ownQuery(component.query, ["get", "tool", "script"], `${base}.query`, "record query");
+        if (component.recordId && "param" in component.recordId) checkParam(pageId, component.recordId.param, `${base}.recordId`, ids);
+        break;
+      }
+      case "media": {
+        if (component.query && !component.valueField) add("blocker", "incomplete_component", "Choose a value field.", `${base}.valueField`, ids);
+        if (!component.query && !component.src) add("blocker", "incomplete_component", "Add an HTTPS URL or bind a query.", `${base}.src`, ids);
+        break;
+      }
       case "custom": {
         const definition = doc.definitions?.[component.definitionId];
         if (!definition) {
@@ -552,6 +863,11 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
           case "button":
             if (component.action === "link" && !component.link) needs("link", "Choose a destination.");
             if (component.action !== "link" && component.link) invalid("link", "Only a navigation button can have a link.");
+            if (component.action === "tool") {
+              if (!component.toolAction && !component.actionId) needs("toolAction", "Choose an action for this button.");
+              if (component.actionId && !doc.actions?.[component.actionId]) add("error", "dangling_ref", `Action ${component.actionId} does not exist.`, `${base}.actionId`, ids);
+              if (component.toolAction) checkAction(component.toolAction, `${base}.toolAction`, { pageId, componentId });
+            }
             break;
           case "list":
           case "cards":
@@ -565,6 +881,9 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
             if (!component.labelField) needs("labelField", "Choose a label field.");
             if (component.kind.endsWith("Chart") && !component.valueField) needs("valueField", "Choose a numeric field.");
             if (component.kind === "kanban" && !component.categoryField) needs("categoryField", "Choose a grouping field.");
+            if (ctx.requireCopy && (component.kind === "list" || component.kind === "cards" || component.kind === "kanban")) {
+              if (!component.emptyText?.trim()) needs("emptyText", `Add empty-state wording for ${component.label}.`);
+            }
             break;
           case "calendar":
           case "timeline":
@@ -573,7 +892,6 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
           case "tagList":
           case "jsonExplorer":
           case "codeViewer": {
-            // Field-path, query kind and page checks ran generically above; here only completeness.
             if (!bound && !studioFieldBindings(component).length) needs("query", "Choose a list or record query.");
             const message = { labelField: "Choose a label field.", valueField: RECORD_VALUE_HINT[component.kind] };
             for (const key of STUDIO_RECORD_WIDGET_REQUIRED[component.kind]) if (!component[key]) needs(key, message[key]);
@@ -589,9 +907,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
           case "badge":
           case "stat":
           case "progress":
-          case "image":
             if (bound && !component.valueField) needs("valueField", "Choose a value field.");
-            if (!bound && component.kind === "image" && !component.src) needs("src", "Add an HTTPS image URL or bind a query.");
             if (!bound && "text" in component && !component.text.trim()) needs("text", "Enter text or bind a query.");
             if (!bound && (component.kind === "stat" || component.kind === "progress") && component.value === undefined) needs("value", "Enter a value or bind a query.");
             break;
@@ -611,18 +927,22 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
         break;
       }
       case "detail": {
-        const q = ownQuery(component.query, ["get"], `${base}.query`, "record query");
+        const q = ownQuery(component.query, ["get", "tool", "script"], `${base}.query`, "record query");
         if (!component.titleField && component.fields.length === 0) add("blocker", "incomplete_component", "Add a title or at least one field.", `${base}.fields`, ids);
         if (q && component.query) {
           if (component.titleField) checkRowPath(q, component.query, component.titleField, `${base}.titleField`, ids);
           component.fields.forEach((field, i) => checkRowPath(q, component.query as QueryId, field.field, `${base}.fields.${i}.field`, ids));
         }
+        component.actions?.forEach((act, i) => checkAction(act, `${base}.actions.${i}`, { pageId, componentId, rowSource: component.query ?? null }));
+        if (ctx.requireCopy && !component.emptyText?.trim()) {
+          add("blocker", "missing_copy", "Add empty-state wording for this detail view.", `${base}.emptyText`, ids);
+        }
         break;
       }
       case "table": {
-        const q = ownQuery(component.query, ["list"], `${base}.query`, "list query");
+        const q = ownQuery(component.query, ["list", "tool", "script"], `${base}.query`, "list query");
         const mainId = component.query;
-        if (q && mainId) {
+        if (q && mainId && q.kind === "list") {
           const other = tableOfQuery.get(mainId);
           if (other) add("error", "duplicate_table_query", `Query ${mainId} already feeds table ${other}.`, `${base}.query`, ids);
           tableOfQuery.set(mainId, componentId);
@@ -639,20 +959,26 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
             if (column.sortable) add("error", "unsafe_sort", "Only the table's own fields can be sortable.", `${path}.sortable`, ids);
           } else if (q && mainId) {
             checkRowPath(q, mainId, column.field, `${path}.field`, ids);
-            if (column.sortable && resourceMeta(metaByConnection.get(q.connection), q.resource)?.stripeListTool) {
+            if (column.sortable && isRecordsQuery(q) && resourceMeta(metaByConnection.get(q.connection), q.resource)?.stripeListTool) {
               add("blocker", "unsafe_sort", "Stripe lists use the order returned by Stripe. Turn off sorting for this column.", path, ids);
             }
             if (column.sortable && column.field.includes(".")) add("error", "unsafe_sort", "Sort only on the resource's own fields.", `${path}.sortable`, ids);
           }
         });
+        component.rowButtons?.forEach((btn, i) => {
+          if (btn.action) checkAction(btn.action, `${base}.rowButtons.${i}.action`, { pageId, componentId, rowSource: mainId ?? null });
+        });
         if (q && mainId) {
           if (component.rowIdField) checkRowPath(q, mainId, component.rowIdField, `${base}.rowIdField`, ids);
           component.selection?.when?.forEach((condition, i) => checkRowPath(q, mainId, condition.field, `${base}.selection.when.${i}.field`, ids));
         }
+        if (ctx.requireCopy && !component.emptyText?.trim()) {
+          add("blocker", "missing_copy", `Add empty-state wording for table "${component.title ?? componentId}".`, `${base}.emptyText`, ids);
+        }
         const action = component.batchAction;
         if (action) {
           const path = `${base}.batchAction`;
-          if (q && resourceMeta(metaByConnection.get(q.connection), q.resource)?.stripeListTool) {
+          if (q && isRecordsQuery(q) && resourceMeta(metaByConnection.get(q.connection), q.resource)?.stripeListTool) {
             add("blocker", "invalid_action", "Stripe lists are read-only. Remove the batch action.", path, ids);
           }
           if (!component.selection) add("blocker", "selection_required", "A batch action needs selectable rows.", `${base}.selection`, ids);
@@ -703,6 +1029,42 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     publishable: !issues.some((i) => i.severity !== "warning"),
     reachablePageIds,
     disconnectedPageIds,
+  };
+}
+
+/**
+ * Complete static check for an AppDoc (schema, links, bindings, containers,
+ * empty/error copy, and no secrets). Runs everywhere including Hub git hooks.
+ */
+export function staticCheckApp(raw: unknown, ctx: StudioValidateContext = {}): StaticCheckResult {
+  const parsed = AppDocSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issues: StudioIssue[] = parsed.error.issues.map((i) => ({
+      severity: "error",
+      code: "schema",
+      message: i.message,
+      path: i.path.map(String).join("."),
+    }));
+    return {
+      ok: false,
+      releaseReady: false,
+      issues,
+      oneLineIssues: issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)),
+      reachablePageIds: [],
+      disconnectedPageIds: [],
+    };
+  }
+  const v = validateApp(parsed.data, ctx);
+  const oneLineIssues = v.issues
+    .filter((i) => i.severity !== "warning")
+    .map((i) => (i.path ? `${i.path}: ${i.message}` : i.message));
+  return {
+    ok: v.saveable,
+    releaseReady: v.publishable,
+    issues: v.issues,
+    oneLineIssues,
+    reachablePageIds: v.reachablePageIds,
+    disconnectedPageIds: v.disconnectedPageIds,
   };
 }
 

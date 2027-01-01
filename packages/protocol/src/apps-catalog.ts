@@ -1,11 +1,13 @@
 import {
   type DefinitionId,
+  type ItemId,
   type PageId,
   type StudioComponent,
   type StudioComponentType,
   type StudioDefinition,
   type StudioWidgetComponent,
   type StudioWidgetKind,
+  newStudioId,
 } from "./apps";
 
 /** One registry for the Insert palette, default configs, validation and model examples. */
@@ -25,11 +27,38 @@ const categories = [...fields, "categoryField"];
 const scalar = ["valueField"];
 const options = [{ label: "First", value: "first" }, { label: "Second", value: "second" }];
 const catalog = {
-  table: entry("Table", "Data", "Sortable records, joins and confirmed batch actions", { type: "table", columns: [] }),
+  table: entry("Table", "Data", "Sortable records, joins, row buttons and confirmed batch actions", { type: "table", columns: [] }),
   filters: entry("Filters", "Inputs", "A group of named query inputs", { type: "filters", fields: [] }),
-  text: entry("Text", "Content", "A short note or instructions", { type: "text", text: "Add a note" }),
-  detail: entry("Record detail", "Data", "Fields of one record", { type: "detail", fields: [] }),
-  link: entry("Link", "Navigation", "Go to a page, App or Site", { type: "link", label: "Open page", link: { kind: "page", pageId: "pg_home" } }),
+  detail: entry("Record detail", "Data", "Fields and actions of one record", { type: "detail", fields: [] }),
+  form: entry("Form", "Inputs", "Submit fields to a tool with validation and confirmation", {
+    type: "form", title: "New record", connection: "default", tool: "create_record", fields: [],
+  }),
+  section: entry("Section", "Layout", "Group parts under a titled or collapsible section", { type: "section", title: "Section", children: [] }),
+  tabs: entry("Tabs", "Layout", "Organize parts into tabbed panels", {
+    type: "tabs", tabs: [{ id: "tab_default01" as ItemId, label: "Overview", children: [] }],
+  }),
+  columns: entry("Columns", "Layout", "Arrange parts side by side in columns", {
+    type: "columns",
+    columns: [
+      { id: "col_left0001" as ItemId, span: 6, children: [] },
+      { id: "col_right001" as ItemId, span: 6, children: [] },
+    ],
+  }),
+  dialog: entry("Dialog", "Layout", "Open nested parts in a modal dialog", {
+    type: "dialog", title: "Details", triggerLabel: "Open", children: [],
+  }),
+  code: entry("Code", "Custom", "Sandboxed HTML/JS view with read-only data in and declared actions out", {
+    type: "code", title: "Custom view", html: "<div></div>", fallback: "Custom view unavailable.",
+  }),
+  recordHistory: entry("Record history", "Data", "Audit log of changes to a record", {
+    type: "recordHistory", label: "History", connection: "default", resource: "records",
+  }),
+  recordComments: entry("Record comments", "Data", "Comments thread attached to a record", {
+    type: "recordComments", label: "Comments", connection: "default", resource: "records", allowAdd: true,
+  }),
+  media: entry("File or photo", "Content", "Display a photo or downloadable file from a URL or record field", {
+    type: "media", kind: "photo", label: "Photo", height: 180,
+  }, ["valueField", "altField"]),
   switch: control("Switch", "Toggle a setting on or off", { kind: "switch" }),
   checkbox: control("Checkbox", "Check a yes or no condition", { kind: "checkbox" }),
   textInput: control("Text input", "Enter one line of text", { kind: "textInput", placeholder: "Enter text" }),
@@ -48,12 +77,11 @@ const catalog = {
   multiselect: choice("Multiselect", "Select several values for an in filter", "multiselect"),
   radio: choice("Radio group", "Choose one visible option", "radio"),
   segmented: choice("Segmented control", "Switch between a few options", "segmented"),
-  button: widget("Button", "Navigation", "Refresh data, reset filters or follow a link", { kind: "button", action: "refresh", tone: "accent" }),
+  button: widget("Button", "Navigation", "Run an action, refresh data, reset filters or follow a link", { kind: "button", action: "refresh", tone: "accent" }),
   heading: widget("Heading", "Content", "A section title", { kind: "heading", text: "Section title" }, scalar),
   markdown: widget("Markdown", "Content", "Formatted text without scripts or HTML", { kind: "markdown", text: "**Important** details" }, scalar),
   badge: widget("Badge", "Content", "A compact status label", { kind: "badge", text: "Active", tone: "success" }, scalar),
   alert: widget("Alert", "Content", "Highlight a message", { kind: "alert", text: "Add a message", tone: "accent" }, scalar),
-  image: widget("Image", "Content", "An HTTPS image with an accessible label", { kind: "image", height: 180 }, scalar),
   divider: widget("Divider", "Layout", "Separate sections with a rule", { kind: "divider" }),
   spacer: widget("Spacer", "Layout", "Add vertical space", { kind: "spacer", height: 24 }),
   progress: widget("Progress", "Data", "Track a numeric value toward a goal", { kind: "progress", value: 0, max: 100 }, scalar),
@@ -110,10 +138,18 @@ export function createStudioDefinition(name = "Custom component"): StudioDefinit
   };
 }
 
-/** Give each caller a fresh object, including options, links and arrays. */
+/** Give each caller a fresh object, including options, links, container slots and arrays. */
 export function createStudioComponent(type: StudioCatalogType, pageId: PageId, definitionId?: DefinitionId): StudioComponent {
   const c = structuredClone(catalog[type].defaults);
-  if (c.type === "link") c.link = { kind: "page", pageId };
+  if (c.type === "tabs") {
+    c.tabs = c.tabs.map((t) => ({ ...t, id: newStudioId("item") as ItemId }));
+  }
+  if (c.type === "columns") {
+    c.columns = c.columns.map((col) => ({ ...col, id: newStudioId("item") as ItemId }));
+  }
+  if (c.type === "widget" && c.kind === "button" && c.action === "link") {
+    c.link = { kind: "page", pageId };
+  }
   if (c.type === "custom") {
     if (!definitionId) throw new Error("Choose or create a definition for the custom component.");
     c.definitionId = definitionId;
@@ -129,9 +165,15 @@ export function studioInputKeys(c: StudioComponent): string[] {
   return c.kind === "dateRange" ? ["start", "end"] : ["value"];
 }
 
-/** All field bindings on a widget or custom instance, with document-relative keys. */
+/** All field bindings on a widget, media or custom instance, with document-relative keys. */
 export function studioFieldBindings(c: StudioComponent): [string, string][] {
   if (c.type === "custom") return Object.entries(c.fields ?? {}).map(([key, field]) => [`fields.${key}`, field]);
+  if (c.type === "media") {
+    const out: [string, string][] = [];
+    if (c.valueField) out.push(["valueField", c.valueField]);
+    if (c.altField) out.push(["altField", c.altField]);
+    return out;
+  }
   if (c.type !== "widget") return [];
   const names = catalog[c.kind].bindings;
   return Object.entries(c).filter((pair): pair is [string, string] => names.includes(pair[0]) && typeof pair[1] === "string");
@@ -141,14 +183,13 @@ export function studioFieldBindings(c: StudioComponent): [string, string][] {
 export function studioCatalogPrompt(): string {
   const widgets = STUDIO_COMPONENT_CATALOG.filter((e) => e.defaults.type === "widget");
   return [
-    'Additional components are strict {type:"widget",kind,label,...} objects. Examples and allowed row bindings below.',
+    'Parts include table, detail, filters, form, section, tabs, columns, dialog, code, recordHistory, recordComments, media, custom, and {type:"widget",kind,label,...} objects.',
     ...widgets.map(({ defaults, bindings }) => JSON.stringify(defaults) + (bindings.length ? " + query and " + bindings.join(", ") : "")),
-    'Bindings read a same-page list or get query, shared reads allowed. Use a field path for each binding. Charts need labelField and numeric valueField. List/cards need labelField, kanban also categoryField. Scalar displays read first row valueField. Image src must be HTTPS.',
-    'A query filter may read {input:componentId,key:"value"} on a standalone control. dateRange uses start/end, multiselect uses op in. Choices use options or labelField/valueField of a different query. Tone is neutral, accent, success, warning or danger.',
-    'Record views read a list query (or get) with labelField/valueField/categoryField and optional row link. calendar: label=event title, value=event date (ISO date/datetime), category=event type. timeline: label=entry title, value=timestamp, category=type or actor. recordTabs: one tab per row, label=tab name, value=headline field, category=badge. accordion: one section per row, label=header, value=summary, category=badge. tagList: label=tag text, value=optional numeric count, category=group. jsonExplorer: value=one JSON object/array field, label=record picker. codeViewer: value=one text field shown verbatim, label=record picker, category=language name. Never invent rows; unbound views show labeled samples only in Edit/Preview.',
-    'Button action refresh/reset or link with link. List/cards/kanban/map and record views can have link with row params. Only existing Studio link kinds. No scripts, HTML or free links.',
-    'Map: pins:[{lat,lng,label,category?,color?,icon?}] and/or query with latField,lngField. styles:[{category,color,icon?}], color #rrggbb, icon pin/dot/star/home/flag/truck/store/person. Optional center:{lat,lng},zoom 0-22,height 120-1000,route none/line/directions,travelMode driving/walking/bicycling/transit. Do not invent live pins.',
-    'Reusable custom layout: upsertDefinition with definitionId def_... and definition like ' + JSON.stringify(createStudioDefinition()) + '. Component {type:"custom",definitionId,props?,query?,fields?} maps props to scalar overrides or fields to row paths by prop name. Property types text/number/boolean with matching defaults. Layout stack/row/grid. Parts heading/text/badge/stat/progress/alert/divider/spacer use prop,label,tone,max as applicable.',
-    'Existing shared definitions require app scope. A narrower scope may create a definition for a new instance or update a definition used only by its one in-scope instance.',
+    'Containers (section, tabs, columns, dialog) hold child component ids; every part has at most one parent and containers never form cycles.',
+    'Bindings read a same-page list, get, tool, or script source. Charts need labelField and numeric valueField. List/cards need labelField, kanban also categoryField. Media src must be HTTPS.',
+    'A source filter or arg may read {input:componentId,key:"value"} on a standalone control. dateRange uses start/end, multiselect uses op in. Choices use options or labelField/valueField of a different query. Tone is neutral, accent, success, warning or danger.',
+    'Button action is refresh, reset, link (with link), or tool (with toolAction or actionId). Code parts only read same-page sources and invoke declared app actions.',
+    'Map: pins:[{lat,lng,label,category?,color?,icon?}] and/or query with latField,lngField. styles:[{category,color,icon?}], color #rrggbb, icon pin/dot/star/home/flag/truck/store/person.',
+    'Reusable custom layout: upsertDefinition with definitionId def_... and definition like ' + JSON.stringify(createStudioDefinition()) + '.',
   ].join("\n");
 }

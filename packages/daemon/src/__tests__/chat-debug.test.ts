@@ -177,7 +177,7 @@ describe("chat debug: Studio App Editor", () => {
     const t = await daemon();
     const { draft } = t.daemon.studio.create({ name: "Orders" });
     const { id: appId, homePageId: pageId } = draft;
-    const add: StudioOp = { op: "addComponent", componentId: "cmp_title", pageId, component: { type: "text", text: "Untitled" } };
+    const add: StudioOp = { op: "addComponent", componentId: "cmp_title", pageId, component: { type: "widget", kind: "markdown", label: "Title", text: "Untitled" } };
     t.daemon.studio.save({ appId, baseRevision: draft.revision, ops: [add] });
 
     const hang = gate();
