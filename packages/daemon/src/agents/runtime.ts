@@ -1350,7 +1350,9 @@ export class AgentRuntime {
         if (this.deps.continuity().tooLate(run)) return this.skip(run, { error: "Missed: it could not begin in time." });
         const { history: latest, open } = this.turnHistory(run);
         // The pod that had it before may know of more messages than this one: it must see which ones are answered here.
-        if (run.epoch > 1) core.setRunWaiting(run.id, [...new Set([...run.waiting ?? [], ...open])]);
+        if (run.epoch > 1 && open.some((id) => !run!.waiting?.includes(id))) {
+          core.setRunWaiting(run.id, [...new Set([...run.waiting ?? [], ...open])]);
+        }
         const role = this.deps.roleHere(routeChat({ ...saved, modelConfig }, thread, latest));
         currentRole = role;
         if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
@@ -1534,7 +1536,8 @@ export class AgentRuntime {
     const at = wake ? turn.indexOf(wake) : turn.length;
     const unanswered = (m: PromptMessage, i: number) => own.has(m) || i > lastReply || m.runId === run.id || (i > at && this.unread.has(m.id));
     const theirs = new Set(others(active).flatMap((r) => r.waiting ?? []));
-    const open = turn.filter((m, i) => own.has(m) || (!this.isReply(m) && !theirs.has(m.id) && unanswered(m, i))).map((m) => m.id);
+    const skipped = new Set(core.runs.list({ threadId: run.threadId, limit: 100 }).items.filter((r) => r.status === "skipped").flatMap((r) => r.waiting ?? []));
+    const open = turn.filter((m, i) => own.has(m) || (!this.isReply(m) && (m.authorType !== "system" || this.unread.has(m.id)) && !theirs.has(m.id) && !skipped.has(m.id) && unanswered(m, i))).map((m) => m.id);
     if (!wake) return { history: turn, open };
     return { history: [...turn.filter((m, i) => !unanswered(m, i)), ...turn.filter(unanswered)], wake, open };
   }

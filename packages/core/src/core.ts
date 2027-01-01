@@ -3,6 +3,7 @@ import {
   DEFAULT_AGENT_SETTING_KEY,
   DEFAULT_MAIN_AGENT_ID,
   DICTATION_HISTORY_SETTING_KEY,
+  dueBetween,
   isIdOf,
   isTerminalRunStatus,
   helmAgentTemplate,
@@ -1274,7 +1275,19 @@ export class HelmCore {
   stillWanted(run: AgentRun): boolean {
     if (!startedByItself(run)) return true;
     const trigger = this.triggers.get(run.triggerId!);
-    return !!trigger?.enabled && !trigger.deletedAt && !(run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt));
+    if (!trigger?.enabled || trigger.deletedAt) return false;
+    if (run.dueAt && Date.parse(trigger.since) > Date.parse(run.dueAt)) return false;
+    if (run.dueAt && !run.startedAt && trigger.when.kind !== "event") {
+      const due = new Date(run.dueAt);
+      for (const miss of this.runs.multiMissesAfter(run.triggerId!, run.dueAt)) {
+        try {
+          if (dueBetween(trigger.when, due, new Date(miss.dueAt), miss.count).length < miss.count) return false;
+        } catch {
+          // Unknown timezone: do not suppress the turn.
+        }
+      }
+    }
+    return true;
   }
 
   /**
