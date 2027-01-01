@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { PropsWithChildren } from "react";
 import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
-import type { ThreadStatus } from "@helm/protocol";
+import type { PodId, ThreadId, ThreadStatus } from "@helm/protocol";
 import { AndroidBridge } from "./android-bridge";
 import { ChatStore } from "./chat-store";
 import { ChatSync } from "./chat-sync";
@@ -224,6 +224,16 @@ export function useThreadList(status: ThreadStatus) {
 /** Live streaming text, tool calls, active/last run and pending secret cards for one thread. */
 export function useThreadLive(threadId: string | undefined): ThreadLive {
   return useStoreThreadLive(streamStore, threadId);
+}
+
+/** The only computer that runs this chat, if the owner chose one. */
+export function useThreadPin(threadId: ThreadId): PodId | undefined {
+  const stored = useMemo(() => chats.thread(threadId), [threadId]);
+  const read = () => {
+    const { active, archived } = streamStore.getSnapshot().threads;
+    return ([...(active?.items ?? []), ...(archived?.items ?? [])].find((thread) => thread.id === threadId) ?? stored)?.pinnedPodId;
+  };
+  return useSyncExternalStore(streamStore.subscribe, read, read);
 }
 
 /** Messages this phone still has to send, oldest first. */

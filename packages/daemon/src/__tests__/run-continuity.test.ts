@@ -193,6 +193,28 @@ describe("a turn goes on on another computer", () => {
     expect(plain(laptop, threadId)).toEqual(plain(cloud, threadId));
   }, 20_000);
 
+  test("a computer that slept while a turn waited for its files asks whose it is before it starts", async () => {
+    const [laptop, cloud] = await pair({ script: [{ text: "from the laptop" }] }, { script: [{ text: "from the cloud" }] });
+    let arrive!: () => void;
+    let waiting = false;
+    const files = new Promise<void>((done) => { arrive = done; });
+    laptop.daemon.hubSync.fetchAttachments = async () => { waiting = true; await files; };
+    const { threadId, runId } = await say(laptop, "Read the report");
+    await until(() => waiting && runOn(cloud, runId));
+    closeLid(laptop);
+    await until(() => runOn(cloud, runId)?.status === "completed");
+    expect(runOn(laptop, runId)).toMatchObject({ status: "queued", epoch: 1 });
+    const started: number[] = [];
+    laptop.daemon.core.subscribe((e) => { if (e.type === "run.updated" && e.run.status === "running" && e.run.podId === podId(laptop)) started.push(e.run.epoch); });
+    openLid(laptop);
+    arrive();
+    await until(() => runOn(laptop, runId)?.status === "completed" && inSync(laptop, cloud));
+    await Bun.sleep(300);
+    expect(started).toEqual([]);
+    expect(laptop.llm.callCount).toBe(0);
+    expect(plain(laptop, threadId).map((m) => m.text)).toEqual(["Read the report", "from the cloud"]);
+  }, 20_000);
+
   test("a computer that wakes before anybody went on finishes the turn itself", async () => {
     const file = join(work, "early");
     // The cloud pod cannot take it: no such harness there.

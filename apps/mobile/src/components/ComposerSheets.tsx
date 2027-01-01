@@ -1,43 +1,40 @@
 import { useEffect, useState } from "react";
 import { Text } from "react-native";
-import type { PodId, PodNode } from "@helm/protocol";
+import type { PodId, RunComputer } from "@helm/protocol";
 import type { LocalFile } from "../lib/outbox";
 import { MAX_ATTACHMENT_BYTES, pickFiles } from "../lib/device-files";
-import { errorText, useHelm } from "../lib/helm";
+import { errorText, useHelm, usePodNames } from "../lib/helm";
+import { resolveMobilePodLabel } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
 import { Feedback, ListRow, ModalSheet, StatusDot } from "./ui";
 
-export interface Machine {
-  id: PodId;
-  name: string;
-}
-
-/** Picks the machine that runs the next message: Auto leaves it to Helm. */
+/** Picks the computer this chat runs on from its next message on: Auto (`null`) leaves it to the owner's order. */
 export function RunOnSheet({ visible, value, onPick, onClose }: {
-  visible: boolean; value?: Machine; onPick: (machine: Machine | undefined) => void; onClose: () => void;
+  visible: boolean; value?: PodId; onPick: (podId: PodId | null) => void; onClose: () => void;
 }) {
   const c = useThemeColors();
-  const { pod, connection } = useHelm();
+  const { pod, connection, pods } = useHelm();
+  const names = usePodNames();
   const live = connection.state === "online";
-  const [pods, setPods] = useState<PodNode[]>(() => pod.cached("mesh.pods.list", {})?.pods ?? []);
+  const [computers, setComputers] = useState<RunComputer[]>(() => pod.cached("mesh.pods.list", {})?.computers ?? []);
   const [error, setError] = useState<string>();
   useEffect(() => {
     if (!visible || !live) return;
     let active = true;
-    void pod.rpc("mesh.pods.list", {}).then((result) => { if (active) { setPods(result.pods); setError(undefined); } })
+    void pod.rpc("mesh.pods.list", {}).then((result) => { if (active) { setComputers(result.computers); setError(undefined); } })
       .catch((failure) => { if (active) setError(errorText(failure)); });
     return () => { active = false; };
   }, [connection.revision, live, pod, visible]);
-  const pick = (machine: Machine | undefined) => { onPick(machine); onClose(); };
+  const pick = (podId: PodId | null) => { onPick(podId); onClose(); };
   const mark = (chosen: boolean) => <Text style={{ color: c.accent, fontSize: 16, fontWeight: "800" }}>{chosen ? "✓" : ""}</Text>;
   return (
     <ModalSheet visible={visible} onClose={onClose} title="Run on">
-      <ListRow title="Auto" subtitle="Helm picks the machine" right={mark(!value)} onPress={() => pick(undefined)} />
-      {pods.map((node) => (
+      <ListRow title="Auto" subtitle="Helm picks the computer, and another one goes on when it sleeps" right={mark(!value)} onPress={() => pick(null)} />
+      {computers.map(({ podId, online }) => (
         <ListRow
-          key={node.id} title={node.name} left={<StatusDot tone={node.status === "online" ? "green" : "neutral"} />}
-          subtitle={node.status === "online" ? undefined : `${node.status === "offline" ? "Offline" : "Partly working"}. The run waits until this machine takes it.`}
-          right={mark(value?.id === node.id)} onPress={() => pick({ id: node.id, name: node.name })}
+          key={podId} title={resolveMobilePodLabel(podId, names, pods)!} left={<StatusDot tone={online ? "green" : "neutral"} />}
+          subtitle={online ? undefined : "Offline. The chat waits for this computer."}
+          right={mark(value === podId)} onPress={() => pick(podId)}
         />
       ))}
       <Feedback text={error} error />

@@ -20,7 +20,8 @@ afterEach(() => { Date.now = realNow; });
 function setup(sql: Sql = openSql()) {
   let snapshot = { state: "online", url: LAPTOP };
   let listeners: (() => void)[] = [];
-  const sends: { url: string; id: MessageId; content: string; targetPodId?: string; attachments: string[] }[] = [];
+  const sends: { url: string; id: MessageId; content: string; attachments: string[] }[] = [];
+  const pins: unknown[] = [];
   const stored = new Map<string, Map<string, ReturnType<typeof messageFixture>>>([[LAPTOP, new Map()], [CLOUD, new Map()]]);
   const events: HelmStreamEvent[] = [];
   const files = { kept: 0, discarded: 0, uploads: [] as string[], during: undefined as undefined | (() => Promise<void>) };
@@ -32,7 +33,11 @@ function setup(sql: Sql = openSql()) {
     getSnapshot: () => snapshot, getPods: () => world.saved.map((url) => ({ url })),
     subscribe: (listener: () => void) => { listeners.push(listener); return () => { listeners = listeners.filter((other) => other !== listener); }; },
     emit: (event: HelmStreamEvent) => { events.push(event); },
-    rpc: async (method: string, { messageId }: { messageId: string }) => {
+    rpc: async (method: string, { messageId, podId }: { messageId: string; podId?: unknown }) => {
+      if (method === "threads.setPod") {
+        pins.push(podId);
+        return { thread: { id: threadId } };
+      }
       if (method !== "threads.message") throw new Error(method);
       const message = stored.get(snapshot.url)!.get(messageId);
       if (!message) throw new PodRpcError("not_found", "message not found");
@@ -43,7 +48,7 @@ function setup(sql: Sql = openSql()) {
       await Bun.sleep(1);
       // Like the real client, a request ends with the connection it was made on.
       if (snapshot.state !== "online" || snapshot.url !== url) throw new Error("Pod connection changed");
-      sends.push({ url, id: input.messageId!, content: input.content, targetPodId: input.targetPodId, attachments: (input.attachments ?? []).map((a) => a.name!) });
+      sends.push({ url, id: input.messageId!, content: input.content, attachments: (input.attachments ?? []).map((a) => a.name!) });
       if (world.answer instanceof Error) throw world.answer;
       const pod = stored.get(url)!;
       if (!pod.has(input.messageId!)) pod.set(input.messageId!, messageFixture({ id: input.messageId, threadId, content: input.content, authorType: "owner" }));
@@ -63,7 +68,7 @@ function setup(sql: Sql = openSql()) {
   });
   outbox.start();
   return {
-    outbox, store, sends, stored, events, files, world,
+    outbox, store, sends, pins, stored, events, files, world,
     /** Moves the phone to another state; `later` is past the pause after a lost attempt. */
     async set(next: Partial<typeof snapshot>, later = true) {
       snapshot = { ...snapshot, ...next };
@@ -79,7 +84,7 @@ test("written offline: it waits on disk, survives a restart, and is sent once a 
   const sql = openSql();
   const before = setup(sql);
   await before.set({ state: "offline" });
-  const entry = before.outbox.send({ threadId, content: "hello", targetPodId: newId("pod") });
+  const entry = before.outbox.send({ threadId, content: "hello", pinnedPodId: newId("pod") });
   await settle();
   expect(before.outbox.getEntries()).toMatchObject([{ state: "waiting", content: "hello" }]);
   expect(before.sends).toEqual([]);
@@ -87,10 +92,11 @@ test("written offline: it waits on disk, survives a restart, and is sent once a 
 
   const after = setup(sql);
   await settle();
-  expect(after.sends).toMatchObject([{ id: entry.id, content: "hello", targetPodId: entry.targetPodId! }]);
+  expect(after.sends).toMatchObject([{ id: entry.id, content: "hello" }]);
+  expect(after.pins).toEqual([entry.pinnedPodId]);
   expect(after.outbox.getEntries()).toEqual([]);
   expect(after.store.outbox()).toEqual([]);
-  expect(after.events).toMatchObject([{ type: "message.created", message: { id: entry.id } }]);
+  expect(after.events).toMatchObject([{ type: "thread.updated" }, { type: "message.created", message: { id: entry.id } }]);
 });
 
 test("the answer is lost: the same pod is asked again with the same id, so it has the message once", async () => {

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
-import { AttachSheet, RunOnSheet, type Machine } from "./ComposerSheets";
+import type { MessageId, PodId, ThreadId, ThreadMessage } from "@helm/protocol";
+import { AttachSheet, RunOnSheet } from "./ComposerSheets";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, RunFailedBanner, SecretRequestCard, UnsentMessage, VoiceComposer,
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
-import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useThreadLive } from "../lib/helm";
+import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useThreadLive, useThreadPin } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
@@ -52,8 +52,13 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const [error, setError] = useState<string>();
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<LocalFile[]>([]);
-  const [machine, setMachine] = useState<Machine>();
+  /** Where the chat runs from the next message on (`null`: wherever Helm picks), if the owner just chose. */
+  const [choice, setChoice] = useState<PodId | null>();
   const [sheet, setSheet] = useState<"attach" | "runOn">();
+  const pin = useThreadPin(threadId);
+  const chosen = choice !== undefined ? choice
+    : entries.findLast((entry) => entry.threadId === threadId && entry.state !== "failed" && entry.pinnedPodId !== undefined)?.pinnedPodId;
+  const runOn = (chosen === undefined ? pin : chosen) ?? undefined;
   const [cancelling, setCancelling] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
@@ -70,7 +75,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     pagedOlder.current = false;
     setDraft("");
     setFiles([]);
-    setMachine(undefined);
+    setChoice(undefined);
     setError(undefined);
   }, [threadId]);
 
@@ -130,10 +135,11 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     const content = text.trim();
     if ((!content && !attached.length) || readOnly) return;
     try {
-      outbox.send({ threadId, content, files: attached, targetPodId: machine?.id });
+      outbox.send({ threadId, content, files: attached, pinnedPodId: choice });
       latest.current = { draft: "", files: [] };
       setDraft("");
       setFiles([]);
+      setChoice(undefined);
       setError(undefined);
     } catch (failure) {
       setError(errorText(failure));
@@ -241,10 +247,10 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         files={files}
         onRemoveFile={(file) => setFiles((current) => current.filter((other) => other !== file))}
         onAttach={canUseFiles ? () => setSheet("attach") : undefined}
-        runOn={machine?.name ?? "Auto"}
-        onRunOn={Object.keys(podNamesById).length > 1 || machine ? () => setSheet("runOn") : undefined}
+        runOn={machineLabelFor(runOn) ?? "Auto"}
+        onRunOn={Object.keys(podNamesById).length > 1 || runOn ? () => setSheet("runOn") : undefined}
       />
-      <RunOnSheet visible={sheet === "runOn"} value={machine} onPick={setMachine} onClose={() => setSheet(undefined)} />
+      <RunOnSheet visible={sheet === "runOn"} value={runOn} onPick={setChoice} onClose={() => setSheet(undefined)} />
       <AttachSheet visible={sheet === "attach"} onFiles={(picked) => setFiles((current) => [...current, ...picked])} onError={setError} onClose={() => setSheet(undefined)} />
     </View>
   );

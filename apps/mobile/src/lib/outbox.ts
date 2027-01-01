@@ -22,8 +22,8 @@ export interface OutboxEntry {
   threadId: ThreadId;
   content: string;
   files: OutboxFile[];
-  /** Run on this machine instead of the one Helm picks. */
-  targetPodId?: PodId;
+  /** The owner chose with this message where the chat runs: only on that computer, or (`null`) wherever Helm picks. */
+  pinnedPodId?: PodId | null;
   createdAt: string;
   state: "waiting" | "sending" | "failed";
   /** Where the last attempt went, while it is unknown whether that pod got it. */
@@ -78,10 +78,10 @@ export class ChatOutbox {
     this.off = undefined;
   }
 
-  send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; targetPodId?: PodId }): OutboxEntry {
+  send(draft: { threadId: ThreadId; content: string; files?: readonly LocalFile[]; pinnedPodId?: PodId | null }): OutboxEntry {
     const entry: OutboxEntry = {
       id: newId("message"), threadId: draft.threadId, content: draft.content, files: (draft.files ?? []).map((file) => this.files.keep(file)),
-      ...(draft.targetPodId && { targetPodId: draft.targetPodId }), createdAt: new Date().toISOString(), state: "waiting",
+      ...(draft.pinnedPodId !== undefined && { pinnedPodId: draft.pinnedPodId }), createdAt: new Date().toISOString(), state: "waiting",
     };
     this.store.putOutbox(entry);
     this.set([...this.entries, entry]);
@@ -153,7 +153,7 @@ export class ChatOutbox {
 
   /** False when the message still waits. */
   private async attempt(entry: OutboxEntry): Promise<boolean> {
-    const { id, threadId, content, targetPodId } = entry;
+    const { id, threadId, content, pinnedPodId } = entry;
     const { url } = this.pod.getSnapshot();
     const triedElsewhere = this.mayBeElsewhere(entry);
     try {
@@ -177,9 +177,17 @@ export class ChatOutbox {
         this.patch(id, { state: "waiting" });
         return false;
       }
+      if (pinnedPodId !== undefined) {
+        const { thread } = await this.pod.rpc("threads.setPod", { threadId, podId: pinnedPodId });
+        this.pod.emit({ type: "thread.updated", thread });
+        if (moved()) {
+          this.patch(id, { state: "waiting" });
+          return false;
+        }
+      }
       // On disk before the request leaves, for when the app is closed before the answer.
       this.patch(id, { triedPodUrl: url });
-      this.sent(entry, await this.pod.sendMessage({ threadId, messageId: id, content, attachments, wake: true, ...(targetPodId && { targetPodId }) }));
+      this.sent(entry, await this.pod.sendMessage({ threadId, messageId: id, content, attachments, wake: true }));
       return true;
     } catch (error) {
       if (triedElsewhere) {
