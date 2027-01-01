@@ -3326,7 +3326,15 @@ export class HubStore {
       .query(`SELECT COUNT(*) AS cnt, COALESCE(SUM(release), 0) AS rels, COALESCE(MAX(updated_at), '') AS max_at FROM hub_apps ${where}`)
       .get() as { cnt: number; rels: number; max_at: string };
     let installPart = "anon";
-    if (opts.userId) {
+    if (opts.includeHidden) {
+      const allInst = this.raw
+        .query(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(i.release), 0) AS rels, COALESCE(MAX(i.at), '') AS max_at
+           FROM hub_installs i JOIN hub_users u ON u.id = i.user_id WHERE u.disabled = 0`,
+        )
+        .get() as { cnt: number; rels: number; max_at: string };
+      installPart = `all:${allInst.cnt}:${allInst.rels}:${allInst.max_at}`;
+    } else if (opts.userId) {
       const inst = this.raw
         .query("SELECT COUNT(*) AS cnt, COALESCE(SUM(release), 0) AS rels, COALESCE(MAX(at), '') AS max_at FROM hub_installs WHERE user_id = ?")
         .get(opts.userId) as { cnt: number; rels: number; max_at: string };
@@ -3347,6 +3355,15 @@ export class HubStore {
     this.raw
       .query("UPDATE hub_apps SET state = ?, recalled = ?, state_reason = ?, updated_at = ? WHERE id = ?")
       .run(state, (opts.recalled ?? existing.recalled) ? 1 : 0, opts.reason ?? existing.stateReason, nowIso(), id);
+    return this.getHubApp(id);
+  }
+
+  updateHubAppAudience(id: string, audience: "everybody" | "opt_in"): HubAppRecord | null {
+    const existing = this.getHubApp(id);
+    if (!existing) return null;
+    this.raw
+      .query("UPDATE hub_apps SET audience = ?, updated_at = ? WHERE id = ?")
+      .run(audience, nowIso(), id);
     return this.getHubApp(id);
   }
 
@@ -3579,6 +3596,37 @@ export class HubStore {
     return this.raw.query("DELETE FROM hub_installs WHERE app_id = ? AND user_id = ?").run(appId, userId).changes > 0;
   }
 
+  /** Replace a user's reported installed company apps in one transaction (called on pod sync). */
+  syncUserHubInstalls(userId: string, installed: readonly { appId: string; release: number }[]): HubInstallRecord[] {
+    const at = nowIso();
+    const valid: { appId: string; release: number }[] = [];
+    const seen = new Set<string>();
+    for (const item of installed) {
+      if (seen.has(item.appId)) continue;
+      const app = this.getHubApp(item.appId);
+      if (!app || app.recalled) continue;
+      seen.add(item.appId);
+      valid.push({ appId: item.appId, release: Math.max(1, Math.trunc(item.release || app.release || 1)) });
+    }
+    this.raw.transaction(() => {
+      const existing = this.listUserHubInstalls(userId);
+      for (const prev of existing) {
+        if (!seen.has(prev.appId)) {
+          this.raw.query("DELETE FROM hub_installs WHERE app_id = ? AND user_id = ?").run(prev.appId, userId);
+        }
+      }
+      for (const item of valid) {
+        this.raw
+          .query(
+            `INSERT INTO hub_installs (app_id, user_id, release, at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(app_id, user_id) DO UPDATE SET release = excluded.release, at = excluded.at`,
+          )
+          .run(item.appId, userId, item.release, at);
+      }
+    })();
+    return this.listUserHubInstalls(userId);
+  }
+
   listUserHubInstalls(userId: string): HubInstallRecord[] {
     const rows = this.raw
       .query("SELECT app_id, user_id, release, at FROM hub_installs WHERE user_id = ? ORDER BY at DESC")
@@ -3587,7 +3635,14 @@ export class HubStore {
   }
 
   countHubAppInstalls(appId: string): number {
-    const row = this.raw.query("SELECT COUNT(*) AS cnt FROM hub_installs WHERE app_id = ?").get(appId) as { cnt: number };
+    const row = this.raw
+      .query(
+        `SELECT COUNT(DISTINCT i.user_id) AS cnt
+         FROM hub_installs i
+         JOIN hub_users u ON u.id = i.user_id
+         WHERE i.app_id = ? AND u.disabled = 0`,
+      )
+      .get(appId) as { cnt: number };
     return row.cnt;
   }
 

@@ -15,6 +15,7 @@ export const HubInviteSchema = z.object({
   /** Which Hub this is, whatever address the link has. The same as `HubIdentity.hubId`. */
   hubId: z.string().min(1),
   hubName: z.string().min(1),
+  hubIcon: z.string().optional(),
   name: z.string(),
   email: z.string(),
   expiresAt: z.string(),

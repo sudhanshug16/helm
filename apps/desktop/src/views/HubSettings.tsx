@@ -13,7 +13,7 @@ import { IssueReportModal } from "../components/IssueReportModal";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
 import { openAppCloudFolder } from "../lib/helm-app";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
-import { HUB_API_KEY_SECRET, normalizeHubUrl } from "../lib/hub";
+import { normalizeHubUrl } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -86,10 +86,11 @@ export function hubStatusBadge(status?: HubStatus): { label: string; tone: Tone 
 type TestResult = { ok: boolean; identity: HubIdentity | null; latencyMs?: number; error?: string };
 
 function IdentityLine({ identity }: { identity: HubIdentity }) {
+  const roleLabel = identity.role === "admin" ? "Admin" : identity.role === "editor" ? "Editor" : "Person";
   return <span className="flex min-w-0 flex-wrap items-center gap-1.5">
     <span className="font-medium text-fg">{identity.name}</span>
     <span className="text-fg-3">{identity.email}</span>
-    <Pill tone={identity.role === "admin" ? "info" : "quiet"}>{identity.role === "admin" ? "Admin" : "Member"}</Pill>
+    <Pill tone={identity.role === "admin" ? "info" : "quiet"}>{roleLabel}</Pill>
   </span>;
 }
 
@@ -112,7 +113,7 @@ function Stat({ label, children }: { label: string; children: ReactNode }) {
 const issueStatusTone: Record<IssueStatus, Tone> = { open: "warn", acknowledged: "info", resolved: "ok" };
 
 export function IssuesList({ issues, onStatus }: { issues: IssueReport[]; onStatus?: (issue: IssueReport, status: IssueStatus) => void }) {
-  if (!issues.length) return <EmptyState compact icon={Flag} title="No reports yet">Flag N+1 queries, slow tools, or script bugs from any run of a scripted app or Automation.</EmptyState>;
+  if (!issues.length) return <EmptyState compact icon={Flag} title="No reports yet">Report slow tools or broken company apps from any app page.</EmptyState>;
   return <ul className="flex flex-col">
     {issues.map((issue) => <li key={issue.id} className="flex items-start gap-3 border-b border-line px-4 py-2.5 last:border-0">
       <div className="min-w-0 flex-1">
@@ -125,8 +126,8 @@ export function IssuesList({ issues, onStatus }: { issues: IssueReport[]; onStat
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
-        <Pill tone={issue.syncedToHub ? "ok" : "quiet"} title={issue.syncedToHub ? "Delivered to Helm Hub" : "Waiting in this pod's queue"}>
-          {issue.syncedToHub ? "On Hub" : "Queued"}</Pill>
+        <Pill tone={issue.syncedToHub ? "ok" : "quiet"} title={issue.syncedToHub ? "Delivered to company server" : "Waiting on this computer"}>
+          {issue.syncedToHub ? "Sent" : "Queued"}</Pill>
         {onStatus ? <select aria-label={`Status of ${issue.title}`} className="field h-6 w-[118px] py-0 text-xs" value={issue.status}
           onChange={(e) => onStatus(issue, e.target.value as IssueStatus)}>
           <option value="open">Open</option><option value="acknowledged">Acknowledged</option><option value="resolved">Resolved</option>
@@ -163,10 +164,11 @@ export function CloudFolderProblems({ status, busy, onAnswer }: {
   </>;
 }
 
-/** Settings → Helm Hub: connection, proxying, sync throttling, and issue reports. */
-export function HubSettings({ initial, api: apiOverride }: {
+/** Settings → Company (advanced connection, proxying, cloud computer, sync, and issue reports). */
+export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
   initial?: { status?: HubStatus; issues?: IssueReport[]; account?: HubAccount };
   api?: HubAutomationsApi;
+  mode?: "full" | "advanced";
 }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
   const api = useMemo(() => apiOverride ?? hubAutomationsApi(callSystem), [apiOverride, callSystem]);
@@ -245,7 +247,7 @@ export function HubSettings({ initial, api: apiOverride }: {
       setStatus(next);
       setDraft(hubDraft(next));
       setDirty(false);
-      notify(draft.apiKey.trim() ? "Helm Hub settings saved · API key stored in the secret store" : "Helm Hub settings saved");
+      notify(draft.apiKey.trim() ? "Company server settings saved" : "Company server settings saved");
     } catch (reason) {
       setError(errorText(reason));
     }
@@ -279,7 +281,7 @@ export function HubSettings({ initial, api: apiOverride }: {
         ...(tz ? { timezone: tz } : {}),
       });
       setCloudPod(res.pod);
-      notify(res.provisioned ? `Cloud Pod provisioned in ${res.pod.region}` : `Cloud Pod running in ${res.pod.region}`);
+      notify(res.provisioned ? `Cloud computer ready in ${res.pod.region}` : `Cloud computer running in ${res.pod.region}`);
     } catch (reason) {
       notify(errorText(reason));
     }
@@ -289,7 +291,7 @@ export function HubSettings({ initial, api: apiOverride }: {
     try {
       const res = await callSystem("hub.cloud.restart", {});
       setCloudPod(res.pod);
-      notify(`Cloud Pod restarted (${res.pod.region})`);
+      notify(`Cloud computer restarted (${res.pod.region})`);
     } catch (reason) {
       notify(errorText(reason));
     }
@@ -320,32 +322,33 @@ export function HubSettings({ initial, api: apiOverride }: {
   }
 
   return <>
-    <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); void loadCloudAndFiles(); }} />
-    {status?.connected && <HubAccountPanel key={status.identity?.userId} api={api} {...(initial?.account && { initial: initial.account })} />}
+    {mode === "full" && (
+      <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); void loadCloudAndFiles(); }} />
+    )}
+    {mode === "full" && status?.connected && <HubAccountPanel key={status.identity?.userId} api={api} {...(initial?.account && { initial: initial.account })} />}
 
-    <Panel title="Connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
+    <Panel title="Server connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
       <div className="flex flex-col gap-4 p-4">
-        <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared company apps and automations, LLM / dictation proxying, and issue reports.</p>
+        <p className="text-sm text-fg-2">Connect this computer to your company server manually if you are not using an invite link.</p>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <label className="label">Hub URL
+          <label className="label">Server address
             <input className="field font-mono text-sm" name="hubUrl" value={draft.url} placeholder="https://hub.example.com" spellCheck={false} autoComplete="off"
               onChange={(e) => update({ url: e.target.value })} />
           </label>
-          <label className="label">API key of this device
+          <label className="label">Access key of this computer
             <div className="relative">
               <input className="field pr-9 font-mono text-sm" name="hubApiKey" type={revealKey ? "text" : "password"} value={draft.apiKey} autoComplete="off" spellCheck={false}
-                placeholder={keySaved ? "Saved · type to replace" : "hk_…"} onChange={(e) => update({ apiKey: e.target.value })} />
+                placeholder={keySaved ? "Saved · type to replace" : "Paste access key"} onChange={(e) => update({ apiKey: e.target.value })} />
               <button type="button" className="icon-btn absolute top-1/2 right-0.5 size-7 -translate-y-1/2" tabIndex={-1}
-                aria-label={revealKey ? "Hide API key" : "Show API key"} onClick={() => setRevealKey((value) => !value)}>
+                aria-label={revealKey ? "Hide access key" : "Show access key"} onClick={() => setRevealKey((value) => !value)}>
                 {revealKey ? <EyeOff size={13} /> : <Eye size={13} />}</button>
             </div>
           </label>
         </div>
         <p className="-mt-2 flex items-center gap-1.5 text-2xs text-fg-3"><KeyRound size={11} />
-          Stored in this pod's write-only secret store as <span className="font-mono text-fg-2">{HUB_API_KEY_SECRET}</span>; settings only keep the reference
-          {status?.config.apiKeyRef && <span className="font-mono text-fg-2">({status.config.apiKeyRef})</span>}.</p>
-        <Toggle name="hubEnabled" checked={draft.enabled} onChange={(enabled) => update({ enabled })} label="Enable Helm Hub"
-          description="Sync identity and shared scripts, and poll queued webhook events for your Automations." />
+          Stored securely on this computer and never shown again.</p>
+        <Toggle name="hubEnabled" checked={draft.enabled} onChange={(enabled) => update({ enabled })} label="Enable company server"
+          description="Keep company apps, tools, and schedules in sync on this computer." />
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className="btn" disabled={testing.busy || !draft.url.trim()} onClick={() => void testing.run(testConnection)}>
             {testing.busy ? <Spinner size={12} /> : <PlugZap size={12} />} Test Connection</button>
@@ -364,18 +367,18 @@ export function HubSettings({ initial, api: apiOverride }: {
       </div>
     </Panel>
 
-    <Panel title="Cloud Pod & Synced Folder" icon={Server} actions={cloudPod
+    <Panel title="Cloud computer & synced folder" icon={Server} actions={cloudPod
       ? <Pill tone={cloudPod.status === "running" ? "ok" : cloudPod.status === "error" ? "bad" : "warn"}>{cloudPod.status} · {cloudPod.region}</Pill>
-      : <Pill tone="quiet">Not provisioned</Pill>}>
+      : <Pill tone="quiet">Not started</Pill>}>
       <div className="flex flex-col gap-4 p-4">
         <p className="text-sm text-fg-2">
-          Your always-on Cloud Pod keeps chats, tasks, encrypted secrets, attachments, and your local <span className="font-mono text-fg">~/Helm/Cloud</span> folder in sync through Helm Hub — so Helm works from your phone even when your laptop is closed.
+          Your always-on cloud computer keeps chats, tasks, attachments, and your local <span className="font-mono text-fg">~/Helm/Cloud</span> folder in sync — so Helm works from your phone even when your laptop is closed.
         </p>
 
         <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/40 p-3">
           <div className="flex flex-wrap items-center gap-2">
             <Globe size={13} className="text-fg-3" />
-            <span className="text-xs font-medium text-fg">Cloud Pod Region</span>
+            <span className="text-xs font-medium text-fg">Cloud computer region</span>
             <select
               aria-label="Preferred region"
               className="field ml-auto h-7 w-52 py-0 text-xs"
@@ -390,11 +393,11 @@ export function HubSettings({ initial, api: apiOverride }: {
           </div>
 
           {cloudPod ? <>
-            <CopyField value={cloudPod.proxyUrl} label="Cloud Pod URL for Mobile" />
+            <CopyField value={cloudPod.proxyUrl} label="Cloud computer URL for phone" />
             <div className="flex flex-wrap items-center gap-2 text-xs text-fg-3">
-              <span>Container <span className="font-mono text-fg-2">{cloudPod.containerName}</span></span>
+              <span>Computer <span className="font-mono text-fg-2">{cloudPod.containerName}</span></span>
               <button type="button" className="btn ml-auto h-7 px-2.5 text-xs" disabled={cloudAct.busy} onClick={() => void cloudAct.run(restartCloudPod)}>
-                {cloudAct.busy ? <Spinner size={11} /> : <RefreshCw size={11} />} Restart Cloud Pod
+                {cloudAct.busy ? <Spinner size={11} /> : <RefreshCw size={11} />} Restart cloud computer
               </button>
             </div>
             {cloudPod.lastError && <p className="text-xs text-bad selectable">{cloudPod.lastError}</p>}
@@ -402,20 +405,20 @@ export function HubSettings({ initial, api: apiOverride }: {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-fg-3">
                 {cloudRegions.length > 0
-                  ? `${cloudRegions.length} regional host${cloudRegions.length === 1 ? "" : "s"} available — auto-selects nearest region.`
-                  : "Register a host in Hub Dashboard → Cloud Pods to enable auto-provisioning."}
+                  ? `${cloudRegions.length} regional host${cloudRegions.length === 1 ? "" : "s"} available — picks the nearest region automatically.`
+                  : "An admin can add a cloud computer host from the company dashboard."}
               </span>
               <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={cloudAct.busy || !status?.configured} onClick={() => void cloudAct.run(ensureCloudPod)}>
-                {cloudAct.busy ? <Spinner size={11} className="text-primary-ink" /> : <Server size={11} />} Provision Cloud Pod
+                {cloudAct.busy ? <Spinner size={11} className="text-primary-ink" /> : <Server size={11} />} Start cloud computer
               </button>
             </div>
           )}
         </div>
 
-        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync data & secrets via Hub"
-          description="Replicates chats, tasks, secrets, and chat attachments through Hub so devices stay in sync without Tailscale. Whoever runs the Hub's server can read them." />
+        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync chats and data via company server"
+          description="Keeps chats, tasks, and attachments in sync across your computers and phone through your company server." />
         <Toggle name="cloudFolderEnabled" checked={draft.cloudFolderEnabled ?? true} onChange={(cloudFolderEnabled) => update({ cloudFolderEnabled })} label="Auto-sync local Cloud folder"
-          description="Mirrors your Cloud Pod /workspace into your local synced folder (Finder / Windows Explorer / Linux file manager)." />
+          description="Mirrors your cloud computer workspace into your local synced folder." />
 
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-field px-3 py-2">
           <FolderOpen size={14} className="shrink-0 text-fg-3" />
@@ -483,13 +486,13 @@ export function HubSettings({ initial, api: apiOverride }: {
         <div className="flex flex-wrap items-center gap-2 text-xs text-fg-3">
           <span>Allowed providers:</span>
           {identity?.allowedProviders.length ? identity.allowedProviders.map((provider) => <Pill key={provider} tone="info">{provider}</Pill>)
-            : <span className="text-fg-2">{identity ? "None" : "—"}</span>}
-          <span className="ml-auto">Monthly token limit: <span className="text-fg-2 tnum">{identity ? identity.monthlyTokenLimit ? formatInt(identity.monthlyTokenLimit) : "Unlimited" : "—"}</span></span>
+            : <span className="text-fg-2">{identity ? "All" : "—"}</span>}
+          <span className="ml-auto">Monthly usage limit: <span className="text-fg-2 tnum">{identity ? identity.monthlyTokenLimit ? formatInt(identity.monthlyTokenLimit) : "Unlimited" : "—"}</span></span>
         </div>
       </div>
     </Panel>
 
-    <Panel title="Wake-Up Throttling & Git Sync" icon={GitBranch} actions={<>
+    <Panel title="Sync & dashboard" icon={GitBranch} actions={<>
       <button type="button" className="btn h-7 px-2.5 text-xs" disabled={!hubUrl} onClick={() => void openInHelm(`${hubUrl}/dashboard`).catch((reason) => notify(errorText(reason)))}>
         <ArrowUpRight size={12} /> Open Hub Dashboard</button>
       <button type="button" className="btn h-7 px-2.5 text-xs" disabled={syncing.busy || !status?.configured} onClick={() => void syncing.run(syncNow)}>
@@ -509,7 +512,6 @@ export function HubSettings({ initial, api: apiOverride }: {
           <Stat label="Last event poll">{status?.lastEventPollAt ? formatDate(status.lastEventPollAt) : "Never"}</Stat>
           <Stat label="Events processed">{formatInt(status?.queuedEventsProcessed ?? 0)}</Stat>
         </div>
-        {identity && <p className="truncate text-2xs text-fg-3">Script repos · personal <span className="font-mono text-fg-2">{identity.gitUserRepoUrl || "—"}</span> · shared <span className="font-mono text-fg-2">{identity.gitOrgRepoUrl || "—"}</span></p>}
       </div>
     </Panel>
 

@@ -67,6 +67,8 @@ class PlayedHub {
   readonly setupReleases: HubSetupReleasePayload[] = [];
   readonly approvals = new Map<string, { item: HubApprovalItem; doc: AppDoc; audience: "everybody" | "opt_in" }>();
   readonly installs: { hubAppId: string; userId: string; release: number }[] = [];
+  readonly syncedInstalls: { userId: string; items: { hubAppId: string; release: number }[] }[] = [];
+  readonly sharedScreenshots: Record<string, string[]> = {};
   readonly requestLog: { method: string; path: string; status: number }[] = [];
 
   /** Optional failure injectors for outage/broken-release tests. */
@@ -272,10 +274,19 @@ class PlayedHub {
         return record(json({ items, role: user.appRole }, 200, etag));
       }
 
+      // Sync installed apps snapshot
+      if (path === "/api/apps/sync-installs" && method === "POST") {
+        const items = Array.isArray(parsedBody?.installed) ? parsedBody.installed : [];
+        this.syncedInstalls.push({ userId: user.userId, items });
+        return record(json({ ok: true, count: items.length }));
+      }
+
       // Share an app
       if (path === "/api/apps/share" && method === "POST") {
         const doc = AppDocSchema.parse(parsedBody.doc);
         const hubAppId = (parsedBody.hubAppId ?? `hub_${parsedBody.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 30)}`) as HubAppId;
+        const shots = Array.isArray(parsedBody.screenshots) ? parsedBody.screenshots.filter((s: unknown): s is string => typeof s === "string") : [];
+        this.sharedScreenshots[hubAppId] = shots;
         const instant = user.appRole === "admin" || user.appRole === "editor";
         if (instant) {
           const rel = this.publishAppRelease({
@@ -323,7 +334,7 @@ class PlayedHub {
             reads: ["Laundry API"],
             writes: [],
             changes: [parsedBody.words ?? "New app"],
-            screenshots: [],
+            screenshots: shots,
             submittedAt: new Date().toISOString(),
           },
         });
@@ -1304,8 +1315,13 @@ describe("AppSyncService — Failed updates, Sharing/Approvals, Withdrawn, Recal
     await rpc(ada, "apps.updateCheck", {});
     await rpc(bob, "apps.updateCheck", {});
 
-    // Bob (did not edit) had it removed cleanly with a plain reason; Ada (edited) kept her own copy detached from original!
-    expect((await rpc<{ items: AppSummary[] }>(bob, "apps.list")).items.some((a) => a.id === bobInst.summary.id)).toBe(false);
+    // Bob (did not edit) had it removed cleanly with a plain reason shown in Apps Home AND Company news;
+    // Ada (edited) kept her own copy detached from original!
+    const bobList = await rpc<{ items: AppSummary[]; notices?: { id: string; appName: string; kind: string; reason: string }[] }>(bob, "apps.list");
+    expect(bobList.items.some((a) => a.id === bobInst.summary.id)).toBe(false);
+    expect(bobList.notices?.some((n) => n.appName === "Washer Tracker" && n.reason.includes("Replaced by Maintenance app"))).toBe(true);
+    await rpc(bob, "apps.dismissNotice", { noticeId: bobList.notices![0]!.id });
+    expect((await rpc<{ notices?: unknown[] }>(bob, "apps.list")).notices ?? []).toEqual([]);
     const bobStatus = await rpc<CompanySetupStatus>(bob, "company.setup.status");
     expect(bobStatus.news.some((n) => n.words.includes("Replaced by Maintenance app"))).toBe(true);
 
@@ -1328,5 +1344,44 @@ describe("AppSyncService — Failed updates, Sharing/Approvals, Withdrawn, Recal
     expect(ada.core.apps.listVersions(adaPromo.summary.id).length).toBeGreaterThanOrEqual(2);
     const adaNotFound = await rpcRaw(ada, "apps.get", { appId: adaPromo.summary.id });
     expect(adaNotFound.ok).toBe(false);
+  });
+
+  test("share attaches captured preview pictures and sync/update report installed company apps", async () => {
+    const hub = new PlayedHub();
+    hub.addUser({ apiKey: "hk_ada", userId: "usr_ada", email: "ada@laundry.test", name: "Ada", role: "member", appRole: "person" });
+    hub.addUser({ apiKey: "hk_maya", userId: "usr_maya", email: "maya@laundry.test", name: "Maya", role: "admin", appRole: "admin" });
+
+    const fakePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const ada = makeDaemon(hub, "ada-pics");
+    const maya = makeDaemon(hub, "maya-pics");
+    // Override captureScreenshots on Ada's sync service to return a deterministic preview picture without headless Chrome.
+    ada.apps.sync.attach({
+      ...ada.apps.sync["deps"]!,
+      captureScreenshots: async () => [fakePng],
+    });
+
+    await rpc(ada, "hub.join", { link: hub.createJoinLink("tp1", { email: "ada@laundry.test", name: "Ada", apiKey: "hk_ada" }), agreed: [] });
+    await rpc(maya, "hub.join", { link: hub.createJoinLink("tp2", { email: "maya@laundry.test", name: "Maya", apiKey: "hk_maya" }), agreed: [] });
+
+    const created = await rpc<{ summary: AppSummary }>(ada, "apps.create", { name: "Rush Board", description: "Rush orders" });
+    const shared = await rpc<{ hubAppId: HubAppId; state: string }>(ada, "apps.share", {
+      appId: created.summary.id,
+      audience: "everybody",
+      words: "Ready to review",
+    });
+    expect(shared.state).toBe("waiting");
+    expect(hub.sharedScreenshots[shared.hubAppId]).toEqual([fakePng]);
+
+    // Admin sees the exact preview picture on the approval item
+    const pending = await rpc<{ items: HubApprovalItem[] }>(maya, "company.approvals.list");
+    expect(pending.items[0]?.screenshots).toEqual([fakePng]);
+
+    // Approve and install on Maya -> sync-installs reports accurate installed company apps on install & updateCheck
+    await rpc(maya, "company.approvals.decide", { id: pending.items[0]!.id, approve: true });
+    await rpc(maya, "apps.install", { hubAppId: shared.hubAppId });
+    await rpc(maya, "apps.updateCheck", {});
+    const mayaReports = hub.syncedInstalls.filter((s) => s.userId === "usr_maya");
+    expect(mayaReports.length).toBeGreaterThanOrEqual(2);
+    expect(mayaReports.at(-1)?.items).toEqual([{ hubAppId: shared.hubAppId, release: 1 }]);
   });
 });

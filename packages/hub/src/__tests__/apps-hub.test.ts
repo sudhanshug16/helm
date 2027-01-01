@@ -479,19 +479,128 @@ describe("Waiting, trusted-author risk gates, recall, and offboarding", () => {
     const adminRow = (peopleRes.json.people as { userId: string; ownedApps: { hubAppId: string }[] }[]).find((p) => p.userId === admin.userId);
     expect(adminRow?.ownedApps.some((a) => a.hubAppId === "wash-queue")).toBe(true);
 
+    // "wash-queue" was shared with audience "everybody", so it is already in Company Setup automatically (one truth).
+    const curSetup = await reqJson(hub, "GET", "/api/setup", { token: admin.key });
+    expect(curSetup.status).toBe(200);
+    expect((curSetup.json.items as { id: string }[]).some((i) => i.id === "wash-queue")).toBe(true);
+
+    // An opt-in app appears in /api/setup/candidates and can be added via PUT /api/setup cleanly.
+    const optInShared = await reqJson(hub, "POST", "/api/apps/share", {
+      token: admin.key,
+      body: { hubAppId: "driver-board", name: "Driver Board", about: "Optional board", audience: "opt_in", doc: makeLaundryAppDoc({ name: "Driver Board" }) },
+    });
+    expect(optInShared.status).toBe(201);
+
     const cands = await reqJson(hub, "GET", "/api/setup/candidates", { token: admin.key });
     expect(cands.status).toBe(200);
-    expect((cands.json.items as { id: string }[]).some((i) => i.id === "wash-queue")).toBe(true);
+    expect((cands.json.items as { id: string }[]).some((i) => i.id === "driver-board")).toBe(true);
+    expect((cands.json.items as { id: string }[]).some((i) => i.id === "wash-queue")).toBe(false);
 
     const putSetup = await reqJson(hub, "PUT", "/api/setup", {
       token: admin.key,
       body: {
-        items: [{ kind: "app", id: "wash-queue", label: "Wash Queue", who: "everybody", must: false, locked: [], data: { hubAppId: "wash-queue" } }],
-        words: "Add wash queue to setup",
+        items: [
+          { kind: "app", id: "wash-queue", label: "Wash Queue", who: "everybody", must: false, locked: [], data: { hubAppId: "wash-queue" } },
+          { kind: "app", id: "driver-board", label: "Driver Board", who: "everybody", must: false, locked: [], data: { hubAppId: "driver-board" } },
+        ],
+        words: "Add driver board to setup",
       },
     });
     expect(putSetup.status).toBe(200);
-    expect(putSetup.json).toMatchObject({ ok: true, release: 1, itemCount: 1 });
+    expect(putSetup.json).toMatchObject({ ok: true, itemCount: 2 });
+  });
+
+  test("everybody rule (one truth), sync-installs active user count, and company profile", async () => {
+    const { hub } = makeHub();
+    const admin = await createUser(hub, "admin@freshfold.test", { name: "Dana Ops", role: "admin" });
+    const sam = await createUser(hub, "sam@freshfold.test", { name: "Sam Rivera", role: "person" });
+    const maya = await createUser(hub, "maya@freshfold.test", { name: "Maya Patel", role: "person" });
+
+    // 1. Naming the company flows into /api/company, /api/session, /api/me, and /api/setup.
+    const putCo = await reqJson(hub, "PUT", "/api/company", {
+      token: admin.key,
+      body: { name: "FreshFold Laundry", icon: "🧺" },
+    });
+    expect(putCo.status).toBe(200);
+    expect(putCo.json).toEqual({ name: "FreshFold Laundry", icon: "🧺", configured: true });
+    expect((await reqJson(hub, "GET", "/api/session", { token: admin.key })).json.company).toEqual({
+      name: "FreshFold Laundry",
+      icon: "🧺",
+      configured: true,
+    });
+    expect((await reqJson(hub, "GET", "/api/me", { token: sam.key })).json).toMatchObject({
+      companyName: "FreshFold Laundry",
+      companyIcon: "🧺",
+    });
+
+    // 2. Sharing an app with "everybody" puts it in Company Setup automatically; "opt_in" does not.
+    const shareAll = await reqJson(hub, "POST", "/api/apps/share", {
+      token: admin.key,
+      body: { hubAppId: "orders-desk", name: "Orders Desk", about: "All orders", audience: "everybody", doc: makeLaundryAppDoc({ name: "Orders Desk" }) },
+    });
+    expect(shareAll.status).toBe(201);
+    const shareOpt = await reqJson(hub, "POST", "/api/apps/share", {
+      token: admin.key,
+      body: { hubAppId: "driver-extra", name: "Driver Extra", about: "Optional", audience: "opt_in", doc: makeLaundryAppDoc({ name: "Driver Extra" }) },
+    });
+    expect(shareOpt.status).toBe(201);
+
+    const setup = await reqJson(hub, "GET", "/api/setup", { token: sam.key });
+    expect(setup.status).toBe(200);
+    expect(setup.json.companyName).toBe("FreshFold Laundry");
+    expect((setup.json.items as { id: string }[]).map((i) => i.id)).toEqual(["orders-desk"]);
+
+    // 3. Employee sharing an "everybody" app waits for approval; upon approval it joins Company Setup automatically.
+    const mayaShare = await reqJson(hub, "POST", "/api/apps/share", {
+      token: maya.key,
+      body: { hubAppId: "late-rush", name: "Late Rush", about: "Rush view", audience: "everybody", doc: makeLaundryAppDoc({ name: "Late Rush" }) },
+    });
+    expect(mayaShare.status).toBe(201);
+    expect(mayaShare.json.state).toBe("waiting");
+    // Not in setup while waiting.
+    expect(((await reqJson(hub, "GET", "/api/setup", { token: sam.key })).json.items as { id: string }[]).map((i) => i.id)).toEqual(["orders-desk"]);
+
+    const approvals = await reqJson(hub, "GET", "/api/approvals", { token: admin.key });
+    const aprId = (approvals.json.items as { id: string }[])[0]!.id;
+    const decided = await reqJson(hub, "POST", `/api/approvals/${aprId}/decide`, {
+      token: admin.key,
+      body: { approve: true, word: "Looks great" },
+    });
+    expect(decided.status).toBe(200);
+    const setupAfterApprove = await reqJson(hub, "GET", "/api/setup", { token: sam.key });
+    expect((setupAfterApprove.json.items as { id: string }[]).map((i) => i.id).sort()).toEqual(["late-rush", "orders-desk"]);
+
+    // 4. Computers report installed apps at sync -> Hub installCount is accurate and ETag invalidates.
+    const cat0 = await reqJson(hub, "GET", "/api/apps", { token: admin.key });
+    const etag0 = cat0.headers.get("etag")!;
+    expect((cat0.json.items as { hubAppId: string; installCount: number }[]).find((a) => a.hubAppId === "orders-desk")?.installCount).toBe(0);
+
+    expect(
+      (await reqJson(hub, "POST", "/api/apps/sync-installs", {
+        token: sam.key,
+        body: { installed: [{ hubAppId: "orders-desk", release: 1 }] },
+      })).status,
+    ).toBe(200);
+    expect(
+      (await reqJson(hub, "POST", "/api/apps/sync-installs", {
+        token: maya.key,
+        body: { installed: [{ hubAppId: "orders-desk", release: 1 }] },
+      })).status,
+    ).toBe(200);
+
+    const cat2 = await reqJson(hub, "GET", "/api/apps", { token: admin.key, headers: { "if-none-match": etag0 } });
+    expect(cat2.status).toBe(200); // ETag invalidated when installs changed!
+    expect((cat2.json.items as { hubAppId: string; installCount: number }[]).find((a) => a.hubAppId === "orders-desk")?.installCount).toBe(2);
+
+    // When Sam uninstalls it and syncs again, count drops to 1.
+    expect(
+      (await reqJson(hub, "POST", "/api/apps/sync-installs", {
+        token: sam.key,
+        body: { installed: [] },
+      })).status,
+    ).toBe(200);
+    const cat1 = await reqJson(hub, "GET", "/api/apps", { token: admin.key });
+    expect((cat1.json.items as { hubAppId: string; installCount: number }[]).find((a) => a.hubAppId === "orders-desk")?.installCount).toBe(1);
   });
 });
 

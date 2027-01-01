@@ -31,6 +31,16 @@ export const AppNewsBannerSchema = z.object({
 });
 export type AppNewsBannerDto = z.infer<typeof AppNewsBannerSchema>;
 
+export const AppRemovedNoticeSchema = z.object({
+  id: z.string().min(1),
+  hubAppId: HubAppIdSchema,
+  appName: z.string(),
+  kind: z.enum(["withdrawn", "recalled"]),
+  reason: z.string(),
+  at: z.string(),
+});
+export type AppRemovedNotice = z.infer<typeof AppRemovedNoticeSchema>;
+
 export const AppSummarySchema = z.object({
   id: AppIdSchema,
   name: z.string(),
@@ -355,6 +365,8 @@ export type CompanyFirstStep = z.infer<typeof CompanyFirstStepSchema>;
 
 export const CompanySetupStatusSchema = z.object({
   connected: z.boolean(),
+  companyName: z.string().optional(),
+  companyIcon: z.string().optional(),
   role: HubUserRoleSchema.nullable(),
   release: z.number().int().nonnegative().nullable(),
   latestRelease: z.number().int().nonnegative().nullable(),
@@ -369,11 +381,20 @@ export const CompanySetupStatusSchema = z.object({
 });
 export type CompanySetupStatus = z.infer<typeof CompanySetupStatusSchema>;
 
+export const HubApprovalConnectionSchema = z.object({
+  name: z.string(),
+  url: z.string().optional(),
+  inCompanySetup: z.boolean().optional(),
+});
+export type HubApprovalConnection = z.infer<typeof HubApprovalConnectionSchema>;
+
 export const HubApprovalItemSchema = z.object({
   id: z.string(),
   hubAppId: HubAppIdSchema,
   name: z.string(),
   about: z.string(),
+  icon: z.string().optional(),
+  audience: z.enum(["everybody", "opt_in"]).optional(),
   authorId: z.string(),
   authorName: z.string(),
   release: z.number().int().nonnegative(),
@@ -381,6 +402,7 @@ export const HubApprovalItemSchema = z.object({
   reads: z.array(z.string()),
   writes: z.array(z.string()),
   changes: z.array(z.string()),
+  connections: z.array(HubApprovalConnectionSchema).optional(),
   screenshots: z.array(z.string()),
   requiresApprovalReason: z.string().optional(),
   submittedAt: z.string(),

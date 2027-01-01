@@ -96,6 +96,52 @@ export function hubId(ctx: HubContext): string {
   return id;
 }
 
+export const COMPANY_PROFILE_KEY = "company_profile";
+const SAFE_COMPANY_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+export interface CompanyProfile {
+  name: string;
+  icon: string;
+  configured: boolean;
+}
+
+/** Validate a company picture: either a small safe raster data URI or a short emoji/glyph. */
+export function sanitizeCompanyIcon(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("data:")) {
+    if (trimmed.length <= 90_000 && SAFE_COMPANY_IMAGE_RE.test(trimmed)) return trimmed;
+    return "";
+  }
+  return trimmed.slice(0, 8);
+}
+
+/** The company's display name (and optional small picture), falling back to the Hub's hostname until named. */
+export function getCompanyProfile(ctx: HubContext): CompanyProfile {
+  const stored = ctx.store.getSetting<{ name?: unknown; icon?: unknown }>(COMPANY_PROFILE_KEY)?.value;
+  const configuredName = typeof stored?.name === "string" ? stored.name.trim() : "";
+  const icon = sanitizeCompanyIcon(stored?.icon);
+  if (configuredName) {
+    return { name: configuredName, icon, configured: true };
+  }
+  let host = "Helm Hub";
+  try {
+    host = new URL(ctx.publicUrl).host;
+  } catch {
+    host = ctx.publicUrl || "Helm Hub";
+  }
+  return { name: host, icon, configured: false };
+}
+
+export function setCompanyProfile(ctx: HubContext, input: { name: string; icon?: string }): CompanyProfile {
+  const name = input.name.trim().slice(0, 120);
+  const current = ctx.store.getSetting<{ name?: unknown; icon?: unknown }>(COMPANY_PROFILE_KEY)?.value;
+  const icon = input.icon !== undefined ? sanitizeCompanyIcon(input.icon) : sanitizeCompanyIcon(current?.icon);
+  ctx.store.setSetting(COMPANY_PROFILE_KEY, { name, icon, updatedAt: new Date().toISOString() });
+  return { name, icon, configured: true };
+}
+
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
 export const gitAppRepoUrl = (ctx: HubContext, appId: string): string => `${ctx.publicUrl}/git/apps/${appId}.git`;

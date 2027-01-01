@@ -19,8 +19,12 @@ export const PEOPLE_DASHBOARD_STYLE = `
 .pp-apps-list { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
 .pp-app-pill { display: inline-block; vertical-align: middle; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: var(--bg-raised); border: 1px solid var(--line-strong); color: var(--text-2); max-width: 168px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-app-pill.owned { border-color: rgba(143,179,255,0.45); color: var(--accent); background: var(--accent-soft); }
-.pp-role-box { display: grid; gap: 6px; min-width: 116px; }
-.pp-role-box select.field { padding: 4px 8px; font-size: 12.5px; }
+.pp-role-box { display: flex; align-items: center; gap: 6px; min-width: 110px; }
+.pp-role-box select.field { padding: 5px 26px 5px 9px; font-size: 12.5px; }
+.pp-invite-limits { margin-top: 8px; }
+.pp-invite-limits summary { font-size: 12.5px; color: var(--text-2); cursor: pointer; user-select: none; }
+.pp-invite-limits[open] summary { margin-bottom: 8px; color: var(--text); }
+.pp-invite-msg { width: 100%; font-family: var(--sans); font-size: 12.5px; line-height: 1.45; background: var(--bg); border: 1px solid var(--line-strong); border-radius: 8px; padding: 8px 10px; color: var(--text); resize: none; }
 .pp-offboard-row td { background: var(--bg-raised); padding: 0 14px 14px; }
 .pp-offboard { margin-top: 4px; background: var(--danger-soft); border: 1px solid rgba(255,138,138,0.55); border-radius: 10px; padding: 14px 16px; display: grid; gap: 10px; font-size: 13px; }
 .pp-offboard h4 { margin: 0; font-size: 13.5px; color: var(--danger); }

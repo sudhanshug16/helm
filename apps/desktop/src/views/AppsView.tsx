@@ -4,6 +4,7 @@ import {
   AppIdSchema,
   type AppDoc,
   type AppId,
+  type AppRemovedNotice,
   type AppsPageResult,
   type AppSummary,
   type AppVersionId,
@@ -13,7 +14,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { Segmented, Spinner, ViewHeader } from "../components/ui";
-import { appsApi, type AppsApi, type TriggersApi } from "../lib/helm-client";
+import { appsApi, companyApi, type AppsApi, type TriggersApi } from "../lib/helm-client";
 import { useHelmStore, type AppsMode } from "../store/useHelmStore";
 import { SchedulesWorkspace, type SchedulesViewInitial } from "./SchedulesView";
 import type { AppChatAdapterProps } from "./apps/AppChatAdapter";
@@ -30,6 +31,9 @@ export const APPS_MODES = [
 export interface AppsWorkspaceInitial {
   apps?: AppSummary[];
   catalogue?: HubCatalogueApp[];
+  removedNotices?: AppRemovedNotice[];
+  companyName?: string;
+  companyIcon?: string;
   open?: {
     summary: AppSummary;
     doc: AppDoc;
@@ -63,6 +67,11 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
   );
   const api = useMemo(() => apiProp ?? appsApi(callSystem), [apiProp, callSystem]);
   const [apps, setApps] = useState<AppSummary[] | undefined>(initial?.apps);
+  const [removedNotices, setRemovedNotices] = useState<AppRemovedNotice[]>(initial?.removedNotices ?? []);
+  const [companyInfo, setCompanyInfo] = useState<{ name?: string; icon?: string }>({
+    name: initial?.companyName,
+    icon: initial?.companyIcon,
+  });
   const [catalogue, setCatalogue] = useState<HubCatalogueApp[] | undefined>(initial?.catalogue);
   const [catalogueLoading, setCatalogueLoading] = useState(false);
   const [catalogueError, setCatalogueError] = useState<string>();
@@ -91,7 +100,10 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
   const refreshList = useCallback(() => {
     setListError(undefined);
     api.list().then(
-      ({ items }) => setApps([...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))),
+      ({ items, notices }) => {
+        setApps([...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
+        if (notices) setRemovedNotices(notices);
+      },
       (err: unknown) => setListError(plainError(err)),
     );
   }, [api]);
@@ -126,8 +138,16 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
       seededCatRef.current = false;
     } else {
       refreshCatalogue();
+      void companyApi(callSystem)
+        .setupStatus()
+        .then((st) => {
+          if (st.companyName || st.companyIcon) {
+            setCompanyInfo({ name: st.companyName, icon: st.companyIcon });
+          }
+        })
+        .catch(() => {});
     }
-  }, [refreshCatalogue]);
+  }, [callSystem, refreshCatalogue]);
 
   const focused = Boolean(open);
   useEffect(() => { focusRef.current?.(focused); }, [focused]);
@@ -254,6 +274,11 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
     refreshCatalogue();
   };
 
+  const handleDismissRemovedNotice = async (noticeId: string) => {
+    await api.dismissNotice(noticeId).catch(() => undefined);
+    setRemovedNotices((prev) => prev.filter((n) => n.id !== noticeId));
+  };
+
   if (open) {
     return (
       <AppShell
@@ -304,6 +329,9 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
       <AppsHome
         apps={apps}
         catalogue={catalogue}
+        companyName={companyInfo.name}
+        companyIcon={companyInfo.icon}
+        removedNotices={removedNotices}
         catalogueLoading={catalogueLoading}
         catalogueError={catalogueError}
         listError={listError}
@@ -313,6 +341,7 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
         onRetryList={refreshList}
         onRetryCatalogue={refreshCatalogue}
         onCheckUpdates={handleCheckUpdates}
+        onDismissRemovedNotice={handleDismissRemovedNotice}
         onOpen={(id, opts) => void openApp(id, opts)}
         onBuildFromPrompt={handleBuildFromPrompt}
         onCreateBlank={handleCreateBlank}

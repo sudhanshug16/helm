@@ -614,6 +614,8 @@ export async function releaseSetupLocked(
       at,
     });
 
+    syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
+
     return { release: record, doc: canonical, diff };
   });
 }
@@ -710,8 +712,121 @@ export async function giveSetupItemLocked(
       at,
     });
 
+    syncHubAppAudiencesWithSetup(ctx, prevDoc, canonical);
+
     return { release: record, item: parsed.data, strippedSecrets: stripped, doc: canonical };
   });
+}
+
+/** Keep `hub_apps.audience` in lockstep with Company Setup so there is one truth, not two lists. */
+function syncHubAppAudiencesWithSetup(ctx: HubContext, prevDoc: SetupDoc, nextDoc: SetupDoc): void {
+  const nextByApp = new Map<string, SetupItem>();
+  for (const item of nextDoc.items) {
+    if (item.kind === "app") {
+      const hubAppId = typeof item.data.hubAppId === "string" && item.data.hubAppId ? item.data.hubAppId : item.id;
+      nextByApp.set(hubAppId, item);
+    }
+  }
+  const prevByApp = new Map<string, SetupItem>();
+  for (const item of prevDoc.items) {
+    if (item.kind === "app") {
+      const hubAppId = typeof item.data.hubAppId === "string" && item.data.hubAppId ? item.data.hubAppId : item.id;
+      prevByApp.set(hubAppId, item);
+    }
+  }
+  for (const [hubAppId, item] of nextByApp) {
+    const app = ctx.store.getHubApp(hubAppId);
+    if (!app) continue;
+    const desired = item.who === "everybody" ? "everybody" : "opt_in";
+    if (app.audience !== desired) ctx.store.updateHubAppAudience(hubAppId, desired);
+  }
+  for (const hubAppId of prevByApp.keys()) {
+    if (nextByApp.has(hubAppId)) continue;
+    const app = ctx.store.getHubApp(hubAppId);
+    if (app && app.audience === "everybody") ctx.store.updateHubAppAudience(hubAppId, "opt_in");
+  }
+}
+
+/**
+ * Ensure a live app shared for `"everybody"` is part of Company Setup automatically (one truth).
+ * Preserves existing `must` and `locked` rules if the app is already in Company Setup.
+ * Must be called outside any `app:<id>` repo lock so locks are never nested.
+ */
+export async function ensureEverybodyAppInSetupLocked(
+  ctx: HubContext,
+  input: {
+    hubAppId: string;
+    name: string;
+    about?: string;
+    icon?: string;
+    principal: Principal;
+    authorUser: HubUser | null;
+  },
+): Promise<{ changed: boolean; release?: number }> {
+  const { doc: current } = getCurrentSetupDoc(ctx);
+  const existing = current.items.find(
+    (i) => i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId),
+  );
+  if (
+    existing &&
+    existing.who === "everybody" &&
+    existing.label === input.name &&
+    existing.data.hubAppId === input.hubAppId
+  ) {
+    return { changed: false };
+  }
+  const item: SetupItem = {
+    kind: "app",
+    id: existing?.id ?? input.hubAppId,
+    label: input.name,
+    who: "everybody",
+    must: existing?.must ?? false,
+    locked: existing?.locked ?? [],
+    data: {
+      ...(existing?.data ?? {}),
+      hubAppId: input.hubAppId,
+      ...(input.about ? { about: input.about } : {}),
+      ...(input.icon ? { icon: input.icon } : {}),
+    },
+  };
+  const res = await giveSetupItemLocked(ctx, {
+    item,
+    words: existing ? `Updated "${input.name}" in company setup.` : `Added "${input.name}" for everybody.`,
+    principal: input.principal,
+    authorUser: input.authorUser,
+  });
+  return { changed: true, release: res.release.number };
+}
+
+/**
+ * Remove an app from Company Setup when it is withdrawn, recalled, or changed from `"everybody"` to `"opt_in"`.
+ * Must be called outside any `app:<id>` repo lock so locks are never nested.
+ */
+export async function removeAppFromSetupLocked(
+  ctx: HubContext,
+  input: {
+    hubAppId: string;
+    words?: string;
+    principal: Principal;
+    authorUser: HubUser | null;
+  },
+): Promise<{ changed: boolean; release?: number }> {
+  const { doc: current } = getCurrentSetupDoc(ctx);
+  const matching = current.items.filter(
+    (i) => i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId),
+  );
+  if (matching.length === 0) return { changed: false };
+  const nextItems = current.items.filter(
+    (i) => !(i.kind === "app" && (i.id === input.hubAppId || i.data.hubAppId === input.hubAppId)),
+  );
+  const res = await releaseSetupLocked(ctx, {
+    doc: { ...current, items: nextItems },
+    words: input.words || `Removed "${matching[0]!.label}" from company setup.`,
+    confirmRemovals: true,
+    principal: input.principal,
+    authorUser: input.authorUser,
+  });
+  return { changed: true, release: res.release.number };
 }
 
 /** One-click rollback to any prior release (commits a new fast-forward release restoring that snapshot). */

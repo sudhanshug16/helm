@@ -836,6 +836,7 @@ export class PodClient {
       goBack: (input: DaemonSystemInput<"apps.goBack">, signal?: AbortSignal) => call("apps.goBack", input, signal),
       bindSlot: (input: DaemonSystemInput<"apps.bindSlot">, signal?: AbortSignal) => call("apps.bindSlot", input, signal),
       dismissNews: (appId: DaemonSystemInput<"apps.dismissNews">["appId"], signal?: AbortSignal) => call("apps.dismissNews", { appId }, signal),
+      dismissNotice: (noticeId: string, signal?: AbortSignal) => call("apps.dismissNotice", { noticeId }, signal),
       keep: (input: DaemonSystemInput<"apps.keep">, signal?: AbortSignal) => call("apps.keep", input, signal),
       page: (input: DaemonSystemInput<"apps.page">, signal?: AbortSignal) => call("apps.page", input, signal),
       action: (input: DaemonSystemInput<"apps.action">, signal?: AbortSignal) => call("apps.action", input, signal),

@@ -23,12 +23,13 @@ import {
   type AppVersionId,
   type AppVersionSummaryDto,
   type ComponentId,
+  type HubUserRole,
   type PageId,
   type StudioLink,
   hashAppDoc,
 } from "@helm/protocol";
 import { cx, Modal, openInHelm, Spinner } from "../../components/ui";
-import type { AppsApi } from "../../lib/helm-client";
+import { companyApi, type AppsApi } from "../../lib/helm-client";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
 import { MenuButton, MenuItem } from "./MenuButton";
 import type { AppChatAdapterProps } from "./AppChatAdapter";
@@ -188,6 +189,23 @@ export function AppShell({
   const [now, setNow] = useState(() => nowProp ?? Date.now());
 
   const [shareOpen, setShareOpen] = useState(initialOpenShare);
+  const [shareMeta, setShareMeta] = useState<{ role?: HubUserRole | null; companyName?: string }>({});
+  const callSystem = useHelmStore((s) => s.callSystem);
+  useEffect(() => {
+    if (!shareOpen) return;
+    let active = true;
+    void Promise.all([
+      api.catalogue().catch(() => null),
+      companyApi(callSystem).setupStatus().catch(() => null),
+    ]).then(([cat, setup]) => {
+      if (!active) return;
+      setShareMeta({
+        role: setup?.role ?? cat?.role ?? null,
+        companyName: setup?.companyName,
+      });
+    });
+    return () => { active = false; };
+  }, [api, callSystem, shareOpen]);
   const [historyOpen, setHistoryOpen] = useState(initialOpenHistory);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -472,6 +490,8 @@ export function AppShell({
           <ShareSheet
             summary={summary}
             doc={doc}
+            userRole={shareMeta.role}
+            companyName={shareMeta.companyName}
             onClose={() => setShareOpen(false)}
             onShare={async (input) => {
               const res = await api.share({ appId: doc.id, ...input });
@@ -810,6 +830,8 @@ export function AppShell({
         <ShareSheet
           summary={summary}
           doc={doc}
+          userRole={shareMeta.role}
+          companyName={shareMeta.companyName}
           onClose={() => setShareOpen(false)}
           onFixIssues={() => setMode("change")}
           onShare={async (input) => {

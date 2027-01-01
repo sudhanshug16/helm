@@ -74,6 +74,8 @@ interface CompanySetupNewsEntry {
 }
 
 interface CompanySetupSharedState {
+  companyName?: string;
+  companyIcon?: string;
   release: number | null;
   latestRelease: number | null;
   syncedAt: string | null;
@@ -287,6 +289,8 @@ export class CompanySetupEngine {
     const raw = this.deps.core.settings.get<Partial<CompanySetupSharedState> | null>(COMPANY_SETUP_STATE_KEY, null);
     if (!raw || typeof raw !== "object") return defaultSharedState();
     return {
+      ...(typeof raw.companyName === "string" && raw.companyName.trim() ? { companyName: raw.companyName.trim() } : {}),
+      ...(typeof raw.companyIcon === "string" && raw.companyIcon.trim() ? { companyIcon: raw.companyIcon.trim() } : {}),
       release: typeof raw.release === "number" ? raw.release : null,
       latestRelease: typeof raw.latestRelease === "number" ? raw.latestRelease : null,
       syncedAt: typeof raw.syncedAt === "string" ? raw.syncedAt : null,
@@ -460,6 +464,8 @@ export class CompanySetupEngine {
     const connected = Boolean(this.deps.hubApps.active);
     let latestRelease = shared.latestRelease;
     let role = this.deps.hubApps.role ?? shared.role;
+    let companyName = this.deps.hubApps.companyName ?? shared.companyName;
+    let companyIcon = this.deps.hubApps.companyIcon ?? shared.companyIcon;
 
     if (connected) {
       try {
@@ -467,6 +473,15 @@ export class CompanySetupEngine {
         if (latest) {
           latestRelease = latest.latestRelease ?? latest.release;
           role = normalizeHubRole(latest.role) ?? role;
+          if (latest.companyName?.trim()) companyName = latest.companyName.trim();
+          if (latest.companyIcon?.trim()) companyIcon = latest.companyIcon.trim();
+          if (companyName !== shared.companyName || companyIcon !== shared.companyIcon) {
+            this.writeSharedState({
+              ...shared,
+              ...(companyName ? { companyName } : {}),
+              ...(companyIcon ? { companyIcon } : {}),
+            });
+          }
         }
       } catch {
         // Offline or unreachable: return locally known status cleanly.
@@ -490,6 +505,8 @@ export class CompanySetupEngine {
 
     return {
       connected,
+      ...(companyName ? { companyName } : {}),
+      ...(companyIcon ? { companyIcon } : {}),
       role,
       release: shared.release,
       latestRelease,
@@ -619,6 +636,8 @@ export class CompanySetupEngine {
     const shared = this.readSharedState();
     const pod = this.readPodState();
     const userRole = normalizeHubRole(payload.role) ?? this.deps.hubApps.role ?? shared.role;
+    if (payload.companyName?.trim()) shared.companyName = payload.companyName.trim();
+    if (payload.companyIcon?.trim()) shared.companyIcon = payload.companyIcon.trim();
     const agreedSet = new Set([...pod.agreedCommands, ...(opts.agreed ?? [])]);
     // Persist newly agreed commands immediately so future syncs don't re-ask.
     if (opts.agreed && opts.agreed.length > 0) {
@@ -1235,15 +1254,18 @@ export class CompanySetupEngine {
 
     switch (kind) {
       case "app": {
-        const app = core.apps.require(itemId);
-        const doc = core.apps.getDoc(itemId);
-        if (!doc) throw new HelmError("not_found", `App ${itemId} has no readable version.`);
+        const app =
+          core.apps.get(itemId) ??
+          core.apps.list().find((a) => a.origin?.hubAppId === itemId);
+        if (!app) throw new HelmError("not_found", `App ${itemId} was not found.`);
+        const doc = core.apps.getDoc(app.id);
+        if (!doc) throw new HelmError("not_found", `App ${app.id} has no readable version.`);
         const check = staticCheckApp(doc);
         if (!check.ok) {
           throw new HelmError("bad_request", scrubPlainWords(check.oneLineIssues[0] ?? "This app has a problem that needs fixing first."));
         }
         return {
-          itemId: app.origin?.hubAppId ?? itemId,
+          itemId: app.origin?.hubAppId ?? app.id,
           label: app.name,
           data: {
             hubAppId: app.origin?.hubAppId,

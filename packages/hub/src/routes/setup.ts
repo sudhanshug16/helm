@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { effectiveAppRole, isEditor, principalUser, type HubEnv } from "../auth";
-import { gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
+import { getCompanyProfile, gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import {
   AppForbiddenError,
   AppNotFoundError,
@@ -81,6 +81,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       byRole[r]++;
     }
 
+    const company = getCompanyProfile(ctx);
     return c.json({
       release: latest?.number ?? 0,
       latestRelease: latest?.number ?? 0,
@@ -90,6 +91,8 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       words: latest?.words ?? "",
       at: latest?.at ?? null,
       role,
+      ...(company.configured ? { companyName: company.name } : {}),
+      ...(company.icon ? { companyIcon: company.icon } : {}),
       items: applicable,
       doc: visibleDoc,
       peopleCounts: { everybody: activeUsers.length, byRole },

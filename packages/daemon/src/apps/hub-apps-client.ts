@@ -97,6 +97,8 @@ export const HubSetupReleasePayloadSchema = z.object({
   author: z.string().default(""),
   words: z.string().default(""),
   role: z.string().nullable().optional(),
+  companyName: z.string().optional(),
+  companyIcon: z.string().optional(),
   items: z.array(HubSetupItemSpecSchema).default([]),
   recalls: z.array(HubSetupRecallSpecSchema).default([]),
 });
@@ -120,7 +122,14 @@ export function normalizeHubRole(raw: unknown): HubUserRole | null {
 
 export interface HubConnectionSource {
   getActiveConnection(): { url: string; apiKey: string } | undefined;
-  readonly identity?: { role?: string; userId?: string; email?: string; name?: string } | null;
+  readonly identity?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
+    companyName?: string;
+    companyIcon?: string;
+  } | null;
   deviceId?(): string;
   /** Optional callback when Hub rejects the key with 401 + `{ code, error }`. */
   onAuthRefused?(message: string): void;
@@ -190,6 +199,16 @@ export class HubAppsClient {
 
   get role(): HubUserRole | null {
     return normalizeHubRole(this.hub.identity?.role);
+  }
+
+  get companyName(): string | undefined {
+    const n = this.hub.identity?.companyName?.trim();
+    return n || undefined;
+  }
+
+  get companyIcon(): string | undefined {
+    const i = this.hub.identity?.companyIcon?.trim();
+    return i || undefined;
   }
 
   clearCaches(): void {
@@ -414,6 +433,7 @@ export class HubAppsClient {
       audience: "everybody" | "opt_in";
       words?: string;
       doc: AppDoc;
+      screenshots?: string[];
     },
     signal?: AbortSignal,
   ): Promise<HubAppShareResponse> {
@@ -425,7 +445,7 @@ export class HubAppsClient {
     return HubAppShareResponseSchema.parse(raw);
   }
 
-  async recordInstall(hubAppId: HubAppId, release: number, signal?: AbortSignal): Promise<void> {
+  async recordInstall(hubAppId: HubAppId, release: number, signal?: AbortSignal): Promise<boolean> {
     try {
       await this.requestJson(`/api/apps/${encodeURIComponent(hubAppId)}/install`, {
         method: "POST",
@@ -433,8 +453,27 @@ export class HubAppsClient {
         signal,
         timeoutMs: 5_000,
       });
+      return true;
     } catch {
-      // Best-effort install telemetry; never fails the install.
+      return false;
+    }
+  }
+
+  /** Report this computer's full set of installed company apps to Hub at sync time. */
+  async syncInstalls(
+    installed: readonly { hubAppId: HubAppId; release: number }[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    try {
+      await this.requestJson("/api/apps/sync-installs", {
+        method: "POST",
+        body: { installed },
+        signal,
+        timeoutMs: 5_000,
+      });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -477,7 +516,7 @@ export class HubAppsClient {
         ? (raw as { setup: unknown }).setup
         : raw;
       const payload = this.normalizeSetupPayload(body);
-      if (payload.release === 0 && payload.items.length === 0) return null;
+      if (payload.release === 0 && payload.items.length === 0 && !payload.companyName && !payload.companyIcon) return null;
       return payload;
     } catch (e) {
       if (e instanceof HelmError && e.code === "not_found") return null;
