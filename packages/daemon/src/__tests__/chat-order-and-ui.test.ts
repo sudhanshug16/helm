@@ -17,7 +17,6 @@ import {
   type MessageId,
   type RunId,
   type ThreadId,
-  type ThreadMessage,
   type ToolCall,
 } from "@helm/protocol";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -634,7 +633,7 @@ describe("helm_show validation, limits, blob store, chats.uis RPC, and model his
 
     // Filter by explicit ids
     const byId = await t.rpc("chats.uis", { ids: [compact.items[1]!.id] });
-    expect(byId.items.map((u) => u.id)).toEqual([compact.items[1]!.id]);
+    expect(byId.items.map((u: ChatUi) => u.id)).toEqual([compact.items[1]!.id]);
     expect(byId.items[0]!.payload.html).toBe(bigHtml);
   });
 
