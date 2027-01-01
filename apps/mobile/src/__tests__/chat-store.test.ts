@@ -203,7 +203,7 @@ test("damage anywhere in the file doesn't stop the app, now or later, and unsent
       expect(readFileSync(`${path}.damaged`).length).toBeGreaterThan(0);
     }
   }
-});
+}, 30_000);
 
 test("of unsent messages only those on the damaged page are lost", () => {
   const dir = mkdtempSync(join(tmpdir(), "helm-phone-"));

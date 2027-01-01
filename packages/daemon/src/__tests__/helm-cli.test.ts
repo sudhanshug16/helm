@@ -58,6 +58,19 @@ function makeExecutable(dir: string, name: string): string {
 }
 
 function reserveFreePort(): number {
+  // Pick outside Linux/macOS ephemeral ranges (32768-65535) so parallel test workers binding port 0
+  // or making outbound loopback HTTP calls do not steal the port before `cmdAuth` binds it.
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const candidate = 18_000 + Math.floor(Math.random() * 13_000);
+    try {
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: candidate, fetch: () => new Response("ok") });
+      const port = probe.port!;
+      probe.stop(true);
+      return port;
+    } catch {
+      // Try another port.
+    }
+  }
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
   const port = probe.port!;
   probe.stop(true);
@@ -999,6 +1012,9 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
     let callbackBody = "";
     const authRes = await run(["auth", "claude", "--label", "Work Max"], {
       oauthTimeoutMs: 5000,
+      promptLine: async () => {
+        throw new Error("unexpected manual paste fallback");
+      },
       openBrowser: async (authorizeUrl) => {
         expect(authorizeUrl).toContain("slug=claude");
         // Simulate browser completing OAuth and redirecting to local loopback callback.
@@ -1074,6 +1090,9 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
     let validStatus = 0;
     const authRes = await run(["auth", "claude"], {
       oauthTimeoutMs: 5000,
+      promptLine: async () => {
+        throw new Error("unexpected manual paste fallback");
+      },
       openBrowser: async () => {
         const base = `http://127.0.0.1:${hub.state.nextCallbackPort}/callback`;
         missingStateStatus = (await fetch(`${base}?code=evil_no_state`)).status;
@@ -1114,6 +1133,7 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
     expect((await run(["login", "--url", hub.url, "--key", "hka_admin_valid"])).code).toBe(0);
 
     const authRes = await run(["auth", "claude"], {
+      oauthTimeoutMs: 80,
       promptLine: async () => `http://localhost:${hub.state.nextCallbackPort}/callback?code=busy_code&state=state_claude_xyz`,
     });
 
@@ -1127,6 +1147,42 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
         callbackUrl: `http://localhost:${hub.state.nextCallbackPort}/callback?code=busy_code&state=state_claude_xyz`,
       },
     });
+    // A busy port must not leave a leaked loopback callback timer that later rejects an unawaited promise.
+    let leaked: unknown;
+    const onUnhandled = (reason: unknown) => { leaked = reason; };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await Bun.sleep(150);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(leaked).toBeUndefined();
+  });
+
+  test("helm hub auth clears its loopback timeout when opening the browser fails", async () => {
+    const hub = startFakeHubServer();
+    const home = makeTempHome();
+    const { run } = makeCliRunner(home);
+    expect((await run(["login", "--url", hub.url, "--key", "hka_admin_valid"])).code).toBe(0);
+
+    const authRes = await run(["auth", "claude"], {
+      oauthTimeoutMs: 80,
+      openBrowser: async () => {
+        throw new Error("browser launch failed");
+      },
+    });
+    expect(authRes.code).toBe(1);
+    expect(authRes.stderr).toContain("browser launch failed");
+
+    let leaked: unknown;
+    const onUnhandled = (reason: unknown) => { leaked = reason; };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await Bun.sleep(150);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(leaked).toBeUndefined();
   });
 
   test("helm hub setup rejects bootstrap admin-only credentials with a helpful error", async () => {

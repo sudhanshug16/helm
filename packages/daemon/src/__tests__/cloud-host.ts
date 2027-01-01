@@ -25,9 +25,24 @@ export function startCloudHost(root: string, cleanups: (() => Promise<void>)[]) 
     const port = Number(/^127\.0\.0\.1:(\d+):4242$/.exec(args[args.indexOf("-p") + 1]!)![1]);
     pod = await startDaemon({ env, config: { port, dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: env.HELM_TOKEN, meshToken: env.HELM_MESH_TOKEN, podName: env.HELM_POD_NAME } });
   };
-  // The pod listens where the agent looks for it.
-  const free = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() }), basePort = free.port!;
-  void free.stop(true);
+  // The pod listens where the agent looks for it. Pick outside OS ephemeral ranges (32768-65535)
+  // so parallel test workers binding port 0 do not collide with the 9-port block.
+  let basePort = 0;
+  for (let attempt = 0; attempt < 64 && !basePort; attempt++) {
+    const candidate = 18_000 + Math.floor(Math.random() * 12_900);
+    try {
+      const probe = Bun.serve({ port: candidate, hostname: "127.0.0.1", fetch: () => new Response() });
+      basePort = probe.port!;
+      probe.stop(true);
+    } catch {
+      // Try another port.
+    }
+  }
+  if (!basePort) {
+    const free = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    basePort = free.port!;
+    void free.stop(true);
+  }
   const agentToken = "hca_test_secret_token_123456";
   const agent = createCloudAgentServer({
     region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {}, basePort, maxPods: 9,
