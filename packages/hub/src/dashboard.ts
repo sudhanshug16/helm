@@ -8,24 +8,31 @@
  */
 
 import { getHubMasterTemplateJsonSchema } from "@helm/protocol";
-import { PEOPLE_DASHBOARD_SCRIPT } from "./people-dashboard";
+import { APPS_DASHBOARD_SCRIPT, APPS_DASHBOARD_STYLE } from "./apps-dashboard";
+import { PEOPLE_DASHBOARD_SCRIPT, PEOPLE_DASHBOARD_STYLE } from "./people-dashboard";
 import { STARTER_MASTER_TEMPLATE } from "./routes/template";
+import { SETUP_DASHBOARD_SCRIPT, SETUP_DASHBOARD_STYLE } from "./setup-dashboard";
 import { TEMPLATE_FORM_SCRIPT, TEMPLATE_FORM_STYLE } from "./template-schema-form";
 import { USAGE_DASHBOARD_SCRIPT, USAGE_DASHBOARD_STYLE } from "./usage-dashboard";
 
 const STYLE = `
 :root {
-  color-scheme: dark;
+  color-scheme: dark light;
   --bg: #08090b;
   --bg-raised: #0f1115;
   --panel: #13161b;
   --panel-2: #181c22;
+  --header-bg: rgba(8, 9, 11, 0.84);
   --line: #232831;
   --line-strong: #2f3541;
   --text: #e6e9ee;
   --text-2: #a7aebb;
   --text-3: #6d7584;
   --titanium: #c9ced6;
+  --btn-hover: #1d2129;
+  --btn-primary-bg: #c9ced6;
+  --btn-primary-fg: #0b0c0f;
+  --btn-primary-hover: #e2e6ec;
   --accent: #8fb3ff;
   --accent-soft: rgba(143, 179, 255, 0.12);
   --ok: #6fd3a5;
@@ -38,27 +45,81 @@ const STYLE = `
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #f6f7f9;
+    --bg-raised: #ffffff;
+    --panel: #ffffff;
+    --panel-2: #eef1f6;
+    --header-bg: rgba(246, 247, 249, 0.90);
+    --line: #e2e6ee;
+    --line-strong: #c8d0de;
+    --text: #111827;
+    --text-2: #4b5563;
+    --text-3: #6b7280;
+    --titanium: #1f2937;
+    --btn-hover: #e5e9f0;
+    --btn-primary-bg: #111827;
+    --btn-primary-fg: #ffffff;
+    --btn-primary-hover: #243044;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.10);
+    --ok: #15803d;
+    --ok-soft: rgba(21, 128, 61, 0.10);
+    --warn: #b45309;
+    --warn-soft: rgba(180, 83, 9, 0.11);
+    --danger: #dc2626;
+    --danger-soft: rgba(220, 38, 38, 0.09);
+  }
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --bg-raised: #ffffff;
+  --panel: #ffffff;
+  --panel-2: #eef1f6;
+  --header-bg: rgba(246, 247, 249, 0.90);
+  --line: #e2e6ee;
+  --line-strong: #c8d0de;
+  --text: #111827;
+  --text-2: #4b5563;
+  --text-3: #6b7280;
+  --titanium: #1f2937;
+  --btn-hover: #e5e9f0;
+  --btn-primary-bg: #111827;
+  --btn-primary-fg: #ffffff;
+  --btn-primary-hover: #243044;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.10);
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, 0.10);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.11);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.09);
+}
 * { box-sizing: border-box; }
-html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
-body { background: radial-gradient(1200px 500px at 10% -10%, rgba(143,179,255,0.07), transparent 60%), var(--bg); min-height: 100vh; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: clip; }
+body { background: radial-gradient(1200px 500px at 10% -10%, var(--accent-soft), transparent 60%), var(--bg); min-height: 100vh; }
 a { color: var(--accent); }
 button, input, select, textarea { font: inherit; color: inherit; }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 16px 64px; }
-header.top { position: sticky; top: 0; z-index: 5; backdrop-filter: blur(10px); background: rgba(8,9,11,0.82); border-bottom: 1px solid var(--line); }
+header.top { position: sticky; top: 0; z-index: 5; backdrop-filter: blur(10px); background: var(--header-bg); border-bottom: 1px solid var(--line); }
 header.top .wrap { display: flex; align-items: center; gap: 16px; padding-top: 12px; padding-bottom: 12px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: 0.01em; }
-.brand-mark { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, #dfe3ea, #6d7584); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 0 1px #2f3541; }
+.brand-mark { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, #dfe3ea, #6d7584); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 0 1px var(--line-strong); }
 .brand small { color: var(--text-3); font-weight: 500; }
 .spacer { flex: 1; }
-.who { color: var(--text-2); font-size: 13px; display: flex; gap: 8px; align-items: center; }
+.who { color: var(--text-2); font-size: 13px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 nav.tabs { display: flex; gap: 4px; overflow-x: auto; padding: 14px 0 6px; scrollbar-width: none; }
-nav.tabs button { background: none; border: 1px solid transparent; color: var(--text-2); padding: 7px 12px; border-radius: 999px; cursor: pointer; white-space: nowrap; }
+nav.tabs button { background: none; border: 1px solid transparent; color: var(--text-2); padding: 7px 12px; border-radius: 999px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
 nav.tabs button:hover { color: var(--text); }
-nav.tabs button.on { color: var(--text); background: var(--panel-2); border-color: var(--line-strong); }
+nav.tabs button.on { color: var(--text); background: var(--panel-2); border-color: var(--line-strong); font-weight: 500; }
 .btn { display: inline-flex; align-items: center; gap: 6px; background: var(--panel-2); border: 1px solid var(--line-strong); color: var(--text); padding: 7px 12px; border-radius: 9px; cursor: pointer; font-size: 13px; }
-.btn:hover { border-color: #3d4553; background: #1d2129; }
-.btn.primary { background: var(--titanium); color: #0b0c0f; border-color: var(--titanium); font-weight: 600; }
-.btn.primary:hover { background: #e2e6ec; }
+.btn:hover { border-color: var(--accent); background: var(--btn-hover); }
+.btn.primary { background: var(--btn-primary-bg); color: var(--btn-primary-fg); border-color: var(--btn-primary-bg); font-weight: 600; }
+.btn.primary:hover { background: var(--btn-primary-hover); }
 .btn.ghost { background: transparent; }
 .btn.small { padding: 3px 8px; font-size: 12px; border-radius: 7px; }
 .btn.danger { color: var(--danger); }
@@ -204,7 +265,38 @@ const SCRIPT = `
   var wh = { kind: "github", name: "" }, webhooks = [];
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
   var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, overview: null, providerStats: null, me: null, seq: 0 };
+  // Resolved human names by userId so runs and issues never display raw ULIDs.
+  var userNames = {};
+  // Company setup tab state.
+  var setup = { loading: false, error: "", offline: false, release: 0, at: null, author: null, words: "", saved: [], draft: [], peopleCounts: { everybody: 0, byRole: {} }, canEdit: false, canLock: false, releases: [], releasesLoading: false, candidates: [], candidatesLoading: false, candidatesError: "", pickerOpen: false, pickerTab: "mine", pickerSearch: "", pickerKind: "all", newItemKind: "site", reviewOpen: false, confirmRemovals: false, releaseWords: "", releaseError: "", releasing: false, previewOpen: false, previewRole: "person", search: "", groupFilter: "all", whoFilter: "all", editOpen: {}, expandedGroups: {}, rollbackConfirm: null, step2Visited: false, notice: "", loaded: false };
+  // Company apps & approvals tab state.
+  var appsSt = { loading: false, error: "", offline: false, apps: [], approvals: [], isAdmin: false, canEdit: false, search: "", stateFilter: "all", audienceFilter: "all", showAll: false, openDrawer: {}, releasesByApp: {}, rollbackConfirm: null, actionReason: {}, decisionDraft: {}, possibleOwners: [], lightbox: null };
+  // People tab state (filter, offboarding panel, cached users/people/apps).
+  var peopleSt = { search: "", role: "all", status: "all", showAll: false, offboardOpen: {}, users: [], people: [], apps: [], error: "", offline: false };
   var root = document.getElementById("app");
+
+  function isEditorSession() { return !!(state.session && (state.session.isAdmin || state.session.role === "editor")); }
+  function rememberUserName(id, name) { if (id && name) userNames[id] = name; }
+  function userLabel(id) { return (id && userNames[id]) ? userNames[id] : (id ? "Teammate" : "\u2014"); }
+  function currentTheme() {
+    try {
+      var saved = localStorage.getItem("helm-hub-theme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch (e) {}
+    return "auto";
+  }
+  function applyTheme(mode) {
+    try {
+      if (mode === "light" || mode === "dark") {
+        document.documentElement.setAttribute("data-theme", mode);
+        localStorage.setItem("helm-hub-theme", mode);
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+        localStorage.removeItem("helm-hub-theme");
+      }
+    } catch (e) {}
+  }
+  applyTheme(currentTheme());
 
   function num(n) { return Number(n || 0).toLocaleString(); }
   function toast(msg) {
@@ -223,15 +315,23 @@ const SCRIPT = `
   function saveKey(k) { try { if (k) sessionStorage.setItem(KEY_STORE, k); else sessionStorage.removeItem(KEY_STORE); } catch (e) {} }
 
   async function api(method, path, body) {
-    var res = await fetch(path, {
-      method: method,
-      headers: { authorization: "Bearer " + state.key, "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    var res;
+    try {
+      res = await fetch(path, {
+        method: method,
+        headers: { authorization: "Bearer " + state.key, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (netErr) {
+      var offlineErr = new Error("Could not reach Helm Hub. Check your connection and try again.");
+      offlineErr.offline = true;
+      throw offlineErr;
+    }
     var json = {};
     try { json = await res.json(); } catch (e) {}
     if (!res.ok) {
       var err = new Error(json.error || "HTTP " + res.status);
+      err.status = res.status;
       err.issues = json.issues || null;
       err.canForget = json.canForget === true;
       throw err;
@@ -270,13 +370,15 @@ const SCRIPT = `
 
   function runsTable(runs) {
     return table(
-      [{ label: "Automation" }, { label: "Status" }, { label: "Trigger" }, { label: "User / device" }, { label: "MCP calls", num: true }, { label: "SQL", num: true }, { label: "Duration", num: true }, { label: "Started" }],
+      [{ label: "Automation" }, { label: "Status" }, { label: "Trigger" }, { label: "Person / device" }, { label: "MCP calls", num: true }, { label: "SQL", num: true }, { label: "Duration", num: true }, { label: "Started" }],
       runs.map(function (r) {
+        var who = r.userName || userLabel(r.userId);
+        var dev = r.deviceName || (r.deviceId && r.deviceId.indexOf("dev_") === 0 ? "device" : (r.deviceId || ""));
         return "<tr><td><div>" + esc(r.automationName || r.automationId) + ' ' + n1Badge((r.nPlusOneWarnings || []).length) + '</div><div class="mono muted">' + esc(r.automationId) + "</div>" +
           (r.error ? '<div class="dim" style="color:var(--danger)">' + esc(r.error) + "</div>" : "") +
           ((r.nPlusOneWarnings || []).map(function (w) { return '<div class="muted mono">' + esc(w.serverId + "/" + w.tool + " ×" + w.count + " — " + w.message) + "</div>"; }).join("")) +
           "</td><td>" + statusBadge(r.status) + '</td><td class="dim">' + esc(r.triggerKind) +
-          '</td><td class="mono muted">' + esc((r.userId || "—") + " / " + r.deviceId) + '</td><td class="num">' + num(r.mcpCalls) +
+          '</td><td class="dim">' + esc(who + (dev ? " · " + dev : "")) + '</td><td class="num">' + num(r.mcpCalls) +
           '</td><td class="num">' + num(r.sqlCount) + '</td><td class="num">' + num(r.durationMs) + " ms</td><td class=\\"dim\\">" + ago(r.startedAt) + "</td></tr>";
       }),
       "No automation runs reported yet"
@@ -377,6 +479,7 @@ const SCRIPT = `
   async function viewOverview() {
     if (state.session.isAdmin) {
       var o = await api("GET", "/api/admin/overview");
+      (o.usage && o.usage.byUser || []).forEach(function (r) { rememberUserName(r.userId, r.userName); });
       var html = '<div class="grid kpis">' +
         kpi("Users", num(o.users.active), num(o.users.admins) + " admin · " + num(o.users.disabled) + " disabled") +
         kpi("Automation runs · 7d", num(o.runs.last7d), num(o.runs.last24h) + " in 24h · " + num(o.automations.activeLast7d) + " automations") +
@@ -717,16 +820,30 @@ const SCRIPT = `
     return parts.length ? parts.join(" · ") : "No limits";
   }
 
-  function renderUsersHtml(users, people) {
+  function renderUsersHtml(users, people, companyApps) {
     var ui = { esc: esc, usd: usd, ago: ago, num: num, kpi: kpi };
     var activity = {};
-    people.forEach(function (p) { activity[p.userId] = p; });
-    var html = revealBannerHtml() + HelmPeople.kpis(people, ui);
+    (people || []).forEach(function (p) { activity[p.userId] = p; rememberUserName(p.userId, p.name); });
+    (users || []).forEach(function (u) { rememberUserName(u.id, u.name); });
+    var appsList = Array.isArray(companyApps) ? companyApps : [];
+    var editorsAndAdmins = (users || []).filter(function (u) { return !u.disabled && (u.role === "admin" || u.role === "editor"); });
+    var filtered = HelmPeople.filterUsers(users || [], activity, appsList, peopleSt);
+    var limit = peopleSt.showAll ? filtered.length : 25;
+    var shown = filtered.slice(0, limit);
+
+    var html = "";
+    if (peopleSt.offline) {
+      html += '<div class="st-offline" role="status"><strong>You\u2019re offline.</strong> Showing the last loaded people list.<span class="spacer"></span><button type="button" class="btn small" data-act="refresh">Try again</button></div>';
+    }
+    if (peopleSt.error) {
+      html += '<div class="st-err-card" role="alert"><div><strong>Could not load People.</strong> ' + esc(peopleSt.error) + '</div><span class="spacer"></span><button type="button" class="btn small" data-act="refresh">Try again</button></div>';
+    }
+    html += revealBannerHtml() + HelmPeople.kpis(people || [], ui) + HelmPeople.rolesLegend(ui);
     html += card("Invite someone", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
       '<div class="form-row">' +
         '<input class="field" name="email" type="email" placeholder="Work email" aria-label="Work email" required>' +
         '<input class="field" name="name" placeholder="Name" aria-label="Name" maxlength="120">' +
-        '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
+        '<select class="field" name="role" aria-label="Role" style="flex:0 0 130px">' + HelmPeople.roleOptions("person") + "</select>" +
         '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
         '<select class="field" name="accountAccess" aria-label="Accounts this user may use" style="flex:0 1 210px">' + accessOptions() + "</select>" +
       "</div>" +
@@ -739,43 +856,91 @@ const SCRIPT = `
         '<button class="btn primary" type="submit">Make invite link</button>' +
       "</div></form></div>");
     html += '<div style="height:14px"></div>';
-    html += card("People", users.length, table(
-      [{ label: "Person" }, { label: "Role" }, { label: "Devices" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
-      users.map(function (u) {
-        var tokens = u.usage.inputTokens + u.usage.outputTokens;
-        var summary = formatUserLimitsSummary(u);
-        var keyList = u.keys.length
-          ? '<div class="usr-keys-list">' + u.keys.map(function (k) { return renderKeyRow(k, "admin"); }).join("") + "</div>"
-          : u.disabled ? "" : '<div class="muted">Nobody is signed in' + (u.invite && !u.invite.usedAt ? ". Invited until " + esc(until(u.invite.expiresAt)) : "") + "</div>";
-        var btn = function (act, label, tone) { return '<button type="button" class="btn small ' + (tone || "") + '" data-act="' + act + '" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '">' + label + "</button>"; };
-        var gone = !u.disabled ? "" : '<div class="muted">' + (u.deleteAt ? "Everything is deleted on " + esc(until(u.deleteAt)) : "The data stays until you delete the account") + "</div>";
-        return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" + gone + (activity[u.id] ? HelmPeople.activity(activity[u.id], ui) : "") +
-          (u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
-          '<td><span class="badge ' + (u.role === "admin" ? "accent" : "") + '">' + esc(u.role) + "</span></td>" +
-          "<td>" + keyList + "</td>" +
-          '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
-            '<div class="usr-limits-grid">' +
-              '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="∞"></label>' +
-              '<label class="usr-lim-field"><span>7d USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-weekly-for="' + esc(u.id) + '" value="' + esc(u.limitWeeklyUsd == null ? "" : u.limitWeeklyUsd) + '" placeholder="∞"></label>' +
-              '<label class="usr-lim-field"><span>Mo USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-monthly-for="' + esc(u.id) + '" value="' + esc(u.limitMonthlyUsd == null ? "" : u.limitMonthlyUsd) + '" placeholder="∞"></label>' +
-              '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="∞"></label>' +
-            "</div>" +
-            '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
-            '<label class="usr-lim-field" style="margin-top:5px"><span>Accounts</span><select class="field" data-access-for="' + esc(u.id) + '">' + accessOptions(u.accountAccess) + "</select></label>" +
-            '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
-          '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage.estimatedCostUsd) + "</td>" +
-          '<td><div class="usr-key-actions" style="flex-wrap:wrap">' + (u.disabled
-            ? btn("user-enable", "Enable") + btn("user-delete", "Delete now", "danger")
-            : btn("user-reset", u.keys.length ? "Reset" : "New invite") + btn("user-disable", "Disable", "danger")) + "</div></td></tr>";
-      }),
-      "Nobody yet. Invite the first person above."
-    )) + '<p class="muted">The Hub shows you when and how much, never what someone wrote.</p>';
+    html += '<div class="st-bar">' +
+      '<input class="field" data-people-search="1" value="' + esc(peopleSt.search || "") + '" placeholder="Search people by name, email, role, or app\u2026">' +
+      '<select class="field" style="flex:0 1 150px" data-people-role-filter="1">' +
+        '<option value="all"' + (peopleSt.role === "all" ? " selected" : "") + '>All roles</option>' +
+        '<option value="person"' + (peopleSt.role === "person" ? " selected" : "") + '>Person</option>' +
+        '<option value="editor"' + (peopleSt.role === "editor" ? " selected" : "") + '>Editor</option>' +
+        '<option value="admin"' + (peopleSt.role === "admin" ? " selected" : "") + '>Admin</option>' +
+      "</select>" +
+      '<select class="field" style="flex:0 1 170px" data-people-status-filter="1">' +
+        '<option value="all"' + (peopleSt.status === "all" ? " selected" : "") + '>Active &amp; left</option>' +
+        '<option value="active"' + (peopleSt.status === "active" ? " selected" : "") + '>Active only</option>' +
+        '<option value="left"' + (peopleSt.status === "left" ? " selected" : "") + '>Left the company</option>' +
+      "</select></div>";
+
+    var rows = shown.map(function (u) {
+      var tokens = (u.usage ? u.usage.inputTokens + u.usage.outputTokens : 0);
+      var summary = formatUserLimitsSummary(u);
+      var person = activity[u.id];
+      var owned = Array.isArray(person && person.ownedApps)
+        ? person.ownedApps
+        : appsList.filter(function (a) { return a.ownerId === u.id; });
+      var keyList = (u.keys || []).length
+        ? '<div class="usr-keys-list">' + u.keys.map(function (k) { return renderKeyRow(k, "admin"); }).join("") + "</div>"
+        : u.disabled ? "" : '<div class="muted">Nobody is signed in' + (u.invite && !u.invite.usedAt ? ". Invited until " + esc(until(u.invite.expiresAt)) : "") + "</div>";
+      var btn = function (act, label, tone) { return '<button type="button" class="btn small ' + (tone || "") + '" data-act="' + act + '" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '">' + label + "</button>"; };
+      var gone = !u.disabled ? "" : '<div class="muted">' + (u.deleteAt ? "Everything is deleted on " + esc(until(u.deleteAt)) : "The data stays until you delete the account") + "</div>";
+      var offboardHtml = !u.disabled && peopleSt.offboardOpen[u.id] ? HelmPeople.offboardPanel(u, owned, editorsAndAdmins, ui) : "";
+      var roleVal = HelmPeople.normalizeRole(u.role);
+      return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">Left the company</span>' : "") + '</div><div class="muted">' + esc(u.email) + "</div>" + gone + (person ? HelmPeople.activity(person, ui) : "") +
+        (u.allowedProviders && u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + offboardHtml + "</td>" +
+        '<td><div class="pp-role-box"><span class="badge ' + HelmPeople.roleBadgeTone(roleVal) + '">' + esc(HelmPeople.roleLabel(roleVal)) + "</span>" +
+          (!u.disabled ? '<select class="field" aria-label="Role for ' + esc(u.name) + '" data-role-for="' + esc(u.id) + '">' + HelmPeople.roleOptions(roleVal) + '</select><button type="button" class="btn small" data-act="save-role" data-user="' + esc(u.id) + '">Save role</button>' : "") +
+        "</div></td>" +
+        "<td>" + HelmPeople.appsCell(u, person, appsList, ui) + "</td>" +
+        "<td>" + keyList + "</td>" +
+        '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
+          '<details class="pp-limits-details"><summary>Edit budgets &amp; limits</summary>' +
+          '<div class="usr-limits-grid" style="margin-top:6px">' +
+            '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="\u221e"></label>' +
+            '<label class="usr-lim-field"><span>7d USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-weekly-for="' + esc(u.id) + '" value="' + esc(u.limitWeeklyUsd == null ? "" : u.limitWeeklyUsd) + '" placeholder="\u221e"></label>' +
+            '<label class="usr-lim-field"><span>Mo USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-monthly-for="' + esc(u.id) + '" value="' + esc(u.limitMonthlyUsd == null ? "" : u.limitMonthlyUsd) + '" placeholder="\u221e"></label>' +
+            '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="\u221e"></label>' +
+          "</div>" +
+          '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
+          '<label class="usr-lim-field" style="margin-top:5px"><span>Accounts</span><select class="field" data-access-for="' + esc(u.id) + '">' + accessOptions(u.accountAccess) + "</select></label>" +
+          '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></details></td>' +
+        '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage ? u.usage.estimatedCostUsd : 0) + "</td>" +
+        '<td><div class="usr-key-actions" style="flex-wrap:wrap">' + (u.disabled
+          ? btn("user-enable", "Enable") + btn("user-delete", "Delete now", "danger")
+          : btn("user-reset", (u.keys || []).length ? "Reset" : "New invite") + btn("user-offboard", "Left the company", "danger")) + "</div></td></tr>";
+    });
+
+    var emptyMsg = (users || []).length ? "No people match that search or filter." : "Nobody yet. Invite the first person above.";
+    var moreHtml = filtered.length > limit ? '<div class="st-more"><button type="button" class="btn small" data-act="people-show-more">Show all ' + filtered.length + " people</button></div>" : "";
+    html += card("People", filtered.length + (filtered.length !== (users || []).length ? " of " + (users || []).length : ""), table(
+      [{ label: "Person &amp; last seen" }, { label: "Role" }, { label: "Apps" }, { label: "Devices" }, { label: "USD &amp; token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
+      rows,
+      emptyMsg
+    ) + moreHtml) + '<p class="muted">The Hub shows you when and how much, never what someone wrote.</p>';
     return html;
   }
 
+  function paintPeople() {
+    var host = document.getElementById("people-root");
+    if (host) host.innerHTML = renderUsersHtml(peopleSt.users, peopleSt.people, peopleSt.apps);
+  }
+
   async function viewUsers() {
-    var res = await Promise.all([api("GET", "/api/admin/users"), api("GET", "/api/admin/people")]);
-    return renderUsersHtml(res[0].users, res[1].people);
+    peopleSt.error = "";
+    peopleSt.offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    try {
+      var res = await Promise.all([
+        api("GET", "/api/admin/users"),
+        api("GET", "/api/admin/people"),
+        api("GET", "/api/apps").catch(function () { return { items: [] }; }),
+      ]);
+      peopleSt.users = res[0].users || [];
+      peopleSt.people = res[1].people || [];
+      peopleSt.apps = res[2].items || [];
+      peopleSt.offline = false;
+    } catch (e) {
+      if (e && e.offline) peopleSt.offline = true;
+      else peopleSt.error = e.message || "Could not load people";
+    }
+    return '<div id="people-root">' + renderUsersHtml(peopleSt.users, peopleSt.people, peopleSt.apps) + "</div>";
   }
 
   // ---- Usage analytics (HelmUsage renders; this wires data + events) ---------
@@ -987,7 +1152,7 @@ const SCRIPT = `
       return '<div class="issue"><div class="row1" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' + sevBadge(i.severity) + statusBadge(i.status) +
         '<span class="badge">' + esc(i.kind) + "</span>" + (i.automationId ? '<span class="mono muted">' + esc(i.automationId) + "</span>" : "") +
         (i.mcpServerId ? '<span class="mono muted">' + esc(i.mcpServerId + (i.mcpTool ? "/" + i.mcpTool : "")) + "</span>" : "") +
-        '<span class="spacer"></span><span class="muted">' + esc(i.userId || "admin") + " · " + ago(i.createdAt) + "</span></div>" +
+        '<span class="spacer"></span><span class="muted">' + esc(i.userName || (i.userId ? userLabel(i.userId) : "Admin")) + " · " + ago(i.createdAt) + "</span></div>" +
         "<h4>" + esc(i.title) + '</h4><div class="desc">' + esc(i.description) + "</div>" +
         (i.attachments || []).map(attachmentView).join("") +
         '<div class="actions">' + ["open", "acknowledged", "resolved"].map(function (s) {
@@ -1228,27 +1393,168 @@ const SCRIPT = `
     setTemplateMsg("", "Imported " + (name || "JSON") + " — review it, then Validate & Save.");
   }
 
-  async function viewTemplate() {
-    var data = await api("GET", "/api/template");
-    var t = data.template;
-    tpl.saved = t;
-    if (tpl.draft == null) setDraft(t ? JSON.parse(JSON.stringify(t)) : blankTemplate());
-    var meta = t
-      ? '<div class="tpl-meta"><strong>' + esc(t.name) + '</strong><span class="badge accent">v' + esc(t.version) + "</span>" +
-        (t.updatedAt ? '<span class="muted">updated ' + ago(t.updatedAt) + "</span>" : "") + "</div>" +
-        (t.description ? '<p class="dim" style="margin:0 0 12px">' + esc(t.description) + "</p>" : "") +
-        '<div class="grid kpis">' + templateCounts(t).map(function (c) { return kpi(c[0], num(c[1]), ""); }).join("") + "</div>"
-      : '<div class="empty">No Master Template yet. ' + (state.session.isAdmin ? "Fill in the form below (or load the starter example), then Validate &amp; Save." : "Ask a Hub admin to publish one.") + "</div>";
-    var html = card("Master Template", null, '<div class="body">' + meta +
-      '<p class="muted" style="margin:12px 0 0">Every connected pod can preview and apply this template from Settings → Helm Hub. Applying only adds what is missing and never overwrites a teammate&#39;s own changes. Admins can also snapshot a configured pod there (Populate from this pod).</p></div>');
-    if (!state.session.isAdmin) {
-      return html + (t ? '<div style="height:14px"></div>' + card("Template JSON", null, '<div class="body"><pre>' + esc(JSON.stringify(t, null, 2)) + "</pre></div>") : "");
+  // ---- Company Setup & Company Apps views ---------------------------------
+
+  function setupHelpers() { return { card: card, kpi: kpi, num: num, ago: ago, esc: esc }; }
+
+  function paintSetup() {
+    var host = document.getElementById("setup-root");
+    if (host) host.innerHTML = HelmSetup.render(setup, setupHelpers());
+  }
+
+  async function loadSetupCandidates() {
+    setup.candidatesLoading = true;
+    setup.candidatesError = "";
+    paintSetup();
+    try {
+      var res = await api("GET", "/api/setup/candidates");
+      setup.candidates = (res.items || []).map(function (c) {
+        var norm = HelmSetup.normalizeItem(c);
+        norm.hasSecrets = !!c.hasSecrets;
+        return norm;
+      });
+    } catch (e) {
+      if (e && e.status === 404) {
+        setup.candidates = [];
+      } else {
+        setup.candidatesError = e.message || "Could not load your items.";
+      }
+    } finally {
+      setup.candidatesLoading = false;
+      paintSetup();
     }
-    html += '<div style="height:14px"></div>' + card("Edit template", null, '<div class="body"><div id="tpl-toolbar">' + toolbarHtml() + "</div>" +
-      '<div id="tpl-editor">' + editorHtml() + "</div>" +
-      '<div class="form-row" style="margin-top:14px"><span class="muted" style="font-size:12px">Fields come straight from the template schema; blank optional fields are left out.</span>' +
-      '<span class="spacer"></span><button class="btn primary" data-act="template-save">Validate &amp; Save</button></div>' + templateMsg() + "</div>");
-    return html;
+  }
+
+  async function loadSetupData() {
+    setup.loading = !setup.loaded;
+    setup.error = "";
+    setup.offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    setup.canEdit = isEditorSession();
+    setup.canLock = !!(state.session && state.session.isAdmin);
+    try {
+      var res;
+      try {
+        res = await api("GET", "/api/setup");
+      } catch (e) {
+        if (e && e.status === 404) {
+          var legacy = await api("GET", "/api/template").catch(function () { return { template: null }; });
+          var legacyItems = HelmSetup.fromLegacyTemplate(legacy.template);
+          res = {
+            release: legacy.template ? 1 : 0,
+            at: legacy.template ? legacy.template.updatedAt || null : null,
+            author: null,
+            words: legacy.template ? legacy.template.name || "" : "",
+            items: legacyItems,
+          };
+        } else {
+          throw e;
+        }
+      }
+      var items = (res.items || []).map(HelmSetup.normalizeItem);
+      setup.release = Number(res.release || 0);
+      setup.at = res.at || null;
+      setup.author = res.author || null;
+      setup.words = res.words || "";
+      setup.saved = items;
+      setup.draft = JSON.parse(JSON.stringify(items));
+      if (res.peopleCounts) {
+        setup.peopleCounts = res.peopleCounts;
+      } else if (state.session && state.session.isAdmin) {
+        var uRes = await api("GET", "/api/admin/users").catch(function () { return { users: [] }; });
+        var activeU = (uRes.users || []).filter(function (u) { return !u.disabled; });
+        var byRole = { person: 0, editor: 0, admin: 0 };
+        activeU.forEach(function (u) {
+          var r = HelmPeople.normalizeRole(u.role);
+          byRole[r] = (byRole[r] || 0) + 1;
+        });
+        setup.peopleCounts = { everybody: activeU.length, byRole: byRole };
+      }
+      setup.offline = false;
+      setup.loaded = true;
+      setup.releasesLoading = true;
+      api("GET", "/api/setup/releases?limit=25").then(function (rData) {
+        setup.releases = rData.releases || [];
+        setup.releasesLoading = false;
+        paintSetup();
+      }).catch(function () {
+        setup.releases = [];
+        setup.releasesLoading = false;
+        paintSetup();
+      });
+    } catch (e) {
+      if (e && e.offline) setup.offline = true;
+      else setup.error = e.message || "Could not load Company setup.";
+    } finally {
+      setup.loading = false;
+    }
+  }
+
+  async function viewSetup() {
+    await loadSetupData();
+    return '<div id="setup-root">' + HelmSetup.render(setup, setupHelpers()) + "</div>";
+  }
+
+  function paintApps() {
+    var host = document.getElementById("apps-root");
+    if (host) host.innerHTML = HelmApps.render(appsSt, setupHelpers());
+    var badge = document.querySelector('[data-tab="apps"] .tab-badge');
+    if (badge) {
+      var n = (appsSt.approvals || []).length;
+      badge.textContent = n ? String(n) : "";
+      badge.classList.toggle("hidden", !n);
+    }
+  }
+
+  async function loadAppsData() {
+    appsSt.loading = true;
+    appsSt.error = "";
+    appsSt.offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    appsSt.isAdmin = !!(state.session && state.session.isAdmin);
+    appsSt.canEdit = isEditorSession();
+    try {
+      var reqs = [
+        api("GET", "/api/apps").catch(function (e) { if (e && e.status === 404) return { items: [] }; throw e; }),
+        api("GET", "/api/approvals").catch(function (e) { if (e && (e.status === 404 || e.status === 403)) return { items: [] }; throw e; }),
+      ];
+      if (appsSt.isAdmin) {
+        reqs.push(api("GET", "/api/admin/users").catch(function () { return { users: [] }; }));
+      }
+      var res = await Promise.all(reqs);
+      appsSt.apps = res[0].items || [];
+      appsSt.approvals = res[1].items || [];
+      if (res[2] && res[2].users) {
+        appsSt.possibleOwners = res[2].users
+          .filter(function (u) { return !u.disabled && (u.role === "admin" || u.role === "editor"); })
+          .map(function (u) { return { id: u.id, name: u.name, role: HelmPeople.roleLabel(u.role) }; });
+      }
+      appsSt.offline = false;
+    } catch (e) {
+      if (e && e.offline) appsSt.offline = true;
+      else appsSt.error = e.message || "Could not load Company apps.";
+    } finally {
+      appsSt.loading = false;
+    }
+  }
+
+  async function viewApps() {
+    await loadAppsData();
+    return '<div id="apps-root">' + HelmApps.render(appsSt, setupHelpers()) + "</div>";
+  }
+
+  async function loadAppReleases(hubAppId) {
+    appsSt.releasesByApp[hubAppId] = { loading: true, items: [], error: "" };
+    paintApps();
+    try {
+      var res = await api("GET", "/api/apps/" + encodeURIComponent(hubAppId) + "/releases");
+      appsSt.releasesByApp[hubAppId] = { loading: false, items: res.releases || [], error: "" };
+    } catch (e) {
+      appsSt.releasesByApp[hubAppId] = { loading: false, items: [], error: e.message || "Could not load releases" };
+    }
+    paintApps();
+  }
+
+  async function viewTemplate() {
+    return viewSetup();
   }
 
   function fmtBytes(n) {
@@ -1359,18 +1665,29 @@ const SCRIPT = `
       '<div style="height:14px"></div>' + card("User Cloud Pods", pods.length, podsTable);
   }
 
-  var VIEWS = { overview: viewOverview, account: viewAccount, providers: viewProviders, users: viewUsers, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate, audit: viewAudit };
-  var LABELS = { overview: "Overview", account: "Your account", providers: "Providers", users: "People", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template", audit: "Audit log" };
+  var VIEWS = { overview: viewOverview, account: viewAccount, providers: viewProviders, users: viewUsers, setup: viewSetup, apps: viewApps, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate, audit: viewAudit };
+  var NAV_TABS = ["overview", "setup", "apps", "users", "account", "providers", "cloud", "usage", "automations", "events", "issues", "audit"];
+  var LABELS = { overview: "Overview", setup: "Company setup", apps: "Apps", account: "Your account", providers: "Providers", users: "People", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Company setup", audit: "Audit log" };
   var ADMIN_TABS = { providers: true, users: true, audit: true };
   function hasTab(t) { return ADMIN_TABS[t] ? state.session.isAdmin : t === "account" ? !!state.session.user : true; }
 
   function shell() {
     var s = state.session;
-    var tabs = Object.keys(VIEWS).filter(hasTab);
+    var tabs = NAV_TABS.filter(hasTab);
+    var activeTab = state.tab === "template" ? "setup" : state.tab;
+    var pendingApprovals = (appsSt.approvals || []).length;
+    var roleText = s.isAdmin ? "admin" : (s.role === "editor" ? "editor" : "");
+    var themeMode = currentTheme();
+    var themeLabel = themeMode === "light" ? "Dark mode" : themeMode === "dark" ? "Light mode" : "Theme";
     root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>' + esc(s.hubVersion) + "</small></div>" +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
-      (s.isAdmin ? ' <span class="badge accent">admin</span>' : "") + '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
-      '<div class="wrap"><nav class="tabs">' + tabs.map(function (t) { return '<button data-tab="' + t + '" class="' + (state.tab === t ? "on" : "") + '">' + LABELS[t] + "</button>"; }).join("") +
+      (roleText ? ' <span class="badge accent">' + esc(roleText) + "</span>" : "") +
+      '<button class="btn small ghost" data-act="toggle-theme" title="Switch light or dark theme">' + themeLabel + "</button>" +
+      '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
+      '<div class="wrap"><nav class="tabs" aria-label="Hub sections">' + tabs.map(function (t) {
+        var extra = t === "apps" ? ' <span class="badge warn tab-badge' + (pendingApprovals ? "" : " hidden") + '">' + (pendingApprovals || "") + "</span>" : "";
+        return '<button data-tab="' + t + '" class="' + (activeTab === t ? "on" : "") + '">' + LABELS[t] + extra + "</button>";
+      }).join("") +
       '</nav><main id="view"><div class="empty">Loading…</div></main></div>';
   }
 
@@ -1398,7 +1715,11 @@ const SCRIPT = `
     state.key = key;
     try {
       state.session = await api("GET", "/api/session");
+      if (state.session && state.session.user) rememberUserName(state.session.user.id, state.session.user.name);
       saveKey(key);
+      if (state.session && state.session.isAdmin) {
+        api("GET", "/api/approvals").then(function (r) { appsSt.approvals = r.items || []; paintApps(); }).catch(function () {});
+      }
       await render();
     } catch (e) {
       state.key = null; state.session = null; saveKey(null);
@@ -1434,11 +1755,48 @@ const SCRIPT = `
       };
       if (form.name.value.trim()) body.name = form.name.value.trim();
       try {
-        var res = await api("POST", "/api/admin/users", body);
+        var res;
+        try {
+          res = await api("POST", "/api/admin/users", body);
+        } catch (errRole) {
+          if (body.role === "person" && errRole && errRole.status === 400) {
+            body.role = "member";
+            res = await api("POST", "/api/admin/users", body);
+          } else {
+            throw errRole;
+          }
+        }
         revealInvite(res.user.email, res);
         toast("Invite link made");
         render();
       } catch (e) { toast(e.message); }
+    } else if (form.id === "setup-create-item") {
+      ev.preventDefault();
+      var kindVal = form.kind ? form.kind.value : "site";
+      var lblVal = form.label ? form.label.value.trim() : "";
+      if (!lblVal) return;
+      var whoRaw = form.who ? form.who.value : "everybody";
+      var who = whoRaw.indexOf("role:") === 0 ? "role" : "everybody";
+      var role = who === "role" ? whoRaw.slice(5) : undefined;
+      var urlVal = form.url ? form.url.value.trim() : "";
+      var descVal = form.description ? form.description.value.trim() : "";
+      var slug = lblVal.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "item";
+      var newItem = HelmSetup.normalizeItem({
+        id: slug + "-" + Math.random().toString(36).slice(2, 6),
+        kind: kindVal,
+        label: lblVal,
+        description: descVal || urlVal,
+        who: who,
+        role: role,
+        must: !!(form.must && form.must.checked),
+        locked: [],
+        data: urlVal ? { url: urlVal } : {},
+      });
+      setup.draft.push(newItem);
+      setup.pickerOpen = false;
+      setup.notice = 'Added "' + newItem.label + '" to the setup. Review & release when ready.';
+      paintSetup();
+      toast("Added to setup");
     } else if (form.id === "create-key") {
       ev.preventDefault();
       try {
@@ -1563,6 +1921,24 @@ const SCRIPT = `
     var t = ev.target;
     if (!t) return;
     if (t.id === "template-json") { tpl.jsonText = t.value; return; }
+    if (t.dataset && t.dataset.setupSearch) { setup.search = t.value; return paintSetup(); }
+    if (t.dataset && t.dataset.setupPickerSearch) { setup.pickerSearch = t.value; return paintSetup(); }
+    if (t.dataset && t.dataset.setupReleaseWords) { setup.releaseWords = t.value; return; }
+    if (t.dataset && t.dataset.setupField && t.dataset.itemKey) {
+      var fld = t.dataset.setupField, ik = t.dataset.itemKey;
+      if (fld === "label" || fld === "description") {
+        setup.draft.forEach(function (it) { if (HelmSetup.itemKey(it) === ik) it[fld] = t.value; });
+      }
+      return;
+    }
+    if (t.dataset && t.dataset.appsSearch) { appsSt.search = t.value; return paintApps(); }
+    if (t.dataset && t.dataset.appsWord) {
+      var aid = t.dataset.appsWord;
+      appsSt.decisionDraft[aid] = Object.assign({ word: "", trustAuthor: false, busy: false, error: "" }, appsSt.decisionDraft[aid], { word: t.value });
+      return;
+    }
+    if (t.dataset && t.dataset.appsReason) { appsSt.actionReason[t.dataset.appsReason] = t.value; return; }
+    if (t.dataset && t.dataset.peopleSearch) { peopleSt.search = t.value; return paintPeople(); }
     if (t.dataset && t.dataset.provSlugInput) {
       prov.addSlug = t.value;
       var preview = document.getElementById("prov-slug-preview");
@@ -1610,6 +1986,48 @@ const SCRIPT = `
       if (t.value) usage.filters[t.dataset.uFilter] = t.value; else delete usage.filters[t.dataset.uFilter];
       return refreshUsage(true);
     }
+    if (t.dataset && t.dataset.setupWhoFilter) { setup.whoFilter = t.value; return paintSetup(); }
+    if (t.dataset && t.dataset.setupPickerKind) { setup.pickerKind = t.value; return paintSetup(); }
+    if (t.dataset && t.dataset.setupNewKind) { setup.newItemKind = t.value; return paintSetup(); }
+    if (t.dataset && t.dataset.setupConfirmRemovals) { setup.confirmRemovals = !!t.checked; return paintSetup(); }
+    if (t.dataset && t.dataset.setupField && t.dataset.itemKey) {
+      var sFld = t.dataset.setupField, sIk = t.dataset.itemKey;
+      setup.step2Visited = true;
+      setup.draft.forEach(function (it) {
+        if (HelmSetup.itemKey(it) !== sIk) return;
+        if (sFld === "who") {
+          if (t.value.indexOf("role:") === 0) { it.who = "role"; it.role = t.value.slice(5); }
+          else { it.who = "everybody"; delete it.role; }
+        } else if (sFld === "must") {
+          it.must = !!t.checked;
+        }
+      });
+      return paintSetup();
+    }
+    if (t.dataset && t.dataset.setupLock && t.dataset.lockId) {
+      var lIk = t.dataset.setupLock, lId = t.dataset.lockId;
+      setup.step2Visited = true;
+      setup.draft.forEach(function (it) {
+        if (HelmSetup.itemKey(it) !== lIk) return;
+        var cur = Array.isArray(it.locked) ? it.locked.slice() : [];
+        if (t.checked) {
+          if (lId === "*") cur = ["*"];
+          else { cur = cur.filter(function (x) { return x !== "*"; }); if (cur.indexOf(lId) < 0) cur.push(lId); }
+        } else {
+          cur = cur.filter(function (x) { return x !== lId; });
+        }
+        it.locked = cur;
+      });
+      return paintSetup();
+    }
+    if (t.dataset && t.dataset.appsAud) { appsSt.audienceFilter = t.value; return paintApps(); }
+    if (t.dataset && t.dataset.appsTrust) {
+      var tAid = t.dataset.appsTrust;
+      appsSt.decisionDraft[tAid] = Object.assign({ word: "", trustAuthor: false, busy: false, error: "" }, appsSt.decisionDraft[tAid], { trustAuthor: !!t.checked });
+      return;
+    }
+    if (t.dataset && t.dataset.peopleRoleFilter) { peopleSt.role = t.value; return paintPeople(); }
+    if (t.dataset && t.dataset.peopleStatusFilter) { peopleSt.status = t.value; return paintPeople(); }
     if (t.id === "template-import-file") {
       var file = t.files && t.files[0];
       if (!file) return;
@@ -1623,6 +2041,12 @@ const SCRIPT = `
     if (t.dataset && t.dataset.sfPath && t.dataset.sfKind) onFieldChange(t);
   });
   document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      if (appsSt.lightbox) { appsSt.lightbox = null; paintApps(); return; }
+      if (setup.pickerOpen || setup.reviewOpen || setup.previewOpen) {
+        setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; paintSetup(); return;
+      }
+    }
     var t = ev.target;
     if (!t || !t.dataset || !t.dataset.sfTags) return;
     if (ev.key === "Enter" || ev.key === ",") {
@@ -1696,6 +2120,252 @@ const SCRIPT = `
     if (act === "unset") { SF.setAt(tpl.draft, path, undefined); clearErrorsUnder(key); return paintTemplate(); }
   });
 
+  // Company Setup actions.
+  document.addEventListener("click", async function (ev) {
+    var el = ev.target && ev.target.closest ? ev.target.closest("[data-setup-act]") : null;
+    if (!el || el.disabled) return;
+    var act = el.dataset.setupAct;
+    try {
+      if (act === "retry") { await loadSetupData(); return paintSetup(); }
+      if (act === "open-picker") {
+        setup.pickerOpen = true; setup.reviewOpen = false; setup.previewOpen = false;
+        paintSetup();
+        if (!setup.candidates.length && !setup.candidatesLoading) await loadSetupCandidates();
+        return;
+      }
+      if (act === "close-picker") { setup.pickerOpen = false; return paintSetup(); }
+      if (act === "picker-tab") { setup.pickerTab = el.dataset.tabId || "mine"; return paintSetup(); }
+      if (act === "reload-candidates") { return loadSetupCandidates(); }
+      if (act === "add-candidate") {
+        var cKey = el.dataset.itemKey;
+        var found = setup.candidates.find(function (c) { return HelmSetup.itemKey(c) === cKey; });
+        if (found && !setup.draft.some(function (it) { return HelmSetup.itemKey(it) === cKey; })) {
+          setup.draft.push(HelmSetup.normalizeItem(found));
+          setup.notice = 'Added "' + found.label + '" to the setup.';
+          toast("Added to setup");
+        }
+        return paintSetup();
+      }
+      if (act === "load-starter") {
+        HelmSetup.STARTER_ITEMS.forEach(function (st) {
+          var norm = HelmSetup.normalizeItem(st);
+          if (!setup.draft.some(function (it) { return HelmSetup.itemKey(it) === HelmSetup.itemKey(norm); })) {
+            setup.draft.push(norm);
+          }
+        });
+        setup.notice = "Starter items added. Review their rules, preview a new person's first minute, then release.";
+        toast("Starter items added");
+        return paintSetup();
+      }
+      if (act === "edit-first") {
+        if (setup.draft.length) {
+          var fk = HelmSetup.itemKey(setup.draft[0]);
+          setup.editOpen[fk] = true;
+          setup.step2Visited = true;
+          paintSetup();
+        }
+        return;
+      }
+      if (act === "toggle-edit") {
+        var ek = el.dataset.itemKey;
+        setup.step2Visited = true;
+        if (setup.editOpen[ek]) delete setup.editOpen[ek]; else setup.editOpen[ek] = true;
+        return paintSetup();
+      }
+      if (act === "remove-item") {
+        var rk = el.dataset.itemKey;
+        setup.draft = setup.draft.filter(function (it) { return HelmSetup.itemKey(it) !== rk; });
+        delete setup.editOpen[rk];
+        setup.confirmRemovals = false;
+        return paintSetup();
+      }
+      if (act === "undo-remove") {
+        var uk = el.dataset.itemKey;
+        var orig = setup.saved.find(function (it) { return HelmSetup.itemKey(it) === uk; });
+        if (orig && !setup.draft.some(function (it) { return HelmSetup.itemKey(it) === uk; })) {
+          setup.draft.push(JSON.parse(JSON.stringify(orig)));
+        }
+        return paintSetup();
+      }
+      if (act === "discard-draft") {
+        setup.draft = JSON.parse(JSON.stringify(setup.saved));
+        setup.editOpen = {};
+        setup.reviewOpen = false;
+        setup.confirmRemovals = false;
+        setup.notice = "Discarded unsaved changes.";
+        return paintSetup();
+      }
+      if (act === "open-review") {
+        var diff = HelmSetup.computeDiff(setup.saved, setup.draft, setup.peopleCounts);
+        setup.reviewOpen = true; setup.pickerOpen = false; setup.previewOpen = false;
+        setup.confirmRemovals = false; setup.releaseError = "";
+        setup.releaseWords = diff.autoSummary;
+        return paintSetup();
+      }
+      if (act === "close-review") { setup.reviewOpen = false; return paintSetup(); }
+      if (act === "release-now") {
+        var curDiff = HelmSetup.computeDiff(setup.saved, setup.draft, setup.peopleCounts);
+        if (curDiff.removed.length && !setup.confirmRemovals) return;
+        setup.releasing = true; setup.releaseError = ""; paintSetup();
+        try {
+          var words = (setup.releaseWords || curDiff.autoSummary || "Updated company setup").trim();
+          var savedRes = await api("PUT", "/api/setup", {
+            items: setup.draft,
+            words: words,
+            confirmRemovals: !!setup.confirmRemovals,
+          });
+          setup.release = Number(savedRes.release || (setup.release + 1));
+          setup.at = savedRes.at || new Date().toISOString();
+          setup.words = savedRes.words || words;
+          setup.saved = (savedRes.items || setup.draft).map(HelmSetup.normalizeItem);
+          setup.draft = JSON.parse(JSON.stringify(setup.saved));
+          setup.reviewOpen = false; setup.confirmRemovals = false; setup.editOpen = {};
+          setup.notice = "Released Release " + setup.release + " to the company.";
+          toast("Company setup released");
+          api("GET", "/api/setup/releases?limit=25").then(function (r) { setup.releases = r.releases || []; paintSetup(); }).catch(function () {});
+        } catch (err) {
+          setup.releaseError = err.message || "Could not release setup.";
+        } finally {
+          setup.releasing = false;
+          paintSetup();
+        }
+        return;
+      }
+      if (act === "toggle-preview") {
+        setup.previewOpen = !setup.previewOpen;
+        if (setup.previewOpen) { setup.pickerOpen = false; setup.reviewOpen = false; }
+        return paintSetup();
+      }
+      if (act === "close-preview") { setup.previewOpen = false; return paintSetup(); }
+      if (act === "preview-role") { setup.previewRole = el.dataset.role || "person"; return paintSetup(); }
+      if (act === "filter-group") { setup.groupFilter = el.dataset.group || "all"; return paintSetup(); }
+      if (act === "clear-filters") { setup.search = ""; setup.groupFilter = "all"; setup.whoFilter = "all"; return paintSetup(); }
+      if (act === "toggle-group-more") {
+        var gid = el.dataset.group;
+        setup.expandedGroups[gid] = !setup.expandedGroups[gid];
+        return paintSetup();
+      }
+      if (act === "rollback-ask") { setup.rollbackConfirm = Number(el.dataset.release); return paintSetup(); }
+      if (act === "rollback-cancel") { setup.rollbackConfirm = null; return paintSetup(); }
+      if (act === "rollback-confirm") {
+        var targetRel = Number(el.dataset.release);
+        setup.releasing = true; paintSetup();
+        try {
+          var rb = await api("POST", "/api/setup/rollback", { release: targetRel });
+          setup.release = Number(rb.release || (setup.release + 1));
+          setup.at = rb.at || new Date().toISOString();
+          setup.saved = (rb.items || []).map(HelmSetup.normalizeItem);
+          setup.draft = JSON.parse(JSON.stringify(setup.saved));
+          setup.rollbackConfirm = null;
+          setup.notice = "Went back to Release " + targetRel + " (now Release " + setup.release + ").";
+          toast("Restored Release " + targetRel);
+          api("GET", "/api/setup/releases?limit=25").then(function (r) { setup.releases = r.releases || []; paintSetup(); }).catch(function () {});
+        } catch (err) {
+          toast(err.message || "Could not go back to that release.");
+        } finally {
+          setup.releasing = false;
+          paintSetup();
+        }
+        return;
+      }
+    } catch (e) { toast(e.message); }
+  });
+
+  // Company Apps & Approvals actions.
+  document.addEventListener("click", async function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest("[data-apps-stop]") && !ev.target.closest("[data-apps-act]")) return;
+    var el = ev.target && ev.target.closest ? ev.target.closest("[data-apps-act]") : null;
+    if (!el || el.disabled) return;
+    var act = el.dataset.appsAct;
+    try {
+      if (act === "retry") { await loadAppsData(); return paintApps(); }
+      if (act === "filter-state") { appsSt.stateFilter = el.dataset.state || "all"; return paintApps(); }
+      if (act === "clear-filters") { appsSt.search = ""; appsSt.stateFilter = "all"; appsSt.audienceFilter = "all"; return paintApps(); }
+      if (act === "show-more") { appsSt.showAll = true; return paintApps(); }
+      if (act === "zoom-shot") {
+        var appr = appsSt.approvals.find(function (a) { return a.id === el.dataset.approval; });
+        var idx = Number(el.dataset.shotIdx || 0);
+        if (appr && appr.screenshots && appr.screenshots[idx]) {
+          appsSt.lightbox = { title: appr.name + " \u2014 Preview " + (idx + 1), src: HelmApps.safeImgSrc(appr.screenshots[idx]) };
+          paintApps();
+        }
+        return;
+      }
+      if (act === "close-lightbox") { appsSt.lightbox = null; return paintApps(); }
+      if (act === "approve" || act === "decline") {
+        var id = el.dataset.approval;
+        var draft = Object.assign({ word: "", trustAuthor: false, busy: false, error: "" }, appsSt.decisionDraft[id]);
+        draft.busy = true; draft.error = "";
+        appsSt.decisionDraft[id] = draft;
+        paintApps();
+        try {
+          await api("POST", "/api/approvals/" + encodeURIComponent(id) + "/decide", {
+            approve: act === "approve",
+            word: (draft.word || "").trim() || undefined,
+            trustAuthor: act === "approve" ? !!draft.trustAuthor : false,
+          });
+          delete appsSt.decisionDraft[id];
+          toast(act === "approve" ? "Approved and made live" : "Declined");
+          await loadAppsData();
+          paintApps();
+        } catch (err) {
+          draft.busy = false; draft.error = err.message || "Could not save decision.";
+          appsSt.decisionDraft[id] = draft;
+          paintApps();
+        }
+        return;
+      }
+      if (act === "toggle-drawer") {
+        var appId = el.dataset.app, drawer = el.dataset.drawer;
+        if (appsSt.openDrawer[appId] === drawer) delete appsSt.openDrawer[appId];
+        else {
+          appsSt.openDrawer[appId] = drawer;
+          if (drawer === "releases") await loadAppReleases(appId);
+        }
+        return paintApps();
+      }
+      if (act === "close-drawer") { delete appsSt.openDrawer[el.dataset.app]; appsSt.rollbackConfirm = null; return paintApps(); }
+      if (act === "load-releases") { return loadAppReleases(el.dataset.app); }
+      if (act === "app-rollback-ask") { appsSt.rollbackConfirm = el.dataset.app + ":" + el.dataset.release; return paintApps(); }
+      if (act === "app-rollback-cancel") { appsSt.rollbackConfirm = null; return paintApps(); }
+      if (act === "app-rollback-confirm") {
+        await api("POST", "/api/apps/" + encodeURIComponent(el.dataset.app) + "/rollback", { release: Number(el.dataset.release) });
+        appsSt.rollbackConfirm = null;
+        toast("Went back to Release " + el.dataset.release);
+        await loadAppsData();
+        await loadAppReleases(el.dataset.app);
+        return paintApps();
+      }
+      if (act === "withdraw-confirm") {
+        var wId = el.dataset.app;
+        await api("POST", "/api/apps/" + encodeURIComponent(wId) + "/withdraw", { reason: (appsSt.actionReason[wId] || "").trim() || undefined });
+        delete appsSt.openDrawer[wId]; delete appsSt.actionReason[wId];
+        toast("App withdrawn");
+        await loadAppsData();
+        return paintApps();
+      }
+      if (act === "recall-confirm") {
+        var rcId = el.dataset.app;
+        var reason = (appsSt.actionReason[rcId] || "").trim();
+        if (!reason) return toast("Please enter a short reason for recalling this app.");
+        await api("POST", "/api/apps/" + encodeURIComponent(rcId) + "/recall", { reason: reason });
+        delete appsSt.openDrawer[rcId]; delete appsSt.actionReason[rcId];
+        toast("App recalled from everybody");
+        await loadAppsData();
+        return paintApps();
+      }
+      if (act === "takeover-confirm") {
+        var tkId = el.dataset.app;
+        var sel = document.querySelector('[data-apps-owner="' + tkId + '"]');
+        await api("POST", "/api/apps/" + encodeURIComponent(tkId) + "/takeover", sel && sel.value ? { newOwnerId: sel.value } : {});
+        delete appsSt.openDrawer[tkId];
+        toast("Ownership transferred");
+        await loadAppsData();
+        return paintApps();
+      }
+    } catch (e) { toast(e.message); }
+  });
+
   // Usage tab actions: range presets, metric switch, filter chips, cross-filter rows, paging, CSV.
   function usageAction(el) {
     var act = el.dataset.uAct;
@@ -1750,9 +2420,52 @@ const SCRIPT = `
         state.reveal = null; devices = { list: null, renameOpen: {}, addOpen: false, addErr: "" };
         wh = { kind: "github", name: "" }; webhooks = [];
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
+        userNames = {};
+        setup.saved = []; setup.draft = []; setup.releases = []; setup.candidates = []; setup.loaded = false; setup.pickerOpen = false; setup.reviewOpen = false; setup.previewOpen = false; setup.notice = "";
+        appsSt.apps = []; appsSt.approvals = []; appsSt.openDrawer = {}; appsSt.releasesByApp = {}; appsSt.decisionDraft = {}; appsSt.lightbox = null;
+        peopleSt.users = []; peopleSt.people = []; peopleSt.apps = []; peopleSt.offboardOpen = {};
         return renderLogin();
       }
       if (act === "refresh") { prov.statsById = {}; return render(); }
+      if (act === "toggle-theme") {
+        var curT = currentTheme();
+        var nextT = curT === "light" ? "dark" : "light";
+        applyTheme(nextT);
+        shell();
+        var btnT = document.querySelector('[data-act="toggle-theme"]');
+        if (btnT) btnT.textContent = nextT === "light" ? "Dark mode" : "Light mode";
+        return render();
+      }
+      if (act === "people-show-more") { peopleSt.showAll = true; return paintPeople(); }
+      if (act === "user-offboard") {
+        peopleSt.offboardOpen[el.dataset.user] = !peopleSt.offboardOpen[el.dataset.user];
+        return paintPeople();
+      }
+      if (act === "user-offboard-cancel") {
+        delete peopleSt.offboardOpen[el.dataset.user];
+        return paintPeople();
+      }
+      if (act === "save-role") {
+        var rUid = el.dataset.user;
+        var rSel = document.querySelector('[data-role-for="' + rUid + '"]');
+        var rVal = rSel ? rSel.value : "person";
+        try {
+          await api("PATCH", "/api/admin/users/" + encodeURIComponent(rUid), { role: rVal });
+        } catch (errRolePatch) {
+          if (rVal === "person" && errRolePatch && errRolePatch.status === 400) {
+            await api("PATCH", "/api/admin/users/" + encodeURIComponent(rUid), { role: "member" });
+          } else {
+            throw errRolePatch;
+          }
+        }
+        toast("Role saved");
+        return render();
+      }
+      if (act === "people-takeover-app") {
+        await api("POST", "/api/apps/" + encodeURIComponent(el.dataset.app) + "/takeover", {});
+        toast("App taken over");
+        return render();
+      }
       if (act === "prov-edit-toggle") {
         var editId = el.dataset.prov;
         if (prov.editOpen[editId]) delete prov.editOpen[editId]; else prov.editOpen[editId] = true;
@@ -1949,9 +2662,19 @@ const SCRIPT = `
         return render();
       }
       if (act === "user-disable") {
-        if (!confirm("Disable " + el.dataset.email + "? Their devices are signed out now and their cloud container stops. Their data is deleted after 30 days.")) return;
+        var fromPanel = el.dataset.offboardConfirm === "1";
+        if (!fromPanel && !confirm("Disable " + el.dataset.email + "? Their devices are signed out now and their cloud container stops. Their data is deleted after 30 days.")) return;
+        var transferSel = document.querySelector('[data-offboard-owner="' + el.dataset.user + '"]');
+        var transferTo = transferSel && transferSel.value ? transferSel.value : "";
+        if (transferTo) {
+          var ownedByUser = (peopleSt.apps || []).filter(function (a) { return a.ownerId === el.dataset.user; });
+          for (var oi = 0; oi < ownedByUser.length; oi++) {
+            await api("POST", "/api/apps/" + encodeURIComponent(ownedByUser[oi].hubAppId) + "/takeover", { newOwnerId: transferTo }).catch(function () {});
+          }
+        }
         var off = await api("POST", "/api/admin/users/" + encodeURIComponent(el.dataset.user) + "/disable", {});
-        toast(off.containerError ? "Disabled. The cloud container has not stopped yet, the Hub keeps trying." : "Disabled");
+        delete peopleSt.offboardOpen[el.dataset.user];
+        toast(off.containerError ? "Access stopped. The cloud computer has not stopped yet, the Hub keeps trying." : "Access stopped");
         return render();
       }
       if (act === "user-delete") {
@@ -2037,6 +2760,16 @@ const SCRIPT = `
     else if (t === "usage" && usageChanged && state.session) refreshUsage(true);
   });
 
+  window.addEventListener("offline", function () {
+    setup.offline = true; appsSt.offline = true; peopleSt.offline = true;
+    if (state.tab === "setup" || state.tab === "template") paintSetup();
+    else if (state.tab === "apps") paintApps();
+    else if (state.tab === "users") paintPeople();
+  });
+  window.addEventListener("online", function () {
+    setup.offline = false; appsSt.offline = false; peopleSt.offline = false;
+    if (state.session && (state.tab === "setup" || state.tab === "template" || state.tab === "apps" || state.tab === "users")) render();
+  });
   var saved = loadKey();
   if (saved) connect(saved); else renderLogin();
 })();
@@ -2054,7 +2787,7 @@ export function renderDashboardHtml(): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Helm Hub</title>
-<style>${STYLE}${TEMPLATE_FORM_STYLE}${USAGE_DASHBOARD_STYLE}</style>
+<style>${STYLE}${TEMPLATE_FORM_STYLE}${USAGE_DASHBOARD_STYLE}${SETUP_DASHBOARD_STYLE}${APPS_DASHBOARD_STYLE}${PEOPLE_DASHBOARD_STYLE}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -2064,6 +2797,8 @@ export function renderDashboardHtml(): string {
 <script>${TEMPLATE_FORM_SCRIPT}
 ${USAGE_DASHBOARD_SCRIPT}
 ${PEOPLE_DASHBOARD_SCRIPT}
+${SETUP_DASHBOARD_SCRIPT}
+${APPS_DASHBOARD_SCRIPT}
 ${SCRIPT}</script>
 </body>
 </html>`;
