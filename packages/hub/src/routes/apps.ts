@@ -12,6 +12,7 @@ import {
 import { effectiveAppRole, isAdmin, isEditor, principalUser, requireUser, type HubEnv } from "../auth";
 import { gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import { nowIso } from "../db";
+import { getCurrentSetupDoc } from "../setup-git";
 
 /**
  * Hub Apps catalogue, release downloads (with HTTP ETag & immutable caching, no git on user pods),
@@ -58,7 +59,12 @@ const LocksBodySchema = z.object({
 });
 
 const TransferBodySchema = z.object({
-  newOwnerId: z.string().trim().min(1).max(120),
+  newOwnerId: z.string().trim().min(1).max(120).optional(),
+});
+
+const RollbackAppBodySchema = z.object({
+  release: z.number().int().positive(),
+  words: z.string().trim().max(500).optional(),
 });
 
 export function appRoutes(ctx: HubContext): Hono<HubEnv> {
@@ -85,9 +91,13 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       (user ? ctx.store.listUserHubInstalls(user.id) : []).map((i) => [i.appId, i]),
     );
     const recalls = user ? ctx.store.listRecalledAppsForUser(user.id) : [];
+    const { doc: setupDoc } = getCurrentSetupDoc(ctx);
+    const appsInSetup = new Set(setupDoc.items.filter((i) => i.kind === "app").map((i) => i.id));
+    const userDisabledById = new Map(ctx.store.listUsers().map((u) => [u.id, u.disabled]));
 
     const items = records.map((r) => {
       const inst = installsByApp.get(r.id);
+      const ownerDisabled = r.ownerId ? (userDisabledById.get(r.ownerId) ?? true) : false;
       return {
         hubAppId: r.id,
         name: r.name,
@@ -95,9 +105,12 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         icon: r.icon,
         ownerId: r.ownerId,
         ownerName: r.ownerName,
+        ownerDisabled,
         state: r.state,
         recalled: r.recalled,
         stateReason: r.stateReason,
+        ...(r.state === "withdrawn" && r.stateReason ? { withdrawnReason: r.stateReason } : {}),
+        inSetup: appsInSetup.has(r.id),
         release: r.release,
         audience: r.audience,
         locks: r.locks,
@@ -364,15 +377,70 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ ok: true, app: updated });
   });
 
-  // -- offboarding ownership transfer (admin only; shared catalogue apps only)
+  // -- rollback app to a prior release (editor/admin, creates fast-forward r<N+1>)
 
-  app.post("/api/apps/:id/transfer", ctx.auth.requireAdmin(), async (c) => {
+  app.post("/api/apps/:id/rollback", ctx.auth.requireEditor(), async (c) => {
     const id = c.req.param("id");
     const record = ctx.store.getHubApp(id);
     if (!record) return c.json({ error: "App not found." }, 404);
-    const body = await parseJsonBody(c, TransferBodySchema);
+    const body = await parseJsonBody(c, RollbackAppBodySchema);
     if (!body.ok) return body.response;
-    const newOwner = ctx.store.getUser(body.data.newOwnerId);
+    const target = ctx.store.getHubAppReleaseWithDoc(id, body.data.release);
+    if (!target) return c.json({ error: `Release ${body.data.release} was not found.` }, 404);
+
+    const principal = c.get("principal");
+    const authorUser = principalUser(principal);
+    try {
+      const result = await shareAppLocked(ctx, {
+        hubAppId: id,
+        name: record.name,
+        about: record.about,
+        icon: record.icon,
+        audience: record.audience,
+        words: body.data.words || `Rolled back to release ${body.data.release}.`,
+        doc: AppDocSchema.parse(JSON.parse(target.docJson)),
+        principal,
+        authorUser,
+      });
+      ctx.auth.audit(c, `Rolled back app ${record.name} to r${body.data.release} (as r${result.release})`, {
+        user: authorUser,
+        detail: id,
+      });
+      return c.json({ ok: true, rolledBackTo: body.data.release, ...result });
+    } catch (err) {
+      if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
+      if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
+      throw err;
+    }
+  });
+
+  // -- offboarding ownership transfer / takeover (admin only; shared catalogue apps only)
+
+  const handleTransfer = async (c: Context<HubEnv>) => {
+    const id = c.req.param("id");
+    if (!id) return c.json({ error: "App not found." }, 404);
+    const record = ctx.store.getHubApp(id);
+    if (!record) return c.json({ error: "App not found." }, 404);
+    const rawText = await c.req.text();
+    let newOwnerId: string | undefined;
+    if (rawText.trim()) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(rawText);
+      } catch {
+        return c.json({ error: "request body must be JSON" }, 400);
+      }
+      const parsed = TransferBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: "invalid request body", issues: parsed.error.issues }, 400);
+      newOwnerId = parsed.data.newOwnerId;
+    }
+    if (!newOwnerId) {
+      const caller = principalUser(c.get("principal"));
+      if (!caller) return c.json({ error: "Specify newOwnerId when using the server's admin key." }, 400);
+      newOwnerId = caller.id;
+    }
+    const newOwner = ctx.store.getUser(newOwnerId);
     if (!newOwner) return c.json({ error: "Target user not found." }, 404);
     if (newOwner.disabled) return c.json({ error: "Cannot transfer an app to a disabled account." }, 409);
 
@@ -382,7 +450,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       detail: `${id} -> ${newOwner.email}`,
     });
     return c.json({ ok: true, app: updated });
-  });
+  };
+
+  app.post("/api/apps/:id/transfer", ctx.auth.requireAdmin(), handleTransfer);
+  app.post("/api/apps/:id/takeover", ctx.auth.requireAdmin(), handleTransfer);
 
   return app;
 }

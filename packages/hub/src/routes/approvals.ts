@@ -8,6 +8,7 @@ import {
 } from "../apps-git";
 import { principalUser, type HubEnv } from "../auth";
 import { intParam, parseJsonBody, type HubContext } from "../context";
+import { getCurrentSetupDoc } from "../setup-git";
 
 /**
  * Admin-only approval queue for apps shared by non-editors (or risky updates by trusted authors).
@@ -20,9 +21,42 @@ const DecideBodySchema = z.object({
   trustAuthor: z.boolean().optional(),
 });
 
+function extractApprovalConnections(
+  docJson: string,
+  companyConnIds: ReadonlySet<string>,
+  companyConnUrls: ReadonlySet<string>,
+): { name: string; url?: string; inCompanySetup: boolean }[] {
+  try {
+    const doc = JSON.parse(docJson) as { connections?: Record<string, { name?: string; url?: string; template?: string }> };
+    return Object.entries(doc.connections ?? {}).map(([slot, conn]) => {
+      const url = conn.url?.trim() || undefined;
+      const inCompanySetup =
+        companyConnIds.has(slot) ||
+        (conn.template ? companyConnIds.has(conn.template) : false) ||
+        (url ? companyConnUrls.has(url.replace(/\/+$/, "")) : false);
+      return { name: conn.name || slot, ...(url ? { url } : {}), inCompanySetup };
+    });
+  } catch {
+    return [];
+  }
+}
+
 export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const admin = ctx.auth.requireAdmin();
+
+  const companyConnSets = () => {
+    const { doc } = getCurrentSetupDoc(ctx);
+    const ids = new Set<string>();
+    const urls = new Set<string>();
+    for (const item of doc.items) {
+      if (item.kind !== "connection") continue;
+      ids.add(item.id);
+      const u = typeof item.data.url === "string" ? item.data.url.trim().replace(/\/+$/, "") : "";
+      if (u) urls.add(u);
+    }
+    return { ids, urls };
+  };
 
   app.get("/api/approvals", admin, (c) => {
     const rawStatus = c.req.query("status") ?? "waiting";
@@ -31,6 +65,7 @@ export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
     const appId = c.req.query("appId") || undefined;
     const limit = Math.max(1, intParam(c.req.query("limit"), 100, 500));
     const records = ctx.store.listHubAppApprovals({ status, appId, limit });
+    const { ids: companyConnIds, urls: companyConnUrls } = companyConnSets();
     const items = records.map((r) => ({
       id: r.id,
       hubAppId: r.appId,
@@ -46,6 +81,7 @@ export function approvalRoutes(ctx: HubContext): Hono<HubEnv> {
       writes: r.writes,
       changes: r.changes,
       screenshots: r.screenshots,
+      connections: extractApprovalConnections(r.docJson, companyConnIds, companyConnUrls),
       ...(r.requiresApprovalReason ? { requiresApprovalReason: r.requiresApprovalReason } : {}),
       submittedAt: r.createdAt,
       status: r.status,

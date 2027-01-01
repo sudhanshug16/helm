@@ -57,9 +57,26 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     ).all(ago(7), ago(30)) as { user_id: string; last: string; requests: number; spend30: number; spend7: number }[]).map((row) => [row.user_id, row]));
     const keys = ctx.store.listKeys().filter((key) => key.lastUsedAt && key.kind === "device");
     const pods = new Map(ctx.store.syncCloud.listCloudPods().map((pod) => [pod.userId, pod.status]));
-    const people = ctx.store.listUsers().map((user): HubPerson => {
+    const allApps = ctx.store.listHubApps({ includeHidden: true, limit: 1000 });
+    const appNames = new Map(allApps.map((a) => [a.id, a.name]));
+    const ownedByUser = new Map<string, { hubAppId: string; name: string; state: string; release: number }[]>();
+    for (const a of allApps) {
+      if (!a.ownerId) continue;
+      const list = ownedByUser.get(a.ownerId) ?? [];
+      list.push({ hubAppId: a.id, name: a.name, state: a.state, release: a.release });
+      ownedByUser.set(a.ownerId, list);
+    }
+    const people = ctx.store.listUsers().map((user): HubPerson & {
+      apps: { hubAppId: string; name: string; release: number }[];
+      ownedApps: { hubAppId: string; name: string; state: string; release: number }[];
+    } => {
       const own = keys.filter((key) => key.userId === user.id);
       const used = usage.get(user.id);
+      const installs = ctx.store.listUserHubInstalls(user.id).map((i) => ({
+        hubAppId: i.appId,
+        name: appNames.get(i.appId) ?? i.appId,
+        release: i.release,
+      }));
       return {
         userId: user.id, name: user.name, email: user.email, role: user.role, disabled: user.disabled,
         joinedAt: own.map((key) => key.createdAt).sort()[0] ?? null,
@@ -67,6 +84,8 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
         lastAgentUseAt: used?.last ?? null,
         requests30d: used?.requests ?? 0, spend7dUsd: used?.spend7 ?? 0, spend30dUsd: used?.spend30 ?? 0,
         cloudPod: pods.get(user.id) ?? null,
+        apps: installs,
+        ownedApps: ownedByUser.get(user.id) ?? [],
       };
     });
     return c.json({ people });

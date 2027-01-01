@@ -74,16 +74,25 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     const applicable = filterSetupForRole(doc, role);
     const visibleDoc = isEditor(principal) ? doc : { ...doc, items: applicable };
 
+    const activeUsers = ctx.store.listUsers().filter((u) => !u.disabled);
+    const byRole = { person: 0, editor: 0, admin: 0 };
+    for (const u of activeUsers) {
+      const r = u.role === "admin" ? "admin" : u.role === "editor" ? "editor" : "person";
+      byRole[r]++;
+    }
+
     return c.json({
       release: latest?.number ?? 0,
       latestRelease: latest?.number ?? 0,
       commit: latest?.commitSha ?? null,
       hash: latest?.hash ?? null,
+      author: latest?.authorName ?? "",
       words: latest?.words ?? "",
       at: latest?.at ?? null,
       role,
       items: applicable,
       doc: visibleDoc,
+      peopleCounts: { everybody: activeUsers.length, byRole },
       gitUrl: gitSetupRepoUrl(ctx),
     });
   });
@@ -99,7 +108,10 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("Cache-Control", "private, no-cache");
     if (matchesIfNoneMatch(c.req.raw, etag)) return c.body(null, 304);
 
-    const releases = ctx.store.listHubSetupReleases({ limit, offset });
+    const releases = ctx.store.listHubSetupReleases({ limit, offset }).map((r) => ({
+      ...r,
+      author: r.authorName,
+    }));
     return c.json({ latestRelease: latest?.number ?? 0, releases });
   });
 
@@ -139,6 +151,97 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       items: applicable,
       doc: visibleDoc,
     });
+  });
+
+  // -- candidate items to add to company setup (editor/admin, secrets stripped)
+
+  app.get("/api/setup/candidates", ctx.auth.requireEditor({ changes: false }), (c) => {
+    const { doc: currentDoc } = getCurrentSetupDoc(ctx);
+    const inSetup = new Set(currentDoc.items.map((i) => setupItemKey(i)));
+    const candidates: {
+      kind: string;
+      id: string;
+      label: string;
+      description: string;
+      hasSecrets: boolean;
+      data: Record<string, unknown>;
+    }[] = [];
+
+    for (const appRow of ctx.store.listHubApps({ includeHidden: false, limit: 200 })) {
+      if (appRow.state !== "live" || appRow.recalled) continue;
+      if (inSetup.has(`app:${appRow.id}`)) continue;
+      candidates.push({
+        kind: "app",
+        id: appRow.id,
+        label: appRow.name,
+        description: appRow.about,
+        hasSecrets: false,
+        data: { hubAppId: appRow.id },
+      });
+    }
+    return c.json({ items: candidates });
+  });
+
+  // -- PUT /api/setup (accepts `{ items, words?, confirmRemovals? }` or `{ doc, ... }`)
+
+  app.put("/api/setup", ctx.auth.requireEditor(), async (c) => {
+    const PutSetupBodySchema = z.object({
+      doc: z.unknown().optional(),
+      items: z.array(SetupItemSchema).max(500).optional(),
+      name: z.string().trim().min(1).max(120).optional(),
+      description: z.string().max(2000).optional(),
+      words: z.string().trim().max(500).optional(),
+      confirmRemovals: z.boolean().optional(),
+    });
+    const body = await parseJsonBody(c, PutSetupBodySchema);
+    if (!body.ok) return body.response;
+    const principal = c.get("principal");
+    const authorUser = principalUser(principal);
+    const { doc: currentDoc } = getCurrentSetupDoc(ctx);
+    const nextDoc =
+      body.data.doc ??
+      (body.data.items !== undefined
+        ? {
+            schemaVersion: 1,
+            name: body.data.name ?? currentDoc.name,
+            description: body.data.description ?? currentDoc.description,
+            items: body.data.items,
+          }
+        : null);
+    if (!nextDoc) return c.json({ error: "Provide `items` or `doc`." }, 400);
+
+    try {
+      const res = await releaseSetupLocked(ctx, {
+        doc: nextDoc,
+        words: body.data.words,
+        confirmRemovals: body.data.confirmRemovals,
+        principal,
+        authorUser,
+      });
+      ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
+        user: authorUser,
+        detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
+      });
+      return c.json({
+        ok: true,
+        release: res.release.number,
+        at: res.release.at,
+        commit: res.release.commitSha,
+        hash: res.release.hash,
+        words: res.release.words,
+        itemCount: res.release.itemCount,
+        items: res.doc.items,
+        diff: res.diff,
+        doc: res.doc,
+      });
+    } catch (err) {
+      if (err instanceof SetupRemovalConfirmError) {
+        return c.json({ error: err.message, requiresConfirmation: true, diff: err.diff }, 409);
+      }
+      if (err instanceof AppValidationError) return c.json({ error: err.message, issues: err.issues }, 400);
+      if (err instanceof AppForbiddenError) return c.json({ error: err.message }, 403);
+      throw err;
+    }
   });
 
   // -- preview before releasing (editor/admin) -------------------------------
@@ -289,10 +392,12 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         ok: true,
         release: res.release.number,
         rolledBackTo: res.rolledBackTo,
+        at: res.release.at,
         commit: res.release.commitSha,
         hash: res.release.hash,
         words: res.release.words,
         itemCount: res.release.itemCount,
+        items: res.doc.items,
         doc: res.doc,
       });
     } catch (err) {

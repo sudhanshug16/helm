@@ -53,12 +53,18 @@ export const APP_REPO_LIMITS = {
 export const appRepoPath = (ctx: HubContext, appId: string): string => join(ctx.reposDir, "apps", `${appId}.git`);
 
 export function gitBaseEnv(): Record<string, string> {
-  return {
+  const env: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     HOME: "/nonexistent",
   };
+  // Preserve Git's receive-pack quarantine object dirs when running inside `hooks/pre-receive`.
+  for (const key of ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH"] as const) {
+    const val = process.env[key];
+    if (val) env[key] = val;
+  }
+  return env;
 }
 
 export function gitRun(
