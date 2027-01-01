@@ -284,9 +284,12 @@ static void test_zip_security(const wchar_t *root) {
         CHECK(write_crafted_zip(zip_path, "deep/file.txt", "long-path-ok", NULL, sha), "write long path zip");
         wchar_t long_dir[4096];
         _snwprintf(long_dir, 4096,
-                   L"%s\\User \x00FC \x0939\x093F\x0902\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\"
-                   L"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\cccccccccccccccccccccccccccccccccccccccc\\"
-                   L"dddddddddddddddddddddddddddddddddddddddd\\eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\Helm",
+                   L"%s\\User \x00FC \x0939\x093F\x0902\\"
+                   L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\"
+                   L"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\"
+                   L"ccccccccccccccccccccccccccccccccccccccccccccccccccccccc\\"
+                   L"ddddddddddddddddddddddddddddddddddddddddddddddddddddddd\\"
+                   L"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\Helm",
                    root);
         long_dir[4095] = L'\0';
         CHECK(wcslen(long_dir) > 270, "test path exceeds 270 chars");
