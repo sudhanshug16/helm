@@ -1,11 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { readField, type ComponentId, type StudioDetailComponent, type StudioFormat, type StudioLink, type StudioRow } from "@helm/protocol";
+import { appActionId, isActionVisibleForRow, readField, type ComponentId, type StudioDetailComponent, type StudioFormat, type StudioLink, type StudioRow } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, EmptyState, monoFont, useUi } from "../ui";
 import { PartErrorCard } from "./PartErrorCard";
 import {
-  actionKeyFor, badgeToneFor, connectionForSlot, displayValue, present, sourceRows,
+  badgeToneFor, connectionForSlot, displayValue, present, sourceRows,
   type FootActionItem, type MobileAppHost,
 } from "./types";
 
@@ -79,33 +79,43 @@ export function DetailPart({
   const titleVal = row && component.titleField ? readField(row, component.titleField) : undefined;
   const titleText = present(titleVal) ? displayValue(titleVal) : undefined;
 
+  const visibleActions = useMemo(
+    () => (row ? (component.actions ?? []).filter((act) => isActionVisibleForRow(act, row)) : []),
+    [component.actions, row],
+  );
+
   // Register this record's actions for the sticky bottom bar on the phone screen.
   const registerFoot = host.registerFootActions;
   useEffect(() => {
     if (!registerFoot) return;
-    if (!row || !component.actions || component.actions.length === 0) {
+    if (!row || visibleActions.length === 0) {
       registerFoot([]);
       return;
     }
-    const items: FootActionItem[] = component.actions.map((act, idx) => ({
-      key: act.id ?? `${cid}-act-${idx}`,
-      label: act.label,
-      tone: act.tone,
-      disabled: host.offline,
-      onPress: () =>
-        host.runAction({
-          actionKey: actionKeyFor(cid, "detailAction", act.id ?? String(idx)),
-          label: act.label,
-          tone: act.tone,
-          componentId: cid,
-          row,
-          targetLabel: titleText ?? "this record",
-          confirm: act.confirm,
-        }),
-    }));
+    const items: FootActionItem[] = visibleActions.map((act, idx) => {
+      const actionKey = appActionId({ kind: "detailAction", action: act });
+      return {
+        key: act.id ?? `${cid}-act-${idx}`,
+        label: act.label,
+        tone: act.tone,
+        disabled: host.offline || !actionKey,
+        onPress: () => {
+          if (!actionKey) return;
+          host.runAction({
+            actionKey,
+            label: act.label,
+            tone: act.tone,
+            componentId: cid,
+            row,
+            targetLabel: titleText ?? "this record",
+            confirm: act.confirm,
+          });
+        },
+      };
+    });
     registerFoot(items);
     return () => registerFoot([]);
-  }, [cid, component.actions, host, registerFoot, row, titleText]);
+  }, [cid, component.actions, host, registerFoot, row, titleText, visibleActions]);
 
   return (
     <View style={{ gap: 10 }}>
@@ -166,27 +176,31 @@ export function DetailPart({
           </View>
 
           {/* Fallback inline actions if no screen-level foot bar is mounted (e.g., inside a dialog) */}
-          {!registerFoot && component.actions && component.actions.length > 0 ? (
+          {!registerFoot && visibleActions.length > 0 ? (
             <View style={[s.actions, s.divider]}>
-              {component.actions.map((act, idx) => (
-                <Button
-                  key={act.id ?? idx}
-                  tone={act.tone === "danger" ? "danger" : act.tone === "accent" ? "primary" : "normal"}
-                  label={act.label}
-                  disabled={host.offline}
-                  onPress={() =>
-                    host.runAction({
-                      actionKey: actionKeyFor(cid, "detailAction", act.id ?? String(idx)),
-                      label: act.label,
-                      tone: act.tone,
-                      componentId: cid,
-                      row,
-                      targetLabel: titleText ?? "this record",
-                      confirm: act.confirm,
-                    })
-                  }
-                />
-              ))}
+              {visibleActions.map((act, idx) => {
+                const actionKey = appActionId({ kind: "detailAction", action: act });
+                return (
+                  <Button
+                    key={act.id ?? idx}
+                    tone={act.tone === "danger" ? "danger" : act.tone === "accent" ? "primary" : "normal"}
+                    label={act.label}
+                    disabled={host.offline || !actionKey}
+                    onPress={() => {
+                      if (!actionKey) return;
+                      host.runAction({
+                        actionKey,
+                        label: act.label,
+                        tone: act.tone,
+                        componentId: cid,
+                        row,
+                        targetLabel: titleText ?? "this record",
+                        confirm: act.confirm,
+                      });
+                    }}
+                  />
+                );
+              })}
             </View>
           ) : null}
         </View>

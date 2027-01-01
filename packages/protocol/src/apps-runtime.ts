@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  type AppAction,
   type AppDoc,
   type AppId,
   type ComponentId,
@@ -24,6 +25,7 @@ import {
   type StudioQueryFilter,
   type StudioQueryValue,
   type StudioRecordWidget,
+  type StudioRowButton,
   type StudioRowCondition,
   type StudioScalar,
   type StudioTableComponent,
@@ -448,10 +450,29 @@ function conditionHolds(condition: StudioRowCondition, row: StudioRow): boolean 
   }
 }
 
+/** Whether every row condition holds for `row`. An empty/missing list always holds. */
+export function rowConditionsHold(
+  conditions: readonly StudioRowCondition[] | undefined,
+  row: StudioRow,
+): boolean {
+  if (!conditions || conditions.length === 0) return true;
+  return conditions.every((c) => conditionHolds(c, row));
+}
+
+/** Whether a table row button should be shown on `row` (honors both `button.when` and `button.action.when`). */
+export function isRowButtonVisible(button: StudioRowButton, row: StudioRow): boolean {
+  return rowConditionsHold(button.when, row) && rowConditionsHold(button.action?.when, row);
+}
+
+/** Whether an action (such as a detail action) should be shown on `row`. */
+export function isActionVisibleForRow(action: AppAction, row: StudioRow): boolean {
+  return rowConditionsHold(action.when, row);
+}
+
 /** Whether a row may be selected (the table is selectable and every condition holds). */
 export function isRowSelectable(table: StudioTableComponent, row: StudioRow): boolean {
   if (!table.selection || rowIdOf(table, row) === undefined) return false;
-  return (table.selection.when ?? []).every((c) => conditionHolds(c, row));
+  return rowConditionsHold(table.selection.when, row);
 }
 
 /** Whether `now` falls inside the window relative to `record[window.field]`. Unparseable times are closed. */

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { RefreshCw, TriangleAlert } from "lucide-react";
-import type { ActionId, AppCodeComponent, ComponentId } from "@helm/protocol";
+import { appActionId, type ActionId, type AppCodeComponent, type ComponentId } from "@helm/protocol";
 import { AppSandboxFrame } from "../../../components/AppSandboxFrame";
 import { cx } from "../../../components/ui";
 import { resolveActionArgs } from "./format";
@@ -87,8 +87,10 @@ export function CodePart({
         }),
         ...payload,
       };
+      const actionKey = appActionId({ kind: "codeAction", actionId: actionName as ActionId });
+      if (!actionKey) throw new Error("This view isn’t allowed to run that action.");
       const res = await current.ctx.runAction({
-        actionKey: `code:${componentId}:${actionName}`,
+        actionKey,
         label: actionDef.label,
         anchor: `code:${componentId}`,
         componentId,

@@ -38,6 +38,7 @@ import { HistoryDrawer } from "./HistoryDrawer";
 import { NewsAndConflicts } from "./NewsAndConflicts";
 import { ShareSheet } from "./ShareSheet";
 import { formatClockTime, formatRelativeTime, menuPages, plainError } from "./app-helpers";
+import { effectivePageFreshness } from "./parts/format";
 
 export interface AppShellProps {
   api: AppsApi;
@@ -87,7 +88,8 @@ function ConnectionBar({
             >
               <Link2 size={14} className="shrink-0 text-info" />
               <span className="min-w-0 flex-1">
-                This app wants to use your <b>{cand.name}</b> connection ({conn.why}).
+                This app wants to use your <b>{cand.name}</b> connection
+                {conn.why ? ` (${conn.why.replace(/\.+$/, "")})` : ""}.
               </span>
               <button
                 type="button"
@@ -306,6 +308,7 @@ export function AppShell({
   const handleNavigate = (link: StudioLink, ctx?: { row?: Record<string, unknown> }) => {
     if (link.kind === "page") {
       if (!doc.pages[link.pageId]) return;
+      setPageError(undefined);
       setPageParams(resolveLinkParams(link, { row: ctx?.row, params: pageParams }));
       setFilters({});
       setPageId(link.pageId);
@@ -424,9 +427,8 @@ export function AppShell({
     summary.origin && summary.hasNews && (hasSourceErrors || pageError),
   );
   const isOffline = offlineState || Boolean(pageData?.offline);
-  const updatedLabel = pageData?.fetchedAt
-    ? `Updated ${formatRelativeTime(pageData.fetchedAt, now)}`
-    : undefined;
+  const freshness = effectivePageFreshness(pageData, now);
+  const updatedLabel = freshness?.label;
 
   if (mode === "change") {
     return (
@@ -542,7 +544,7 @@ export function AppShell({
                   key={p.id}
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => { setPageId(p.id); setPageParams({}); }}
+                  onClick={() => { setPageError(undefined); setPageId(p.id); setPageParams({}); }}
                   className={cx(
                     "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium transition-colors",
                     active ? "bg-active text-fg" : "text-fg-3 hover:bg-hover hover:text-fg-2",
@@ -557,7 +559,7 @@ export function AppShell({
 
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {updatedLabel && !isOffline && (
-            <span className="hidden text-2xs text-fg-3 sm:inline" data-updated-stamp>
+            <span className={cx("hidden text-2xs sm:inline", freshness?.isStale ? "text-warn" : "text-fg-3")} data-updated-stamp>
               {updatedLabel}
             </span>
           )}
@@ -633,7 +635,7 @@ export function AppShell({
                 key={p.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => { setPageId(p.id); setPageParams({}); }}
+                onClick={() => { setPageError(undefined); setPageId(p.id); setPageParams({}); }}
                 className={cx(
                   "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium",
                   active ? "bg-active text-fg" : "text-fg-3",
@@ -749,7 +751,9 @@ export function AppShell({
             <AppPageCanvas
               doc={displayDoc}
               pageId={displayPageId}
+              pageParams={pageParams}
               pageData={pageData}
+              suppressPageError={Boolean(pageError)}
               api={api}
               origin={summary.origin}
               loading={pageLoading}

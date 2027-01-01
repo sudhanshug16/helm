@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ChevronDown, FileUp, Image as ImageIcon, Search, Upload, X } from "lucide-react";
 import {
+  appActionId,
   readField,
   type AppFormComponent,
   type AppFormField,
@@ -150,8 +151,10 @@ export function FormPart({
     setSavedMessage(null);
     try {
       const submitBtn = formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]');
+      const actionKey = appActionId({ kind: "form", componentId });
+      if (!actionKey) return;
       const result = await ctx.runAction({
-        actionKey: `form:${componentId}:${form.tool}`,
+        actionKey,
         label: form.submitLabel ?? "Save",
         anchor: `form:${componentId}`,
         componentId,

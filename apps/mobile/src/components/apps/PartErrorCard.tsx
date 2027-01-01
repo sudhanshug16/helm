@@ -161,6 +161,18 @@ export function PartErrorCard({
 
   if (state.status === "ok") return null;
 
+  const queryDef = queryId ? host.doc.queries[queryId] : undefined;
+  const connSlot = queryDef && queryDef.kind !== "script" ? queryDef.connection : undefined;
+  const connMatch = connSlot
+    ? host.pageData?.connections?.find((m) => m.slot === connSlot)
+    : undefined;
+  if (
+    state.errorKind === "not_signed_in" &&
+    (connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous")
+  ) {
+    return null;
+  }
+
   if (state.status === "cached" && !state.errorKind && !state.errorMessage) {
     // Fresh online cache hits are normal live responses — never show a false "saved" warning bar.
     if (!state.stale) return null;

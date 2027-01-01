@@ -946,7 +946,7 @@ describe("Interactive journey & failure recovery (happy-dom)", () => {
     await click(button(errBox, "Tell the owner"));
     expect(calls).toContain(`apps.flagIssue:${doc.id}`);
 
-    // Clicking "Fix with Helm" enters Changing mode with the problem prefilled in chat
+    // Clicking "Ask Helm to fix it" enters Changing mode with the problem prefilled in chat
     await click(button(errBox, "Ask Helm to fix it"));
     expect(view.container.querySelector("[data-app-editor]")).toBeTruthy();
   });

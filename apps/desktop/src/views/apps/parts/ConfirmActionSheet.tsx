@@ -114,9 +114,15 @@ export function ConfirmActionSheet({
             <h2 id="helm-confirm-title" className="text-[15px] font-semibold tracking-[-0.01em] text-fg">
               {pending.title}
             </h2>
-            {pending.message && (
-              <p className="mt-1 text-sm leading-relaxed text-fg-2">{pending.message}</p>
-            )}
+            {pending.message && (() => {
+              // When Helm's own summary box is shown below, omit the duplicate trailing
+              // `Runs "tool" on Connection (...).` suffix so the plain sentence leads cleanly
+              // and the technical tool name stays small and last inside the summary box.
+              const cleaned = pending.summary
+                ? pending.message.replace(/\s*Runs "[^"]+" on [^.]+(?:\([^)]*\))?\.?\s*$/, "").trim()
+                : pending.message;
+              return cleaned ? <p className="mt-1 text-sm leading-relaxed text-fg-2">{cleaned}</p> : null;
+            })()}
           </div>
           <button
             type="button"

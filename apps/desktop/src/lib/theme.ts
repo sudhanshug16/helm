@@ -14,8 +14,17 @@ export function useThemeEffect() {
   useEffect(() => {
     const apply = () => {
       const root = document.documentElement;
-      root.dataset.theme = resolveTheme();
+      const next = resolveTheme();
+      const changed = root.dataset.theme && root.dataset.theme !== next;
+      if (changed) root.dataset.themeSwitching = "1";
+      root.dataset.theme = next;
       root.dataset.browserTab = "";
+      if (changed) {
+        // Force synchronous repaint with transitions suppressed so no surface/button
+        // freezes half-way in the previous theme when OS dark/light mode flips.
+        void root.offsetHeight;
+        delete root.dataset.themeSwitching;
+      }
       document.querySelector('meta[name="theme-color"]')?.setAttribute("content", getComputedStyle(root).getPropertyValue("--c-canvas").trim());
     };
     apply();

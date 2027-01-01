@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ChevronDown, ChevronRight, Clock, MessageSquare, RefreshCw, Send } from "lucide-react";
 import {
+  appActionId,
   readField,
   type AppRecordCommentsComponent,
   type AppRecordHistoryComponent,
@@ -9,7 +10,7 @@ import {
 } from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
 import { clearSentDraft, useDraft } from "../../../lib/drafts";
-import { cleanPlainError, formatDateTimeHuman, formatFreshness, initialsOf } from "./format";
+import { cleanPlainError, formatDateTimeHuman, formatFreshness, initialsOf, newActionRequestId } from "./format";
 import { SkeletonBar } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
 
@@ -263,27 +264,52 @@ export function RecordCommentsPart({
     void load();
   }, [load]);
 
+  const connectionName = ctx.doc.connections?.[component.connection]?.name ?? component.connection;
+
   const submitComment = async (e?: FormEvent) => {
     e?.preventDefault();
     const submittedRaw = draft;
     const text = submittedRaw.trim();
-    if (!text || !recordId || !ctx.api || posting) return;
-    if (ctx.mode === "changing") {
-      ctx.notify("Trying out: nothing is sent.", "info");
-      return;
-    }
+    if (!text || !recordId || posting) return;
+    const actionKey = appActionId({ kind: "recordComment", componentId });
+    if (!actionKey) return;
     setPosting(true);
     setPostError(null);
     try {
-      const res = await ctx.api.recordComments({
-        connection: component.connection,
-        resource: component.resource,
-        recordId,
-        addText: text,
+      // Pressing "Send comment to <tool>" IS the explicit confirmation for the exact
+      // visible text in this native Helm composer — no second dialog needed.
+      // Code parts cannot reach this path because their bridge always binds their own
+      // `code` componentId and starts unconfirmed.
+      const res = await ctx.sendRawAction({
+        appId: ctx.doc.id,
+        componentId,
+        actionKey,
+        requestId: newActionRequestId(),
+        args: { recordId, text },
+        params: ctx.params,
+        confirmed: true,
+        dryRun: ctx.mode === "changing",
+        ...(ctx.mode === "changing" ? { draftDoc: ctx.doc } : {}),
       });
-      setItems(res.items);
+      if (res.status === "dry_run") {
+        ctx.notify("Trying out: nothing is sent.", "info");
+        return;
+      }
+      if (res.status === "uncertain") {
+        setPostError(
+          cleanPlainError(
+            res.message ?? "We don't know whether your comment was posted. Refresh to check before trying again.",
+          ),
+        );
+        return;
+      }
+      if (!res.ok || res.status !== "done") {
+        setPostError(cleanPlainError(res.message ?? "Couldn’t post comment."));
+        return;
+      }
       if (commentDraftKey) clearSentDraft(commentDraftKey, submittedRaw);
       else setDraft("");
+      await load();
     } catch (err) {
       // Preserve draft so the user never loses what they typed!
       setPostError(cleanPlainError(err instanceof Error ? err.message : String(err), "Couldn’t post comment."));
@@ -396,7 +422,7 @@ export function RecordCommentsPart({
                   disabled={!draft.trim() || posting}
                 >
                   {posting ? <Spinner size={12} /> : <Send size={12} aria-hidden />}
-                  Post
+                  Send comment to {connectionName}
                 </button>
               </div>
               {postError && (

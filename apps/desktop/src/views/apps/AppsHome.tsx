@@ -275,7 +275,7 @@ export function AppsHome(props: AppsHomeProps) {
         {/* One prompt box: "What should it do?" */}
         <div className="flex flex-col gap-2">
           <div
-            className="flex flex-col gap-2 rounded-2xl border border-line-2 bg-surface p-3 shadow-composer transition-colors focus-within:border-fg-3/50"
+            className="flex flex-col gap-2 rounded-2xl border border-line-2 bg-surface p-3 shadow-composer transition-[border-color] focus-within:border-fg-3/50"
             data-new-app-box
           >
             <label htmlFor="apps-home-prompt" className="flex items-center gap-1.5 px-1 text-xs font-medium text-fg-2">

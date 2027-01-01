@@ -83,7 +83,8 @@ export interface MobileAppHost {
   tellOwner: (context: { componentId?: ComponentId; sourceId?: string; title: string; detail?: string }) => void;
   bindSlot: (slot: string, connectionId: string) => Promise<void>;
   loadRecordHistory: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[]>;
-  loadRecordComments: (input: { connection: string; resource: string; recordId: string; addText?: string }) => Promise<{ id: string; at: string; by: string; text: string }[]>;
+  loadRecordComments: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; text: string }[]>;
+  postRecordComment?: (input: { componentId: ComponentId; recordId: string; text: string }) => Promise<AppsActionResult>;
   /** Lookup records for a form's record picker field. */
   lookupRecords: (input: { connection: string; resource: string; search?: string }) => Promise<StudioRow[]>;
   /** Upload or read a photo/file for a form field. */
@@ -331,11 +332,6 @@ export function connectionForSlot(
 export function newActionRequestId(): string {
   const rand = Math.random().toString(36).slice(2, 10);
   return `req_${Date.now().toString(36)}_${rand}`;
-}
-
-/** Build a stable actionKey for a component action. */
-export function actionKeyFor(componentId: ComponentId, kind: string, extra?: string): string {
-  return extra ? `${componentId}:${kind}:${extra}` : `${componentId}:${kind}`;
 }
 
 /** Summarize an AppAction into plain words for display. */

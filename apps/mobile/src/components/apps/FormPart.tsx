@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { Image, Platform, Pressable, Switch, Text, TextInput, View } from "react-native";
 import {
-  readField,
+  appActionId, readField,
   type AppFormComponent, type AppFormField, type ComponentId, type StudioRow,
 } from "@helm/protocol";
 import { pickFiles } from "../../lib/device-files";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Chip, Feedback, ListRow, ModalSheet, useUi } from "../ui";
-import { actionKeyFor, displayValue, present, searchA11yLabel, searchPlaceholder, sourceRows, type MobileAppHost } from "./types";
+import { displayValue, present, searchA11yLabel, searchPlaceholder, sourceRows, type MobileAppHost } from "./types";
 
 interface AttachedMedia {
   name: string;
@@ -291,8 +291,10 @@ export function FormPart({
     }
 
     const submittedSnapshot = { ...values };
+    const actionKey = appActionId({ kind: "form", componentId: cid });
+    if (!actionKey) return;
     host.runAction({
-      actionKey: actionKeyFor(cid, "form"),
+      actionKey,
       label: component.submitLabel ?? component.title ?? "Save",
       tone: "accent",
       componentId: cid,

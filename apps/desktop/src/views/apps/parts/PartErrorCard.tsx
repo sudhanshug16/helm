@@ -268,6 +268,21 @@ export function PartErrorCard({
   const err = source.error;
   if (!err) return null;
 
+  const connMatch = connectionSlot
+    ? ctx.pageResult?.connections?.find((c) => c.slot === connectionSlot)
+    : undefined;
+  const waitingConsent = connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous";
+  if (waitingConsent) {
+    return (
+      <div
+        data-part-waiting-consent={connectionSlot}
+        data-part-id={componentId}
+        aria-label={title ? `${title} — waiting for access` : "Waiting for access"}
+        className="min-h-[76px] rounded-xl border border-line bg-surface/40"
+      />
+    );
+  }
+
   const connName = connectionSlot ? (ctx.doc.connections?.[connectionSlot]?.name ?? connectionSlot) : undefined;
   const meta = errorCopy(err.kind, connName);
   const plain = toPlainError(err.message, {
@@ -434,6 +449,11 @@ export function StaleDataStrip({
   const [showDetails, setShowDetails] = useState(false);
   const err = source.error;
   if (!err) return null;
+
+  const connMatch = connectionSlot
+    ? ctx.pageResult?.connections?.find((c) => c.slot === connectionSlot)
+    : undefined;
+  if (connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous") return null;
 
   const connName = connectionSlot ? (ctx.doc.connections?.[connectionSlot]?.name ?? connectionSlot) : undefined;
   const from = source.fetchedAt ? formatClockTime(source.fetchedAt, ctx.now) : undefined;

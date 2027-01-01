@@ -6,6 +6,7 @@ import {
   ulid,
   type AppActionValue,
   type AppDoc,
+  type AppsPageResult,
   type StudioColumn,
   type StudioFormat,
   type StudioQueryResults,
@@ -20,13 +21,15 @@ import {
 
 export const EMPTY_MARK = "—";
 
-/** `OUT_FOR_DELIVERY` -> `Out for delivery`; already human-cased text stays as is. */
+/** `OUT_FOR_DELIVERY` -> `Out for delivery`, `washing` -> `Washing`; preserves IDs like `LD-100001`. */
 export function humanizeState(value: string): string {
   const raw = value.trim();
   if (!raw) return raw;
+  if (/^[A-Z]{2,5}-\d[\w-]*$/.test(raw)) return raw;
   const shouty = raw === raw.toUpperCase() && /[A-Z]/.test(raw);
   const snake = raw.includes("_") || raw.includes("-");
-  if (!shouty && !snake) return raw;
+  const allLower = raw === raw.toLowerCase() && /[a-z]/.test(raw);
+  if (!shouty && !snake && !allLower) return raw;
   const words = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -149,6 +152,46 @@ export function formatDateTimeHuman(
     secondary,
     inline: `${day} · ${time}`,
     full,
+  };
+}
+
+/**
+ * Compute the truthful header freshness label for a page.
+ * If any source fell back to cached/stale data (or errored while keeping older rows),
+ * report the oldest cached timestamp ("Saved from 9:41 AM") instead of "Updated just now".
+ */
+export function effectivePageFreshness(
+  pageData: AppsPageResult | undefined,
+  nowMs: number = Date.now(),
+): { label: string; isStale: boolean; fetchedAt: string } | undefined {
+  if (!pageData) return undefined;
+  let oldestStaleMs: number | undefined;
+  let oldestStaleIso: string | undefined;
+  for (const src of Object.values(pageData.sources ?? {})) {
+    const isStaleCached =
+      (src.status === "cached" || src.cached || src.stale) &&
+      Boolean(src.errorKind || src.errorMessage || src.stale);
+    if (!isStaleCached || !src.fetchedAt) continue;
+    const ms = parseTimestamp(src.fetchedAt)?.getTime();
+    if (ms !== undefined && (oldestStaleMs === undefined || ms < oldestStaleMs)) {
+      oldestStaleMs = ms;
+      oldestStaleIso = src.fetchedAt;
+    }
+  }
+  if (oldestStaleIso) {
+    return {
+      label: `Saved from ${formatClockTime(oldestStaleIso, nowMs)}`,
+      isStale: true,
+      fetchedAt: oldestStaleIso,
+    };
+  }
+  if (!pageData.fetchedAt) return undefined;
+  const rel = formatFreshness(pageData.fetchedAt, nowMs);
+  if (!rel) return undefined;
+  return {
+    label: `Updated ${rel}`,
+    isStale: false,
+    fetchedAt: pageData.fetchedAt,
   };
 }
 
