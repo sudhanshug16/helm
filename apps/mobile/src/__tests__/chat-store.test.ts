@@ -72,9 +72,35 @@ test("the last run of a chat: a newer one wins, and an older one that ended neve
   const [first, second] = [runFixture({ threadId, status: "completed" }), runFixture({ threadId, status: "running" })];
   store.save({ runs: [second, first] });
   expect(store.run(threadId)).toEqual(second);
+  expect(store.runs()).toEqual([second]);
+  expect(store.threadRuns(threadId)).toEqual([second, first]);
   store.save({ runs: [{ ...second, status: "completed" }] });
   store.save({ runs: [first] });
   expect(store.run(threadId)).toMatchObject({ id: second.id, status: "completed" });
+  expect(store.threadRuns(threadId).map((run) => run.id)).toEqual([second.id, first.id]);
+});
+
+test("old runs leave the phone with the old messages, but not the newest one of a chat", () => {
+  const sql = openSql();
+  const old = new Date(NOW - 61 * 86_400_000).toISOString();
+  const [a, b] = [newId("thread"), newId("thread")];
+  const past = (threadId: typeof a) => runFixture({ threadId, startedAt: old });
+  const runs = [past(a), past(a), past(b), runFixture({ threadId: b })];
+  new ChatStore(sql, NOW).save({ runs });
+  const store = new ChatStore(sql, NOW);
+  expect(store.threadRuns(a).map((run) => run.id)).toEqual([runs[1]!.id]);
+  expect(store.threadRuns(b).map((run) => run.id)).toEqual([runs[3]!.id]);
+});
+
+test("a database with the old single-run table is rebuilt without losing chats or unsent messages", () => {
+  const sql = openSql();
+  sql.exec("CREATE TABLE runs (thread_id TEXT PRIMARY KEY, json TEXT NOT NULL)");
+  const store = new ChatStore(sql, NOW);
+  const thread = threadFixture();
+  const [older, newer] = [runFixture({ threadId: thread.id, status: "cancelled" }), runFixture({ threadId: thread.id, status: "completed" })];
+  store.save({ threads: [thread], runs: [older, newer] });
+  expect(store.threadRuns(thread.id)).toEqual([newer, older]);
+  expect(store.run(thread.id)).toEqual(newer);
 });
 
 test("prefetch asks for unread chats first, then recent ones, until their messages are here", () => {

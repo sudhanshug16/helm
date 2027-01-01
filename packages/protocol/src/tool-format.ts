@@ -1,5 +1,5 @@
-import { RUN_INTERRUPTED_SUMMARY, type AgentRun } from "./agents";
-import { toolExitCode, toolLabel, type ToolCall } from "./common";
+import { HANDOFF_RESULT_AUTHOR_ID, RUN_INTERRUPTED_SUMMARY, waitingMessages, type AgentRun, type ThreadMessage } from "./agents";
+import { isToolCallGoing, toolExitCode, toolLabel, type ToolCall } from "./common";
 
 export type ToolFormatKind =
   | "read"
@@ -639,12 +639,37 @@ export function runningCommands(calls: readonly ToolCall[]): ToolCall[] {
   return calls.filter((call) => call.status === "running" && formatToolCall(call).kind === "run");
 }
 
-/** The newest line a command wrote, without colours and progress that was written over. */
-export function lastOutputLine(call: Pick<ToolCall, "output">): string | undefined {
+const BACKGROUND_RECEIPT = /^Command running in background with ID:/i;
+
+/** The newest line a command wrote, without colours, progress that was written over, or Claude's background receipt. */
+export function lastOutputLine(call: Pick<ToolCall, "output" | "background">): string | undefined {
+  if (call.background) return undefined;
   const text = isRecord(call.output) ? call.output.output : call.output;
-  if (typeof text !== "string") return undefined;
+  if (typeof text !== "string" || BACKGROUND_RECEIPT.test(text.trimStart())) return undefined;
   return text.slice(-2_000).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean).at(-1);
 }
+
+/** Whose message waits for the running turn of a chat: the owner's, or else the report of a background chat. */
+export function whoWaits(
+  runs: readonly Pick<AgentRun, "threadId" | "status" | "waiting">[],
+  threadId: string,
+  messages: readonly Pick<ThreadMessage, "id" | "authorType" | "authorId">[],
+): "owner" | "report" | undefined {
+  const ids = waitingMessages(runs, threadId);
+  if (!ids.size) return undefined;
+  const waiting = messages.filter((message) => ids.has(message.id));
+  if (waiting.some((message) => message.authorType === "owner")) return "owner";
+  return waiting.some((message) => message.authorType === "system" && message.authorId === HANDOFF_RESULT_AUTHOR_ID) ? "report" : undefined;
+}
+
+/** What that message waits for: the calls that interrupting the turn would end. */
+export const callsInTheWay = (calls: readonly ToolCall[]): ToolCall[] => calls.filter((call) => isToolCallGoing(call) && !call.background);
+
+/** The words of the row that says so, and of its button. */
+export const WAITS_WORDS = {
+  owner: { title: "Your message waits for", button: "Stop and send now", hint: "Stops what is running and sends your message" },
+  report: { title: "Background report waits for", button: "Stop and run now", hint: "Stops what is running and handles the background report" },
+} as const;
 
 /** Says that a reply was cut short, by what, and which of its calls were cut off with it. Nothing for one that was not. */
 export function cutShortText(calls: readonly ToolCall[], run: Pick<AgentRun, "status" | "summary"> | undefined, byOwner: boolean): string | undefined {
@@ -652,6 +677,27 @@ export function cutShortText(calls: readonly ToolCall[], run: Pick<AgentRun, "st
   if (run?.status !== "cancelled" && !names.length) return undefined;
   const why = run?.summary === RUN_INTERRUPTED_SUMMARY ? `Interrupted by ${byOwner ? "your next message" : "the next message"}.` : "Stopped before it was finished.";
   return names.length ? `${why} Stopped with it: ${names.join(", ")}.` : why;
+}
+
+/**
+ * Notes to show under turns that were cut short, keyed by the id of each turn's last agent message.
+ * `messages` must be oldest first.
+ */
+export function cutShortNotes(
+  messages: readonly Pick<ThreadMessage, "id" | "authorType" | "runId" | "toolCalls">[],
+  runs: readonly Pick<AgentRun, "id" | "status" | "summary">[],
+): Map<string, string> {
+  const byRun = new Map<string, { at: number; runId?: string; calls: ToolCall[] }>();
+  messages.forEach((message, at) => {
+    if (message.authorType !== "agent") return;
+    const key = message.runId ?? message.id;
+    byRun.set(key, { at, runId: message.runId, calls: [...byRun.get(key)?.calls ?? [], ...message.toolCalls] });
+  });
+  const runsById = new Map(runs.map((run) => [run.id as string, run]));
+  return new Map([...byRun.values()].flatMap(({ at, runId, calls }) => {
+    const text = cutShortText(calls, runId ? runsById.get(runId) : undefined, messages[at + 1]?.authorType === "owner");
+    return text ? [[messages[at]!.id as string, text] as const] : [];
+  }));
 }
 
 /** What a run does right now, in words: `3 commands running · Download model`. Nothing while no call runs. */

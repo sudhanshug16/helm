@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import {
-  formatToolCall, lastOutputLine, nonZeroExit, runningCommands,
+  formatToolCall, lastOutputLine, nonZeroExit, runningCommands, WAITS_WORDS,
   type AgentRun, type Attachment, type MessageId, type SecretRequest, type ThreadMessage, type ToolCall,
 } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
@@ -179,9 +179,9 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, { doing, waitsFor 
   }
 }
 
-/** Active run status with a live elapsed timer and Stop (`runs.cancel`). */
-export function ActiveRunBar({ run, doing, waitsFor, machineLabel, onCancel, cancelling = false }: {
-  run: AgentRun; doing?: { text: string; since?: string }; waitsFor?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
+/** Active run status with a live elapsed timer, optional waiting-message row, and Stop (`runs.cancel`). */
+export function ActiveRunBar({ run, doing, waitsFor, machineLabel, waits, onCancel, cancelling = false }: {
+  run: AgentRun; doing?: { text: string; since?: string }; waitsFor?: string; machineLabel?: string; waits?: { who: keyof typeof WAITS_WORDS; what: string }; onCancel?: () => void; cancelling?: boolean;
 }) {
   const c = useThemeColors();
   const [mountedAt] = useState(() => Date.now());
@@ -190,14 +190,23 @@ export function ActiveRunBar({ run, doing, waitsFor, machineLabel, onCancel, can
   const waiting = run.status === "waiting_input" || !!waitsFor;
   const tone = waiting ? c.gold : run.status === "queued" ? c.muted : c.accent;
   return (
-    <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>
-      <StatusDot color={tone} pulse />
-      <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
-        {runStatusLabel(run, { doing: doing?.text, waitsFor })}{run.status === "running" && !waitsFor && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
-      </Text>
-      {machineLabel && !waitsFor ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
-      <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
-      {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
+    <View style={{ borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel, overflow: "hidden" }}>
+      <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12 }}>
+        <StatusDot color={tone} pulse />
+        <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
+          {runStatusLabel(run, { doing: doing?.text, waitsFor })}{run.status === "running" && !waitsFor && doing?.since ? <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text> : null}
+        </Text>
+        {machineLabel && !waitsFor ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
+        <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
+        {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
+      </View>
+      {run.status === "running" && !waitsFor && waits && (
+        <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8, paddingHorizontal: 12, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.panelAlt }}>
+          <StatusDot color={c.muted} />
+          <Text numberOfLines={2} style={{ flex: 1, color: c.text, fontSize: 12 }}>{WAITS_WORDS[waits.who].title}: {waits.what}</Text>
+          {onCancel && <Button label={WAITS_WORDS[waits.who].button} size="sm" disabled={cancelling} onPress={onCancel} />}
+        </View>
+      )}
     </View>
   );
 }
@@ -337,12 +346,11 @@ function AttachmentChip({ attachment }: { attachment: Pick<Attachment, "kind" | 
 }
 
 /** Says under a message what became of it: cut short, or waiting for the run that goes on. */
-export function MessageNote({ text, mine = false, onSendNow, busy = false }: { text: string; mine?: boolean; onSendNow?: () => void; busy?: boolean }) {
+export function MessageNote({ text, mine = false }: { text: string; mine?: boolean }) {
   const c = useThemeColors();
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: mine ? "flex-end" : "flex-start", gap: 8, marginTop: 4, paddingHorizontal: 4 }}>
       <Text selectable style={{ color: mine ? c.muted : c.gold, fontSize: 12, lineHeight: 17, flexShrink: 1 }}>{text}</Text>
-      {onSendNow && <Button label="Stop and send now" size="sm" disabled={busy} onPress={onSendNow} />}
     </View>
   );
 }
