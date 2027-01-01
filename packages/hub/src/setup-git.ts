@@ -11,6 +11,7 @@ import {
   type SetupItemKind,
   canonicalAppDoc,
   canonicalJson,
+  checkSetupItemLocks,
   createBlankApp,
   newStudioId,
   prettyCanonicalJson,
@@ -29,8 +30,10 @@ import {
   buildAppCommitMessage,
   commitFilesFastImport,
   ensureHookedBareRepo,
+  getCommitSealKey,
   gitRun,
   listCommitTree,
+  listNewPushCommits,
   parseCommitMetadata,
   prependChangesMd,
   readBlobsBatch,
@@ -119,6 +122,10 @@ export function hashSetupDoc(doc: SetupDoc): string {
   return sha256Hex(canonicalJson(canonicalSetupDoc(doc)));
 }
 
+export function isAdminOnlySetupItem(item: Pick<SetupItem, "who">): boolean {
+  return item.who !== "everybody" && item.who.role === "admin";
+}
+
 export function setupItemAppliesToRole(item: SetupItem, role: HubUserRole): boolean {
   if (item.who === "everybody") return true;
   return item.who.role === role;
@@ -128,18 +135,43 @@ export function filterSetupForRole(doc: SetupDoc, role: HubUserRole): SetupItem[
   return doc.items.filter((i) => setupItemAppliesToRole(i, role));
 }
 
+export function filterSetupVisibleToEditor(doc: SetupDoc): SetupDoc {
+  return { ...doc, items: doc.items.filter((i) => !isAdminOnlySetupItem(i)) };
+}
+
 // ---------------------------------------------------------------------------
 // Secret stripping (for "Give this to everybody") & validation
 // ---------------------------------------------------------------------------
 
+/** Short explicit allowlist of non-secret HTTP protocol/version headers. */
+export const HARMLESS_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "accept",
+  "accept-encoding",
+  "accept-language",
+  "content-type",
+  "user-agent",
+  "cache-control",
+  "x-api-version",
+  "anthropic-version",
+  "openai-beta",
+  "mcp-protocol-version",
+]);
+
 const SECRET_REF_RE = /^\$\{secret:[\w./-]+\}$|^secret:[\w./-]+$/i;
-const SECRET_FIELD_KEY_RE = /^(?:api_?key|access_?token|refresh_?token|id_?token|password|passwd|secret|client_?secret|private_?key|bearer_?token|auth_?token|token)$/i;
+const SECRET_FIELD_KEY_RE =
+  /(?:^|[_-])(?:api_?key|access_?token|refresh_?token|id_?token|password|passwd|secret|client_?secret|private_?key|bearer_?token|auth_?token|token|credential)$/i;
+const SECRET_FIELD_CAMEL_RE =
+  /(?:ApiKey|AccessToken|RefreshToken|IdToken|Password|Passwd|Secret|PrivateKey|BearerToken|AuthToken|Token|Credential)$/;
+
+function isSecretFieldKey(key: string): boolean {
+  return SECRET_FIELD_KEY_RE.test(key) || SECRET_FIELD_CAMEL_RE.test(key);
+}
 
 function isSecretReferenceString(v: string): boolean {
   const trimmed = v.trim();
   if (SECRET_REF_RE.test(trimmed)) return true;
-  // Allow `"Bearer ${secret:my_token}"`
-  if (/^Bearer\s+\$\{secret:[\w./-]+\}$/i.test(trimmed)) return true;
+  // Allow `"Bearer ${secret:my_token}"`, `"Basic ${secret:my_cred}"`, etc.
+  if (/^(?:Bearer|Basic|Token|ApiKey)\s+\$\{secret:[\w./-]+\}$/i.test(trimmed)) return true;
   return false;
 }
 
@@ -191,21 +223,40 @@ function stripSecretsDeep(value: unknown, path: string, stripped: string[]): unk
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(rec)) {
       const nextPath = path ? `${path}.${k}` : k;
-      // Strip raw HTTP headers or env vars unless they use `${secret:...}` references.
-      if ((k === "headers" || k === "env") && v && typeof v === "object" && !Array.isArray(v)) {
+      // Strip raw HTTP headers (except short allowlist of harmless protocol headers) and all literal env vars.
+      if (k === "headers" && v && typeof v === "object" && !Array.isArray(v)) {
         const cleanMap: Record<string, string> = {};
         for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) {
-          if (typeof hv === "string" && isSecretReferenceString(hv)) {
+          if (typeof hv !== "string") continue;
+          const trimmed = hv.trim();
+          if (!trimmed) continue;
+          if (isSecretReferenceString(trimmed)) {
             cleanMap[hk] = hv;
-          } else if (typeof hv === "string" && hv.trim() !== "") {
-            // Strip literal header/env secrets completely (only `${secret:key}` prompts are allowed).
+          } else if (
+            HARMLESS_HEADER_NAMES.has(hk.trim().toLowerCase()) &&
+            scanRawTextForSecrets(trimmed, `${nextPath}.${hk}`).length === 0
+          ) {
+            cleanMap[hk] = hv;
+          } else {
             stripped.push(`${nextPath}.${hk}`);
           }
         }
         if (Object.keys(cleanMap).length > 0) out[k] = cleanMap;
         continue;
       }
-      if (SECRET_FIELD_KEY_RE.test(k)) {
+      if (k === "env" && v && typeof v === "object" && !Array.isArray(v)) {
+        const cleanMap: Record<string, string> = {};
+        for (const [ek, ev] of Object.entries(v as Record<string, unknown>)) {
+          if (typeof ev === "string" && isSecretReferenceString(ev)) {
+            cleanMap[ek] = ev;
+          } else if (typeof ev === "string" && ev.trim() !== "") {
+            stripped.push(`${nextPath}.${ek}`);
+          }
+        }
+        if (Object.keys(cleanMap).length > 0) out[k] = cleanMap;
+        continue;
+      }
+      if (isSecretFieldKey(k)) {
         if (typeof v === "string" && isSecretReferenceString(v)) {
           out[k] = v;
         } else if (v !== undefined && v !== null && v !== "") {
@@ -262,8 +313,32 @@ export function validateSetupDoc(raw: unknown): { ok: true; doc: SetupDoc } | { 
       if (val && typeof val === "object") {
         for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
           const nextPath = `${path}.${k}`;
-          if (SECRET_FIELD_KEY_RE.test(k) && typeof v === "string" && v.trim() !== "" && !isSecretReferenceString(v)) {
-            errors.push(`Remove literal secret in ${nextPath} (use OAuth or a \${secret:key} prompt instead).`);
+          if (k === "headers" && v && typeof v === "object" && !Array.isArray(v)) {
+            for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) {
+              if (typeof hv !== "string" || hv.trim() === "") continue;
+              if (isSecretReferenceString(hv)) continue;
+              if (HARMLESS_HEADER_NAMES.has(hk.trim().toLowerCase())) {
+                for (const err of scanRawTextForSecrets(hv, `${nextPath}.${hk}`)) errors.push(err);
+                continue;
+              }
+              errors.push(
+                `Remove literal header "${hk}" in ${nextPath}.${hk} — use OAuth sign-in or a \${secret:name} placeholder so each person uses their own login.`,
+              );
+            }
+            continue;
+          }
+          if (k === "env" && v && typeof v === "object" && !Array.isArray(v)) {
+            for (const [ek, ev] of Object.entries(v as Record<string, unknown>)) {
+              if (typeof ev !== "string" || ev.trim() === "") continue;
+              if (isSecretReferenceString(ev)) continue;
+              errors.push(
+                `Remove literal environment value "${ek}" in ${nextPath}.${ek} — use a \${secret:name} placeholder so each person supplies their own secret.`,
+              );
+            }
+            continue;
+          }
+          if (isSecretFieldKey(k) && typeof v === "string" && v.trim() !== "" && !isSecretReferenceString(v)) {
+            errors.push(`Remove literal secret in ${nextPath} — use OAuth sign-in or a \${secret:name} placeholder so each person uses their own login.`);
             continue;
           }
           checkObj(v, nextPath);
@@ -286,6 +361,8 @@ export interface SetupDiff {
   removed: { key: string; kind: SetupItemKind; id: string; label: string }[];
   removedCount: number;
   lockedChanged: boolean;
+  lockedViolationReason: string | null;
+  adminOnlyChanged: boolean;
   perRole: Record<HubUserRole, { count: number; items: { key: string; label: string; must: boolean }[] }>;
 }
 
@@ -297,25 +374,33 @@ export function diffSetupDocs(previous: SetupDoc, next: SetupDoc): SetupDiff {
   const changed: SetupDiff["changed"] = [];
   const removed: SetupDiff["removed"] = [];
   let lockedChanged = false;
+  let lockedViolationReason: string | null = null;
+  let adminOnlyChanged = false;
 
   for (const [key, item] of nextMap) {
     const prev = prevMap.get(key);
     if (!prev) {
       added.push({ key, kind: item.kind, id: item.id, label: item.label });
-      if (item.locked.length > 0) lockedChanged = true;
-    } else {
-      if (canonicalJson(prev) !== canonicalJson(item)) {
-        changed.push({ key, kind: item.kind, id: item.id, label: item.label });
-      }
-      if (canonicalJson([...prev.locked].sort()) !== canonicalJson([...item.locked].sort())) {
-        lockedChanged = true;
-      }
+      if (isAdminOnlySetupItem(item)) adminOnlyChanged = true;
+    } else if (canonicalJson(prev) !== canonicalJson(item)) {
+      changed.push({ key, kind: item.kind, id: item.id, label: item.label });
+      if (isAdminOnlySetupItem(prev) || isAdminOnlySetupItem(item)) adminOnlyChanged = true;
+    }
+    const lockCheck = checkSetupItemLocks(prev, item, { itemKind: item.kind });
+    if (lockCheck.violated) {
+      lockedChanged = true;
+      lockedViolationReason ??= lockCheck.changes[0]?.message ?? null;
     }
   }
   for (const [key, prev] of prevMap) {
     if (!nextMap.has(key)) {
       removed.push({ key, kind: prev.kind, id: prev.id, label: prev.label });
-      if (prev.locked.length > 0) lockedChanged = true;
+      if (isAdminOnlySetupItem(prev)) adminOnlyChanged = true;
+      const lockCheck = checkSetupItemLocks(prev, undefined, { itemKind: prev.kind });
+      if (lockCheck.violated) {
+        lockedChanged = true;
+        lockedViolationReason ??= lockCheck.changes[0]?.message ?? null;
+      }
     }
   }
 
@@ -338,7 +423,7 @@ export function diffSetupDocs(previous: SetupDoc, next: SetupDoc): SetupDiff {
     perRole[role] = { count: list.length, items: list };
   }
 
-  return { added, changed, removed, removedCount: removed.length, lockedChanged, perRole };
+  return { added, changed, removed, removedCount: removed.length, lockedChanged, lockedViolationReason, adminOnlyChanged, perRole };
 }
 
 export function isAccidentalBulkWipe(previous: SetupDoc, next: SetupDoc): boolean {
@@ -455,11 +540,20 @@ export function validateSetupPreReceive(
       }
     }
 
-    const nextInspected = inspectSetupCommit(repoPath, u.newOid);
-    if (!nextInspected.ok) {
-      errors.push(...nextInspected.errors);
-      continue;
+    // Inspect EVERY commit that is new to the repository in this push (merges included).
+    const newCommits = listNewPushCommits(repoPath, u.oldOid, u.newOid);
+    const toCheck = newCommits.length > 0 ? newCommits : [u.newOid];
+    let tipDoc: SetupDoc | null = null;
+    for (const commitOid of toCheck) {
+      const inspected = inspectSetupCommit(repoPath, commitOid);
+      if (!inspected.ok) {
+        const prefix = commitOid === u.newOid ? "" : `Commit ${commitOid.slice(0, 8)}: `;
+        for (const e of inspected.errors) errors.push(`${prefix}${e}`);
+      } else if (commitOid === u.newOid) {
+        tipDoc = inspected.doc;
+      }
     }
+    if (!tipDoc) continue;
 
     const prevDoc =
       u.oldOid !== ZERO_OID
@@ -469,12 +563,15 @@ export function validateSetupPreReceive(
           })()
         : emptySetupDoc();
 
-    const diff = diffSetupDocs(prevDoc, nextInspected.doc);
+    const diff = diffSetupDocs(prevDoc, tipDoc);
     if (opts.role !== "admin" && diff.lockedChanged) {
-      errors.push("Only admins can add, remove, or change locked fields in the company setup.");
+      errors.push(diff.lockedViolationReason ?? "Only admins can add, remove, or change locked fields in the company setup.");
+    }
+    if (opts.role !== "admin" && diff.adminOnlyChanged) {
+      errors.push("Only admins can view or change admin-only setup items.");
     }
 
-    if (isAccidentalBulkWipe(prevDoc, nextInspected.doc)) {
+    if (isAccidentalBulkWipe(prevDoc, tipDoc)) {
       const msg = gitRun(repoPath, ["show", "-s", "--format=%B", u.newOid]).stdout;
       if (!/Allow-Bulk-Remove:\s*true/i.test(msg)) {
         errors.push(
@@ -538,6 +635,8 @@ export async function releaseSetupLocked(
     principal: Principal;
     authorUser: HubUser | null;
     rolledBackFrom?: number | null;
+    /** When true (HTTP editor saves), automatically preserve hidden admin-only items from previous release. */
+    preserveAdminOnlyItems?: boolean;
   },
 ): Promise<{ release: HubSetupReleaseRecord; doc: SetupDoc; diff: SetupDiff }> {
   const validated = validateSetupDoc(input.doc);
@@ -549,10 +648,33 @@ export async function releaseSetupLocked(
     reconcileSetupRepoUnlocked(ctx);
 
     const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
-    const diff = diffSetupDocs(prevDoc, validated.doc);
+    let candidateDoc = validated.doc;
 
+    if (!isAdmin(input.principal)) {
+      const existingAdminItems = prevDoc.items.filter((i) => isAdminOnlySetupItem(i));
+      const existingAdminKeys = new Set(existingAdminItems.map((i) => setupItemKey(i)));
+      for (const item of candidateDoc.items) {
+        if (isAdminOnlySetupItem(item) || existingAdminKeys.has(setupItemKey(item))) {
+          throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
+        }
+      }
+      if (input.preserveAdminOnlyItems && existingAdminItems.length > 0) {
+        candidateDoc = canonicalSetupDoc({
+          ...candidateDoc,
+          items: [...candidateDoc.items, ...existingAdminItems],
+        });
+      }
+    }
+
+    const diff = diffSetupDocs(prevDoc, candidateDoc);
+
+    if (!isAdmin(input.principal) && diff.adminOnlyChanged) {
+      throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
+    }
     if (!isAdmin(input.principal) && diff.lockedChanged) {
-      throw new AppForbiddenError("Only admins can add, remove, or change locked fields in the company setup.");
+      throw new AppForbiddenError(
+        diff.lockedViolationReason ?? "Only admins can add, remove, or change locked fields in the company setup.",
+      );
     }
     if (diff.removedCount > 0 && !input.confirmRemovals && !input.rolledBackFrom) {
       throw new SetupRemovalConfirmError(diff);
@@ -577,7 +699,7 @@ export async function releaseSetupLocked(
         })()
       : null;
 
-    const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(validated.doc, {
+    const { files, canonical, setupJson, hash } = serializeSetupRepoFiles(candidateDoc, {
       release: nextNumber,
       words,
       at,
@@ -599,6 +721,7 @@ export async function releaseSetupLocked(
         rolledBackFrom: input.rolledBackFrom,
       }),
       tag: `r${nextNumber}`,
+      sealKey: getCommitSealKey(ctx),
     });
 
     const record = ctx.store.insertHubSetupRelease({
@@ -649,13 +772,19 @@ export async function giveSetupItemLocked(
 
     const { release: prevMeta, doc: prevDoc } = getCurrentSetupDoc(ctx);
     const key = setupItemKey(parsed.data);
+    const existingItem = prevDoc.items.find((i) => setupItemKey(i) === key);
+    if (!isAdmin(input.principal) && (isAdminOnlySetupItem(parsed.data) || (existingItem && isAdminOnlySetupItem(existingItem)))) {
+      throw new AppForbiddenError("Only admins can view or change admin-only setup items.");
+    }
     const nextItems = prevDoc.items.filter((i) => setupItemKey(i) !== key);
     nextItems.push(parsed.data);
     const nextDoc = canonicalSetupDoc({ ...prevDoc, items: nextItems });
     const diff = diffSetupDocs(prevDoc, nextDoc);
 
     if (!isAdmin(input.principal) && diff.lockedChanged) {
-      throw new AppForbiddenError("Only admins can set or change locked fields in the company setup.");
+      throw new AppForbiddenError(
+        diff.lockedViolationReason ?? "Only admins can set or change locked fields in the company setup.",
+      );
     }
 
     const validated = validateSetupDoc(nextDoc);
@@ -696,6 +825,7 @@ export async function giveSetupItemLocked(
         authorName,
       }),
       tag: `r${nextNumber}`,
+      sealKey: getCommitSealKey(ctx),
     });
 
     const record = ctx.store.insertHubSetupRelease({
@@ -757,8 +887,8 @@ export function reconcileSetupRepoUnlocked(
   const revArgs =
     latest?.commitSha &&
     gitRun(repoPath, ["merge-base", "--is-ancestor", latest.commitSha, mainOid], { allowFail: true }).exitCode === 0
-      ? ["rev-list", "--reverse", `${latest.commitSha}..${mainOid}`]
-      : ["rev-list", "--reverse", mainOid];
+      ? ["rev-list", "--reverse", "--first-parent", `${latest.commitSha}..${mainOid}`]
+      : ["rev-list", "--reverse", "--first-parent", mainOid];
   const commits = gitRun(repoPath, revArgs)
     .stdout.split("\n")
     .map((s) => s.trim())
@@ -775,6 +905,7 @@ export function reconcileSetupRepoUnlocked(
     }
   }
 
+  const sealKey = fallbackActor ? undefined : getCommitSealKey(ctx);
   let nextNum = latest?.number ?? 0;
   const indexed: HubSetupReleaseRecord[] = [];
 
@@ -789,26 +920,25 @@ export function reconcileSetupRepoUnlocked(
       ctx.log(`reconcile skipped invalid setup commit ${commitSha}: ${inspected.errors.join("; ")}`);
       continue;
     }
-    const meta = parseCommitMetadata(repoPath, commitSha);
-    const taggedNum = tagMap.get(commitSha);
-    const number = taggedNum ?? Math.max(nextNum + 1, meta.trailers.release ?? 0);
+    const meta = parseCommitMetadata(repoPath, commitSha, sealKey);
+    const trustedTrailers = !fallbackActor && meta.sealed ? meta.trailers : { subject: meta.subject };
+    const taggedNum = !fallbackActor ? tagMap.get(commitSha) : undefined;
+    const number = taggedNum ?? Math.max(nextNum + 1, trustedTrailers.release ?? 0);
     nextNum = Math.max(nextNum, number);
     if (!taggedNum) {
       gitRun(repoPath, ["update-ref", `refs/tags/r${number}`, commitSha], { allowFail: true });
       tagMap.set(commitSha, number);
     }
 
-    let rolledBackFrom: number | null = null;
-    const rbMatch = /^Helm-Rolled-Back-From:\s*(\d+)$/m.exec(meta.body);
-    if (rbMatch?.[1]) rolledBackFrom = Number.parseInt(rbMatch[1], 10);
+    const rolledBackFrom = trustedTrailers.rolledBackFrom ?? null;
 
     const record = ctx.store.insertHubSetupRelease({
       number,
       commitSha,
       hash: inspected.hash,
-      words: meta.trailers.words ?? meta.subject ?? `Setup release ${number}`,
-      authorId: meta.trailers.authorId ?? fallbackActor?.authorId ?? null,
-      authorName: meta.trailers.authorName ?? fallbackActor?.authorName ?? meta.authorName ?? "Editor",
+      words: trustedTrailers.words ?? (meta.subject || `Setup release ${number}`),
+      authorId: fallbackActor ? fallbackActor.authorId : (trustedTrailers.authorId ?? null),
+      authorName: fallbackActor ? fallbackActor.authorName : (trustedTrailers.authorName ?? meta.authorName ?? "Editor"),
       itemCount: inspected.doc.items.length,
       rolledBackFrom,
       setupJson: inspected.setupJson,
@@ -1107,6 +1237,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
                 about,
               }),
               tag: "r1",
+              sealKey: getCommitSealKey(ctx),
             });
             ctx.store.raw.transaction(() => {
               ctx.store.upsertHubApp({
@@ -1235,6 +1366,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
       authorName: "Helm Hub",
     }),
     tag: "r1",
+    sealKey: getCommitSealKey(ctx),
   });
   ctx.store.insertHubSetupRelease({
     number: 1,

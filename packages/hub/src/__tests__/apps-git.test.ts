@@ -18,6 +18,7 @@ import {
   buildAppCommitMessage,
   commitFilesFastImport,
   ensureHookedBareRepo,
+  getCommitSealKey,
   gitBaseEnv,
   readRefOidFast,
   serializeAppRepoFiles,
@@ -390,6 +391,7 @@ describe("Concurrency & crash recovery", () => {
         audience: "everybody",
         about: "Recovered after crash",
       }),
+      sealKey: getCommitSealKey(hub1.ctx),
       // Intentionally omit `tag: "r2"` to simulate dying BEFORE even tagging!
     });
 
@@ -416,6 +418,7 @@ describe("Concurrency & crash recovery", () => {
         about: "Pending crash",
         approvalId: "apr_crash1",
       }),
+      sealKey: getCommitSealKey(hub1.ctx),
     });
 
     // Confirm SQLite does NOT know about r2 or `crash-pending` yet.

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commitFilesFastImport, ensureHookedBareRepo, gitBaseEnv, readRefOidFast } from "../apps-git";
@@ -168,19 +168,18 @@ describe("Company Setup: releases, accidental wipe guard, rollback, secret strip
     expect(badPush.code).not.toBe(0);
     expect(badPush.stderr).toContain("accidental wipe");
 
-    // 3. Editor tries to modify a locked field via `git push` -> refused!
+    // 3. Editor cannot clone `/git/setup.git` (admin-only) and cannot remove locks via HTTP!
     const edWork = mkdtempSync(join(tmpdir(), "helm-setup-ed-"));
     dirs.push(edWork);
-    expect((await gitClient(edWork, ["clone", authUrl(baseUrl, editor.key, "/git/setup.git"), "repo"])).code).toBe(0);
-    const edRepo = join(edWork, "repo");
-    const unlockedDoc = JSON.parse(readFileSync(join(edRepo, "setup.json"), "utf8")) as SetupDoc;
+    expect((await gitClient(edWork, ["clone", authUrl(baseUrl, editor.key, "/git/setup.git"), "repo"])).code).not.toBe(0);
+    const unlockedDoc = structuredClone(r1Doc);
     unlockedDoc.items.find((i) => i.id === "dispatch-chat")!.locked = [];
-    writeFileSync(join(edRepo, "setup.json"), JSON.stringify(unlockedDoc, null, 2));
-    expect((await gitClient(edRepo, ["add", "setup.json"])).code).toBe(0);
-    expect((await gitClient(edRepo, ["commit", "-m", "Editor removes lock"])).code).toBe(0);
-    const edLockPush = await gitClient(edRepo, ["push", "origin", "main"]);
-    expect(edLockPush.code).not.toBe(0);
-    expect(edLockPush.stderr).toContain("Only admins can add, remove, or change locked fields");
+    const edLockHttp = await reqJson(hub, "PUT", "/api/setup", {
+      token: editor.key,
+      body: { doc: unlockedDoc, words: "Editor removes lock" },
+    });
+    expect(edLockHttp.status).toBe(403);
+    expect(String(edLockHttp.json.error)).toContain("Only admins");
 
     // 4. Admin confirms accidental wipe via HTTP -> lands as r2 (0 items).
     const wiped = await reqJson(hub, "POST", "/api/setup/release", {

@@ -4,8 +4,12 @@ import {
   HUB_API_KEY_PROVIDER_TYPES,
   HubAccountAccessSchema,
   HubAccountKindSchema,
+  HubAppPartRecallSchema,
+  inferHubAppPartRecallKind,
   type HubAccountAccess,
   type HubAccountKind,
+  type HubAppPartRecall,
+  type HubRecalledApp,
   type HubAuditEntry,
   type HubAutomationRunReport,
   type HubBirdseyeProviderBreakdown,
@@ -836,12 +840,7 @@ export interface HubUser {
 
 export type HubAppState = "waiting" | "live" | "withdrawn";
 export type HubAppAudience = "everybody" | "opt_in";
-
-export interface HubAppPartRecall {
-  targetId: string;
-  reason: string;
-  at: string;
-}
+export type { HubAppPartRecall, HubRecalledApp };
 
 export interface HubAppRecord {
   id: string;
@@ -3097,7 +3096,21 @@ export class HubStore {
       latestCommit: r.latest_commit,
       latestHash: r.latest_hash,
       locks: parseJson<string[]>(r.locks_json, []),
-      recalls: parseJson<HubAppPartRecall[]>(r.recalls_json, []),
+      recalls: parseJson<unknown[]>(r.recalls_json, []).flatMap((raw) => {
+        if (!raw || typeof raw !== "object") return [];
+        const obj = raw as Record<string, unknown>;
+        const targetId = typeof obj.targetId === "string" ? obj.targetId : "";
+        if (!targetId) return [];
+        const parsed = HubAppPartRecallSchema.safeParse({
+          targetId,
+          kind: obj.kind ?? inferHubAppPartRecallKind(targetId),
+          mode: obj.mode ?? "remove",
+          ...(typeof obj.replacementId === "string" && obj.replacementId ? { replacementId: obj.replacementId } : {}),
+          reason: typeof obj.reason === "string" && obj.reason.trim() ? obj.reason : "Removed by an admin.",
+          at: typeof obj.at === "string" ? obj.at : "",
+        });
+        return parsed.success ? [parsed.data] : [];
+      }),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     };
@@ -3306,17 +3319,24 @@ export class HubStore {
     return rows.map((r) => this.toHubApp(r));
   }
 
-  listRecalledAppsForUser(userId: string): { hubAppId: string; name: string; reason: string; at: string }[] {
+  hasUserHubInstall(appId: string, userId: string): boolean {
+    const row = this.raw
+      .query("SELECT 1 AS found FROM hub_installs WHERE app_id = ? AND user_id = ? LIMIT 1")
+      .get(appId, userId) as { found: number } | null;
+    return row !== null;
+  }
+
+  listRecalledAppsForUser(userId: string): HubRecalledApp[] {
     const rows = this.raw
       .query(
         `SELECT a.id, a.name, a.state_reason, a.updated_at
          FROM hub_apps a
-         JOIN hub_installs i ON i.app_id = a.id
-         WHERE i.user_id = ? AND a.recalled = 1
+         WHERE a.recalled = 1
+           AND (a.release > 0 OR EXISTS (SELECT 1 FROM hub_installs i WHERE i.app_id = a.id AND i.user_id = ?))
          ORDER BY a.updated_at DESC`,
       )
       .all(userId) as { id: string; name: string; state_reason: string; updated_at: string }[];
-    return rows.map((r) => ({ hubAppId: r.id, name: r.name, reason: r.state_reason, at: r.updated_at }));
+    return rows.map((r) => ({ hubAppId: r.id as HubRecalledApp["hubAppId"], name: r.name, reason: r.state_reason, at: r.updated_at }));
   }
 
   /** Cheap aggregate fingerprint for `GET /api/apps` ETag computation without loading app docs. */
@@ -3333,7 +3353,9 @@ export class HubStore {
       const rec = this.raw
         .query(
           `SELECT COUNT(*) AS cnt, COALESCE(MAX(a.updated_at), '') AS max_at
-           FROM hub_apps a JOIN hub_installs i ON i.app_id = a.id WHERE i.user_id = ? AND a.recalled = 1`,
+           FROM hub_apps a
+           WHERE a.recalled = 1
+             AND (a.release > 0 OR EXISTS (SELECT 1 FROM hub_installs i WHERE i.app_id = a.id AND i.user_id = ?))`,
         )
         .get(opts.userId) as { cnt: number; max_at: string };
       installPart = `${inst.cnt}:${inst.rels}:${inst.max_at}|rec:${rec.cnt}:${rec.max_at}`;

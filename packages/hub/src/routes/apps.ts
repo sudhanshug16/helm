@@ -1,4 +1,4 @@
-import { AppDocSchema, HubAppIdSchema, sha256Hex } from "@helm/protocol";
+import { AppDocSchema, HubAppIdSchema, HubAppRecalledErrorSchema, sha256Hex } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -7,11 +7,13 @@ import {
   AppForbiddenError,
   AppNotFoundError,
   AppValidationError,
+  recallAppLocked,
+  restoreRecalledAppLocked,
   shareAppLocked,
 } from "../apps-git";
-import { effectiveAppRole, isAdmin, isEditor, principalUser, requireUser, type HubEnv } from "../auth";
+import { effectiveAppRole, isAdmin, isEditor, principalLabel, principalUser, requireUser, type HubEnv } from "../auth";
 import { gitAppRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
-import { nowIso } from "../db";
+import { type HubAppRecord, type HubUser } from "../db";
 import { getCurrentSetupDoc } from "../setup-git";
 
 /**
@@ -54,6 +56,10 @@ const RecallBodySchema = z.object({
   partIds: z.array(z.string().trim().min(1).max(80)).max(100).optional(),
 });
 
+const RestoreBodySchema = z.object({
+  reason: z.string().trim().max(500).optional(),
+});
+
 const LocksBodySchema = z.object({
   locks: z.array(z.string().trim().min(1).max(200)).max(200),
 });
@@ -69,6 +75,27 @@ const RollbackAppBodySchema = z.object({
 
 export function appRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
+
+  const recalledAppForbidden = (c: Context<HubEnv>, record: HubAppRecord, user: HubUser | null) => {
+    const visibleTombstone = record.release > 0 || (user ? ctx.store.hasUserHubInstall(record.id, user.id) : false);
+    if (!visibleTombstone) {
+      return c.json({ error: "This app is not available." }, 403);
+    }
+    const reason = record.stateReason || "Removed by an admin.";
+    return c.json(
+      HubAppRecalledErrorSchema.parse({
+        error: `An admin turned this off: ${reason}`,
+        code: "app_recalled",
+        recall: {
+          hubAppId: record.id,
+          name: record.name,
+          reason,
+          at: record.updatedAt,
+        },
+      }),
+      403,
+    );
+  };
 
   // -- catalogue -------------------------------------------------------------
 
@@ -106,7 +133,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
         ownerId: r.ownerId,
         ownerName: r.ownerName,
         ownerDisabled,
-        state: r.state,
+        state: r.recalled ? "recalled" : r.state,
         recalled: r.recalled,
         stateReason: r.stateReason,
         ...(r.state === "withdrawn" && r.stateReason ? { withdrawnReason: r.stateReason } : {}),
@@ -134,7 +161,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = principalUser(principal);
     const record = ctx.store.getHubApp(id);
     if (!record) return c.json({ error: "App not found." }, 404);
-    if ((record.state === "waiting" || record.recalled) && !adminView) {
+    if (record.recalled && !adminView) {
+      return recalledAppForbidden(c, record, user);
+    }
+    if (record.state === "waiting" && !adminView) {
       return c.json({ error: "This app is not available." }, 403);
     }
 
@@ -151,7 +181,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       icon: record.icon,
       ownerId: record.ownerId,
       ownerName: record.ownerName,
-      state: record.state,
+      state: record.recalled ? "recalled" : record.state,
       recalled: record.recalled,
       stateReason: record.stateReason,
       release: record.release,
@@ -175,7 +205,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const principal = c.get("principal");
     const record = ctx.store.getHubApp(id);
     if (!record) return c.json({ error: "App not found." }, 404);
-    if ((record.state === "waiting" || record.recalled) && !isAdmin(principal)) {
+    if (record.recalled && !isAdmin(principal)) {
+      return recalledAppForbidden(c, record, principalUser(principal));
+    }
+    if (record.state === "waiting" && !isAdmin(principal)) {
       return c.json({ error: "This app is not available." }, 403);
     }
 
@@ -198,7 +231,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const principal = c.get("principal");
     const record = ctx.store.getHubApp(id);
     if (!record) return c.json({ error: "App not found." }, 404);
-    if ((record.state === "waiting" || record.recalled) && !isAdmin(principal)) {
+    if (record.recalled && !isAdmin(principal)) {
+      return recalledAppForbidden(c, record, principalUser(principal));
+    }
+    if (record.state === "waiting" && !isAdmin(principal)) {
       return c.json({ error: "This app is not available." }, 403);
     }
 
@@ -223,7 +259,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
       about: record.about,
       icon: record.icon,
       audience: record.audience,
-      state: record.state,
+      state: record.recalled ? "recalled" : record.state,
       recalled: record.recalled,
       stateReason: record.stateReason,
       release: full.number,
@@ -292,7 +328,10 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const id = c.req.param("id");
     const record = ctx.store.getHubApp(id);
     if (!record) return c.json({ error: "App not found." }, 404);
-    if (record.state !== "live" || record.recalled) {
+    if (record.recalled) {
+      return recalledAppForbidden(c, record, user);
+    }
+    if (record.state !== "live") {
       return c.json({ error: "This app is not available to install." }, 403);
     }
     let release = record.release;
@@ -330,6 +369,9 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     const id = c.req.param("id");
     const record = ctx.store.getHubApp(id);
     if (!record) return c.json({ error: "App not found." }, 404);
+    if (record.recalled) {
+      return c.json({ error: "This app was recalled by an admin. Bring it back explicitly before changing its status." }, 409);
+    }
     const body = await parseJsonBody(c, WithdrawBodySchema);
     if (!body.ok) return body.response;
     const updated = ctx.store.updateHubAppState(id, "withdrawn", { recalled: false, reason: body.data.reason });
@@ -341,27 +383,63 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
 
   app.post("/api/apps/:id/recall", ctx.auth.requireAdmin(), async (c) => {
     const id = c.req.param("id");
-    const record = ctx.store.getHubApp(id);
-    if (!record) return c.json({ error: "App not found." }, 404);
     const body = await parseJsonBody(c, RecallBodySchema);
     if (!body.ok) return body.response;
+    const principal = c.get("principal");
+    const actor = principalUser(principal);
+    const decidedBy = actor?.email ?? principalLabel(principal);
 
-    if (body.data.partIds && body.data.partIds.length > 0) {
-      const at = nowIso();
-      const existing = new Map(record.recalls.map((r) => [r.targetId, r]));
-      for (const targetId of body.data.partIds) {
-        existing.set(targetId, { targetId, reason: body.data.reason, at });
-      }
-      const updated = ctx.store.updateHubAppRecalls(id, [...existing.values()]);
-      ctx.auth.audit(c, `Recalled parts of app ${record.name}`, {
-        detail: `${id} (${body.data.partIds.join(", ")}): ${body.data.reason}`,
+    try {
+      const res = await recallAppLocked(ctx, {
+        appId: id,
+        reason: body.data.reason,
+        partIds: body.data.partIds,
+        decidedBy,
       });
-      return c.json({ ok: true, mode: "parts", app: updated });
+      if (res.mode === "parts") {
+        ctx.auth.audit(c, `Recalled parts of app ${res.app.name}`, {
+          detail: `${id} (${(body.data.partIds ?? []).join(", ")}): ${body.data.reason}`,
+        });
+      } else {
+        ctx.auth.audit(c, `Recalled app ${res.app.name}`, {
+          detail: `${id}: ${body.data.reason}${res.closedApprovals > 0 ? ` (closed ${res.closedApprovals} waiting approval${res.closedApprovals === 1 ? "" : "s"})` : ""}`,
+        });
+      }
+      return c.json({ ok: true, mode: res.mode, closedApprovals: res.closedApprovals, app: res.app });
+    } catch (err) {
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      throw err;
     }
+  });
 
-    const updated = ctx.store.updateHubAppState(id, "withdrawn", { recalled: true, reason: body.data.reason });
-    ctx.auth.audit(c, `Recalled app ${record.name}`, { detail: `${id}: ${body.data.reason}` });
-    return c.json({ ok: true, mode: "app", app: updated });
+  // -- bring a recalled app back (explicit admin-only step) ------------------
+
+  app.post("/api/apps/:id/restore", ctx.auth.requireAdmin(), async (c) => {
+    const id = c.req.param("id");
+    let reason: string | undefined;
+    const rawText = await c.req.text();
+    if (rawText.trim()) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(rawText);
+      } catch {
+        return c.json({ error: "request body must be JSON" }, 400);
+      }
+      const parsed = RestoreBodySchema.safeParse(raw);
+      if (!parsed.success) return c.json({ error: "invalid request body", issues: parsed.error.issues }, 400);
+      reason = parsed.data.reason;
+    }
+    try {
+      const updated = await restoreRecalledAppLocked(ctx, { appId: id, reason });
+      ctx.auth.audit(c, `Brought back recalled app ${updated.name}`, {
+        detail: `${id}${reason ? `: ${reason}` : ""}`,
+      });
+      return c.json({ ok: true, app: updated });
+    } catch (err) {
+      if (err instanceof AppNotFoundError) return c.json({ error: err.message }, 404);
+      if (err instanceof AppConflictError) return c.json({ error: err.message }, 409);
+      throw err;
+    }
   });
 
   // -- locks (admin only) ----------------------------------------------------
