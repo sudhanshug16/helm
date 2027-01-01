@@ -425,9 +425,12 @@ const parts: Record<string, () => Promise<void>> = {
     await opens(); types("weather"); await until("the tab", () => rows()[0] === "Tabs: Weather in Oslo", 2000);
     types("return");
     await until("the browser is asked for it", () => heard().some((line) => line.includes("show_tab") && line.includes("tab_1")), 2000);
+    check("the panel stays until it is there", search()!.open);
+    await until("or for a moment", () => !search()!.open, 1000);
     await opens(); types("norway"); await until("the project", () => rows()[0] === "Projects: Norway", 2000);
     types("return");
     await until("its chat is made and shown", () => heard().includes("projects.thread") && heard().some((line) => line.includes("show_chat") && line.includes("ZZD")), 3000);
+    await until("it closes", () => !search()!.open, 1000);
     await opens(); types("zzzz"); await until("nothing", () => search()!.note === "Nothing found", 2000);
     await wait(300); await picture("search-nothing");
     types("escape");
