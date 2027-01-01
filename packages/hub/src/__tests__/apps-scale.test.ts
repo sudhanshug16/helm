@@ -101,6 +101,8 @@ describe("Scale & memory benchmark: 200 apps × 50 releases (= 10,000 releases) 
     async () => {
       const APP_COUNT = 200;
       const RELEASES_PER_APP = 50;
+      Bun.gc(true);
+      const baseMem = process.memoryUsage();
       const dir = mkdtempSync(join(tmpdir(), "helm-hub-scale-"));
       dirs.push(dir);
 
@@ -233,17 +235,23 @@ describe("Scale & memory benchmark: 200 apps × 50 releases (= 10,000 releases) 
 
       const mem = process.memoryUsage();
       const rssMb = Math.round((mem.rss / (1024 * 1024)) * 10) / 10;
+      const rssDeltaMb = Math.round((Math.max(0, mem.rss - baseMem.rss) / (1024 * 1024)) * 10) / 10;
       const heapMb = Math.round((mem.heapUsed / (1024 * 1024)) * 10) / 10;
+      const heapDeltaMb = Math.round((Math.max(0, mem.heapUsed - baseMem.heapUsed) / (1024 * 1024)) * 10) / 10;
 
       console.info(
         `[scale 200x50] seed=${Math.round(seedMs)}ms boot=${bootMs.toFixed(1)}ms ` +
           `cat200x20=${catColdMs.toFixed(1)}ms cat304x20=${catWarmMs.toFixed(1)}ms ` +
           `relList50=${relListMs.toFixed(1)}ms rel200x20=${relColdMs.toFixed(1)}ms rel304x20=${relWarmMs.toFixed(1)}ms ` +
-          `rss=${rssMb}MB heap=${heapMb}MB`,
+          `rss=${rssMb}MB (+${rssDeltaMb}MB) heap=${heapMb}MB (+${heapDeltaMb}MB)`,
       );
 
-      // Guardrails for a 2 GB small machine:
-      expect(rssMb).toBeLessThan(600);
+      // Guardrails for a 2 GB small machine: measure Hub's own RSS/heap growth (so prior
+      // test files sharing a `bun test --isolate` process do not skew the Hub measurement),
+      // while also keeping total process RSS well below 2 GB.
+      expect(rssDeltaMb).toBeLessThan(300);
+      expect(heapDeltaMb).toBeLessThan(150);
+      expect(rssMb).toBeLessThan(1500);
       expect(bootMs).toBeLessThan(2000);
       expect(catWarmMs).toBeLessThan(1000);
       expect(relWarmMs).toBeLessThan(1000);
