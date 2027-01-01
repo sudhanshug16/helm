@@ -655,7 +655,7 @@ describe("a turn that no computer has yet", () => {
       await w.play(2 * 60 * MINUTE + late - SECOND);
       w.hub.asleep = false;
       for (const pod of [A, B]) openLid(w, pod, true);
-      const next = A.sayFromPhone(schedule.threadId);
+      const next = A.due(schedule)!;
       await w.play(5 * MINUTE);
       expect([starts(w, runId).length, at(A, next).slice(-9)]).toEqual([late < 0 ? 1 : 0, "completed"]);
       if (late > 0) expect(A.core.runs.require(runId)).toMatchObject({ podId: NOBODY, status: "queued" });

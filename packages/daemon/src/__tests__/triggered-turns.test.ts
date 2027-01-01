@@ -145,6 +145,17 @@ describe("a turn that cannot begin, or not yet", () => {
     expect(t.llm.callCount).toBe(3);
   });
 
+  test("a message that waited is read, however much was written in the chat since", async () => {
+    const core = await start();
+    const daily = trigger(core, DAILY);
+    const finish = await busy(daily.threadId);
+    const run = due(core, daily, ago(5));
+    for (let i = 0; i < 210; i++) core.replyToThread(daily.threadId, { content: `Note ${i}`, authorType: "system", authorId: "notes" });
+    finish();
+    await t.daemon.runtime.waitForRun(run.id);
+    expect(told(t.llm.requests.at(-1)!).split("Look at the mail")).toHaveLength(2);
+  });
+
   test("while it waits for a computer, the owner gets his answer, which leaves that message alone", async () => {
     t = await startDaemon({ script: [{ text: "Hello." }] });
     const { core, runtime } = t.daemon;
