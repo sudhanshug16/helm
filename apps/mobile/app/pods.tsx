@@ -2,9 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import type { DaemonSystemOutput } from "@helm/protocol";
+import { toPlainError, type DaemonSystemOutput } from "@helm/protocol";
 import {
-  BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, SectionHeader, StatusDot, monoFont, useUi, type Tone,
+  BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, OfflineBanner, Panel, SectionHeader, StatusDot, monoFont, useUi, type Tone,
 } from "../src/components/ui";
 import { changePod, errorText, usePods, usePolled } from "../src/lib/helm";
 import type { SavedPod } from "../src/lib/pod-client";
@@ -103,7 +103,7 @@ export default function PodsScreen() {
       await changePod(() => pod.addPod(form.url, form.token.trim(), form.name.trim() || undefined, true));
       setAdding(false);
       setForm({ url: "", token: "", name: "" });
-      setFeedback({ text: "Pod saved and selected" });
+      setFeedback({ text: "Computer saved and selected" });
       void pod.probePods().catch(() => undefined);
     } catch (error) {
       setFormError(errorText(error));
@@ -131,7 +131,7 @@ export default function PodsScreen() {
           </View>
           {saved.lastLatencyMs !== undefined && !saved.lastError ? <Chip label={`${saved.lastLatencyMs} ms`} tone={latencyTone(saved.lastLatencyMs)} selected /> : null}
         </View>
-        <Text style={s.muted}>{status.label}{active && connection.health ? ` · Helm ${connection.health.version}` : ""}</Text>
+        <Text style={s.muted}>{status.label}{active && connection.health ? ` · Helm v${connection.health.version}` : ""}</Text>
         {saved.lastError && !active ? <Text style={s.error} numberOfLines={2}>{saved.lastError}</Text> : null}
         <View style={s.actions}>
           {!active ? <Button size="sm" tone="primary" label="Switch" loading={busy === `switch-${saved.url}`}
@@ -141,16 +141,18 @@ export default function PodsScreen() {
             onPress={() => {
               if (confirmRemove !== saved.url) { setConfirmRemove(saved.url); return; }
               setConfirmRemove(undefined);
-              void act(`remove-${saved.url}`, () => active ? changePod(() => pod.removePod(saved.url)) : pod.removePod(saved.url), "Pod removed");
+              void act(`remove-${saved.url}`, () => active ? changePod(() => pod.removePod(saved.url)) : pod.removePod(saved.url), "Computer removed");
             }} />
         </View>
       </View>
     );
   };
 
+  const activeName = pods.find((saved) => saved.url === activeUrl)?.name || (activeUrl ? host(activeUrl) : undefined);
+
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
-      <BackHeader title="Pods & Hub" subtitle="Switch pods, probe latency & sync" />
+      <BackHeader title="Computers & Company" subtitle="Switch computers and check connection" />
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView
           keyboardShouldPersistTaps="handled" contentContainerStyle={s.page}
@@ -158,31 +160,41 @@ export default function PodsScreen() {
         >
           <Feedback {...feedback} />
 
+          {!online && connection.url ? (
+            <OfflineBanner
+              computerName={activeName}
+              whatWorks="You can switch to another computer below, or read your saved chats on this phone."
+              onRetry={() => void refresh()}
+              retrying={refreshing}
+              showSavedChats
+            />
+          ) : null}
+
           <Panel>
             <View style={s.spread}>
-              <Text style={s.subheading}>Saved pods</Text>
+              <Text style={s.subheading}>Your computers</Text>
               <Text style={s.muted}>{pods.length}</Text>
             </View>
-            {pods.length === 0 ? <Text style={s.muted}>Nothing here yet. Join your company with its link or QR code, or add a computer by its address.</Text> : pods.map(podRow)}
+            {pods.length === 0 ? <Text style={s.muted}>No computer connected yet. Open Settings › Computers › Add phone on your computer and scan the QR code or paste its link.</Text> : pods.map(podRow)}
             <View style={[s.actions, s.divider]}>
-              <Button tone="primary" label="Join with a link" onPress={() => router.push("/join")} />
-              <Button label="+ Add Pod" onPress={() => { setFormError(undefined); setAdding(true); }} />
-              <Button label="Probe all" disabled={pods.length === 0} loading={busy === "probe"}
-                onPress={() => void act("probe", () => pod.probePods(), "Probed every saved pod")} />
-              <Button label="Sync peers" disabled={!online} loading={busy === "peers"}
+              <Button tone="primary" label="Add with QR or link" onPress={() => router.push("/join")} />
+              <Button label="Connect by address" onPress={() => { setFormError(undefined); setAdding(true); }} />
+              <Button label="Check all" disabled={pods.length === 0} loading={busy === "probe"}
+                onPress={() => void act("probe", () => pod.probePods(), "Checked every saved computer")} />
+              <Button label="Find other computers" disabled={!online} loading={busy === "peers"}
                 onPress={() => void act("peers", async () => {
                   const added = await pod.syncMeshPeers();
                   await pod.probePods();
-                  setFeedback({ text: added ? `Found ${added} new mesh pod${added === 1 ? "" : "s"}` : "Mesh pods are up to date" });
+                  setFeedback({ text: added ? `Found ${added} more computer${added === 1 ? "" : "s"}` : "Computers are up to date" });
                 })} />
             </View>
             <View style={[s.spread, s.divider]}>
               <View style={{ flex: 1, gap: 2 }}>
-                <Text style={s.label}>Auto-failover across mesh</Text>
-                <Text style={s.muted}>While the pod you chose is offline, use the reachable one with the newest data. Helm goes back when yours returns.</Text>
+                <Text style={s.label}>Switch automatically when offline</Text>
+                <Text style={s.muted}>While the computer you chose is offline, use another reachable computer with your latest data. Helm switches back when yours returns.</Text>
               </View>
               <Switch
-                accessibilityLabel="Auto-failover across mesh" value={autoFailover}
+                accessibilityLabel="Switch automatically when offline" value={autoFailover}
                 onValueChange={(enabled) => void pod.setAutoFailover(enabled).catch((error: unknown) => setFeedback({ text: errorText(error), error: true }))}
                 thumbColor={autoFailover ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
               />
@@ -190,15 +202,15 @@ export default function PodsScreen() {
             {connection.error && connection.url ? <Feedback text={connection.error} error /> : null}
           </Panel>
 
-          <SectionHeader title="Active pod" detail={online ? "Online" : connection.url ? connection.state : "None"} />
+          <SectionHeader title="Current computer" detail={online ? "Online" : connection.url ? connection.state : "None"} />
           {!online ? (
-            <Panel><Text style={s.muted}>{connection.url ? "Mesh, Hub and diagnostics load when the active pod is online." : "Add a pod to see its mesh, Hub and diagnostics."}</Text></Panel>
+            <Panel><Text style={s.muted}>{connection.url ? "Sync and company details load when your computer is online." : "Connect a computer to see its sync and company details."}</Text></Panel>
           ) : (
             <>
               <Panel>
                 <View style={s.spread}>
-                  <Text style={s.subheading}>Mesh</Text>
-                  {mesh ? <Chip label={mesh.mode === "mesh" ? "Mesh" : "Standalone"} tone={mesh.mode === "mesh" ? "violet" : "neutral"} selected /> : null}
+                  <Text style={s.subheading}>Other computers</Text>
+                  {mesh ? <Chip label={mesh.mode === "mesh" ? "Synced" : "Just this one"} tone={mesh.mode === "mesh" ? "violet" : "neutral"} selected /> : null}
                 </View>
                 {meshError ? <Feedback text={meshError} error /> : !mesh ? <Text style={s.muted}>Loading…</Text> : (
                   <>
@@ -206,27 +218,27 @@ export default function PodsScreen() {
                       <Text style={s.label}>{mesh.podName}</Text>
                     </View>
                     <Text style={[s.muted, { fontFamily: monoFont, fontSize: 12 }]}>{mesh.advertiseUrl}</Text>
-                    {mesh.peers.length === 0 ? <Text style={s.muted}>No peers. Pair another pod from Helm Desktop to sync across machines.</Text> : mesh.peers.map((peer) => (
+                    {mesh.peers.length === 0 ? <Text style={s.muted}>No other computers yet. Add another computer from Settings › Computers on your desktop.</Text> : mesh.peers.map((peer) => (
                       <View key={peer.baseUrl} style={[s.spread, s.divider]}>
                         <View style={{ flex: 1, gap: 2 }}>
                           <View style={s.row}>
                             <StatusDot tone={peer.lastError ? "red" : peer.lastOkAt ? "green" : "neutral"} />
                             <Text style={s.label} numberOfLines={1}>{peer.podName ?? host(peer.baseUrl)}</Text>
                           </View>
-                          <Text style={s.muted} numberOfLines={2}>{peer.lastError ? peer.lastError : `Last sync ${ago(peer.lastOkAt)} · ${peer.source}`}</Text>
+                          <Text style={s.muted} numberOfLines={2}>{peer.lastError ? peer.lastError : `Last synced ${ago(peer.lastOkAt)}`}</Text>
                         </View>
                       </View>
                     ))}
                     <View style={s.actions}>
-                      <Button size="sm" label="Sync mesh" disabled={mesh.peers.length === 0} loading={busy === "mesh"}
+                      <Button size="sm" label="Sync now" disabled={mesh.peers.length === 0} loading={busy === "mesh"}
                         onPress={() => void act("mesh", async () => {
                           const result = await pod.callSystem("mesh.sync", {});
                           const entries = Object.values(result.results);
                           const failed = entries.filter((entry) => "error" in entry).length;
                           const moved = entries.reduce((sum, entry) => "pulled" in entry ? sum + entry.pulled + entry.pushed : sum, 0);
                           await loadStatus();
-                          if (failed) throw new Error(`${failed} peer${failed === 1 ? "" : "s"} failed to sync`);
-                          setFeedback({ text: `Mesh synced · ${moved} op${moved === 1 ? "" : "s"} moved` });
+                          if (failed) throw new Error(`${failed} computer${failed === 1 ? "" : "s"} didn't answer`);
+                          setFeedback({ text: `Synced · ${moved} update${moved === 1 ? "" : "s"}` });
                         })} />
                     </View>
                   </>
@@ -235,34 +247,46 @@ export default function PodsScreen() {
 
               <Panel>
                 <View style={s.spread}>
-                  <Text style={s.subheading}>Helm Hub</Text>
-                  {hub ? <Chip label={hub.connected ? "Connected" : hub.configured ? "Disconnected" : "Not set up"} tone={hub.connected ? "green" : hub.configured ? "red" : "neutral"} selected /> : null}
+                  <Text style={s.subheading}>Company</Text>
+                  {hub ? (
+                    <Chip
+                      label={hub.connected ? "Connected" : hub.configured && hub.config.enabled ? "Not answering" : hub.configured ? "Off" : "Not set up"}
+                      tone={hub.connected ? "green" : hub.configured && hub.config.enabled ? "gold" : "neutral"}
+                      selected
+                    />
+                  ) : null}
                 </View>
-                {hubError ? <Feedback text={hubError} error /> : !hub ? <Text style={s.muted}>Loading…</Text> : !hub.configured ? (
-                  <Text style={s.muted}>Connect this pod to Helm Hub from Helm Desktop for shared automations, webhooks and Git sync.</Text>
+                {hubError ? <Feedback text={toPlainError(hubError, { isHub: true }).message} error /> : !hub ? <Text style={s.muted}>Loading…</Text> : !hub.configured ? (
+                  <Text style={s.muted}>Connect your company in Settings › Company on your computer for shared apps, connections, and updates.</Text>
                 ) : (
                   <>
-                    <Text style={[s.muted, { fontFamily: monoFont, fontSize: 12 }]}>{hub.url}</Text>
                     {hub.identity ? (
                       <View style={{ gap: 2 }}>
                         <Text style={s.label}>{hub.identity.name} · {hub.identity.role}</Text>
-                        <Text style={s.muted}>{hub.identity.email}{hub.identity.hubVersion ? ` · Hub ${hub.identity.hubVersion}` : ""}</Text>
+                        <Text style={s.muted}>{hub.identity.email}</Text>
                       </View>
                     ) : null}
-                    <Text style={s.muted}>Last sync {ago(hub.lastSyncAt)} · events polled {ago(hub.lastEventPollAt)} · {hub.queuedEventsProcessed} processed</Text>
-                    {hub.error ? <Feedback text={hub.error} error /> : null}
+                    {hub.error && !hub.connected ? (
+                      <Banner
+                        tone="gold"
+                        title="Company server isn't answering"
+                        body={toPlainError(hub.error, { isHub: true, lastContactAt: hub.lastSyncAt }).message}
+                      />
+                    ) : (
+                      <Text style={s.muted}>Last synced {ago(hub.lastSyncAt)}</Text>
+                    )}
                     {hubTest ? (
                       <Text style={hubTest.ok ? s.success : s.error}>
-                        {hubTest.ok ? `Hub reachable${hubTest.latencyMs !== undefined ? ` · ${hubTest.latencyMs} ms` : ""}` : hubTest.error ?? "Hub test failed"}
+                        {hubTest.ok ? `Company server answered${hubTest.latencyMs !== undefined ? ` · ${hubTest.latencyMs} ms` : ""}` : toPlainError(hubTest.error ?? "Connection failed", { isHub: true, lastContactAt: hub.lastSyncAt }).message}
                       </Text>
                     ) : null}
                     <View style={s.actions}>
-                      <Button size="sm" label="Test Hub" loading={busy === "hub-test"} onPress={() => void act("hub-test", async () => setHubTest(await pod.callSystem("hub.test", {})))} />
+                      <Button size="sm" label="Try again" loading={busy === "hub-test"} onPress={() => void act("hub-test", async () => setHubTest(await pod.callSystem("hub.test", {})))} />
                       <Button size="sm" label="Sync now" loading={busy === "hub-sync"}
                         onPress={() => void act("hub-sync", async () => {
                           const result = await pod.callSystem("hub.syncNow", {});
                           setHub(result.status);
-                          setFeedback({ text: `Hub synced · ${result.eventsProcessed} event${result.eventsProcessed === 1 ? "" : "s"} processed` });
+                          setFeedback({ text: `Synced with company` });
                         })} />
                     </View>
                   </>
@@ -271,11 +295,11 @@ export default function PodsScreen() {
 
               <Panel>
                 <View style={s.spread}>
-                  <Text style={s.subheading}>Diagnostics</Text>
+                  <Text style={s.subheading}>Health</Text>
                   {diagnostics ? <Chip label={diagnostics.ok ? "Healthy" : `${diagnostics.issues.length} issue${diagnostics.issues.length === 1 ? "" : "s"}`} tone={diagnostics.ok ? "green" : "gold"} selected /> : null}
                 </View>
                 {connection.health ? (
-                  <Text style={s.muted}>Helm {connection.health.version} · up {Math.floor(uptimeMinutes / 60)}h {uptimeMinutes % 60}m · {connection.streaming ? "live stream connected" : "polling over RPC"}</Text>
+                  <Text style={s.muted}>Helm v{connection.health.version} · up {Math.floor(uptimeMinutes / 60)}h {uptimeMinutes % 60}m</Text>
                 ) : null}
                 {diagnostics ? (
                   <>
@@ -294,24 +318,23 @@ export default function PodsScreen() {
                   </>
                 ) : null}
                 <View style={s.actions}>
-                  <Button size="sm" tone="primary" label={diagnostics ? "Run again" : "Run diagnostics"} loading={busy === "diag"}
+                  <Button size="sm" tone="primary" label={diagnostics ? "Check again" : "Check health"} loading={busy === "diag"}
                     onPress={() => void act("diag", async () => setDiagnostics(await pod.callSystem("system.diagnostics", {})))} />
                 </View>
               </Panel>
             </>
           )}
-          {!connection.url && pods.length === 0 ? <Banner tone="accent" title="Add your own computer" body="The URL is your computer's Tailscale address with port 4242, and `helm d --print-token` shows the owner token there." /> : null}
         </ScrollView>
       </KeyboardAvoidingView>
 
-      <ModalSheet visible={adding} onClose={() => setAdding(false)} title="Add a pod"
+      <ModalSheet visible={adding} onClose={() => setAdding(false)} title="Connect by address"
         footer={<View style={[s.actions, { justifyContent: "flex-end" }]}>
           <Button label="Cancel" onPress={() => setAdding(false)} />
           <Button tone="primary" label="Save & connect" loading={busy === "add"} disabled={!form.url.trim() || !form.token.trim()} onPress={() => void addPod()} />
         </View>}>
-        <Field label="Tailscale or LAN URL" placeholder="http://100.64.0.10:4242" value={form.url} onChangeText={(url) => setForm((now) => ({ ...now, url }))}
+        <Field label="Computer address" placeholder="http://100.64.0.10:4242" value={form.url} onChangeText={(url) => setForm((now) => ({ ...now, url }))}
           autoCapitalize="none" autoCorrect={false} keyboardType="url" />
-        <Field label="Pod access token" placeholder="Token from Helm" value={form.token} onChangeText={(token) => setForm((now) => ({ ...now, token }))}
+        <Field label="Access token" placeholder="Token from Helm" value={form.token} onChangeText={(token) => setForm((now) => ({ ...now, token }))}
           secureTextEntry autoCapitalize="none" autoCorrect={false} />
         <Field label="Name (optional)" placeholder="e.g. Home Mac" value={form.name} onChangeText={(name) => setForm((now) => ({ ...now, name }))} maxLength={80} />
         <Feedback text={formError} error />

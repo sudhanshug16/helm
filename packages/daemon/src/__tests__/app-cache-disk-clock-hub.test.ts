@@ -342,15 +342,24 @@ describe("Unwritable cache/journal, future cache timestamps, Hub outage copy, an
     const catDown = await rpc(alicePod, "apps.catalogue", {});
     expect(catDown.ok).toBe(false);
     if (!catDown.ok) {
-      expect(catDown.error.message).toContain("Could not reach your company Hub");
+      expect(catDown.error.message).toContain("Your company's server isn't answering. Your own work goes on.");
       expect(catDown.error.message).not.toMatch(/ECONNREFUSED|Unable to connect|fetch/i);
     }
 
     const setupDown = await rpc(alicePod, "company.setup.sync", {});
     expect(setupDown.ok).toBe(false);
     if (!setupDown.ok) {
-      expect(setupDown.error.message).toContain("Could not reach your company Hub");
+      expect(setupDown.error.message).toContain("Your company's server isn't answering. Your own work goes on.");
       expect(setupDown.error.message).not.toMatch(/ECONNREFUSED|Unable to connect|fetch/i);
+    }
+
+    // company.setup.status reports reachable: false instead of pretending to be connected cleanly
+    const statusDown = await rpc(alicePod, "company.setup.status", {});
+    expect(statusDown.ok).toBe(true);
+    if (statusDown.ok) {
+      const status = statusDown.result as { connected: boolean; reachable?: boolean };
+      expect(status.connected).toBe(true);
+      expect(status.reachable).toBe(false);
     }
 
     // Alice edits locally while Hub is down

@@ -477,18 +477,26 @@ export class CompanySetupEngine {
     this.ensureSeededFromLegacyTemplate();
     const shared = this.readSharedState();
     const connected = Boolean(this.deps.hubApps.active);
+    let reachable: boolean | undefined = connected ? true : undefined;
+    let lastContactAt: string | null = this.deps.hubApps.lastContactAt ?? shared.syncedAt;
+    let error: string | null = null;
     let latestRelease = shared.latestRelease;
     let role = this.deps.hubApps.role ?? shared.role;
 
     if (connected) {
       try {
         const latest = await this.deps.hubApps.getLatestSetup(signal);
+        reachable = true;
+        lastContactAt = this.deps.hubApps.lastContactAt ?? new Date().toISOString();
         if (latest) {
           latestRelease = latest.latestRelease ?? latest.release;
           role = normalizeHubRole(latest.role) ?? role;
         }
-      } catch {
-        // Offline or unreachable: return locally known status cleanly.
+      } catch (err) {
+        // Offline or unreachable: return locally known status cleanly, marked not reachable.
+        reachable = false;
+        lastContactAt = this.deps.hubApps.lastContactAt ?? shared.syncedAt;
+        error = err instanceof Error ? err.message : String(err);
       }
     }
 
@@ -517,6 +525,9 @@ export class CompanySetupEngine {
 
     return {
       connected,
+      ...(reachable !== undefined ? { reachable } : {}),
+      lastContactAt,
+      ...(error ? { error } : {}),
       role,
       release: shared.release,
       latestRelease,

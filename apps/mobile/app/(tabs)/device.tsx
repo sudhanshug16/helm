@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { AppState, Pressable, Switch, Text, View } from "react-native";
 import { useRouter, type Href } from "expo-router";
 import type { PermissionKind } from "@helm/android-control";
+import { parsePhonePairInput } from "@helm/protocol";
 import {
   Banner, Button, Chip, Feedback, Field, Panel, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
@@ -51,6 +52,8 @@ export default function Device() {
   const uptimeMinutes = usePolled(pod.getUptimeMinutes);
   const [address, setAddress] = useState(connection.url);
   const [token, setToken] = useState("");
+  const [pairLink, setPairLink] = useState("");
+  const [showManual, setShowManual] = useState(false);
   const [packages, setPackages] = useState("");
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
@@ -81,7 +84,7 @@ export default function Device() {
     const saved = pod.getSettings();
     const secret = token.trim();
     const next = podSettings(address, secret || saved?.token || "");
-    if (!secret && saved?.url !== next.url) throw new Error("Enter the access token for this pod");
+    if (!secret && saved?.url !== next.url) throw new Error("Enter the access token for this computer");
     if (saved?.url !== next.url || saved?.token !== next.token) {
       await bridge.pauseForwarding();
       try {
@@ -95,6 +98,25 @@ export default function Device() {
     setToken("");
     setEditConnection(false);
     await pod.refreshHealth();
+  }
+
+  async function connectWithLink() {
+    const raw = pairLink.trim();
+    if (!raw) return;
+    const direct = parsePhonePairInput(raw);
+    if (direct) {
+      await bridge.pauseForwarding();
+      try {
+        await pod.addPod(direct.url, direct.meshToken, direct.podName, true);
+      } finally {
+        await bridge.syncForwarding();
+        bridge.setForeground(AppState.currentState === "active");
+      }
+      setPairLink("");
+      await pod.refreshHealth();
+      return;
+    }
+    router.push({ pathname: "/join", params: { link: raw } } as Href);
   }
 
   async function forget() {
@@ -118,20 +140,21 @@ export default function Device() {
 
   const statusBadge = connected
     ? `Online${connection.health ? ` · v${connection.health.version}` : ""}`
-    : connection.url ? connection.state === "checking" ? "Connecting" : "Offline" : "Unpaired";
+    : connection.url ? connection.state === "checking" ? "Connecting" : "Offline" : "Not connected";
   const statusTone: Tone = connected ? "green" : connection.url ? connection.state === "checking" ? "gold" : "red" : "neutral";
   const keyboardReady = Boolean(capabilities?.voiceImeEnabled);
   const bubbleRunning = Boolean(capabilities?.voiceOverlayRunning);
+  const activeComputerName = pods.find((item) => item.url === connection.url)?.name || connection.url.replace(/^https?:\/\//, "");
 
   const pairForm = (
     <View style={{ gap: 12 }}>
-      <Field label="Tailscale or LAN URL" placeholder="http://100.64.0.10:4242" value={address}
+      <Field label="Computer address" placeholder="http://100.64.0.10:4242" value={address}
         onChangeText={setAddress} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
-      <Field label="Pod access token" placeholder={connection.url ? "Enter to replace saved token" : "Token from Helm"}
+      <Field label="Access token" placeholder={connection.url ? "Enter to replace saved token" : "Token from Helm"}
         value={token} onChangeText={setToken} secureTextEntry autoCapitalize="none" autoCorrect={false} />
       <View style={s.actions}>
-        <Button label={connection.url ? "Save connection" : "Pair pod"} tone="primary" disabled={busy || !address.trim()} onPress={() => void update(connect)} />
-        {connection.url ? <Button label="Unpair" disabled={busy} onPress={() => void update(forget, "Pod unpaired")} /> : null}
+        <Button label={connection.url ? "Save connection" : "Connect computer"} tone="primary" disabled={busy || !address.trim()} onPress={() => void update(connect)} />
+        {connection.url ? <Button label="Disconnect" disabled={busy} onPress={() => void update(forget, "Computer disconnected")} /> : null}
         {connection.url ? <Button label="Cancel" tone="ghost" disabled={busy} onPress={() => { setEditConnection(false); setAddress(connection.url); setToken(""); }} /> : null}
       </View>
     </View>
@@ -140,7 +163,7 @@ export default function Device() {
   return (
     <Screen
       title="Helm"
-      subtitle="Voice, memory, pods & this device"
+      subtitle="Voice, memory, computers & this phone"
       rightAction={(
         <View style={[s.row, { backgroundColor: c.panelAlt, borderColor: c.line, borderWidth: 1, borderRadius: 20, paddingVertical: 5, paddingHorizontal: 10, gap: 6 }]}>
           <StatusDot tone={statusTone} pulse={connection.state === "checking"} />
@@ -151,9 +174,32 @@ export default function Device() {
       <Feedback {...feedback} />
 
       {!connection.url ? (
-        <Panel title="Pair your pod">
-          <Text style={s.muted}>Connect to Helm on your computer over Tailscale or your LAN. The URL is its address with port 4242, and `helm d --print-token` shows the owner token there.</Text>
-          {pairForm}
+        <Panel title="Connect your computer">
+          <Text style={s.muted}>
+            On your computer, open Settings › Computers › Add phone. Scan the QR code with your phone&apos;s camera, or paste the pairing link below.
+          </Text>
+          <View style={s.actions}>
+            <Button label="Open QR / link setup" tone="primary" onPress={() => router.push("/join")} />
+          </View>
+          <Field
+            label="Or paste pairing link"
+            placeholder="Paste link from your computer"
+            value={pairLink}
+            onChangeText={setPairLink}
+            autoCapitalize="none"
+            autoCorrect={false}
+            keyboardType="url"
+          />
+          <View style={s.actions}>
+            <Button label="Connect" tone="primary" disabled={busy || !pairLink.trim()} onPress={() => void update(connectWithLink)} />
+            <Button
+              label={showManual ? "Hide manual setup" : "Connect manually (Details)"}
+              tone="ghost"
+              size="sm"
+              onPress={() => setShowManual((v) => !v)}
+            />
+          </View>
+          {showManual ? <View style={s.divider}>{pairForm}</View> : null}
           <Feedback text={connection.error} error />
         </Panel>
       ) : null}
@@ -191,13 +237,13 @@ export default function Device() {
 
       <HubCard icon="⚑" title="Company" subtitle="Shared apps, what you changed, updates & go back" onPress={() => router.push("/company" as Href)} />
 
-      <HubCard icon="⇄" title="Pods & Hub" subtitle={connection.url ? `${connection.url.replace(/^https?:\/\//, "")} · ${pods.length} saved` : "Switch pods, probe latency, Mesh & Hub sync"}
+      <HubCard icon="⇄" title="Computers & Company" subtitle={connection.url ? `${activeComputerName} · ${pods.length} saved` : "Switch computers and check company status"}
         onPress={() => router.push("/pods" as Href)}>
         {connection.url ? (
           <>
             {connection.health ? (
               <Text style={s.muted}>
-                Helm {connection.health.version} · {uptimeMinutes} min uptime · {connection.streaming ? "live stream connected" : "checking for updates over RPC"}
+                Helm v{connection.health.version} · {uptimeMinutes} min uptime · {connection.streaming ? "live connection" : "checking for updates"}
               </Text>
             ) : null}
             <Feedback text={connection.error} error />
@@ -209,7 +255,7 @@ export default function Device() {
           </>
         ) : null}
       </HubCard>
-      {connection.url && editConnection ? <Panel title="Pod connection">{pairForm}</Panel> : null}
+      {connection.url && editConnection ? <Panel title="Computer connection">{pairForm}</Panel> : null}
 
       <HubCard icon="✎" title="Skills" subtitle="On-demand runbooks for your agents" onPress={() => router.push("/skills" as Href)} />
 
@@ -222,7 +268,7 @@ export default function Device() {
       <Panel>
         {native ? (
           <>
-            <Text style={s.muted}>Owner-only. Forward notifications and SMS to your pod, and let agents act on allowlisted apps with your approval.</Text>
+            <Text style={s.muted}>Owner-only. Forward notifications and SMS to your computer, and let agents act on allowlisted apps with your approval.</Text>
             {features.map((feature) => (
               <View key={feature.key} style={[s.stack, s.divider]}>
                 <View style={s.spread}>

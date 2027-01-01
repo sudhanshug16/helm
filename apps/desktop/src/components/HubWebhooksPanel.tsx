@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Check, Copy, Github, Plus, RefreshCw, Slack, Trash2, Webhook } from "lucide-react";
-import { THREAD_LINK_KIND_REGEX, type HubWebhook, type HubWebhookCreateInput, type HubWebhookKind } from "@helm/protocol";
+import { THREAD_LINK_KIND_REGEX, toPlainError, type HubWebhook, type HubWebhookCreateInput, type HubWebhookKind } from "@helm/protocol";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import {
   closeHubSecret, createHubWebhook, deleteHubWebhook, forgetDeletedHubWebhook, hubSecretCopied, loadHubWebhooks, newHubWebhookSecret,
@@ -65,7 +65,7 @@ function Secret({ name, value, copied }: { name: string; value: string; copied: 
       window.removeEventListener("beforeunload", leaving);
       if (--showing === 0) queueMicrotask(() => {
         const left = showing === 0 && secretAtRisk();
-        if (left) useHelmStore.getState().notify(`The secret of ${left.name} isn’t copied yet. It is still in Settings › Integrations of the pod you made it on, until this page closes.`);
+        if (left) useHelmStore.getState().notify(`The secret of ${left.name} isn’t copied yet. It is still in Settings › Integrations on this computer, until this page closes.`);
       });
     };
   }, []);
@@ -159,16 +159,38 @@ function CreateForm({ start, kinds, onDone, onCreated }: { start: HubWebhookForm
 /** The person's webhooks, all or of one kind, with everything there is to do with them. Used wherever webhooks are managed. */
 export function HubWebhookList({ kind, onCreated, empty }: { kind?: HubWebhookKind; onCreated?: () => Promise<void>; empty: ReactNode }) {
   const developerMode = useIsDeveloperMode();
+  const openSettings = useHelmStore((s) => s.openSettings);
   const { webhooks, error, deleted } = useHubWebhooks();
   useLoadHubWebhooks();
   const [form, setForm] = useState<HubWebhookForm>();
-  if (!webhooks) return error
-    ? <p role="alert" className="px-4 py-3 text-sm text-fg-3">{error}{/not connected/i.test(error) && ". Connect it in Settings › Helm Hub to add webhooks."}</p>
-    : <div className="grid h-16 place-items-center"><Spinner /></div>;
+  if (!webhooks) {
+    if (!error) return <div className="grid h-16 place-items-center"><Spinner /></div>;
+    if (/not connected|not configured/i.test(error)) {
+      return <div role="alert" className="flex flex-wrap items-center gap-3 px-4 py-3 text-sm text-fg-3">
+        <span>Your company isn&apos;t connected yet. Connect it in Settings › Company to add webhooks.</span>
+        <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => openSettings("hub")}>Open Settings › Company</button>
+      </div>;
+    }
+    const plain = toPlainError(error, { isHub: true });
+    return <div role="alert" className="flex flex-col gap-1.5 px-4 py-3 text-sm text-fg-2">
+      <p>{plain.message}</p>
+      {plain.details && <details className="text-2xs text-fg-3">
+        <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+        <p className="mt-1 break-all font-mono text-fg-3 selectable">{plain.details}</p>
+      </details>}
+    </div>;
+  }
   const shown = webhooks.filter((w) => !kind || w.kind === kind), gone = deleted && (!kind || deleted.kind === kind) ? deleted : undefined;
   const kinds: HubWebhookKind[] = kind ? [kind] : developerMode ? ["slack", "generic", "github"] : ["slack", "generic"];
+  const inlineError = error ? toPlainError(error, { isHub: true }) : undefined;
   return <div className="flex flex-col">
-    {error && <p role="alert" className="px-4 pt-3 text-xs text-warn">{error}</p>}
+    {inlineError && <div role="alert" className="flex flex-col gap-1 px-4 pt-3 text-xs text-warn">
+      <p>{inlineError.message}</p>
+      {inlineError.details && <details className="text-2xs text-fg-3">
+        <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+        <p className="mt-1 break-all font-mono text-fg-3 selectable">{inlineError.details}</p>
+      </details>}
+    </div>}
     {gone && !form && <p className="flex flex-wrap items-center gap-2 px-4 pt-3 text-xs text-fg-2">{gone.name} is deleted.
       <button type="button" className="btn h-6 px-2 text-xs" onClick={() => setForm(formLike(gone))}>Create again</button>
       <button type="button" className="btn btn-ghost h-6 px-2 text-xs" onClick={forgetDeletedHubWebhook}>Dismiss</button></p>}
@@ -183,6 +205,6 @@ export function HubWebhooksPanel() {
   const refresh = useAction();
   return <Panel title="Webhooks" icon={Webhook} actions={<button type="button" className="btn btn-ghost h-6 px-2 text-xs" aria-label="Refresh webhooks" disabled={refresh.busy}
     onClick={() => void refresh.run(() => loadHubWebhooks())}>{refresh.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Refresh</button>}>
-    <HubWebhookList empty={<EmptyState compact icon={Webhook} title="No webhooks yet">Slack, Linear or any other service can send events to an address of your own on Helm Hub. They come only to your Helm, and wait while it is off.</EmptyState>} />
+    <HubWebhookList empty={<EmptyState compact icon={Webhook} title="No webhooks yet">Slack, Linear or any other service can send events to an address of your own through your company. They come only to your Helm, and wait while it is off.</EmptyState>} />
   </Panel>;
 }

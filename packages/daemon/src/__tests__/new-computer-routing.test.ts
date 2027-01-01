@@ -280,9 +280,9 @@ describe("two computers: routing when a harness is not signed in on a new comput
     expect(run.status).toBe("failed");
     expect(run.error).toContain(LABEL[tool]);
     expect(run.error).toContain("mac-mini");
-    expect(run.error).toContain("Settings › Helm Hub");
-    expect(run.error).toContain("Hub's AI accounts");
-    expect(run.error).toContain("Settings › Pods & Mesh");
+    expect(run.error).toContain("Settings › Company");
+    expect(run.error).toContain("company's AI accounts");
+    expect(run.error).toContain("Settings › Computers");
     expect(run.error).not.toContain("run it once in a terminal");
     expect(run.error).not.toContain("codex login");
     expect(run.error).not.toContain("/login");
@@ -308,7 +308,7 @@ describe("two computers: routing when a harness is not signed in on a new comput
     expect(run.error).toContain("Antigravity is not signed in on new-mac");
     expect(run.error).toContain("kept on new-mac");
     expect(run.error).toContain("Run on");
-    expect(run.error).toContain("Settings › Pods & Mesh");
+    expect(run.error).toContain("Settings › Computers");
   }, 20_000);
 
   test("an empty opencode auth.json is treated as signed out and routes to the signed-in computer", async () => {

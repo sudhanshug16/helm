@@ -247,7 +247,7 @@ test("Settings › Updates refreshes quietly when stale, never pins the remember
     expect(rpc).toContainEqual(["system.update_check", {}]);
     expect(staleView.container.textContent).toContain("v0.2.25");
     rpc.length = 0;
-    await click(button(staleView.container, "Update this client"));
+    await click(button(staleView.container, "Update this app"));
     expect(rpc).toEqual([["system.update_apply", { scope: "client" }]]);
     expect(useHelmStore.getState().notices.at(-1)?.text).toBe("Update to v0.2.26 started.");
     await act(async () => { useHelmStore.setState({ clientUpdating: "0.2.26" }); });

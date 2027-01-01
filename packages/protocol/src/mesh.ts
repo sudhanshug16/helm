@@ -120,11 +120,40 @@ export function parseMeshJoinCode(code: string): MeshJoinPayload {
   try {
     raw = JSON.parse(fromBase64Url(trimmed.slice(MESH_JOIN_PREFIX.length)));
   } catch {
-    throw new Error("This join code is damaged. Copy it again from the other pod.");
+    throw new Error("This join code is damaged. Copy it again from the other computer.");
   }
   const parsed = MeshJoinPayload.safeParse(raw);
-  if (!parsed.success) throw new Error("This join code is incomplete. Copy it again from the other pod.");
+  if (!parsed.success) throw new Error("This join code is incomplete. Copy it again from the other computer.");
   return { ...parsed.data, url: normalizePodUrl(parsed.data.url) };
+}
+
+/** `helm://pair?code=<joinCode>` — QR / deep-link pairing URI for connecting a phone directly to a computer. */
+export function encodePhonePairUri(payload: MeshJoinPayload): string {
+  return `helm://pair?code=${encodeURIComponent(encodeMeshJoinCode(payload))}`;
+}
+
+/**
+ * Parse a direct phone pairing link (`helm://pair?code=…`, `helm://pair#…`) or raw `helm-mesh:…` code.
+ * Returns `undefined` when the input is not a direct pairing code/URI (for example, a company invite URL).
+ */
+export function parsePhonePairInput(raw: string): MeshJoinPayload | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.replace(/\s+/g, "").startsWith(MESH_JOIN_PREFIX)) {
+    return parseMeshJoinCode(trimmed);
+  }
+  if (/^helm:\/\/pair\b/i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new Error("This pairing link is damaged. Scan the QR code again from your computer.");
+    }
+    const code = url.searchParams.get("code") || url.hash.replace(/^#/, "");
+    if (!code) throw new Error("This pairing link is incomplete. Scan the QR code again from your computer.");
+    return parseMeshJoinCode(decodeURIComponent(code));
+  }
+  return undefined;
 }
 
 /* ------------------------------------------------------------------------ */

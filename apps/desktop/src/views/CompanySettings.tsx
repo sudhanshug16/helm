@@ -15,11 +15,13 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
-import type {
-  CompanySetupItemStatus,
-  CompanySetupStatus,
-  HubApprovalItem,
-  SetupItemKind,
+import {
+  toPlainError,
+  type CompanySetupItemStatus,
+  type CompanySetupStatus,
+  type HubApprovalItem,
+  type HubStatus,
+  type SetupItemKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, Modal, Panel, Pill, Spinner } from "../components/ui";
@@ -62,6 +64,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
   const now = initial?.now ?? Date.now();
 
   const [status, setStatus] = useState<CompanySetupStatus | undefined>(initial?.status);
+  const [hubStatus, setHubStatus] = useState<HubStatus | undefined>();
   const [statusLoading, setStatusLoading] = useState(!initial?.status);
   const [statusError, setStatusError] = useState<string>();
   const [unavailable, setUnavailable] = useState(false);
@@ -83,7 +86,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
       const next = await api.setupStatus();
       setStatus(next);
       setUnavailable(false);
-      if (next.connected && (next.role === "admin" || next.role === "editor")) {
+      if (next.connected && next.reachable !== false && (next.role === "admin" || next.role === "editor")) {
         void api.approvalsList().then((r) => setApprovals(r.items), () => {});
         void api.setupReleases({ limit: 20 }).then((r) => setReleases(r.releases), () => {});
       }
@@ -148,6 +151,17 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
   const openQuestions = (status?.items ?? []).flatMap((item) =>
     item.conflicts.map((conflict) => ({ item, conflict })),
   );
+  // One unified reachability state across the whole Company page: never show "Connected" while the server isn't answering.
+  const hubNotAnswering = Boolean(
+    status?.connected && (
+      status.reachable === false ||
+      (hubStatus?.configured && hubStatus.config.enabled && !hubStatus.connected)
+    ),
+  );
+  const lastContactAt = status?.lastContactAt ?? hubStatus?.lastSyncAt ?? status?.syncedAt ?? null;
+  const companyDownPlain = hubNotAnswering
+    ? toPlainError(status?.error || hubStatus?.error || "503", { isHub: true, lastContactAt })
+    : undefined;
 
   return (
     <div className="flex flex-col gap-5" data-company-settings>
@@ -165,7 +179,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
                 className="btn h-7 px-2.5 text-xs"
               >
                 {busyKey === "sync" ? <Spinner size={12} /> : <RefreshCw size={12} />}
-                Check for updates
+                {hubNotAnswering ? "Try again" : "Check for updates"}
               </button>
             )
           }
@@ -188,6 +202,22 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
               <p className="text-xs text-fg-3">
                 Everything in Helm works on your own. Connect with a company invite link below to get your team's apps, connections, and updates.
               </p>
+            </div>
+          ) : companyDownPlain ? (
+            <div role="status" data-company-server-down className="flex flex-col gap-2 px-4 py-3.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Pill tone="warn">Not answering</Pill>
+                <span className="min-w-0 flex-1 text-fg-2">{companyDownPlain.message}</span>
+                <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void loadAll()}>
+                  Try again
+                </button>
+              </div>
+              {companyDownPlain.details && (
+                <details className="text-2xs text-fg-3">
+                  <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+                  <p className="mt-1 break-all font-mono text-fg-3 selectable">{companyDownPlain.details}</p>
+                </details>
+              )}
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-3 px-4 py-3.5 text-xs text-fg-2">
@@ -468,7 +498,7 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
       )}
 
       {/* Underlying Hub server / account / invite join settings */}
-      {!initial?.hideServerSettings && <HubSettings />}
+      {!initial?.hideServerSettings && <HubSettings onStatusChange={setHubStatus} />}
 
       {/* Local command consent modal (when company setup adds stdio servers) */}
       {agreeModal && (

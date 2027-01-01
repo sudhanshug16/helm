@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, RefreshControl, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type {
-  CompanySetupItemStatus, CompanySetupStatus, ConflictResolutionAnswer, HubApprovalItem, SetupItemKind,
+import {
+  toPlainError,
+  type CompanySetupItemStatus, type CompanySetupStatus, type ConflictResolutionAnswer, type HubApprovalItem, type SetupItemKind,
 } from "@helm/protocol";
 import { QuestionsCard } from "../src/components/apps/NewsAndConflicts";
 import { loadCompanyStatusCache, saveCompanyStatusCache } from "../src/components/apps/offline-cache";
 import { formatUpdateDate, isRealUpdateWords, shortClockTime, timeAgo } from "../src/components/apps/types";
 import {
-  BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, SectionHeader, StatusDot, useUi, type Tone,
+  BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, OfflineBanner, Panel, SectionHeader, StatusDot, useUi, type Tone,
 } from "../src/components/ui";
 import { errorText, purgeCompanyDataOnPhone, useHelm } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
@@ -95,7 +96,7 @@ function canItemGoBack(item: CompanySetupItemStatus): boolean {
 export default function CompanySettingsScreen() {
   const s = useUi();
   const c = useThemeColors();
-  const { connection, pod, refresh: streamRefresh } = useHelm("hub");
+  const { connection, pod, pods, refresh: streamRefresh } = useHelm("hub");
   const online = connection.state === "online";
 
   const [status, setStatus] = useState<CompanySetupStatus>();
@@ -267,23 +268,18 @@ export default function CompanySettingsScreen() {
       />
 
       {!online ? (
-        <View
-          accessibilityRole="alert"
-          style={{
-            backgroundColor: c.goldDark,
-            borderBottomWidth: 1,
-            borderBottomColor: c.gold + "55",
-            paddingHorizontal: 14,
-            paddingVertical: 8,
-            gap: 2,
-          }}
-        >
-          <Text style={{ color: c.gold, fontSize: 13, fontWeight: "800" }}>
-            You're offline{savedAt ? ` · saved at ${shortClockTime(savedAt)}` : ""}
-          </Text>
-          <Text style={{ color: c.text, fontSize: 12 }}>
-            Showing what was synced last. Checking for updates or going back needs your computer online.
-          </Text>
+        <View style={{ paddingHorizontal: 14, paddingTop: 10 }}>
+          <OfflineBanner
+            computerName={pods.find((saved) => saved.url === connection.url)?.name}
+            savedAt={savedAt ? shortClockTime(savedAt) : undefined}
+            whatWorks="Showing what was synced last. Checking for updates waits until your computer reconnects, and your saved chats stay readable."
+            onRetry={() => {
+              setRefreshing(true);
+              void pod.refreshHealth().then(() => load()).finally(() => setRefreshing(false));
+            }}
+            retrying={refreshing}
+            showSavedChats
+          />
         </View>
       ) : null}
 
@@ -324,33 +320,59 @@ export default function CompanySettingsScreen() {
           <View style={{ gap: 18 }}>
             {/* Status summary card */}
             <Panel style={{ padding: 14, gap: 10 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <View style={s.row}>
-                  <StatusDot tone="green" />
-                  <Text style={s.label}>Connected · {roleLabel(status.role)}</Text>
-                </View>
-                {status.syncedAt ? <Text style={s.muted}>Checked {timeAgo(status.syncedAt)}</Text> : null}
-              </View>
-              <Text style={s.muted}>
-                {status.release !== null
-                  ? status.latestRelease !== null && status.latestRelease > status.release
-                    ? "A newer company update is ready."
-                    : "Up to date."
-                  : "No company updates installed yet."}
-              </Text>
-              <View style={s.actions}>
-                <Button
-                  size="sm"
-                  tone="primary"
-                  label="Check updates"
-                  loading={syncing}
-                  disabled={!online || syncing}
-                  onPress={() => void syncNow()}
-                />
-                {releases.length > 0 ? (
-                  <Button size="sm" label="See all updates" onPress={() => setReleasesOpen(true)} />
-                ) : null}
-              </View>
+              {status.reachable === false ? (
+                <>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <View style={s.row}>
+                      <StatusDot tone="gold" />
+                      <Text style={s.label}>Company server isn&apos;t answering</Text>
+                    </View>
+                  </View>
+                  <Text style={s.muted}>
+                    {toPlainError(status.error || "503", { isHub: true, lastContactAt: status.lastContactAt ?? status.syncedAt }).message}
+                  </Text>
+                  <View style={s.actions}>
+                    <Button
+                      size="sm"
+                      tone="primary"
+                      label="Try again"
+                      loading={refreshing || syncing}
+                      disabled={!online || syncing}
+                      onPress={() => void refresh()}
+                    />
+                  </View>
+                </>
+              ) : (
+                <>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <View style={s.row}>
+                      <StatusDot tone="green" />
+                      <Text style={s.label}>Connected · {roleLabel(status.role)}</Text>
+                    </View>
+                    {status.syncedAt ? <Text style={s.muted}>Checked {timeAgo(status.syncedAt)}</Text> : null}
+                  </View>
+                  <Text style={s.muted}>
+                    {status.release !== null
+                      ? status.latestRelease !== null && status.latestRelease > status.release
+                        ? "A newer company update is ready."
+                        : "Up to date."
+                      : "No company updates installed yet."}
+                  </Text>
+                  <View style={s.actions}>
+                    <Button
+                      size="sm"
+                      tone="primary"
+                      label="Check updates"
+                      loading={syncing}
+                      disabled={!online || syncing}
+                      onPress={() => void syncNow()}
+                    />
+                    {releases.length > 0 ? (
+                      <Button size="sm" label="See all updates" onPress={() => setReleasesOpen(true)} />
+                    ) : null}
+                  </View>
+                </>
+              )}
             </Panel>
 
             {/* First steps checklist */}
