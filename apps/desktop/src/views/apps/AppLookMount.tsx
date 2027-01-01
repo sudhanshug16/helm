@@ -9,6 +9,7 @@ interface LookPayload {
   pageId: PageId;
   pageResult: AppsPageResult;
   theme: "light" | "dark";
+  crop?: boolean;
 }
 
 function AppLookHost({ nonce }: { nonce: string }) {
@@ -27,11 +28,6 @@ function AppLookHost({ nonce }: { nonce: string }) {
         if (!active) return;
         document.documentElement.dataset.theme = data.theme === "dark" ? "dark" : "light";
         setPayload(data);
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            if (active) document.documentElement.dataset.appLookReady = "1";
-          });
-        });
       })
       .catch((err) => {
         if (!active) return;
@@ -43,19 +39,65 @@ function AppLookHost({ nonce }: { nonce: string }) {
     };
   }, [nonce]);
 
+  // Signal ready only AFTER React has committed AppPageView and fonts/layout have settled.
+  useEffect(() => {
+    if (!payload) return;
+    let active = true;
+    let raf1 = 0;
+    let raf2 = 0;
+    const finish = () => {
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          if (active) document.documentElement.dataset.appLookReady = "1";
+        });
+      });
+    };
+    const fontsReady = document.fonts?.ready;
+    if (fontsReady && typeof fontsReady.then === "function") {
+      void Promise.race([fontsReady, new Promise((r) => setTimeout(r, 400))]).then(() => {
+        if (active) finish();
+      });
+    } else {
+      finish();
+    }
+    return () => {
+      active = false;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [payload]);
+
   if (error) {
     return (
-      <div className="flex h-screen w-screen items-center justify-center bg-base p-6 text-sm text-bad">
+      <div className="flex h-screen w-screen items-center justify-center bg-canvas p-6 text-sm text-bad">
         Could not load app preview: {error}
       </div>
     );
   }
   if (!payload) {
-    return <div className="flex h-screen w-screen bg-base" />;
+    return <div className="flex h-screen w-screen bg-canvas" />;
+  }
+
+  if (payload.crop) {
+    return (
+      <div
+        className="flex w-full flex-col bg-canvas text-fg"
+        data-app-look-real
+        data-app-look-content
+      >
+        <AppPageView
+          doc={payload.doc}
+          pageId={payload.pageId}
+          initialData={payload.pageResult}
+          mode="use"
+          embedded
+        />
+      </div>
+    );
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-base text-fg" data-app-look-real>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-canvas text-fg" data-app-look-real>
       <AppPageView
         doc={payload.doc}
         pageId={payload.pageId}

@@ -494,6 +494,7 @@ export function AppShell({
             doc={doc}
             userRole={shareMeta.role}
             companyName={shareMeta.companyName}
+            loadPreview={() => api.sharePreview({ appId: doc.id }).then((r) => r.preview)}
             onClose={() => setShareOpen(false)}
             onShare={async (input) => {
               const res = await api.share({ appId: doc.id, ...input });
@@ -838,6 +839,7 @@ export function AppShell({
           doc={doc}
           userRole={shareMeta.role}
           companyName={shareMeta.companyName}
+          loadPreview={() => api.sharePreview({ appId: doc.id }).then((r) => r.preview)}
           onClose={() => setShareOpen(false)}
           onFixIssues={() => setMode("change")}
           onShare={async (input) => {

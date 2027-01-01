@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Image, Pressable, Text, TextInput, View } from "react-native";
 import type { AppDoc, AppOrigin } from "@helm/protocol";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
@@ -23,6 +23,7 @@ export function ShareAppSheet({
   doc,
   origin,
   offline,
+  loadPreview,
   onShare,
   onClose,
 }: {
@@ -30,6 +31,7 @@ export function ShareAppSheet({
   doc: AppDoc;
   origin: AppOrigin | null;
   offline: boolean;
+  loadPreview?: () => Promise<string | null>;
   onShare: (input: { name: string; about: string; audience: "everybody" | "opt_in"; words?: string }) => Promise<{ state: "waiting" | "live"; message: string; release: number }>;
   onClose: () => void;
 }) {
@@ -51,12 +53,22 @@ export function ShareAppSheet({
   const words = String(values.words ?? "");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ text: string; error?: boolean }>();
+  const [previewSrc, setPreviewSrc] = useState<string | null | undefined>(loadPreview ? undefined : null);
 
   useEffect(() => {
-    if (visible) {
-      setResult(undefined);
+    if (!visible) return;
+    setResult(undefined);
+    if (!loadPreview || offline) {
+      setPreviewSrc(null);
+      return;
     }
-  }, [visible]);
+    let active = true;
+    setPreviewSrc(undefined);
+    void loadPreview()
+      .then((src) => { if (active) setPreviewSrc(src ?? null); })
+      .catch(() => { if (active) setPreviewSrc(null); });
+    return () => { active = false; };
+  }, [visible, doc.id, doc.revision, loadPreview, offline]);
 
   const capabilities = useMemo(() => {
     const reads = new Set<string>();
@@ -183,6 +195,31 @@ export function ShareAppSheet({
             style={[s.input, { minHeight: 68, textAlignVertical: "top" }]}
             accessibilityLabel="What changed"
           />
+        </View>
+      ) : null}
+
+      {loadPreview ? (
+        <View style={[s.panelClear, { padding: 12, gap: 8 }]}>
+          <View style={s.spread}>
+            <Text style={s.label}>Picture admins will see</Text>
+            <Text style={{ color: c.green, fontSize: 12, fontWeight: "700" }}>Sample data only</Text>
+          </View>
+          {previewSrc === undefined ? (
+            <View style={[s.row, { justifyContent: "center", paddingVertical: 18 }]}>
+              <ActivityIndicator size="small" color={c.accent} />
+              <Text style={s.muted}>Drawing preview with sample rows…</Text>
+            </View>
+          ) : previewSrc ? (
+            <Image
+              source={{ uri: previewSrc }}
+              accessibilityLabel={`Sample preview of ${name || doc.name}`}
+              style={{ width: "100%", height: 170, borderRadius: 10, backgroundColor: c.panelAlt }}
+              resizeMode="contain"
+            />
+          ) : (
+            <Text style={s.muted}>No picture will be attached from this computer.</Text>
+          )}
+          <Text style={s.muted}>Made with invented sample values — your real records are never included.</Text>
         </View>
       ) : null}
 

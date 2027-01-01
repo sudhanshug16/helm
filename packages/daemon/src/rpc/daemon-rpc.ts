@@ -380,6 +380,11 @@ export const DaemonMethods = {
   "apps.flagIssue": system(DaemonSystemMethods["apps.flagIssue"], (p, d) => d.apps.runtime.flagIssue(p)),
   "apps.catalogue": system(DaemonSystemMethods["apps.catalogue"], (_p, d, ctx) => d.apps.sync.catalogue(ctx.signal)),
   "apps.install": system(DaemonSystemMethods["apps.install"], (p, d, ctx) => d.apps.sync.install(p, ctx.signal)),
+  "apps.sharePreview": system(DaemonSystemMethods["apps.sharePreview"], async (p, d, ctx) => {
+    const res = await d.appLook.sharePreview({ appId: p.appId, ...(p.pageId ? { pageId: p.pageId } : {}), theme: "light" }, ctx.signal);
+    if (!res) return { preview: null, synthetic: true as const };
+    return { preview: res.dataUri, width: res.width, height: res.height, synthetic: true as const };
+  }),
   "apps.share": system(DaemonSystemMethods["apps.share"], (p, d, ctx) => d.apps.sync.share(p, ctx.signal)),
   "apps.updateCheck": system(DaemonSystemMethods["apps.updateCheck"], (p, d, ctx) => d.apps.sync.updateCheck(p, ctx.signal)),
   "apps.resolveConflict": system(DaemonSystemMethods["apps.resolveConflict"], (p, d) => d.apps.sync.resolveConflict(p)),

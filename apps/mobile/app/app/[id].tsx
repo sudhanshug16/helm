@@ -996,6 +996,7 @@ export default function AppInUseScreen() {
           doc={doc}
           origin={summary.origin}
           offline={isOffline}
+          loadPreview={() => pod.appsApi().sharePreview({ appId }).then((r) => r.preview)}
           onShare={(input) => pod.appsApi().share({ appId, ...input })}
           onClose={() => setShareOpen(false)}
         />

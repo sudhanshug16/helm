@@ -1015,6 +1015,16 @@ export const DaemonSystemMethods = {
     z.object({ summary: AppSummarySchema, doc: AppDocSchema, version: AppVersionSummarySchema }),
     "Install a company app from Helm Hub into this person's local apps.",
   ),
+  "apps.sharePreview": method(
+    z.object({ appId: AppIdSchema, pageId: PageIdSchema.optional() }),
+    z.object({
+      preview: z.string().nullable(),
+      width: z.number().int().positive().optional(),
+      height: z.number().int().positive().optional(),
+      synthetic: z.literal(true),
+    }),
+    "Render a synthetic-data preview picture of an app before sharing it with the company (never includes live user records).",
+  ),
   "apps.share": method(
     z.object({ appId: AppIdSchema, name: z.string().trim().min(1).max(120).optional(), about: z.string().max(500).optional(), audience: z.enum(["everybody", "opt_in"]), words: z.string().max(500).optional() }),
     z.object({ hubAppId: HubAppIdSchema, release: z.number().int().nonnegative(), state: z.enum(["waiting", "live"]), message: z.string() }),

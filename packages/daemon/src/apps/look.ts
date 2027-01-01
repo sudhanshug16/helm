@@ -23,8 +23,10 @@ import {
   STUDIO_METADATA_TOOL,
   STUDIO_RESERVED_TOOLS,
   SANDBOX_SHELL_HEADERS,
+  hashAppDoc,
   pageAllComponentIds,
 } from "@helm/protocol";
+import { buildSamplePageResult } from "./sample-data";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -41,6 +43,11 @@ export const LOOK_TRUST_NOTICE =
 
 export const LOOK_WIDE_VIEWPORT = { width: 1440, height: 900 } as const;
 export const LOOK_NARROW_VIEWPORT = { width: 420, height: 844 } as const;
+export const SHARE_PREVIEW_WIDTH = 1280;
+export const SHARE_PREVIEW_MAX_HEIGHT = 860;
+export const SHARE_PREVIEW_MIN_HEIGHT = 260;
+const SHARE_PREVIEW_CACHE_TTL_MS = 5 * 60_000;
+const SHARE_PREVIEW_CACHE_MAX = 16;
 
 const DEFAULT_LOOK_TIMEOUT_MS = 8_000;
 const BROWSER_IDLE_MS = 25_000;
@@ -1085,6 +1092,7 @@ export class AppLookService {
   private profileDir?: string;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly sharePreviewCache = new Map<string, { at: number; dataUri: string; width: number; height: number }>();
 
   constructor(private readonly opts: AppLookServiceOptions) {}
 
@@ -1140,6 +1148,190 @@ export class AppLookService {
     const run = this.queue.then(() => this.runLook(input, signal));
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  /**
+   * Capture a 1280px-wide, content-cropped PNG preview of an app using ONLY synthetic
+   * invented sample rows (never live user data or cached answers), safe to show in the
+   * Share sheet and attach to Hub approval cards.
+   */
+  async sharePreview(
+    input: { appId?: AppId; doc?: AppDoc; pageId?: PageId; theme?: LookTheme },
+    signal?: AbortSignal,
+  ): Promise<{ dataUri: string; width: number; height: number } | null> {
+    const doc = input.doc ?? (input.appId ? this.opts.apps.store.get(input.appId).doc : undefined);
+    if (!doc) return null;
+    const pageId = input.pageId && doc.pages[input.pageId] ? input.pageId : doc.homePageId;
+    const theme: LookTheme = input.theme ?? "light";
+    const cacheKey = `${hashAppDoc(doc)}:${pageId}:${theme}`;
+    const cached = this.sharePreviewCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < SHARE_PREVIEW_CACHE_TTL_MS) {
+      return { dataUri: cached.dataUri, width: cached.width, height: cached.height };
+    }
+    const run = this.queue.then(() => this.runSharePreview(doc, pageId, theme, cacheKey, signal));
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private async runSharePreview(
+    doc: AppDoc,
+    pageId: PageId,
+    theme: LookTheme,
+    cacheKey: string,
+    signal?: AbortSignal,
+  ): Promise<{ dataUri: string; width: number; height: number } | null> {
+    if (signal?.aborted) return null;
+    const binary = this.detectBinary();
+    if (!binary) return null;
+
+    // PRIVACY INVARIANT: build synthetic sample rows strictly from AppDoc structure.
+    // Never call runtime.page, MCP, or answerCache here.
+    const pageResult = buildSamplePageResult(doc, pageId);
+    const resolvedWebDir = this.resolveWebDir();
+    const useRealPage = Boolean(resolvedWebDir);
+    const html = useRealPage ? "" : renderAppPageHtml(doc, pageId, pageResult, theme);
+
+    let transport: CdpTransport;
+    try {
+      transport = await this.ensureBrowser(binary);
+    } catch {
+      return null;
+    }
+
+    const nonce = `sp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const lookDataJson = JSON.stringify({ doc, pageId, pageResult, theme, crop: true });
+    const webRoot = resolvedWebDir ? resolve(resolvedWebDir) : null;
+    const htmlServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === `/__look-data/${nonce}`) {
+          return new Response(lookDataJson, {
+            headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        if (webRoot) {
+          const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+          const safe = resolve(webRoot, relPath);
+          if (safe.startsWith(webRoot) && existsSync(safe)) {
+            return new Response(Bun.file(safe), {
+              headers: {
+                "cache-control": "no-store",
+                ...(relPath === "app-sandbox.html" ? SANDBOX_SHELL_HEADERS : {}),
+              },
+            });
+          }
+          return new Response(Bun.file(join(webRoot, "index.html")), {
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        if (url.pathname === `/${nonce}`) {
+          return new Response(html, {
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    let targetId: string | undefined;
+    try {
+      const created = await transport.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+      targetId = created.targetId;
+      const { sessionId } = await transport.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+      await transport.send("Page.enable", {}, sessionId);
+      await transport.send("Emulation.setDeviceMetricsOverride", {
+        width: SHARE_PREVIEW_WIDTH,
+        height: SHARE_PREVIEW_MAX_HEIGHT,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, sessionId);
+
+      let resolveLoad!: () => void;
+      const loaded = new Promise<void>((res) => { resolveLoad = res; });
+      const loadTimer = setTimeout(() => resolveLoad(), 5000);
+      transport.onEvent((ev) => {
+        if (ev.sessionId === sessionId && ev.method === "Page.loadEventFired") resolveLoad();
+      });
+      const targetUrl = useRealPage
+        ? `http://127.0.0.1:${htmlServer.port}/?appLook=${encodeURIComponent(nonce)}`
+        : `http://127.0.0.1:${htmlServer.port}/${nonce}`;
+      await transport.send("Page.navigate", { url: targetUrl }, sessionId);
+      await loaded;
+      clearTimeout(loadTimer);
+
+      // Wait until React AppPageView is mounted AND visible content is painted.
+      await transport.send("Runtime.evaluate", {
+        expression: useRealPage
+          ? `new Promise((resolve) => {
+              const deadline = Date.now() + 5000;
+              const check = () => {
+                const ready = document.documentElement.dataset.appLookReady;
+                const box = document.querySelector('[data-app-look-content]');
+                const hasHeight = box && box.getBoundingClientRect().height > 40;
+                if ((ready && (hasHeight || ready === 'error')) || Date.now() > deadline) {
+                  requestAnimationFrame(() => requestAnimationFrame(resolve));
+                } else {
+                  setTimeout(check, 25);
+                }
+              };
+              check();
+            })`
+          : "new Promise(r => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 60))",
+        awaitPromise: true,
+      }, sessionId);
+
+      // Measure natural content height so short apps are tightly cropped without huge empty white space.
+      const heightRes = await transport.send<{ result?: { value?: number } }>("Runtime.evaluate", {
+        expression: `(() => {
+          const el = document.querySelector('[data-app-look-content]') || document.querySelector('.app-shell') || document.body;
+          if (!el) return ${SHARE_PREVIEW_MAX_HEIGHT};
+          const rect = el.getBoundingClientRect();
+          const h = Math.max(Math.ceil(rect.bottom), Math.ceil(el.scrollHeight));
+          return h > 0 ? h : ${SHARE_PREVIEW_MAX_HEIGHT};
+        })()`,
+        returnByValue: true,
+      }, sessionId);
+
+      const rawHeight = Number(heightRes.result?.value ?? SHARE_PREVIEW_MAX_HEIGHT);
+      const cropHeight = Math.max(
+        SHARE_PREVIEW_MIN_HEIGHT,
+        Math.min(SHARE_PREVIEW_MAX_HEIGHT, Math.ceil(rawHeight) + 20),
+      );
+      await transport.send("Emulation.setDeviceMetricsOverride", {
+        width: SHARE_PREVIEW_WIDTH,
+        height: cropHeight,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, sessionId);
+      await transport.send("Runtime.evaluate", {
+        expression: "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        awaitPromise: true,
+      }, sessionId);
+
+      const shot = await transport.send<{ data: string }>("Page.captureScreenshot", {
+        format: "png",
+        fromSurface: true,
+        clip: { x: 0, y: 0, width: SHARE_PREVIEW_WIDTH, height: cropHeight, scale: 1 },
+      }, sessionId);
+      if (!shot.data) return null;
+      const dataUri = `data:image/png;base64,${shot.data}`;
+      if (dataUri.length > 512 * 1024) return null;
+
+      if (this.sharePreviewCache.size >= SHARE_PREVIEW_CACHE_MAX) {
+        const oldestKey = this.sharePreviewCache.keys().next().value;
+        if (oldestKey) this.sharePreviewCache.delete(oldestKey);
+      }
+      this.sharePreviewCache.set(cacheKey, { at: Date.now(), dataUri, width: SHARE_PREVIEW_WIDTH, height: cropHeight });
+      this.bumpIdle();
+      return { dataUri, width: SHARE_PREVIEW_WIDTH, height: cropHeight };
+    } catch {
+      return null;
+    } finally {
+      if (targetId) await transport.send("Target.closeTarget", { targetId }).catch(() => {});
+      htmlServer.stop(true);
+    }
   }
 
   private async runLook(input: AppLookInput, signal?: AbortSignal): Promise<AppLookResult> {

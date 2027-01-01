@@ -110,6 +110,7 @@ export function appsApi(callSystem: CallSystemFn) {
     flagIssue: (input: Params<"apps.flagIssue">, signal?: AbortSignal) => callSystem("apps.flagIssue", input, signal),
     catalogue: (signal?: AbortSignal) => callSystem("apps.catalogue", {}, signal),
     install: (hubAppId: Params<"apps.install">["hubAppId"], signal?: AbortSignal) => callSystem("apps.install", { hubAppId }, signal),
+    sharePreview: (input: Params<"apps.sharePreview">, signal?: AbortSignal) => callSystem("apps.sharePreview", input, signal),
     share: (input: Params<"apps.share">, signal?: AbortSignal) => callSystem("apps.share", input, signal),
     updateCheck: (input: Params<"apps.updateCheck"> = {}, signal?: AbortSignal) => callSystem("apps.updateCheck", input, signal),
     resolveConflict: (input: Params<"apps.resolveConflict">, signal?: AbortSignal) => callSystem("apps.resolveConflict", input, signal),
@@ -203,7 +204,7 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   // Unified Apps & Company Setup (MCP reads/writes and Hub sync).
   "apps.page": 45_000, "apps.action": 100_000, "apps.autoPage": 45_000, "apps.check": 45_000,
   "apps.connections": 30_000, "apps.recordHistory": 30_000, "apps.recordComments": 30_000,
-  "apps.catalogue": 30_000, "apps.install": 30_000, "apps.share": 60_000, "apps.updateCheck": 45_000,
+  "apps.catalogue": 30_000, "apps.install": 30_000, "apps.sharePreview": 30_000, "apps.share": 60_000, "apps.updateCheck": 45_000,
   "company.setup.status": 30_000, "company.setup.sync": 60_000, "company.setup.give": 60_000,
   "company.setup.releases": 30_000, "company.approvals.list": 30_000, "company.approvals.decide": 30_000,
   "system.update_check": 35_000, "system.update_apply": 35_000,

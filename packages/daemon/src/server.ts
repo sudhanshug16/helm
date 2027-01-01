@@ -862,16 +862,13 @@ export class HelmDaemon {
       ...(this.opts.which ? { which: this.opts.which } : {}),
       dataDir: this.config.dataDir,
       purgeAppCache: () => this.apps.runtime.purgeCache(),
-      captureScreenshots: async (appId) => {
+      captureScreenshots: async (_appId, doc) => {
         try {
-          const looked = await Promise.race([
-            self.appLook.look({ appId, size: "wide", theme: "light" }),
+          const preview = await Promise.race([
+            self.appLook.sharePreview({ doc, theme: "light" }),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
           ]);
-          const b64 = looked?.screenshot?.base64;
-          if (!b64) return [];
-          const uri = `data:image/png;base64,${b64}`;
-          return uri.length <= 512 * 1024 ? [uri] : [];
+          return preview?.dataUri ? [preview.dataUri] : [];
         } catch {
           return [];
         }
