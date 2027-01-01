@@ -1430,7 +1430,7 @@ export class CodexAppServerRunner {
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */
   private publishToolCall(turn: Turn, id: string): void {
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id), turn.order.placeOf(id));
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id), turn.order?.placeOf(id));
   }
 
   /** Live run telemetry via the run summary (`run.updated`), throttled. */

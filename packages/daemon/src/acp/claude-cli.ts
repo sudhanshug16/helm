@@ -1088,7 +1088,7 @@ export class ClaudeCliRunner {
     let call = turn.toolCalls.get(id);
     // For another agent the next message waits for it.
     if (call?.background && !this.sameAgent(turn)) call = { ...call, background: false };
-    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, call, turn.order.placeOf(id));
+    publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, call, turn.order?.placeOf(id));
   }
 
   private emitText(turn: Turn, text: string): void {
