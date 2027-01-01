@@ -187,7 +187,7 @@ export function activePodName(state: { pods: { id: string; name: string }[]; con
 export interface PodMachineLabel {
   /** `"this machine"` for this computer's local pod, otherwise the pod's display name (or short id). */
   label: string;
-  /** Detailed hover text (e.g. `This machine (sudhanshu-mba.local)` or `cloud-pod (pod_01...)`). */
+  /** Detailed hover text (e.g. `This machine (studio.local)` or `cloud-pod (pod_01...)`). */
   title: string;
   isLocal: boolean;
 }

@@ -141,32 +141,32 @@ describe("mesh peer loopback MCP relay (two live pods)", () => {
 describe("mesh MCP relay helpers", () => {
   const pods: MeshMcpPeerAccess["pods"] = [
     { id: "pod_self", name: "laptop.local", baseUrl: "http://100.64.0.1:4242", status: "online" },
-    { id: "pod_jalebi", name: "jalebi", tailscaleIp: "100.75.158.99", baseUrl: "http://100.75.158.99:4242", status: "online" },
-    { id: "pod_mba", name: "sudhanshu-mba.local", baseUrl: "http://100.64.0.9:4242", status: "online" },
+    { id: "pod_cloud-box", name: "cloud-box", tailscaleIp: "100.64.0.9", baseUrl: "http://100.64.0.9:4242", status: "online" },
+    { id: "pod_mba", name: "studio.local", baseUrl: "http://100.64.0.9:4242", status: "online" },
   ];
   const peers = [
-    { baseUrl: "http://100.75.158.99:4242", podId: "pod_jalebi", podName: "jalebi", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
-    { baseUrl: "http://100.64.0.9:4242", podId: "pod_mba", podName: "sudhanshu-mba.local", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
+    { baseUrl: "http://100.64.0.9:4242", podId: "pod_cloud-box", podName: "cloud-box", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
+    { baseUrl: "http://100.64.0.9:4242", podId: "pod_mba", podName: "studio.local", failures: 0, lastOkAt: "2026-12-18T00:00:00Z" },
   ];
 
   test("matchMeshPeerForHost: tailscale IP, pod name, .local, first DNS label; never loopback or self", () => {
-    expect(matchMeshPeerForHost("100.75.158.99", pods, peers, "pod_self")?.podName).toBe("jalebi");
-    expect(matchMeshPeerForHost("JALEBI.", pods, peers, "pod_self")?.podName).toBe("jalebi");
-    expect(matchMeshPeerForHost("jalebi.skate-liberty.ts.net", pods, peers, "pod_self")).toEqual({ podId: "pod_jalebi", podName: "jalebi", baseUrl: "http://100.75.158.99:4242" });
-    expect(matchMeshPeerForHost("sudhanshu-mba", pods, peers, "pod_self")?.podId).toBe("pod_mba");
-    expect(matchMeshPeerForHost("sudhanshu-mba.local", pods, peers, "pod_self")?.podId).toBe("pod_mba");
+    expect(matchMeshPeerForHost("100.64.0.9", pods, peers, "pod_self")?.podName).toBe("cloud-box");
+    expect(matchMeshPeerForHost("CLOUD-BOX.", pods, peers, "pod_self")?.podName).toBe("cloud-box");
+    expect(matchMeshPeerForHost("cloud-box.example-net.ts.net", pods, peers, "pod_self")).toEqual({ podId: "pod_cloud-box", podName: "cloud-box", baseUrl: "http://100.64.0.9:4242" });
+    expect(matchMeshPeerForHost("studio", pods, peers, "pod_self")?.podId).toBe("pod_mba");
+    expect(matchMeshPeerForHost("studio.local", pods, peers, "pod_self")?.podId).toBe("pod_mba");
     expect(matchMeshPeerForHost("127.0.0.1", pods, peers, "pod_self")).toBeUndefined();
     expect(matchMeshPeerForHost("localhost", pods, peers, "pod_self")).toBeUndefined();
     expect(matchMeshPeerForHost("[::1]", pods, peers, "pod_self")).toBeUndefined();
-    expect(matchMeshPeerForHost("jalebi", pods, peers, "pod_jalebi")).toBeUndefined();
+    expect(matchMeshPeerForHost("cloud-box", pods, peers, "pod_cloud-box")).toBeUndefined();
     expect(matchMeshPeerForHost("other-box", pods, peers, "pod_self")).toBeUndefined();
-    const offline: MeshMcpPeerAccess["pods"] = pods.map((p) => p.id === "pod_jalebi" ? { ...p, status: "offline" } : p);
-    expect(matchMeshPeerForHost("jalebi", offline, peers, "pod_self")).toBeUndefined();
+    const offline: MeshMcpPeerAccess["pods"] = pods.map((p) => p.id === "pod_cloud-box" ? { ...p, status: "offline" } : p);
+    expect(matchMeshPeerForHost("cloud-box", offline, peers, "pod_self")).toBeUndefined();
   });
 
   test("isMcpConnectionError: connection failures yes; aborts and HTTP status errors no", () => {
     expect(isMcpConnectionError(Object.assign(new Error("x"), { code: "ECONNREFUSED" }))).toBe(true);
-    expect(isMcpConnectionError(new Error("connect ECONNREFUSED 100.75.158.99:3773"))).toBe(true);
+    expect(isMcpConnectionError(new Error("connect ECONNREFUSED 100.64.0.9:3773"))).toBe(true);
     expect(isMcpConnectionError(new TypeError("fetch failed", { cause: Object.assign(new Error("x"), { code: "ENOTFOUND" }) }))).toBe(true);
     expect(isMcpConnectionError(new Error("Unable to connect. Is the computer able to access the url?"))).toBe(true);
     expect(isMcpConnectionError(new DOMException("aborted", "AbortError"))).toBe(false);
@@ -198,13 +198,13 @@ describe("mesh MCP relay helpers", () => {
     };
     let t = 0;
     const wrapped = createMeshAwareMcpFetch({ baseFetch, getPeers: () => access, now: () => t });
-    const url = "http://jalebi.skate-liberty.ts.net:3773/mcp?x=1";
+    const url = "http://cloud-box.example-net.ts.net:3773/mcp?x=1";
 
     const first = await wrapped.fetch(url, { method: "POST", headers: new Headers({ authorization: "Bearer a", "x-other": "dropped" }), body: "{}" });
-    expect(await first.text()).toBe("relayed:http://127.0.0.1:3773/mcp?x=1:jalebi.skate-liberty.ts.net:3773");
+    expect(await first.text()).toBe("relayed:http://127.0.0.1:3773/mcp?x=1:cloud-box.example-net.ts.net:3773");
     expect(first.headers.get("set-cookie")).toBeNull();
     expect((relayed[0] as { headers: Record<string, string> }).headers).toMatchObject({ authorization: "Bearer a" });
-    expect(wrapped.relayPeerFor(url)).toBe("jalebi");
+    expect(wrapped.relayPeerFor(url)).toBe("cloud-box");
     expect(direct).toHaveLength(1);
 
     // Cached: the relay goes first, no direct attempt.
@@ -222,14 +222,14 @@ describe("mesh MCP relay helpers", () => {
     directUp = false;
     relayUp = true;
     await wrapped.fetch(url, { method: "POST", body: "{}" });
-    expect(wrapped.relayPeerFor(url)).toBe("jalebi");
+    expect(wrapped.relayPeerFor(url)).toBe("cloud-box");
     t += 61_000;
     expect(wrapped.relayPeerFor(url)).toBeUndefined();
 
     // Loopback / https / unknown hosts never relay.
     const before = relayed.length;
     await expect(wrapped.fetch("http://127.0.0.1:3773/mcp")).rejects.toThrow("ECONNREFUSED");
-    await expect(wrapped.fetch("https://jalebi.skate-liberty.ts.net/mcp")).rejects.toThrow("ECONNREFUSED");
+    await expect(wrapped.fetch("https://cloud-box.example-net.ts.net/mcp")).rejects.toThrow("ECONNREFUSED");
     await expect(wrapped.fetch("http://unknown-host:3773/mcp")).rejects.toThrow("ECONNREFUSED");
     expect(relayed.length).toBe(before);
   });

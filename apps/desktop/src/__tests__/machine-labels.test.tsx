@@ -59,14 +59,14 @@ describe("podMachineLabel", () => {
     const state = {
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "sudhanshu-mba.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
       podNames: { [podHistorical]: "debian-vm" },
-      podConfig: { pods: [{ baseUrl: "http://127.0.0.1:4242", podId: podMac, name: "sudhanshu-mba.local", isLocal: true }] },
+      podConfig: { pods: [{ baseUrl: "http://127.0.0.1:4242", podId: podMac, name: "studio.local", isLocal: true }] },
     };
 
     expect(podMachineLabel(podMac, state)).toEqual({
       label: "this machine",
-      title: "This machine (sudhanshu-mba.local)",
+      title: "This machine (studio.local)",
       isLocal: true,
     });
     expect(podMachineLabel(podCloud, state)).toEqual({
@@ -106,7 +106,7 @@ describe("Machine labels across chat UI", () => {
     renderState({
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "sudhanshu-mba.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
       podNames: { [podHistorical]: "debian-vm" },
       threads: [{ id: threadId, kind: "side_chat", roleId: "agt_00000000000000000000000001", title: "Chat", status: "active", unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as never],
       messages: { [threadId]: [ownerLocal, agentRemote, agentLegacy, ownerHistorical] },
@@ -120,7 +120,7 @@ describe("Machine labels across chat UI", () => {
     expect(html.match(/data-message-machine="/g)).toHaveLength(4);
     expect(html).toContain('data-message-machine="local"');
     expect(html).toContain(">this machine<");
-    expect(html).toContain('title="This machine (sudhanshu-mba.local)"');
+    expect(html).toContain('title="This machine (studio.local)"');
     expect(html).toContain(">cloud-pod<");
     expect(html).toContain(">debian-vm<");
   });
@@ -143,7 +143,7 @@ describe("Machine labels across chat UI", () => {
     renderState({
       origin: "http://127.0.0.1:4242",
       connectedPodId: podMac,
-      pods: [podNode(podMac, "sudhanshu-mba.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
+      pods: [podNode(podMac, "studio.local", "http://127.0.0.1:4242"), podNode(podCloud, "cloud-pod", "https://helm.noscrubs.dev/pods/me")],
       runs: [failed, active],
     });
 
