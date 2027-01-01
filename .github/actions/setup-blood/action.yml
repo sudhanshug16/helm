@@ -1,0 +1,15 @@
+name: Set up Blood
+description: The compiler of the small Mac app, in the one version that apps/mac/package.blood names. Apple silicon only.
+runs:
+  using: composite
+  steps:
+    # The archive as it came. The script checks it against apps/mac/blood.sha256 each time, also when it comes from here.
+    - uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/blood/*.tar.gz
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/mac/blood.sha256') }}
+
+    - shell: bash
+      run: |
+        set -euo pipefail
+        apps/mac/scripts/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
