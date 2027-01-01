@@ -4,21 +4,26 @@ import {
   CHAT_UI_MAX_PAYLOAD_BYTES,
   ChatUiPayload,
   HelmShowInput,
+  skillToolMatch,
   validateHelmShowInput,
   type ChatUi,
+  type ChatUiAction,
+  type ChatUiId,
   type PageId,
 } from "@helm/protocol";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAttachmentId, type AttachmentStore } from "../attachments/store";
 import type { StudioService } from "../studio/service";
+import { isToolCallableByApp } from "../tools/mcp-apps";
 import type { McpClientManager } from "../tools/mcp-client";
 import { errorMessage } from "../util/log";
-import type { ToolRegistry } from "./tool-registry";
+import { roleAllowsMcpServer } from "./mcp-access";
+import { workerToolScope, type ToolRegistry } from "./tool-registry";
 
 /** Two-sentence system prompt guidance for `helm_show`. */
 export const HELM_SHOW_PROMPT_RULE =
-  "Use `helm_show` when seeing beats reading (tables, charts, forms, small interactive views, or a live piece of a Helm app). Keep the words of your answer in the chat message itself, and always supply a clear plain-text or Markdown `fallback`.";
+  "Use `helm_show` when seeing beats reading: tables, charts, metrics, forms, small interactive HTML views, or a live piece of a Helm app. Keep the words of your answer in the chat message itself, and always supply a clear plain-text or Markdown `fallback` with the key takeaways.";
 
 const UI_BLOB_PREFIX = "att_ui_";
 
@@ -85,9 +90,12 @@ export function registerChatUiTools(tools: ToolRegistry, deps: ChatUiToolDeps): 
     name: "helm_show",
     title: "Show inline UI",
     description: [
-      "Render an inline view inside this chat turn (table, chart, metrics, form, self-contained HTML sandbox, or a live piece of a Helm app).",
-      'Pass title, required plain-text/Markdown fallback, kind ("blocks" | "html" | "app"), and matching content (blocks, html + optional data, or app: { appId, pageId?, params? }).',
-      "Keep the words of your answer in the chat reply itself; helm_show adds a visual view and returns `shown as ui_…` plus any warnings about what would look broken.",
+      "Render an inline view inside this chat turn.",
+      'Pass title, a concise plain-text/Markdown fallback summarizing the key facts (used on phone, search, Slack, and later turns), kind ("blocks" | "html" | "app"), and matching content:',
+      '- kind "blocks": blocks[] using header, metrics ({ items: [{ label, value, delta?, tone? }] }), filters, table ({ columns: [{ key, label, kind? }], rows }), detail, form, chart ({ chartType: "bar"|"line"|"sparkline", data, xKey, yKey (numeric), valueSuffix? }), markdown, or alert.',
+      '- kind "html": self-contained HTML/CSS/SVG/JS (no external URLs, no fetch, no cookies/localStorage; use Helm CSS vars --c-fg, --c-fg-2, --c-surface, --c-line, --c-info, --c-ok, --c-warn, --c-bad for dark+light) plus optional data (read via window.helmApp.initialData).',
+      '- kind "app": app: { appId, pageId?, params? }.',
+      "Declare any interactive buttons/forms in actions: [{ name, server, tool, confirm? }]. Keep the words of your answer in the chat reply; helm_show returns `shown as ui_…` plus warnings about anything that would look broken.",
     ].join(" "),
     input: HelmShowInput,
     validate: (raw) => {
@@ -177,4 +185,139 @@ export function registerChatUiTools(tools: ToolRegistry, deps: ChatUiToolDeps): 
       return warnings.length ? `${line}\nWarnings:\n${warnings.map((w) => `- ${w}`).join("\n")}` : line;
     },
   });
+}
+
+export type ChatUiActionOutcome =
+  | {
+      status: "confirm_required";
+      summary: {
+        action: string;
+        server: string;
+        tool: string;
+        toolTitle?: string;
+        description?: string;
+        arguments: Record<string, unknown>;
+        readOnly: false;
+      };
+    }
+  | {
+      status: "ok";
+      result: unknown;
+    };
+
+/**
+ * Execute an action declared on a stored `ChatUi` (or an app-visible tool on an `mcp_app`'s server).
+ * Enforces:
+ * 1. The UI exists and the action is explicitly declared (or app-visible on the same MCP server).
+ * 2. The chat's role and worker scope are allowed to call that server/tool (never owner-only tools).
+ * 3. Every action that is NOT authoritatively read-only (or has `confirm: true`) returns
+ *    `confirm_required` with Helm's own summary until `confirmed: true` is sent by Helm's parent modal.
+ */
+export async function executeChatUiAction(
+  params: { uiId: ChatUiId; action: string; arguments: Record<string, unknown>; confirmed: boolean },
+  deps: { core: HelmCore; attachments: AttachmentStore; tools: ToolRegistry; mcpClients: McpClientManager },
+): Promise<ChatUiActionOutcome> {
+  const rawUi = deps.core.chatUis.get(params.uiId);
+  if (!rawUi) throw new Error(`Unknown UI view "${params.uiId}".`);
+  const ui = resolveChatUiPayload(rawUi, deps.attachments);
+
+  const declared: ChatUiAction | undefined = ui.payload.actions?.find((a) => a.name === params.action);
+  let targetServer: string;
+  let targetTool: string;
+  let declaredConfirm = false;
+
+  if (declared) {
+    targetServer = declared.server;
+    targetTool = declared.tool;
+    declaredConfirm = declared.confirm === true;
+  } else if (ui.kind === "mcp_app" && ui.payload.mcpServer) {
+    targetServer = ui.payload.mcpServer;
+    targetTool = params.action;
+    const discovered = deps.mcpClients.cachedTools(targetServer) ?? await deps.mcpClients.discoverTools(targetServer);
+    const info = discovered.find((t) => t.name === targetTool);
+    if (!info) throw new Error(`Action "${params.action}" is not exposed by "${targetServer}".`);
+    if (!isToolCallableByApp(info)) {
+      throw new Error(`Tool "${targetTool}" on "${targetServer}" cannot be called from a UI view.`);
+    }
+  } else {
+    throw new Error(`Action "${params.action}" is not allowed on this view.`);
+  }
+
+  const thread = deps.core.getThread(ui.threadId);
+  const roleId = thread?.roleId ?? deps.core.getDefaultRoleId();
+  const role = roleId ? deps.core.getRole(roleId) : undefined;
+  const scope = workerToolScope(deps.core, thread?.handoff);
+
+  if (targetServer === "helm") {
+    const helmTool = deps.tools.get(targetTool);
+    if (!helmTool) throw new Error(`Helm tool "${targetTool}" is not available.`);
+    if (helmTool.ownerOnly) throw new Error(`Helm tool "${targetTool}" is not allowed from a chat view.`);
+    if (helmTool.enabled?.() === false) throw new Error(helmTool.disabledMessage ?? `Helm tool "${targetTool}" is disabled.`);
+    if (scope && !scope.some((pattern) => skillToolMatch(pattern, targetTool))) {
+      throw new Error(`This chat is not allowed to call "${targetTool}".`);
+    }
+    const isReadOnly = helmTool.readOnly === true;
+    const needsConfirm = declaredConfirm || !isReadOnly;
+    if (needsConfirm && !params.confirmed) {
+      return {
+        status: "confirm_required",
+        summary: {
+          action: params.action,
+          server: "helm",
+          tool: targetTool,
+          toolTitle: helmTool.title,
+          description: helmTool.description,
+          arguments: params.arguments,
+          readOnly: false,
+        },
+      };
+    }
+    const invoked = await deps.tools.invoke(targetTool, params.arguments, {
+      ...(roleId ? { roleId } : {}),
+      threadId: ui.threadId,
+      ...(ui.runId ? { runId: ui.runId } : {}),
+      requester: { type: "owner", id: "owner", name: "Owner" },
+    });
+    if (invoked.status === "denied") throw new Error(invoked.reason);
+    if (invoked.status === "error") throw new Error(invoked.error);
+    return { status: "ok", result: invoked.output };
+  }
+
+  // External MCP server
+  const srv = deps.mcpClients.get(targetServer);
+  if (!srv || srv.enabled === false) throw new Error(`Connection "${targetServer}" is not enabled.`);
+  if (role && !roleAllowsMcpServer(role, targetServer)) {
+    throw new Error(`This chat is not allowed to use "${targetServer}".`);
+  }
+  if (scope && !scope.some((pattern) => skillToolMatch(pattern, "mcp_call"))) {
+    throw new Error(`This chat is not allowed to call external connections.`);
+  }
+
+  let toolInfo = deps.mcpClients.cachedTools(targetServer)?.find((t) => t.name === targetTool);
+  if (!toolInfo) {
+    try {
+      toolInfo = (await deps.mcpClients.discoverTools(targetServer)).find((t) => t.name === targetTool);
+    } catch {
+      // Unknown tool annotations default to NOT read-only (must ask!).
+    }
+  }
+  const annotations = toolInfo?.annotations;
+  const isReadOnly = annotations?.readOnlyHint === true && annotations?.destructiveHint !== true;
+  const needsConfirm = declaredConfirm || !isReadOnly;
+  if (needsConfirm && !params.confirmed) {
+    return {
+      status: "confirm_required",
+      summary: {
+        action: params.action,
+        server: targetServer,
+        tool: targetTool,
+        ...(toolInfo?.description ? { description: toolInfo.description } : {}),
+        arguments: params.arguments,
+        readOnly: false,
+      },
+    };
+  }
+
+  const raw = await deps.mcpClients.callTool(targetServer, targetTool, params.arguments);
+  return { status: "ok", result: raw };
 }

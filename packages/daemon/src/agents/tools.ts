@@ -42,6 +42,7 @@ import type { SlackConnector } from "../events/connectors/slack";
 import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
 import type { CliRunner } from "../tools/cli-runner";
+import { captureMcpAppUi, isToolVisibleToModel } from "../tools/mcp-apps";
 import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
@@ -1122,7 +1123,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
           continue;
         }
         try {
-          const tools = await s.mcp.discoverTools(m.id);
+          const tools = (await s.mcp.discoverTools(m.id)).filter(isToolVisibleToModel);
           const wanted = i.tool?.trim();
           if (wanted) {
             const exact = tools.filter((x) => x.name === wanted);
@@ -1172,6 +1173,34 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       if (raw.isError && /schema|argument|parameter|property|required|unknown (?:tool|or hidden field)|invalid_input/i.test(JSON.stringify(out).slice(0, 2_000))) {
         const usage = await toolUsage(s.mcp, i.server, i.tool);
         if (usage) out.usage = usage;
+      }
+      if (!raw.isError && ctx.threadId) {
+        try {
+          let cached = s.mcp.cachedTools(i.server)?.find((t) => t.name === i.tool);
+          if (!cached && !s.mcp.cachedTools(i.server)) {
+            const discovered = await s.mcp.discoverTools(i.server).catch(() => []);
+            cached = discovered.find((t) => t.name === i.tool);
+          }
+          const captured = await captureMcpAppUi({
+            server: i.server,
+            tool: i.tool,
+            toolInfo: cached,
+            args: i.arguments,
+            result: raw,
+            mcp: s.mcp,
+            core,
+            attachments: s.attachments,
+            ctx,
+          });
+          if (captured) {
+            out.uiId = captured.ui.id;
+            if (captured.blockedDomains.length) {
+              out.uiNotice = `External network addresses requested by ${i.server} (${captured.blockedDomains.join(", ")}) are blocked in this version.`;
+            }
+          }
+        } catch {
+          // MCP App view loading is progressive enhancement; never fail the tool call itself.
+        }
       }
       try {
         const helmAutoWatch = autoWatchT3(s, i.server, i.tool, i.arguments, raw, ctx);
