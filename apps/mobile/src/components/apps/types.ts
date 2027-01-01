@@ -3,7 +3,7 @@ import type {
   ComponentId, PageId, QueryId, StudioColumn, StudioFormat, StudioInputValue, StudioLink, StudioResolvedLink,
   StudioRow, StudioScalar, StudioTableComponent, StudioTone,
 } from "@helm/protocol";
-import { readField } from "@helm/protocol";
+import { detectMoneyField, formatDisplayNumber, readField, statusTone } from "@helm/protocol";
 import type { ThemeColors } from "../../lib/theme";
 import type { Tone } from "../ui";
 import { parseDate } from "../../lib/dates";
@@ -130,17 +130,35 @@ export function formatNumber(n: number): string {
     : n.toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 
-export function displayValue(value: unknown, format?: StudioFormat): string {
+export function displayValue(
+  value: unknown,
+  format?: StudioFormat,
+  fieldHint?: { field?: string; label?: string; currency?: unknown },
+): string {
   if (value === undefined || value === null || value === "") return "—";
   if (format === "date" || format === "datetime") {
     const date = typeof value === "string" || typeof value === "number" ? parseDate(value) : undefined;
     if (date && !Number.isNaN(date.getTime())) {
-      return format === "date"
-        ? date.toLocaleDateString()
-        : date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      const sameYear = date.getFullYear() === new Date().getFullYear();
+      const day = date.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        ...(sameYear ? {} : { year: "numeric" }),
+      });
+      if (format === "date") return day;
+      const time = date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+      return `${day} · ${time}`;
     }
   }
-  if (format === "number") {
+  if (format === "number" || (typeof value === "number" && fieldHint?.field)) {
+    const money = fieldHint ? detectMoneyField(fieldHint.field ?? "", fieldHint.label ?? "", fieldHint.currency) : { isMoney: false, isCents: false };
+    if (money.isMoney) {
+      return formatDisplayNumber(value, {
+        fractionDigits: 2,
+        ...(money.currency ? { currency: money.currency } : {}),
+        ...(money.isCents ? { isCents: true } : {}),
+      });
+    }
     const n = toNumber(value);
     if (n !== undefined) return formatNumber(n);
   }
@@ -155,12 +173,15 @@ export function displayValue(value: unknown, format?: StudioFormat): string {
   return str;
 }
 
+/** Shared status -> colour mapping across desktop, phone, chat views, and Hub. */
 export function badgeToneFor(value: unknown): Tone {
-  const s = String(value ?? "").toLowerCase();
-  if (/(deliver|done|complete|paid|active|ready|approved|ok|pass|confirmed|attended)/.test(s)) return "green";
-  if (/(late|fail|cancel|overdue|urgent|error|reject|blocked|problem|missing|no_show|missed)/.test(s)) return "red";
-  if (/(pend|wait|hold|pickup|wash|fold|pack|transit|out_for|in_progress|scheduled|warning|high|rush)/.test(s)) return "gold";
-  return "accent";
+  switch (statusTone(value)) {
+    case "ok": return "green";
+    case "bad": return "red";
+    case "warn": return "gold";
+    case "info": return "accent";
+    default: return "neutral";
+  }
 }
 
 export function toneOf(tone: StudioTone | undefined): Tone {

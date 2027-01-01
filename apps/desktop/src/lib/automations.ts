@@ -2,7 +2,7 @@ import type {
   HubNPlusOneWarning, IssueAttachment, IssueKind, IssueReportInput, IssueSeverity, AutomationLogEntry, AutomationRunRecord, AutomationRunTelemetry,
   AutomationSource, AutomationSummary, AutomationUiActionDef, AutomationUiColumnKind, AutomationUiField, AutomationUiTone,
 } from "@helm/protocol";
-import { slugify } from "@helm/protocol";
+import { slugify, statusTone } from "@helm/protocol";
 import type { Tone } from "../components/ui";
 import { parseDate } from "./presentation";
 
@@ -66,14 +66,10 @@ export function formatCell(value: unknown, kind: AutomationUiColumnKind = "text"
   return String(value);
 }
 
-/** Badge tone guessed from a status-like cell value. */
+/** Badge tone guessed from a status-like cell value (shared Helm status -> colour rule). */
 export function badgeTone(value: unknown): Tone {
-  const text = String(value ?? "").toLowerCase();
-  if (/^(ok|active|done|success|succeeded|paid|healthy|enabled|resolved|open|live|yes|true)$/.test(text)) return "ok";
-  if (/(error|fail|failed|danger|blocked|cancel|cancelled|deactivated|disabled|overdue|critical|false)/.test(text)) return "bad";
-  if (/(warn|pending|waiting|review|paused|degraded|stale|medium|high)/.test(text)) return "warn";
-  if (/(info|new|draft|queued|running|acknowledged)/.test(text)) return "info";
-  return "quiet";
+  const tone = statusTone(value);
+  return tone === "neutral" ? "quiet" : tone;
 }
 
 /* ------------------------------ tables ------------------------------ */

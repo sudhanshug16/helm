@@ -25,6 +25,7 @@ import {
   SANDBOX_SHELL_HEADERS,
   hashAppDoc,
   pageAllComponentIds,
+  statusTone,
 } from "@helm/protocol";
 import { buildSamplePageResult } from "./sample-data";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -387,12 +388,13 @@ function humanizeBadge(raw: unknown): string {
 }
 
 function badgeToneClass(raw: unknown): string {
-  const lower = String(raw ?? "").toLowerCase();
-  if (/late|overdue|cancel|fail|error|urgent|rush|vip|danger|blocked|high|no_show/.test(lower)) return "badge-danger";
-  if (/wash|out_for|in_progress|progress|route|assigned|scheduled|open/.test(lower)) return "badge-accent";
-  if (/warn|pending|waiting|hold|delayed|medium/.test(lower)) return "badge-warning";
-  if (/done|deliver|complete|ready|paid|active|attend|ok|success/.test(lower)) return "badge-success";
-  return "badge-neutral";
+  switch (statusTone(raw)) {
+    case "bad": return "badge-danger";
+    case "info": return "badge-accent";
+    case "warn": return "badge-warning";
+    case "ok": return "badge-success";
+    default: return "badge-neutral";
+  }
 }
 
 function formatCellValue(value: unknown, format?: string): string {

@@ -62,7 +62,8 @@ var HelmUsage = (function () {
   function trim(v) { var s = v.toFixed(Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 10 ? 1 : 2); return s.indexOf(".") >= 0 ? s.replace(/\.?0+$/, "") : s; }
   function usd(n) {
     var v = Number(n || 0), a = Math.abs(v);
-    return (v < 0 ? "-$" : "$") + (a >= 100 ? a.toFixed(0) : a >= 1 ? a.toFixed(2) : a.toFixed(4));
+    if (a === 0) return "$0.00";
+    return (v < 0 ? "-$" : "$") + (a >= 0.01 ? a.toFixed(2) : a.toFixed(4));
   }
   function pct(rate, digits) { return rate == null || !isFinite(rate) ? DASH : (rate * 100).toFixed(digits == null ? 1 : digits) + "%"; }
   function msLabel(v) {

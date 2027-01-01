@@ -31,17 +31,17 @@ export const THEME_MODE_KEY = "helm.theme.mode";
 export const darkColors: ThemeColors = {
   bg: "#090a0d", panel: "#13161d", panelAlt: "#1a1e27", line: "#2d313a",
   text: "#f3f4f6", muted: "#9ba1ae", primary: "#e5e7eb", primaryInk: "#0b0c10",
-  accent: "#60a5fa", accentSoft: "#14243b", violet: "#a78bfa", violetSoft: "#231d3b",
-  green: "#34d399", greenDark: "#132a1c", gold: "#fbbf24", goldDark: "#33270c",
-  red: "#fb7185", redDark: "#35212a",
+  accent: "#38bdf8", accentSoft: "#102838", violet: "#a78bfa", violetSoft: "#231d3b",
+  green: "#34d399", greenDark: "#122b20", gold: "#fbbf24", goldDark: "#33260c",
+  red: "#ff8598", redDark: "#351e26",
 };
 
 export const lightColors: ThemeColors = {
   bg: "#f6f7f9", panel: "#ffffff", panelAlt: "#eef0f4", line: "#d9dde4",
-  text: "#111318", muted: "#5d6470", primary: "#111318", primaryInk: "#ffffff",
-  accent: "#2563eb", accentSoft: "#dbe7fd", violet: "#7c3aed", violetSoft: "#ece4fd",
-  green: "#059669", greenDark: "#d5f3e7", gold: "#b45309", goldDark: "#fbefd5",
-  red: "#e11d48", redDark: "#fde0e6",
+  text: "#111318", muted: "#575e6b", primary: "#111318", primaryInk: "#ffffff",
+  accent: "#0369a1", accentSoft: "#e6f3fb", violet: "#6d28d9", violetSoft: "#efe9fe",
+  green: "#047857", greenDark: "#e6f6ef", gold: "#92400e", goldDark: "#fef4e0",
+  red: "#be123c", redDark: "#feecee",
 };
 
 export interface ThemeValue {

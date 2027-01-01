@@ -53,6 +53,7 @@ export * from "./apps-runtime";
 export * from "./apps-rpc";
 export * from "./locks";
 export * from "./plain-error";
+export * from "./status-tone";
 export * from "./merge";
 export * from "./studio";
 export * from "./observability";

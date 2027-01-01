@@ -7,6 +7,7 @@
  * hold it in a plain TS template string.
  */
 
+import { STATUS_TONE_PATTERNS } from "@helm/protocol";
 import { APPS_DASHBOARD_SCRIPT, APPS_DASHBOARD_STYLE } from "./apps-dashboard";
 import { PEOPLE_DASHBOARD_SCRIPT, PEOPLE_DASHBOARD_STYLE } from "./people-dashboard";
 import { SETUP_DASHBOARD_SCRIPT, SETUP_DASHBOARD_STYLE } from "./setup-dashboard";
@@ -22,22 +23,22 @@ const STYLE = `
   --header-bg: rgba(8, 9, 11, 0.84);
   --line: #232831;
   --line-strong: #2f3541;
-  --text: #e6e9ee;
+  --text: #f3f4f6;
   --text-2: #a7aebb;
-  --text-3: #6d7584;
+  --text-3: #8c95a6;
   --titanium: #c9ced6;
   --btn-hover: #1d2129;
-  --btn-primary-bg: #c9ced6;
-  --btn-primary-fg: #0b0c0f;
-  --btn-primary-hover: #e2e6ec;
-  --accent: #8fb3ff;
-  --accent-soft: rgba(143, 179, 255, 0.12);
-  --ok: #6fd3a5;
-  --ok-soft: rgba(111, 211, 165, 0.12);
-  --warn: #f2c46d;
-  --warn-soft: rgba(242, 196, 109, 0.13);
-  --danger: #ff8a8a;
-  --danger-soft: rgba(255, 138, 138, 0.12);
+  --btn-primary-bg: #e5e7eb;
+  --btn-primary-fg: #0b0c10;
+  --btn-primary-hover: #ffffff;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.12);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.13);
+  --danger: #ff8598;
+  --danger-soft: rgba(255, 133, 152, 0.12);
   --radius: 12px;
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -52,22 +53,22 @@ const STYLE = `
     --header-bg: rgba(246, 247, 249, 0.90);
     --line: #e2e6ee;
     --line-strong: #c8d0de;
-    --text: #111827;
-    --text-2: #4b5563;
-    --text-3: #6b7280;
+    --text: #0e1015;
+    --text-2: #4b5160;
+    --text-3: #5c6372;
     --titanium: #1f2937;
     --btn-hover: #e5e9f0;
-    --btn-primary-bg: #111827;
+    --btn-primary-bg: #15171d;
     --btn-primary-fg: #ffffff;
-    --btn-primary-hover: #243044;
-    --accent: #2563eb;
-    --accent-soft: rgba(37, 99, 235, 0.10);
-    --ok: #15803d;
-    --ok-soft: rgba(21, 128, 61, 0.10);
-    --warn: #b45309;
-    --warn-soft: rgba(180, 83, 9, 0.11);
-    --danger: #dc2626;
-    --danger-soft: rgba(220, 38, 38, 0.09);
+    --btn-primary-hover: #000000;
+    --accent: #0369a1;
+    --accent-soft: rgba(3, 105, 161, 0.09);
+    --ok: #047857;
+    --ok-soft: rgba(4, 120, 87, 0.09);
+    --warn: #92400e;
+    --warn-soft: rgba(146, 64, 14, 0.10);
+    --danger: #be123c;
+    --danger-soft: rgba(190, 18, 60, 0.09);
   }
 }
 :root[data-theme="light"] {
@@ -79,22 +80,22 @@ const STYLE = `
   --header-bg: rgba(246, 247, 249, 0.90);
   --line: #e2e6ee;
   --line-strong: #c8d0de;
-  --text: #111827;
-  --text-2: #4b5563;
-  --text-3: #6b7280;
+  --text: #0e1015;
+  --text-2: #4b5160;
+  --text-3: #5c6372;
   --titanium: #1f2937;
   --btn-hover: #e5e9f0;
-  --btn-primary-bg: #111827;
+  --btn-primary-bg: #15171d;
   --btn-primary-fg: #ffffff;
-  --btn-primary-hover: #243044;
-  --accent: #2563eb;
-  --accent-soft: rgba(37, 99, 235, 0.10);
-  --ok: #15803d;
-  --ok-soft: rgba(21, 128, 61, 0.10);
-  --warn: #b45309;
-  --warn-soft: rgba(180, 83, 9, 0.11);
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.09);
+  --btn-primary-hover: #000000;
+  --accent: #0369a1;
+  --accent-soft: rgba(3, 105, 161, 0.09);
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.09);
+  --warn: #92400e;
+  --warn-soft: rgba(146, 64, 14, 0.10);
+  --danger: #be123c;
+  --danger-soft: rgba(190, 18, 60, 0.09);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; overflow-x: clip; }
@@ -360,12 +361,27 @@ const SCRIPT = `
     return json;
   }
 
+  var STATUS_RE = {
+    bad: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.bad)}),
+    warn: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.warn)}),
+    ok: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.ok)}),
+    info: new RegExp(${JSON.stringify(STATUS_TONE_PATTERNS.info)})
+  };
+  function sharedStatusTone(val) {
+    var s = String(val == null ? "" : val).trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+    if (!s) return "";
+    if (STATUS_RE.bad.test(s)) return "danger";
+    if (STATUS_RE.warn.test(s)) return "warn";
+    if (STATUS_RE.ok.test(s)) return "ok";
+    if (STATUS_RE.info.test(s)) return "accent";
+    return "";
+  }
   function statusBadge(s) {
-    var tone = s === "ok" || s === "resolved" ? "ok" : s === "error" || s === "open" ? "danger" : s === "budget_exceeded" || s === "acknowledged" ? "warn" : "";
+    var tone = sharedStatusTone(s);
     return '<span class="badge ' + tone + '">' + esc(s) + "</span>";
   }
   function sevBadge(s) {
-    var tone = s === "critical" || s === "high" ? "danger" : s === "medium" ? "warn" : "";
+    var tone = sharedStatusTone(s);
     return '<span class="badge ' + tone + '">' + esc(s) + "</span>";
   }
   function n1Badge(count) {

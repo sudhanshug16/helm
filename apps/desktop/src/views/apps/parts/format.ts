@@ -1,12 +1,16 @@
 import {
   cellValue,
+  detectMoneyField,
+  formatDisplayNumber,
   plainErrorMessage,
   readField,
   rowIdOf,
+  statusTone,
   ulid,
   type AppActionValue,
   type AppDoc,
   type AppsPageResult,
+  type StatusTone,
   type StudioColumn,
   type StudioFormat,
   type StudioQueryResults,
@@ -34,37 +38,11 @@ export function humanizeState(value: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-/** Semantic quiet badge styling for common operational states. */
-export type BadgeTone = "neutral" | "ok" | "warn" | "bad" | "info";
+/** Semantic quiet badge styling for common operational states (one shared rule across Helm). */
+export type BadgeTone = StatusTone;
 
 export function stateBadgeTone(value: unknown): BadgeTone {
-  const s = String(value ?? "").trim().toLowerCase().replace(/[_-]+/g, " ");
-  if (!s) return "neutral";
-  if (
-    /\b(late|overdue|failed|fail|error|cancel|cancelled|canceled|urgent|critical|blocked|rejected|declined|locked|expired|missing|past due)\b/.test(
-      s,
-    )
-  ) {
-    return "bad";
-  }
-  if (/\b(pending|waiting|hold|on hold|high|warning|review|needs|delayed|partial|paused|draft|open)\b/.test(s)) {
-    return "warn";
-  }
-  if (
-    /\b(delivered|done|complete|completed|paid|active|approved|ok|ready|confirmed|resolved|success|attended|verified|clean)\b/.test(
-      s,
-    )
-  ) {
-    return "ok";
-  }
-  if (
-    /\b(out for delivery|in transit|in progress|assigned|scheduled|washing|drying|folding|pickup|picked up|dispatched|running|processing|new|en route)\b/.test(
-      s,
-    )
-  ) {
-    return "info";
-  }
-  return "neutral";
+  return statusTone(value);
 }
 
 export const BADGE_CLASSES: Record<BadgeTone, string> = {
@@ -223,14 +201,12 @@ export function formatClockTime(isoOrMs: string | number | undefined, nowMs: num
 export interface ColumnNumberStyle {
   fractionDigits?: number;
   currency?: string;
+  isCents?: boolean;
 }
-
-const MONEY_FIELD_RE =
-  /(?:^|[_\s-])(price|amount|total|subtotal|cost|fee|payout|revenue|balance|refund|tip|tax|spend|budget|usd|eur|gbp|dollars?)(?:$|[_\s-])|[$€£]/i;
 
 /**
  * Inspect a numeric column across visible rows so money and decimals format alike
- * in the same column (`$22.50`, `$34.00`; or `4.2`, `5.0` when any row has decimals).
+ * in the same column (`$22.50`, `$34.00`; `*_cents` divided by 100; or `4.2`, `5.0`).
  */
 export function detectColumnNumberStyle(
   column: StudioColumn,
@@ -238,27 +214,21 @@ export function detectColumnNumberStyle(
   doc: AppDoc,
   results: StudioQueryResults,
 ): ColumnNumberStyle {
-  const hint = `${column.field} ${column.label}`;
-  const isMoney = MONEY_FIELD_RE.test(hint) && !/(?:count|qty|quantity|bags|items|orders|num|index|id)\b/i.test(hint);
-  let currency: string | undefined;
-  if (isMoney) {
-    if (/€|\beur\b/i.test(hint)) currency = "EUR";
-    else if (/£|\bgbp\b/i.test(hint)) currency = "GBP";
-    else if (/\$|\busd\b|\bdollars?\b/i.test(hint)) currency = "USD";
-    else {
-      // Check row-level `currency` field if present.
-      for (const row of rows.slice(0, 10)) {
-        const rowCur = readField(row, "currency");
-        if (typeof rowCur === "string" && /^[A-Z]{3}$/i.test(rowCur.trim())) {
-          currency = rowCur.trim().toUpperCase();
-          break;
-        }
-      }
-      if (!currency && /(?:total|amount|price|cost|fee|payout|revenue|balance|refund|subtotal|spend)/i.test(hint)) {
-        currency = "USD";
-      }
+  let rowCurrency: unknown;
+  for (const row of rows.slice(0, 10)) {
+    const cur = readField(row, "currency");
+    if (typeof cur === "string" && cur.trim()) {
+      rowCurrency = cur;
+      break;
     }
-    return { fractionDigits: 2, ...(currency ? { currency } : {}) };
+  }
+  const money = detectMoneyField(column.field, column.label, rowCurrency);
+  if (money.isMoney) {
+    return {
+      fractionDigits: 2,
+      ...(money.currency ? { currency: money.currency } : {}),
+      ...(money.isCents ? { isCents: true } : {}),
+    };
   }
 
   let maxDecimals = 0;
@@ -275,27 +245,7 @@ export function detectColumnNumberStyle(
 }
 
 export function formatNumber(value: unknown, style?: ColumnNumberStyle): string {
-  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
-  if (!Number.isFinite(n)) return value === undefined || value === null || value === "" ? EMPTY_MARK : String(value);
-  if (style?.currency) {
-    try {
-      return n.toLocaleString("en-US", {
-        style: "currency",
-        currency: style.currency,
-        minimumFractionDigits: style.fractionDigits ?? 2,
-        maximumFractionDigits: style.fractionDigits ?? 2,
-      });
-    } catch {
-      // Fall through to plain fixed-decimal formatting if unknown currency code.
-    }
-  }
-  if (style?.fractionDigits !== undefined) {
-    return n.toLocaleString("en-US", {
-      minimumFractionDigits: style.fractionDigits,
-      maximumFractionDigits: style.fractionDigits,
-    });
-  }
-  return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  return formatDisplayNumber(value, style);
 }
 
 export function formatCellText(
