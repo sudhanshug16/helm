@@ -704,7 +704,7 @@ function MarkdownTable({
         const len = (row[colIdx] ?? "").replace(/[`*_~[\]()]/g, "").length;
         if (len > longest) longest = len;
       }
-      return Math.max(72, Math.min(180, longest * 8.2 + 24));
+      return Math.max(58, Math.min(168, longest * 7.6 + 18));
     });
   }, [headers, rows]);
 
@@ -717,12 +717,12 @@ function MarkdownTable({
           {/* Header row */}
           <View style={{ flexDirection: "row", backgroundColor: c.panelAlt, borderBottomWidth: 1, borderBottomColor: c.line }}>
             {headers.map((cell, colIdx) => (
-              <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
+              <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 8, paddingVertical: 7 }}>
                 <Text
                   selectable
                   style={{
                     color: c.muted,
-                    fontSize: 12,
+                    fontSize: 11.5,
                     fontWeight: "700",
                     textAlign: alignments[colIdx] ?? "left",
                   }}
@@ -743,13 +743,13 @@ function MarkdownTable({
               }}
             >
               {row.map((cell, colIdx) => (
-                <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
+                <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 8, paddingVertical: 7 }}>
                   <Text
                     selectable
                     style={{
                       color: c.text,
-                      fontSize: 13.5,
-                      lineHeight: 19,
+                      fontSize: 13,
+                      lineHeight: 18,
                       textAlign: alignments[colIdx] ?? "left",
                     }}
                   >

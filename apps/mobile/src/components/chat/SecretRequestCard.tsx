@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Linking, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Linking, Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from "react-native";
 import type { SecretRequest, SecretRequestField } from "@helm/protocol";
 import { errorText } from "../../lib/helm";
 import { useThemeColors } from "../../lib/theme";
@@ -59,11 +59,11 @@ function SecretFieldInput({
           editable={!disabled}
           style={{
             flex: 1,
-            minHeight: 44,
+            minHeight: 40,
             color: c.text,
-            paddingHorizontal: 12,
-            paddingVertical: 8,
-            fontSize: 14.5,
+            paddingHorizontal: 11,
+            paddingVertical: 6,
+            fontSize: 14,
             ...(isSecret ? { fontFamily: monoFont } : null),
           }}
         />
@@ -77,7 +77,7 @@ function SecretFieldInput({
             onPress={() => setShown((v) => !v)}
             style={({ pressed }) => ({
               minWidth: 44,
-              minHeight: 44,
+              minHeight: 40,
               alignItems: "center",
               justifyContent: "center",
               paddingHorizontal: 10,
@@ -142,9 +142,9 @@ export function SecretRequestCard({
         borderWidth: 1,
         borderColor: c.line,
         backgroundColor: c.panel,
-        borderRadius: 14,
-        padding: 13,
-        gap: 10,
+        borderRadius: 12,
+        padding: 11,
+        gap: 8,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
@@ -243,7 +243,9 @@ export function PinnedSecretsDock({
   onCancel: (id: SecretRequest["id"]) => Promise<unknown>;
 }) {
   const c = useThemeColors();
+  const { height } = useWindowDimensions();
   if (!requests.length) return null;
+  const maxDockHeight = Math.min(340, Math.max(180, Math.round(height * 0.44)));
   return (
     <View
       style={{
@@ -251,9 +253,9 @@ export function PinnedSecretsDock({
         borderWidth: 1,
         borderColor: c.gold + "55",
         backgroundColor: c.goldDark,
-        padding: 10,
-        gap: 8,
-        maxHeight: 330,
+        padding: 8,
+        gap: 6,
+        maxHeight: maxDockHeight,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>

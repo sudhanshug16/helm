@@ -113,12 +113,12 @@ const ContextChipItem = memo(function ContextChipItem({
           opacity: pressed ? 0.7 : 1,
         })}
       >
-        <Text style={{ color: c.accent, fontSize: 11 }}>{glyph}</Text>
-        <Text style={{ color: c.muted, fontSize: 11.5 }}>{prefix}</Text>
+        <Text style={{ color: c.accent, fontSize: 11, flexShrink: 0 }}>{glyph}</Text>
+        <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11.5, flexShrink: 0 }}>{prefix}</Text>
         <Text numberOfLines={1} style={{ color: c.text, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
           {part.label}
         </Text>
-        <Text style={{ color: c.muted, fontSize: 10 }}>{open ? "▾" : "▸"}</Text>
+        <Text style={{ color: c.muted, fontSize: 10, flexShrink: 0 }}>{open ? "▾" : "▸"}</Text>
       </Pressable>
       {open ? (
         <View
@@ -174,6 +174,8 @@ export const CitationCard = memo(function CitationCard({
   const suffix = citation.anchor?.suffix ? flatWhitespace(citation.anchor.suffix) : "";
   const clickable = Boolean(citation.messageId && onJumpToMessage);
 
+  const hasSurrounding = Boolean(prefix || suffix);
+
   const cardBody = (
     <View
       style={{
@@ -188,9 +190,15 @@ export const CitationCard = memo(function CitationCard({
       }}
     >
       <Text numberOfLines={3} style={{ color: c.muted, fontSize: 12.5, lineHeight: 18 }}>
-        {prefix ? `…${prefix} ` : null}
-        <Text style={{ color: c.text, backgroundColor: c.accentSoft }}>{quote}</Text>
-        {suffix ? ` ${suffix}…` : null}
+        {hasSurrounding ? (
+          <>
+            {prefix ? `…${prefix} ` : null}
+            <Text style={{ color: c.text, backgroundColor: c.accentSoft }}>{quote}</Text>
+            {suffix ? ` ${suffix}…` : null}
+          </>
+        ) : (
+          quote
+        )}
       </Text>
     </View>
   );
@@ -257,8 +265,8 @@ const AttachmentItem = memo(function AttachmentItem({
           accessibilityLabel={`Preview image ${attachment.name}`}
           onPress={() => setLightbox(true)}
           style={({ pressed }) => ({
-            width: 72,
-            height: 72,
+            width: 56,
+            height: 56,
             borderRadius: 10,
             borderWidth: 1,
             borderColor: c.line,
@@ -272,7 +280,7 @@ const AttachmentItem = memo(function AttachmentItem({
             accessibilityLabel={attachment.name}
             resizeMode="cover"
             onError={() => setImgFailed(true)}
-            style={{ width: 72, height: 72 }}
+            style={{ width: 56, height: 56 }}
           />
         </Pressable>
         <Modal visible={lightbox} transparent animationType="fade" onRequestClose={() => setLightbox(false)}>
@@ -352,6 +360,7 @@ export const AttachmentList = memo(function AttachmentList({
       style={{
         flexDirection: "row",
         flexWrap: "wrap",
+        alignItems: "center",
         justifyContent: align === "end" ? "flex-end" : "flex-start",
         gap: 8,
       }}
