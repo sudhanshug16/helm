@@ -170,6 +170,24 @@ test "a version that is there already stays" {
 }
 
 test "a dead owner's lock is taken over, a living one's is not" {
+    if std.os.target() is .Windows {
+        // lock.blood stores owner metadata in symlinks, and Blood's SystemFs.symlink is ENOSYS on Windows; verify on MemFs.
+        provide { std.sys.Host } {
+            provide { std.sys.MemFs } {
+                assert update("dead").1 == "new"
+                assert update("dead").3 == 0
+                assert update("rebooted").1 == "new"
+                for how in ["held", "copying"] {
+                    let (why, there, steps, left) = update(how)
+                    assert why == "Something else is updating this Helm."
+                    assert there == "old"
+                    assert steps.ends_with("detach")
+                    assert left == 1
+                }
+            }
+        }
+        return
+    }
     provide { std.sys.Host } {
         assert update("dead").1 == "new"
         assert update("dead").3 == 0
@@ -198,6 +216,19 @@ test "the old app goes back when the new one can't go in" {
 }
 
 test "the only copy left by a crash between the two renames comes back" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host } {
+            provide { std.sys.MemFs } {
+                let dir = "/mem-helm-update-crash"
+                let app = "$dir/Helm.app"
+                std.sys.Fs.make_dir_all("${helm.lock.folder(app)}/${helm.lock.PREVIOUS}")?
+                std.sys.Fs.symlink(std.json.encode(helm.lock.Owner { token: "t", pid: 999_999, boot: "boot-now" }), "${helm.lock.folder(app)}/owner")?
+                provide { Pretend(dir, "") } { let lock = helm.lock.take(app)?; assert std.sys.Fs.exists(app)?; helm.lock.release(lock, app) }
+                assert std.sys.Fs.exists(app)?
+            }
+        }
+        return
+    }
     provide { std.sys.Host } {
         let t = std.test.TempDir.with_prefix("helm-mac-update-")?
         let dir = t.path().clone()

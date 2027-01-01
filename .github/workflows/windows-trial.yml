@@ -1,0 +1,181 @@
+name: Windows Blood app trial
+
+# Experimental Windows x64 build & live verification of the shared Blood desktop app (apps/mac/src + native/windows).
+# Runs on GitHub's windows-latest because there is no local Windows machine and macOS lacks lld-link + Windows SDK libs.
+on:
+  push:
+    branches: ["xd/windows-trial"]
+  pull_request:
+    paths:
+      - "apps/mac/**"
+      - ".github/workflows/windows-trial.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-trial-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.4.3"
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_WIN_SHA256: "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+  HELM_BUILD_VERSION: "0.0.0-win-trial"
+
+jobs:
+  windows-trial:
+    name: Build, test, and run with helmd.exe (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git LF endings before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - uses: actions/checkout@v7
+
+      - name: Add Windows Defender exclusions for workspace and temp
+        run: |
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:LOCALAPPDATA "blood"))) {
+            if ([string]::IsNullOrWhiteSpace($p)) { continue }
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Warning "Defender exclusion skipped for ${p}: $_" }
+          }
+
+      - name: Set up Visual Studio MSVC & Windows SDK + LLVM
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) { throw "No Visual Studio installation with VC.Tools.x86.x64 found." }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path (Join-Path $llvmBin "clang.exe")) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\blood-win\*.zip
+          key: blood-win-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_WIN_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (windows-x86_64)
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "blood-win"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $name = "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $zip = Join-Path $dir $name
+          $want = $env:BLOOD_WIN_SHA256.ToLowerInvariant()
+          $need = $true
+          if (Test-Path $zip) {
+            $got = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -eq $want) { $need = $false } else { Remove-Item -Force $zip }
+          }
+          if ($need) {
+            $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/$name"
+            Write-Host "Downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            $got = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne $want) { throw "SHA-256 mismatch for ${name}: got $got, expected $want" }
+          }
+          $tc = Join-Path $dir "toolchain"
+          if (Test-Path $tc) { Remove-Item -Recurse -Force $tc }
+          Expand-Archive -Path $zip -DestinationPath $tc -Force
+          $binDir = Join-Path $tc "bin"
+          if (-not (Test-Path (Join-Path $binDir "blood.exe"))) {
+            throw "blood.exe not found under $binDir"
+          }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $binDir "blood.exe") --version
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.LOCALAPPDATA }}\blood\cache\v1\pkgs
+          key: blood-packages-win-${{ hashFiles('apps/mac/package.lock') }}
+
+      - name: Fetch Blood packages
+        working-directory: apps/mac
+        run: |
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            blood pkg fetch
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Warning "blood pkg fetch failed (attempt $attempt of 3)"
+            Start-Sleep -Seconds 5
+          }
+          exit 1
+
+      - name: Blood check and test
+        working-directory: apps/mac
+        run: |
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build helm.exe (release)
+        working-directory: apps/mac
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          blood build --release --opt=z --lto=thin -o build/helm.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fi = Get-Item build/helm.exe
+          Write-Host ("Built build/helm.exe: {0:N2} MB ({1} bytes)" -f ($fi.Length / 1MB), $fi.Length)
+          if (Get-Command dumpbin -ErrorAction SilentlyContinue) {
+            dumpbin /dependents build/helm.exe
+          }
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Install JS dependencies and build Windows helmd.exe + web pages
+        run: |
+          bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $resDir = Join-Path $PWD "apps/mac/build/resources"
+          $binDir = Join-Path $resDir "bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          bun run --cwd packages/daemon build:binary --target=bun-windows-x64 --outfile="$binDir\helmd.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location apps/desktop
+          try {
+            bun x vite build
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            bun scripts/prepare-web.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          Copy-Item -Recurse -Force "apps/desktop/resources/web" (Join-Path $resDir "web")
+          Get-Item (Join-Path $binDir "helmd.exe") | Select-Object Name, Length
+
+      - name: Verify helm.exe with real helmd.exe (tray window, menu, events, Quit)
+        run: |
+          pwsh -NoProfile -File apps/mac/scripts/verify-windows.ps1 `
+            -HelmExe (Join-Path $PWD "apps/mac/build/helm.exe") `
+            -ResourcesDir (Join-Path $PWD "apps/mac/build/resources")

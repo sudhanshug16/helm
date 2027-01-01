@@ -217,15 +217,15 @@ priv fn pairs(s: str) -> str {
 /// Paths stay, whose they are doesn't.
 priv fn homes(s: str) -> str {
     let out = s.clone()
-    for root in ["/Users/", "/home/"] {
+    for root in ["/Users/", "/home/", "\\Users\\"] {
         let parts = out.split(root)
         let next = parts[0].clone()
         for i in 1..parts.len() {
             let p = parts[i].clone()
             let end = 0u64
-            while end < p.len() && !is_end(p.byte(end)) && p.byte(end) != '/' { end += 1 }
+            while end < p.len() && !is_end(p.byte(end)) && p.byte(end) != '/' && p.byte(end) != '\\' { end += 1 }
             next.push(root)
-            if end == 0 || p[0..end] == "Shared" { next.push(p) } else { next.push("<user>"); next.push(p[end..p.len()]) }
+            if end == 0 || p[0..end] == "Shared" || p[0..end] == "Public" { next.push(p) } else { next.push("<user>"); next.push(p[end..p.len()]) }
         }
         out = next
     }

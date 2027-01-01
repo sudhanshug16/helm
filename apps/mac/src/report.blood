@@ -247,7 +247,7 @@ priv fn look(config: helm.Config) needs { helm.Quick } {
     }
     let before = std.num.parse_i64((std.sys.Fs.read_text(seen) ?? "").trim()) ?? -1
     // The first time ever, older reports are none of this app's: the app before it had the same name.
-    if before >= 0 {
+    if before >= 0 && std.os.target() is .MacOs {
         let dir = "${config.home}/Library/Logs/DiagnosticReports"
         for e in std.sys.Fs.list(dir) ?? [] {
             if !e.name.starts_with("Helm") || !e.name.ends_with(".ips") { continue }
@@ -321,5 +321,5 @@ priv fn diagnostics(config: helm.Config, os: str) -> str needs { Native, std.sys
     let tenths = (c.u64_or("bytes", 0) ?? 0) * 10 / 1_048_576
     let mb = "${tenths / 10}.${tenths % 10}"
     let memory = "{\"capturedAt\":$now,\"totalMB\":$mb,\"mainMB\":$mb,\"gpuMB\":0,\"rendererMB\":0,\"processCount\":1,\"rendererCount\":0,\"processes\":[{\"pid\":${c.u64_or("pid", 0) ?? 0},\"kind\":\"main\",\"type\":\"App\",\"label\":\"Helm\",\"redactedLabel\":\"Helm\",\"memoryMB\":$mb}]}"
-    "{\"generatedAt\":$now,\"appVersion\":${helm.quote(config.version)},\"platform\":\"darwin\",\"arch\":\"arm64\",\"osRelease\":${helm.quote(c.str_or("kernel", "") ?? "")},\"osPermissions\":$os,\"memory\":$memory,\"logDir\":${helm.quote(helm.clean.text(dir))},\"mainEntries\":[${std.text.join(lines, ",")}]}"
+    "{\"generatedAt\":$now,\"appVersion\":${helm.quote(config.version)},\"platform\":${helm.quote(helm.platform_name())},\"arch\":\"arm64\",\"osRelease\":${helm.quote(c.str_or("kernel", "") ?? "")},\"osPermissions\":$os,\"memory\":$memory,\"logDir\":${helm.quote(helm.clean.text(dir))},\"mainEntries\":[${std.text.join(lines, ",")}]}"
 }

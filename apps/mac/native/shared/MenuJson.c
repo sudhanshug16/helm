@@ -1,0 +1,191 @@
+// Pure C99 JSON extractor for `helm.Item[]` and flat JSON objects from Blood.
+// Compiles cleanly under both Linux clang and Windows clang/MSVC with -Wall -Wextra -Werror.
+#include "MenuJson.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static const char *skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+static bool parse_hex4(const char *p, unsigned int *out) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        else return false;
+    }
+    *out = v;
+    return true;
+}
+
+static void push_utf8(char *out, size_t cap, size_t *n, unsigned int cp) {
+    if (!out || cap == 0) return;
+    if (cp < 0x80) {
+        if (*n + 1 < cap) out[(*n)++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (*n + 2 < cap) {
+            out[(*n)++] = (char)(0xC0 | (cp >> 6));
+            out[(*n)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (*n + 3 < cap) {
+            out[(*n)++] = (char)(0xE0 | (cp >> 12));
+            out[(*n)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[(*n)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (*n + 4 < cap) {
+            out[(*n)++] = (char)(0xF0 | (cp >> 18));
+            out[(*n)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[(*n)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[(*n)++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+}
+
+static const char *parse_json_str(const char *p, const char *end, char *out, size_t cap) {
+    if (p >= end || *p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (p < end && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && p < end) {
+            char e = *p++;
+            switch (e) {
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case '"': c = '"'; break;
+                case '\\': c = '\\'; break;
+                case '/': c = '/'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'u': {
+                    unsigned int cp = 0;
+                    if (p + 4 <= end && parse_hex4(p, &cp)) {
+                        p += 4;
+                        // Decode UTF-16 surrogate pair if present.
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= end && p[0] == '\\' && p[1] == 'u') {
+                            unsigned int lo = 0;
+                            if (parse_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                p += 6;
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            }
+                        }
+                        push_utf8(out, cap, &n, cp);
+                    }
+                    continue;
+                }
+                default: c = e; break;
+            }
+        }
+        if (out && n + 1 < cap) out[n++] = c;
+    }
+    if (out && cap > 0) out[n] = '\0';
+    return (p < end && *p == '"') ? p + 1 : NULL;
+}
+
+static const char *skip_json_val(const char *p, const char *end) {
+    p = skip_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') {
+        const char *next = parse_json_str(p, end, NULL, 0);
+        return next ? next : end;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') {
+                const char *next = parse_json_str(p, end, NULL, 0);
+                p = next ? next : end;
+                continue;
+            }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+int HelmParseMenuJson(const char *json, size_t len, HelmMenuItem *out, int max_items) {
+    if (!json || !out || max_items <= 0) return 0;
+    const char *p = json;
+    const char *end = json + len;
+    int count = 0;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '[') return 0;
+    p++;
+    while (p < end && count < max_items) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == ']') break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '{') break;
+        p++;
+        HelmMenuItem it;
+        memset(&it, 0, sizeof(it));
+        it.item_id = count + 1;
+        while (p < end) {
+            p = skip_ws(p, end);
+            if (p >= end || *p == '}') { if (p < end) p++; break; }
+            if (*p == ',') { p++; continue; }
+            char k[64] = "";
+            p = parse_json_str(p, end, k, sizeof(k));
+            if (!p) break;
+            p = skip_ws(p, end);
+            if (p >= end || *p != ':') break;
+            p = skip_ws(p + 1, end);
+            if (strcmp(k, "to") == 0 && p < end && *p == '"') {
+                const char *next = parse_json_str(p, end, it.to, sizeof(it.to));
+                p = next ? next : end;
+            } else if (strcmp(k, "id") == 0 && p < end && *p == '"') {
+                const char *next = parse_json_str(p, end, it.id, sizeof(it.id));
+                p = next ? next : end;
+            } else if (strcmp(k, "label") == 0 && p < end && *p == '"') {
+                const char *next = parse_json_str(p, end, it.label, sizeof(it.label));
+                p = next ? next : end;
+            } else if (strcmp(k, "on") == 0) {
+                it.on = (p + 4 <= end && strncmp(p, "true", 4) == 0);
+                p = skip_json_val(p, end);
+            } else {
+                p = skip_json_val(p, end);
+            }
+        }
+        out[count++] = it;
+    }
+    return count;
+}
+
+bool HelmParseJsonString(const char *json, size_t len, const char *key, char *out, size_t cap) {
+    if (!json || !key || !out || cap == 0) return false;
+    const char *p = json;
+    const char *end = json + len;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') return false;
+    p++;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        if (*p == ',') { p++; continue; }
+        char k[64] = "";
+        p = parse_json_str(p, end, k, sizeof(k));
+        if (!p) break;
+        p = skip_ws(p, end);
+        if (p >= end || *p != ':') break;
+        p = skip_ws(p + 1, end);
+        if (strcmp(k, key) == 0 && p < end && *p == '"') {
+            return parse_json_str(p, end, out, cap) != NULL;
+        }
+        p = skip_json_val(p, end);
+    }
+    return false;
+}

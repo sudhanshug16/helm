@@ -4,12 +4,19 @@ namespace helm
 /// Another port and other folders only for a copy that runs beside the real one.
 priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clock } {
     let c = Config { version: bundle("version"), bundle: bundle("id"), path: bundle("path"), resources: bundle("resources"), sentry: bundle("HelmSentryDSN"), sentry_helmd: bundle("HelmBackendSentryDSN") }
-    c.home = std.sys.Env.var("HOME") ?? ""
+    c.home = match std.os.target() {
+        .Windows => std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? ""
+        _ => std.sys.Env.var("HOME") ?? ""
+    }
     c.since = std.sys.Clock.now() / 1_000_000
     for v in std.sys.Env.vars_bytes() { c.env.push("${std.text.from_utf8_lossy(v.key)}=${std.text.from_utf8_lossy(v.value)}") }
     for a in std.os.args() { if a == "--helm-quiet" { c.quiet = true } }
     let is_test = c.bundle != RELEASED
-    let room = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/${if c.bundle.is_empty() { "dev.helm.mac.test" } else { c.bundle }}"
+    let tmp = match std.os.target() {
+        .Windows => std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMP") ?? std.sys.Env.var("TMPDIR") ?? "C:/Windows/Temp"
+        _ => std.sys.Env.var("TMPDIR") ?? "/tmp"
+    }
+    let room = "$tmp/${if c.bundle.is_empty() { "dev.helm.mac.test" } else { c.bundle }}"
     c.data = std.sys.Env.var("HELM_DATA_DIR") ?? if is_test { "$room/helmd" } else { "${c.home}/.helm" }
     c.own = std.sys.Env.var("HELM_APP_DIR") ?? if is_test { "$room/app" } else { released_folder(c.home) }
     let port = std.num.parse_u64(std.sys.Env.var("HELM_LOCAL_PORT") ?? "") ?? if is_test { 4342 } else { 4242 }
@@ -27,22 +34,26 @@ priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clo
 pub fn released_folder(home: str) -> str {
     match std.os.target() {
         .Linux => "$home/.config/@helm/desktop"
+        .Windows => "$home/AppData/Roaming/@helm/desktop"
         _ => "$home/Library/Application Support/@helm/desktop"
     }
 }
 
-/// Platform name sent to helmd (`darwin` or `linux`).
+/// Platform name sent to helmd (`darwin`, `linux`, or `win32`).
 pub fn platform_name() -> str {
     match std.os.target() {
         .Linux => "linux"
+        .Windows => "win32"
         _ => "darwin"
     }
 }
 
 /// Whether a folder is one of the released app's, or in one, however it is written.
 pub fn is_real(folder: str, home: str) -> bool {
-    let path = std.text.ascii_lower_str("${std.path.normalize(folder)}/")
-    path.starts_with(std.text.ascii_lower_str("$home/.helm/")) || path.starts_with(std.text.ascii_lower_str("${released_folder(home)}/"))
+    let norm = std.path.normalize_in(std.path.host_flavor(), folder).replace("\\", "/")
+    let h = std.path.normalize_in(std.path.host_flavor(), home).replace("\\", "/")
+    let path = std.text.ascii_lower_str("$norm/")
+    path.starts_with(std.text.ascii_lower_str("$h/.helm/")) || path.starts_with(std.text.ascii_lower_str("${released_folder(h)}/"))
 }
 
 /// The core's ways to the other threads.

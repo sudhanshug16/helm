@@ -68,10 +68,13 @@ test "a test build knows the real folders" {
     assert is_real("/Users/a/.helm", "/Users/a")
     assert is_real("/Users/a/x/../.helm/", "/Users/a")
     assert is_real("/users/a/.Helm/logs", "/Users/a")
-    if std.os.target() is .Linux {
-        assert is_real("/Users/a/.config/@helm/desktop", "/Users/a")
-    } else {
-        assert is_real("/Users/a/Library/Application Support/@helm/desktop", "/Users/a")
+    match std.os.target() {
+        .Linux => assert is_real("/Users/a/.config/@helm/desktop", "/Users/a")
+        .Windows => {
+            assert is_real("C:\\Users\\a\\AppData\\Roaming\\@helm\\desktop", "C:\\Users\\a")
+            assert is_real("C:\\Users\\a\\x\\..\\.helm\\", "C:\\Users\\a")
+        }
+        _ => assert is_real("/Users/a/Library/Application Support/@helm/desktop", "/Users/a")
     }
     assert is_real(released_folder("/Users/a"), "/Users/a")
     assert !is_real("/Users/a/.helm-test", "/Users/a")

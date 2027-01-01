@@ -1,7 +1,7 @@
 namespace helm.cli
 
 priv fn put(path: str, what: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? "/")?
     std.sys.Fs.write(path, std.bytes.of_str(what))?
 }
 
@@ -12,6 +12,26 @@ priv fn places_in(room: str) -> Places needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 test "links go to the person's folder, and to the system's when it is there" {
+    if std.os.target() is .Windows {
+        // Blood's SystemFs.symlink returns ENOSYS on Windows; verify symlink behavior on MemFs.
+        provide { std.sys.MemFs } {
+            let p = places_in("/mem-cli")?
+            assert !status(p).installed && status(p).supported
+            link(p)
+            let s = status(p)
+            assert s.installed && !s.in_system_path
+            assert s.linked_paths == ["${p.user}/helm"]
+            assert std.sys.Fs.read_link("${p.user}/helmd")? == p.binary
+            assert !std.sys.Fs.exists(p.system)?
+            std.sys.Fs.make_dir_all(p.system)?
+            link(p)
+            let s = status(p)
+            assert s.in_system_path && s.installed_path == "${p.system}/helm" && s.linked_paths.len() == 2
+            assert s.detail == "Linked at ${p.system}/helm."
+            assert std.sys.Fs.list(p.user)?.len() == 2
+        }
+        return
+    }
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("helm-test")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -34,6 +54,25 @@ test "links go to the person's folder, and to the system's when it is there" {
 }
 
 test "a Helm that moved is followed, somebody else's helm is left alone" {
+    if std.os.target() is .Windows {
+        provide { std.sys.MemFs } {
+            let room = "/mem-cli-move"
+            let p = places_in(room)?
+            std.sys.Fs.make_dir_all(p.user)?
+            std.sys.Fs.symlink("/Applications/Old.app/Contents/Resources/bin/helmd", "${p.user}/helm")?
+            put("${p.system}/helm", "kubernetes")?
+            std.sys.Fs.symlink("$room/other", "${p.system}/helmd")?
+            assert look("${p.user}/helm", p.binary) == .Helm
+            link(p)
+            assert look("${p.user}/helm", p.binary) == .Same
+            assert (std.sys.Fs.read_text("${p.system}/helm") ?? "") == "kubernetes"
+            assert look("${p.system}/helmd", p.binary) == .Foreign
+            let s = status(p)
+            assert s.conflict_path == "${p.system}/helm" && s.installed
+            assert s.detail.contains("Left existing")
+        }
+        return
+    }
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("helm-test")?
         defer std.r#test.TempDir.close_quiet(move dir)

@@ -93,12 +93,16 @@ pub struct Holder {
     pub trusted: bool = false
 }
 
-/// `/Applications/Helm.app/…/helmd` and `helmd`, nothing else.
+/// `/Applications/Helm.app/…/helmd`, `C:\…\helmd.exe`, `helmd` and `helmd.exe`, nothing else.
 pub fn is_helmd(command: str) -> bool {
     let c = command.trim()
     let last = 0u64
-    for i in 0..c.len() { if c.byte(i) == '/' { last = i + 1 } }
-    std.text.eq_ignore_ascii_case(c[last..c.len()], "helmd")
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        if b == '/' || b == '\\' { last = i + 1 }
+    }
+    let name = c[last..c.len()]
+    std.text.eq_ignore_ascii_case(name, "helmd") || std.text.eq_ignore_ascii_case(name, "helmd.exe")
 }
 
 /// The program that answers at 127.0.0.1:`port`. None when nobody does, or somebody else's program, which macOS doesn't show.

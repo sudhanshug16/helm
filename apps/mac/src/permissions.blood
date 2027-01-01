@@ -47,6 +47,7 @@ pub fn media(kind: str) -> str needs { Native } { word(Native.media(kind)) }
 /// All of it, for a page or a report. It waits, so only in `work`.
 pub fn status() -> Status needs { Native, std.sys.Clock } {
     Status {
+        platform: helm.platform_name()
         microphone: media("microphone"), camera: media("camera")
         // macOS doesn't say whether it was ever asked for.
         screen: if Native.screen() == 1 { "granted" } else { "denied" }

@@ -2,6 +2,7 @@
 // + org.freedesktop.Notifications. Uses libdbus-1 directly (no GTK/Qt/Electron).
 #define _GNU_SOURCE
 #include "HelmLinux.h"
+#include "MenuJson.h"
 
 #include <dbus/dbus.h>
 #include <pthread.h>
@@ -10,21 +11,11 @@
 #include <string.h>
 #include <unistd.h>
 
-#define MAX_MENU_ITEMS 128
-
-typedef struct {
-    int32_t db_id;
-    char to[64];
-    char id[128];
-    char label[256];
-    bool on;
-} MenuItem;
-
 static pthread_mutex_t tray_mu = PTHREAD_MUTEX_INITIALIZER;
 static DBusConnection *bus = NULL;
 static int bus_fd = -1;
 
-static MenuItem items[MAX_MENU_ITEMS];
+static HelmMenuItem items[HELM_MAX_MENU_ITEMS];
 static int item_count = 0;
 static uint32_t menu_rev = 1;
 static char tray_title[128] = "";
@@ -34,119 +25,6 @@ static bool dirty_title = false;
 static char pending_notice_title[256] = "";
 static char pending_notice_body[512] = "";
 static bool has_pending_notice = false;
-
-// --- Minimal JSON string extractor for helm.Item[] from src/tray.blood --------------------------------------------------
-
-static const char *skip_ws(const char *p, const char *end) {
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-    return p;
-}
-
-static const char *parse_json_str(const char *p, const char *end, char *out, size_t cap) {
-    if (p >= end || *p != '"') return NULL;
-    p++;
-    size_t n = 0;
-    while (p < end && *p != '"') {
-        char c = *p++;
-        if (c == '\\' && p < end) {
-            char e = *p++;
-            switch (e) {
-                case 'n': c = '\n'; break;
-                case 'r': c = '\r'; break;
-                case 't': c = '\t'; break;
-                case '"': c = '"'; break;
-                case '\\': c = '\\'; break;
-                case '/': c = '/'; break;
-                case 'u': {
-                    // Decode \uXXXX into UTF-8 (handles em-dash / ellipsis / smart quotes).
-                    unsigned int cp = 0;
-                    if (p + 4 <= end && sscanf(p, "%4x", &cp) == 1) {
-                        p += 4;
-                        if (cp < 0x80) {
-                            if (n + 1 < cap) out[n++] = (char)cp;
-                        } else if (cp < 0x800) {
-                            if (n + 2 < cap) { out[n++] = (char)(0xC0 | (cp >> 6)); out[n++] = (char)(0x80 | (cp & 0x3F)); }
-                        } else {
-                            if (n + 3 < cap) {
-                                out[n++] = (char)(0xE0 | (cp >> 12));
-                                out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                                out[n++] = (char)(0x80 | (cp & 0x3F));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                default: c = e; break;
-            }
-        }
-        if (n + 1 < cap) out[n++] = c;
-    }
-    if (out && cap) out[n] = '\0';
-    return (p < end && *p == '"') ? p + 1 : NULL;
-}
-
-static const char *skip_json_val(const char *p, const char *end) {
-    p = skip_ws(p, end);
-    if (p >= end) return end;
-    if (*p == '"') return parse_json_str(p, end, NULL, 0) ?: end;
-    if (*p == '{' || *p == '[') {
-        int depth = 1;
-        p++;
-        while (p < end && depth > 0) {
-            if (*p == '"') { p = parse_json_str(p, end, NULL, 0) ?: end; continue; }
-            if (*p == '{' || *p == '[') depth++;
-            else if (*p == '}' || *p == ']') depth--;
-            p++;
-        }
-        return p;
-    }
-    while (p < end && *p != ',' && *p != '}' && *p != ']') p++;
-    return p;
-}
-
-static void parse_menu_items(const char *json, size_t len) {
-    const char *p = json, *end = json + len;
-    int count = 0;
-    p = skip_ws(p, end);
-    if (p >= end || *p != '[') return;
-    p++;
-    while (p < end && count < MAX_MENU_ITEMS) {
-        p = skip_ws(p, end);
-        if (p >= end || *p == ']') break;
-        if (*p == ',') { p++; continue; }
-        if (*p != '{') break;
-        p++;
-        MenuItem it;
-        memset(&it, 0, sizeof(it));
-        it.db_id = count + 1;
-        while (p < end) {
-            p = skip_ws(p, end);
-            if (p >= end || *p == '}') { if (p < end) p++; break; }
-            if (*p == ',') { p++; continue; }
-            char k[64] = "";
-            p = parse_json_str(p, end, k, sizeof(k));
-            if (!p) break;
-            p = skip_ws(p, end);
-            if (p >= end || *p != ':') break;
-            p = skip_ws(p + 1, end);
-            if (strcmp(k, "to") == 0 && p < end && *p == '"') {
-                p = parse_json_str(p, end, it.to, sizeof(it.to)) ?: end;
-            } else if (strcmp(k, "id") == 0 && p < end && *p == '"') {
-                p = parse_json_str(p, end, it.id, sizeof(it.id)) ?: end;
-            } else if (strcmp(k, "label") == 0 && p < end && *p == '"') {
-                p = parse_json_str(p, end, it.label, sizeof(it.label)) ?: end;
-            } else if (strcmp(k, "on") == 0) {
-                it.on = (p + 4 <= end && strncmp(p, "true", 4) == 0);
-                p = skip_json_val(p, end);
-            } else {
-                p = skip_json_val(p, end);
-            }
-        }
-        items[count++] = it;
-    }
-    item_count = count;
-    menu_rev++;
-}
 
 // --- D-Bus helpers ------------------------------------------------------------------------------------------------------
 
@@ -372,8 +250,8 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
         pthread_mutex_lock(&tray_mu);
         uint32_t rev = menu_rev;
         int n = item_count;
-        MenuItem copy[MAX_MENU_ITEMS];
-        if (n > 0) memcpy(copy, items, (size_t)n * sizeof(MenuItem));
+        HelmMenuItem copy[HELM_MAX_MENU_ITEMS];
+        if (n > 0) memcpy(copy, items, (size_t)n * sizeof(HelmMenuItem));
         pthread_mutex_unlock(&tray_mu);
 
         DBusMessage *reply = dbus_message_new_method_return(msg);
@@ -391,7 +269,7 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
             DBusMessageIter cvar, cst, cprops, csub;
             dbus_message_iter_open_container(&children, DBUS_TYPE_VARIANT, "(ia{sv}av)", &cvar);
             dbus_message_iter_open_container(&cvar, DBUS_TYPE_STRUCT, NULL, &cst);
-            dbus_message_iter_append_basic(&cst, DBUS_TYPE_INT32, &copy[i].db_id);
+            dbus_message_iter_append_basic(&cst, DBUS_TYPE_INT32, &copy[i].item_id);
             dbus_message_iter_open_container(&cst, DBUS_TYPE_ARRAY, "{sv}", &cprops);
             if (copy[i].label[0] == '\0') {
                 append_variant_str(&cprops, "type", "separator");
@@ -429,7 +307,7 @@ static DBusHandlerResult handle_menu(DBusConnection *conn, DBusMessage *msg, voi
             char to[64] = "", item_id[128] = "";
             pthread_mutex_lock(&tray_mu);
             for (int i = 0; i < item_count; i++) {
-                if (items[i].db_id == id && items[i].to[0] && items[i].id[0]) {
+                if (items[i].item_id == id && items[i].to[0] && items[i].id[0]) {
                     snprintf(to, sizeof(to), "%s", items[i].to);
                     snprintf(item_id, sizeof(item_id), "%s", items[i].id);
                     break;
@@ -588,7 +466,8 @@ void HelmLinuxTrayPump(void) {
 
 void HelmLinuxTrayApplyMenu(const char *json, size_t len) {
     pthread_mutex_lock(&tray_mu);
-    parse_menu_items(json, len);
+    item_count = HelmParseMenuJson(json, len, items, HELM_MAX_MENU_ITEMS);
+    menu_rev++;
     dirty_menu = true;
     pthread_mutex_unlock(&tray_mu);
     HelmLinuxWake();
@@ -608,27 +487,10 @@ void HelmLinuxTrayApplyTitle(const char *title, size_t title_len, const char *ti
 }
 
 void HelmLinuxNotifyShow(const char *json, size_t len) {
-    // Extract "title" and "text" fields from Notice JSON and queue D-Bus Notify.
-    const char *p = json, *end = json + len;
+    // Extract "title" and "body" fields from Notice JSON and queue D-Bus Notify.
     char t[256] = "Helm", b[512] = "";
-    p = skip_ws(p, end);
-    if (p < end && *p == '{') {
-        p++;
-        while (p < end) {
-            p = skip_ws(p, end);
-            if (p >= end || *p == '}') break;
-            if (*p == ',') { p++; continue; }
-            char k[64] = "";
-            p = parse_json_str(p, end, k, sizeof(k));
-            if (!p) break;
-            p = skip_ws(p, end);
-            if (p >= end || *p != ':') break;
-            p = skip_ws(p + 1, end);
-            if (strcmp(k, "title") == 0 && p < end && *p == '"') p = parse_json_str(p, end, t, sizeof(t)) ?: end;
-            else if (strcmp(k, "body") == 0 && p < end && *p == '"') p = parse_json_str(p, end, b, sizeof(b)) ?: end;
-            else p = skip_json_val(p, end);
-        }
-    }
+    HelmParseJsonString(json, len, "title", t, sizeof(t));
+    HelmParseJsonString(json, len, "body", b, sizeof(b));
     pthread_mutex_lock(&tray_mu);
     snprintf(pending_notice_title, sizeof(pending_notice_title), "%s", t);
     snprintf(pending_notice_body, sizeof(pending_notice_body), "%s", b);
