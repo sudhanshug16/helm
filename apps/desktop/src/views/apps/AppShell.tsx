@@ -220,6 +220,7 @@ export function AppShell({
   const [deleting, setDeleting] = useState(false);
   const [previewVersion, setPreviewVersion] = useState<{ version: AppVersionSummaryDto; doc: AppDoc }>();
   const [bannerMessage, setBannerMessage] = useState<string>();
+  const [inRecordDetail, setInRecordDetail] = useState(false);
   const [userRole, setUserRole] = useState<HubUserRole | null | undefined>();
   const [openIssues, setOpenIssues] = useState<IssueReport[]>([]);
   const [resolvingIssueId, setResolvingIssueId] = useState<string>();
@@ -548,6 +549,7 @@ export function AppShell({
             doc={doc}
             userRole={shareMeta.role}
             companyName={shareMeta.companyName}
+            loadPreview={api.sharePreview ? () => api.sharePreview({ appId: doc.id }).then((r) => r.preview) : undefined}
             onClose={() => setShareOpen(false)}
             onMakeLiveFirst={() => {
               setShareOpen(false);
@@ -841,7 +843,7 @@ export function AppShell({
               </div>
             )}
 
-            {!previewVersion && openIssues.length > 0 && (
+            {!previewVersion && !inRecordDetail && openIssues.length > 0 && (
               <div
                 role="region"
                 aria-label="Reported issues"
@@ -858,14 +860,14 @@ export function AppShell({
                     </span>
                     <button
                       type="button"
-                      className="btn h-6 px-2 text-2xs"
+                      className="btn h-7 px-2.5 text-xs"
                       onClick={() => handleAskHelmFix(`Fix reported issue: ${iss.title}${iss.description ? `\n${iss.description}` : ""}`)}
                     >
                       Fix with Helm
                     </button>
                     <button
                       type="button"
-                      className="btn btn-ghost h-6 px-2 text-2xs"
+                      className="btn btn-ghost h-7 px-2.5 text-xs"
                       disabled={resolvingIssueId === iss.id}
                       onClick={() => void handleResolveIssue(iss.id)}
                     >
@@ -877,7 +879,7 @@ export function AppShell({
               </div>
             )}
 
-            {!previewVersion && (
+            {!previewVersion && !inRecordDetail && (
               <NewsAndConflicts
                 news={summary.news}
                 origin={summary.origin}
@@ -935,6 +937,7 @@ export function AppShell({
               onAskHelmFix={handleAskHelmFix}
               onOpenConnections={() => useHelmStore.getState().openSettings("integrations")}
               onOpenOtherApp={onOpenOtherApp}
+              onRecordDetailChange={setInRecordDetail}
             />
           </div>
         </main>
@@ -975,6 +978,7 @@ export function AppShell({
           doc={doc}
           userRole={shareMeta.role}
           companyName={shareMeta.companyName}
+          loadPreview={api.sharePreview ? () => api.sharePreview({ appId: doc.id }).then((r) => r.preview) : undefined}
           onClose={() => setShareOpen(false)}
           onMakeLiveFirst={() => {
             setShareOpen(false);

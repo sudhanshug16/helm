@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { AppNewsBannerDto, AppOrigin, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Feedback, useUi } from "../ui";
+import { ChevronRightIcon, CloseIcon } from "../Icons";
 import { displayValue, formatUpdateDate, isRealUpdateWords } from "./types";
 
 /** Quiet banner shown when the person went back from a company release R. */
@@ -98,12 +99,12 @@ export function AppNewsBanner({
         gap: 8,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44 }}>
         <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.accent }} />
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`New: ${news.words}`}
-          style={{ flex: 1, minWidth: 0 }}
+          style={{ flex: 1, minWidth: 0, minHeight: 44, justifyContent: "center" }}
           onPress={() => setExpanded((v) => !v)}
         >
           <Text numberOfLines={expanded ? undefined : 1} style={{ color: c.text, fontSize: 13, lineHeight: 18 }}>
@@ -111,8 +112,14 @@ export function AppNewsBanner({
             {news.words}
           </Text>
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="Dismiss news" hitSlop={8} onPress={onDismiss}>
-          <Text style={{ color: c.muted, fontSize: 14, fontWeight: "700" }}>✕</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss news"
+          hitSlop={6}
+          onPress={onDismiss}
+          style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center", marginRight: -10 }}
+        >
+          <CloseIcon size={14} color={c.muted} />
         </Pressable>
       </View>
 
@@ -183,6 +190,7 @@ export function QuestionsCard({
           flexDirection: "row",
           alignItems: "center",
           gap: 8,
+          minHeight: 44,
           backgroundColor: c.panel,
           borderColor: c.gold + "88",
           borderWidth: 1,
@@ -195,7 +203,7 @@ export function QuestionsCard({
         <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>
           {summaryTitle}
         </Text>
-        <Text style={{ color: c.muted, fontSize: 13, fontWeight: "700" }}>›</Text>
+        <ChevronRightIcon size={15} color={c.muted} />
       </Pressable>
     );
   }

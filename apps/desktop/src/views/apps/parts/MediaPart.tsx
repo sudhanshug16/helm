@@ -166,7 +166,7 @@ export function MediaPart({
     );
   }
 
-  // Photo
+  // Photo: a missing or broken photo stays a quiet one-line row, never a tall empty box.
   if (!url || imgFailed) {
     return (
       <div
@@ -174,12 +174,12 @@ export function MediaPart({
         aria-label={alt}
         data-app-part="media-photo"
         data-part-id={componentId}
-        className="flex flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-line-2 bg-field px-4 text-center"
-        style={{ height }}
+        className="flex items-center gap-2 rounded-lg border border-dashed border-line-2 bg-field px-3 py-2 text-xs text-fg-3"
       >
-        <ImageIcon size={20} className="text-fg-3" aria-hidden />
-        <span className="text-xs font-medium text-fg-2">{component.label}</span>
-        <span className="text-2xs text-fg-3">
+        <ImageIcon size={14} className="shrink-0 text-fg-3" aria-hidden />
+        <span className="font-medium text-fg-2">{component.label}</span>
+        <span>·</span>
+        <span className="truncate">
           {imgFailed ? "Couldn’t display this photo." : (component.emptyText ?? "No photo yet.")}
         </span>
       </div>

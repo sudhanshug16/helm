@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Image, Linking, Text, View } from "react-native";
 import { readField, studioImageSource, type AppMediaComponent, type ComponentId } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
@@ -23,6 +24,8 @@ export function MediaPart({
   const altVal = row && component.altField ? readField(row, component.altField) : undefined;
   const alt = present(altVal) ? displayValue(altVal) : component.label;
   const url = studioImageSource(boundSrc ?? component.src);
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => setImgFailed(false), [url]);
 
   if (state && state.status !== "ok" && !url) {
     return <PartErrorCard host={host} state={state} queryId={component.query} componentId={cid} noun={component.label} />;
@@ -51,37 +54,32 @@ export function MediaPart({
     );
   }
 
+  if (!url || imgFailed) {
+    return (
+      <View style={[s.panel, { paddingHorizontal: 14, paddingVertical: 10, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }]}>
+        <Text style={s.label}>{component.label}</Text>
+        <Text style={s.muted} numberOfLines={1}>
+          {imgFailed ? "Photo unavailable" : (component.emptyText ?? "No photo yet")}
+        </Text>
+      </View>
+    );
+  }
+
   return (
     <View style={[s.panel, { padding: 12, gap: 8 }]}>
       <Text style={s.label}>{component.label}</Text>
-      {url ? (
-        <Image
-          accessibilityLabel={alt}
-          source={{ uri: url }}
-          resizeMode="cover"
-          style={{
-            width: "100%",
-            height: component.height ?? 200,
-            borderRadius: 12,
-            backgroundColor: c.panelAlt,
-          }}
-        />
-      ) : (
-        <View
-          style={{
-            height: 120,
-            borderRadius: 12,
-            backgroundColor: c.panelAlt,
-            borderWidth: 1,
-            borderColor: c.line,
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 16,
-          }}
-        >
-          <Text style={s.muted}>{component.emptyText ?? "No photo yet."}</Text>
-        </View>
-      )}
+      <Image
+        accessibilityLabel={alt}
+        source={{ uri: url }}
+        resizeMode="cover"
+        onError={() => setImgFailed(true)}
+        style={{
+          width: "100%",
+          height: component.height ?? 200,
+          borderRadius: 12,
+          backgroundColor: c.panelAlt,
+        }}
+      />
     </View>
   );
 }

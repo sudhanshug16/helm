@@ -147,9 +147,38 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
     return connections.get(slot)?.name || slot;
   };
 
+  const humanReadTool = (connection: string, tool: string, args?: Record<string, unknown>): string => {
+    const connName = connLabel(connection);
+    const resRaw =
+      args?.resource && typeof args.resource === "object" && "const" in (args.resource as Record<string, unknown>)
+        ? (args.resource as Record<string, unknown>).const
+        : undefined;
+    const niceRes = typeof resRaw === "string" && resRaw.trim() ? resRaw.trim().replace(/[_-]+/g, " ") : undefined;
+    const niceTool = tool.replace(/^records_/, "").replace(/[_-]+/g, " ").trim();
+    if (tool === "records_aggregate") {
+      return niceRes ? `Reads counts of ${niceRes} from ${connName}` : `Reads summary counts from ${connName}`;
+    }
+    if (tool === "records_query" || tool === "records_list" || tool === "records_get") {
+      return niceRes ? `Reads ${niceRes} from ${connName}` : `Reads records from ${connName}`;
+    }
+    return `Reads ${niceTool} from ${connName}`;
+  };
+
+  const humanWriteLabel = (label: string, tool: string): string => {
+    const cleanLabel = label.trim();
+    const isRawSlug = !cleanLabel || cleanLabel.includes(".") || /^[a-z0-9_]+$/.test(cleanLabel);
+    if (!isRawSlug) return cleanLabel;
+    if (/^records_update$/i.test(tool) || /^update_/i.test(tool)) return "Change records";
+    if (/^records_create$/i.test(tool) || /^create_/i.test(tool)) return "Add records";
+    if (/^records_delete$/i.test(tool) || /^delete_/i.test(tool)) return "Delete records";
+    const nice = tool.replace(/[_-]+/g, " ").trim();
+    return nice ? nice.charAt(0).toUpperCase() + nice.slice(1) : tool;
+  };
+
   for (const [qid, q] of Object.entries(doc.queries)) {
     if (q.kind === "script") {
-      reads.add(`Runs script "${q.automationId}"`);
+      const niceScript = q.automationId.replace(/[_-]+/g, " ").trim();
+      reads.add(`Runs a read-only check (${niceScript || q.automationId})`);
       readKeys.add(`script:${q.automationId}`);
       scriptQueries.set(qid, {
         automationId: q.automationId,
@@ -157,11 +186,17 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
       });
     } else if (q.kind === "tool") {
       ensureSlot(q.connection);
-      reads.add(`Reads ${q.tool.replace(/_/g, " ")} from ${connLabel(q.connection)}`);
+      reads.add(humanReadTool(q.connection, q.tool, q.args));
       readKeys.add(`${q.connection}:${q.tool}`);
+    } else if (q.kind === "aggregate") {
+      ensureSlot(q.connection);
+      const niceRes = q.resource.replace(/[_-]+/g, " ").trim();
+      reads.add(`Reads counts of ${niceRes} from ${connLabel(q.connection)}`);
+      readKeys.add(`${q.connection}:${q.resource}`);
     } else {
       ensureSlot(q.connection);
-      reads.add(`Reads ${q.resource} from ${connLabel(q.connection)}`);
+      const niceRes = q.resource.replace(/[_-]+/g, " ").trim();
+      reads.add(`Reads ${niceRes} from ${connLabel(q.connection)}`);
       readKeys.add(`${q.connection}:${q.resource}`);
     }
   }
@@ -178,7 +213,7 @@ export function summarizeAppCapabilities(rawDoc: AppDoc): AppCapabilitiesSummary
     const tool = toolRaw.trim();
     ensureSlot(connection);
     writeConnections.add(connection);
-    const displayLabel = label.trim() || tool.replace(/_/g, " ");
+    const displayLabel = humanWriteLabel(label, tool);
     writes.add(`${displayLabel} via ${connLabel(connection)}`);
     writeKeys.add(`${connection}:${tool}`);
     writeActions.set(key, {

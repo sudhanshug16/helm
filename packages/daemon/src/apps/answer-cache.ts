@@ -226,6 +226,24 @@ export class AppAnswerCache {
     }
   }
 
+  /** Invalidate all cached auto-generated record pages (their synthetic appIds start with `app_auto`). */
+  invalidateAutoPages(): void {
+    for (const [id, entry] of [...this.memory.entries()]) {
+      if (entry.appId.startsWith("app_auto")) this.memory.delete(id);
+    }
+    if (!this.cacheDir || !existsSync(this.cacheDir)) return;
+    for (const file of readdirSync(this.cacheDir)) {
+      if (!file.endsWith(".json")) continue;
+      const fp = join(this.cacheDir, file);
+      try {
+        const parsed = JSON.parse(readFileSync(fp, "utf8")) as CachedAnswerEntry;
+        if (parsed.appId.startsWith("app_auto")) unlinkSync(fp);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   /** Purge all cached answers (e.g. on Hub sign-out or offboarding). */
   purgeAll(): void {
     this.memory.clear();

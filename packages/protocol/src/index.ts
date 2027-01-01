@@ -57,6 +57,7 @@ export * from "./url-secrets";
 export * from "./locks";
 export * from "./plain-error";
 export * from "./redact";
+export * from "./status-tone";
 export * from "./merge";
 export * from "./studio";
 export * from "./observability";

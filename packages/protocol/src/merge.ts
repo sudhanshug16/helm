@@ -587,6 +587,40 @@ interface MergeCtx {
   conflicts: Conflict[];
 }
 
+const HUMAN_SUBFIELD_NAMES: Record<string, string> = {
+  placeholder: "placeholder",
+  emptyText: "empty message",
+  errorText: "error message",
+  description: "description",
+  submitLabel: "button label",
+  unit: "unit",
+  tone: "colour",
+  pageSize: "page size",
+  title: "title",
+  label: "label",
+};
+
+const PRIMARY_CONTENT_KEYS = new Set(["text", "value", "content", "label", "title"]);
+
+function childFieldLabel(parentObj: Record<string, unknown>, parentLabel: string, key: string, childVal: unknown): string {
+  if (isObj(childVal)) return itemLabel(childVal, key);
+  const genericParent = !parentLabel || /^(cmp_|itm_|qry_|pg_|markdown|heading|widget|text|section|table|detail)/i.test(parentLabel.trim());
+  const partName = genericParent
+    ? parentObj.kind === "markdown"
+      ? "the note on top"
+      : parentObj.kind === "heading"
+        ? "the heading"
+        : parentLabel && !/^(cmp_|itm_|qry_|pg_)/i.test(parentLabel)
+          ? parentLabel
+          : key === "text"
+            ? "the note on top"
+            : key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").toLowerCase()
+    : parentLabel;
+  if (PRIMARY_CONTENT_KEYS.has(key)) return partName;
+  const niceKey = HUMAN_SUBFIELD_NAMES[key] ?? key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").toLowerCase();
+  return `${partName} (${niceKey})`;
+}
+
 function mergeGenericValue(base: unknown, mine: unknown, theirs: unknown, path: string, label: string, ctx: MergeCtx): unknown {
   const lockOpts = { itemKind: ctx.itemKind };
   const locked = isPathLocked(ctx.locks, path, lockOpts);
@@ -693,7 +727,7 @@ function mergeGenericValue(base: unknown, mine: unknown, theirs: unknown, path: 
           // keep mine (deleted)
         }
       } else {
-        const merged = mergeGenericValue(bV, mV, tV, subPath, itemLabel(mV ?? tV, k), ctx);
+        const merged = mergeGenericValue(bV, mV, tV, subPath, childFieldLabel(mine, label, k, mV ?? tV), ctx);
         if (merged !== undefined) out[k] = merged;
       }
     }

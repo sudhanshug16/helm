@@ -317,7 +317,7 @@ export function ChatSurface({
         commandsRunning={commandsRunning}
         disabled={archived}
         placeholder={placeholder}
-        hint={line ?? (hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined)}
+        hint={line ?? (hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : size === "side" ? null : undefined)}
         actions={<>
           {(threadId || centeredWelcome) && <RunOnPicker value={threadId ? currentRunOn : draftRunOn} onPick={runOn} disabled={archived} />}
           {role && <ModelSwitcher role={role} compact disabled={archived} />}

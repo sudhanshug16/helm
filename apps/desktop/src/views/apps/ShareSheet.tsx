@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, Users } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, ShieldCheck, Users } from "lucide-react";
 import { formatFrozenShareWarning, staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
@@ -13,6 +13,8 @@ export interface ShareSheetProps {
   companyName?: string;
   /** Pre-computed plain-English description of what changed since the last shared version. */
   defaultChangeWords?: string;
+  /** Loads the synthetic-data preview picture that will be attached for admin review. */
+  loadPreview?(): Promise<string | null>;
   onShare(input: {
     name: string;
     about: string;
@@ -25,7 +27,7 @@ export interface ShareSheetProps {
   onClose(): void;
 }
 
-export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onMakeLiveFirst, onFixIssues, onClose }: ShareSheetProps) {
+export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, loadPreview, onShare, onMakeLiveFirst, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
   const needsReview = userRole === "person";
   const coLabel = companyName?.trim() || "the company";
@@ -52,6 +54,17 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<{ state: "waiting" | "live"; release: number; message: string }>();
+  const [previewSrc, setPreviewSrc] = useState<string | null | undefined>(loadPreview ? undefined : null);
+
+  useEffect(() => {
+    if (!loadPreview) return;
+    let active = true;
+    setPreviewSrc(undefined);
+    void loadPreview()
+      .then((src) => { if (active) setPreviewSrc(src ?? null); })
+      .catch(() => { if (active) setPreviewSrc(null); });
+    return () => { active = false; };
+  }, [doc.id, doc.revision, loadPreview]);
 
   const access = useMemo(() => summarizeAppAccess(doc), [doc]);
   const frozenWarning = useMemo(() => formatFrozenShareWarning(doc), [doc]);
@@ -228,6 +241,38 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
               </button>
             </div>
           </fieldset>
+
+          {/* Preview picture shown before sending (100% synthetic sample data, never live records) */}
+          {loadPreview && (
+            <div className="flex flex-col gap-2 rounded-xl border border-line bg-field p-3 text-xs" data-share-preview>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-fg">Picture admins will see</span>
+                <span className="inline-flex items-center gap-1 text-2xs text-ok">
+                  <ShieldCheck size={12} aria-hidden />
+                  Sample data only
+                </span>
+              </div>
+              {previewSrc === undefined ? (
+                <div className="flex h-28 items-center justify-center gap-2 rounded-lg border border-line bg-surface text-fg-3">
+                  <Spinner size={13} />
+                  <span>Drawing preview with sample rows…</span>
+                </div>
+              ) : previewSrc ? (
+                <div className="overflow-hidden rounded-lg border border-line bg-surface">
+                  <img
+                    src={previewSrc}
+                    alt={`Sample preview of ${name || doc.name}`}
+                    className="max-h-[220px] w-full object-cover object-top"
+                  />
+                </div>
+              ) : (
+                <p className="text-fg-3">No picture will be attached from this computer.</p>
+              )}
+              <p className="text-2xs text-fg-3">
+                Made with invented sample values so your real records never leave your computer.
+              </p>
+            </div>
+          )}
 
           {/* Plain-English reads & changes */}
           <div className="flex flex-col gap-2 rounded-xl border border-line bg-field p-3 text-xs" data-share-access-summary>

@@ -1011,6 +1011,18 @@ async function main() {
         if (d) d.click();
       })()`);
       await Bun.sleep(250);
+      // Assert every key number tile displays a real numeric value (never "—")
+      const desktopStats = await page.eval<{ label: string; value: string }[]>(`(() => {
+        return [...document.querySelectorAll('[data-app-part="stat"]')].map((el) => {
+          const spans = [...el.querySelectorAll(':scope > span')];
+          return { label: (spans[0]?.textContent || '').trim(), value: (spans[1]?.textContent || '').trim() };
+        });
+      })()`);
+      assert(desktopStats.length >= 3, `Expected >= 3 key stat tiles, got ${desktopStats.length}`);
+      for (const st of desktopStats) {
+        assert(/\d/.test(st.value) && st.value !== "—", `Desktop stat "${st.label}" showed "${st.value}" instead of a real number`);
+      }
+
       const uL = await page.screenshot("all-app-use-light.png");
       assert(uL.overflow === 0, `Use light overflow=${uL.overflow}px`);
       await page.setTheme("dark");
@@ -1176,6 +1188,11 @@ async function main() {
       await page.goto(`${mobileServer.url}/app/${encodeURIComponent(mayaOrdersId)}`);
       await page.waitForText("Today's orders", 15_000);
       await page.waitForText("LD-", 15_000);
+      const phoneAppText = await page.bodyText();
+      for (const kpiLabel of ["Active orders", "Rush bags", "Ready for pickup"]) {
+        const re = new RegExp(`${kpiLabel}\\s*[\\r\\n]+\\s*([\\d,]+)`);
+        assert(re.test(phoneAppText), `Phone stat "${kpiLabel}" did not show a real number in:\n${phoneAppText.slice(0, 400)}`);
+      }
       const pAppL = await page.screenshot("all-phone-app-light.png");
       assert(pAppL.overflow === 0, `Phone app light overflow=${pAppL.overflow}px`);
 

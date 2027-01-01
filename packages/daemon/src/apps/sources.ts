@@ -12,12 +12,14 @@ import {
   type AppToolSource,
   type AppScriptSource,
   buildQueryCall,
+  extractCurrencyFromText,
   hashAppDoc,
   HELM_MCP_META_KEY,
   normalizeQueryResult,
   type PageId,
   planPageQueries,
   type QueryId,
+  readCurrencyFromRecord,
   readField,
   resolvePageParams,
   STUDIO_DEFAULT_PAGE_SIZE,
@@ -1452,6 +1454,11 @@ export async function runAppPage(
     }
 
     const fetchedAt = deps.clock().toISOString();
+    const answerCurrency =
+      (decoded && typeof decoded === "object" && !Array.isArray(decoded)
+        ? readCurrencyFromRecord(decoded as Record<string, unknown>)
+        : undefined) ??
+      extractCurrencyFromText(tools.find((t) => t.name === planned.call.tool)?.description);
 
     const state: AppSourceState = {
       queryId: qid,
@@ -1462,6 +1469,7 @@ export async function runAppPage(
       ...(hasMore !== undefined ? { hasMore } : {}),
       ...(normalized.page !== undefined ? { page: normalized.page } : {}),
       ...(normalized.pageSize !== undefined ? { pageSize: normalized.pageSize } : {}),
+      ...(answerCurrency ? { currency: answerCurrency } : {}),
       fetchedAt,
       cached: false,
       stale: false,
@@ -1781,6 +1789,12 @@ export async function runAppPage(
       }
     }
 
+    const toolCurrency =
+      (picked && typeof picked === "object" && !Array.isArray(picked)
+        ? readCurrencyFromRecord(picked as Record<string, unknown>)
+        : undefined) ??
+      extractCurrencyFromText(tools.find((t) => t.name === q.tool)?.description);
+
     const state: AppSourceState = {
       queryId: qid,
       status: "ok",
@@ -1791,6 +1805,7 @@ export async function runAppPage(
       ...(hasMore !== undefined ? { hasMore } : {}),
       page: pageNum,
       pageSize,
+      ...(toolCurrency ? { currency: toolCurrency } : {}),
       fetchedAt,
       cached: false,
       stale: false,

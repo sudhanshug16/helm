@@ -138,7 +138,8 @@ export interface NarrateUpdateResult {
 
 /** Deterministic plain-English question and 2–3 answers for a single conflict. */
 export function deterministicConflictCopy(c: Conflict): Conflict {
-  const cleanLabel = scrubPlainWords(c.label, 80) || "this item";
+  const rawLabel = scrubPlainWords(c.label, 80);
+  const cleanLabel = !rawLabel || rawLabel.toLowerCase() === "text" ? "the note on top" : rawLabel;
   let question: string;
   let options: ConflictOption[];
 

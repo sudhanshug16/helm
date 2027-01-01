@@ -161,6 +161,8 @@ export const AppSourceStateSchema = z.object({
   hasMore: z.boolean().optional(),
   page: z.number().int().positive().optional(),
   pageSize: z.number().int().positive().optional(),
+  /** Known 3-letter ISO currency code discovered from the answer envelope or tool schema/description (never guessed). */
+  currency: z.string().trim().regex(/^[A-Z]{3}$/).optional(),
   fetchedAt: z.string().optional(),
   stale: z.boolean().optional(),
   cached: z.boolean().optional(),

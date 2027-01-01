@@ -84,7 +84,7 @@ export function HubAccountPanel({ api, initial, serverDown = false }: { api: Hub
         </li>)}
       </ul>}
       {!!account?.log.length && <details>
-        <summary className="cursor-pointer text-xs text-fg-2">What was done to your account</summary>
+        <summary className="inline-flex min-h-7 cursor-pointer items-center text-xs text-fg-2">What was done to your account</summary>
         <ul className="mt-2 flex flex-col gap-1.5">
           {account.log.map((entry) => <li key={entry.seq} className="text-xs text-fg-2">
             <span className="text-fg-3 tnum">{formatDate(entry.at)}</span> · {entry.actor}: <span className="text-fg">{entry.action}</span>{entry.detail && ` (${entry.detail})`}

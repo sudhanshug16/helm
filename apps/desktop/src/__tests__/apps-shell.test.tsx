@@ -292,6 +292,10 @@ function makeFakeAppsApi(seed: {
       calls.push("apps.list");
       return { items: [...store.values()].map((e) => e.summary) };
     },
+    async sharePreview() {
+      calls.push("apps.sharePreview");
+      return { preview: null, synthetic: true as const };
+    },
     async dismissNotice(noticeId) {
       calls.push(`apps.dismissNotice:${noticeId}`);
       return { ok: true as const };

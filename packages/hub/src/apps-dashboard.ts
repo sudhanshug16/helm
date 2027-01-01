@@ -20,14 +20,16 @@ export const APPS_DASHBOARD_STYLE = `
 .ap-approvals { display: grid; gap: 14px; margin-bottom: 18px; }
 .ap-appr-card { background: var(--panel); border: 1px solid rgba(242,196,109,0.45); border-radius: var(--radius); overflow: hidden; }
 .ap-appr-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 16px; background: var(--warn-soft); border-bottom: 1px solid var(--line); }
-.ap-appr-head h3 { margin: 0; font-size: 14.5px; font-weight: 600; color: var(--text); }
+.ap-appr-head h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.ap-appr-head .muted { color: var(--text-2); }
 .ap-appr-body { padding: 14px 16px; display: grid; gap: 14px; }
-.ap-appr-warn { background: var(--warn-soft); border: 1px solid rgba(242,196,109,0.45); border-radius: 9px; padding: 9px 12px; font-size: 12.5px; color: var(--text); }
-.ap-shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 10px; }
-.ap-shot-btn { display: block; padding: 0; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; overflow: hidden; cursor: pointer; text-align: left; }
+.ap-appr-warn { background: var(--warn-soft); border: 1px solid rgba(242,196,109,0.45); border-radius: 9px; padding: 9px 12px; font-size: 13px; color: var(--text); }
+.ap-shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 12px; }
+.ap-shot-btn { display: block; padding: 0; max-width: 560px; width: 100%; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; overflow: hidden; cursor: pointer; text-align: left; }
 .ap-shot-btn:hover { border-color: var(--accent); }
-.ap-shot-btn img { display: block; width: 100%; aspect-ratio: 16 / 10; height: auto; object-fit: contain; background: var(--bg); }
-.ap-shot-cap { padding: 6px 9px; font-size: 11.5px; color: var(--text-2); }
+.ap-shot-btn img { display: block; width: 100%; max-height: 320px; height: auto; object-fit: cover; object-position: top; background: var(--bg); }
+.ap-shot-cap { padding: 7px 10px; font-size: 12px; color: var(--text-2); }
+.ap-tech { display: inline-block; margin-left: 6px; font-family: var(--mono); font-size: 11px; color: var(--text-3); }
 .ap-shot-empty { padding: 14px; background: var(--bg-raised); border: 1px dashed var(--line-strong); border-radius: 10px; color: var(--text-3); font-size: 12.5px; text-align: center; }
 .ap-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; }
 .ap-fact-box { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; display: grid; gap: 6px; align-content: start; }
@@ -167,6 +169,13 @@ var HelmApps = (function () {
     return aud === "everybody" ? "Everybody" : "Whoever wants it";
   }
 
+  function formatFactLine(line) {
+    var s = String(line || "").trim();
+    var m = /^(.*?)\s*\(([a-z0-9_-]+\.[a-z0-9_.-]+)\)\s*$/i.exec(s);
+    if (!m) return esc(s);
+    return esc(m[1]) + '<span class="ap-tech">' + esc(m[2]) + "</span>";
+  }
+
   function renderApprovalCard(item, state, h) {
     var shots = (item.screenshots || []).map(safeImgSrc).filter(Boolean);
     var reads = Array.isArray(item.reads) ? item.reads : [];
@@ -179,7 +188,7 @@ var HelmApps = (function () {
       ? '<div class="ap-shots">' + shots.map(function (src, idx) {
           return '<button type="button" class="ap-shot-btn" data-apps-act="zoom-shot" data-approval="' + esc(item.id) + '" data-shot-idx="' + idx + '">' +
             '<img alt="Picture from the author ' + (idx + 1) + " of " + esc(item.name) + '" src="' + esc(src) + '">' +
-            '<div class="ap-shot-cap"><strong>Picture from the author</strong>' + DOT + "Preview " + (idx + 1) + " \u2014 click to enlarge</div></button>";
+            '<div class="ap-shot-cap"><strong>Picture from the author</strong>' + DOT + "sample data \u2014 click to enlarge</div></button>";
         }).join("") + "</div>"
       : '<div class="ap-shot-empty">No preview pictures attached with this submission.</div>';
 
@@ -195,11 +204,11 @@ var HelmApps = (function () {
       : '<div class="muted" style="font-size:12.5px">Uses existing company tools.</div>';
 
     var readsHtml = reads.length
-      ? '<ul class="ap-fact-list">' + reads.map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul>"
+      ? '<ul class="ap-fact-list">' + reads.map(function (r) { return "<li>" + formatFactLine(r) + "</li>"; }).join("") + "</ul>"
       : '<div class="muted" style="font-size:12.5px">Does not read company records.</div>';
 
     var writesHtml = writes.length
-      ? '<ul class="ap-fact-list">' + writes.map(function (w) { return "<li>" + esc(w) + "</li>"; }).join("") + "</ul>"
+      ? '<ul class="ap-fact-list">' + writes.map(function (w) { return "<li>" + formatFactLine(w) + "</li>"; }).join("") + "</ul>"
       : '<div style="font-size:12.5px;color:var(--ok)">Read-only \u2014 does not change any data.</div>';
 
     var diffTitle = item.release > 1 ? "What changed since Release " + (item.release - 1) : "First release of this app";

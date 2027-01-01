@@ -398,7 +398,20 @@ function MetricWidget({
   }
 
   const bound = c.valueField && source?.rows[0] ? readField(source.rows[0], c.valueField) : undefined;
-  const raw = bound !== undefined && bound !== null && bound !== "" ? bound : c.value;
+  const fallbackCount =
+    !c.valueField && source && !source.firstLoading && !(source.error && source.rows.length === 0)
+      ? source.total !== undefined
+        ? source.total
+        : source.rows[0] && typeof source.rows[0].count === "number"
+          ? source.rows[0].count
+          : source.rows.length
+      : undefined;
+  const raw =
+    bound !== undefined && bound !== null && bound !== ""
+      ? bound
+      : fallbackCount !== undefined
+        ? fallbackCount
+        : c.value;
   const num = toNum(raw);
   const tone = c.tone ?? (c.kind === "progress" ? "accent" : "neutral");
   const showPartSnapshot = Boolean(c.snapshotAt && !c.query && !ctx.shellShowsSnapshotBanner);

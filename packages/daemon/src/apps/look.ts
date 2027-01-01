@@ -26,7 +26,11 @@ import {
   STUDIO_METADATA_TOOL,
   STUDIO_RESERVED_TOOLS,
   SANDBOX_SHELL_HEADERS,
+  detectMoneyField,
+  formatDisplayNumber,
   pageAllComponentIds,
+  readCurrencyFromRecord,
+  statusTone,
 } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -45,6 +49,11 @@ export const LOOK_TRUST_NOTICE =
 
 export const LOOK_WIDE_VIEWPORT = { width: 1440, height: 900 } as const;
 export const LOOK_NARROW_VIEWPORT = { width: 420, height: 844 } as const;
+export const SHARE_PREVIEW_WIDTH = 1280;
+export const SHARE_PREVIEW_MAX_HEIGHT = 860;
+export const SHARE_PREVIEW_MIN_HEIGHT = 260;
+const SHARE_PREVIEW_CACHE_TTL_MS = 5 * 60_000;
+const SHARE_PREVIEW_CACHE_MAX = 16;
 
 const DEFAULT_LOOK_TIMEOUT_MS = 8_000;
 const BROWSER_IDLE_MS = 25_000;
@@ -451,15 +460,20 @@ function humanizeBadge(raw: unknown): string {
 }
 
 function badgeToneClass(raw: unknown): string {
-  const lower = String(raw ?? "").toLowerCase();
-  if (/late|overdue|cancel|fail|error|urgent|rush|vip|danger|blocked|high|no_show/.test(lower)) return "badge-danger";
-  if (/wash|out_for|in_progress|progress|route|assigned|scheduled|open/.test(lower)) return "badge-accent";
-  if (/warn|pending|waiting|hold|delayed|medium/.test(lower)) return "badge-warning";
-  if (/done|deliver|complete|ready|paid|active|attend|ok|success/.test(lower)) return "badge-success";
-  return "badge-neutral";
+  switch (statusTone(raw)) {
+    case "bad": return "badge-danger";
+    case "info": return "badge-accent";
+    case "warn": return "badge-warning";
+    case "ok": return "badge-success";
+    default: return "badge-neutral";
+  }
 }
 
-function formatCellValue(value: unknown, format?: string): string {
+function formatCellValue(
+  value: unknown,
+  format?: string,
+  hint?: { field?: string; label?: string; columnCurrency?: string; row?: Record<string, unknown> },
+): string {
   if (value === null || value === undefined || value === "") return `<span class="muted">—</span>`;
   if (format === "badge") {
     return `<span class="badge ${badgeToneClass(value)}">${escapeHtml(humanizeBadge(value))}</span>`;
@@ -467,16 +481,31 @@ function formatCellValue(value: unknown, format?: string): string {
   if (format === "mono") {
     return `<code class="mono">${escapeHtml(value)}</code>`;
   }
-  if (format === "number") {
+  if (format === "number" || (typeof value === "number" && hint?.field)) {
+    const rowCur = readCurrencyFromRecord(hint?.row);
+    const money = hint?.field
+      ? detectMoneyField(hint.field, hint.label ?? "", rowCur, {
+          ...(hint.columnCurrency ? { columnCurrency: hint.columnCurrency } : {}),
+        })
+      : { isMoney: false, isCents: false, fractionDigits: 2, minorDivisor: 1 };
+    if (money.isMoney) {
+      return escapeHtml(
+        formatDisplayNumber(value, {
+          fractionDigits: money.fractionDigits,
+          ...(money.currency ? { currency: money.currency } : {}),
+          ...(money.isCents ? { isCents: true, minorDivisor: money.minorDivisor } : {}),
+        }),
+      );
+    }
     const n = Number(value);
-    return Number.isFinite(n) ? escapeHtml(n.toLocaleString("en-US")) : escapeHtml(value);
+    return Number.isFinite(n) ? escapeHtml(n.toLocaleString()) : escapeHtml(value);
   }
   if (format === "date" || format === "datetime") {
     const d = new Date(String(value));
     if (!Number.isNaN(d.getTime())) {
       const txt = format === "date"
-        ? d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })
-        : d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+        ? d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })
+        : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
       return `<span class="nowrap">${escapeHtml(txt)}</span>`;
     }
   }
@@ -587,7 +616,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
                     return `
                       <tr>
                         ${c.selection ? `<td class="col-check"><input type="checkbox" aria-label="Select row" /></td>` : ""}
-                        ${c.columns.map((col) => `<td class="cell-trunc" title="${escapeHtml(cellVal(col) ?? "")}">${formatCellValue(cellVal(col), col.format)}</td>`).join("")}
+                        ${c.columns.map((col) => `<td class="cell-trunc" title="${escapeHtml(cellVal(col) ?? "")}">${formatCellValue(cellVal(col), col.format, { field: col.field, label: col.label, ...(col.currency ? { columnCurrency: col.currency } : {}), row })}</td>`).join("")}
                         ${hasButtons ? `<td class="col-actions">${c.rowButtons!.map((b) => `<button type="button" class="btn btn-sm btn-${escapeHtml(b.tone ?? "neutral")}">${escapeHtml(b.label)}</button>`).join("")}</td>` : ""}
                         ${hasLink ? `<td class="col-chev sticky-right" aria-hidden="true">›</td>` : ""}
                       </tr>`;
@@ -605,13 +634,13 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
                 return `
                   <article class="m-card">
                     <div class="m-card-top">
-                      <div class="m-card-title">${primaryCol ? formatCellValue(cellVal(primaryCol), primaryCol.format) : "Item"}</div>
+                      <div class="m-card-title">${primaryCol ? formatCellValue(cellVal(primaryCol), primaryCol.format, { field: primaryCol.field, label: primaryCol.label, ...(primaryCol.currency ? { columnCurrency: primaryCol.currency } : {}), row }) : "Item"}</div>
                       <div class="m-card-right">
                         ${statusCol ? formatCellValue(cellVal(statusCol), statusCol.format) : ""}
                         ${hasLink ? `<span class="m-chev" aria-hidden="true">›</span>` : ""}
                       </div>
                     </div>
-                    ${otherCols.length ? `<div class="m-card-meta">${otherCols.map((col) => `<span class="m-meta-item"><span class="muted">${escapeHtml(col.label)}:</span> ${formatCellValue(cellVal(col), col.format)}</span>`).join("")}</div>` : ""}
+                    ${otherCols.length ? `<div class="m-card-meta">${otherCols.map((col) => `<span class="m-meta-item"><span class="muted">${escapeHtml(col.label)}:</span> ${formatCellValue(cellVal(col), col.format, { field: col.field, label: col.label, ...(col.currency ? { columnCurrency: col.currency } : {}), row })}</span>`).join("")}</div>` : ""}
                     ${hasButtons ? `<div class="m-card-actions">${c.rowButtons!.map((b) => `<button type="button" class="btn btn-touch btn-${escapeHtml(b.tone ?? "neutral")}">${escapeHtml(b.label)}</button>`).join("")}</div>` : ""}
                   </article>`;
               }).join("")}
@@ -646,7 +675,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
               ${c.fields.map((f) => `
                 <div class="detail-item">
                   <dt>${escapeHtml(f.label)}</dt>
-                  <dd>${formatCellValue(readPath(rec, f.field), f.format)}</dd>
+                  <dd>${formatCellValue(readPath(rec, f.field), f.format, { field: f.field, label: f.label, ...(f.currency ? { columnCurrency: f.currency } : {}), row: rec })}</dd>
                 </div>`).join("")}
             </dl>
             ${actionsHtml ? `<div class="mobile-only detail-foot">${actionsHtml}</div>` : ""}
@@ -796,10 +825,11 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
           else if (rows[0] && typeof rows[0].count === "number") val = rows[0].count;
           else val = rows.length;
         }
+        const formattedStat = typeof val === "number" ? formatDisplayNumber(val) : (val ?? "—");
         return `
           <div class="card stat-card tone-${escapeHtml(w.tone ?? "neutral")}" data-part="${escapeHtml(cid)}" data-part-type="stat">
             <div class="stat-label">${escapeHtml(w.label)}</div>
-            <div class="stat-val">${escapeHtml(val ?? "—")}${w.unit ? `<span class="stat-unit"> ${escapeHtml(w.unit)}</span>` : ""}</div>
+            <div class="stat-val">${escapeHtml(formattedStat)}${w.unit ? `<span class="stat-unit"> ${escapeHtml(w.unit)}</span>` : ""}</div>
           </div>`;
       }
       case "progress": {
@@ -1157,6 +1187,7 @@ export class AppLookService {
   private profileDir?: string;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly sharePreviewCache = new Map<string, { at: number; dataUri: string; width: number; height: number }>();
 
   constructor(private readonly opts: AppLookServiceOptions) {}
 
@@ -1212,6 +1243,190 @@ export class AppLookService {
     const run = this.queue.then(() => this.runLook(input, signal));
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  /**
+   * Capture a 1280px-wide, content-cropped PNG preview of an app using ONLY synthetic
+   * invented sample rows (never live user data or cached answers), safe to show in the
+   * Share sheet and attach to Hub approval cards.
+   */
+  async sharePreview(
+    input: { appId?: AppId; doc?: AppDoc; pageId?: PageId; theme?: LookTheme },
+    signal?: AbortSignal,
+  ): Promise<{ dataUri: string; width: number; height: number } | null> {
+    const doc = input.doc ?? (input.appId ? this.opts.apps.store.get(input.appId).doc : undefined);
+    if (!doc) return null;
+    const pageId = input.pageId && doc.pages[input.pageId] ? input.pageId : doc.homePageId;
+    const theme: LookTheme = input.theme ?? "light";
+    const cacheKey = `${hashAppDoc(doc)}:${pageId}:${theme}`;
+    const cached = this.sharePreviewCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < SHARE_PREVIEW_CACHE_TTL_MS) {
+      return { dataUri: cached.dataUri, width: cached.width, height: cached.height };
+    }
+    const run = this.queue.then(() => this.runSharePreview(doc, pageId, theme, cacheKey, signal));
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  private async runSharePreview(
+    doc: AppDoc,
+    pageId: PageId,
+    theme: LookTheme,
+    cacheKey: string,
+    signal?: AbortSignal,
+  ): Promise<{ dataUri: string; width: number; height: number } | null> {
+    if (signal?.aborted) return null;
+    const binary = this.detectBinary();
+    if (!binary) return null;
+
+    // PRIVACY INVARIANT: build synthetic sample rows strictly via buildSharePreviewPageResult.
+    // Never call runtime.page, MCP, or answerCache here.
+    const { doc: shareDoc, pageResult } = buildSharePreviewPageResult(doc, pageId);
+    const resolvedWebDir = this.resolveWebDir();
+    const useRealPage = Boolean(resolvedWebDir);
+    const html = useRealPage ? "" : renderAppPageHtml(shareDoc, pageId, pageResult, theme);
+
+    let transport: CdpTransport;
+    try {
+      transport = await this.ensureBrowser(binary);
+    } catch {
+      return null;
+    }
+
+    const nonce = `sp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const lookDataJson = JSON.stringify({ doc: shareDoc, pageId, pageResult, theme, crop: true });
+    const webRoot = resolvedWebDir ? resolve(resolvedWebDir) : null;
+    const htmlServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === `/__look-data/${nonce}`) {
+          return new Response(lookDataJson, {
+            headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        if (webRoot) {
+          const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+          const safe = resolve(webRoot, relPath);
+          if (safe.startsWith(webRoot) && existsSync(safe)) {
+            return new Response(Bun.file(safe), {
+              headers: {
+                "cache-control": "no-store",
+                ...(relPath === "app-sandbox.html" ? SANDBOX_SHELL_HEADERS : {}),
+              },
+            });
+          }
+          return new Response(Bun.file(join(webRoot, "index.html")), {
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        if (url.pathname === `/${nonce}`) {
+          return new Response(html, {
+            headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+          });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    let targetId: string | undefined;
+    try {
+      const created = await transport.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+      targetId = created.targetId;
+      const { sessionId } = await transport.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+      await transport.send("Page.enable", {}, sessionId);
+      await transport.send("Emulation.setDeviceMetricsOverride", {
+        width: SHARE_PREVIEW_WIDTH,
+        height: SHARE_PREVIEW_MAX_HEIGHT,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, sessionId);
+
+      let resolveLoad!: () => void;
+      const loaded = new Promise<void>((res) => { resolveLoad = res; });
+      const loadTimer = setTimeout(() => resolveLoad(), 5000);
+      transport.onEvent((ev) => {
+        if (ev.sessionId === sessionId && ev.method === "Page.loadEventFired") resolveLoad();
+      });
+      const targetUrl = useRealPage
+        ? `http://127.0.0.1:${htmlServer.port}/?appLook=${encodeURIComponent(nonce)}`
+        : `http://127.0.0.1:${htmlServer.port}/${nonce}`;
+      await transport.send("Page.navigate", { url: targetUrl }, sessionId);
+      await loaded;
+      clearTimeout(loadTimer);
+
+      // Wait until React AppPageView is mounted AND visible content is painted.
+      await transport.send("Runtime.evaluate", {
+        expression: useRealPage
+          ? `new Promise((resolve) => {
+              const deadline = Date.now() + 5000;
+              const check = () => {
+                const ready = document.documentElement.dataset.appLookReady;
+                const box = document.querySelector('[data-app-look-content]');
+                const hasHeight = box && box.getBoundingClientRect().height > 40;
+                if ((ready && (hasHeight || ready === 'error')) || Date.now() > deadline) {
+                  requestAnimationFrame(() => requestAnimationFrame(resolve));
+                } else {
+                  setTimeout(check, 25);
+                }
+              };
+              check();
+            })`
+          : "new Promise(r => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 60))",
+        awaitPromise: true,
+      }, sessionId);
+
+      // Measure natural content height so short apps are tightly cropped without huge empty white space.
+      const heightRes = await transport.send<{ result?: { value?: number } }>("Runtime.evaluate", {
+        expression: `(() => {
+          const el = document.querySelector('[data-app-look-content]') || document.querySelector('.app-shell') || document.body;
+          if (!el) return ${SHARE_PREVIEW_MAX_HEIGHT};
+          const rect = el.getBoundingClientRect();
+          const h = Math.max(Math.ceil(rect.bottom), Math.ceil(el.scrollHeight));
+          return h > 0 ? h : ${SHARE_PREVIEW_MAX_HEIGHT};
+        })()`,
+        returnByValue: true,
+      }, sessionId);
+
+      const rawHeight = Number(heightRes.result?.value ?? SHARE_PREVIEW_MAX_HEIGHT);
+      const cropHeight = Math.max(
+        SHARE_PREVIEW_MIN_HEIGHT,
+        Math.min(SHARE_PREVIEW_MAX_HEIGHT, Math.ceil(rawHeight) + 20),
+      );
+      await transport.send("Emulation.setDeviceMetricsOverride", {
+        width: SHARE_PREVIEW_WIDTH,
+        height: cropHeight,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, sessionId);
+      await transport.send("Runtime.evaluate", {
+        expression: "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        awaitPromise: true,
+      }, sessionId);
+
+      const shot = await transport.send<{ data: string }>("Page.captureScreenshot", {
+        format: "png",
+        fromSurface: true,
+        clip: { x: 0, y: 0, width: SHARE_PREVIEW_WIDTH, height: cropHeight, scale: 1 },
+      }, sessionId);
+      if (!shot.data) return null;
+      const dataUri = `data:image/png;base64,${shot.data}`;
+      if (dataUri.length > 512 * 1024) return null;
+
+      if (this.sharePreviewCache.size >= SHARE_PREVIEW_CACHE_MAX) {
+        const oldestKey = this.sharePreviewCache.keys().next().value;
+        if (oldestKey) this.sharePreviewCache.delete(oldestKey);
+      }
+      this.sharePreviewCache.set(cacheKey, { at: Date.now(), dataUri, width: SHARE_PREVIEW_WIDTH, height: cropHeight });
+      this.bumpIdle();
+      return { dataUri, width: SHARE_PREVIEW_WIDTH, height: cropHeight };
+    } catch {
+      return null;
+    } finally {
+      if (targetId) await transport.send("Target.closeTarget", { targetId }).catch(() => {});
+      htmlServer.stop(true);
+    }
   }
 
   private async runLook(input: AppLookInput, signal?: AbortSignal): Promise<AppLookResult> {
