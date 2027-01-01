@@ -2234,7 +2234,26 @@ function cleanTruncatedCitationJson(raw: string): string {
   return unescaped.join(" — ");
 }
 
-/** Redacted plain-text excerpt centred on the first matching search token (no raw XML or Markdown). */
+const PROTOCOL_PREFIX_RE = /^\[helm\s+[a-z0-9._-]+\]\s*/i;
+const HELM_ID_TOKEN = "(?:thr|run|msg|tsk|pod|trg|agt|prj|att|cui|req|skl|mem|conn|app|ver|rule)_[0-9A-Za-z]{16,32}";
+const PAREN_HELM_IDS_RE = new RegExp(`\\s*\\(\\s*${HELM_ID_TOKEN}(?:\\s*,\\s*${HELM_ID_TOKEN})*\\s*\\)`, "g");
+const BARE_HELM_ID_RE = new RegExp(`\\b${HELM_ID_TOKEN}\\b`, "g");
+
+/**
+ * Strip internal protocol prefixes (`[helm run.failed]`) and raw Helm ULIDs (`(thr_…, run_…)`)
+ * so chat list previews and search snippets stay readable on every surface (desktop, phone, sidebar).
+ */
+export function cleanPreviewText(raw: string): string {
+  return raw
+    .replace(PROTOCOL_PREFIX_RE, "")
+    .replace(PAREN_HELM_IDS_RE, "")
+    .replace(BARE_HELM_ID_RE, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/** Redacted plain-text excerpt centred on the first matching search token (no raw XML, Markdown, or internal ids). */
 export function searchSnippet(contentOrParts: string | readonly MessagePart[], tokens: readonly string[], width = 120): string {
   const parts = typeof contentOrParts === "string"
     ? (() => {
@@ -2243,7 +2262,7 @@ export function searchSnippet(contentOrParts: string | readonly MessagePart[], t
         return out;
       })()
     : contentOrParts;
-  const text = plainText(parts, { mode: "plain", redact: true });
+  const text = cleanPreviewText(plainText(parts, { mode: "plain", redact: true }));
   if (text.length <= width) return text;
   const lower = text.toLowerCase();
   const hits = tokens
@@ -2505,7 +2524,7 @@ export function chatPreview(input: ChatPreviewInput): ChatPreview {
   }
   let line = "";
   if (latest) {
-    line = plainText(messageParts(latest, { uis }), { mode: "plain", redact: true }).slice(0, 140);
+    line = cleanPreviewText(plainText(messageParts(latest, { uis }), { mode: "plain", redact: true })).slice(0, 140);
   } else if (thread.firstQuestion) {
     line = searchSnippet(thread.firstQuestion, [], 140);
   }

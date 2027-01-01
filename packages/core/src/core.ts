@@ -1022,7 +1022,7 @@ export class HelmCore {
     if (!seeded) return { created: false };
     if (seeded.main.created) this.emit({ type: "thread.created", thread: seeded.main.thread });
     this.emitDefaultChange(before);
-    this.seedSlackTrigger();
+    this.seedSlackTrigger({ onlyIfConnected: true });
     return { created: true, role: seeded.role };
   }
 
@@ -1220,11 +1220,11 @@ export class HelmCore {
    * Only seeded when Slack is actually connected/configured (or old Slack routing rules exist), never on a fresh
    * install without Slack; existing triggers are never removed.
    */
-  seedSlackTrigger(opts: { force?: boolean } = {}): void {
+  seedSlackTrigger(opts: { onlyIfConnected?: boolean } = {}): void {
     const helm = this.getDefaultRoleId();
     if (!helm || this.triggers.touched(SLACK_TRIGGER_ID)) return;
     const oldRules = this.triggers.oldSlackRules();
-    if (!opts.force && !oldRules && !this.hasSlackConfigured()) return;
+    if (opts.onlyIfConnected && !oldRules && !this.hasSlackConfigured()) return;
     const { wakes, ignored, mentions } = oldRules ?? { wakes: true, ignored: [], mentions: [] };
     const plain = wakes && !ignored.length;
     if (plain && this.triggers.get(SLACK_TRIGGER_ID)) return;
@@ -1429,7 +1429,7 @@ export class HelmCore {
 
   upsertConnector(input: Parameters<EventRepository["upsertConnector"]>[0]) {
     const { connector } = this.events.upsertConnector(input);
-    if (connector.kind === "slack" && connector.enabled) this.seedSlackTrigger();
+    if (connector.kind === "slack" && connector.enabled && connector.status === "connected") this.seedSlackTrigger();
     this.emitConnectorChange();
     return { connector: this.events.getConnector(connector.id) ?? connector };
   }

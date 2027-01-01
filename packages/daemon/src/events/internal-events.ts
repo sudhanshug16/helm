@@ -39,7 +39,8 @@ export class InternalEvents {
       if (!remote && event.type === "task.updated" && event.changed.includes("status")) {
         const { id, status, updatedAt } = event.task;
         if (status === "blocked" || status === "in_review") {
-          this.offer(`task.${status}`, `task.status:${id}:${status}:${updatedAt}`, this.project(event.task), `${event.task.key} ${event.task.title} -> ${status}`, event.byRunId);
+          const phrase = status === "blocked" ? "is blocked" : "is ready for review";
+          this.offer(`task.${status}`, `task.status:${id}:${status}:${updatedAt}`, this.project(event.task), `${event.task.key} ${event.task.title} ${phrase}`, event.byRunId);
         }
       }
       if (event.type === "pod.status") this.checkPeers();
@@ -96,7 +97,7 @@ export class InternalEvents {
     if (!thread || thread.handoff || thread.kind === "system_internal") return;
     const task = run.taskId ? core.tasks.get(run.taskId) : undefined;
     this.offer("run.failed", `run.failed:${run.id}`, this.project({ projectId: thread.projectId ?? task?.projectId }),
-      `A turn in "${thread.title || "Untitled"}" (${thread.id}, ${run.id}) failed: ${run.error ?? "Unknown error"}`, run.id);
+      `A turn in "${thread.title || "Untitled"}" failed: ${run.error ?? "Unknown error"}`, run.id);
   }
 
   private project({ projectId }: Pick<Task, "projectId">): string {
@@ -108,7 +109,7 @@ export class InternalEvents {
     try {
       events.offer({
         key, topic: `helm.${what}`, about, at: core.clock().toISOString(), causedBy,
-        author: { type: "system", id: "helm", name: "Helm" }, text: `[helm ${what}] ${text}`,
+        author: { type: "system", id: "helm", name: "Helm" }, text,
       });
     } catch (error) {
       logger.error("an event of Helm itself was lost", { topic: what, key, error: errorMessage(error) });

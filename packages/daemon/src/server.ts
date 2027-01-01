@@ -1621,7 +1621,7 @@ export class HelmDaemon {
     try {
       if (this.core.refreshShippedInstructions()) this.logger.info("updated Helm's instructions to the current shipped text");
       const slackConnected = this.slack.configured.socketMode || this.slack.configured.canPost || this.slackSession.status().connected;
-      this.core.seedSlackTrigger({ force: slackConnected });
+      this.core.seedSlackTrigger({ onlyIfConnected: !slackConnected });
       if (!this.core.needsDefaultMainAgent()) return;
       const modelConfig = this.opts.mainAgentModel
         ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);

@@ -319,7 +319,7 @@ test("S20: the turn that caused a change is known, and whether an event of Helm 
 
   // A message the owner wrote begins something new, even in the same chat or through a Slack trigger; an external webhook trigger does not.
   const ownerInChat = core.sendToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Run it", delivery: "followup" }).runId!;
-  core.seedSlackTrigger({ force: true });
+  core.seedSlackTrigger();
   const ownerInSlack = core.startOnce({
     threadId: core.getTrigger(SLACK_TRIGGER_ID)!.threadId, key: eventKey(SLACK_TRIGGER_ID, "slack:C1:1"),
     triggerId: SLACK_TRIGGER_ID, topic: "slack.message", podId: core.podId,
@@ -435,20 +435,20 @@ describe("the Slack trigger", () => {
     open.push(a, b);
     expect(a.listTriggers()).toEqual([]);
     expect(b.listTriggers()).toEqual([]);
-    a.seedSlackTrigger({ force: true });
-    b.seedSlackTrigger({ force: true });
+    a.seedSlackTrigger();
+    b.seedSlackTrigger();
     expect(a.listTriggers()).toEqual([expect.objectContaining({
       id: SLACK_TRIGGER_ID, name: "Slack", enabled: true, say: "", when: { kind: "event", topic: "slack.*", about: [] },
       threadId: a.ensureRoleMainThread().id, homePodId: a.podId, since: "1970-01-01T00:00:00.000Z",
     })]);
     a.saveTrigger({ id: SLACK_TRIGGER_ID, enabled: false });
     const ops = a.oplog.count();
-    a.seedSlackTrigger({ force: true });
+    a.seedSlackTrigger();
     expect(a.oplog.count()).toBe(ops);
     same(a, b);
     expect(b.listTriggers()).toMatchObject([{ id: SLACK_TRIGGER_ID, enabled: false }]);
     b.deleteTrigger(SLACK_TRIGGER_ID);
-    b.seedSlackTrigger({ force: true });
+    b.seedSlackTrigger();
     expect(b.listTriggers()).toEqual([]);
   });
 

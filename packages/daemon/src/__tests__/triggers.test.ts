@@ -52,7 +52,7 @@ test("a computer for a schedule is a computer for its own chat, never for the ch
     expect((await save(t, { id: made.id, runOn: { podId: server, only: false } })).runOn).toEqual({ podId: server, only: false });
     expect((await save(t, { id: made.id, runOn: null })).runOn).toBeUndefined();
     // Slack's chat is Helm's main chat, which stays where it is (seeded once Slack is connected).
-    core.seedSlackTrigger({ force: true });
+    core.seedSlackTrigger();
     const slack = await save(t, { id: SLACK_TRIGGER_ID, runOn: { podId: server, only: true } });
     expect(slack.threadId).not.toBe(core.ensureRoleMainThread().id);
     expect(core.ensureRoleMainThread().pinnedPodId).toBeUndefined();
@@ -69,7 +69,7 @@ test("what cannot be done is refused, and leaves no chat behind", async () => {
     for (const input of [{ say: "Hi" }, { when: DAILY }, { when: DAILY, say: " " }, { id: newId("trigger"), name: "Gone" }, { when: { ...DAILY, cron: "* * * * *" }, say: "Hi" }]) await expect(save(t, input)).rejects.toThrow();
     await expect(save(t, { when: { kind: "once", at: "2026-01-01T09:00:00Z", timezone: "UTC" }, say: "Hi" })).rejects.toThrow("This time is over already.");
     expect(chats()).toBe(before);
-    t.daemon.core.seedSlackTrigger({ force: true });
+    t.daemon.core.seedSlackTrigger();
     await expect(t.rpc("triggers.runNow", { id: SLACK_TRIGGER_ID })).rejects.toThrow(/without an event/);
     await expect(t.rpc("triggers.delete", { id: newId("trigger") })).rejects.toThrow(/not_found/);
   } finally {
