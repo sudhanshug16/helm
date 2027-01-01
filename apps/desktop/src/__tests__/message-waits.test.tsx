@@ -38,6 +38,20 @@ test("a message that waits for a command names it, and can be sent by stopping t
   expect(calls).toEqual([["runs.cancel", { runId: running.id }]]);
 });
 
+test("a waiting background report also names what it waits for", async () => {
+  const running = run("running");
+  const report = { ...message("msg_2", "system", 'Background chat "Audit" (thr_1) finished.', 1_999), authorId: "helm-handoff", authorName: "Background chat" } as unknown as ThreadMessage;
+  useHelmStore.setState({
+    runs: [running, run("queued")],
+    messages: { [threadId]: [report, message("msg_1", "owner", "download it", -1)] },
+    streaming: { m1: { threadId, runId: running.id, text: "", segments: [], toolCalls: { c1: command("running") } } },
+  });
+  const { container } = await dom.mount(<ActiveRunBar threadId={threadId} docked />);
+  const row = container.querySelector("[data-message-waits]")!;
+  expect(row.textContent).toContain("Background report waits for: Download the big model");
+  expect(row.textContent).toContain("Stop and run now");
+});
+
 test("no message of the owner waits, or nothing is going that holds it up: no row", async () => {
   const running = run("running");
   const cases = [[[running, run("queued")], { ...command("running"), background: true }, "owner"], [[running], command("running"), "owner"], [[running, run("queued")], command("succeeded"), "owner"], [[running, run("queued")], command("running"), "system"]] as const;

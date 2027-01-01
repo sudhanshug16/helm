@@ -232,6 +232,7 @@ export class HelmCore {
   private readonly startedAt: number;
   private readonly listeners = new Set<(e: HelmStreamEvent, remote: boolean) => void>();
   private readonly connectorListeners = new Set<() => void>();
+  private readonly roleListeners = new Set<() => void>();
 
   constructor(opts: HelmCoreOptions = {}) {
     this.clock = opts.clock ?? systemClock;
@@ -852,7 +853,23 @@ export class HelmCore {
     });
     if (main.created) this.emit({ type: "thread.created", thread: main.thread });
     this.emitDefaultChange(before);
+    this.emitRoleChange();
     return { role };
+  }
+
+  onRoleChange(listener: () => void): () => void {
+    this.roleListeners.add(listener);
+    return () => this.roleListeners.delete(listener);
+  }
+
+  private emitRoleChange(): void {
+    for (const listener of this.roleListeners) {
+      try {
+        listener();
+      } catch {
+        // Runtime listeners never affect writes.
+      }
+    }
   }
 
   /** Helm, the one agent (`DEFAULT_MAIN_AGENT_ID`), when it exists on this pod. */
@@ -976,7 +993,7 @@ export class HelmCore {
     });
   }
 
-  /** Which messages a queued run is to answer. */
+  /** Which messages a run is to answer. */
   setRunWaiting(runId: string, messageIds: readonly string[]): AgentRun {
     const run = this.runs.setWaiting(runId, messageIds);
     this.emit({ type: "run.updated", run });
@@ -1338,6 +1355,7 @@ export class HelmCore {
     if (memoryChanged) this.bumpMemoryRev();
     const events: HelmStreamEvent[] = [];
     let connectorChanged = false;
+    let roleChanged = false;
     for (const [id, { table, before }] of changes) {
       const after = read(table, id);
       const changed = Object.keys(after ?? before ?? {}).filter((key) => before?.[key] !== after?.[key]);
@@ -1345,6 +1363,7 @@ export class HelmCore {
       const eventsBefore = events.length;
       switch (table) {
         case "agent_roles":
+          roleChanged = true;
           if (isIdOf("agent", id) && ((after?.deleted_at && !before?.deleted_at) || (!after && before && !before.deleted_at))) {
             events.push({ type: "agent.deleted", agentId: id });
           }
@@ -1439,6 +1458,7 @@ export class HelmCore {
     for (const event of events) this.emit(event, true);
     if (result.applied > 0) this.emitDefaultChange(defaultBefore);
     if (connectorChanged) this.emitConnectorChange();
+    if (roleChanged) this.emitRoleChange();
     if (bulk && result.applied > 0 && opts.reportBulkProgress !== false) {
       for (const progress of receivedSyncProgress(ops.length, result.applied, this.clock().toISOString())) {
         this.emit({ type: "mesh.sync.progress", progress });

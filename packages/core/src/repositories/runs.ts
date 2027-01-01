@@ -176,8 +176,7 @@ export class RunRepository {
   }
 
   setWaiting(id: string, messageIds: readonly string[]): AgentRun {
-    this.ctx.oplog.commit("agent_runs", id, "patch", { waiting_json: JSON.stringify(messageIds) });
-    return this.require(id);
+    return this.write(this.require(id), { waiting_json: JSON.stringify(messageIds) });
   }
 
   setRoutedModel(id: string, model: string): void {
@@ -217,6 +216,8 @@ export class RunRepository {
         // What only that computer has stays there, also when it starts again.
         stays: stays || (run.stays && to.podId === run.podId) ? 1 : 0,
         stalls,
+        // The messages it has from now on. The pod that had it compares them with the ones it knows of.
+        waiting_json: run.waiting ? JSON.stringify(run.waiting) : null,
         finished_at: broken ? nowOf(this.ctx) : null,
         error: broken ? "started many times without finishing" : null,
         summary: null,

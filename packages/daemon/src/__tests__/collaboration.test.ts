@@ -1,6 +1,6 @@
 import { DEFAULT_MAIN_AGENT_ID, type RunId } from "@helm/protocol";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { HANDOFF_RESULT_AUTHOR_ID } from "../agents/runtime";
+import { HANDOFF_RESULT_AUTHOR_ID } from "@helm/protocol";
 import type { LlmRequest, MockTurn } from "../llm/router";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
