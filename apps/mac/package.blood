@@ -33,7 +33,7 @@ Package {
             ]
             c_flags: ["-fobjc-arc", "-Os", "-Wall", "-Wextra", "-Werror"]
             // All the parts together need these. A framework nobody calls costs a line in the app, not memory.
-            frameworks: ["AppKit", "Foundation", "ServiceManagement", "AVFoundation", "Carbon", "CoreImage", "CoreMedia", "CoreVideo", "QuartzCore", "ScreenCaptureKit", "UniformTypeIdentifiers", "UserNotifications", "WebKit"]
+            frameworks: ["AppKit", "Foundation", "ServiceManagement", "AVFoundation", "Carbon", "CoreImage", "CoreMedia", "CoreVideo", "QuartzCore", "ScreenCaptureKit", "UniformTypeIdentifiers", "UserNotifications", "VideoToolbox", "WebKit"]
         }
     }
 }

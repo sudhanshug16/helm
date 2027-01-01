@@ -168,6 +168,8 @@ pub struct State {
     priv h: u64 = 0
     priv left: u64 = 0
     priv ms: u64 = 0
+    /// How long until it is as large as Clips takes, by what it took so far. Said in the last five minutes.
+    priv room_ms: u64 = ENDLESS
     priv level: u64 = 0
     /// Why it could not be written any more.
     priv torn: str = ""
@@ -191,6 +193,12 @@ pub fn busy(app: helm.App) -> bool { app.clips.phase != .Idle || app.clips.sends
 
 /// After the panel appears a press does nothing for this long: a page can open it right under the pointer.
 pub const GUARD_MS: u64 = 500
+priv const ENDLESS: u64 = 18_446_744_073_709_551_615
+priv const SOON_MS: u64 = 300_000
+/// What the video takes a second, in bits: 2.8 million on average, as in the Electron app, so that 90 minutes fit into the 2 GB
+/// that Clips takes. Never more than 4 million, however busy the screen is: then it is still over an hour.
+priv const RATE: u64 = 2_800_000
+priv const MOST_RATE: u64 = 4_000_000
 /// A camera, or a prompt of macOS, that takes longer is given up on.
 priv const START_MS: u64 = 60_000
 /// One that helmd refused, such as for a full disk, is tried again.
@@ -261,6 +269,7 @@ priv fn begin(mut app: helm.App) needs { helm.Quick, Recorder } {
     // A test build must not take the person's own key.
     if app.config.bundle == helm.RELEASED && Recorder.key() == 0 { helm.log.warn(app.config, "clips", "the clip shortcut belongs to another app", "") }
     recount(mut app)
+    sweep(app.config)
     app.after(AGAIN_MS, "clips", "again", "")
 }
 
@@ -500,6 +509,7 @@ priv fn open(mut app: helm.App) needs { helm.Quick, Recorder } {
     app.clips.plan.id = "spool_${ms}_${app.clips.made}"
     app.clips.phase = .Opening
     app.clips.ms = 0
+    app.clips.room_ms = ENDLESS
     app.clips.level = 0
     app.clips.torn = ""
     // Away before the first picture is taken. What was chosen stays, for a start that fails.
@@ -525,6 +535,7 @@ priv fn drop(mut app: helm.App) needs { helm.Quick, Recorder } {
     app.cancel("clips", "slow")
     app.cancel("clips", "count")
     app.clips.phase = .Idle
+    discard(app.config, app.clips.plan.id)
     Recorder.stop(0)
     Recorder.bubble("")
     changed(mut app)
@@ -590,12 +601,21 @@ priv fn recorded(mut app: helm.App, kind: str, e: Event) needs { helm.Quick, Rec
             s.bytes = e.bytes
             // A full disk is noticed here or by the recorder, whoever is first.
             try { write_spool(app.config, s)? } catch { std.sys.IoError { .. } => torn(mut app, "the disk can't be written") }
+            let size = e.bytes + size_of("${folder(app.config, e.id)}/audio.wav")
+            app.clips.room_ms = room(size, e.ms)
+            if size >= FULL && is_on(app) {
+                stop(mut app)
+                say(mut app, "The recording ended by itself: it is as large as Clips takes, 2 GB.")
+            }
         }
         "torn" => torn(mut app, e.why)
         "stopped" => stopped(mut app, e)
         _ => {}
     }
 }
+
+/// How much longer it can go on, when it goes on as it did.
+pub fn room(size: u64, ms: u64) -> u64 { if size >= FULL { 0 } else if size == 0 || ms == 0 { ENDLESS } else { ((FULL - size).to_f64() / size.to_f64() * ms.to_f64()).to_u64() } }
 
 priv fn count(mut app: helm.App) needs { helm.Quick, Recorder } {
     if app.clips.phase != .Counting { return }
@@ -607,7 +627,7 @@ priv fn count(mut app: helm.App) needs { helm.Quick, Recorder } {
 
 /// What the recorder needs to know to write.
 @derive(std.Json)
-priv struct Roll { video: str, sound: str, picture: str, circle: Circle, w: u64, h: u64 }
+priv struct Roll { video: str, sound: str, picture: str, circle: Circle, w: u64, h: u64, rate: u64, most: u64 }
 
 /// From here on it records.
 priv fn roll(mut app: helm.App) needs { helm.Quick, Recorder } {
@@ -628,7 +648,7 @@ priv fn roll(mut app: helm.App) needs { helm.Quick, Recorder } {
     helm.Mac.private_file("$dir/meta.json")
     try { write_spool(app.config, s)? } catch { std.sys.IoError { .. } => { give_up(mut app, "It can’t be written to this computer. Is the disk full?"); return } }
     let circle = if p.camera && !p.source.is_empty() { bubble(app.clips.w, app.clips.h, p.corner) } else { Circle {} }
-    Recorder.roll(std.json.encode(Roll { video, sound: if p.mic { "$dir/audio.wav" } else { "" }, picture: "$dir/thumb.png", circle, w: app.clips.w, h: app.clips.h }))
+    Recorder.roll(std.json.encode(Roll { video, sound: if p.mic { "$dir/audio.wav" } else { "" }, picture: "$dir/thumb.png", circle, w: app.clips.w, h: app.clips.h, rate: RATE, most: MOST_RATE }))
     app.clips.phase = .Recording
     helm.log.info(app.config, "clips", "recording started", "{\"spool\":${helm.quote(p.id)},\"camera\":${p.camera},\"mic\":${p.mic},\"sound\":${p.sound}}")
     changed(mut app)
@@ -720,6 +740,7 @@ pub fn State.pill(s: State) -> Option<Pill> {
     match s.phase {
         .Opening => .Some(Pill { counting: true, label: "Starting…" })
         .Counting => .Some(Pill { counting: true, label: "Recording in", time: "${s.left}" })
+        .Recording if s.room_ms < SOON_MS => .Some(Pill { label: "Ends in", time: clock(s.room_ms), level: s.level })
         .Recording => .Some(Pill { label: "Recording", time: clock(s.ms), level: s.level })
         .Paused => .Some(Pill { paused: true, label: "Paused", time: clock(s.ms) })
         _ => .None

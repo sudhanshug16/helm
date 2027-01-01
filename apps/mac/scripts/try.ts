@@ -6,8 +6,8 @@
  * It uses its own folders and port, opens no Ardia, asks macOS for nothing and touches no installed Helm. Parts: run alone
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
-import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,8 +52,8 @@ function prepare(): void {
   for (const dir of [data(), own(), join(room, "home")]) mkdirSync(dir, { recursive: true });
 }
 function start(): void { prepare(); open(); }
-/** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. */
-function pretend(how: string, prepared = false): void {
+/** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. `largest`: of any file, in kB. */
+function pretend(how: string, prepared = false, largest = 0): void {
   if (!prepared) prepare();
   app = join(room, "Helm Test.app");
   const copied = run("cp", ["-c", "-R", built, app]);
@@ -62,7 +62,9 @@ function pretend(how: string, prepared = false): void {
   writeFileSync(engine(), `#!${process.execPath}\n${pretended}`);
   chmodSync(engine(), 0o755);
   env.HELM_PRETEND = how;
-  open();
+  if (!largest) { open(); return; }
+  // `open` hands no limits on. A write over this one fails, as the signal is off.
+  spawn("/bin/bash", ["-c", `trap '' XFSZ; ulimit -f ${largest}; exec "$0"`, binary()], { env: { ...process.env, ...env, HELM_DATA_DIR: data(), HELM_APP_DIR: own() }, stdio: "ignore" });
 }
 /** No such app: a test never brings up the person's own Ardia. */
 const env: Record<string, string> = { HELM_ARDIA_APP: "dev.helm.no-ardia", HELM_LOCAL_PORT: String(PORT) };
@@ -199,6 +201,26 @@ const parts: Record<string, () => Promise<void>> = {
     check(`all of it (${read(join(data(), "got"))})`, read(join(data(), "got")) === `${size} ${id}`);
     await until("it is known as sent", () => spools()[0]!.status === "uploaded" && !menu().includes("Show Recording Not in Clips Yet"));
     check("the cut off one was said", log().filter((line) => line.msg === "a recording was not sent").length === 2);
+  },
+  /**
+   * A video that can't be written to its end, as on a full disk: no file may be larger than 50 kB here. What was whole is kept,
+   * macOS can make it again, and that happens once although helmd takes it only the third time.
+   */
+  async clipfull() {
+    env.HELM_CLIPS_PRETEND = "1";
+    prepare();
+    pretend("clips", true, 50);
+    await until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
+    say("clips", "pick", JSON.stringify({ id: "mic", value: "off" }));
+    await record("both");
+    const video = join(spools()[0]!.dir, "raw.mp4");
+    await until("the end of the disk", () => log().some((line) => line.msg === "a piece could not be written"), 60_000);
+    await until("the refusal", () => log().some((line) => line.msg === "a recording was not sent" && /507/.test(line.data.error)));
+    const first = statSync(video);
+    check(`it was made again (${first.size} bytes)`, first.size > 10_000 && !readFileSync(video).includes("moof") && readFileSync(video).includes("moov"));
+    say("clips", "again");
+    await until("it is sent once helmd is back", () => existsSync(join(data(), "got")), 60_000);
+    check("it was made again only once", statSync(video).ino === first.ino);
   },
   /** Quit while it records: the clip is saved and sent first. */
   async clipquit() {

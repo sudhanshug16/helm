@@ -208,6 +208,108 @@ test "without the microphone nothing is recorded" {
     }
 }
 
+test "a video is written once more only once, however often it is sent" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        let c = an_app(dir).config
+        let left = "${folder(c, "a")}/raw.mp4.whole.mp4"
+        helm.Mac.private_file(left)
+        write_spool(c, Spool { id: "a" })?
+        std.sys.write_text(left, "half")?
+        assert untidied(c, read_spool(c, "a") ?? Spool {})
+        // What an app that ended in the middle left is gone.
+        assert !(std.sys.Fs.exists(left)?)
+        assert !untidied(c, read_spool(c, "a") ?? Spool {})
+        // A WebM never, and nothing that can't be noted: it would be written again each time.
+        assert !untidied(c, Spool { id: "a", mime: "video/webm" })
+        assert !untidied(c, Spool { id: "not-there" })
+        gone(dir)
+    }
+}
+
+test "the sound of a recording the Electron app was cut off in" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        helm.Mac.private_file("$dir/audio.pcm")
+        assert sound_of_electron(dir)
+        assert size_of("$dir/audio.wav") == 0
+        // Half a number at the end, as a crash leaves it.
+        std.sys.write_text("$dir/audio.pcm", "abcde")?
+        assert sound_of_electron(dir)
+        assert size_of("$dir/audio.wav") == 48
+        let fd = std.sys.Fs.open("$dir/audio.wav", .Read)?
+        let made = std.sys.Fs.read_exact_at(fd, 0, 48) ?? []
+        std.sys.Fs.close_quiet(move fd)
+        let whole = wav_header(4)
+        for b in std.bytes.of_str("abcd") { whole.push(b) }
+        assert made == whole
+        assert size_of("$dir/audio.wav.part") == 0
+        gone(dir)
+        // Where nothing can be written it says so, and the recording isn't sent without its sound.
+        helm.Mac.private_file("$dir/audio.pcm")
+        std.sys.write_text("$dir/audio.pcm", "abcd")?
+        helm.Mac.private_file("$dir/audio.wav.part/x")
+        assert !sound_of_electron(dir)
+        gone(dir)
+    }
+}
+
+test "one that was thrown away is never sent, whatever comes before the recorder has stopped" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        for how in ["discard", "restart"] {
+            let dir = temp()
+            provide { Pretend(dir) } {
+                let app = recording(dir)
+                let id = app.clips.plan.id.clone()
+                let late = event(app, ",\"ms\":2000,\"bytes\":5")
+                app.link.up = true
+                tell(mut app, "pill", how)
+                tell(mut app, "piece", late)
+                tell(mut app, "link", "up")
+                tell(mut app, "again", "")
+                assert jobs(mut app, "send").is_empty()
+                assert app.clips.unsent == 0
+                // The app ends before the recorder has: the next one clears it away.
+                let app = an_app(dir)
+                app.link.up = true
+                tell(mut app, "started", "")
+                tell(mut app, "link", "up")
+                assert jobs(mut app, "send").is_empty()
+                assert !(std.sys.Fs.exists(folder(app.config, id))?)
+            }
+            gone(dir)
+        }
+    }
+}
+
+test "a recording ends before it is too large for Clips" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = recording(dir)
+            let _ = did(dir)
+            let e = event(app, ",\"ms\":5400000,\"bytes\":${FULL / 2}")
+            tell(mut app, "piece", e)
+            assert (app.clips.pill() ?? Pill {}).label == "Recording"
+            let e = event(app, ",\"ms\":5400000,\"bytes\":${FULL / 100 * 97}")
+            tell(mut app, "piece", e)
+            let p = app.clips.pill() ?? Pill {}
+            assert p.label == "Ends in" && p.time == "2:47"
+            let e = event(app, ",\"ms\":5500000,\"bytes\":$FULL")
+            tell(mut app, "piece", e)
+            assert app.clips.phase == .Saving
+            assert did(dir) == "stop 1, bubble away, pill away"
+            assert told(mut app).contains("as large as Clips takes")
+            tell(mut app, "stopped", e)
+            assert jobs(mut app, "send").len() == 1
+        }
+        gone(dir)
+    }
+    assert room(0, 2000) == ENDLESS && room(900, 0) == ENDLESS
+    // An hour at the very least, with the sound of the clip and the one for the transcript.
+    assert room((MOST_RATE + 128_000 + 256_000) / 8, 1000) > 3_600_000
+}
+
 test "pause, restart and discard" {
     provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
         let dir = temp()
@@ -394,7 +496,9 @@ test "names" {
     assert file_name(".hidden") == "hidden"
     assert ulid(1_469_918_176_385, []) == "01ARYZ6S410000000000000000"
     assert is_clip("clp_01ARYZ6S410000000000000000")
-    assert !is_clip("clp_01ARYZ6S41000000000000000/")
+    assert !is_clip("clp_01ARYZ6S41000000000000000/") && !is_clip("clp_01ARYZ6S41000000000000000I")
+    // 30 bytes, and no cut goes between them.
+    assert !is_clip("clp_ééééééééééééé")
     assert is_id("spool_1_2") && !is_id("../x") && !is_id("")
     assert clock(67_900) == "1:07"
 }
@@ -412,6 +516,10 @@ test "what helmd answers" {
     assert refusal(a) == "Pod upload failed (507): The disk is full."
     assert refusal(helm.helmd.Answer { status: 413, body: "" }) == "Pod upload failed (413)"
     assert parse_answer(bytes("HTT")).is_none()
+    // From whatever else has the port.
+    assert parse_answer(bytes("HTTP/1.1 éé\r\n\r\n")).is_none() && parse_answer(bytes("HTTP/1. 20é\r\n\r\n")).is_none()
+    assert !is_whole(bytes("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n{}"))
+    assert is_whole(bytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"))
     assert whole_size("bytes 0-9/1234") == 1234
     assert whole_size("") == 0
     assert published("{\"clip\":{\"title\":\"A\",\"hubShare\":{\"watchUrl\":\"https://h/x\"}}}") == ("A", "https://h/x")

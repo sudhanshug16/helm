@@ -11,7 +11,7 @@ pub struct Spool {
     @std.Json(rename: "durationMs") pub ms: u64 = 0
     @std.Json(rename: "mimeType") pub mime: str = "video/mp4"
     pub bytes: u64 = 0
-    /// `recording`, `saved`, `error` or `uploaded`.
+    /// `recording`, `saved`, `error` or `uploaded`. `discarded`: its files go as soon as nobody writes them any more.
     pub status: str = "recording"
     @std.Json(rename: "sourceName", omit_empty: true) pub source: str = ""
     @std.Json(rename: "hasCamera") pub camera: bool = false
@@ -22,6 +22,8 @@ pub struct Spool {
     @std.Json(rename: "uploadToHub") pub hub: bool = false
     pub width: u64 = 0
     pub height: u64 = 0
+    /// The MP4 was written once more, or that was tried. Never twice: it can be 2 GB.
+    pub tidied: bool = false
     @std.Json(omit_empty: true) pub error: str = ""
 }
 
@@ -57,12 +59,13 @@ pub fn write_spool(c: helm.Config, s: Spool) needs { std.sys.Fs } fails { std.sy
     std.sys.Fs.write_atomic("${folder(c, s.id)}/meta.json", std.json.encode(s))?
 }
 
-/// Every recording there is, the newest first. One without a picture in it yet doesn't count.
+/// Every recording there is, the newest first. One without a picture in it yet doesn't count, nor one that was discarded.
 pub fn list_spools(c: helm.Config) -> Vec<Spool> needs { std.sys.Fs } {
     let out: Vec<Spool> = []
     let found = std.sys.Fs.list(spools(c)) catch { std.sys.IoError { .. } => return [] }
     for e in found {
         let .Some(s) = read_spool(c, e.name) else { continue }
+        if s.status == "discarded" { continue }
         if size_of("${folder(c, s.id)}/${video_name(s.mime)}") > 0 { out.push(s) }
     }
     out.sort_by { a, b => std.Ord.cmp(b.created, a.created) }
@@ -76,6 +79,22 @@ pub fn size_of(path: str) -> u64 needs { std.sys.Fs } {
 
 pub fn delete_spool(c: helm.Config, id: str) needs { std.sys.Fs } {
     if is_id(id) { let _: Option<()> = try std.sys.Fs.remove_tree(folder(c, id)) }
+}
+
+/// Nobody wants it any more. This is on the disk before the recorder has let go of the files, which takes a while: meanwhile
+/// helmd can come up, or the app can end, and neither may send it.
+pub fn discard(c: helm.Config, id: str) needs { std.sys.Fs } {
+    let .Some(found) = read_spool(c, id) else { return }
+    let s = found.clone()
+    s.status = "discarded"
+    // On a full disk the note goes instead: without it nothing is a recording.
+    try { write_spool(c, s)? } catch { std.sys.IoError { .. } => { let _: Option<()> = try std.sys.Fs.remove("${folder(c, id)}/meta.json") } }
+}
+
+/// Discarded ones that are still there because the app ended first.
+pub fn sweep(c: helm.Config) needs { std.sys.Fs } {
+    let found = std.sys.Fs.list(spools(c)) catch { std.sys.IoError { .. } => return }
+    for e in found { if read_spool(c, e.name) is .Some(s) { if s.status == "discarded" { delete_spool(c, s.id) } } }
 }
 
 /// Lets go of what was sent long ago. `all`: the newest first.
@@ -151,6 +170,8 @@ pub fn file_name(title: str) -> str {
 
 /// MAX_CLIP_UPLOAD_BYTES of the protocol.
 priv const MOST: u64 = 2_147_483_648
+/// Where a recording ends by itself: room for the last pieces, the picture, and what writing it once more can add.
+pub const FULL: u64 = MOST - 67_108_864
 priv fn in_mb(bytes: u64) -> str { "${(bytes + 1_048_575) / 1_048_576} MB" }
 
 /// What became of sending one.
@@ -183,14 +204,56 @@ priv fn finish_wav(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = std.sys.Fs.write_at(fd, 0, wav_header(size - 44))?
 }
 
+/// A recording the Electron app was cut off in has the bare sound in `audio.pcm`, which that app made into `audio.wav` later.
+/// False when that can't be written.
+pub fn sound_of_electron(dir: str) -> bool needs { std.sys.Fs, helm.Mac } {
+    let size = size_of("$dir/audio.pcm") / 2 * 2
+    if size == 0 || size_of("$dir/audio.wav") > 44 { return true }
+    let made = "$dir/audio.wav.part"
+    helm.Mac.private_file(made)
+    let ok = try { copy_sound("$dir/audio.pcm", made, size)?; std.sys.Fs.rename(made, "$dir/audio.wav")?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { let _: Option<()> = try std.sys.Fs.remove(made) }
+    ok
+}
+priv fn copy_sound(from: str, to: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .Truncate)?
+    defer std.sys.Fs.close_quiet(move target)
+    std.sys.Fs.write_all(target, wav_header(size))?
+    let piece = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < size {
+        piece.clear()
+        let n = std.sys.Fs.read_at(source, at, std.num.min(1_048_576, size - at), mut piece)?
+        if n == 0 { return }
+        std.sys.Fs.write_all(target, piece.view_of())?
+        at += n
+    }
+}
+
 /// The recorder writes the video in pieces, so that a crash loses two seconds at most. A player finds its way through one
 /// that is whole much faster. When this fails, the pieces are sent as they are.
-priv fn tidy(video: str) needs { std.sys.Fs, Native } {
-    let whole = "$video.whole.mp4"
-    let _: Option<()> = try std.sys.Fs.remove(whole)
+///
+/// Once in its life: one that helmd doesn't take is tried every five minutes, and this writes all of it.
+priv fn tidy(c: helm.Config, s: Spool) needs { std.sys.Fs, Native } {
+    if !untidied(c, s) { return }
+    let (video, whole) = (video_of(c, s), whole_of(c, s))
     if Native.remake(video, whole, 0, 0) == 1 && size_of(whole) > 0 {
         let _: Option<()> = try std.sys.Fs.rename(whole, video)
     } else { let _: Option<()> = try std.sys.Fs.remove(whole) }
+}
+priv fn video_of(c: helm.Config, s: Spool) -> str { "${folder(c, s.id)}/${video_name(s.mime)}" }
+priv fn whole_of(c: helm.Config, s: Spool) -> str { "${video_of(c, s)}.whole.mp4" }
+
+/// True the first time. It is noted before it is done, so that a video that would end the app doesn't at each start.
+pub fn untidied(c: helm.Config, had: Spool) -> bool needs { std.sys.Fs } {
+    // What an app that ended in the middle left.
+    let _: Option<()> = try std.sys.Fs.remove(whole_of(c, had))
+    if had.mime != "video/mp4" || had.tidied { return false }
+    let s = had.clone()
+    s.tidied = true
+    try { write_spool(c, s)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Sends one recording to this computer's helmd. It stays on disk whatever happens.
@@ -199,20 +262,20 @@ priv fn send(c: helm.Config, id: str) -> Sent needs { helm.Quick, http.Client, s
     let dir = folder(c, id)
     let video = "$dir/${video_name(s.mime)}"
     if size_of(video) == 0 { return Sent { id: id.clone(), error: "Recorded video file is empty" } }
-    if s.mime == "video/mp4" { tidy(video) }
+    // First of all: what helmd never takes isn't worth writing once more.
+    let all = size_of(video) + std.num.max(size_of("$dir/audio.wav"), size_of("$dir/audio.pcm")) + size_of("$dir/thumb.png")
+    if all > MOST {
+        return Sent { id: id.clone(), helmd: true, error: "This clip is too large for a pod (${in_mb(all)}, the most is ${in_mb(MOST)}). It is still saved on this computer." }
+    }
+    if !sound_of_electron(dir) { return Sent { id: id.clone(), helmd: true, error: "Its sound could not be written to this computer. Is the disk full?" } }
     let _: Option<()> = try finish_wav("$dir/audio.wav")
+    tidy(c, s)
 
     let sound = size_of("$dir/audio.wav") > 44
     let parts: Vec<Part> = [Part { name: "meta", text: details(s) }, Part { name: "video", file: file_of(s.mime), mime: s.mime.clone(), path: video.clone(), size: size_of(video) }]
     if sound { parts.push(Part { name: "audio", file: "audio.wav", mime: "audio/wav", path: "$dir/audio.wav", size: size_of("$dir/audio.wav") }) }
     let picture = size_of("$dir/thumb.png")
     if picture > 0 { parts.push(Part { name: "thumb", file: "thumb.png", mime: "image/png", path: "$dir/thumb.png", size: picture }) }
-    let all = 0u64
-    for p in parts { all += p.size }
-    if all > MOST {
-        return Sent { id: id.clone(), helmd: true, error: "This clip is too large for a pod (${in_mb(all)}, the most is ${in_mb(MOST)}). It is still saved on this computer." }
-    }
-
     let from = std.sys.Clock.now()
     let got = upload(c.port, helm.helmd.token(c), parts, STALL_MS) catch { _ => return Sent { id: id.clone(), helmd: is_there(c), error: "The pod stopped responding during the upload." } }
     if got.status < 200 || got.status >= 300 {
@@ -376,14 +439,14 @@ priv fn listen(mut w: Wire) needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
-priv fn is_whole(got: std.bytes.Bytes) -> bool {
+pub fn is_whole(got: std.bytes.Bytes) -> bool {
     let text = std.text.from_utf8_lossy(got.view_of())
     let end = text.find("\r\n\r\n") catch { NotFound {} => return false }
     let low = std.text.ascii_lower_str(text)
     for line in low[0..end].lines() {
         if line.starts_with("content-length:") {
             let n = std.num.parse_u64(line[15..line.len()].trim()) catch { _ => return false }
-            return got.len() >= end + 4 + n
+            return got.len() >= end + 4 && got.len() - end - 4 >= n
         }
     }
     false
@@ -392,7 +455,9 @@ priv fn is_whole(got: std.bytes.Bytes) -> bool {
 pub fn parse_answer(got: std.bytes.Bytes) -> Option<helm.helmd.Answer> {
     let text = std.text.from_utf8_lossy(got.view_of())
     if !text.starts_with("HTTP/1.") || text.len() < 12 { return .None }
-    let status = std.num.parse_u64(text[9..12]) catch { _ => return .None }
+    // Digit by digit: a cut through a letter of more than one byte would end the app.
+    let status = 0u64
+    for i in 9..12 { let b = text.byte(i); if b < '0' || b > '9' { return .None }; status = status * 10 + (b - '0').to_u64() }
     let end = text.find("\r\n\r\n") catch { NotFound {} => return .None }
     .Some(helm.helmd.Answer { status: status.to_u16(), body: text[end + 4..text.len()].clone() })
 }
@@ -468,7 +533,11 @@ pub struct Export {
 /// `clp_` and a ULID, as `ClipId` of the protocol. It becomes part of an address.
 pub fn is_clip(id: str) -> bool {
     if id.len() != 30 || !id.starts_with("clp_") { return false }
-    for i in 4..30 { if !CROCKFORD.contains(id[i..i + 1]) { return false } }
+    // Byte by byte: a cut through a letter of more than one would end the app.
+    for i in 4..30 {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z')) || b == 'I' || b == 'L' || b == 'O' || b == 'U' { return false }
+    }
     true
 }
 

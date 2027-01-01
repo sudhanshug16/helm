@@ -211,8 +211,11 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 - Camera bubble while recording, and in the picture once. The app's own windows are never recorded or offered.
 - Clips are MP4 (H.264 and AAC) now, not WebM: Apple's encoder makes nothing else, and helmd and the Hub store both. **Not checked: that Ardia plays H.264.** It
   goes to the disk in whole pieces of two seconds, so what a crash leaves can be played. Before it is sent it is written once more in
-  the usual form, without encoding it again.
+  the usual form, without encoding it again: once, also when helmd refuses it again and again.
+- 2.8 Mbit/s as in the Electron app, and never more than 4: an hour always fits into the 2 GB that Clips takes, 90 minutes
+  mostly. In the last five minutes the pill counts down, then the recording ends and is sent.
 - Quit saves and sends first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
+- Discard and Restart note it in `meta.json` at once; the files go when the recorder has let go of them, or at the next start.
 - Sends to `/api/clips/upload` with an id of its own, so twice makes one; then transcript and Hub; what is left over is sent when
   helmd is back, and every 5 minutes. The menu counts what isn't sent and opens its folder. What Electron's app left in the same
   folder is sent too.
@@ -220,7 +223,7 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
   with WebM needs ffmpeg.
 - `recorder.open` only shows the panel.
 - Not as in Electron's: the microphone is recorded as it is, without Chromium's echo and noise removal.
-- `HELM_CLIPS_PRETEND=1` lets a test build record pictures and a tone it makes itself: `try.ts clip clipcrash clipquit clipsend`.
+- `HELM_CLIPS_PRETEND=1` lets a test build record pictures and a tone it makes itself: `try.ts clip clipcrash clipquit clipsend clipfull`.
 
 ### search (`search-panel.ts`, `src/lib/search-*.ts`)
 

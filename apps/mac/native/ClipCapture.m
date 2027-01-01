@@ -9,6 +9,7 @@
 #import <CoreImage/CIFilterBuiltins.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <fcntl.h>
 #import <unistd.h>
 
@@ -316,8 +317,9 @@ static double now(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostT
         AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(w), AVVideoHeightKey: @(h),
         AVVideoColorPropertiesKey: @{AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2, AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2, AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2},
         AVVideoCompressionPropertiesKey: @{
-            // About 4 Mbit/s for Full HD.
-            AVVideoAverageBitRateKey: @(MIN(8000000, MAX(2800000, w * h * 2))), AVVideoMaxKeyFrameIntervalDurationKey: @(PIECE),
+            // The first is only what the encoder aims for: a screen full of moving text goes far over it. The second is a limit.
+            AVVideoAverageBitRateKey: how[@"rate"], (id)kVTCompressionPropertyKey_DataRateLimits: @[@([how[@"most"] doubleValue] / 8 * PIECE), @(PIECE)],
+            AVVideoMaxKeyFrameIntervalDurationKey: @(PIECE),
             AVVideoExpectedSourceFrameRateKey: @30, AVVideoAllowFrameReorderingKey: @NO, AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
         },
     }];
@@ -433,11 +435,17 @@ static double now(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostT
         [self put:whole];
     });
 }
+/// All of it or nothing: with a piece cut off in the middle at its end, macOS can neither remake nor trim an MP4.
 - (BOOL)put:(NSData *)data to:(int)file {
+    off_t from = lseek(file, 0, SEEK_CUR);
     for (size_t at = 0; at < data.length;) {
         ssize_t n = write(file, (const char *)data.bytes + at, data.length - at);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { [self tornBecause:[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]]; return NO; }
+        if (n <= 0) {
+            [self tornBecause:[NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil]];
+            if (from >= 0) ftruncate(file, from);
+            return NO;
+        }
         at += (size_t)n;
     }
     return YES;
