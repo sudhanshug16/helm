@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { ReactElement } from "react";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import {
   chatPreview, cleanPreviewText, helmAgentTemplate, newId, nowIso, searchSnippet,
@@ -8,6 +11,7 @@ import { shouldAutoExpandTaskHeader } from "../lib/task-panel-layout";
 import { useDeveloperMode } from "../lib/dev-mode";
 import { AgentsView } from "../views/AgentsView";
 import { BoardView } from "../views/BoardView";
+import { SchedulesWorkspace } from "../views/SchedulesView";
 import { SkillsSettings } from "../views/SkillsSettings";
 import { IntegrationsSettings } from "../views/SystemIntegrations";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -396,5 +400,87 @@ describe("Findings 21, 23, 26, 27: Skills plain language, narrow layout, unified
     expect(container.textContent).toContain("Work Repo");
     // Disconnected "Android" does not repeat "Android" twice.
     expect(container.textContent?.match(/Android/g)?.length).toBe(1);
+  });
+
+  test("Finding 26: composer uses one consistent 'Message Helm…' placeholder and task pane moves rare actions into overflow menu", async () => {
+    const taskId = newId("task") as TaskId;
+    const chat = makeThread({ title: "Linked chat", taskId });
+    const archived = makeThread({ title: "Old chat", status: "archived" });
+    const task: Task = {
+      id: taskId, key: "T-42", title: "Ship weekly digest", description: "Prepare weekly digest",
+      status: "working", priority: "medium", labels: [], createdBy: "owner", createdAt: nowIso(), updatedAt: nowIso(),
+    } as unknown as Task;
+
+    renderState({
+      mode: "live", origin: "http://127.0.0.1:4242", connectedPodId: mac,
+      roles: [role], threads: [chat, archived], tasks: [task],
+      threadId: chat.id,
+      threadMessages: { [chat.id]: [], [archived.id]: [] },
+      loadedThreads: { [chat.id]: true, [archived.id]: true },
+    } as Partial<HelmState>);
+    fakeTransport({});
+
+    const activeView = await dom.mount(<AgentsView view="chat" />);
+    expect(activeView.container.querySelector<HTMLTextAreaElement>('textarea[placeholder="Message Helm…"]')).not.toBeNull();
+    // Rare task pane actions are tucked into the ··· overflow menu.
+    const moreBtn = activeView.container.querySelector<HTMLElement>("[data-task-more-trigger]")!;
+    expect(moreBtn).not.toBeNull();
+    await click(moreBtn);
+    const menu = activeView.container.querySelector("[data-task-more-menu]")!;
+    expect(menu.textContent).toContain("Change linked task");
+    expect(menu.textContent).toContain("Unlink task");
+    expect(menu.textContent).toContain("Open in Work");
+    expect(menu.textContent).toContain("Move to");
+    await activeView.unmount();
+
+    useHelmStore.setState({ threadId: archived.id });
+    const archivedView = await dom.mount(<AgentsView view="chat" />);
+    expect(archivedView.container.textContent).toContain("This chat is archived");
+    expect(archivedView.container.querySelector('textarea[placeholder="Message Helm…"]')).toBeNull();
+  });
+
+  test("Finding 19: global keyboard focus ring is enforced and every page exposes tab-reachable interactive controls", async () => {
+    const css = readFileSync(resolve(import.meta.dir, "../styles.css"), "utf8");
+    expect(css).toMatch(/:focus-visible[\s\S]*?outline:\s*2px solid var\(--c-info\)\s*!important/);
+
+    const chat = makeThread({ title: "Daily chat" });
+    const task: Task = {
+      id: newId("task") as TaskId, key: "T-7", title: "Review release notes", description: "",
+      status: "working", priority: "medium", labels: [], createdBy: "owner", createdAt: nowIso(), updatedAt: nowIso(),
+    } as unknown as Task;
+    renderState({
+      mode: "live", origin: "http://127.0.0.1:4242", connectedPodId: mac,
+      roles: [role], threads: [chat], tasks: [task],
+      threadId: chat.id,
+      threadMessages: { [chat.id]: [] },
+      loadedThreads: { [chat.id]: true },
+      triggers: [],
+      skills: [],
+      connectors: [],
+    } as Partial<HelmState>);
+    fakeTransport({
+      "triggers.list": () => ({ items: [] }),
+      "skills.list": () => ({ skills: [] }),
+    });
+
+    const pages: Array<[string, ReactElement]> = [
+      ["Chat", <AgentsView view="chat" />],
+      ["All chats", <AgentsView view="chats" />],
+      ["Work", <BoardView addFocus={0} />],
+      ["Schedules", <SchedulesWorkspace />],
+      ["Skills", <SkillsSettings />],
+      ["Integrations", <IntegrationsSettings />],
+    ];
+    for (const [name, element] of pages) {
+      const mounted = await dom.mount(element);
+      const tabbables = [...mounted.container.querySelectorAll<HTMLElement>("button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])")]
+        .filter((el) => el.tabIndex >= 0);
+      expect({ page: name, tabbableCount: tabbables.length }.tabbableCount).toBeGreaterThan(0);
+      for (const el of tabbables.slice(0, 12)) {
+        el.focus();
+        expect(document.activeElement).toBe(el);
+      }
+      await mounted.unmount();
+    }
   });
 });

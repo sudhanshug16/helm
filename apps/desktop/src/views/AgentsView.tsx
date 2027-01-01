@@ -6,7 +6,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
-import { ActiveRunBar, selectLiveRun } from "../components/ActiveRunBar";
+import { selectLiveRun } from "../components/ActiveRunBar";
 import { AgentForm } from "../components/AgentForm";
 import { BrowseChat } from "../components/BrowseChat";
 import { ChatSurface, ChatWelcome, composerDraftKey, useThreadRead, type StarterPrompt } from "../components/chat";

@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowRight, Check, Columns3, CornerDownLeft, Filter, LayoutGrid, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
-import { isTerminalRunStatus, TaskPriority, type Task, type TaskStatus } from "@helm/protocol";
+import { TaskPriority, type Task, type TaskStatus } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, useDismiss, ViewHeader } from "../components/ui";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
@@ -11,10 +11,10 @@ import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, clearSentDraft, sendIdFor, useDraft } from "../lib/drafts";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
-import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
+import { runningRunByTask, unreadTaskIds } from "../lib/task-badges";
 import { t3PhaseByTask, type T3WatchPhase } from "../lib/t3-watches";
 import { activeProjects, age, isEditing, sortTasks, taskSearch, taskStatuses, textLabel } from "../lib/presentation";
-import { runPause } from "../lib/run-place";
+import { waitingComputerForRun } from "../lib/run-place";
 import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
@@ -59,13 +59,12 @@ function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
 /** Runs for every card on every store write (a reply streaming in any chat too), so it only does lookups. */
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => {
-    const running = runningTaskIds(state.runs).has(task.id);
-    const liveRun = running ? state.runs.find((run) => run.taskId === task.id && !isTerminalRunStatus(run.status)) : undefined;
-    const pause = liveRun ? runPause(state, liveRun) : undefined;
+    const liveRun = runningRunByTask(state.runs).get(task.id);
+    const running = Boolean(liveRun);
     return {
       role: state.roles.find((item) => item.id === task.ownerRoleId),
       running,
-      waitingComputer: pause ? (pause.computer ?? "computer") : undefined,
+      waitingComputer: liveRun ? waitingComputerForRun(state, liveRun) : undefined,
       unread: unreadTaskIds(state.threads).has(task.id),
       // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
       waitingSecrets: taskWaiting(state, task).secrets,
@@ -142,7 +141,7 @@ const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) 
       <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
       <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
       {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
-      {running && <RunningBadge />}
+      {running && <RunningBadge waitingComputer={waitingComputer} />}
       <T3StatusBadge phase={t3Phase} />
       {/* Always visible — never folded into the lg-only chip cluster. */}
       <WaitingPill waiting={waiting} />

@@ -101,7 +101,7 @@ describe("Board Quick Add", () => {
   test("renders an unlimited textarea prompt", () => {
     const html = renderToStaticMarkup(<BoardView addFocus={0} />);
     expect(html).toMatch(/<textarea[^>]*aria-label="New task"/);
-    expect(html).toContain("Describe what you want done — Helm titles it, writes the brief, and starts working…");
+    expect(html).toContain("Add a task — Helm will title and start it…");
     expect(html).not.toMatch(/<textarea[^>]*maxlength/i);
   });
 });

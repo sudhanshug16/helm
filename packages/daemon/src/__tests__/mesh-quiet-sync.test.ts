@@ -141,10 +141,12 @@ describe.each(Object.entries(PATHS))("small synced batches (%s)", (_path, mover)
     for (const [name, write] of Object.entries(RELOAD)) {
       expect({ name, reloads: (await deliver(() => write(f))).reloads }).toEqual({ name, reloads: 1 });
     }
-    // `message.created` only covers new messages, not a patch to one that is already here.
+    // A patched thread message streams quietly as `message.updated` without a full reload.
     const { id } = reply(f, f.thread.id, "agent");
     expect((await deliver(() => {})).reloads).toBe(0);
-    expect((await deliver(() => f.commit("thread_messages", id, "patch", { content: "edited" }))).reloads).toBe(1);
+    const edited = await deliver(() => f.commit("thread_messages", id, "patch", { content: "edited" }));
+    expect(edited.reloads).toBe(0);
+    expect(edited.types).toContain("message.updated");
   }, 30_000);
 
   test("a batch at the event limit is quiet, and one over it reloads", async () => {

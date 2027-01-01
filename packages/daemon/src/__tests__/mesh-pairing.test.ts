@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, SLACK_TRIGGER_ID, parseMeshJoinCode, helmAgentTemplate } from "@helm/protocol";
+import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, parseMeshJoinCode, helmAgentTemplate } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";

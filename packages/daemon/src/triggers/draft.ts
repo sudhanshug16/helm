@@ -72,6 +72,7 @@ export async function draftScheduleFromWords(
   });
 
   const parsed = result.json;
+  if (!parsed) throw badRequest("Could not understand the schedule. Try naming what should happen and when.");
   const effectiveTz = validTimezone(parsed.timezone, tz);
 
   let when: When;

@@ -362,7 +362,7 @@ describe("what happens in Helm itself", () => {
     const trigger = on(core, "helm.**"), project = core.createProject({ name: "Shop" });
     sync(made);
     for (const pod of made) lifecycle(pod);
-    const run = fail(core);
+    fail(core);
     const task = core.createTask({ title: "Pay", projectId: project.id, status: "working" });
     core.updateTask(task.id, { status: "blocked" });
     core.updateTask(task.id, { title: "Pay now" });

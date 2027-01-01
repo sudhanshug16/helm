@@ -16,7 +16,7 @@ export function VoiceComposer({
   value,
   onChangeText,
   onSend,
-  placeholder = "Message",
+  placeholder = "Message Helm…",
   disabled = false,
   offline = false,
   running = false,

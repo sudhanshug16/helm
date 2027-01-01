@@ -166,7 +166,7 @@ test("the list names schedules, computers and the last turn, and a schedule can 
 
     const list = await call(t, "list");
     expect(list).toMatchObject({ timezone: "UTC", pastReminders: 1 });
-    expect(list.schedules.map((s: { name: string }) => s.name).sort()).toEqual(["Mail", "Slack"]);
+    expect(list.schedules.map((s: { name: string }) => s.name).sort()).toEqual(["Mail"]);
     const mail = list.schedules.find((s: { id: string }) => s.id === id);
     expect(mail).toMatchObject({ when: expect.stringContaining("on test-pod"), chat: expect.stringContaining(threadId), last: { status: "completed", on: "test-pod" } });
     expect(mail.say.length).toBe(200);

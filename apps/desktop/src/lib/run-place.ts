@@ -34,6 +34,15 @@ export interface RunPauseInfo {
   why: string;
 }
 
+/** Name of the offline computer a live run is waiting for, without reading `threads` or scanning `runs`. */
+export function waitingComputerForRun(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns"> & PodLabelState, run: AgentRun | undefined): string | undefined {
+  if (!run || isTerminalRunStatus(run.status)) return undefined;
+  if (state.checkingRuns.includes(run.id)) return undefined;
+  if (run.podId === NOBODY) return "computer";
+  if (!podAway(state, run.podId)) return undefined;
+  return podMachineLabel(run.podId, state)?.label ?? "computer";
+}
+
 /** Why nothing happens in this run now, when that is about computers. */
 export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): RunPauseInfo | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;

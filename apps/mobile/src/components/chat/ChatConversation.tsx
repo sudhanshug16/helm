@@ -604,7 +604,7 @@ export function ThreadConversation({
         onSend={send}
         disabled={readOnly || connection.state === "unpaired"}
         offline={!online}
-        running={Boolean(activeRun) && !pauseFor(activeRun)}
+        running={Boolean(activeRun) && !activePause}
         delivery={delivery}
         onDeliveryChange={setDelivery}
         placeholder={composerPlaceholder}

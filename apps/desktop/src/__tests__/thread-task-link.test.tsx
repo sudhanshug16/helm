@@ -71,12 +71,12 @@ describe("Chat header link controls", () => {
     expect(html).not.toContain('aria-label="Unlink task"');
   });
 
-  test("a linked side chat shows Change task and Unlink in the task panel, not Link task", () => {
+  test("a linked side chat puts Change task and Unlink in the task overflow menu, not Link task", () => {
     const html = view(linkedChat.id);
     expect(html).not.toContain('aria-label="Link task"');
     const panel = html.slice(html.indexOf("data-task-top-panel"));
-    expect(panel).toContain('aria-label="Change task"');
-    expect(panel).toContain('aria-label="Unlink task"');
+    expect(panel).toContain("data-task-more-trigger");
+    expect(panel).toContain('aria-label="More task actions"');
   });
 
   test("a task thread and the main chat get no link controls", () => {
