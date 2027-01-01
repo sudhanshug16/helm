@@ -66,6 +66,7 @@ import { HarnessAccess } from "./acp/access";
 import { discoverAcpAgents } from "./acp/discover";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
+import { cloudPodSection } from "./agents/cloud-pod";
 import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
@@ -753,6 +754,7 @@ export class HelmDaemon {
       },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),
+      computer: () => cloudPodSection(env),
       hubConnected: () => this.hubClient.isConnected,
       connectorSummary: () => {
         const slack = this.slack.configured;

@@ -6,8 +6,8 @@ set -euo pipefail
 
 REGION="us-east-1"
 AZ=""
-INSTANCE_TYPE="m7g.2xlarge"
-VOLUME_GB="120"
+INSTANCE_TYPE="m7g.4xlarge" # 16 processors and 64 GB, for about 20 people.
+VOLUME_GB="500"              # The pods' own disk. The system has one of 40 GB beside it.
 DOMAIN=""
 HUB_IP="34.232.38.131"
 KEY_NAME=""
@@ -171,7 +171,7 @@ INSTANCE_ID=$(aws ec2 describe-instances --region "$REGION" \
   --query 'Reservations[0].Instances[0].InstanceId' --output text 2>/dev/null || true)
 
 if [[ -z "$INSTANCE_ID" || "$INSTANCE_ID" == "None" ]]; then
-  echo "==> Launching $INSTANCE_TYPE ($NAME, ${VOLUME_GB} GB gp3) in $AZ..."
+  echo "==> Launching $INSTANCE_TYPE ($NAME, ${VOLUME_GB} GB gp3 for pods) in $AZ..."
   USER_DATA=$(cat <<CLOUDINIT
 #!/usr/bin/env bash
 set -euo pipefail
@@ -194,7 +194,8 @@ CLOUDINIT
     --instance-type "$INSTANCE_TYPE" \
     --key-name "$KEY_NAME" \
     --security-group-ids "$SG_ID" \
-    --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=${VOLUME_GB},VolumeType=gp3,DeleteOnTermination=false,Encrypted=true}" \
+    --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=40,VolumeType=gp3,DeleteOnTermination=false,Encrypted=true}" \
+      "DeviceName=/dev/sdf,Ebs={VolumeSize=${VOLUME_GB},VolumeType=gp3,DeleteOnTermination=false,Encrypted=true}" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${NAME}},{Key=Service,Value=helm-cloud-host},{Key=Region,Value=${REGION}}]" \
     --user-data "$USER_DATA" \
     --query 'Instances[0].InstanceId' --output text)
@@ -205,6 +206,11 @@ fi
 # One hop: the host can read its instance's credentials, a pod's container can't.
 aws ec2 modify-instance-metadata-options --region "$REGION" --instance-id "$INSTANCE_ID" \
   --http-tokens required --http-put-response-hop-limit 1 >/dev/null
+
+# Ubuntu names it by its id. Without the hyphen.
+PODS_VOLUME=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
+  --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='/dev/sdf'].Ebs.VolumeId | [0]" --output text)
+PODS_DISK="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${PODS_VOLUME/-/}"
 
 PUBLIC_IP=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" \
   --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
@@ -222,7 +228,7 @@ echo "================================================================"
 echo ""
 echo "Next steps:"
 echo "  1. Point DNS A record ${DOMAIN:-${REGION}.pods.noscrubs.dev} -> ${PUBLIC_IP} (DNS-only / unproxied)"
-echo "  2. Set the machine up, from a checkout of Helm. Run it again to update:"
-echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"cloud-init status --wait; rm -rf /opt/helm/packages /opt/helm/apps; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
+echo "  2. Set the machine up, from a checkout of Helm. To update it run the same again, without --disk and its value:"
+echo "     git archive HEAD | ssh ubuntu@${PUBLIC_IP} \"cloud-init status --wait; rm -rf /opt/helm/packages /opt/helm/apps; tar -xf - -C /opt/helm && sudo /opt/helm/deploy/cloud-pods/setup-host.sh --version \$(git describe --tags) --region ${REGION} --disk ${PODS_DISK}${EFS_DNS:+ --workspaces /mnt/helm-efs}${DOMAIN:+ --domain ${DOMAIN}}\""
 echo "  3. Set HELM_HUB_S3_BUCKET=${S3_BUCKET} and HELM_HUB_S3_REGION=${REGION} in /opt/helm/deploy/hub/.env on helm.noscrubs.dev"
 echo "  4. Register the host in Hub Dashboard -> Cloud Pods (https://helm.noscrubs.dev/dashboard#cloud)"

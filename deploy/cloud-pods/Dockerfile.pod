@@ -61,6 +61,7 @@ RUN echo 'helm ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/helm && chmod 440 /
 USER 1000:1000
 
 ENV HOME=/data/home \
+    HELM_CLOUD_POD=1 \
     HELM_HOST=0.0.0.0 \
     HELM_PORT=4242 \
     HELM_DATA_DIR=/data \

@@ -1,6 +1,6 @@
 name: Cloud Pods
 
-# Builds the Cloud Pod image and runs Hub, agent, pod and public browser for real, with keys made for the run.
+# Sets a machine up as people do and runs Hub, agent, two people's pods and public browsers on it for real, with keys made for the run.
 on:
   push:
     paths:
@@ -12,6 +12,7 @@ on:
       - "apps/desktop/ardia-plugin/src/shared/**"
       - "deploy/cloud-pods/**"
       - "packages/daemon/scripts/build-binary.ts"
+      - "packages/daemon/src/agents/cloud-pod.ts"
       - "packages/daemon/src/browser/**"
       - "packages/daemon/src/files/**"
       - "packages/daemon/src/hub/client.ts"
@@ -33,8 +34,9 @@ permissions:
 jobs:
   smoke:
     name: Build and smoke-test
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # ARM, as the machines on AWS are.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:

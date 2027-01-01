@@ -157,6 +157,8 @@ cat > /etc/sysctl.d/60-helm-pods.conf <<'SYSCTL'
 fs.inotify.max_user_instances = 1048576
 fs.inotify.max_user_watches = 16777216
 fs.aio-max-nr = 16777216
+# Memory areas of one process. Databases such as Elasticsearch don't start below 262144.
+vm.max_map_count = 1048576
 # The pods' ports on this machine.
 net.ipv4.ip_local_reserved_ports = 45000-46999
 SYSCTL
@@ -212,7 +214,7 @@ save HELM_CLOUD_HUB "$HUB"
 save HELM_CLOUD_POD_DNS "$DNS"
 save HELM_CLOUD_WORKSPACES_ROOT "$WORKSPACES"
 # Anew each time, so with today's security updates, and no half-built images stay. Among the pods, so that it can't take the machine's memory.
-build() { podman build --pull=newer --layers=false --cgroup-parent "$SLICE" --ignorefile "$1.dockerignore" -f "$1" "${@:2}" .; }
+build() { podman build --pull=newer --layers=false --cgroup-parent "$SLICE:helm:build" --ignorefile "$1.dockerignore" -f "$1" "${@:2}" .; }
 build deploy/cloud-pods/Dockerfile.pod -t helm-cloud-pod:latest --build-arg "HELM_BUILD_VERSION=$VERSION"
 BUILT=$(mktemp -d)
 build deploy/cloud-pods/Dockerfile.agent --output "type=local,dest=$BUILT"

@@ -318,6 +318,8 @@ export class AgentRuntime {
       promptAugment?: (role: AgentRole, thread: Thread) => string | undefined;
       /** Well-known CLIs this pod does not have, so agents do not probe for them. */
       clis?: () => { missing: string[] };
+      /** What an agent has to know about this computer (`cloudPodSection`). Where it is there, agents install what they miss. */
+      computer?: () => string | undefined;
       hubConnected?: () => boolean;
       /** Enabled MCP servers with OAuth status and whether `role` may call each one (prompt inventory). */
       mcpInventory?: (role: AgentRole) => McpServerAccessInfo[];
@@ -1224,7 +1226,8 @@ export class AgentRuntime {
       }
     }
     if (connectors) ctx.push(connectors);
-    if (clis?.missing.length) ctx.push(`Not installed on this pod, in cli_run or the shell: ${clis.missing.join(", ")}. Do not try them; use an MCP server or another route.`);
+    const computer = this.deps.computer?.();
+    if (clis?.missing.length) ctx.push(`Not installed on this pod, in cli_run or the shell: ${clis.missing.join(", ")}. ${computer ? "Where the job needs one and no MCP server does the same, install it." : "Do not try them; use an MCP server or another route."}`);
     parts.push(ctx.join("\n"));
     // A browser worker only reads / drives tabs: it never authors automations or launches coding threads.
     if (browserWorker) return done();
@@ -1235,6 +1238,7 @@ export class AgentRuntime {
       mcpServers = [];
     }
     parts.push(appsAndAutomationsPromptSection({ hubConnected: this.deps.hubConnected?.(), mcpServers }));
+    if (computer) parts.push(computer);
     const cloudWs = this.deps.cloudWorkspace?.promptSection()?.trim();
     if (cloudWs) parts.push(cloudWs);
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();

@@ -59,6 +59,22 @@ test("the pod runs as a user, with its home on the data volume, and its agents s
   expect(image).not.toMatch(/no-sandbox|\|\| true/);
 });
 
+test("agents in a pod, and only there, are told that they can install what is missing and what stays", async () => {
+  const told = async (env: Record<string, string>) => {
+    const { daemon, stop } = await startDaemon({ env });
+    cleanups.push(stop);
+    const role = daemon.core.listRoles()[0]!;
+    return daemon.runtime.systemPrompt(role, daemon.core.createThread({ roleId: role.id })).volatile;
+  };
+  const inPod = await told({ HELM_CLOUD_POD: imageEnv.HELM_CLOUD_POD! });
+  expect(inPod).toContain("sudo apt-get install");
+  expect(inPod).not.toContain("Do not try them");
+  expect(await told({})).not.toMatch(/Cloud Pod$|sudo apt-get/m);
+  // What it promises.
+  expect(image).toContain("helm ALL=(ALL:ALL) NOPASSWD: ALL");
+  expect(image).toMatch(/^CMD .*sudo helm-packages start; exec setpriv --inh-caps=-all --ambient-caps=-all helmd/m);
+});
+
 test("the images have every folder they are built from", () => {
   for (const name of ["pod", "agent"]) {
     const copied = [...read(`deploy/cloud-pods/Dockerfile.${name}`).matchAll(/^COPY (?!--from)(.+) \S+$/gm)].flatMap(([, from]) => from!.split(" "));
