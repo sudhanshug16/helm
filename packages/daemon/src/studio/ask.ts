@@ -106,6 +106,11 @@ export class StudioAskJobs {
     return turn;
   }
 
+  /** Apps with an edit queued or running. */
+  get working(): number {
+    return this.workers.size;
+  }
+
   cancel(appId: string): void {
     this.workers.get(appId as AppId)?.abort();
   }

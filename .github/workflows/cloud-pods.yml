@@ -1,0 +1,49 @@
+name: Cloud Pods
+
+# Builds the Cloud Pod image and runs Hub, agent, pod and public browser for real, with keys made for the run.
+on:
+  push:
+    paths:
+      - ".github/workflows/cloud-pods.yml"
+      - "package.json"
+      - "bun.lock"
+      - "tsconfig.base.json"
+      - "packages/*/package.json"
+      - "apps/desktop/ardia-plugin/src/shared/**"
+      - "deploy/cloud-pods/**"
+      - "packages/daemon/scripts/build-binary.ts"
+      - "packages/daemon/src/browser/**"
+      - "packages/daemon/src/hub/client.ts"
+      - "packages/daemon/src/hub/tool-config.ts"
+      - "packages/hub/Dockerfile"
+      - "packages/hub/src/cloud-agent/**"
+      - "packages/hub/src/routes/cloud.ts"
+  workflow_dispatch:
+
+concurrency:
+  group: cloud-pods-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Build and smoke-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.3"
+
+      # Only what smoke.ts imports.
+      - name: Install dependencies
+        run: bun install --frozen-lockfile --ignore-scripts --filter @helm/daemon --filter @helm/hub
+
+      - name: Smoke-test
+        run: bun deploy/cloud-pods/smoke.ts

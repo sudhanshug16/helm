@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
-import { PlaywrightPod } from "../browser/playwright-pod";
 import {
   normalizeRelativePosixPath,
   resolveSafeLocalPath,
@@ -41,56 +40,6 @@ describe("Cross-platform Windows/POSIX path safety", () => {
     expect(normalizeRelativePosixPath("../escape.txt")).toBeNull();
     expect(normalizeRelativePosixPath("C:\\Windows\\system32")).toBeNull();
     expect(resolveSafeLocalPath("/tmp/root", "../../etc/passwd")).toBeNull();
-  });
-});
-
-describe("PlaywrightPod lazy idle shutdown", () => {
-  test("closes idle Chromium context automatically and relaunches lazily on next action", async () => {
-    let launches = 0;
-    let closes = 0;
-    const fakePage = {
-      keyboard: { press: async () => {} },
-      goto: async () => {},
-      url: () => "https://example.com",
-      title: async () => "Example",
-      locator: () => ({ click: async () => {}, hover: async () => {}, fill: async () => {}, press: async () => {}, count: async () => 1 }),
-      evaluate: async () => "aria",
-      screenshot: async () => new Uint8Array([1, 2, 3]),
-      isClosed: () => false,
-    };
-    const fakeLoader = async () => ({
-      chromium: {
-        launchPersistentContext: async () => {
-          launches += 1;
-          return {
-            newPage: async () => fakePage,
-            close: async () => { closes += 1; },
-          };
-        },
-      },
-    });
-    const pod = new PlaywrightPod({
-      profileDir: tempDir("helm-pw-idle-"),
-      headless: true,
-      enabled: true,
-      logger: createLogger("silent"),
-      loader: fakeLoader,
-      idleTimeoutMs: 60,
-    });
-
-    await pod.openTab("https://example.com");
-    expect(pod.running).toBe(true);
-    expect(launches).toBe(1);
-
-    await new Promise((r) => setTimeout(r, 140));
-    expect(pod.running).toBe(false);
-    expect(closes).toBe(1);
-
-    // Next action lazily relaunches Chromium.
-    await pod.openTab("https://example.com");
-    expect(pod.running).toBe(true);
-    expect(launches).toBe(2);
-    await pod.close();
   });
 });
 

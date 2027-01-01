@@ -88,19 +88,19 @@ export const DaemonMethods = {
   ),
 
   "browser.status": system(DaemonSystemMethods["browser.status"], async (_p, d) => {
-    const [cdp, playwright] = await Promise.all([d.cdpBrowser.detect(), d.playwright.detect()]);
+    const { available } = await d.cdpBrowser.detect();
     return {
       podId: d.core.podId,
       capabilities: d.browser.localCapabilities(),
       ardia: d.ardiaHub.status(),
       tabs: d.ardiaHub.tabs(),
-      managed: { available: cdp.available || playwright, running: d.cdpBrowser.running || d.playwright.running },
+      managed: { available, running: d.cdpBrowser.running },
       peers: d.mesh.browserPeers(),
     };
   }),
   "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], async (p, d) => {
     d.ardiaHub.stopAll(p.reason);
-    await Promise.all([d.cdpBrowser.stopAll(p.reason), d.playwright.close(p.reason)]);
+    await Promise.all([d.cdpBrowser.stopAll(p.reason), d.publicBrowser?.stopAll(p.reason)]);
     return { ok: true as const };
   }),
   "browser.apps.list": system(DaemonSystemMethods["browser.apps.list"], (_p, d) => ({ apps: d.webApps.listApps() })),

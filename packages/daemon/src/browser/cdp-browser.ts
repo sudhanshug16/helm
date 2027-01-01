@@ -3,8 +3,9 @@ import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domSelectBody, fin
 import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../../apps/desktop/ardia-plugin/src/shared/agent-screenshot";
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
 import { keyChord } from "../../../../apps/desktop/ardia-plugin/src/shared/cdp-input";
-import { detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport } from "./cdp-transport";
+import { connectCdp, detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport, type RemoteCdp } from "./cdp-transport";
 import { BrowserError } from "./ardia-hub";
+import { checkInBlood, PAGE_FACTS_SCRIPT, type PageFacts } from "./public-page";
 import type { WebAppsStore } from "./web-apps";
 
 export { chromiumArgs, detectChromiumBinary, type CdpTransport, type CdpEvent } from "./cdp-transport";
@@ -13,6 +14,8 @@ type Tab = {
   info: PodBrowserTab;
   targetId: string;
   sessionId: string;
+  /** Its own cookies and storage, in Blood. */
+  contextId?: string;
   refresh?: Promise<void>;
   refreshPending: boolean;
   mainFrameId?: string;
@@ -26,6 +29,10 @@ type UpdateTab = { tabId: number; pinned?: boolean; active?: boolean };
 type History = { currentIndex: number; entries: { id: number; url: string }[] };
 type Command = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
 
+const IS_PASSWORD_BODY = "return el.type === 'password';";
+/** The focus inside a web component is behind its shadow root. */
+const FOCUS_IS_PASSWORD = "(() => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el?.type === 'password'; })()";
+
 function navigationUrl(raw: string): string {
   const input = raw.trim();
   if (input === "about:blank") return input;
@@ -36,10 +43,11 @@ function navigationUrl(raw: string): string {
   return url.href;
 }
 
+/** A browser of the pod's own: Chromium, started here when it is needed, or with `blood` the Blood Browser at that address. */
 export class CdpBrowserPod {
   private readonly tabs = new Map<number, Tab>();
-  // Keep pod tab IDs separate from Playwright tab IDs.
-  private nextTabId = 1_000_000_000;
+  // Numbered apart from Ardia's tabs, and Blood's apart from Chromium's.
+  private nextTabId: number;
   private detection?: Detection;
   private transport?: CdpTransport;
   private starting?: Promise<CdpTransport>;
@@ -50,6 +58,7 @@ export class CdpBrowserPod {
   /** How often Stop all was pressed: what began before the last press must not go on. */
   private stops = 0;
   private stopReason = "";
+  private idleTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly opts: {
     profileDir: string;
@@ -58,13 +67,21 @@ export class CdpBrowserPod {
     env?: Record<string, string | undefined>;
     webApps: Pick<WebAppsStore, "listApps">;
     transport?: CdpTransport;
-  }) {}
+    blood?: RemoteCdp;
+    /** Closes the browser, and with it every tab, after this long without use. Its profile stays. */
+    idleMs?: number;
+  }) {
+    this.nextTabId = opts.blood ? 2_000_000_000 : 1_000_000_000;
+  }
+
+  get engine(): "blood" | "chromium" { return this.opts.blood ? "blood" : "chromium"; }
 
   async detect(): Promise<Detection> {
     if (!this.detection) {
-      const binaryPath = this.opts.enabled === false || this.opts.transport ? undefined : detectChromiumBinary(this.opts.env);
+      const elsewhere = this.opts.transport || this.opts.blood;
+      const binaryPath = this.opts.enabled === false || elsewhere ? undefined : detectChromiumBinary(this.opts.env);
       this.detection = this.opts.enabled === false ? { available: false, error: "Managed browser is disabled" }
-        : this.opts.transport || binaryPath ? { available: true, binaryPath, engine: "chromium" }
+        : elsewhere || binaryPath ? { available: true, binaryPath, engine: this.engine }
         : { available: false, error: "No Chrome or Chromium executable detected" };
     }
     return this.detection;
@@ -72,7 +89,8 @@ export class CdpBrowserPod {
 
   get available(): boolean { return this.detection?.available ?? false; }
   get running(): boolean { return !!this.transport; }
-  hasTab(tabId: number): boolean { return this.tabs.has(tabId); }
+  /** Without a tabId: whether it has any. */
+  hasTab(tabId?: number): boolean { return tabId === undefined ? this.tabs.size > 0 : this.tabs.has(tabId); }
 
   private async connect(): Promise<CdpTransport> {
     if (this.stopping) throw new BrowserError("Browser is stopping", "unavailable");
@@ -81,7 +99,8 @@ export class CdpBrowserPod {
       await this.connectionCleanup;
       const detection = await this.detect();
       if (!detection.available) throw new BrowserError(detection.error ?? "Chromium unavailable", "unavailable");
-      const transport = this.opts.transport ?? await launchChromium(detection.binaryPath!, this.opts.profileDir, this.opts.headless);
+      const transport = this.opts.transport
+        ?? (this.opts.blood ? await connectCdp(this.opts.blood) : await launchChromium(detection.binaryPath!, this.opts.profileDir, this.opts.headless));
       let disconnected = false;
       transport.onClose(() => {
         disconnected = true;
@@ -97,7 +116,7 @@ export class CdpBrowserPod {
         const version = await transport.send<{ userAgent: string }>("Browser.getVersion");
         this.userAgent = version.userAgent.replace(/HeadlessChrome\//g, "Chrome/");
         await transport.send("Target.setDiscoverTargets", { discover: true });
-        if (disconnected || this.stopping) throw new BrowserError("Chromium disconnected during startup", "unavailable");
+        if (disconnected || this.stopping) throw new BrowserError("The browser disconnected during startup", "unavailable");
         this.transport = transport;
         return transport;
       } catch (error) {
@@ -106,6 +125,21 @@ export class CdpBrowserPod {
       }
     })().finally(() => { this.starting = undefined; });
     return this.starting;
+  }
+
+  /** Starts the idle time again. */
+  private used(): void {
+    clearTimeout(this.idleTimer);
+    if (!this.opts.idleMs) return;
+    this.idleTimer = setTimeout(() => {
+      const { transport } = this;
+      if (!transport) return;
+      if ([...this.tabs.values()].some(({ info }) => info.agentActive)) return this.used();
+      this.transport = undefined;
+      this.clearTabs();
+      this.connectionCleanup = transport.close().catch(() => {});
+    }, this.opts.idleMs);
+    this.idleTimer.unref?.();
   }
 
   private send<T = unknown>(tab: Tab, method: string, params?: Record<string, unknown>): Promise<T> {
@@ -145,10 +179,13 @@ export class CdpBrowserPod {
     const opening = this.opening.then(async () => {
       try {
         checkStopped();
+        this.used();
         return await this.createTab(input, checkStopped);
       } catch (error) {
         checkStopped(); // Whatever failed because of a stop is reported as one.
         throw error;
+      } finally {
+        this.used();
       }
     });
     this.opening = opening.catch(() => {});
@@ -168,8 +205,11 @@ export class CdpBrowserPod {
     const destination = navigationUrl(url ?? "about:blank");
     const transport = await this.connect();
     checkStopped();
+    const contextId = this.opts.blood
+      ? (await transport.send<{ browserContextId: string }>("Target.createBrowserContext", { disposeOnDetach: true })).browserContextId
+      : undefined;
     const { targetId } = await transport.send<{ targetId: string }>("Target.createTarget", {
-      url: "about:blank", background: input.activate === false,
+      url: "about:blank", background: input.activate === false, ...(contextId && { browserContextId: contextId }),
     });
     let tab: Tab | undefined;
     try {
@@ -177,7 +217,7 @@ export class CdpBrowserPod {
       checkStopped();
       const tabId = this.nextTabId++;
       tab = {
-        targetId, sessionId,
+        targetId, sessionId, contextId,
         info: {
           tabId, url: "about:blank", title: "", appId: input.appId, pinned: input.pinned ?? false,
           active: false, agentActive: false, loading: false, canGoBack: false, canGoForward: false,
@@ -251,8 +291,23 @@ export class CdpBrowserPod {
     if (open) throw new BrowserError(`Agents were stopped, but ${open} browser tab${open === 1 ? "" : "s"} did not close`);
   }
 
+  /** Whether Blood can show the page in this tab: why not, or undefined. */
+  async checkPublicPage(tabId: number): Promise<string | undefined> {
+    const { stops } = this;
+    const tab = this.requireTab(tabId);
+    try {
+      const why = await checkInBlood(() => this.evaluate<PageFacts>(tab, PAGE_FACTS_SCRIPT));
+      await this.refresh(tab);
+      return why;
+    } catch (error) {
+      if (this.stops !== stops) throw new BrowserError(this.stopReason, "stopped"); // Then Chromium must not open it either.
+      throw error;
+    }
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
+    clearTimeout(this.idleTimer);
     const transport = this.transport;
     if (transport) {
       this.transport = undefined;
@@ -270,6 +325,7 @@ export class CdpBrowserPod {
   private removeTab(tab: Tab): void {
     if (!this.tabs.delete(tab.info.tabId)) return;
     tab.cancel?.(new BrowserError("Browser tab is closed", "no_tab"));
+    if (tab.contextId) void this.transport?.send("Target.disposeBrowserContext", { browserContextId: tab.contextId }).catch(() => {});
     if (tab.info.active && !this.stopping) {
       const next = [...this.tabs.values()].at(-1);
       if (next) next.info.active = true;
@@ -404,6 +460,7 @@ export class CdpBrowserPod {
       clearTimeout(timer);
       tab.cancel = undefined;
       tab.info.agentActive = false;
+      this.used();
     }
   }
 
@@ -412,6 +469,9 @@ export class CdpBrowserPod {
     const press = async (key: string, modifiers?: number) => {
       for (const event of keyChord(key, modifiers)) await send("Input.dispatchKeyEvent", event);
     };
+    if (this.opts.blood && (action.kind === "type" || action.kind === "press") && await evaluate<boolean>(action.ref ? findRef(action.ref, IS_PASSWORD_BODY) : FOCUS_IS_PASSWORD)) {
+      throw new Error("This is a password field in Blood Browser, whose encryption is unaudited. Open the page with mode managed-pod or user-chrome to sign in.");
+    }
     switch (action.kind) {
       case "snapshot_aria":
         return { ariaSnapshot: await evaluate<string>(SNAPSHOT_SCRIPT) };

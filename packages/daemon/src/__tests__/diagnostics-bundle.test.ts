@@ -62,7 +62,6 @@ describe("system.diagnostics_bundle", () => {
     cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
     const daemon = await createHelmDaemon({
       logger: silentLogger, background: false, env: {},
-      playwrightLoader: () => Promise.reject(new Error("no playwright")),
       config: { host: "127.0.0.1", port: 0, dataDir, dbPath: join(dataDir, "helm.db"), tailscale: false, ownerToken: OWNER_TOKEN },
     });
     cleanups.push(() => daemon.stop());
