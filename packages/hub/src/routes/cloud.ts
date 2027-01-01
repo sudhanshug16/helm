@@ -430,12 +430,6 @@ async function provisionCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOpt
     lastError: null,
   });
 
-  // The built-in `/p/<slug>` providers its coding CLIs are pointed at.
-  const providers = ctx.store
-    .listProviders()
-    .filter((p) => p.enabled)
-    .map((p) => ({ slug: p.slug, type: p.type }));
-
   try {
     const resp = await callCloudAgent(ctx, host, "POST", "/agent/pods/ensure", {
       userId: user.id,
@@ -446,7 +440,6 @@ async function provisionCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOpt
       syncKey,
       hubUrl: ctx.publicUrl,
       hubApiKey,
-      providers,
     });
     if (!resp.ok) {
       const msg = String(resp.json.error ?? resp.text ?? `agent HTTP ${resp.status}`).slice(0, 400);

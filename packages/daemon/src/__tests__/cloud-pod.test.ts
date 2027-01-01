@@ -8,7 +8,6 @@ import { asRoot } from "../../../../deploy/cloud-pods/smoke-apart";
 import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
-import { setupToolsFromEnv } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { podImage as stages, podImageEnv as imageEnv, startCloudHost } from "./cloud-host";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
@@ -18,8 +17,6 @@ import { makeMember } from "./hub-helper";
 
 const ROOT = resolve(import.meta.dir, "../../../..");
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
-
-const failed = (tool: string, error: Error) => { throw new Error(`${tool}: ${error.message}`); };
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -38,8 +35,7 @@ const image = stages.at(-1)!;
 const env = {
   ...imageEnv,
   ...podEnv({
-    userEmail: "ada@example.com", userName: "Ada", ownerToken: "hcp_owner_token", syncKey: "sync_key_1234", hubUrl: "http://127.0.0.1:9", hubApiKey: "hk_pod_key",
-    providers: [{ type: "claude", slug: "team-claude" }, { type: "codex", slug: "team-codex" }], browserToken: "t".repeat(64),
+    userEmail: "ada@example.com", userName: "Ada", ownerToken: "hcp_owner_token", syncKey: "sync_key_1234", hubUrl: "http://127.0.0.1:9", hubApiKey: "hk_pod_key", browserToken: "t".repeat(64),
   }),
 };
 
@@ -285,16 +281,6 @@ esac
   expect(other.out).not.toContain("setup-host.sh");
 });
 
-test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
-  const home = tempDir();
-  mkdirSync(join(home, ".claude"));
-  writeFileSync(join(home, ".claude/settings.json"), '{ "model": "opus", }');
-  const t = await startDaemon({ env: { HOME: home, HELM_DATA_DIR: home, HELM_HUB_URL: "http://127.0.0.1:9", HELM_HUB_API_KEY: "hk_first", HELM_HUB_TOOLS: "claude=c,codex=x" } });
-  cleanups.push(() => t.stop());
-  expect(readFileSync(join(home, ".claude/settings.json"), "utf8")).toBe('{ "model": "opus", }');
-  expect(readFileSync(join(home, ".codex/config.toml"), "utf8")).toContain("http://127.0.0.1:9/p/x/v1");
-});
-
 const workIn = async ({ daemon }: Awaited<ReturnType<typeof startDaemon>>) =>
   (await (await fetch(`${daemon.url}/health`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } })).json()) as { activeRuns: number; activeJobs: number };
 
@@ -333,26 +319,6 @@ test("a pod counts only its own runs as work, not those synced from other comput
   expect(await activeRuns()).toBe(0);
   start(pod.daemon);
   expect(await activeRuns()).toBe(1);
-});
-
-test("Claude Code and Codex work through the Hub, and get their own login back when the Hub stops offering it", () => {
-  const home = tempDir();
-  const pod = { ...env, HOME: home, HELM_DATA_DIR: home };
-  const claude = () => JSON.parse(readFileSync(join(home, ".claude/settings.json"), "utf8")).env ?? {};
-  const codex = () => readFileSync(join(home, ".codex/config.toml"), "utf8");
-  setupToolsFromEnv(pod, failed);
-  expect(claude()).toMatchObject({ ANTHROPIC_BASE_URL: "http://127.0.0.1:9/p/team-claude", ANTHROPIC_AUTH_TOKEN: "hk_pod_key" });
-  expect(Bun.TOML.parse(codex())).toMatchObject({
-    model_provider: "helm", model_providers: { helm: { base_url: "http://127.0.0.1:9/p/team-codex/v1", experimental_bearer_token: "hk_pod_key" } },
-  });
-  setupToolsFromEnv({ ...pod, HELM_HUB_API_KEY: "hk_next", HELM_HUB_TOOLS: "claude=team-claude" }, failed);
-  expect(claude().ANTHROPIC_AUTH_TOKEN).toBe("hk_next");
-  expect(Bun.TOML.parse(codex())).toEqual({});
-
-  // Only a pod has the variable. A computer's own CLI settings are its owner's.
-  const laptop = tempDir();
-  setupToolsFromEnv({ ...pod, HOME: laptop, HELM_DATA_DIR: laptop, HELM_HUB_TOOLS: undefined }, failed);
-  expect(readdirSync(laptop)).toEqual([]);
 });
 
 test("a pod uses the Hub key it was started with, also after another one, and keeps it out of the shared secrets", async () => {

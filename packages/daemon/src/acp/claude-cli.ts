@@ -628,7 +628,7 @@ export class ClaudeCliRunner {
     try {
       writeFileSync(mcpConfigPath, JSON.stringify(this.mcpConfig(input)), { mode: 0o600 });
       chmodSync(mcpConfigPath, 0o600);
-      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), key: keyFor(login), mcpConfigPath, config });
+      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), loginArgs: login.args, key: keyFor(login), mcpConfigPath, config });
       const startOver = (reason: string) => {
         this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
@@ -754,17 +754,17 @@ export class ClaudeCliRunner {
   private attempt(
     turn: Turn,
     input: AcpTurnInput,
-    l: { command: string; cwd: string; env: Env; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
+    l: { command: string; cwd: string; env: Env; loginArgs: string[]; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
   ): Promise<Attempt> {
     const existing = this.sessions.get(input.thread.id);
     const fresh = !existing;
     const newSessionId = fresh ? randomUUID() : undefined;
-    const args = buildClaudeCliArgs({
+    const args = [...l.loginArgs, ...buildClaudeCliArgs({
       mcpConfigPath: l.mcpConfigPath,
       model: l.config.model,
       effort: l.config.effort,
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
-    });
+    })];
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const prompt = this.prompt(input, existing, volatile);
     const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });

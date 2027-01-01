@@ -145,11 +145,7 @@ const HOP_HEADERS = new Set([
 ]);
 
 /** What differs between people. What every pod has is in Dockerfile.pod. */
-export function podEnv(rec: Omit<PodRecord, "number" | "stopped" | "createdAt" | "updatedAt" | "containerName" | "userId">): Record<string, string> {
-  const tools = (["claude", "codex"] as const).flatMap((type) => {
-    const provider = rec.providers.find((p) => p.type === type);
-    return provider ? [`${type}=${provider.slug}`] : [];
-  });
+export function podEnv(rec: Omit<PodRecord, "number" | "stopped" | "createdAt" | "updatedAt" | "containerName" | "userId" | "providers">): Record<string, string> {
   return {
     HELM_OWNER_NAME: rec.userName || rec.userEmail.split("@")[0]!,
     HELM_OWNER_EMAIL: rec.userEmail,
@@ -158,7 +154,6 @@ export function podEnv(rec: Omit<PodRecord, "number" | "stopped" | "createdAt" |
     HELM_MESH_TOKEN: rec.syncKey,
     HELM_HUB_URL: rec.hubUrl.replace(/\/+$/, ""),
     HELM_HUB_API_KEY: rec.hubApiKey,
-    HELM_HUB_TOOLS: tools.join(","),
     HELM_PUBLIC_BROWSER_URL: "ws://public-browser:9222",
     HELM_PUBLIC_BROWSER_TOKEN: rec.browserToken,
   };

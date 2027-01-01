@@ -519,13 +519,13 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect((await ensureAgain()).status).toBe(200);
     expect(podman.did("run")).toHaveLength(2);
 
-    // A provider added on the Hub reaches the pod the next time.
+    // A provider added on the Hub is no reason for a new container: the pod asks for them itself.
     await fetch(`${hubUrl}/api/admin/providers`, {
       method: "POST", headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
       body: JSON.stringify({ slug: "team-codex", type: "codex" }),
     });
     await ensureAgain();
-    expect([...podman.containers.values()].at(-1)!.env).toContain("HELM_HUB_TOOLS=codex=team-codex\n");
+    expect(podman.did("run")).toHaveLength(2);
 
     // Stopped by an admin, it starts again with the next request.
     const me = (await (await fetch(`${hubUrl}/api/me`, { headers: { authorization: `Bearer ${apiKey.key}` } })).json()) as { userId: string };

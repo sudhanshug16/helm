@@ -482,9 +482,9 @@ export async function probeCodexAppServerModels(opts: CodexProbeOptions): Promis
 }
 
 /** Whether Codex can reach a model with the login or provider of its own config; `undefined` when it cannot say. */
-export async function codexSignedIn(opts: { command: string; env: Env; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
+export async function codexSignedIn(opts: { command: string; env: Env; args?: string[]; clientVersion: string; timeoutMs?: number }): Promise<boolean | undefined> {
   const timeoutMs = opts.timeoutMs ?? 15_000;
-  const proc = new CodexAppServerProcess({ command: opts.command, cwd: tmpdir(), env: opts.env });
+  const proc = new CodexAppServerProcess({ command: opts.command, args: [...APP_SERVER_ARGS, ...(opts.args ?? [])], cwd: tmpdir(), env: opts.env });
   try {
     await proc.initialize(opts.clientVersion, timeoutMs);
     const res = await proc.request<{ account?: unknown; requiresOpenaiAuth?: unknown }>("account/read", {}, { timeoutMs });

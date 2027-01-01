@@ -4,12 +4,15 @@
  *
  * With the Hub, its address and the person's Hub key go into the environment of that one process (Codex also gets the
  * address as an argument, never the key). Nothing is written to `~/.claude`, `~/.codex` or `~/.gemini`.
+ *
+ * What `helm hub setup` or a Cloud Pod wrote there for terminals is the Hub's, not a login of the computer's own.
  */
 import type { AcpPreset, HubAgentMode, PodHarness } from "@helm/protocol";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { beforeHubSetup, withoutHubExports } from "../hub/tool-config";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
 import { InternalBackendUnavailableError, stripHelmSecretsEnv } from "./bare-session";
@@ -21,15 +24,15 @@ import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 export type Harness = Exclude<AcpPreset, "custom">;
 export type HubAgentType = "claude" | "codex" | "antigravity";
 
-/** A Hub provider this computer may use now, or why not in words for the chat. `unreachable`: the Hub said so earlier, but does not answer now. `absent`: it has none for this person. */
-export type HubAgentProvider = { ready: true; url: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true };
+/** A Hub provider this computer may use now, or why not in words for the chat. `unreachable`: the Hub said so earlier, but does not answer now. `absent`: it has none for this person. `at`: the one that is not ready. */
+export type HubAgentProvider = { ready: true; url: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true; at?: { url: string; apiKey: string } };
 
 /** What the Hub client offers here. */
 export interface HubAgents {
   /** `never` as well while no Hub is connected. */
   agentMode(): HubAgentMode;
-  /** `undefined` when this pod is not connected to a Hub. `maxAgeMs`: how old the Hub's last answer may be. */
-  agentProvider(type: HubAgentType, maxAgeMs: number): Promise<HubAgentProvider | undefined>;
+  /** `undefined` when this pod is not connected to a Hub. `maxAgeMs`: how old the Hub's last answer may be. `prefer`: the slug to take as long as it is ready. */
+  agentProvider(type: HubAgentType, maxAgeMs: number, prefer?: string): Promise<HubAgentProvider | undefined>;
 }
 
 export interface HarnessLaunch {
@@ -39,7 +42,7 @@ export interface HarnessLaunch {
   /** The Hub key, already in `env`; a process started with an older one has to go. */
   key?: string;
   env: Env;
-  /** Extra arguments (Codex only). */
+  /** Extra arguments. */
   args: string[];
 }
 
@@ -62,7 +65,7 @@ const LOGIN_TTL_MS = { yes: 10 * 60_000, no: 30_000 };
 /** A login the vendor refused is left alone this long, although the harness still calls itself signed in. */
 const REFUSED_MS = 10 * 60_000;
 /** Before a turn, the Hub's answer may be this old. */
-const TURN_MAX_AGE_MS = 10_000;
+export const TURN_MAX_AGE_MS = 10_000;
 
 const LOGIN_ERROR = /not logged in|please run \/login|run `?codex login|invalid (x-)?api[- ]key|api key not valid|invalid_grant|invalid authentication|authentication_error|failed to authenticate|oauth token|token (has )?expired|could not be refreshed|refresh token|unauthori[sz]ed|\b401\b|sign in first/i;
 /** The vendor refused this computer's login (not a limit, an outage or a bad request). */
@@ -81,18 +84,20 @@ export interface HarnessAccessOptions {
   clientVersion: string;
   logger: Pick<Logger, "info" | "debug">;
   hub?: HubAgents;
+  /** Helm's folder, which has what CLIs were like before they were set up for the Hub. */
+  dataDir?: string;
   /** The vendor refused a login of this computer: what it can run may have changed. */
   onRefused?: () => void;
   now?: () => number;
 }
 
 export class HarnessAccess {
-  private readonly logins = new Map<Harness, { at: number; signedIn: Promise<boolean | undefined> }>();
+  private readonly logins = new Map<string, { at: number; signedIn: Promise<boolean | undefined> }>();
   private readonly refusedUntil = new Map<Harness, number>();
   private readonly now: () => number;
   private known: PodHarness[] = [];
   private refreshing?: Promise<PodHarness[]>;
-  private geminiSettingsDir?: string;
+  private settingsDir?: string;
 
   constructor(private readonly opts: HarnessAccessOptions) {
     this.now = opts.now ?? (() => Date.now());
@@ -100,9 +105,9 @@ export class HarnessAccess {
 
   /** The login for the next turn. Throws in plain words when neither this computer nor the Hub can run it. */
   async launch(harness: AcpPreset | undefined): Promise<HarnessLaunch> {
-    const own = this.own();
+    const own = this.own(harness);
     const type = harness && harness !== "custom" ? HUB_TYPE[harness] : undefined;
-    const mode = this.opts.hub?.agentMode() ?? "never";
+    const mode = this.mode();
     if (!type || mode === "never") return own;
     const h = harness as Harness;
     const refused = (this.refusedUntil.get(h) ?? 0) > this.now();
@@ -112,6 +117,31 @@ export class HarnessAccess {
     if (provider.ready) return this.viaHub(type, provider);
     if (await this.signedIn(h)) return own;
     throw new InternalBackendUnavailableError(provider.message);
+  }
+
+  /**
+   * The same choice for whoever types `claude` or `codex` in a terminal of a Cloud Pod, where the CLI goes by its own
+   * settings. `own`: it needs nothing from the Hub. `undefined`: that is not known now. `prefer`: the provider it has.
+   */
+  async forTerminal(harness: "claude-acp" | "codex-acp", prefer?: string): Promise<"own" | HubAgentProvider | undefined> {
+    const mode = this.mode();
+    if (mode === "never") return "own";
+    const own = this.stillRefused(harness) ? false : await this.login(harness);
+    if (mode === "own_first" && own !== false) return own && "own";
+    const provider = await this.opts.hub!.agentProvider(HUB_TYPE[harness]!, TURN_MAX_AGE_MS, prefer);
+    return provider?.ready || (provider && !provider.absent && !own) ? provider : "own";
+  }
+
+  /** The login the vendor refused is still the one that is there. Nobody in a terminal would notice a second try. */
+  private stillRefused(harness: "claude-acp" | "codex-acp"): boolean {
+    const until = this.refusedUntil.get(harness);
+    if (until === undefined) return false;
+    try {
+      const changed = statSync(join(this.opts.env.HOME || homedir(), harness === "claude-acp" ? ".claude/.credentials.json" : ".codex/auth.json")).mtimeMs;
+      return changed <= until - REFUSED_MS;
+    } catch {
+      return true;
+    }
   }
 
   /** The vendor refused the computer's own login: use the Hub for a while. Returns the Hub launch, if there is one. */
@@ -172,31 +202,37 @@ export class HarnessAccess {
 
   /** The computer has a login of its own. `unknown`: what to answer when the harness cannot say. */
   private async signedIn(harness: Harness, unknown = true): Promise<boolean> {
-    const hit = this.logins.get(harness);
+    return (await this.login(harness)) ?? unknown;
+  }
+
+  private async login(harness: Harness): Promise<boolean | undefined> {
+    // What the Hub wrote counts while this computer is not to use it from here.
+    const key = `${harness} ${this.mode() === "never"}`;
+    const hit = this.logins.get(key);
     let signedIn = hit?.signedIn;
     if (!hit || this.now() - hit.at > ((await hit.signedIn) === false ? LOGIN_TTL_MS.no : LOGIN_TTL_MS.yes)) {
       signedIn = this.probe(harness).catch((e) => {
         this.opts.logger.debug("login check failed", { area: "harness", harness, error: errorMessage(e) });
         return undefined;
       });
-      this.logins.set(harness, { at: this.now(), signedIn });
+      this.logins.set(key, { at: this.now(), signedIn });
     }
-    return (await signedIn) ?? unknown;
+    return signedIn;
   }
 
   /** Ask the harness itself whether it is signed in; `undefined` when it cannot say. */
   private async probe(harness: Harness): Promise<boolean | undefined> {
-    const env = stripHelmSecretsEnv(this.opts.env);
+    const { env, args } = this.own(harness);
     const home = env.HOME || homedir();
     switch (harness) {
       case "claude-acp": {
         const claude = findExecutable("claude", env);
-        return claude && claudeSignedIn(claude.path, env);
+        return claude && claudeSignedIn(claude.path, env, args);
       }
       case "codex-acp": {
         const codex = findExecutable("codex", env);
         if (!codex) return undefined;
-        return codexSignedIn({ command: codex.path, env, clientVersion: this.opts.clientVersion });
+        return codexSignedIn({ command: codex.path, env, args, clientVersion: this.opts.clientVersion });
       }
       case "gemini-acp":
         return !!(env.GEMINI_API_KEY || env.GOOGLE_API_KEY) || existsSync(join(home, ".gemini", "oauth_creds.json"));
@@ -207,8 +243,20 @@ export class HarnessAccess {
     }
   }
 
-  private own(): HarnessLaunch {
-    return { via: "own", login: "own", env: stripHelmSecretsEnv(this.opts.env), args: [] };
+  private mode(): HubAgentMode {
+    return this.opts.hub?.agentMode() ?? "never";
+  }
+
+  /** The computer's own login, also where a CLI's settings name the Hub. */
+  private own(harness?: AcpPreset): HarnessLaunch {
+    const launch: HarnessLaunch = { via: "own", login: "own", env: stripHelmSecretsEnv(this.opts.env), args: [] };
+    if (!harness || harness === "custom" || !HUB_TYPE[harness] || this.mode() === "never") return launch;
+    launch.env = withoutHubExports(launch.env);
+    const before = beforeHubSetup({ env: { ...this.opts.env, ...(this.opts.dataDir && { HELM_DATA_DIR: this.opts.dataDir }) } });
+    // In a file, because it can have a key. `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` would hide the person's own login too.
+    if (harness === "claude-acp" && before.claude) launch.args = ["--settings", this.settingsFile("claude.json", { env: before.claude })];
+    if (harness === "codex-acp" && before.codex) launch.args = ["-c", `model_provider=${JSON.stringify(before.codex)}`];
+    return launch;
   }
 
   private viaHub(type: HubAgentType, { url, apiKey }: Extract<HubAgentProvider, { ready: true }>): HarnessLaunch {
@@ -265,16 +313,20 @@ export class HarnessAccess {
         },
       },
     };
+    return this.settingsFile("gemini.json", settings);
+  }
+
+  private settingsFile(name: string, settings: object): string {
     // The system may tidy up its temporary directory while Helm runs.
-    if (!this.geminiSettingsDir || !existsSync(this.geminiSettingsDir)) this.geminiSettingsDir = mkdtempSync(join(tmpdir(), "helm-gemini-"));
-    const file = join(this.geminiSettingsDir, "settings.json");
+    if (!this.settingsDir || !existsSync(this.settingsDir)) this.settingsDir = mkdtempSync(join(tmpdir(), "helm-harness-"));
+    const file = join(this.settingsDir, name);
     writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
     return file;
   }
 
   stop(): void {
-    if (this.geminiSettingsDir) rmSync(this.geminiSettingsDir, { recursive: true, force: true });
-    this.geminiSettingsDir = undefined;
+    if (this.settingsDir) rmSync(this.settingsDir, { recursive: true, force: true });
+    this.settingsDir = undefined;
   }
 }
 
@@ -283,9 +335,9 @@ function geminiSystemSettings(env: Env): string {
 }
 
 /** `claude auth status` prints JSON and exits with 1 when signed out. Versions without the command say nothing useful. */
-function claudeSignedIn(path: string, env: Env): Promise<boolean | undefined> {
+function claudeSignedIn(path: string, env: Env, args: string[]): Promise<boolean | undefined> {
   return new Promise((resolve) => {
-    const child = execFile(path, ["auth", "status"], { env: childEnv(env, path), encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" }, (_err, stdout) => {
+    const child = execFile(path, [...args, "auth", "status"], { env: childEnv(env, path), encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" }, (_err, stdout) => {
       try {
         const { loggedIn } = JSON.parse(stdout) as { loggedIn?: unknown };
         resolve(typeof loggedIn === "boolean" ? loggedIn : undefined);

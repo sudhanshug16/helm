@@ -17,7 +17,6 @@ const TOKEN = "hca_test_secret_token_123456";
 const ENSURE = {
   userId: "u1", userEmail: "ada@example.com", userName: "Ada", containerName: POD, ownerToken: "hcp_owner_token", syncKey: "sync_key_1234",
   hubUrl: "https://hub.example.com/", hubApiKey: "hk_pod_key",
-  providers: [{ slug: "team-claude", type: "claude" }, { slug: "team-codex", type: "codex" }, { slug: "router", type: "openai_compatible" }],
 };
 
 /** An agent on a fake Podman. The pod answers only while its container runs, like the real one. */
@@ -71,7 +70,6 @@ test("root in a pod has only what installing needs, as numbers that are nobody o
 
   const { env } = podman.containers.get(POD)!;
   expect(env).toContain("HELM_HUB_URL=https://hub.example.com\n");
-  expect(env).toContain("HELM_HUB_TOOLS=claude=team-claude,codex=team-codex\n");
   // Keys in these names would be used by helmd itself, against the vendors.
   expect(env).not.toMatch(/ANTHROPIC|OPENAI|GEMINI/);
   expect(statSync(join(root, "pods/u1/pod.env")).mode & 0o777).toBe(0o600);
@@ -241,9 +239,9 @@ test("asking again changes nothing; a new image or other settings make a new con
   await call("POST", "/agent/pods/ensure", ENSURE);
   expect(podman.did("run")).toEqual([BROWSER, POD, POD]);
 
-  await call("POST", "/agent/pods/ensure", { ...ENSURE, providers: [] });
+  await call("POST", "/agent/pods/ensure", { ...ENSURE, userName: "Grace" });
   expect(podman.did("run")).toEqual([BROWSER, POD, POD, POD]);
-  expect(podman.containers.get(POD)!.env).toContain("HELM_HUB_TOOLS=\n");
+  expect(podman.containers.get(POD)!.env).toContain("HELM_OWNER_NAME=Grace\n");
 });
 
 test("the agent itself moves running pods to a new image, but not while there is work in them, and leaves stopped ones", async () => {
@@ -358,7 +356,7 @@ test("a pod works on without its image, but none is made without one", async () 
   const { podman, call } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);
   podman.images = {};
-  expect((await call("POST", "/agent/pods/ensure", { ...ENSURE, providers: [] })).status).toBe(200);
+  expect((await call("POST", "/agent/pods/ensure", { ...ENSURE, userName: "Grace" })).status).toBe(200);
   await call("POST", "/agent/pods/u1/stop", {});
   expect((await call("GET", "/agent/proxy/u1/api/a")).status).toBe(200);
   expect(podman.did("run")).toEqual([BROWSER, POD]);
