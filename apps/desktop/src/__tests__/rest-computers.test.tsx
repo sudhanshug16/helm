@@ -3,6 +3,7 @@ import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { CompanySetupStatus, HubStatus, MeshUpdateStatus, PodId, PodNode } from "@helm/protocol";
 import { AddPhoneModal, AddPodModal } from "../components/AddPodModal";
+import { HubAccountPanel } from "../components/HubAccountPanel";
 import { HubWebhookList } from "../components/HubWebhooksPanel";
 import { resetHubWebhooksForTests } from "../lib/hub-webhooks";
 import { useHelmStore } from "../store/useHelmStore";
@@ -306,6 +307,21 @@ describe("Company server down & stale tab names (Findings 9 & 10)", () => {
     const details = view503.container.querySelector("details");
     expect(details).not.toBeNull();
     expect(details?.open).toBe(false);
+
+    // HubAccountPanel ("Your devices") also formats 503 plainly and hides raw JSON behind Details
+    await dom.cleanup();
+    const account503 = await dom.mount(
+      <HubAccountPanel
+        api={{
+          hubAccount: async () => { throw new Error('hub GET /api/me/keys failed (503): {"error":"Service temporarily unavailable"}'); },
+        } as never}
+      />,
+    );
+    await settle();
+    expect(account503.container.textContent).toContain("Your company's server isn't answering. Your own work goes on.");
+    const accDetails = account503.container.querySelector("details");
+    expect(accDetails).not.toBeNull();
+    expect(accDetails?.open).toBe(false);
   });
 });
 

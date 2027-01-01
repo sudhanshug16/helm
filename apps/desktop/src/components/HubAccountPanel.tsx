@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Copy, KeyRound, Plus } from "lucide-react";
-import type { DaemonSystemOutput, HubInviteLink } from "@helm/protocol";
+import { toPlainError, type DaemonSystemOutput, type HubInviteLink } from "@helm/protocol";
 import { formatDate } from "../lib/automations";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { errorText } from "../store/useHelmStore";
@@ -55,7 +55,16 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
           </div>
         </div>
       </div>}
-      {error && <p role="alert" className="text-xs text-bad selectable">{error}</p>}
+      {error && (() => {
+        const plain = toPlainError(error, { isHub: true });
+        return <div role="alert" className="flex flex-col gap-1 text-xs">
+          <p className={plain.kind === "server_away" || plain.kind === "too_slow" ? "text-warn selectable" : "text-bad selectable"}>{plain.message}</p>
+          {plain.details && <details className="text-2xs text-fg-3">
+            <summary className="cursor-pointer hover:text-fg-2">Details</summary>
+            <p className="mt-1 break-all font-mono text-fg-3 selectable">{plain.details}</p>
+          </details>}
+        </div>;
+      })()}
       {!account && !error && <div className="grid h-12 place-items-center"><Spinner /></div>}
       {account && <ul className="flex flex-col rounded-lg border border-line">
         {account.devices.map((device) => <li key={device.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-2 last:border-0">
