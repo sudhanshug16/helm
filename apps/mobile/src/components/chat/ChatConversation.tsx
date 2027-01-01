@@ -11,6 +11,7 @@ import {
 import { AttachSheet, RunOnSheet } from "../ComposerSheets";
 import { Banner, Button, EmptyState, useUi } from "../ui";
 import { canUseFiles } from "../../lib/device-files";
+import { useDraft } from "../../lib/drafts";
 import {
   chats, chatSync, errorText, outbox, streamStore,
   useActiveRuns, useHelm, useOutbox, usePendingSecrets, usePodNames, useRunPause, useThreadList, useThreadLive, useThreadRunOn,
@@ -87,7 +88,7 @@ export function ThreadConversation({
   const [loaded, setLoaded] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string>();
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft, clearComposerDraft] = useDraft(`composer:thread:${threadId}`, "");
   const [files, setFiles] = useState<LocalFile[]>([]);
   const [delivery, setDelivery] = useState<MessageDelivery>("steer");
   const [choice, setChoice] = useState<RunOn | null>();
@@ -129,7 +130,6 @@ export function ThreadConversation({
     didInitialScrollRef.current = false;
     nearBottomRef.current = true;
     setShowJumpLatest(false);
-    setDraft("");
     setFiles([]);
     setDelivery("steer");
     setChoice(undefined);
@@ -236,7 +236,7 @@ export function ThreadConversation({
         ...(activeRun && { delivery: mode }),
       });
       latest.current = { draft: "", files: [], delivery: "steer" };
-      setDraft("");
+      clearComposerDraft();
       setFiles([]);
       setChoice(undefined);
       setError(undefined);

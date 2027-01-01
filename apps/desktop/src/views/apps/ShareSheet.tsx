@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { AlertCircle, Check, Eye, Globe, ShieldAlert, Users } from "lucide-react";
 import { staticCheckApp, type AppDoc, type AppSummary } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { summarizeAppAccess } from "./app-helpers";
 
 export interface ShareSheetProps {
@@ -21,10 +22,20 @@ export interface ShareSheetProps {
 
 export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
-  const [name, setName] = useState(doc.name);
-  const [about, setAbout] = useState(summary.about || doc.description || "");
-  const [audience, setAudience] = useState<"everybody" | "opt_in">("everybody");
-  const [changeWords, setChangeWords] = useState(defaultChangeWords || "");
+  const savedValues = useMemo(
+    () => ({
+      name: doc.name,
+      about: summary.about || doc.description || "",
+      audience: "everybody",
+      changeWords: defaultChangeWords || "",
+    }),
+    [doc.name, summary.about, doc.description, defaultChangeWords],
+  );
+  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(`app.share.${doc.id}`, savedValues);
+  const name = String(values.name ?? "");
+  const about = String(values.about ?? "");
+  const audience = values.audience === "opt_in" ? "opt_in" : "everybody";
+  const changeWords = String(values.changeWords ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<{ state: "waiting" | "live"; release: number; message: string }>();
@@ -43,6 +54,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
         audience,
         ...(isUpdate && changeWords.trim() ? { words: changeWords.trim() } : {}),
       });
+      clearForm();
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't share right now. Try again.");
@@ -104,9 +116,15 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 required
                 maxLength={120}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => setField("name", e.target.value)}
                 className="field h-9 text-sm"
               />
+              {Object.prototype.hasOwnProperty.call(remoteChanges, "name") && (
+                <span data-field-remote-change="name" className="flex items-center gap-2 text-2xs font-normal text-fg-3">
+                  <span className="min-w-0 truncate">Updated elsewhere: <span className="font-medium text-fg-2">{formatRemoteFieldValue(remoteChanges.name)}</span></span>
+                  <button type="button" className="shrink-0 font-medium text-fg hover:underline" onClick={() => useRemoteValue("name")}>Use it</button>
+                </span>
+              )}
             </label>
             <label className="flex flex-col gap-1 text-xs font-medium text-fg-2">
               <span>One line about what it does</span>
@@ -115,9 +133,15 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 maxLength={500}
                 placeholder="e.g. Today's late orders with one-click driver messages"
                 value={about}
-                onChange={(e) => setAbout(e.target.value)}
+                onChange={(e) => setField("about", e.target.value)}
                 className="field h-9 text-sm"
               />
+              {Object.prototype.hasOwnProperty.call(remoteChanges, "about") && (
+                <span data-field-remote-change="about" className="flex items-center gap-2 text-2xs font-normal text-fg-3">
+                  <span className="min-w-0 truncate">Updated elsewhere: <span className="font-medium text-fg-2">{formatRemoteFieldValue(remoteChanges.about)}</span></span>
+                  <button type="button" className="shrink-0 font-medium text-fg hover:underline" onClick={() => useRemoteValue("about")}>Use it</button>
+                </span>
+              )}
             </label>
           </div>
 
@@ -129,7 +153,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 rows={2}
                 maxLength={500}
                 value={changeWords}
-                onChange={(e) => setChangeWords(e.target.value)}
+                onChange={(e) => setField("changeWords", e.target.value)}
                 placeholder="e.g. Added a priority filter and bag count"
                 className="field text-sm"
               />
@@ -144,7 +168,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 type="button"
                 role="radio"
                 aria-checked={audience === "everybody"}
-                onClick={() => setAudience("everybody")}
+                onClick={() => setField("audience", "everybody")}
                 className={cx(
                   "flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors",
                   audience === "everybody" ? "border-fg bg-active/70" : "border-line bg-field hover:border-line-2",
@@ -160,7 +184,7 @@ export function ShareSheet({ summary, doc, defaultChangeWords, onShare, onFixIss
                 type="button"
                 role="radio"
                 aria-checked={audience === "opt_in"}
-                onClick={() => setAudience("opt_in")}
+                onClick={() => setField("audience", "opt_in")}
                 className={cx(
                   "flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors",
                   audience === "opt_in" ? "border-fg bg-active/70" : "border-line bg-field hover:border-line-2",

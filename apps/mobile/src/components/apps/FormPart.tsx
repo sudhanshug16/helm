@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Image, Platform, Pressable, Switch, Text, TextInput, View } from "react-native";
 import {
   readField,
   type AppFormComponent, type AppFormField, type ComponentId, type StudioRow,
 } from "@helm/protocol";
 import { pickFiles } from "../../lib/device-files";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Chip, Feedback, ListRow, ModalSheet, useUi } from "../ui";
 import { actionKeyFor, displayValue, present, sourceRows, type MobileAppHost } from "./types";
@@ -162,38 +163,45 @@ export function FormPart({
   const s = useUi();
   const c = useThemeColors();
   const recordRow = component.record ? sourceRows(host.pageData?.sources[component.record])?.[0] : undefined;
-
-  const [values, setValues] = useState<Record<string, unknown>>(() => {
+  const savedValues = useMemo(() => {
     const init: Record<string, unknown> = {};
     for (const f of component.fields) {
-      if (f.defaultValue !== undefined) init[f.name] = f.defaultValue;
+      const fromRecord = recordRow ? readField(recordRow, f.name) : undefined;
+      if (present(fromRecord)) {
+        init[f.name] = fromRecord;
+      } else if (f.defaultValue !== undefined) {
+        init[f.name] = f.defaultValue;
+      } else if (f.input === "boolean") {
+        init[f.name] = false;
+      } else if (f.input === "multiselect") {
+        init[f.name] = [];
+      } else {
+        init[f.name] = "";
+      }
     }
     return init;
-  });
+  }, [component.fields, recordRow]);
+
+  const paramsKey = useMemo(() => {
+    const entries = Object.entries(host.params).sort(([a], [b]) => a.localeCompare(b));
+    return entries.length ? JSON.stringify(entries) : "";
+  }, [host.params]);
+  const draftKey = `app.form.${host.appId}.${host.entry.pageId}.${cid}${paramsKey ? `.${paramsKey}` : ""}`;
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(
+    draftKey,
+    savedValues,
+    { savedReady: !component.record || Boolean(recordRow) },
+  );
+
   const [recordLabels, setRecordLabels] = useState<Record<string, string>>({});
   const [media, setMedia] = useState<Record<string, AttachedMedia>>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [pickerField, setPickerField] = useState<AppFormField>();
   const [photoPrompt, setPhotoPrompt] = useState<AppFormField>();
   const [formNotice, setFormNotice] = useState<{ text: string; error?: boolean }>();
-  const initializedFromRecord = useRef(false);
-
-  // Hydrate form from record source once when editing an existing record.
-  useEffect(() => {
-    if (!recordRow || initializedFromRecord.current) return;
-    initializedFromRecord.current = true;
-    setValues((prev) => {
-      const next = { ...prev };
-      for (const f of component.fields) {
-        const v = readField(recordRow, f.name);
-        if (present(v)) next[f.name] = v;
-      }
-      return next;
-    });
-  }, [component.fields, recordRow]);
 
   function setValue(name: string, next: unknown) {
-    setValues((prev) => ({ ...prev, [name]: next }));
+    setField(name, next);
     setFieldErrors((prev) => {
       if (!prev[name]) return prev;
       const copy = { ...prev };
@@ -282,6 +290,7 @@ export function FormPart({
       }
     }
 
+    const submittedSnapshot = { ...values };
     host.runAction({
       actionKey: actionKeyFor(cid, "form"),
       label: component.submitLabel ?? component.title ?? "Save",
@@ -295,6 +304,7 @@ export function FormPart({
         setFormNotice({ text: "Please fix the marked fields and try again.", error: true });
       },
       onDone: (res) => {
+        clearSubmitted(submittedSnapshot);
         setFormNotice({ text: res.message ?? component.after?.say ?? "Saved." });
       },
     });
@@ -309,6 +319,8 @@ export function FormPart({
         const val = values[field.name];
         const err = fieldErrors[field.name];
         const attached = media[field.name];
+        const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
+        const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
 
         return (
           <View key={field.id} style={{ gap: 6 }}>
@@ -470,6 +482,17 @@ export function FormPart({
                 ]}
               />
             )}
+
+            {hasRemoteChange ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+                  Updated elsewhere: {formatRemoteFieldValue(remoteValue)}
+                </Text>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Use updated ${field.label}`} hitSlop={6} onPress={() => useRemoteValue(field.name)}>
+                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+                </Pressable>
+              </View>
+            ) : null}
 
             {err ? <Text accessibilityLiveRegion="polite" style={s.error}>{err}</Text> : null}
           </View>

@@ -8,6 +8,7 @@ import {
   type StudioLinkValue,
 } from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
+import { clearSentDraft, useDraft } from "../../../lib/drafts";
 import { cleanPlainError, formatDateTimeHuman, formatFreshness, initialsOf } from "./format";
 import { SkeletonBar } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
@@ -232,10 +233,11 @@ export function RecordCommentsPart({
   component: AppRecordCommentsComponent;
 }) {
   const recordId = resolveRecordId(ctx, component.recordId, component.query);
+  const commentDraftKey = recordId ? `app.comment.${ctx.doc.id}.${componentId}.${recordId}` : undefined;
   const [items, setItems] = useState<CommentEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useDraft(commentDraftKey, "");
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
 
@@ -263,7 +265,8 @@ export function RecordCommentsPart({
 
   const submitComment = async (e?: FormEvent) => {
     e?.preventDefault();
-    const text = draft.trim();
+    const submittedRaw = draft;
+    const text = submittedRaw.trim();
     if (!text || !recordId || !ctx.api || posting) return;
     if (ctx.mode === "changing") {
       ctx.notify("Trying out: nothing is sent.", "info");
@@ -279,7 +282,8 @@ export function RecordCommentsPart({
         addText: text,
       });
       setItems(res.items);
-      setDraft("");
+      if (commentDraftKey) clearSentDraft(commentDraftKey, submittedRaw);
+      else setDraft("");
     } catch (err) {
       // Preserve draft so the user never loses what they typed!
       setPostError(cleanPlainError(err instanceof Error ? err.message : String(err), "Couldn’t post comment."));

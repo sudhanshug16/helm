@@ -938,6 +938,15 @@ const TimelineRowsList = memo(function TimelineRowsList({
             );
             return row.cutShort ? <Fragment key={row.key}>{msgEl}<StoppedNote text={row.cutShort} /></Fragment> : msgEl;
           }
+          case "ui": {
+            const uiEl = (
+              <article key={row.key} data-ui-row={row.ui.id} className="flex min-w-0 flex-col">
+                {!row.continued && <AuthorLine slug={agentSlug} name={agentName ?? "Helm"} />}
+                <UiPart ui={row.ui} compact={compact} />
+              </article>
+            );
+            return row.cutShort ? <Fragment key={row.key}>{uiEl}<StoppedNote text={row.cutShort} /></Fragment> : uiEl;
+          }
           case "waiting_note":
             return <WaitingNote key={row.key} run={row.run} />;
           case "failed_run":
@@ -996,6 +1005,22 @@ export function Transcript({
   })));
   const { messages: messagesForThread, chatUis, agentSlug, agentName, hasOlder, failedRun, missedRun } = view;
   const pending = useMemo(() => (view.pendingIds ? view.pendingIds.split("\n") : []), [view.pendingIds]);
+  // Track UI ids currently rendered inside live streams so standalone rows never duplicate them while streaming,
+  // without changing reference on every streamed text delta.
+  const liveUiIdsKey = useHelmStore((state) => {
+    if (!threadId) return "";
+    const threadUis = state.chatUis[threadId];
+    if (!threadUis?.length) return "";
+    const ids: string[] = [];
+    for (const [id, stream] of Object.entries(state.streaming)) {
+      if (stream.threadId !== threadId) continue;
+      for (const part of liveParts(toLiveMessage(id as ThreadMessage["id"], stream, threadUis), { uis: threadUis })) {
+        if (part.kind === "ui") ids.push(part.ui.id);
+      }
+    }
+    return ids.sort().join("\n");
+  });
+  const liveUiIds = useMemo(() => (liveUiIdsKey ? new Set(liveUiIdsKey.split("\n")) : undefined), [liveUiIdsKey]);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -1072,23 +1097,26 @@ export function Transcript({
 
   // Split settled rows (before live) from waiting messages & tail banners (after live).
   const { beforeLive, waitingRows, tailRows, streamingContinues } = useMemo(() => {
-    const splitAt = historyRows.findIndex(
+    const visibleHistory = liveUiIds
+      ? historyRows.filter((row) => !(row.kind === "ui" && liveUiIds.has(row.ui.id)))
+      : historyRows;
+    const splitAt = visibleHistory.findIndex(
       (row) => (row.kind === "message" && row.waiting) || row.kind === "waiting_note" || row.kind === "failed_run" || row.kind === "missed_run",
     );
-    const before = splitAt === -1 ? historyRows : historyRows.slice(0, splitAt);
-    const rest = splitAt === -1 ? [] : historyRows.slice(splitAt);
+    const before = splitAt === -1 ? visibleHistory : visibleHistory.slice(0, splitAt);
+    const rest = splitAt === -1 ? [] : visibleHistory.slice(splitAt);
     const waiting = rest.filter((row) => row.kind === "message" && row.waiting);
     const tail = rest.filter((row) => !(row.kind === "message" && row.waiting));
     let continues = false;
     for (let i = before.length - 1; i >= 0; i--) {
       const r = before[i]!;
       if (r.kind === "moved") continue;
-      if (r.kind === "tools") continues = true;
+      if (r.kind === "tools" || r.kind === "ui") continues = true;
       else if (r.kind === "message") continues = r.message.authorType === "agent";
       break;
     }
     return { beforeLive: before, waitingRows: waiting, tailRows: tail, streamingContinues: continues };
-  }, [historyRows]);
+  }, [historyRows, liveUiIds]);
 
   const minimapMessages = useMemo(
     () =>

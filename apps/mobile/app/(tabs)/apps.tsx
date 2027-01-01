@@ -12,6 +12,7 @@ import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
 import { shortClockTime, timeAgo } from "../../src/components/apps/types";
 import { runStatusLabel } from "../../src/components/chat";
+import { useDraft } from "../../src/lib/drafts";
 import { errorText, useHelm, usePodNames, usePolled } from "../../src/lib/helm";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
@@ -99,7 +100,7 @@ export default function AppsScreen() {
   const online = connection.state === "online";
   const [tab, setTab] = useState<Tab>("apps");
   const [search, setSearch] = useState("");
-  const [newIdea, setNewIdea] = useState("");
+  const [newIdea, setNewIdea, clearNewIdea] = useDraft("apps.home.prompt", "");
   const [apps, setApps] = useState<AppSummary[]>();
   const [catalogue, setCatalogue] = useState<HubCatalogueApp[]>();
   const [savedAt, setSavedAt] = useState<string>();
@@ -187,7 +188,7 @@ export default function AppsScreen() {
     try {
       const name = deriveAppNameFromIdea(idea);
       const created = await pod.appsApi().create({ name, description: idea.slice(0, 200) });
-      setNewIdea("");
+      clearNewIdea();
       setApps((prev) => [created.summary, ...(prev ?? [])]);
       router.push(`/app/${created.summary.id}?change=1&prompt=${encodeURIComponent(idea)}` as Href);
     } catch (cause) {

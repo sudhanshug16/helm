@@ -446,6 +446,9 @@ function LiveView({ source, render, params, rendering, api, onRender, onAction, 
 }) {
   const { manifest } = source;
   const notify = useHelmStore((state) => state.notify);
+  const [sandboxError, setSandboxError] = useState<string | null>(null);
+  const [sandboxRetrySeq, setSandboxRetrySeq] = useState(0);
+  useEffect(() => { setSandboxError(null); }, [manifest.id, render?.html]);
   if (!render) return <div className="grid h-48 place-items-center">{rendering ? <Spinner /> :
     <button type="button" className="btn" onClick={() => void onRender(params)}><Play size={12} /> Render</button>}</div>;
   const telemetryFlag = () => onFlag({
@@ -457,15 +460,49 @@ function LiveView({ source, render, params, rendering, api, onRender, onAction, 
   if (render.mode === "sandbox") {
     return <div className="flex flex-col gap-3">
       {render.error && <AlertBlock tone="danger" title="Script error" message={render.error} />}
-      {render.html ? <AppSandboxFrame automationId={manifest.id} automationName={manifest.name} html={render.html} initialData={render.initialData} api={api} params={params}
-        onResult={(result) => onResult(result)} onToast={(message) => notify(message)}
-        onFlagIssue={(draft) => onFlag({ draft: { kind: "automation_bug", severity: "medium", ...draft, runId: draft.runId ?? render.runId }, telemetry: render.telemetry })} />
-        : <EmptyState compact title="The script returned no HTML" />}
+      {render.html ? (
+        sandboxError ? (
+          <div role="alert" data-ui-fallback className="card flex flex-col gap-3 p-4 text-sm">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-warn-soft px-3 py-2 text-xs">
+              <span className="min-w-0 flex-1 font-medium text-fg">
+                Something in this view broke <span className="font-normal text-fg-2">({sandboxError})</span>
+              </span>
+              <button
+                type="button"
+                className="btn h-6 px-2 text-xs"
+                onClick={() => { setSandboxError(null); setSandboxRetrySeq((n) => n + 1); }}
+              >
+                Show again
+              </button>
+            </div>
+            {render.initialData !== undefined && (
+              <pre className="max-h-72 overflow-auto rounded-lg border border-line bg-code p-3 font-mono text-xs text-fg-2 selectable">
+                {typeof render.initialData === "string" ? render.initialData : JSON.stringify(render.initialData, null, 2)}
+              </pre>
+            )}
+          </div>
+        ) : (
+          <AppSandboxFrame
+            key={`${manifest.id}:${sandboxRetrySeq}`}
+            automationId={manifest.id}
+            automationName={manifest.name}
+            html={render.html}
+            initialData={render.initialData}
+            api={api}
+            params={params}
+            onError={(msg) => setSandboxError(msg || "The view stopped responding while loading.")}
+            onResult={(result) => onResult(result)}
+            onToast={(message) => notify(message)}
+            onFlagIssue={(draft) => onFlag({ draft: { kind: "automation_bug", severity: "medium", ...draft, runId: draft.runId ?? render.runId }, telemetry: render.telemetry })}
+          />
+        )
+      ) : <EmptyState compact title="The script returned no HTML" />}
       <TelemetryStrip telemetry={render.telemetry} durationMs={render.durationMs} onFlagIssue={telemetryFlag} />
     </div>;
   }
   if (!render.spec) return <AlertBlock tone="danger" title="Script error" message={render.error ?? "The script returned no UI spec."} />;
   return <AppUiRenderer spec={render.spec} telemetry={render.telemetry} durationMs={render.durationMs}
+    draftKeyPrefix={`automation.ui.${manifest.id}`}
     params={params} busy={rendering} error={render.error} onAction={onAction} onParamsChange={onRender} onFlagIssue={telemetryFlag} />;
 }
 

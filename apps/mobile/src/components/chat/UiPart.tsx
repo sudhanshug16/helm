@@ -14,6 +14,7 @@ import {
   type ToolCall,
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
+import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { errorText, useHelm } from "../../lib/helm";
 import { useTheme, type ThemeColors } from "../../lib/theme";
 import { MarkdownText } from "./MarkdownText";
@@ -61,6 +62,8 @@ export interface MobileUiPartProps {
   onKeepAsApp?: (ui: ChatUi) => Promise<DaemonSystemOutput<"apps.keep">>;
   /** Optional WebView component injection (e.g. `react-native-webview` or test stub). */
   WebViewComponent?: ComponentType<SandboxWebViewProps>;
+  /** Override boot readiness timeout in ms (defaults to 5000). */
+  bootTimeoutMs?: number;
 }
 
 export type UiPartProps = MobileUiPartProps;
@@ -291,6 +294,7 @@ function validWebUrl(raw: string): string | undefined {
 
 interface NativeBlockCtx {
   busy: boolean;
+  draftKeyPrefix?: string;
   onAction: (action: string, payload?: Payload) => void;
 }
 
@@ -409,12 +413,15 @@ function NativeChartBlock({ block }: { block: Extract<AutomationUiBlock, { type:
   );
 }
 
-function NativeFormBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: NativeBlockCtx }) {
+function NativeFormBlock({ block, ctx, blockIndex }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: NativeBlockCtx; blockIndex: number }) {
   const s = useUi();
   const { colors: c } = useTheme();
-  const [values, setValues] = useState<Payload>(() =>
-    Object.fromEntries(block.fields.map((f) => [f.name, f.defaultValue ?? (f.type === "boolean" ? false : "")])),
+  const savedDefaults = useMemo<Payload>(
+    () => Object.fromEntries(block.fields.map((f) => [f.name, f.defaultValue ?? (f.type === "boolean" ? false : "")])),
+    [block.fields],
   );
+  const draftKey = ctx.draftKeyPrefix ? `${ctx.draftKeyPrefix}.form.${blockIndex}.${block.action}` : undefined;
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(draftKey, savedDefaults);
   const [error, setError] = useState<string>();
   const submit = () => {
     for (const f of block.fields) {
@@ -425,52 +432,69 @@ function NativeFormBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { t
       }
     }
     setError(undefined);
+    const submitted = { ...values };
     ctx.onAction(block.action, values);
+    clearSubmitted(submitted);
   };
   return (
     <View style={[s.panel, { padding: 12, gap: 10 }]}>
       {block.title ? <Text style={[s.label, { fontSize: 14 }]}>{block.title}</Text> : null}
       {block.description ? <Text style={s.muted}>{block.description}</Text> : null}
-      {block.fields.map((field: AutomationUiField) => (
-        <View key={field.name} style={{ gap: 4 }}>
-          {field.type === "boolean" ? (
-            <View style={s.spread}>
-              <Text style={s.label}>{field.label}</Text>
-              <Switch value={Boolean(values[field.name])} onValueChange={(v) => setValues((p) => ({ ...p, [field.name]: v }))} />
-            </View>
-          ) : field.type === "select" ? (
-            <>
-              <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
-              <View style={s.actions}>
-                {(field.options ?? []).map((opt) => (
-                  <Chip key={opt.value} label={opt.label} selected={values[field.name] === opt.value}
-                    onPress={() => setValues((p) => ({ ...p, [field.name]: p[field.name] === opt.value ? "" : opt.value }))} />
-                ))}
+      {block.fields.map((field: AutomationUiField) => {
+        const hasRemoteChange = Object.prototype.hasOwnProperty.call(remoteChanges, field.name);
+        const remoteValue = hasRemoteChange ? remoteChanges[field.name] : undefined;
+        return (
+          <View key={field.name} style={{ gap: 4 }}>
+            {field.type === "boolean" ? (
+              <View style={s.spread}>
+                <Text style={s.label}>{field.label}</Text>
+                <Switch value={Boolean(values[field.name])} onValueChange={(v) => setField(field.name, v)} />
               </View>
-            </>
-          ) : (
-            <>
-              <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
-              <TextInput
-                value={String(values[field.name] ?? "")}
-                onChangeText={(text) => setValues((p) => ({ ...p, [field.name]: text }))}
-                placeholder={field.placeholder}
-                placeholderTextColor={c.muted}
-                keyboardType={field.type === "number" ? "decimal-pad" : "default"}
-                multiline={field.type === "textarea"}
-                style={[s.input, field.type === "textarea" && { minHeight: 72, textAlignVertical: "top" }]}
-              />
-            </>
-          )}
-        </View>
-      ))}
+            ) : field.type === "select" ? (
+              <>
+                <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
+                <View style={s.actions}>
+                  {(field.options ?? []).map((opt) => (
+                    <Chip key={opt.value} label={opt.label} selected={values[field.name] === opt.value}
+                      onPress={() => setField(field.name, values[field.name] === opt.value ? "" : opt.value)} />
+                  ))}
+                </View>
+              </>
+            ) : (
+              <>
+                <Text style={s.label}>{field.label}{field.required ? " *" : ""}</Text>
+                <TextInput
+                  value={String(values[field.name] ?? "")}
+                  onChangeText={(text) => setField(field.name, text)}
+                  placeholder={field.placeholder}
+                  placeholderTextColor={c.muted}
+                  keyboardType={field.type === "number" ? "decimal-pad" : "default"}
+                  multiline={field.type === "textarea"}
+                  accessibilityLabel={field.label}
+                  style={[s.input, field.type === "textarea" && { minHeight: 72, textAlignVertical: "top" }]}
+                />
+              </>
+            )}
+            {hasRemoteChange ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                <Text style={[s.muted, { fontSize: 12, flexShrink: 1 }]} numberOfLines={1}>
+                  Updated elsewhere: {formatRemoteFieldValue(remoteValue)}
+                </Text>
+                <Pressable accessibilityRole="button" hitSlop={6} onPress={() => useRemoteValue(field.name)}>
+                  <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700" }}>Use it</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </View>
+        );
+      })}
       <Feedback text={error} error />
       <Button tone="primary" label={block.submitLabel ?? "Submit"} disabled={ctx.busy} onPress={submit} />
     </View>
   );
 }
 
-function NativeBlock({ block, ctx }: { block: AutomationUiBlock; ctx: NativeBlockCtx }) {
+function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: NativeBlockCtx; blockIndex: number }) {
   const s = useUi();
   const { colors: c } = useTheme();
   switch (block.type) {
@@ -504,7 +528,7 @@ function NativeBlock({ block, ctx }: { block: AutomationUiBlock; ctx: NativeBloc
       );
     case "table": return <NativeTableBlock block={block} ctx={ctx} />;
     case "chart": return <NativeChartBlock block={block} />;
-    case "form": return <NativeFormBlock block={block} ctx={ctx} />;
+    case "form": return <NativeFormBlock block={block} ctx={ctx} blockIndex={blockIndex} />;
     case "detail":
       return (
         <View style={[s.panel, { padding: 12, gap: 8 }]}>
@@ -541,6 +565,7 @@ export function UiPart({
   onRunAction,
   onKeepAsApp,
   WebViewComponent,
+  bootTimeoutMs = 5_000,
 }: MobileUiPartProps) {
   const s = useUi();
   const { scheme, colors: c } = useTheme();
@@ -548,6 +573,7 @@ export function UiPart({
 
   const [brokenReason, setBrokenReason] = useState<string>();
   const [showText, setShowText] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<{ text: string; error?: boolean }>();
   const [pendingConfirm, setPendingConfirm] = useState<MobilePendingConfirm>();
@@ -678,20 +704,31 @@ export function UiPart({
 
   const NativeWebView = resolveNativeWebView(WebViewComponent);
 
-  // Boot watchdog for native WebView
+  // Boot watchdog for native WebView (5 s default from mount)
   useEffect(() => {
-    if (!NativeWebView || typeof sandboxDoc !== "string" || showText || brokenReason) return;
+    if (!NativeWebView || typeof sandboxDoc !== "string" || showText || brokenReason || bootTimeoutMs <= 0) return;
     bootedRef.current = false;
     const timer = setTimeout(() => {
-      if (!bootedRef.current) setBrokenReason("The view stopped responding.");
-    }, 3_500);
+      if (!bootedRef.current) setBrokenReason("The view stopped responding while loading.");
+    }, bootTimeoutMs);
     return () => clearTimeout(timer);
-  }, [NativeWebView, sandboxDoc, showText, brokenReason]);
+  }, [NativeWebView, sandboxDoc, showText, brokenReason, bootTimeoutMs, retrySeq]);
+
+  const showAgain = useCallback(() => {
+    setBrokenReason(undefined);
+    setShowText(false);
+    setRetrySeq((n) => n + 1);
+  }, []);
 
   const renderFallback = (reason?: string) => (
     <View style={{ gap: 8 }}>
       {reason !== undefined ? (
-        <Banner tone="gold" title="Something in this view broke" body={reason || undefined} />
+        <Banner
+          tone="gold"
+          title="Something in this view broke"
+          body={reason || undefined}
+          action={<Button size="sm" label="Show again" onPress={showAgain} />}
+        />
       ) : null}
       <MarkdownText text={ui.fallback} onOpenLink={onOpenLink} />
     </View>
@@ -704,10 +741,14 @@ export function UiPart({
 
     if (ui.kind === "blocks") {
       if (!ui.payload.blocks?.length) return renderFallback("This view has no blocks.");
-      const ctx: NativeBlockCtx = { busy, onAction: (action, payload) => { void triggerAction(action, payload); } };
+      const ctx: NativeBlockCtx = {
+        busy,
+        draftKeyPrefix: `chat.ui.${ui.id}`,
+        onAction: (action, payload) => { void triggerAction(action, payload); },
+      };
       return (
         <View style={{ gap: 10 }}>
-          {ui.payload.blocks.map((block, i) => <NativeBlock key={`${block.type}-${i}`} block={block} ctx={ctx} />)}
+          {ui.payload.blocks.map((block, i) => <NativeBlock key={`${block.type}-${i}`} block={block} ctx={ctx} blockIndex={i} />)}
         </View>
       );
     }
@@ -719,6 +760,7 @@ export function UiPart({
       if (NativeWebView) {
         return (
           <NativeWebView
+            key={retrySeq}
             source={{ html: sandboxDoc, baseUrl: "about:blank" }}
             originWhitelist={["about:blank"]}
             javaScriptEnabled
