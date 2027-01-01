@@ -110,7 +110,7 @@ test("the draft's first message creates the side chat titled from it and sends i
     expect(thread.id).toBe(created.id);
     expect(calls.map((c) => c.method)).toEqual(["threads.create", "threads.send"]);
     expect(calls[0]!.params).toEqual({ kind: "side_chat", title: "Why did the March payroll run fail?" });
-    expect(calls[1]!.params).toEqual({ threadId: created.id, content: withContext, wake: true });
+    expect(calls[1]!.params).toEqual({ threadId: created.id, content: withContext, wake: true, timezone: expect.any(String) });
     expect(useHelmStore.getState().threads.some((t) => t.id === created.id)).toBe(true);
     expect(useHelmStore.getState().messages[created.id]?.[0]?.content).toBe(withContext);
   } finally {

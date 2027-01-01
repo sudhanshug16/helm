@@ -151,7 +151,7 @@ describe("composer attachments", () => {
 
     await type(field(container, "Message Helm…"), "compare these");
     await press(field(container, "Message Helm…"), "Enter");
-    expect(sent()).toEqual([{ threadId: thread.id, messageId: expect.stringMatching(/^msg_/), content: "compare these", wake: true, attachments: [attachment("shot.png", "image/png"), attachment("report.pdf", "application/pdf")] }]);
+    expect(sent()).toEqual([{ threadId: thread.id, messageId: expect.stringMatching(/^msg_/), content: "compare these", wake: true, timezone: expect.any(String), attachments: [attachment("shot.png", "image/png"), attachment("report.pdf", "application/pdf")] }]);
     expect(pendingOf(container)).toEqual([]);
     expect(field(container, "Message Helm…").value).toBe("");
   });
@@ -295,10 +295,10 @@ describe("every chat surface forwards attachments", () => {
     await useHelmStore.getState().sendTaskMessage({ id: newId("task") as TaskId, threadId: thread.id, title: "T" } as Task, "", { attachments: files });
     await startDraftChat(call, "", "", files);
     expect(sent().map(({ threadId: _id, ...rest }) => rest)).toEqual([
-      { content: "", wake: true, attachments: files },
-      { content: "hi", wake: true },
-      { content: "", wake: true, attachments: files },
-      { content: "", wake: true, attachments: files },
+      { content: "", wake: true, timezone: expect.any(String), attachments: files },
+      { content: "hi", wake: true, timezone: expect.any(String) },
+      { content: "", wake: true, timezone: expect.any(String), attachments: files },
+      { content: "", wake: true, timezone: expect.any(String), attachments: files },
     ]);
     expect(calls.find((c) => c.method === "threads.create")!.params.title).toBe("shot.png");
   });

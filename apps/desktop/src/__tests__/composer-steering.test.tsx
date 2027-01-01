@@ -122,11 +122,11 @@ test("chat and task sends pass delivery to threads.send (steer vs followup), and
     await useHelmStore.getState().sendTaskMessage(task, "task follow-up", { delivery: "followup" });
     await useHelmStore.getState().sendTaskMessage(task, "task idle");
     expect(sent).toEqual([
-      { threadId: thread.id, content: "use the staging db", wake: true, delivery: "steer" },
-      { threadId: thread.id, content: "then translate it", wake: true, delivery: "followup" },
-      { threadId: thread.id, content: "hello", wake: true },
-      { threadId: thread.id, content: "task follow-up", wake: true, delivery: "followup" },
-      { threadId: thread.id, content: "task idle", wake: true },
+      { threadId: thread.id, content: "use the staging db", wake: true, delivery: "steer", timezone: expect.any(String) },
+      { threadId: thread.id, content: "then translate it", wake: true, delivery: "followup", timezone: expect.any(String) },
+      { threadId: thread.id, content: "hello", wake: true, timezone: expect.any(String) },
+      { threadId: thread.id, content: "task follow-up", wake: true, delivery: "followup", timezone: expect.any(String) },
+      { threadId: thread.id, content: "task idle", wake: true, timezone: expect.any(String) },
     ]);
     // Every message lands in the chat right away.
     expect(useHelmStore.getState().messages[thread.id]?.map((m) => m.content)).toContain("then translate it");
