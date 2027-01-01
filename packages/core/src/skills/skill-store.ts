@@ -8,7 +8,8 @@ import {
   type SkillEffort,
   type SkillId,
 } from "@helm/protocol";
-import { BUILD_AN_APP_SKILL } from "./built-in-apps-skill";
+import { BUILD_AN_APP_SKILL, BUILD_AN_APP_SKILL_BODY } from "./built-in-apps-skill";
+export { BUILD_AN_APP_SKILL, BUILD_AN_APP_SKILL_BODY };
 import type { CoreContext } from "../repositories/context";
 import { nowOf } from "../repositories/context";
 import { conflict, notFound } from "../util/errors";

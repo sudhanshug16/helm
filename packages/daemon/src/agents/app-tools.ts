@@ -158,6 +158,14 @@ function fixHintForIssue(issue: StudioIssue, resources?: readonly StudioResource
       return "Add the query with `upsertQuery` on the same `pageId` before referencing it in the component.";
     case "duplicate_table_query":
       return "Give each table its own `list` query id, or remove the duplicate table.";
+    case "wrong_query_kind":
+      return "Charts, stats, and lists take `list`, `get`, or read-only `tool` queries (joined `aggregate`/`lookup` queries are only for table `columns[].from`). For a grouped chart, use `kind: \"tool\"` with `records_aggregate` (`group_by`, `metrics`).";
+    case "duplicate_placement":
+    case "cycle":
+    case "orphan_component":
+      return "Add containers (columns, tabs, section, dialog) FIRST with `children: []`, then add each child with `parentId` (and `slotId` for tabs/columns).";
+    case "field_not_loaded":
+      return `Add the missing field to \`${issue.queryId ?? "the query"}\`'s \`fields\` list, or omit \`fields\` so all default columns (including \`id\`) load.`;
     case "unknown_column":
     case "unknown_field": {
       const m = msg.match(/[`"']([A-Za-z0-9_.]+)[`"']/);
@@ -195,11 +203,11 @@ function formatZodOpsError(err: z.ZodError, rawOps: unknown): string {
   const where = opIdx !== undefined ? `ops[${opIdx}]${opName ? ` (${opName})` : ""}${fieldPath ? `.${fieldPath}` : ""}` : first.path.join(".") || "ops";
 
   let hint = "";
-  if (fieldPath.endsWith("pageId") || fieldPath === "homePageId") hint = " Use a page id starting with `pg_` (4–40 alphanumeric chars, e.g. `pg_home01`).";
-  else if (fieldPath.endsWith("componentId") || fieldPath === "parentId") hint = " Use a component id starting with `cmp_` (e.g. `cmp_orders1`).";
-  else if (fieldPath.endsWith("queryId") || fieldPath === "query") hint = " Use a query id starting with `qry_` (e.g. `qry_orders1`).";
-  else if (fieldPath.endsWith("actionId")) hint = " Use an action id starting with `act_` (e.g. `act_msg01`).";
-  else if (fieldPath.endsWith(".id") || fieldPath === "slotId") hint = " Use an inner item id starting with `itm_`, `col_`, `fld_`, `tab_`, `flt_`, or `btn_` (e.g. `col_order1`).";
+  if (fieldPath.endsWith("pageId") || fieldPath === "homePageId") hint = " Use `pg_` + 4–40 alphanumeric chars (e.g. `pg_home1`).";
+  else if (fieldPath.endsWith("componentId") || fieldPath === "parentId") hint = " Use `cmp_` + 4–40 alphanumeric chars (e.g. `cmp_ord1`).";
+  else if (fieldPath.endsWith("queryId") || fieldPath === "query") hint = " Use `qry_` + 4–40 alphanumeric chars (e.g. `qry_ord1`).";
+  else if (fieldPath.endsWith("actionId")) hint = " Use `act_` + 4–40 alphanumeric chars (e.g. `act_msg1`).";
+  else if (fieldPath.endsWith(".id") || fieldPath === "slotId") hint = " Use `itm_`/`col_`/`fld_`/`tab_`/`flt_`/`btn_` + 4–40 alphanumeric chars (e.g. `col_ord1`), or omit optional inner ids so Helm assigns stable ones.";
   else if (first.code === "unrecognized_keys") hint = " Remove extra/unknown keys — ops use strict schemas.";
 
   return `Invalid edit at ${where}: ${first.message}.${hint}`;

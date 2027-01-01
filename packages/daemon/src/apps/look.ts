@@ -687,7 +687,8 @@ export function escapeHtml(value: unknown): string {
 function humanizeBadge(raw: unknown): string {
   const s = String(raw ?? "").trim();
   if (!s) return "—";
-  if (/^[A-Z0-9_]+$/.test(s) || /^[a-z0-9]+_[a-z0-9_]+$/.test(s)) {
+  if (/^vip$/i.test(s)) return "VIP";
+  if (/^[A-Z0-9_]+$/.test(s) || /^[a-z0-9]+(?:_[a-z0-9]+)*$/.test(s)) {
     const clean = s.toLowerCase().replace(/_/g, " ");
     return clean.charAt(0).toUpperCase() + clean.slice(1);
   }
@@ -696,10 +697,10 @@ function humanizeBadge(raw: unknown): string {
 
 function badgeToneClass(raw: unknown): string {
   const lower = String(raw ?? "").toLowerCase();
-  if (/late|overdue|cancel|fail|error|urgent|rush|vip|danger|blocked|high/.test(lower)) return "badge-danger";
+  if (/late|overdue|cancel|fail|error|urgent|rush|vip|danger|blocked|high|no_show/.test(lower)) return "badge-danger";
+  if (/wash|out_for|in_progress|progress|route|assigned|scheduled|open/.test(lower)) return "badge-accent";
   if (/warn|pending|waiting|hold|delayed|medium/.test(lower)) return "badge-warning";
   if (/done|deliver|complete|ready|paid|active|attend|ok|success/.test(lower)) return "badge-success";
-  if (/wash|out_for|progress|route|assigned|open/.test(lower)) return "badge-accent";
   return "badge-neutral";
 }
 
@@ -751,7 +752,9 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
   if (!page) throw new HelmError("not_found", `Page ${pageId} was not found in app ${doc.id}.`);
   const sources = pageResult.sources;
   const pageEntries = Object.entries(doc.pages) as [PageId, StudioPage][];
-  const showPageTabs = pageEntries.length > 1;
+  // Only show top-level pages (without required params) in the page tab strip so parameterized detail pages don't clutter nav.
+  const navPages = pageEntries.filter(([, p]) => !Object.values(p.params ?? {}).some((pm) => pm.required));
+  const showPageTabs = navPages.length > 1;
   const missingConns = pageResult.connections.filter((c) => c.state === "missing" || c.state === "needs_signin");
 
   const renderPart = (cid: ComponentId, depth = 0): string => {
@@ -776,6 +779,13 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
       case "table": {
         const st = c.query ? sources[c.query] : undefined;
         if (st?.status === "error") {
+          if (st.errorKind === "not_signed_in") {
+            return `
+              <section class="card empty-part" data-part="${escapeHtml(cid)}" data-part-type="table" data-empty="true">
+                ${c.title ? `<div class="part-head"><h2>${escapeHtml(c.title)}</h2></div>` : ""}
+                <div class="empty-box">${escapeHtml(c.errorText ?? st.errorMessage ?? "Sign in above to load this list.")}</div>
+              </section>`;
+          }
           return renderErrorCard(cid, c.title ?? "Table", c.errorText ?? st.errorMessage ?? "Couldn't load this list.");
         }
         const rows = st?.rows ?? [];
@@ -867,11 +877,14 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
             </section>`;
         }
         const title = c.titleField ? readPath(rec, c.titleField) : (rec.name ?? rec.title ?? rec.order_number ?? "Details");
+        const actionsHtml = c.actions?.length
+          ? `<div class="detail-actions">${c.actions.map((a) => `<button type="button" class="btn btn-touch btn-${escapeHtml(a.tone ?? "accent")}">${escapeHtml(a.label)}</button>`).join("")}</div>`
+          : "";
         return `
           <section class="card detail-card" data-part="${escapeHtml(cid)}" data-part-type="detail">
             <div class="detail-head">
               <h2>${escapeHtml(title)}</h2>
-              ${c.actions?.length ? `<div class="detail-actions">${c.actions.map((a) => `<button type="button" class="btn btn-touch btn-${escapeHtml(a.tone ?? "accent")}">${escapeHtml(a.label)}</button>`).join("")}</div>` : ""}
+              <div class="desktop-only">${actionsHtml}</div>
             </div>
             <dl class="detail-grid">
               ${c.fields.map((f) => `
@@ -880,6 +893,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
                   <dd>${formatCellValue(readPath(rec, f.field), f.format)}</dd>
                 </div>`).join("")}
             </dl>
+            ${actionsHtml ? `<div class="mobile-only detail-foot">${actionsHtml}</div>` : ""}
           </section>`;
       }
 
@@ -926,11 +940,18 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
           </section>`;
       }
 
-      case "columns":
+      case "columns": {
+        const allStats = c.columns.every((col) =>
+          col.children.length > 0 && col.children.every((childId) => {
+            const ch = doc.components[childId];
+            return ch?.type === "widget" && ch.kind === "stat";
+          }),
+        );
         return `
-          <div class="columns-grid" style="--col-count:${Math.max(1, Math.min(c.columns.length, 4))}" data-part="${escapeHtml(cid)}" data-part-type="columns">
+          <div class="columns-grid${allStats ? " stats-grid" : ""}" style="--col-count:${Math.max(1, Math.min(c.columns.length, 4))}" data-part="${escapeHtml(cid)}" data-part-type="columns">
             ${c.columns.map((col) => `<div class="col-pane stack">${col.children.map((child) => renderPart(child, depth + 1)).join("")}</div>`).join("")}
           </div>`;
+      }
 
       case "dialog":
         return `
@@ -1219,13 +1240,19 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
   .m-card-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: auto; }
   .m-chev { color: var(--muted); font-size: 18px; line-height: 1; }
   .m-card-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12.5px; }
-  .m-meta-item { overflow-wrap: anywhere; }
+  .m-meta-item { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 100%; }
   .m-card-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 4px; }
+  .detail-foot { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .detail-foot .detail-actions { width: 100%; }
+  .detail-foot .btn { flex: 1 1 140px; }
   @media (max-width: 560px) {
     .app-shell { padding: 0 12px 24px; }
     .desktop-only { display: none; }
     .mobile-only { display: flex; flex-direction: column; gap: 8px; }
     .columns-grid, .detail-grid, .form-fields { grid-template-columns: 1fr; }
+    .columns-grid.stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .columns-grid.stats-grid .stat-card { padding: 10px 12px; }
+    .columns-grid.stats-grid .stat-val { font-size: 20px; }
     .freshness { display: none; }
   }
 </style>
@@ -1236,16 +1263,16 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
       <div class="hdr-left">
         ${page.returnTo ? `<button type="button" class="btn btn-sm">← Back</button>` : ""}
         <h1 class="app-title">${escapeHtml(doc.name)}</h1>
+        ${showPageTabs ? `
+          <nav class="page-tabs" aria-label="Pages">
+            ${navPages.map(([pid, p]) => `<span class="page-tab${pid === pageId ? " active" : ""}">${escapeHtml(p.name)}</span>`).join("")}
+          </nav>` : ""}
       </div>
       <div class="hdr-right">
         <span class="freshness">Updated just now</span>
         <button type="button" class="btn btn-sm">Refresh</button>
         <button type="button" class="btn btn-sm">Change</button>
       </div>
-      ${showPageTabs ? `
-        <nav class="page-tabs" aria-label="Pages">
-          ${pageEntries.map(([pid, p]) => `<span class="page-tab${pid === pageId ? " active" : ""}">${escapeHtml(p.name)}</span>`).join("")}
-        </nav>` : ""}
     </header>
     <main class="stack">
       ${missingConns.map((c) => `
@@ -1289,11 +1316,12 @@ function auditStructuralLayout(doc: AppDoc, pageId: PageId, pageResult: AppsPage
       }
       const st = c.query ? pageResult.sources[c.query] : undefined;
       if (st?.status === "ok" && (st.rows?.length ?? 0) > 0) {
-        const sample = st.rows![0]!;
+        const rows = st.rows!;
         for (const col of c.columns) {
           if (col.from) continue;
-          if (readPath(sample, col.field) === undefined) {
-            issues.push(`Table "${c.title ?? cid}" column "${col.label}" (${col.field}) was empty on row 1 — check the field name.`);
+          const allMissing = rows.every((r) => readPath(r, col.field) === undefined);
+          if (allMissing) {
+            issues.push(`Table "${c.title ?? cid}" column "${col.label}" (${col.field}) was empty across all ${rows.length} rows — check the field name.`);
           }
         }
       }
@@ -1530,13 +1558,48 @@ export class AppLookService {
       };
     }
 
-    const { targetId } = await transport.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
-    const { sessionId } = await transport.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+    // Serve HTML over an ephemeral loopback server so Chromium `--headless=new` handles
+    // `<iframe sandbox="allow-scripts" srcdoc>` with real opaque-origin isolation (avoiding
+    // the `Page.setDocumentContent` crash on `about:blank`).
+    const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const htmlServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === `/${nonce}`) {
+          return new Response(html, {
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          });
+        }
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    let targetId: string | undefined;
     try {
+      const created = await transport.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+      targetId = created.targetId;
+      const { sessionId } = await transport.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
       await transport.send("Page.enable", {}, sessionId);
-      const frameTree = await transport.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree", {}, sessionId);
-      const frameId = frameTree.frameTree.frame.id;
-      await transport.send("Page.setDocumentContent", { frameId, html }, sessionId);
+
+      // Navigate cleanly and wait for Page.loadEventFired so Runtime.evaluate never races with initial about:blank.
+      let resolveLoad!: () => void;
+      const loaded = new Promise<void>((res) => { resolveLoad = res; });
+      const loadTimer = setTimeout(() => resolveLoad(), 5000);
+      transport.onEvent((ev) => {
+        if (ev.sessionId === sessionId && ev.method === "Page.loadEventFired") resolveLoad();
+      });
+      await transport.send("Page.navigate", { url: `http://127.0.0.1:${htmlServer.port}/${nonce}` }, sessionId);
+      await loaded;
+      clearTimeout(loadTimer);
+      await transport.send("Runtime.evaluate", {
+        expression: "new Promise(r => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(r)), 40))",
+        awaitPromise: true,
+      }, sessionId);
 
       const captureViewport = async (kind: "wide" | "narrow"): Promise<{ report: LookViewportReport; base64: string }> => {
         const vp = kind === "wide" ? LOOK_WIDE_VIEWPORT : LOOK_NARROW_VIEWPORT;
@@ -1636,7 +1699,8 @@ export class AppLookService {
         warnings: pageResult.warnings,
       };
     } finally {
-      await transport.send("Target.closeTarget", { targetId }).catch(() => {});
+      if (targetId) await transport.send("Target.closeTarget", { targetId }).catch(() => {});
+      htmlServer.stop(true);
     }
   }
 
