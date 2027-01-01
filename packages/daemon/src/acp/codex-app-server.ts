@@ -24,6 +24,7 @@ import {
   ACP_DEFAULT_MODEL,
   isTerminalRunStatus,
   newId,
+  toolCallText,
   type AcpModelOption,
   type AgentRole,
   type AgentRun,
@@ -37,7 +38,7 @@ import type { Subprocess } from "bun";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
@@ -1338,8 +1339,9 @@ export class CodexAppServerRunner {
     turn.thinking = false;
     turn.itemMeta.set(item.id, { kind: d.kind, title: d.title, target: d.target, input: d.input });
     const prev = turn.toolCalls.get(item.id);
-    const status: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
-    const done = status === "succeeded" || status === "failed" || (completed && status === "blocked");
+    const reported: ToolCallStatus = d.status ?? (completed ? "succeeded" : "running");
+    const status = turn.cancelled ? statusAfterCancel(reported, prev?.status) : reported;
+    const done = status === "succeeded" || status === "failed" || status === "stopped" || (completed && status === "blocked");
     turn.toolCalls.set(item.id, {
       ...prev,
       id: item.id,
@@ -1352,7 +1354,7 @@ export class CodexAppServerRunner {
       ...(done ? { finishedAt: new Date().toISOString() } : {}),
     });
     this.publishToolCall(turn, item.id);
-    if (!completed) this.telemetry(turn, `⚙ ${d.title}`, true);
+    if (!completed) this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(item.id)!, status: "running" }), true);
   }
 
   /** Stream a tool call's current state live (`message.tool_call`) under the turn's message id. */

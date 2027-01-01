@@ -16,7 +16,9 @@ const harnesses: [string, new (opts: AcpRunnerOptions) => object, ToolStart][] =
     r.onSessionUpdate({ turns: new Map([["s1", turn]]) }, { sessionId: "s1", update: { sessionUpdate: "tool_call", toolCallId: id, title, kind: "execute", status: "in_progress" } })],
 ];
 
-describe.each(harnesses)("run summary writes (%s)", (_name, Runner, toolStart) => {
+describe.each(harnesses)("run summary writes (%s)", (name, Runner, toolStart) => {
+  // Claude names a tool here, the others a command.
+  const ls = name === "claude" ? "Ls" : "Running ls", pwd = name === "claude" ? "Pwd" : "Running pwd";
   let core: HelmCore;
   let updates: string[];
   let runId: string;
@@ -65,7 +67,7 @@ describe.each(harnesses)("run summary writes (%s)", (_name, Runner, toolStart) =
   test("unchanged text: no write, no event", () => {
     expect(cost(() => start("ls"))).toEqual({ rows: 1, events: 1 });
     expect(cost(() => start("ls"))).toEqual({ rows: 0, events: 0 });
-    expect(core.runs.get(runId)!.summary).toBe("⚙ ls");
+    expect(core.runs.get(runId)!.summary).toBe(ls);
   });
 
   test("changed text: one write", () => {
@@ -73,13 +75,14 @@ describe.each(harnesses)("run summary writes (%s)", (_name, Runner, toolStart) =
     expect(cost(() => start("pwd"))).toEqual({ rows: 1, events: 1 });
     // Going back to an earlier text is a change too.
     expect(cost(() => start("ls"))).toEqual({ rows: 1, events: 1 });
-    expect(updates).toEqual(["⚙ ls", "⚙ pwd", "⚙ ls"]);
+    expect(updates).toEqual([ls, pwd, ls]);
   });
 
   test("a title over 280 characters is compared as stored", () => {
     const long = "x".repeat(400);
     expect(cost(() => start(long))).toEqual({ rows: 1, events: 1 });
-    expect(core.runs.get(runId)!.summary).toHaveLength(280);
+    // A command is cut to one line already.
+    expect(core.runs.get(runId)!.summary).toHaveLength(name === "claude" ? 280 : 72);
     expect(cost(() => start(long))).toEqual({ rows: 0, events: 0 });
   });
 

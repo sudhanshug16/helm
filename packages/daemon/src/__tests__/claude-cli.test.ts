@@ -299,8 +299,8 @@ describe("ClaudeCliRunner", () => {
 
     expect(res.toolCalls).toHaveLength(1);
     expect(res.toolCalls[0]).toMatchObject({ id: "toolu_1", tool: "acp.execute", status: "succeeded", output: "On branch main", input: { title: "Bash", input: { command: "git status" } } });
-    expect(h.statuses.some((s) => s.summary === "⚙ Bash")).toBe(true);
-    expect(h.statuses.some((s) => s.summary === "⚙ Bash: git status")).toBe(true);
+    expect(h.statuses.some((s) => s.summary === "Running a command")).toBe(true);
+    expect(h.statuses.some((s) => s.summary === "Running git status")).toBe(true);
     expect(h.tokens).toEqual([{ id: input.run.id, delta: { inputTokens: 15, outputTokens: 20, cachedTokens: 100, costUsd: 0.0123 } }]);
 
     const [call] = calls();

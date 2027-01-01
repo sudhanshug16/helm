@@ -442,14 +442,14 @@ describe("active runs", () => {
 });
 
 describe("transcriptAfter", () => {
-  /** The full-transcript version it replaced. */
+  /** `all`: every message of the thread, in the order the pod got them. */
   const reference = (all: ThreadMessage[], afterId: string | undefined, limit: number) => {
     const at = all.findIndex((m) => m.id === afterId);
     const fresh = afterId === undefined ? all : at >= 0 ? all.slice(at + 1) : all.filter((m) => m.id > afterId);
     return fresh.slice(0, limit).map(({ id, authorType, authorId, authorName, content, createdAt }) => ({ id, authorType, authorId, authorName, content, createdAt }));
   };
 
-  test("matches slicing the full transcript for random chats, task threads and forks", () => {
+  test("returns what came after the cursor, in the order it came, for random chats, task threads and forks", () => {
     let seed = 20261225;
     const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const core = new HelmCore({ seedDefaults: true });
@@ -469,7 +469,8 @@ describe("transcriptAfter", () => {
         core.postTaskMessage(task, message);
       }
       const fork = core.threads.branch(chat, chatIds[rand(chatIds.length)]!).id;
-      const threads = [chat, taskThread, fork].map((id) => ({ id, all: core.threads.transcript(id) }));
+      const came = (id: string) => core.db.get<{ seq: number }>("SELECT seq FROM op_log WHERE entity_id = ?", id)!.seq;
+      const threads = [chat, taskThread, fork].map((id) => ({ id, all: core.threads.transcript(id).sort((a, b) => came(a.id) - came(b.id)) }));
       const ids = threads.flatMap(({ all }) => all.map((m) => m.id as string));
       const missing = [newId("message"), "msg_0", "msg_zzz", `${ids[rand(ids.length)]}0`];
       // Every thread is asked about every id, so most cursors belong to another thread or table.

@@ -34,6 +34,7 @@ import {
   BUILTIN_SKILLS,
   skillToolMatch,
   toolValueBudget,
+  RUN_INTERRUPTED_SUMMARY,
 } from "@helm/protocol";
 import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
@@ -272,7 +273,7 @@ export interface LiveRunSnapshot {
   text: string;
   /** Tool calls streamed during this run, oldest first; the in-flight one has status `running` / `pending`. */
   toolCalls: ToolCall[];
-  /** The run's live summary (`⚙ Bash: git status`). */
+  /** The run's live summary (`Running git status`). */
   summary?: string;
   lastEventAt?: string;
 }
@@ -646,7 +647,7 @@ export class AgentRuntime {
     const running = core.runs.get(runningId);
     if (running && !isTerminalRunStatus(running.status)) {
       try {
-        core.updateRunStatus(runningId, "cancelled", { summary: "Interrupted by a steering message" });
+        core.updateRunStatus(runningId, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
       } catch {
         // finished concurrently
       }
@@ -1439,8 +1440,8 @@ export class AgentRuntime {
 
   /**
    * Persist a cancelled run's partial reply (streamed text and / or tool calls) under the message id
-   * its live frames used, so Stop never wipes the transcript. In-flight calls are settled as failed
-   * ("Cancelled"); the run keeps its terminal `cancelled` status. No-op when there is nothing to keep
+   * its live frames used, so Stop never wipes the transcript. In-flight calls are settled as stopped;
+   * the run keeps its terminal `cancelled` status. No-op when there is nothing to keep
    * or the message already exists.
    */
   private persistCancelled(state: FinishState, text: string, messageId: MessageId): ThreadMessage | undefined {

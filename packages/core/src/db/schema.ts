@@ -1053,6 +1053,38 @@ UPDATE task_messages
 WHERE pod_id IS NULL;
 `;
 
+/**
+ * v19 — chats where a message cut a turn short, or waited for a later run. The reply of the earlier run was stored
+ * below that message, as if it answered it: it takes its place right before it (`ThreadRepository.replyTime`). Calls
+ * that were cut off with their run were stored as failed.
+ */
+const M019_INTERRUPTED_TURNS = (["thread_messages", "task_messages"] as const).map((table) => /* sql */ `
+UPDATE ${table} SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', late.at, '-0.001 seconds')
+FROM (
+  SELECT m.id, MIN((SELECT MAX(w.created_at) FROM ${table} w
+      WHERE w.thread_id = m.thread_id AND w.created_at > r.created_at AND w.created_at <= later.created_at
+        AND NOT EXISTS (SELECT 1 FROM agent_runs own WHERE own.id = w.run_id AND own.thread_id = w.thread_id))) AS at
+  FROM ${table} m
+  JOIN agent_runs r ON r.id = m.run_id AND r.thread_id = m.thread_id
+  JOIN agent_runs later ON later.thread_id = r.thread_id AND later.id <> r.id
+    AND later.created_at > r.created_at AND later.created_at <= m.created_at
+  WHERE m.author_type = 'agent'
+  GROUP BY m.id
+) AS late
+WHERE late.id = ${table}.id AND late.at <= ${table}.created_at;
+
+UPDATE ${table} SET tool_calls_json = (
+  SELECT json_group_array(json(CASE
+    WHEN json_extract(c.value, '$.status') = 'failed' AND (
+      json_extract(c.value, '$.error') = 'Cancelled: the run was stopped before this call finished.'
+      OR (json_extract(c.value, '$.error') IS NULL AND json_extract(c.value, '$.output') IS NULL AND json_extract(c.value, '$.finishedAt') >= r.finished_at)
+    ) THEN json_remove(json_set(c.value, '$.status', 'stopped'), '$.error')
+    ELSE c.value END) ORDER BY c.key)
+  FROM json_each(${table}.tool_calls_json) c)
+FROM agent_runs r
+WHERE r.id = ${table}.run_id AND r.status = 'cancelled' AND ${table}.tool_calls_json LIKE '%"status":"failed"%';
+`).join("");
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -1110,6 +1142,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 16, name: "T3 Code watch status and title", sql: M016_T3_WATCH_STATUS },
   { version: 17, name: "project context chats and generic thread links", sql: M017_PROJECTS_AND_THREAD_LINKS },
   { version: 18, name: "message origin pod id", sql: M018_MESSAGE_POD_ID },
+  { version: 19, name: "replies of interrupted turns", sql: M019_INTERRUPTED_TURNS },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

@@ -339,23 +339,44 @@ export class ThreadRepository {
   }
 
   /**
-   * Up to `limit` messages that follow `afterId` in `transcript()` order, without attachments or tool calls.
+   * Up to `limit` messages this pod got after `afterId`, in that order, without attachments or tool calls. Not in
+   * `transcript()` order: a late reply, or a message from another pod, can take its place before ones already read.
    * No `afterId` starts at the beginning; one that is not in this thread falls back to every message with a greater id.
    */
   transcriptAfter(threadId: string, afterId: string | undefined, limit: number): TranscriptText[] {
     const table = this.require(threadId).kind === "task_thread" ? "task_messages" : "thread_messages";
     const at = afterId === undefined
       ? undefined
-      : this.ctx.db.get<{ created_at: string }>(`SELECT created_at FROM ${table} WHERE id = ? AND thread_id = ?`, afterId, threadId)?.created_at;
-    const after = afterId === undefined ? "" : at === undefined ? "AND id > ?" : "AND (created_at, id) > (?, ?)";
-    const params = afterId === undefined ? [] : at === undefined ? [afterId] : [at, afterId];
+      : this.ctx.db.get<{ seq: number }>(
+          `SELECT o.seq FROM ${table} m JOIN op_log o ON o.entity_id = m.id WHERE m.id = ? AND m.thread_id = ? ORDER BY o.seq LIMIT 1`, afterId, threadId)?.seq;
+    const after = afterId === undefined ? "" : at === undefined ? "AND m.id > ?" : "AND o.seq > ?";
+    const params = afterId === undefined ? [] : [at ?? afterId];
     return this.ctx.db.all<TranscriptText>(
-      `SELECT id, author_type AS authorType, author_id AS authorId, author_name AS authorName, content, created_at AS createdAt
-       FROM ${table} WHERE thread_id = ? ${after} ORDER BY created_at, id LIMIT ?`,
+      `SELECT m.id, m.author_type AS authorType, m.author_id AS authorId, m.author_name AS authorName, m.content, m.created_at AS createdAt
+       FROM ${table} m JOIN op_log o ON o.entity_id = m.id AND o.kind = 'append'
+       WHERE m.thread_id = ? ${after} ORDER BY o.seq LIMIT ?`,
       threadId,
       ...params,
       limit,
     );
+  }
+
+  /**
+   * When a reply takes its place in the chat. Messages that came while its run was going, and were left for a later
+   * run, are not what it answers: it stands right before the first of them, not under it as if it were their answer.
+   * Messages the run itself took in (steering) have no later run, and the reply follows them.
+   */
+  private replyTime(table: "thread_messages" | "task_messages", threadId: string, input: PostMessageInput, now: string): string {
+    if (input.authorType !== "agent" || !input.runId) return now;
+    const before = this.ctx.db.get<{ at: string | null }>(
+      `SELECT MIN((SELECT MAX(w.created_at) FROM ${table} w
+          WHERE w.thread_id = r.thread_id AND w.created_at > r.created_at AND w.created_at <= later.created_at
+            AND NOT EXISTS (SELECT 1 FROM agent_runs own WHERE own.id = w.run_id AND own.thread_id = w.thread_id))) AS at
+       FROM agent_runs r JOIN agent_runs later ON later.thread_id = r.thread_id AND later.id <> r.id AND later.created_at > r.created_at
+       WHERE r.id = ? AND r.thread_id = ?`,
+      input.runId, threadId,
+    )?.at;
+    return before && before <= now ? new Date(Date.parse(before) - 1).toISOString() : now;
   }
 
   getMessage(id: string, scope: { threadId?: string; taskId?: string } = {}): ThreadMessage | undefined {
@@ -619,7 +640,7 @@ export class ThreadRepository {
         tool_calls_json: toJson(input.toolCalls ?? []),
         run_id: input.runId ?? null,
         copied_from_message_id: null,
-        created_at: at,
+        created_at: input.createdAt ?? this.replyTime("thread_messages", threadId, input, at),
       });
       this.touch(thread, input.authorType, at);
       return this.getMessage(id) as ThreadMessage;
@@ -647,7 +668,7 @@ export class ThreadRepository {
         attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
-        created_at: at,
+        created_at: input.createdAt ?? this.replyTime("task_messages", thread.id, input, at),
       });
       this.touch(thread, input.authorType, at);
       if (countsAsUnread(input.authorType)) {

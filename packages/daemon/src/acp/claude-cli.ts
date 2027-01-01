@@ -24,6 +24,7 @@ import {
   isNewerVersion,
   isTerminalRunStatus,
   newId,
+  toolCallText,
   ReasoningEffort,
   type AcpModelOption,
   type AcpModelsResult,
@@ -38,7 +39,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
@@ -235,18 +236,6 @@ export function claudeToolKind(name: string): string {
     default:
       return "other";
   }
-}
-
-/** One-line run summary for a tool use (`⚙ Bash: git status`). */
-function toolTitle(name: string, input: unknown): string {
-  if (input && typeof input === "object") {
-    const r = input as Record<string, unknown>;
-    for (const k of ["command", "file_path", "path", "pattern", "url", "query", "description"]) {
-      const v = r[k];
-      if (typeof v === "string" && v) return `${name}: ${v}`.slice(0, 200);
-    }
-  }
-  return name;
 }
 
 function mapStopReason(subtype: string, stopReason?: string): AcpStopReason {
@@ -690,22 +679,24 @@ export class ClaudeCliRunner {
         this.publishToolCall(turn, ev.id);
         // content_block_start arrives first (no input yet); the full assistant message repeats it with input.
         if (!prev || (ev.input !== undefined && prevInput === undefined)) {
-          this.telemetry(turn, `⚙ ${toolTitle(ev.name, ev.input)}`, true);
+          this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(ev.id)!, status: "running" }), true);
         }
         return;
       }
       case "tool_result": {
         const prev = turn.toolCalls.get(ev.toolUseId);
         const now = new Date().toISOString();
+        const reported = ev.isError ? "failed" : "succeeded";
+        const status = turn.cancelled ? statusAfterCancel(reported, prev?.status) : reported;
         turn.toolCalls.set(ev.toolUseId, {
           ...prev,
           id: ev.toolUseId,
           tool: prev?.tool ?? "acp.other",
           input: prev?.input ?? { title: "tool" },
-          status: ev.isError ? "failed" : "succeeded",
+          status,
           startedAt: prev?.startedAt ?? now,
           finishedAt: now,
-          ...(ev.isError ? { error: typeof ev.output === "string" ? ev.output.slice(0, 1000) : "tool failed" } : { output: ev.output }),
+          ...(status === "stopped" ? {} : ev.isError ? { error: typeof ev.output === "string" ? ev.output.slice(0, 1000) : "tool failed" } : { output: ev.output }),
         });
         this.publishToolCall(turn, ev.toolUseId);
         return;

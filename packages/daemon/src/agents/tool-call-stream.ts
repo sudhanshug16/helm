@@ -1,4 +1,4 @@
-import type { AgentRun, HelmStreamEvent, MessageId, ThreadId, ToolCall } from "@helm/protocol";
+import type { AgentRun, HelmStreamEvent, MessageId, ThreadId, ToolCall, ToolCallStatus } from "@helm/protocol";
 
 /** Largest serialized input / output carried by one live `message.tool_call` frame. */
 export const LIVE_TOOL_FIELD_CHARS = 16_000;
@@ -56,18 +56,15 @@ export function publishToolCall(hub: ToolCallHub, target: ToolCallStreamTarget, 
   }
 }
 
-/** Error recorded on a tool call that was still in flight when its run was cancelled. */
-export const CANCELLED_TOOL_CALL_ERROR = "Cancelled: the run was stopped before this call finished.";
-
 /**
- * Settle the tool calls of a cancelled run for persistence. Finished calls (`succeeded` / `failed` /
- * `blocked`) keep their outcome; calls still `pending` / `running` become `failed` with a
- * cancellation note and a finish time, so the transcript never shows a spinner for a dead run.
- * (`ToolCallStatus` has no `cancelled` member; reusing `failed` keeps every client schema valid.)
+ * Settle the tool calls of a cancelled run for persistence. Finished calls keep their outcome; calls still
+ * `pending` / `running` become `stopped` with a finish time, so the transcript never shows a spinner for a dead run.
  */
 export function finalizeCancelledToolCalls(calls: ToolCall[], at = new Date().toISOString()): ToolCall[] {
-  return calls.map((c) =>
-    c.status === "pending" || c.status === "running"
-      ? { ...c, status: "failed", error: c.error ?? CANCELLED_TOOL_CALL_ERROR, finishedAt: c.finishedAt ?? at }
-      : c);
+  return calls.map((c) => c.status === "pending" || c.status === "running" ? { ...c, status: "stopped", finishedAt: c.finishedAt ?? at } : c);
+}
+
+/** A harness reports the calls it cut off for a cancelled turn as failed. They did not fail. */
+export function statusAfterCancel(status: ToolCallStatus, prev: ToolCallStatus | undefined): ToolCallStatus {
+  return status === "failed" && prev !== "failed" ? "stopped" : status;
 }

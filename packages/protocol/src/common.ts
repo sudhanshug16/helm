@@ -26,7 +26,8 @@ export const Attachment = z.object({
 });
 export type Attachment = z.infer<typeof Attachment>;
 
-export const ToolCallStatus = z.enum(["pending", "running", "succeeded", "failed", "blocked"]);
+/** `stopped`: cut off with its run (Stop, or a message that interrupted it), not failed by itself. */
+export const ToolCallStatus = z.enum(["pending", "running", "succeeded", "failed", "blocked", "stopped"]);
 export type ToolCallStatus = z.infer<typeof ToolCallStatus>;
 
 /** The parts of a tool call that can be large. */
@@ -46,11 +47,61 @@ export const ToolCall = z.object({
   omitted: z.array(ToolValueKey).optional(),
   /** `toolInputLine` of an `omitted` input, for readers that asked for it (`toolRowBudget`). Never stored. */
   inputLine: z.string().optional(),
+  /** `toolLabel` of an `omitted` input. Never stored. */
+  label: z.string().optional(),
+  /** `toolExitCode` of an output that is `omitted` or cut. Never stored. */
+  exitCode: z.number().int().optional(),
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
 /** The text a client shows for a tool value. */
 const toolValueText = (value: unknown): string | undefined => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+const MAX_LABEL_CHARS = 80;
+
+/** The short words an agent sent with a call to say what it is for: Antigravity's `toolSummary`, `description` of a Claude command. */
+export function toolLabel(call: Pick<ToolCall, "input" | "label">): string | undefined {
+  if (call.label) return call.label;
+  // ACP wraps the arguments: `{ title, input: { CommandLine, toolSummary } }`.
+  for (const layer of isRecord(call.input) ? [call.input, call.input.input] : []) {
+    if (!isRecord(layer)) continue;
+    const words = layer.toolSummary ?? (typeof layer.command === "string" ? layer.description : undefined);
+    const text = typeof words === "string" ? words.replace(/\s+/g, " ").trim() : "";
+    if (text) return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS - 1).trimEnd()}…` : text;
+  }
+  return undefined;
+}
+
+/**
+ * What a command exited with, as its harness reported it. A harness can call a command done although it ended with an
+ * error, so this says more than `status`.
+ */
+export function toolExitCode(call: Pick<ToolCall, "output" | "exitCode" | "error">): number | undefined {
+  if (call.exitCode !== undefined) return call.exitCode;
+  // Claude: a command that ended with an error has no output, only this.
+  const claude = call.error && /^Exit code (\d{1,10})\b/.exec(call.error);
+  if (claude) return Number(claude[1]);
+  const { output } = call;
+  if (isRecord(output)) {
+    const code = output.exit_code ?? output.exitCode;
+    if (typeof code === "number" && Number.isInteger(code)) return code;
+  }
+  // Antigravity writes the code above the output. A long output was stored as the start of its JSON.
+  const text = isRecord(output) ? output.truncated ?? output.output : output;
+  if (typeof text !== "string") return undefined;
+  const head = /^(?:\{"output":")?(?:Duration: [^\n\\]*(?:\n|\\n))?(?:The )?[Cc]ommand exited with code (-?\d{1,10})\b/.exec(text)
+    ?? /"exit_?[cC]ode":(-?\d{1,10})\}$/.exec(text);
+  return head ? Number(head[1]) : undefined;
+}
+
+/** What a closed row says about values that are cut or left out. */
+function rowFacts(call: ToolCall): Pick<ToolCall, "label" | "exitCode"> {
+  const label = toolLabel(call);
+  const exitCode = toolExitCode(call);
+  return { ...(label !== undefined && { label }), ...(exitCode !== undefined && { exitCode }) };
+}
 
 /**
  * Lets tool values through until `maxChars` of them have passed, for clients that load the rest when it is needed.
@@ -66,7 +117,7 @@ export function toolValueBudget(maxChars: number): (call: ToolCall) => ToolCall 
       return false;
     });
     if (!omitted.length) return call;
-    const out: ToolCall = { ...call, omitted };
+    const out: ToolCall = { ...call, omitted, ...rowFacts(call) };
     for (const key of omitted) key === "input" ? out.input = null : delete out[key];
     return out;
   };
@@ -113,7 +164,7 @@ function cutToolValue(value: unknown, maxChars: number): unknown {
  * `maxChars`. A longer structured value becomes the start of its 2-space indented JSON; shorter values are untouched.
  */
 export function previewToolCall(call: ToolCall, maxChars: number): ToolCall {
-  const out: ToolCall = { ...call, input: cutToolValue(call.input, maxChars) };
+  const out: ToolCall = { ...call, ...rowFacts(call), input: cutToolValue(call.input, maxChars) };
   if (call.output !== undefined) out.output = cutToolValue(call.output, maxChars);
   if (call.error !== undefined) out.error = cutToolValue(call.error, maxChars) as string;
   return out;
