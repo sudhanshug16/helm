@@ -311,6 +311,7 @@ describe("helm_thread_send", () => {
     expect((await t.daemon.runtime.waitForRun(r2)).status).toBe("completed");
     const prompt = prompts(sid).at(-1)!;
     expect(prompt).toContain(`(agent, from another thread ${parent.threadId}): STOP: owner says use a background tab`);
+    expect(prompt).toContain("- helm_browser_action snapshot\nNone of it is running any more");
     expect(prompt).not.toContain("SLOWTOOLS");
     // The interrupted turn's streamed work stays in the transcript.
     expect(transcript(child.id).find((m) => m.runId === r1)?.toolCalls).toHaveLength(2);

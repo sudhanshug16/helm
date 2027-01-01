@@ -5,6 +5,7 @@
  * $HOME/<name>-login: `ok`, `expired` when the vendor no longer accepts it, `moved` when it is another account
  * now, which cannot read what a session has from the one before, or (Gemini) `asks` when it wants a sign-in instead.
  */
+import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 const [cli, ...args] = process.argv.slice(2) as [string, ...string[]];
@@ -29,7 +30,12 @@ async function claude(): Promise<void> {
     print({ loggedIn: login !== "none" });
     process.exit(login === "none" ? 1 : 0);
   }
-  const stdin = await new Response(Bun.stdin.stream()).text();
+  // One JSON message per line; the input stays open until the result.
+  let stdin = "";
+  for await (const line of createInterface({ input: process.stdin })) {
+    stdin = JSON.parse(line).message.content[0].text;
+    break;
+  }
   log("turn", { stdin });
   const opt = (name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
   const out = (o: object) => print({ ...o, session_id: opt("--resume") ?? opt("--session-id") });

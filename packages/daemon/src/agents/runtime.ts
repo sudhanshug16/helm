@@ -406,7 +406,7 @@ export class AgentRuntime {
         this.internalRuns.get(run.id)?.abort(new Error(`run ${run.status}`));
         this.states.delete(run.id);
         this.interruptAfterWork.delete(run.id);
-        if (run.status === "cancelled" && this.active.has(run.id)) this.cutOff.set(run.id, new Set(this.workOf(run.id).map((work) => work.toolCallId)));
+        if (run.status === "cancelled" && this.activeRunIds.includes(run.id)) this.cutOff.set(run.id, new Set(this.workOf(run.id).map((work) => work.toolCallId)));
         // Direct-API run stopped mid-flight / parked: keep what it streamed (text + tool calls) in the transcript.
         if (state && run.status === "cancelled") this.defer(async () => this.salvageCancelled(state));
         this.live.delete(run.id);

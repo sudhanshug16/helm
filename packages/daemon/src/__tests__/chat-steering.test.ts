@@ -228,6 +228,26 @@ describe("codex app-server: native turn/steer", () => {
     expect(transcript(chat.id).find((m) => m.runId === r1)?.content).toBe("working");
   });
 
+  test("turn/steer rejected while a command runs: the message waits; Stop ends the command, and the next prompt says so", async () => {
+    const chat = newChat("codex command");
+    const r1 = (await send(chat.id, "SLOW NOSTEER COMMAND job")).runId!;
+    await until(() => toolEvents(r1).length);
+    const codexThread = t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId;
+    await send(chat.id, "how many GB?");
+    const r2 = await until(() => runsOn(chat.id).find((r: { id: string }) => r.id !== r1));
+    await sleep(400);
+    expect(run(r1).status).toBe("running");
+    expect(codexIn("turn/interrupt", codexThread)).toHaveLength(0);
+    await t.rpc("runs.cancel", { runId: r1 });
+    expect((await waitRun(r2.id)).status).toBe("completed");
+    await until(() => codexIn("thread/backgroundTerminals/terminate", codexThread).length);
+    expect(codexIn("thread/backgroundTerminals/terminate", codexThread)[0].m.params.processId).toBe("4711");
+    expect(workEnded(transcript(chat.id).find((m) => m.runId === r1)!.toolCalls)).toMatchObject([{ title: "fetch-model big" }]);
+    const text = codexTurnText(codexIn("turn/start", codexThread).at(-1));
+    expect(text).toContain("how many GB?");
+    expect(text).toContain("- fetch-model big\nNone of it is running any more");
+  });
+
   test("delivery: followup never steers or interrupts; it runs after the active turn", async () => {
     const chat = newChat("codex followup");
     const r1 = (await send(chat.id, "SLOW job")).runId!;
@@ -365,6 +385,20 @@ describe("generic ACP: interrupt + immediate continuation", () => {
     writeFileSync(file, "");
     expect((await waitRun(sent.runId!)).status).toBe("completed");
     expect(run(r1).status).toBe("completed");
+  });
+
+  test("a waiting message whose run is cancelled does not interrupt the turn later", async () => {
+    const chat = newChat("acp changed mind");
+    const file = join(work, "acp-changed-mind");
+    const r1 = (await send(chat.id, `WORK:${file} THENWRITE`)).runId!;
+    await until(() => toolEvents(r1).length);
+    const sent = await send(chat.id, "how many GB?");
+    await t.rpc("runs.cancel", { runId: sent.runId });
+    writeFileSync(file, "");
+    await until(() => events.some((e) => e.type === "message.delta" && e.runId === r1 && e.delta.includes("Writing it all down")));
+    await sleep(500);
+    expect(run(r1).status).toBe("running");
+    await t.rpc("runs.cancel", { runId: r1 });
   });
 
   test("stop and send now: the chat records what ended, and the agent is told", async () => {
