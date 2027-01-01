@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { HUB_SETTING_KEY } from "@helm/protocol";
 import { FakeDocker } from "../../../hub/src/__tests__/fake-docker";
 import { createCloudAgentServer, podEnv } from "../../../hub/src/cloud-agent/server";
@@ -204,10 +205,10 @@ async function cloud() {
       }
       return result;
     },
-    fetch: (req) => {
+    fetch: (req, init) => {
       const url = new URL(req.url);
       if (!pod) throw new Error("connection refused");
-      return fetch(new Request(`${pod.url}${url.pathname}${url.search}`, req));
+      return fetch(new Request(`${pod.url}${url.pathname}${url.search}`, req), init);
     },
   });
   const agentUrl = `http://127.0.0.1:${agent.listen(0).port}`;
@@ -229,7 +230,7 @@ async function cloud() {
   const laptop = await startDaemon({ env: { HOME: home, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: laptopFolder } });
   cleanups.push(() => laptop.stop());
   return {
-    root, docker, agent, laptop, laptopFolder,
+    root, docker, agent, laptop, laptopFolder, hubUrl, userKey: apiKey.key as string,
     workspace: join(root, "efs", userDir, "workspace"),
     asOwner: (method: string, path: string, body?: unknown) => call(apiKey.key, method, path, body),
     /** Through the Hub and the agent, as an app does it. */
@@ -288,4 +289,28 @@ test("the pod's /workspace is the owner's Cloud folder, and its files survive a 
   rmSync(join(c.root, "efs"), { recursive: true });
   renameSync(join(c.root, "efs-away"), join(c.root, "efs"));
   expect(await c.syncPod()).toEqual(nothing);
+}, 30_000);
+
+test("long lists of chats come through the Hub packed as the pod sent them, and plain for who can't unpack", async () => {
+  const c = await cloud();
+  await c.asOwner("POST", "/api/cloud/pod/ensure", {});
+  const json = async (res: Response) => (await res.json()) as { ok: boolean; result: unknown };
+  const rpc = (method: string, params: unknown, acceptEncoding: string, decompress = true) => fetch(`${c.hubUrl}/pods/me/api/rpc`, {
+    method: "POST", body: JSON.stringify({ id: "list", method, params }), decompress,
+    // The Hub's own reverse proxy says who asks. To a real container nobody is on its machine, with or without this.
+    headers: { authorization: `Bearer ${c.userKey}`, "content-type": "application/json", "accept-encoding": acceptEncoding, "x-forwarded-for": "203.0.113.7" },
+  });
+  const titles = Array.from({ length: 20 }, (_, i) => `Chat ${i}`);
+  for (const title of titles) expect((await rpc("threads.create", { title }, "identity")).status).toBe(200);
+
+  const packed = await rpc("threads.list", {}, "gzip", false);
+  expect(packed.headers.get("content-encoding")).toBe("gzip");
+  const { result } = JSON.parse(gunzipSync(await packed.arrayBuffer()).toString());
+  expect(result.items.map((thread: { title: string }) => thread.title)).toEqual(expect.arrayContaining(titles));
+  // As the apps read it: unpacked by their own fetch.
+  expect((await json(await rpc("threads.list", {}, "gzip, deflate, br, zstd"))).result).toEqual(result);
+  expect((await json(await rpc("threads.changes", {}, "gzip, deflate, br, zstd"))).ok).toBe(true);
+  const plain = await rpc("threads.list", {}, "identity", false);
+  expect(plain.headers.get("content-encoding")).toBeNull();
+  expect((await json(plain)).result).toEqual(result);
 }, 30_000);

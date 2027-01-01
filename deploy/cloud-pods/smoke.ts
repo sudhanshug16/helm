@@ -78,6 +78,10 @@ async function main(): Promise<void> {
 
   const { podId } = await health();
   check("helmd is healthy, through the Hub", podId);
+  const list = await fetch(`${hub}/pods/me/api/rpc`, {
+    method: "POST", headers: { authorization: `Bearer ${userKey}`, "content-type": "application/json" }, body: JSON.stringify({ id: "smoke", method: "agents.list", params: {} }),
+  });
+  check("a long list comes packed, and can be read", list.headers.get("content-encoding") === "gzip" && (await list.json()).ok, list.headers.get("content-encoding") ?? "not packed");
   const process = await inPod(`for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = helmd ] && echo $p && break; done`);
   check("helmd does not run as root", (await inPod(`stat -c %u ${process}`)) === "1000", process);
   check("agents start in the synced folder", (await inPod(`readlink ${process}/cwd`)) === "/workspace");

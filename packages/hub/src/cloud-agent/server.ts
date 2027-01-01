@@ -6,6 +6,7 @@ import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { z } from "zod";
 import { constantTimeEquals, sha256Hex } from "../auth";
+import { AS_SENT, type FetchLike } from "../context";
 import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
 import { Containers, runDocker, type ContainerSpec, type DockerCommand } from "./containers";
 
@@ -63,7 +64,7 @@ export interface CloudAgentOptions {
   basePort?: number;
   maxPods?: number;
   docker?: DockerCommand;
-  fetch?: (req: Request) => Promise<Response>;
+  fetch?: FetchLike;
   log?: (msg: string) => void;
   /** How long a started pod may take to answer. */
   startTimeoutMs?: number;
@@ -139,7 +140,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   mkdirSync(workspacesRootDir, { recursive: true, mode: 0o700 });
 
   const stateFile = join(opts.stateDir, "pods.json");
-  const fetchImpl = opts.fetch ?? ((req: Request) => fetch(req));
+  const fetchImpl: FetchLike = opts.fetch ?? ((req, init) => fetch(req, init));
   const log = opts.log ?? ((m: string) => console.error(`[helm-cloud-agent:${opts.region}] ${m}`));
   const containers = new Containers(opts.docker ?? runDocker, log);
   const basePort = opts.basePort ?? 45000;
@@ -455,7 +456,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
           headers,
           body: hasBody ? c.req.raw.body : undefined,
           duplex: hasBody ? "half" : undefined,
-        } as RequestInit));
+        } as RequestInit), AS_SENT);
         const outHeaders = new Headers();
         res.headers.forEach((value, key) => {
           if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);

@@ -107,7 +107,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     publicUrl: (opts.publicUrl ?? "http://127.0.0.1:4343").replace(/\/+$/, ""),
     upstreamKeys,
     upstreamBases: opts.upstreamBases ?? {},
-    fetch: opts.fetch ?? ((req) => fetch(req)),
+    fetch: opts.fetch ?? ((req, init) => fetch(req, init)),
     orgRepoWritable: opts.orgRepoWritable ?? true,
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),

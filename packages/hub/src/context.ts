@@ -7,7 +7,13 @@ import type { HubStore } from "./db";
 
 export const HUB_VERSION = "0.1.0";
 
-export type FetchLike = (input: Request) => Promise<Response>;
+export type FetchLike = (input: Request, init?: BunFetchRequestInit) => Promise<Response>;
+
+/**
+ * For a reply that goes on with its own headers. Without it `fetch` unpacks a compressed body but leaves
+ * `Content-Encoding`, so the next reader fails to unpack it.
+ */
+export const AS_SENT: BunFetchRequestInit = { decompress: false };
 
 /** Upstream providers the proxy can forward to. */
 export const PROXY_PROVIDERS = ["anthropic", "openai", "gemini", "openrouter", "sarvam", "groq"] as const;

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { issueApiKey, requireUser, sha256Hex, type HubEnv } from "../auth";
-import { parseJsonBody, type HubContext } from "../context";
+import { AS_SENT, parseJsonBody, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
 
@@ -583,7 +583,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     } as RequestInit);
 
     try {
-      const upstreamRes = await ctx.fetch(upstreamReq);
+      const upstreamRes = await ctx.fetch(upstreamReq, AS_SENT);
       if (upstreamRes.headers.has(CLOUD_AGENT_NO_POD_HEADER)) {
         // The host lost it, such as with a new disk. Not running, so the next request has it made again.
         ctx.store.syncCloud.updateCloudPodStatus(user.id, "stopped", { lastError: null });
