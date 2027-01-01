@@ -111,6 +111,9 @@ describe("ACP protocol + launch", () => {
     expect(path.slice(0, 3)).toEqual(["/opt/homebrew/bin", "/usr/bin", "/bin"]);
     for (const dir of ["/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/sbin"]) expect(path).toContain(dir);
     expect(new Set(path).size).toBe(path.length);
+    // A PATH that has the directory keeps its order: what comes first in a terminal comes first for an agent too.
+    expect(buildChildPath("/home/me/bin:/usr/local/bin:/usr/bin", "/usr/local/bin/claude", "linux", "/Users/test-nonexistent")).toStartWith("/home/me/bin:/usr/local/bin:/usr/bin:");
+    expect(buildChildPath("C:\\Me;c:\\NodeJS", "C:\\nodejs\\npx.cmd", "win32", "C:\\Users\\t")).toBe("C:\\Me;c:\\NodeJS");
     // Missing per-user dirs are not injected; existing ones are.
     expect(path.some((d) => d.startsWith("/Users/test-nonexistent"))).toBe(false);
     const home = join(work, "path-home");
@@ -119,7 +122,7 @@ describe("ACP protocol + launch", () => {
     expect(buildChildPath("/usr/bin", undefined, "linux", home).split(":")).toEqual(expect.arrayContaining([join(home, ".bun", "bin"), join(home, ".local", "bin")]));
     // Empty / undefined base PATH still yields a usable PATH, without blank entries.
     expect(buildChildPath(undefined, "/usr/local/bin/codex", "darwin", home).split(":")).not.toContain("");
-    // Windows: prepend the command dir, keep the inherited PATH, no POSIX dirs.
+    // Windows: prepend the command dir when it is missing, keep the inherited PATH, no POSIX dirs.
     expect(buildChildPath("C:\\Windows;C:\\Tools", "C:\\nodejs\\npx.cmd", "win32", "C:\\Users\\t")).toBe("C:\\nodejs;C:\\Windows;C:\\Tools");
     expect(childEnv({ Path: "C:\\Windows", X: undefined }, "C:\\nodejs\\npx.cmd", "win32")).toEqual({ Path: "C:\\nodejs;C:\\Windows" });
   });

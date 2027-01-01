@@ -8,6 +8,7 @@ import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
 import { setupToolsFromEnv } from "../hub/tool-config";
+import { childEnv } from "../util/child-path";
 import { podImage as stages, podImageEnv as imageEnv, startCloudHost } from "./cloud-host";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
 import { makeMember } from "./hub-helper";
@@ -57,6 +58,15 @@ test("the pod runs as a user, with its home on the data volume, and its agents s
   // Agents without a folder of their own work in helmd's.
   expect(image.match(/^WORKDIR (.+)$/gm)).toEqual([`WORKDIR ${imageEnv.HELM_CLOUD_WORKSPACE_DIR}`]);
   expect(image).not.toMatch(/no-sandbox|\|\| true/);
+});
+
+test("what an agent installs at home comes before the image's own, in Claude's shell and in Codex's login shell", () => {
+  const atHome = [".local/bin", ".bun/bin", ".cargo/bin", "go/bin"].map((dir) => `${imageEnv.HOME}/${dir}`);
+  expect(childEnv(imageEnv, "/usr/local/bin/claude", "linux").PATH!.split(":").slice(0, 5)).toEqual([...atHome, "/usr/local/sbin"]);
+  // What Debian's /etc/profile sets, before it reads ours.
+  const profile = image.match(/echo '(.+)' >\/etc\/profile\.d\/helm\.sh/)![1]!;
+  const { stdout } = Bun.spawnSync(["/bin/sh", "-c", `${profile}; echo "$PATH"`], { env: { HOME: imageEnv.HOME!, PATH: "/usr/local/bin:/usr/bin:/bin" } });
+  expect(stdout.toString().trim().split(":")).toEqual([...atHome, "/usr/local/bin", "/usr/bin", "/bin"]);
 });
 
 test("an agent in a pod is told what it has there, and to install what is missing; on another computer it isn't", async () => {

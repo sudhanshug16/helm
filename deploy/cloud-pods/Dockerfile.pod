@@ -40,7 +40,7 @@ RUN apt-get update \
     ca-certificates chromium curl git openssh-client unzip \
     bzip2 fd-find file imagemagick jq less lsof make patch poppler-utils procps ripgrep rsync sqlite3 tree wget xz-utils zip \
     python-is-python3 python3-openpyxl python3-pip python3-venv \
-    fonts-droid-fallback fonts-liberation fonts-noto-color-emoji fonts-noto-core \
+    fonts-droid-fallback fonts-liberation fonts-nanum fonts-noto-color-emoji fonts-noto-core \
   && rm -rf /var/lib/apt/lists/* \
   && ln -s fdfind /usr/bin/fd \
   # Where Playwright looks for channel "chrome".
@@ -73,7 +73,7 @@ COPY --from=build /app/packages/daemon/dist/bin/helmd /usr/local/bin/helmd
 COPY deploy/cloud-pods/start.sh /usr/local/bin/helm-pod-start
 # Codex starts a login shell, which would forget the PATH below.
 RUN chmod 755 /usr/local/bin/helm-pod-start \
-  && printf 'for dir in go/bin .cargo/bin .bun/bin .local/bin; do\n  if [ -d "$HOME/$dir" ]; then PATH="$HOME/$dir:$PATH"; fi\ndone\nunset dir\n' >/etc/profile.d/helm.sh
+  && echo 'PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/go/bin:$PATH"' >/etc/profile.d/helm.sh
 
 # Not root: Claude Code refuses to skip permission prompts as root, and Chromium to start its sandbox. The home folder,
 # with the CLIs' logins and sessions, is on the data volume; ssh finds it through the user's entry, not through $HOME.
@@ -83,7 +83,7 @@ USER 1000:1000
 
 # What agents install for themselves goes into the home folder, and comes first.
 ENV HOME=/data/home \
-    PATH=/data/home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    PATH=/data/home/.local/bin:/data/home/.bun/bin:/data/home/.cargo/bin:/data/home/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     NPM_CONFIG_PREFIX=/data/home/.local \
     LANG=C.UTF-8 \
     HELM_CLOUD_POD=1 \
