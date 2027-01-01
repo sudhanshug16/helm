@@ -51,6 +51,7 @@ function keepToolValues(known: ThreadMessage, next: ThreadMessage): ThreadMessag
       if (had.omitted?.includes(key)) missing.push(key);
       else Object.assign(out, { [key]: had[key] });
     }
+    if (!missing.includes("input")) delete out.inputLine;
     return missing.length ? { ...out, omitted: missing } : out;
   });
   return { ...next, toolCalls };

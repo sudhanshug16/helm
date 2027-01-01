@@ -38,6 +38,7 @@ import {
   workEnded,
   workGoing,
   type RunWork,
+  RUN_INTERRUPTED_SUMMARY,
 } from "@helm/protocol";
 import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
@@ -281,7 +282,7 @@ export interface LiveRunSnapshot {
   text: string;
   /** Tool calls streamed during this run, oldest first; the in-flight one has status `running` / `pending`. */
   toolCalls: ToolCall[];
-  /** The run's live summary (`⚙ Bash: git status`). */
+  /** The run's live summary (`Running git status`). */
   summary?: string;
   lastEventAt?: string;
 }
@@ -304,8 +305,6 @@ export class AgentRuntime {
   private readonly unread = new Set<string>();
   /** Runs to interrupt, for a message that waits, as soon as only the model's reply is going. */
   private readonly interruptAfterWork = new Set<string>();
-  /** Calls a stopped run had going when it was stopped, until its output is stored. */
-  private readonly cutOff = new Map<string, Set<string>>();
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
   private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
@@ -406,7 +405,6 @@ export class AgentRuntime {
         this.internalRuns.get(run.id)?.abort(new Error(`run ${run.status}`));
         this.states.delete(run.id);
         this.interruptAfterWork.delete(run.id);
-        if (run.status === "cancelled" && this.activeRunIds.includes(run.id)) this.cutOff.set(run.id, new Set(this.workOf(run.id).map((work) => work.toolCallId)));
         // Direct-API run stopped mid-flight / parked: keep what it streamed (text + tool calls) in the transcript.
         if (state && run.status === "cancelled") this.defer(async () => this.salvageCancelled(state));
         this.live.delete(run.id);
@@ -682,7 +680,7 @@ export class AgentRuntime {
     const run = core.runs.get(runId);
     if (!run || isTerminalRunStatus(run.status)) return;
     try {
-      core.updateRunStatus(runId, "cancelled", { summary: "Interrupted by a steering message" });
+      core.updateRunStatus(runId, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
     } catch {
       // finished concurrently
     }
@@ -1091,7 +1089,6 @@ export class AgentRuntime {
       logger.warn("run failed", { runId, error: errorMessage(e) });
     } finally {
       this.active.delete(runId);
-      this.cutOff.delete(runId);
       this.deps.cloudWorkspace?.flushAfterTurn();
     }
   }
@@ -1473,13 +1470,30 @@ export class AgentRuntime {
 
   /** Persist agent text (and tool calls) in the run's thread under `messageId`. */
   private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[]) {
+    const before = this.firstLeftFor(state.run);
     return postAgentMessage(this.deps.core, state.thread.id, messageId, {
+      ...(before && { before }),
       content,
       authorId: state.role.id,
       authorName: state.role.name,
       runId: state.run.id,
       ...(toolCalls ? { toolCalls } : {}),
     });
+  }
+
+  /**
+   * The first of the newest messages that `run` leaves for a queued run. Its reply does not answer them, so it stands
+   * before them, not below as if it did. A message it took in itself since then is answered: the reply follows that.
+   */
+  private firstLeftFor(run: AgentRun): MessageId | undefined {
+    const { core } = this.deps;
+    const queued = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && r.status === "queued");
+    if (!queued.length) return undefined;
+    const left = new Set<string | undefined>([...queued.map((r) => core.threads.wakeMessageId(r)), ...this.unread]);
+    left.delete(core.threads.wakeMessageId(run));
+    const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const read = messages.findLastIndex((m) => !left.has(m.id));
+    return messages[read + 1]?.id;
   }
 
   private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
@@ -1501,21 +1515,17 @@ export class AgentRuntime {
 
   /**
    * Persist a cancelled run's partial reply (streamed text and / or tool calls) under the message id
-   * its live frames used, so Stop never wipes the transcript. In-flight calls are settled as failed
-   * ("Cancelled"); the run keeps its terminal `cancelled` status. No-op when there is nothing to keep
+   * its live frames used, so Stop never wipes the transcript. In-flight calls are settled as stopped;
+   * the run keeps its terminal `cancelled` status. No-op when there is nothing to keep
    * or the message already exists.
    */
   private persistCancelled(state: FinishState, text: string, messageId: MessageId): ThreadMessage | undefined {
     const { core, logger } = this.deps;
     const content = text.trim();
-    // A harness reports the calls it cut off for the stop as failed.
-    const cut = this.cutOff.get(state.run.id);
-    this.cutOff.delete(state.run.id);
-    const calls = state.toolCalls.map((c): ToolCall => c.status === "failed" && cut?.has(c.id) ? { ...c, status: "running", error: undefined } : c);
-    if (!content && !calls.length) return undefined;
+    if (!content && !state.toolCalls.length) return undefined;
     try {
       if (core.threads.getMessage(messageId)) return undefined;
-      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(calls));
+      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(state.toolCalls));
     } catch (e) {
       logger.warn("persisting cancelled run output failed", { runId: state.run.id, error: errorMessage(e) });
       return undefined;

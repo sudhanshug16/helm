@@ -1,4 +1,5 @@
-import type { ToolCall } from "@helm/protocol";
+import { RUN_INTERRUPTED_SUMMARY, type AgentRun } from "./agents";
+import { toolExitCode, toolLabel, type ToolCall } from "./common";
 
 export type ToolFormatKind =
   | "read"
@@ -14,6 +15,8 @@ export type ToolFormatKind =
 export interface FormattedToolCall {
   verb: string;
   detail?: string;
+  /** What the agent said the call is for (`toolLabel`). Says more than `verb` and `detail`. */
+  label?: string;
   kind: ToolFormatKind;
 }
 
@@ -46,6 +49,8 @@ const DETAIL_PRIORITY_KEYS = [
   "text",
   "message",
 ] as const;
+
+const COMMAND_KEYS = new Set(["command", "commandline", "cmd"]);
 
 const PATH_KEYS = new Set(["path", "filepath", "absolutepath", "targetfile", "file"]);
 
@@ -281,13 +286,22 @@ function shortenPath(raw: string): string {
   return segments.slice(-2).join("/");
 }
 
-function formatDetailValue(raw: string, isPathKey: boolean): string | undefined {
+/** A command from its program on: without the shell around it, a leading `cd`, and the folder of the program. */
+function commandStart(raw: string): string {
+  const shell = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh -l?c (['"])(.+)\1$/.exec(raw);
+  const command = (shell ? shell[2]! : raw).replace(/^cd (?:"[^"]*"|'[^']*'|(?:\\.|[^\s\\;&|])+) && /, "");
+  return command.replace(/^~?\/(?:(?:\\.|[^\s\\'"/;|&])+\/)*(?=[^\s/])/, "");
+}
+
+function formatDetailValue(raw: string, kind: "path" | "command" | "text"): string | undefined {
   const flat = raw.replace(/\s+/g, " ").trim();
   if (!flat) return undefined;
-  const shortened = isPathKey || isFilePathLike(flat) ? shortenPath(flat) : flat;
+  const shortened = kind === "command" ? commandStart(flat) : kind === "path" || isFilePathLike(flat) ? shortenPath(flat) : flat;
   if (shortened.length <= MAX_DETAIL_LEN) return shortened;
   return `${shortened.slice(0, MAX_DETAIL_LEN - 1).trimEnd()}…`;
 }
+
+const detailKind = (key: string) => COMMAND_KEYS.has(key.toLowerCase()) ? "command" : PATH_KEYS.has(key.toLowerCase()) ? "path" : "text";
 
 function extractDetail(
   layers: readonly PlainRecord[],
@@ -302,7 +316,7 @@ function extractDetail(
       const val = scalarString(findKeyCaseInsensitive(layer, key));
       if (!val) continue;
       if (looksLikeJsonNoise(val) && (val.startsWith("{") || val.startsWith("["))) continue;
-      return formatDetailValue(val, PATH_KEYS.has(key.toLowerCase()));
+      return formatDetailValue(val, detailKind(key));
     }
   }
 
@@ -319,7 +333,7 @@ function extractDetail(
         entries.push(`${k}: ${text}`);
       }
     }
-    if (entries.length > 0) return formatDetailValue(entries.join(", "), false);
+    if (entries.length > 0) return formatDetailValue(entries.join(", "), "text");
   }
 
   // 3. Extract from omitted / truncated `inputLine` (or string `input`).
@@ -338,7 +352,7 @@ function extractDetail(
         if (match.key.toLowerCase() === "name" && excludedToolNames.has(match.value.toLowerCase())) {
           return undefined;
         }
-        return formatDetailValue(match.value, PATH_KEYS.has(match.key.toLowerCase()));
+        return formatDetailValue(match.value, detailKind(match.key));
       }
       return undefined;
     }
@@ -350,7 +364,7 @@ function extractDetail(
         if (key === "title" && outerAcpTitleObj !== undefined) continue;
         const val = scalarString(findKeyCaseInsensitive(plainKv, key));
         if (!val || looksLikeJsonNoise(val)) continue;
-        return formatDetailValue(val, PATH_KEYS.has(key.toLowerCase()));
+        return formatDetailValue(val, detailKind(key));
       }
       if (!looksLikeJsonNoise(inputLine)) {
         const cleanEntries = Object.entries(plainKv)
@@ -361,14 +375,14 @@ function extractDetail(
             return typeof v === "string" && !looksLikeJsonNoise(v);
           })
           .map(([k, v]) => `${k}: ${String(v)}`);
-        if (cleanEntries.length > 0) return formatDetailValue(cleanEntries.join(", "), false);
+        if (cleanEntries.length > 0) return formatDetailValue(cleanEntries.join(", "), "text");
       }
       return undefined;
     }
 
     // Plain scalar string (e.g. `a.ts`, `bun test`, `TODO src/`). Never leak JSON fragments.
-    if (!looksLikeJsonNoise(inputLine)) {
-      return formatDetailValue(inputLine, false);
+    if (!looksLikeJsonNoise(inputLine) && !(outerAcpTitleObj && inputLine.startsWith("title: "))) {
+      return formatDetailValue(inputLine, "text");
     }
   }
 
@@ -507,6 +521,10 @@ function classifyTool(
     return pick("Running", "Ran", "run");
   }
 
+  // Antigravity's own tools.
+  if (norm === "manage_task") return pick("Checking background commands", "Checked background commands", "generic");
+  if (norm === "update_steps") return pick("Updating the plan", "Updated the plan", "generic");
+
   // Search tools.
   if (
     norm === "grep_search" || norm === "grep" || norm === "find_by_name" || norm === "find_files" ||
@@ -524,7 +542,7 @@ function classifyTool(
  * into a crisp human verb, clean scalar detail, and semantic icon kind.
  */
 export function formatToolCall(
-  call: Pick<ToolCall, "tool" | "input" | "inputLine" | "status" | "error">,
+  call: Pick<ToolCall, "tool" | "input" | "inputLine" | "label" | "status" | "error">,
 ): FormattedToolCall {
   const running = call.status === "running";
   let toolName = call.tool.trim();
@@ -549,8 +567,12 @@ export function formatToolCall(
       // Mark outer title so `MCP Tool ...` is never leaked as detail.
       outerAcpTitleObj = rootObj ?? {};
       const hadMcpPrefix = /^MCP\s+Tool\s+/i.test(rawTitle);
-      const cleanedTitle = rawTitle.replace(/^MCP\s+Tool\s+/i, "").trim();
-      if (hadMcpPrefix || looksLikeToolIdentifier(cleanedTitle)) {
+      // Antigravity titles its own tools `Run manage_task`.
+      const cleanedTitle = rawTitle.replace(/^(?:MCP\s+Tool\s+|Run (?=[a-z]+_[a-z_]+$))/i, "").trim();
+      // `ls` can name a tool or be the whole command. Tools have an underscore, a dot or a capital in their names.
+      const isCommand = !hadMcpPrefix && rawSubtool === "execute" && classifyTool(cleanedTitle, undefined, running).kind === "generic"
+        && (!/[_.A-Z]/.test(cleanedTitle) || commandOf(rootObj) === cleanedTitle);
+      if (!isCommand && (hadMcpPrefix || looksLikeToolIdentifier(cleanedTitle))) {
         toolName = cleanedTitle;
       } else {
         // Descriptive title like "Read file" or "Run git status": check if it maps cleanly to a known tool.
@@ -584,9 +606,78 @@ export function formatToolCall(
 
   // 4. Extract clean scalar detail (never leaking raw JSON / Arguments envelopes).
   const excludedToolNames = new Set([toolName.toLowerCase(), bare.toLowerCase()]);
-  const detail =
+  const detail = /^(?:manage_task|update_steps)$/.test(normalizeToolKey(bare)) ? undefined :
     extractDetail(layers, inputLine, outerAcpTitleObj, excludedToolNames) ??
-    (acpFallbackDetail ? formatDetailValue(acpFallbackDetail, false) : undefined);
+    (acpFallbackDetail ? formatDetailValue(kind === "generic" ? acpFallbackDetail : acpFallbackDetail.replace(TITLE_VERB, ""), kind === "run" ? "command" : "text") : undefined);
+  const label = toolLabel(call);
 
-  return { verb, ...(detail !== undefined && { detail }), kind };
+  return { verb, ...(detail !== undefined && { detail }), ...(label !== undefined && { label }), kind };
+}
+
+/** The command a call runs, whatever its tool names the field. The title of an ACP call is its command too. */
+function commandOf(input: unknown): string | undefined {
+  return collectPeeledLayers(input).flatMap((layer) => [...COMMAND_KEYS, "title"].map((key) => scalarString(findKeyCaseInsensitive(layer, key)))).find(Boolean);
+}
+
+/** The verb an agent put in front of a call's title, which the row shows already. */
+const TITLE_VERB = /^(?:(?:read|edit|write|run|search|view)(?:ing)?|file) (?=\S)/i;
+
+/** A call in words: the agent's label, else what it does (`Running bun test`, `Read src/app.ts`). */
+export function toolCallText(call: Pick<ToolCall, "tool" | "input" | "inputLine" | "label" | "status" | "error">): string {
+  const { verb, detail, label, kind } = formatToolCall(call);
+  return label ?? (detail ? `${verb} ${detail}` : kind === "run" && /^(Running|Ran)$/.test(verb) ? `${verb} a command` : verb);
+}
+
+/** A call in the fewest words, for a list of them: the agent's label, else the command or file. */
+export function toolCallName(call: Pick<ToolCall, "tool" | "input" | "inputLine" | "label" | "status" | "error">): string {
+  const { label, detail, verb } = formatToolCall(call);
+  return label ?? detail ?? verb;
+}
+
+/** The commands among `calls` that still run. Only these go on in the background. */
+export function runningCommands(calls: readonly ToolCall[]): ToolCall[] {
+  return calls.filter((call) => call.status === "running" && formatToolCall(call).kind === "run");
+}
+
+/** The newest line a command wrote, without colours and progress that was written over. */
+export function lastOutputLine(call: Pick<ToolCall, "output">): string | undefined {
+  const text = isRecord(call.output) ? call.output.output : call.output;
+  if (typeof text !== "string") return undefined;
+  return text.slice(-2_000).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean).at(-1);
+}
+
+/** Says that a reply was cut short, by what, and which of its calls were cut off with it. Nothing for one that was not. */
+export function cutShortText(calls: readonly ToolCall[], run: Pick<AgentRun, "status" | "summary"> | undefined, byOwner: boolean): string | undefined {
+  const names = calls.filter((call) => call.status === "stopped").map(toolCallName);
+  if (run?.status !== "cancelled" && !names.length) return undefined;
+  const why = run?.summary === RUN_INTERRUPTED_SUMMARY ? `Interrupted by ${byOwner ? "your next message" : "the next message"}.` : "Stopped before it was finished.";
+  return names.length ? `${why} Stopped with it: ${names.join(", ")}.` : why;
+}
+
+/** What a run does right now, in words: `3 commands running · Download model`. Nothing while no call runs. */
+export function runningCallsText(calls: readonly ToolCall[]): { text: string; since?: string } | undefined {
+  const running = calls.filter((call) => call.status === "running" || call.status === "pending");
+  const commands = runningCommands(calls);
+  const call = commands[0] ?? running.at(-1);
+  if (!call) return undefined;
+  const since = commands.flatMap((command) => command.startedAt ?? []).sort()[0];
+  const text = commands.length > 1 ? `${commands.length} commands running · ${formatToolCall(call).label ?? formatToolCall(call).detail ?? "Command"}` : toolCallText(call);
+  return { text, ...(since && { since }) };
+}
+
+/** Programs whose exit code 1 is an answer (nothing found, not equal), not an error. */
+const ANSWERS_WITH_ONE = /^(?:grep|egrep|fgrep|rg|ag|diff|cmp|test|\[|\[\[|which|command|type|pgrep|git (?:diff|grep)|false)(?:\s|$)/;
+
+/**
+ * How a settled command ended when it was not simply "done": its exit code, and whether that code is an ordinary answer
+ * of the last program it ran (code 1 gets the benefit of the doubt while the command is not loaded). `undefined` for
+ * exit code 0 and for calls that are not commands.
+ */
+export function nonZeroExit(call: Pick<ToolCall, "input" | "omitted" | "output" | "exitCode" | "error" | "status">): { code: number; harmless: boolean } | undefined {
+  if (call.status !== "succeeded" && call.status !== "failed") return undefined;
+  const code = toolExitCode(call);
+  if (!code) return undefined;
+  const command = commandOf(call.input);
+  const last = command && commandStart(command).split(/\|\||&&|[;|\n]/).map((part) => part.trim().replace(/^! /, "")).filter(Boolean).at(-1);
+  return { code, harmless: code === 1 && (last ? ANSWERS_WITH_ONE.test(last) : !!call.omitted?.includes("input")) };
 }

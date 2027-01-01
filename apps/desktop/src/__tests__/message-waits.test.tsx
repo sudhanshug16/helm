@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { newId, type AgentRun, type ThreadId, type ToolCall } from "@helm/protocol";
+import { newId, ulidTime, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { useHelmStore } from "../store/useHelmStore";
 import { click, installDom, type TestDom } from "./helpers/dom";
@@ -10,7 +10,13 @@ afterEach(async () => { await dom.cleanup(); });
 afterAll(() => dom.restore());
 
 const threadId = newId("thread") as ThreadId;
-const run = (status: AgentRun["status"]) => ({ id: newId("run"), threadId, status, ...(status === "running" && { startedAt: "2026-12-20T10:00:00.000Z" }) }) as unknown as AgentRun;
+const began = ulidTime(threadId) + 1_000;
+const ids = { running: newId("run", began), queued: newId("run", began + 2_000) };
+const run = (status: "running" | "queued") =>
+  ({ id: ids[status], threadId, status, ...(status === "running" && { startedAt: new Date(began).toISOString() }) }) as unknown as AgentRun;
+const sent = (authorType: ThreadMessage["authorType"]) => ({
+  messages: { [threadId]: [{ id: "msg_1", threadId, authorType, content: "how much is left?", toolCalls: [], attachments: [], createdAt: new Date(began + 1_999).toISOString() }] as unknown as ThreadMessage[] },
+});
 const command = (status: ToolCall["status"]): ToolCall =>
   ({ id: "c1", tool: "acp.execute", input: { title: "fetch-model big", input: { CommandLine: "fetch-model big", toolSummary: "Download the big model" } }, status });
 
@@ -18,7 +24,7 @@ test("a message that waits for a command names it, and can be sent by stopping t
   const running = run("running");
   const calls: unknown[] = [];
   const show = (runs: AgentRun[], call: ToolCall) => useHelmStore.setState({
-    runs, streaming: { m1: { threadId, runId: running.id, text: "", segments: [], toolCalls: { c1: call } } },
+    runs, ...sent("owner"), streaming: { m1: { threadId, runId: running.id, text: "", segments: [], toolCalls: { c1: call } } },
     call: (async (...args: unknown[]) => { calls.push(args); return { run: { ...running, status: "cancelled" } }; }) as never,
   });
   show([running, run("queued")], command("running"));
@@ -29,10 +35,11 @@ test("a message that waits for a command names it, and can be sent by stopping t
   expect(calls).toEqual([["runs.cancel", { runId: running.id }]]);
 });
 
-test("no message waits, or nothing is going: no row", async () => {
+test("no message of the owner waits, or nothing is going: no row", async () => {
   const running = run("running");
-  for (const [runs, call] of [[[running], command("running")], [[running, run("queued")], command("succeeded")]] as const) {
-    useHelmStore.setState({ runs: [...runs], streaming: { m1: { threadId, runId: running.id, text: "", segments: [], toolCalls: { c1: call } } } });
+  const cases = [[[running], command("running"), "owner"], [[running, run("queued")], command("succeeded"), "owner"], [[running, run("queued")], command("running"), "system"]] as const;
+  for (const [runs, call, by] of cases) {
+    useHelmStore.setState({ runs: [...runs], ...sent(by), streaming: { m1: { threadId, runId: running.id, text: "", segments: [], toolCalls: { c1: call } } } });
     const { container } = await dom.mount(<ActiveRunBar threadId={threadId} docked />);
     expect(container.querySelector("[data-run-bar=running]")).not.toBeNull();
     expect(container.querySelector("[data-message-waits]")).toBeNull();

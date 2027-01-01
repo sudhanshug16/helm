@@ -262,7 +262,7 @@ describe("ACP agent runs inside Helm", () => {
     const summaries = stream.frames
       .filter((f) => f.kind === "event" && f.event.type === "run.updated" && f.event.run.id === runId)
       .map((f) => (f as any).event.run.summary);
-    expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 0/1: Greet", "⚙ Read README.md"]));
+    expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 0/1: Greet", "Reading README.md"]));
   });
 
   test("tool calls stream live as message.tool_call under the reply's message id (start → complete)", async () => {

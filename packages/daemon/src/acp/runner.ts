@@ -3,6 +3,7 @@ import {
   ACP_DEFAULT_MODEL,
   isTerminalRunStatus,
   newId,
+  toolCallText,
   type AgentRole,
   type AgentRun,
   type Attachment,
@@ -13,7 +14,7 @@ import {
 } from "@helm/protocol";
 import { mkdirSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
-import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
+import { finalizeCancelledToolCalls, publishToolCall, statusAfterCancel } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
@@ -796,8 +797,12 @@ export class AcpRunner {
         };
         turn.toolMeta.set(id, meta);
         const prev = turn.toolCalls.get(id);
-        const status = u.status ? mapToolStatus(u.status) : (prev?.status ?? "pending");
-        const done = status === "succeeded" || status === "failed";
+        const reported = u.status ? mapToolStatus(u.status) : (prev?.status ?? "pending");
+        const status = turn.cancelled ? statusAfterCancel(reported, prev?.status) : reported;
+        const done = status === "succeeded" || status === "failed" || status === "stopped";
+        // What a call wrote so far comes as content; its result can come as both. Only the end of it is news while it runs.
+        const written = u.rawOutput === undefined && (!done || prev?.output === undefined) ? contentText(u.content) : undefined;
+        const output = written === undefined ? preview(u.rawOutput) : done ? preview(written) : written.slice(-LIVE_OUTPUT_CHARS);
         turn.toolCalls.set(id, {
           ...prev,
           id,
@@ -805,11 +810,11 @@ export class AcpRunner {
           input: { title: meta.title, ...(meta.rawInput !== undefined ? { input: preview(meta.rawInput) } : {}) },
           status: prev?.status === "blocked" && !u.status ? "blocked" : status,
           startedAt: prev?.startedAt ?? new Date().toISOString(),
-          ...(u.rawOutput !== undefined ? { output: preview(u.rawOutput) } : {}),
+          ...(output !== undefined ? { output } : {}),
           ...(done ? { finishedAt: new Date().toISOString() } : {}),
         });
         this.publishToolCall(turn, id);
-        if (u.sessionUpdate === "tool_call") this.telemetry(turn, `⚙ ${meta.title}`, true);
+        if (u.sessionUpdate === "tool_call") this.telemetry(turn, toolCallText({ ...turn.toolCalls.get(id)!, status: "running" }), true);
         return;
       }
       case "plan": {
@@ -930,6 +935,18 @@ export function updateRunSummary(core: HelmCore, turn: { runId: string; lastSumm
   } catch {
     // run finished concurrently
   }
+}
+
+/** Characters of a running call's output that are kept. */
+const LIVE_OUTPUT_CHARS = 2_000;
+
+/** The text in a tool call's content blocks. Diffs and terminals are left out. */
+function contentText(content: AcpToolCallFields["content"]): string | undefined {
+  const text = (content ?? []).flatMap((item) => {
+    const block = (item as { content?: { type?: string; text?: unknown } } | null)?.content;
+    return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
+  }).join("\n");
+  return text || undefined;
 }
 
 function mapToolStatus(s: string): ToolCallStatus {

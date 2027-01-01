@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { isTerminalRunStatus, isToolCallGoing, workGoing, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
+import { firstWaitingMessage, isTerminalRunStatus, isToolCallGoing, runningCallsText, runningCommands, toolCallName, toolCallText, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
-import { runDuration, textLabel } from "../lib/presentation";
+import { dateTime, runDuration, shortTime, textLabel } from "../lib/presentation";
 import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
@@ -28,11 +28,36 @@ export function selectLiveRun(threadId: ThreadId) {
   };
 }
 
-/** What the running run has going while the owner's next message is queued behind it. Interrupting the run would end it. */
+/** How many commands the live run of a thread has going. A message sent now does not stop them. */
+export function selectRunningCommands(threadId?: ThreadId) {
+  return (state: HelmState): number => {
+    const run = threadId && selectLiveRun(threadId)(state);
+    return run ? Object.values(state.streaming).reduce((n, item) => item.runId === run.id ? n + runningCommands(Object.values(item.toolCalls ?? {})).length : n, 0) : 0;
+  };
+}
+
+/** What `run` does right now, in words, from the calls of its live reply; its summary when those say nothing. */
+export function useRunNow(run: AgentRun | undefined): { text: string; since?: string } {
+  const live = useHelmStore(useShallow((state) => run ? Object.values(state.streaming).filter((item) => item.runId === run.id) : []));
+  return useMemo(() => {
+    if (!run) return { text: "" };
+    const summary = run.summary?.trim() || idleSummary[run.status] || "Working…";
+    if (run.status !== "running") return { text: summary };
+    const calls = live.flatMap((item) => Object.values(item.toolCalls ?? {}));
+    // The summary names the last call that started, also after it ended.
+    return runningCallsText(calls) ?? { text: calls.some((call) => toolCallText({ ...call, status: "running" }) === summary) ? "Thinking…" : summary };
+  }, [run, live]);
+}
+
+/** What the running run has going while a message of the owner is queued behind it. Interrupting the run would end it. */
 export function selectMessageWaitsFor(threadId: ThreadId) {
-  return (state: HelmState): ToolCall[] => state.runs.some((run) => run.threadId === threadId && run.status === "queued")
-    ? Object.values(state.streaming).filter((stream) => stream.threadId === threadId).flatMap((stream) => Object.values(stream.toolCalls).filter(isToolCallGoing))
-    : [];
+  return (state: HelmState): ToolCall[] => {
+    const run = selectLiveRun(threadId)(state);
+    const messages = state.messages[threadId] ?? [];
+    const first = run && firstWaitingMessage(messages, state.runs, run);
+    if (!first || !messages.slice(messages.findIndex((message) => message.id === first)).some((message) => message.authorType === "owner")) return [];
+    return Object.values(state.streaming).filter((item) => item.runId === run.id).flatMap((item) => Object.values(item.toolCalls ?? {}).filter(isToolCallGoing));
+  };
 }
 
 /** Running / waiting-for-input T3 Code watches for a thread. */
@@ -60,20 +85,26 @@ function DockedT3RunStrip({ watch, now }: { watch: T3CodeWatch; now: number }) {
   </div>;
 }
 
+function RunNow({ doing }: { doing: { text: string; since?: string } }) {
+  return <span data-run-now className="min-w-0 flex-1 truncate text-xs text-fg-2" title={doing.since ? `${doing.text}, since ${dateTime(doing.since)}` : doing.text}>
+    {doing.text}{doing.since && <span className="text-fg-3"> · since {shortTime(doing.since)}</span>}</span>;
+}
+
 const EMPTY_WATCHES: readonly T3CodeWatch[] = [];
 
 /**
  * Live run strip shown above a composer (or docked flush into the composer's top banner stack):
- * status, the agent's running summary (`Thinking…`, `⚙ tool`, `Plan 2/5`) and a Stop button.
+ * status, what the agent does (`Thinking…`, `3 commands running · Download model`, `Plan 2/5`) and a Stop button.
  * Pending secret requests render here too — even before (or after) any live run row — so the agent
  * can be unblocked.
  */
 export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: ThreadId; taskId?: TaskId; docked?: boolean }) {
   const developerMode = useIsDeveloperMode();
   const run = useHelmStore(selectLiveRun(threadId));
+  const doing = useRunNow(run);
   const machine = useHelmStore(useShallow((state) => podMachineLabel(run?.podId, state)));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
-  const waitsFor = workGoing(useHelmStore(useShallow(selectMessageWaitsFor(threadId)))).map((work) => work.label ?? work.title).join(", ");
+  const waitsFor = useHelmStore(useShallow(selectMessageWaitsFor(threadId))).map(toolCallName).join(", ");
   // A Helm run can finish while T3 Code keeps working: show those too (in Developer Mode), stacked under Helm's bar.
   const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const t3 = developerMode ? rawT3 : EMPTY_WATCHES;
@@ -108,12 +139,12 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
         {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
       </div>}
       {run && <div role="status" aria-live="polite" data-run-bar={run.status}
-        className="flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-info-soft/45 pr-2 pl-3.5 animate-fade-in">
+        className="@container flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-info-soft/45 pr-2 pl-3.5 animate-fade-in">
         <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
         {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
-        <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+        <RunNow doing={doing} />
         {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
-          className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
+          className="hidden max-w-[140px] shrink-0 truncate text-2xs text-fg-3 @min-[460px]:inline">{machine.label}</span>}
         <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
         <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
           className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
@@ -136,12 +167,12 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
       {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
     </div>}
     {run && <div role="status" aria-live="polite" data-run-bar={run.status}
-      className="flex h-9 min-w-0 items-center gap-2.5 mx-2 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
+      className="@container flex h-9 min-w-0 items-center gap-2.5 mx-2 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
       <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
       {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
-      <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+      <RunNow doing={doing} />
       {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
-        className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
+        className="hidden max-w-[140px] shrink-0 truncate text-2xs text-fg-3 @min-[460px]:inline">{machine.label}</span>}
       <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
       <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"

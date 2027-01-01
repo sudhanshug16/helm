@@ -161,7 +161,7 @@ describe("CodexAppServerRunner", () => {
     expect(res.toolCalls).toHaveLength(1);
     expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded", input: { title: "ls -la" }, output: { exitCode: 0, output: "a.ts\nb.ts\n" } });
     const summaries = events.flatMap((e) => (e.type === "run.updated" && e.run.id === runId && e.run.summary ? [e.run.summary] : []));
-    expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 1/2: Answer", "⚙ ls -la"]));
+    expect(summaries).toEqual(expect.arrayContaining(["Thinking…", "Plan 1/2: Answer", "Running ls -la"]));
     expect(core.runs.get(runId)).toMatchObject({ inputTokens: 300, cachedTokens: 200, outputTokens: 5 });
 
     const init = inbound("initialize")[0]!.m.params;

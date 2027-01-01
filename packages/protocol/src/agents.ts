@@ -2,7 +2,7 @@ import { z } from "zod";
 import { SkillEffort, SkillSlug } from "./skills";
 import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
-import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
+import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId, ulidTime } from "./ids";
 import { TaskDomain } from "./work-graph";
 
 /** Direct API providers plus `acp`: a local ACP agent harness (no API key; it brings its own login). */
@@ -199,3 +199,21 @@ export const AgentRun = z.object({
   error: z.string().optional(),
 });
 export type AgentRun = z.infer<typeof AgentRun>;
+
+/** Summary of a cancelled run that a new message cut short, as opposed to Stop. */
+export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";
+
+/**
+ * The first of `messages` (oldest first) that waits for a run queued behind the one that is going, `live`. What `live`
+ * writes stands before it, as its reply will once it is stored (`AgentRuntime.firstLeftFor`).
+ */
+export function firstWaitingMessage(
+  messages: readonly Pick<ThreadMessage, "id" | "runId" | "createdAt">[], runs: readonly Pick<AgentRun, "id" | "threadId" | "status">[],
+  live: Pick<AgentRun, "id" | "threadId">,
+): ThreadMessage["id"] | undefined {
+  const queuedAt = Math.min(...runs.filter((run) => run.threadId === live.threadId && run.status === "queued" && run.id !== live.id).map((run) => ulidTime(run.id)));
+  if (!Number.isFinite(queuedAt)) return undefined;
+  // The message that queued a run was posted right before it.
+  const wake = messages.findLast((message) => message.runId !== live.id && Date.parse(message.createdAt) <= queuedAt);
+  return wake && Date.parse(wake.createdAt) > ulidTime(live.id) ? wake.id : undefined;
+}
