@@ -446,4 +446,45 @@ describe("Company Setup — Matching, Legacy Seed, Stdio Consent, Give, Go Back 
     expect((await rpc<{ items: AppSummary[] }>(daemon, "apps.list")).items.some((a) => a.id === personalApp.summary.id)).toBe(true);
     expect(daemon.triggers.list().find((t) => t.name === "My Water Reminder")?.enabled).toBe(true);
   });
+
+  test("canGoBack is false on freshly installed unchanged items and true after a local change or company update", async () => {
+    const hub = new SetupTestHub();
+    hub.addUser("hk_sam", { userId: "usr_sam", email: "sam@co.test", name: "Sam", role: "member", appRole: "person" });
+    hub.pushSetup("Initial setup", [
+      {
+        kind: "skill",
+        itemId: "laundry-guide",
+        label: "Laundry Guide",
+        who: "everybody",
+        must: false,
+        locked: [],
+        data: { slug: "laundry-guide", title: "Laundry Guide", description: "Steps", body: "Wash cold." },
+      },
+    ]);
+
+    const { daemon } = makeDaemon(hub, "can-go-back");
+    await rpc(daemon, "hub.join", { link: hub.createJoinLink("t_gb", { email: "sam@co.test", name: "Sam", apiKey: "hk_sam" }), agreed: [] });
+
+    const initial = await rpc<CompanySetupStatus>(daemon, "company.setup.status");
+    const firstItem = initial.items.find((i) => i.itemId === "laundry-guide");
+    expect(firstItem?.canGoBack).toBe(false);
+
+    // Company publishes a second release updating the skill -> now there is a prior snapshot to go back to!
+    hub.pushSetup("Updated guide", [
+      {
+        kind: "skill",
+        itemId: "laundry-guide",
+        label: "Laundry Guide",
+        who: "everybody",
+        must: false,
+        locked: [],
+        data: { slug: "laundry-guide", title: "Laundry Guide", description: "Steps", body: "Wash cold and fold." },
+      },
+    ]);
+    await rpc(daemon, "company.setup.sync", { agreed: [] });
+
+    const updated = await rpc<CompanySetupStatus>(daemon, "company.setup.status");
+    const updatedItem = updated.items.find((i) => i.itemId === "laundry-guide");
+    expect(updatedItem?.canGoBack).toBe(true);
+  });
 });

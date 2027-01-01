@@ -8,7 +8,7 @@ import { pickFiles } from "../../lib/device-files";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Chip, Feedback, ListRow, ModalSheet, useUi } from "../ui";
-import { actionKeyFor, displayValue, present, sourceRows, type MobileAppHost } from "./types";
+import { actionKeyFor, displayValue, present, searchA11yLabel, searchPlaceholder, sourceRows, type MobileAppHost } from "./types";
 
 interface AttachedMedia {
   name: string;
@@ -109,12 +109,12 @@ function RecordPickerSheet({
       <TextInput
         value={search}
         onChangeText={setSearch}
-        placeholder={`Search ${field.label.toLowerCase()}…`}
+        placeholder={searchPlaceholder(field.label)}
         placeholderTextColor={c.muted}
         autoCapitalize="none"
         autoCorrect={false}
         style={s.input}
-        accessibilityLabel={`Search ${field.label}`}
+        accessibilityLabel={searchA11yLabel(field.label)}
       />
       {host.offline ? (
         <Banner tone="gold" title="You're offline" body="You need to be online to search for records." />

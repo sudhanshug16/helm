@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Pressable, RefreshControl, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, Image, RefreshControl, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type {
   CompanySetupItemStatus, CompanySetupStatus, ConflictResolutionAnswer, HubApprovalItem, SetupItemKind,
 } from "@helm/protocol";
 import { QuestionsCard } from "../src/components/apps/NewsAndConflicts";
 import { loadCompanyStatusCache, saveCompanyStatusCache } from "../src/components/apps/offline-cache";
-import { shortClockTime, timeAgo } from "../src/components/apps/types";
+import { formatUpdateDate, isRealUpdateWords, shortClockTime, timeAgo } from "../src/components/apps/types";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, SectionHeader, StatusDot, useUi, type Tone,
 } from "../src/components/ui";
@@ -42,9 +42,48 @@ function roleLabel(role: CompanySetupStatus["role"]): string {
   switch (role) {
     case "admin": return "Admin";
     case "editor": return "Editor";
-    case "person": return "Member";
+    case "person": return "Person";
     default: return "Not connected";
   }
+}
+
+/** Strip boilerplate no-op sync phrases (e.g. "Everything is up to date.") from update notes. */
+function cleanUpdateWords(raw: string): string {
+  return raw
+    .replace(/\bEverything is up to date[.!]?\s*/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Split a news entry into its plain-English source name and description (never "Update 2"). */
+function parseNewsEntry(entry: { release: number; at: string; words: string }): {
+  sourceName: string;
+  body: string;
+  at: string;
+} | undefined {
+  const raw = entry.words.trim();
+  const match = /^([^:\n]{2,64}):\s+(.+)$/s.exec(raw);
+  if (match) {
+    const body = cleanUpdateWords(match[2]!);
+    if (!isRealUpdateWords(body)) return undefined;
+    return {
+      sourceName: match[1]!.trim(),
+      body,
+      at: entry.at,
+    };
+  }
+  const body = cleanUpdateWords(raw);
+  if (!isRealUpdateWords(body)) return undefined;
+  return {
+    sourceName: "Company setup",
+    body,
+    at: entry.at,
+  };
+}
+
+function canItemGoBack(item: CompanySetupItemStatus): boolean {
+  if (typeof item.canGoBack === "boolean") return item.canGoBack;
+  return item.state === "removed_here" || item.state === "conflict";
 }
 
 /**
@@ -215,21 +254,16 @@ export default function CompanySettingsScreen() {
     [status?.firstSteps],
   );
 
+  const visibleNews = useMemo(
+    () => (status?.news ?? []).map(parseNewsEntry).filter((entry): entry is NonNullable<typeof entry> => Boolean(entry)),
+    [status?.news],
+  );
+
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
       <BackHeader
         title="Company"
-        subtitle={status?.connected ? `${roleLabel(status.role)}${status.release ? ` · update ${status.release}` : ""}` : "Shared apps and setup"}
-        right={
-          <Button
-            size="sm"
-            tone="primary"
-            label="Check updates"
-            loading={syncing}
-            disabled={!online || syncing}
-            onPress={() => void syncNow()}
-          />
-        }
+        subtitle={status?.connected ? roleLabel(status.role) : "Shared apps and setup"}
       />
 
       {!online ? (
@@ -254,7 +288,7 @@ export default function CompanySettingsScreen() {
       ) : null}
 
       <ScrollView
-        contentContainerStyle={s.page}
+        contentContainerStyle={[s.page, { paddingHorizontal: 14, paddingTop: 12, gap: 14 }]}
         refreshControl={
           online ? <RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} /> : undefined
         }
@@ -289,8 +323,8 @@ export default function CompanySettingsScreen() {
         ) : (
           <View style={{ gap: 18 }}>
             {/* Status summary card */}
-            <Panel>
-              <View style={s.spread}>
+            <Panel style={{ padding: 14, gap: 10 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                 <View style={s.row}>
                   <StatusDot tone="green" />
                   <Text style={s.label}>Connected · {roleLabel(status.role)}</Text>
@@ -300,15 +334,23 @@ export default function CompanySettingsScreen() {
               <Text style={s.muted}>
                 {status.release !== null
                   ? status.latestRelease !== null && status.latestRelease > status.release
-                    ? `Update ${status.latestRelease} is ready (you're on ${status.release}).`
-                    : `Up to date on release ${status.release}.`
+                    ? "A newer company update is ready."
+                    : "Up to date."
                   : "No company updates installed yet."}
               </Text>
-              {releases.length > 0 ? (
-                <View style={s.actions}>
+              <View style={s.actions}>
+                <Button
+                  size="sm"
+                  tone="primary"
+                  label="Check updates"
+                  loading={syncing}
+                  disabled={!online || syncing}
+                  onPress={() => void syncNow()}
+                />
+                {releases.length > 0 ? (
                   <Button size="sm" label="See all updates" onPress={() => setReleasesOpen(true)} />
-                </View>
-              ) : null}
+                ) : null}
+              </View>
             </Panel>
 
             {/* First steps checklist */}
@@ -357,18 +399,31 @@ export default function CompanySettingsScreen() {
                 <SectionHeader title="Waiting for approval" detail={String(approvals.length)} />
                 {approvals.map((item) => (
                   <View key={item.id} style={[s.panel, { padding: 14, gap: 10 }]}>
-                    <View style={s.spread}>
-                      <View style={{ flex: 1, gap: 2 }}>
+                    <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                         <Text style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{item.name}</Text>
-                        <Text style={s.muted}>By {item.authorName} · {timeAgo(item.submittedAt)}</Text>
+                        <Text style={s.muted}>By {item.authorName} · {formatUpdateDate(item.submittedAt)}</Text>
                       </View>
-                      <Chip label={`v${item.release}`} tone="accent" selected />
+                      <Chip label={item.release <= 1 ? "New" : "Update"} tone="accent" selected />
                     </View>
                     {item.about ? <Text style={s.body}>{item.about}</Text> : null}
                     {item.words ? <Text style={s.muted}>What changed: {item.words}</Text> : null}
                     <Text style={s.muted}>
                       Reads: {item.reads.length ? item.reads.join(", ") : "None"} · Changes: {item.writes.length ? item.writes.join(", ") : "Read-only"}
                     </Text>
+                    {item.screenshots.length > 0 ? (
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+                        {item.screenshots.map((uri, idx) => (
+                          <Image
+                            key={idx}
+                            source={{ uri }}
+                            accessibilityLabel={`${item.name} preview ${idx + 1}`}
+                            resizeMode="cover"
+                            style={{ width: 180, height: 112, borderRadius: 10, backgroundColor: c.panelAlt, borderWidth: 1, borderColor: c.line }}
+                          />
+                        ))}
+                      </ScrollView>
+                    ) : null}
                     {item.requiresApprovalReason ? (
                       <Text style={[s.muted, { color: c.gold }]}>{item.requiresApprovalReason}</Text>
                     ) : null}
@@ -394,18 +449,18 @@ export default function CompanySettingsScreen() {
               </View>
             ) : null}
 
-            {/* What's new */}
-            {status.news.length > 0 ? (
+            {/* What's new — dates and names, never "Update 2" */}
+            {visibleNews.length > 0 ? (
               <View style={{ gap: 8 }}>
                 <SectionHeader title="What's new" />
                 <View style={[s.panel, { padding: 14, gap: 10 }]}>
-                  {status.news.map((entry, idx) => (
-                    <View key={`${entry.release}-${idx}`} style={[{ gap: 3 }, idx > 0 ? s.divider : null]}>
-                      <View style={s.spread}>
-                        <Chip label={`Update ${entry.release}`} tone="accent" selected />
-                        <Text style={s.muted}>{timeAgo(entry.at)}</Text>
+                  {visibleNews.map((entry, idx) => (
+                    <View key={`${entry.sourceName}-${entry.at}-${idx}`} style={[{ gap: 3 }, idx > 0 ? s.divider : null]}>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 6 }}>
+                        <Text style={[s.label, { flexShrink: 1, minWidth: 0 }]}>{entry.sourceName}</Text>
+                        <Text style={[s.muted, { flexShrink: 0, fontSize: 12 }]}>{formatUpdateDate(entry.at)}</Text>
                       </View>
-                      <Text style={s.body}>{entry.words}</Text>
+                      <Text style={s.body}>{entry.body}</Text>
                     </View>
                   ))}
                 </View>
@@ -423,22 +478,26 @@ export default function CompanySettingsScreen() {
                     <Text style={[s.label, { fontSize: 15 }]}>{KIND_LABELS[kind] ?? kind}</Text>
                     {items.map((item, idx) => {
                       const chip = itemStateChip(item.state);
+                      const showGoBack = canItemGoBack(item);
                       return (
                         <View key={item.id} style={[s.spread, idx > 0 ? s.divider : null]}>
-                          <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
+                          <View style={{ flex: 1, gap: 4, minWidth: 0 }}>
                             <Text style={s.body} numberOfLines={2}>{item.label}</Text>
                             <View style={s.actions}>
                               <Chip label={chip.label} tone={chip.tone} selected />
                               {item.must ? <Chip label="Required" /> : null}
                             </View>
                           </View>
-                          <Button
-                            size="sm"
-                            label="Go back"
-                            loading={busyKey === `back-${item.id}`}
-                            disabled={!online || Boolean(busyKey)}
-                            onPress={() => void goBackItem(item)}
-                          />
+                          {showGoBack ? (
+                            <Button
+                              size="sm"
+                              label="Go back"
+                              loading={busyKey === `back-${item.id}`}
+                              disabled={!online || Boolean(busyKey)}
+                              onPress={() => void goBackItem(item)}
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : null}
                         </View>
                       );
                     })}
@@ -485,14 +544,14 @@ export default function CompanySettingsScreen() {
         ) : (
           <View style={{ gap: 10 }}>
             {releases.map((rel) => (
-              <Pressable key={rel.number} style={[s.panelClear, { padding: 12, gap: 4 }]}>
-                <View style={s.spread}>
-                  <Chip label={`Update ${rel.number}`} tone="accent" selected />
-                  <Text style={s.muted}>{shortClockTime(rel.at)}</Text>
+              <View key={rel.number} style={[s.panelClear, { padding: 12, gap: 4 }]}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: 6 }}>
+                  <Text style={s.label}>{rel.author || "Company setup"}</Text>
+                  <Text style={[s.muted, { fontSize: 12 }]}>{formatUpdateDate(rel.at)}</Text>
                 </View>
                 <Text style={s.body}>{rel.words || "Company update"}</Text>
-                <Text style={s.muted}>By {rel.author} · {rel.itemCount} items</Text>
-              </Pressable>
+                <Text style={s.muted}>{rel.itemCount} {rel.itemCount === 1 ? "item" : "items"}</Text>
+              </View>
             ))}
           </View>
         )}

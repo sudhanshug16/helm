@@ -19,7 +19,7 @@ import {
 } from "../../src/components/apps/offline-cache";
 import { ShareAppSheet } from "../../src/components/apps/ShareAppSheet";
 import {
-  newActionRequestId, shortClockTime, timeAgo,
+  isRealUpdateWords, newActionRequestId, shortClockTime, timeAgo,
   type ActionTrigger, type FootActionItem, type MobileAppHost, type NavEntry, type PageNavState, type RowId,
 } from "../../src/components/apps/types";
 import {
@@ -692,7 +692,7 @@ export default function AppInUseScreen() {
           </View>
         )}
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
           <Button
             size="sm"
             tone="ghost"
@@ -701,6 +701,7 @@ export default function AppInUseScreen() {
             loading={loading || refreshing}
             disabled={isOffline}
             onPress={() => void refreshAll()}
+            style={{ paddingHorizontal: 6, minWidth: 32 }}
           />
           {doc ? (
             <Button
@@ -711,6 +712,7 @@ export default function AppInUseScreen() {
                 setChangePrompt(undefined);
                 setChangeOpen(true);
               }}
+              style={{ paddingHorizontal: 9 }}
             />
           ) : null}
           {doc ? (
@@ -720,6 +722,7 @@ export default function AppInUseScreen() {
               label="⋯"
               accessibilityLabel="More options"
               onPress={() => setMoreOpen(true)}
+              style={{ paddingHorizontal: 6, minWidth: 32 }}
             />
           ) : null}
         </View>
@@ -750,7 +753,7 @@ export default function AppInUseScreen() {
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={[s.page, { paddingBottom: footActions.length > 0 ? 24 : 36 }]}
+          contentContainerStyle={[s.page, { paddingHorizontal: 14, paddingTop: 10, gap: 12, paddingBottom: footActions.length > 0 ? 24 : 36 }]}
           refreshControl={
             !isOffline ? (
               <RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll()} tintColor={c.muted} colors={[c.accent]} />
@@ -780,7 +783,7 @@ export default function AppInUseScreen() {
           ) : null}
 
           {/* Compact one-line News, Held-back & Question above the page (never on a record's page) */}
-          {!isRecordPage && summary?.news && !summary.news.dismissedAt ? (
+          {!isRecordPage && summary?.news && !summary.news.dismissedAt && isRealUpdateWords(summary.news.words) ? (
             <AppNewsBanner
               news={summary.news}
               offline={isOffline}

@@ -1,5 +1,6 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Linking, Platform, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
+import { useRouter, type Href } from "expo-router";
 import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
@@ -25,6 +26,7 @@ import {
   type ViewDraftGate,
   type ViewLinkGate,
 } from "./sandbox-gate";
+import { badgeToneFor, humanizeValue } from "../apps/types";
 import { Banner, Button, Chip, Feedback, ModalSheet, monoFont, useUi, type ButtonTone, type Tone } from "../ui";
 
 export type MobileUiActionOutcome = DaemonSystemOutput<"chats.uiAction">;
@@ -322,6 +324,7 @@ function formatCell(value: unknown, kind?: string): string {
   }
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "object") return JSON.stringify(value).slice(0, 240);
+  if (kind === "badge") return humanizeValue(String(value));
   return String(value);
 }
 
@@ -379,11 +382,11 @@ function NativeTableBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { 
               const text = formatCell(row[col.key], col.kind);
               const isNeg = col.kind === "number" && Number(row[col.key]) < 0;
               return (
-                <View key={col.key} style={{ flexDirection: "row", gap: 10 }}>
-                  <Text style={{ color: c.muted, fontSize: 12, width: 96 }} numberOfLines={1}>{col.label}</Text>
+                <View key={col.key} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+                  <Text style={{ color: c.muted, fontSize: 12, width: "34%", maxWidth: 112, flexShrink: 0 }} numberOfLines={2}>{col.label}</Text>
                   {col.kind === "badge" && text !== "—"
-                    ? <Chip label={text} tone="accent" selected />
-                    : <Text selectable style={{ flex: 1, color: isNeg ? c.gold : c.text, fontSize: 13, fontFamily: col.kind === "mono" ? monoFont : undefined }}>{text}</Text>}
+                    ? <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start" }}><Chip label={text} tone={badgeToneFor(row[col.key])} selected /></View>
+                    : <Text selectable style={{ flex: 1, minWidth: 0, color: isNeg ? c.gold : c.text, fontSize: 13, fontFamily: col.kind === "mono" ? monoFont : undefined }}>{text}</Text>}
                 </View>
               );
             })}
@@ -548,9 +551,9 @@ function NativeBlock({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx
             const isNeg = typeof item.value === "number" && item.value < 0;
             const ink = tone === "green" ? c.green : tone === "gold" ? c.gold : tone === "red" ? c.red : tone === "accent" ? c.accent : isNeg ? c.gold : c.text;
             return (
-              <View key={`${item.label}-${i}`} style={[s.panel, { padding: 12, gap: 2, flexGrow: 1, minWidth: "44%" }]}>
+              <View key={`${item.label}-${i}`} style={[s.panel, { padding: 11, gap: 2, flexGrow: 1, flexBasis: "45%", minWidth: 120 }]}>
                 <Text style={s.muted} numberOfLines={1}>{item.label}</Text>
-                <Text style={{ fontSize: 22, fontWeight: "700", color: ink }} numberOfLines={1}>
+                <Text style={{ fontSize: 21, fontWeight: "700", color: ink }} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
                   {typeof item.value === "number" ? item.value.toLocaleString() : item.value}
                 </Text>
                 {item.delta ? <Text style={[s.muted, { fontSize: 12 }]} numberOfLines={1}>{item.delta}</Text> : null}
@@ -600,6 +603,7 @@ export function UiPart({
   WebViewComponent,
   bootTimeoutMs = 5_000,
 }: MobileUiPartProps) {
+  const router = useRouter();
   const s = useUi();
   const { scheme, colors: c } = useTheme();
   const { pod } = useHelm();
@@ -608,6 +612,7 @@ export function UiPart({
   const [showText, setShowText] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [keptAppId, setKeptAppId] = useState<string>();
   const [status, setStatus] = useState<{ text: string; error?: boolean }>();
   const [pendingConfirm, setPendingConfirm] = useState<MobilePendingConfirm>();
   const [pendingLink, setPendingLink] = useState<PendingLinkRequest | null>(null);
@@ -697,6 +702,8 @@ export function UiPart({
         ? await onKeepAsApp(ui)
         : await pod.callSystem("apps.keep", { chatUiId: ui.id, name: ui.title });
       const savedName = res.summary?.name ?? res.doc?.name ?? ui.title;
+      const savedId = res.summary?.id ?? res.doc?.id;
+      if (savedId) setKeptAppId(savedId);
       setStatus({ text: `Kept as “${savedName}”.` });
     } catch (err) {
       setStatus({ text: errorText(err), error: true });
@@ -905,16 +912,20 @@ export function UiPart({
 
   return (
     <View style={[s.panel, { padding: 12, gap: 10 }]}>
-      <View style={s.spread}>
-        <View style={{ flex: 1, gap: 2 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 140, gap: 2 }}>
           <Text style={[s.label, { fontSize: 15 }]} numberOfLines={2}>{ui.title}</Text>
           {ui.kind === "mcp_app" && ui.payload.mcpServer ? (
             <Text style={[s.muted, { fontSize: 11 }]}>From {ui.payload.mcpServer}</Text>
           ) : null}
         </View>
-        <View style={s.actions}>
-          <Button size="sm" tone="ghost" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
-          <Button size="sm" tone="ghost" label="Keep as app" disabled={busy} onPress={() => void keepAsApp()} />
+        <View style={[s.actions, { flexShrink: 0 }]}>
+          <Button size="sm" tone="normal" label={showText ? "View" : "Text"} onPress={() => setShowText((v) => !v)} />
+          {keptAppId ? (
+            <Button size="sm" tone="accent" label="Open app" onPress={() => router.push(`/app/${keptAppId}` as Href)} />
+          ) : (
+            <Button size="sm" tone="normal" label="Keep as app" disabled={busy} onPress={() => void keepAsApp()} />
+          )}
         </View>
       </View>
 
@@ -943,27 +954,31 @@ export function UiPart({
       >
         {pendingConfirm ? (
           <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 10 }}>
+            <Text style={s.body}>
+              Run <Text style={{ fontWeight: "700" }}>{humanizeValue(pendingConfirm.summary.action)}</Text>
+              {pendingConfirm.summary.server !== "helm" ? ` via ${humanizeValue(pendingConfirm.summary.server)}` : ""}?
+            </Text>
             <Text style={s.muted}>Helm asks before taking any action that can make changes.</Text>
-            <View style={[s.panel, { padding: 10, gap: 6 }]}>
-              <Text style={s.label}>Action: {pendingConfirm.summary.action}</Text>
-              <Text style={{ fontFamily: monoFont, fontSize: 12, color: c.text }}>
-                Will call: {pendingConfirm.summary.server === "helm"
-                  ? pendingConfirm.summary.tool
-                  : `${pendingConfirm.summary.server} / ${pendingConfirm.summary.tool}`}
-              </Text>
-            </View>
             <View style={[s.panel, { padding: 10, gap: 4 }]}>
               <Text style={s.muted}>Values to send</Text>
               {Object.keys(pendingConfirm.summary.arguments).length ? (
                 Object.entries(pendingConfirm.summary.arguments).map(([k, v]) => (
-                  <Text key={k} style={{ fontFamily: monoFont, fontSize: 12, color: c.text }}>
-                    {k}: {typeof v === "string" ? v : JSON.stringify(v)}
-                  </Text>
+                  <View key={k} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                    <Text style={[s.muted, { width: "34%", maxWidth: 108, flexShrink: 0 }]} numberOfLines={2}>{humanizeValue(k)}</Text>
+                    <Text style={[s.body, { flex: 1, minWidth: 0, fontSize: 13 }]} selectable>
+                      {typeof v === "string" ? v : JSON.stringify(v)}
+                    </Text>
+                  </View>
                 ))
               ) : (
                 <Text style={s.muted}>No values</Text>
               )}
             </View>
+            <Text style={[s.muted, { fontSize: 11, fontFamily: monoFont }]}>
+              {pendingConfirm.summary.server === "helm"
+                ? pendingConfirm.summary.tool
+                : `${pendingConfirm.summary.server} / ${pendingConfirm.summary.tool}`}
+            </Text>
           </ScrollView>
         ) : null}
       </ModalSheet>

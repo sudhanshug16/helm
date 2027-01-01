@@ -162,31 +162,35 @@ export function PartErrorCard({
   if (state.status === "ok") return null;
 
   if (state.status === "cached" && !state.errorKind && !state.errorMessage) {
+    // Fresh online cache hits are normal live responses — never show a false "saved" warning bar.
+    if (!state.stale) return null;
+    // When offline, the sticky offline bar at the top of the screen already shows the timestamp.
+    if (host.offline) return null;
+
     const when = shortClockTime(state.fetchedAt);
+    const canRetry = state.canRetry !== false && !host.offline;
+
     return (
       <View
-        accessibilityRole="text"
+        accessibilityRole="alert"
         style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
           backgroundColor: c.goldDark,
           borderColor: c.gold + "55",
           borderWidth: 1,
           borderRadius: 12,
           paddingHorizontal: 12,
           paddingVertical: 8,
+          gap: 6,
         }}
       >
-        <Text style={{ color: c.gold, fontSize: 12, fontWeight: "700", flex: 1 }}>
-          {host.offline
-            ? `Saved from ${when || "earlier"} · offline`
-            : `Showing saved ${noun}${when ? ` from ${when}` : ""}`}
-        </Text>
-        {!host.offline && queryId ? (
-          <Button size="sm" tone="ghost" label="Refresh" onPress={() => host.retrySource(queryId)} />
-        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Text style={{ color: c.gold, fontSize: 12, fontWeight: "700", flex: 1 }}>
+            {`Showing saved ${noun}${when ? ` from ${when}` : ""}`}
+          </Text>
+          {canRetry && queryId ? (
+            <Button size="sm" tone="ghost" label="Refresh" onPress={() => host.retrySource(queryId)} />
+          ) : null}
+        </View>
       </View>
     );
   }

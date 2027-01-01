@@ -3,7 +3,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { readField, type ComponentId, type StudioDetailComponent, type StudioFormat, type StudioLink, type StudioRow } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, EmptyState, monoFont, useUi } from "../ui";
-import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
+import { PartErrorCard } from "./PartErrorCard";
 import {
   actionKeyFor, badgeToneFor, connectionForSlot, displayValue, present, sourceRows,
   type FootActionItem, type MobileAppHost,
@@ -109,16 +109,7 @@ export function DetailPart({
 
   return (
     <View style={{ gap: 10 }}>
-      {connMatch && connMatch.state !== "matched" ? (
-        <ConnectionPromptCard
-          match={connMatch}
-          offline={host.offline}
-          onBind={host.bindSlot}
-          onRefresh={host.refresh}
-        />
-      ) : null}
-
-      {state && state.status !== "ok" ? (
+      {!(connMatch && connMatch.state !== "matched") && state && state.status !== "ok" ? (
         <PartErrorCard
           host={host}
           state={state}
@@ -158,7 +149,7 @@ export function DetailPart({
                   index > 0 ? { borderTopWidth: 1, borderTopColor: c.line + "55", paddingTop: 10 } : null,
                 ]}
               >
-                <Text style={{ color: c.muted, fontSize: 13, width: 108, flexShrink: 0 }} numberOfLines={2}>
+                <Text style={{ color: c.muted, fontSize: 13, width: "36%", maxWidth: 120, flexShrink: 0 }} numberOfLines={2}>
                   {field.label}
                 </Text>
                 <View style={{ flex: 1, alignItems: "flex-start", minWidth: 0 }}>

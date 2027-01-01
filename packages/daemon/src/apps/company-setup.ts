@@ -492,9 +492,16 @@ export class CompanySetupEngine {
       }
     }
 
+    const pod = this.readPodState();
     const records = this.deps.core.setupItems.list();
     const items: CompanySetupItemStatus[] = records.map((rec) => {
-      const meta = shared.itemMeta[itemKey(rec.kind, rec.itemId)];
+      const key = itemKey(rec.kind, rec.itemId);
+      const meta = shared.itemMeta[key];
+      const hist = pod.history[key] ?? [];
+      const currentLocal = this.readLocalItem(rec.kind, rec.itemId, pod);
+      const hasDifferentPrior = hist.some((h) => !eq(h.data, currentLocal));
+      const differsFromBase = rec.base !== undefined && currentLocal !== undefined && !eq(currentLocal, rec.base);
+      const canGoBack = rec.state === "removed_here" || rec.state === "conflict" || hasDifferentPrior || differsFromBase;
       return {
         id: rec.id,
         kind: rec.kind,
@@ -503,6 +510,7 @@ export class CompanySetupEngine {
         state: rec.state,
         release: rec.release,
         must: meta?.must ?? false,
+        canGoBack,
         conflicts: rec.conflicts,
       };
     });

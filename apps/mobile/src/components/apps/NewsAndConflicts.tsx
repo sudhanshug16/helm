@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { AppNewsBannerDto, AppOrigin, Conflict, ConflictResolutionAnswer } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Feedback, useUi } from "../ui";
-import { displayValue, shortClockTime } from "./types";
+import { displayValue, formatUpdateDate, isRealUpdateWords } from "./types";
 
 /** Quiet banner shown when the person went back from a company release R. */
 export function AppHeldBackBanner({
@@ -83,7 +83,7 @@ export function AppNewsBanner({
   const c = useThemeColors();
   const [expanded, setExpanded] = useState(false);
 
-  if (news.dismissedAt) return null;
+  if (news.dismissedAt || !isRealUpdateWords(news.words)) return null;
 
   return (
     <View
@@ -118,7 +118,7 @@ export function AppNewsBanner({
 
       {expanded ? (
         <View style={{ gap: 8 }}>
-          <Text style={s.muted}>Updated {shortClockTime(news.at)}</Text>
+          <Text style={s.muted}>Updated {formatUpdateDate(news.at)}</Text>
           <View style={s.actions}>
             <Button size="sm" tone="ghost" label="See history" onPress={onSeeHistory} />
             <Button size="sm" label="Go back" disabled={offline} onPress={onGoBack} />
