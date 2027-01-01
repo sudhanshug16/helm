@@ -60,6 +60,8 @@ test("root in a pod has only what installing needs, as numbers that are nobody o
   expect(options).toMatch(/helm\.seccomp=[0-9a-f]{64}/); // So that a change in the file makes a new container.
   expect(options).toContain("--cap-drop ALL");
   expect([...options.matchAll(/--cap-add (\S+)/g)].map(([, name]) => name).sort()).toEqual(["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SYS_CHROOT"]);
+  // Services from Debian want ports below 1024, which would take another right.
+  expect(options).toContain("--sysctl net.ipv4.ip_unprivileged_port_start=0 --sysctl net.ipv4.ping_group_range=0 65535");
   expect(options).not.toMatch(/--privileged|--user |--device|--userns|podman\.sock|no-new-privileges/);
   expect(options).toContain(`-v ${join(root, "pods/u1/data")}:/data -v ${join(root, "pods/u1/workspace")}:/workspace`);
   expect(options).toContain("-p 127.0.0.1:45000:4242");

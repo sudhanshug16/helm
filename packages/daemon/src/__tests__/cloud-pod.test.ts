@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { HUB_SETTING_KEY } from "@helm/protocol";
+import { asRoot } from "../../../../deploy/cloud-pods/smoke-apart";
 import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
@@ -79,6 +80,8 @@ test("an agent in a pod is told what it has there, and to install what is missin
   });
   expect(inPod).toContain("## This computer: a Cloud Pod");
   expect(inPod).toContain("sudo apt-get install");
+  expect(inPod).toContain("Docker and Podman can't run in here");
+  expect(inPod).toMatch(/run a database as yourself, with its files in your home folder/);
   expect(inPod).toContain("the shell: kubectl. Where the job needs one and no MCP server does the same, install it.");
   expect(elsewhere).not.toContain("Cloud Pod\n");
   expect(elsewhere).toContain("the shell: kubectl. Do not try them");
@@ -93,6 +96,17 @@ test("agents have sudo in a pod, and helmd none of what root may do", () => {
   expect(image).toMatch(/^CMD \["\/usr\/local\/bin\/helm-pod-start"\]$/m);
   expect(start).toMatch(/^\/usr\/bin\/sudo \/usr\/local\/bin\/helm-packages start$/m);
   expect(start).toMatch(/^exec \/usr\/bin\/setpriv --inh-caps=-all --ambient-caps=-all \/usr\/local\/bin\/helmd$/m);
+});
+
+test("what the smoke test tries as root at the same moment are the scripts it names, whatever quotes they have", async () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "sudo"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+  const root = asRoot(async (script) => {
+    const proc = Bun.spawn(["sh", "-c", script], { env: { PATH: `${dir}:${process.env.PATH}` }, stdout: "pipe" });
+    return (await new Response(proc.stdout).text()).trim();
+  });
+  const names = Array.from({ length: 12 }, (_, i) => `it's "${i}" $HOME`);
+  expect(await Promise.all(names.map((name) => root(`sleep 0.1; printf '%s' '${name.replace("'", `'"'"'`)}'`)))).toEqual(names);
 });
 
 test("the images have every folder they are built from", () => {

@@ -6,6 +6,7 @@ import { SecretRequest, type SecretRequestStatus, type ThreadId } from "@helm/pr
 import type { z } from "zod";
 import type { SecretStore } from "../secrets";
 import type { EventHub } from "../stream/event-hub";
+import { untilStored } from "../util/until-stored";
 
 const TTL = 30 * 60_000;
 const MAX_RECENT = 200;
@@ -76,9 +77,10 @@ export class SecretRequestManager {
         finish: (result) => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", abort);
-          if (run && this.core.runs.get(run.id)?.status === "waiting_input") {
-            this.core.updateRunStatus(run.id, "running", { summary: run.summary ?? "" });
-          }
+          // What waits gets its answer also when this can't be stored.
+          if (run) void untilStored(() => {
+            if (this.core.runs.get(run.id)?.status === "waiting_input") this.core.updateRunStatus(run.id, "running", { summary: run.summary ?? "" });
+          }, () => !this.stopped);
           resolve(result);
         },
       });

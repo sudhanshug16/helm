@@ -14,6 +14,7 @@ import {
   ulid,
 } from "@helm/protocol";
 import { errorMessage, type Logger } from "../util/log";
+import { untilStored } from "../util/until-stored";
 import { withStudioTrace, type StudioLiveTracker } from "./live";
 import { sameAnchor, type StudioStore } from "./store";
 import { checkAnchor, StudioSuggestError } from "./suggest";
@@ -120,6 +121,11 @@ export class StudioAskJobs {
     for (const worker of this.workers.values()) worker.abort();
   }
 
+  /** Nobody else works on this App's edits: one whose end is not stored would look at work until a restart. */
+  private keep(turn: StudioAskTurn, signal: AbortSignal): Promise<void> {
+    return untilStored(() => this.store.putTurn(turn), () => !signal.aborted, this.logger);
+  }
+
   private async drain(appId: AppId, worker: AbortController): Promise<void> {
     const { signal } = worker;
     try {
@@ -129,7 +135,7 @@ export class StudioAskJobs {
         if (!record || !turn) return;
         turn.status = "running";
         turn.updatedAt = this.clock().toISOString();
-        this.store.putTurn(turn);
+        await this.keep(turn, signal);
         const { anchor, prompt, baseRevision } = turn;
         const trace = this.live?.begin(appId, turn.id);
         trace?.phase("loading_sources");
@@ -163,7 +169,7 @@ export class StudioAskJobs {
           trace?.error(e);
           trace?.finish("failed");
           this.logger?.warn("studio ask failed", { area: "studio", appId, turnId: turn.id, phase: trace?.trace.phase, error: errorMessage(e) });
-          this.store.putTurn({ ...turn, status: "failed", error: failure(e), updatedAt: this.clock().toISOString() });
+          await this.keep({ ...turn, status: "failed", error: failure(e), updatedAt: this.clock().toISOString() }, signal);
         }
       }
     } finally {

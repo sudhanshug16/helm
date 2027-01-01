@@ -340,6 +340,8 @@ async function checkInstalling({ run }: Pod): Promise<void> {
   await run("sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends cron redis-server");
   check("a service that was installed starts, as a user of its own", (await run("sudo service redis-server start >/dev/null; sleep 1; redis-cli ping; ps -o user= -C redis-server 2>/dev/null || stat -c %U /proc/$(pidof redis-server)")).replace(/\s+/g, " ") === "PONG redis");
   check("and root can end it", (await run("sudo kill $(pidof redis-server); sleep 1; pidof redis-server || echo ended")) === "ended");
+  check("its user can't open what is in the home folder, as agents are told", (await run("sudo -u redis ls /data/home 2>&1 || true")).includes("Permission denied"));
+  check("a service can have a port below 1024", (await run("sudo -u redis setsid -f redis-server --port 80 --save '' >/dev/null 2>&1 </dev/null; sleep 1; redis-cli -p 80 ping; redis-cli -p 80 shutdown nosave")) === "PONG");
   check("a program that runs as another group does", (await run("echo '0 0 1 1 * true' | crontab - && crontab -l && crontab -r")) === "0 0 1 1 * true");
   await run("sudo touch /etc/smoke");
 }

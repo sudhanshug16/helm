@@ -345,6 +345,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     options: [
       ...everyContainer(rec, firstUserOf(rec.number).pod, memoryLimit), "--ip", podAddress(rec), "--add-host", `public-browser:${browserAddress(rec)}`, ...hubHost(rec),
       ...ROOT_MAY.flatMap((capability) => ["--cap-add", capability]), "--security-opt", `seccomp=${seccompFile}`,
+      // Only in the pod's own network: nginx and others from Debian want port 80, and ping works without the right to send any packet.
+      "--sysctl", "net.ipv4.ip_unprivileged_port_start=0", "--sysctl", "net.ipv4.ping_group_range=0 65535",
       "--label", `helm.seccomp=${sha256Hex(POD_SECCOMP)}`, // The path stays the same when the file changes.
       "--label", `helm.disk=${diskLimit}`, // `prepare` sets it, so another one needs a new container too.
       "--init", "--cpus", cpuLimit, "--pids-limit", POD_MAX_PROCESSES,

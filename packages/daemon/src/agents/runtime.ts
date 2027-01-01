@@ -49,6 +49,7 @@ import { hasPromptContent, inlineAttachments, withAttachments, type AttachmentRe
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
+import { untilStored } from "../util/until-stored";
 import { chatInstructions, routeChat } from "./chat-routing";
 import { modelForTurn } from "./default-agent";
 import {
@@ -944,11 +945,8 @@ export class AgentRuntime {
       };
     } catch (e) {
       const err = this.internalError(e, { run: run.id, stop: stop.signal, timeout, caller: input.signal, timeoutMs });
-      const now = core.runs.get(run.id);
-      if (now && !isTerminalRunStatus(now.status)) {
-        if (err.reason === "cancelled") core.updateRunStatus(run.id, "cancelled", { summary: `${input.purpose} cancelled` });
-        else core.updateRunStatus(run.id, "failed", { error: err.message.slice(0, 1000) });
-      }
+      if (err.reason === "cancelled") this.end(run.id, "cancelled", { summary: `${input.purpose} cancelled` });
+      else this.end(run.id, "failed", { error: err.message.slice(0, 1000) });
       logger.warn("internal completion failed", { area: "internal", purpose: input.purpose, runId: run.id, backend: backend?.mode ?? backends[0]?.mode, reason: err.reason, error: err.message.slice(0, 500) });
       throw err;
     } finally {
@@ -1205,10 +1203,17 @@ export class AgentRuntime {
   }
 
   private fail(runId: string, e: unknown): void {
-    const { core } = this.deps;
     this.states.delete(runId);
-    const run = core.runs.get(runId);
-    if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
+    this.end(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
+  }
+
+  /** A run that nothing works on any more must not stay open: its chat would look busy, and its pod never be idle, until a restart. */
+  private end(runId: string, status: "failed" | "cancelled", extra: { summary?: string; error?: string }): void {
+    const { core, logger } = this.deps;
+    void untilStored(() => {
+      const run = core.runs.get(runId);
+      if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, status, extra);
+    }, () => !!this.unsubscribe, logger);
   }
 
   /**

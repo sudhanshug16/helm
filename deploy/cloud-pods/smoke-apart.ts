@@ -17,18 +17,14 @@ const HOST_FOLDERS = { data: "/srv/helm/pods", workspace: "/srv/helm/workspaces"
 const text = async (command: ReturnType<typeof $>) => (await command.text()).trim();
 const settle = (test: () => Promise<boolean>) => test().catch(() => false);
 
+/** As root in the pod, whatever quotes `script` has. Nothing is kept in the pod, so that several can run at once. */
+export const asRoot = (run: Pod["run"]): Pod["run"] => (script) => run(`sudo bash -c '${script.replaceAll("'", `'\\''`)}'`);
+
 /** `hub` is what pods may reach on this machine, and `own` are its addresses. */
 export async function checkApart(pod: Pod, other: Pod, { hub, own, check }: { hub: string; own: string[]; check: Check }): Promise<void> {
   const mark = `smoke-${randomBytes(6).toString("hex")}`;
   await other.run(`echo secret > /data/${mark} && echo secret > /workspace/${mark} && (exec -a ${mark} sleep 3000 >/dev/null 2>&1 &)`);
-  const users = {
-    helm: (script: string) => pod.run(script),
-    // In a file, so that the script can have quotes of any kind.
-    root: async (script: string) => {
-      await pod.run(`cat > /tmp/smoke.sh <<'SMOKE'\n${script}\nSMOKE`);
-      return pod.run("sudo bash /tmp/smoke.sh");
-    },
-  };
+  const users = { helm: pod.run, root: asRoot(pod.run) };
   // Answers on every address of the machine, also the IPv6 ones.
   const service = Bun.serve({ hostname: "::", port: 0, fetch: () => new Response("of the machine") });
   const inside = await privateNetwork();
