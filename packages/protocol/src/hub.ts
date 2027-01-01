@@ -14,6 +14,8 @@ import { ThreadLinkKind } from "./thread-links";
 export const HUB_SETTING_KEY = "integration.hub";
 /** Default secret reference for the hub API key (never stored inline). */
 export const DEFAULT_HUB_API_KEY_REF = "secret:hub_api_key";
+/** A key to a Hub, of a person (`hk_`) or of its server (`hka_`). It opens the whole account and goes to that Hub only. */
+export const isHubKey = (key: string): boolean => /^hka?_/.test(key.trim());
 
 /**
  * Whether the agents Helm runs on this computer may use the Hub's AI accounts: only where the computer has no working

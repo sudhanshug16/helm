@@ -22,6 +22,7 @@ import {
   type DictationStatus,
   type DictationTranscribeResult,
   dictationPolishKeySecret,
+  isHubKey,
 } from "@helm/protocol";
 import type { ToolRegistry } from "../agents/tool-registry";
 import type { SecretStore } from "../secrets";
@@ -317,12 +318,13 @@ export class DictationService {
     } catch { /* ignore */ }
   }
 
-  private resolveKey(secretName: string, envNames: readonly string[]): { value: string; source: string } | undefined {
+  /** This computer's own key for a vendor. Never a Hub key, which `helm hub setup` puts in OPENAI_API_KEY and GEMINI_API_KEY. */
+  private vendorKey(secretName: string, envNames: readonly string[]): { value: string; source: string } | undefined {
     const fromVault = this.deps.secrets.resolveRef(`secret:${secretName}`);
-    if (fromVault) return { value: fromVault, source: `secret:${secretName}` };
+    if (fromVault && !isHubKey(fromVault)) return { value: fromVault, source: `secret:${secretName}` };
     for (const envName of envNames) {
       const val = this.env[envName]?.trim();
-      if (val) return { value: val, source: `env:${envName}` };
+      if (val && !isHubKey(val)) return { value: val, source: `env:${envName}` };
     }
     return undefined;
   }
@@ -331,21 +333,21 @@ export class DictationService {
   private route(provider: HubProxiedDictationProvider): DictationRoute | undefined {
     const proxy = this.deps.getHubProxyOverride?.(provider);
     if (proxy) return { baseUrl: proxy.baseUrl.replace(/\/+$/, ""), apiKey: proxy.apiKey, source: "Helm Hub proxy" };
-    const key = this.resolveKey(PROVIDER_KEYS[provider].secret, PROVIDER_KEYS[provider].env);
+    const key = this.vendorKey(PROVIDER_KEYS[provider].secret, PROVIDER_KEYS[provider].env);
     return key && { baseUrl: DIRECT_BASE[provider], apiKey: key.value, source: key.source };
   }
 
   /**
    * Where each polish provider would go. An address the person typed gets only the key saved for that address:
-   * not the Hub's, and not their OpenAI key, which is for OpenAI (and `helm hub setup` puts a Hub key in OPENAI_API_KEY).
+   * not the Hub's, and not their OpenAI key, which is for OpenAI.
    */
   private polishRoutes(config: DictationConfig): Record<PolishProvider, DictationRoute | undefined> {
     const custom = customPolishUrl(config);
-    const customKey = custom ? this.resolveKey(dictationPolishKeySecret(custom), []) : undefined;
-    const anthropicKey = this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
+    const customKey = custom && this.deps.secrets.resolveRef(`secret:${dictationPolishKeySecret(custom)}`);
+    const anthropicKey = this.vendorKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
     return {
       groq: this.route("groq"),
-      openai: custom ? { baseUrl: custom, apiKey: customKey?.value ?? "", source: customKey?.source ?? "no key" } : this.route("openai"),
+      openai: custom ? { baseUrl: custom, apiKey: customKey || "", source: customKey ? "own key" : "no key" } : this.route("openai"),
       gemini: this.route("gemini"),
       anthropic: anthropicKey && { baseUrl: "https://api.anthropic.com", apiKey: anthropicKey.value, source: anthropicKey.source },
     };

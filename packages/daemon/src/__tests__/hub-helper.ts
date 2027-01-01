@@ -42,7 +42,10 @@ export function fakeVendor(req: Request): Response {
       { type: "message_stop" },
     ]);
   }
-  if (path.includes("responses")) return sse([{ type: "response.completed", response: { id: "r", model: "gpt-6.3-astra", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage } }]);
+  if (path.includes("responses")) {
+    const item = { type: "message", content: [{ type: "output_text", text }] };
+    return sse([{ type: "response.output_item.done", item }, { type: "response.completed", response: { id: "r", model: "gpt-6.3-astra", output: [item], usage } }]);
+  }
   return Response.json({ response: { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 100 } } });
 }
 

@@ -21,7 +21,7 @@ test("an invite, a computer without an AI login, a phone by its code, and a last
   /** An answer of the vendor that never ends, while it is held. */
   let hold = false, held = Promise.withResolvers<void>(), vendorHungUp = Promise.withResolvers<void>();
   const hub = createHubServer({
-    dataDir: join(root, "hub"), env: {}, log: () => {},
+    dataDir: join(root, "hub"), env: {}, log: () => {}, finishAnswersMs: 50,
     fetch: async (req, init) => {
       if (new URL(req.url).hostname === "127.0.0.1") return fetch(req, init);
       if (!hold) return fakeVendor(req);

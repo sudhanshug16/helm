@@ -44,6 +44,7 @@ import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolD
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
+import { modelForTurn } from "./default-agent";
 import {
   INTERNAL_FALLBACK_ORDER,
   InternalCompleteError,
@@ -519,7 +520,7 @@ export class AgentRuntime {
     const session = this.acp?.sessionInfo(threadId);
     return {
       run,
-      harness: role ? this.harnessFor(role) : "unknown",
+      harness: role ? this.harnessFor(state?.role ?? role) : "unknown",
       ...(session ? { session } : {}),
       text: text.slice(-LIVE_TEXT_CHARS),
       toolCalls: [...calls.values()],
@@ -977,7 +978,8 @@ export class AgentRuntime {
       await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
       const run = ready();
       if (!run) return;
-      const original = core.getRole(run.agentId);
+      const saved = core.getRole(run.agentId);
+      const original = saved && { ...saved, modelConfig: await modelForTurn(saved.modelConfig, this.deps.llm) };
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");

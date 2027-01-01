@@ -21,8 +21,8 @@ import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 export type Harness = Exclude<AcpPreset, "custom">;
 export type HubAgentType = "claude" | "codex" | "antigravity";
 
-/** A Hub provider this computer may use now, or why not in words for the chat. `unreachable`: the Hub said so earlier, but does not answer now. */
-export type HubAgentProvider = { ready: true; url: string; apiKey: string; unreachable?: string } | { ready: false; message: string };
+/** A Hub provider this computer may use now, or why not in words for the chat. `unreachable`: the Hub said so earlier, but does not answer now. `absent`: it has none for this person. */
+export type HubAgentProvider = { ready: true; url: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true };
 
 /** What the Hub client offers here. */
 export interface HubAgents {

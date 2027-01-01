@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, type AcpPreset, type HubAccountKind, type HubConfigPatch } from "@helm/protocol";
+import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, type AcpPreset, type HubAccountKind, type HubConfigPatch, type ModelConfig } from "@helm/protocol";
 import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer } from "../../../hub/src/server";
-import { LlmRouter } from "../llm/router";
+import { LlmRouter, type HubLlm } from "../llm/router";
+import { SecretStore } from "../secrets";
 import { cleanupDirs, startDaemon, until } from "./helpers";
 import { fakeVendor, installFakeCli, makeMember } from "./hub-helper";
 
@@ -153,6 +154,70 @@ describe("agents on the Hub's accounts", () => {
     await s.configure({ agentMode: "never" });
     expect(router.canServe(DEFAULT_FLAGSHIP_MODEL)).toBe(false);
   }, 30_000);
+
+  test("a new person without a harness gets an answer from whatever the company has", async () => {
+    const s = await setup({ accounts: ["codex"], connect: false });
+    const { core, runtime } = s.t.daemon;
+    const { invite } = await s.admin("POST", "/api/admin/users", { email: "new@example.com" });
+    expect(await s.t.rpc("hub.join", { link: invite.url })).toMatchObject({ connected: true });
+    const id = s.thread("codex"), userId = s.hub.store.getUserByEmail("new@example.com")!.id;
+    const ask = async () => {
+      const run = await runtime.waitForRun((await s.t.rpc("threads.send", { threadId: id, content: "hello" })).runId);
+      return [run.status, run.model, run.error ?? core.threads.transcript(id).filter((m) => m.runId === run.id && m.authorType === "agent").map((m) => m.content).join()];
+    };
+    expect(await ask()).toEqual(["completed", "gpt-6.2-sol", "paid by subscription"]);
+    // What syncs to the person's other computers is not touched.
+    expect(core.getRole(core.getDefaultRoleId()!)!.modelConfig).toEqual(DEFAULT_FLAGSHIP_MODEL);
+
+    // The reason is that of the vendor the company has.
+    s.hub.store.updateUser(userId, { limit5hUsd: 0 });
+    await s.later();
+    expect(await ask()).toEqual(["failed", "gpt-6.2-sol", expect.stringContaining("Your 5-hour budget on the Hub is used up")]);
+    s.hub.store.updateUser(userId, { limit5hUsd: null });
+
+    // Claude is what Helm starts with, so it is used once the company has it. (`ok`: the scripted Anthropic API here.)
+    const claude = s.hub.store.createProvider({ slug: "team-claude", name: "claude", type: "claude" });
+    s.hub.store.createProviderAccount({ providerId: claude.id, label: "seat", email: "seat@example.com", accountId: "acct", accessToken: "oauth_seat" });
+    await s.later();
+    expect(await ask()).toEqual(["completed", DEFAULT_FLAGSHIP_MODEL.model, "ok"]);
+
+    // A model that somebody chose is not replaced.
+    const helm = core.getRole(core.getDefaultRoleId()!)!;
+    core.upsertRole({ id: helm.id, role: { ...helm, modelConfig: { provider: "gemini", model: "gemini-4-neon" } } });
+    expect(await ask()).toEqual(["failed", "gemini-4-neon", "Your Hub has no Antigravity for you. Whoever runs the Hub can add it."]);
+  }, 30_000);
+
+  test("a Hub key that `helm hub setup` put in the shell is never sent to a vendor", async () => {
+    const shell = { OPENAI_API_KEY: "hk_FROM_SHELL", GEMINI_API_KEY: "hk_FROM_SHELL", ANTHROPIC_API_KEY: "hka_FROM_SHELL" };
+    const secrets = new SecretStore(undefined, shell);
+    const calls: { url: string; headers: string }[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const req = new Request(input as string, init);
+      calls.push({ url: req.url, headers: JSON.stringify([...req.headers]) });
+      return fakeVendor(req);
+    }) as typeof fetch;
+    const hub: HubLlm = {
+      agentMode: () => "own_first", refreshLlm: async () => {},
+      llmRoute: (provider) => provider === "openai" ? { ready: true, baseUrl: "https://hub.test/p/codex/v1", apiKey: "hk_PERSON" } : { ready: false, message: "no", absent: true },
+    };
+    const ask = (router: LlmRouter, config: ModelConfig) => router.complete({ system: "", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], config });
+    const configs: ModelConfig[] = [DEFAULT_FLAGSHIP_MODEL, { provider: "openai", model: "m" }, { provider: "openai", model: "m", apiKeyEnvOrRef: "env:OPENAI_API_KEY" }, { provider: "gemini", model: "m" }];
+
+    const alone = new LlmRouter({ secrets, fetch: fetchImpl });
+    for (const config of configs) {
+      expect(alone.canServe(config)).toBe(false);
+      await expect(ask(alone, config)).rejects.toThrow();
+    }
+    expect(calls).toEqual([]);
+    const joined = new LlmRouter({ secrets, fetch: fetchImpl, hub });
+    for (const config of configs.slice(1, 3)) await ask(joined, config);
+    expect(calls.map((c) => [c.url, c.headers.includes("hk_PERSON")])).toEqual([["https://hub.test/p/codex/v1/responses", true], ["https://hub.test/p/codex/v1/responses", true]]);
+    // A real key behind it still counts, and an address named together with the key gets that key.
+    secrets.set("openai_api_key", "sk-own");
+    await ask(alone, configs[1]!);
+    await ask(alone, { ...configs[2]!, baseUrl: "https://hub.test/p/other/v1" });
+    expect(calls.slice(2).map((c) => [c.url, /(sk-own|hk_FROM_SHELL)/.exec(c.headers)?.[0]])).toEqual([["https://api.openai.com/v1/responses", "sk-own"], ["https://hub.test/p/other/v1/responses", "hk_FROM_SHELL"]]);
+  });
 
   test("a direct API key of the computer goes first; one the vendor refuses gives way to the Hub", async () => {
     const s = await setup();

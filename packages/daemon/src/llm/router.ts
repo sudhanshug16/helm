@@ -1,4 +1,4 @@
-import type { HubAgentMode, InternalCloudProvider, ModelProvider } from "@helm/protocol";
+import { isHubKey, type HubAgentMode, type InternalCloudProvider, type ModelProvider } from "@helm/protocol";
 import { isLoginError } from "../acp/access";
 import type { SecretStore } from "../secrets";
 import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
@@ -22,7 +22,8 @@ export interface LlmRouterOptions {
 
 /** Vendors whose API Helm Hub can stand in for. */
 export type HubProxiedLlmProvider = "anthropic" | "openai" | "gemini" | "openrouter";
-export type HubLlmRoute = { ready: true; baseUrl: string; apiKey: string; unreachable?: string } | { ready: false; message: string };
+/** `absent`: the Hub has nothing of the kind for this person. Without it, what it has can't be used right now. */
+export type HubLlmRoute = { ready: true; baseUrl: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true };
 
 export interface HubLlm {
   agentMode(): HubAgentMode;
@@ -117,6 +118,15 @@ export class LlmRouter {
     return !cred.missing && !!cred.apiKey;
   }
 
+  /** Whether `config` is answered now, may be later (the Hub has it, but not at the moment, or did not say yet), or never. */
+  async reach(config: LlmRequest["config"]): Promise<"now" | "later" | "never"> {
+    const viaHub = this.mayUseHub(config);
+    if (viaHub) await this.opts.hub?.refreshLlm(10_000);
+    if (this.canServe(config)) return "now";
+    const route = viaHub ? this.opts.hub?.llmRoute(config.provider as HubProxiedLlmProvider) : undefined;
+    return route && !route.ready && !route.absent ? "later" : "never";
+  }
+
   /** The Hub comes into question: its kind of API, no address of its own, and no own key that goes first. */
   private mayUseHub(config: LlmRequest["config"]): boolean {
     const mode = this.opts.hub?.agentMode() ?? "never";
@@ -128,14 +138,15 @@ export class LlmRouter {
   private ownKey(config: LlmRequest["config"]): Credential {
     if (config.apiKeyEnvOrRef) {
       try {
-        return { apiKey: this.opts.secrets.resolveRef(config.apiKeyEnvOrRef) };
+        const apiKey = this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
+        return { apiKey: config.baseUrl ? apiKey : vendorKey(apiKey) };
       } catch (e) {
         return { missing: (e as Error).message };
       }
     }
     // A key found by the vendor's name only ever goes to that vendor, not to an address in the config.
     const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as keyof typeof CLOUD_CREDENTIAL_REFS] ?? []);
-    return { apiKey: refs.map((ref) => this.opts.secrets.resolveRef(ref)).find((key) => key) };
+    return { apiKey: refs.map((ref) => vendorKey(this.opts.secrets.resolveRef(ref))).find((key) => key) };
   }
 
   private credential(config: LlmRequest["config"]): Credential {
@@ -145,6 +156,9 @@ export class LlmRouter {
     return route && !own.apiKey ? { missing: route.message } : own;
   }
 }
+
+/** `helm hub setup` puts the person's Hub key in OPENAI_API_KEY and GEMINI_API_KEY. It opens their account, and is not for a vendor. */
+const vendorKey = (key: string | undefined): string | undefined => (key && isHubKey(key) ? undefined : key);
 
 function envPricing(): Record<string, Price> {
   const raw = process.env.HELM_MODEL_PRICING;

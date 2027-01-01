@@ -29,7 +29,7 @@ Once a computer is connected to the Hub (**Settings → Helm Hub**), the agents 
 | The Hub, then its own logins | The Hub is used first, and the computer's login when the Hub cannot help. |
 | Only its own logins | The Hub's accounts are never used here. |
 
-Helm picks the provider by its type (`claude` for Claude Code and the Anthropic API, `codex` for Codex and the OpenAI API, `antigravity` for Gemini CLI and the Gemini API), the first one the person may use that is ready. When none is there, one is paused, or a budget is used up, the chat says so. Antigravity's own CLI (`agy`) and OpenCode can only be pointed at another address in their settings files, so Helm runs them with their own login only.
+Helm picks the provider by its type (`claude` for Claude Code and the Anthropic API, `codex` for Codex and the OpenAI API, `antigravity` for Gemini CLI and the Gemini API), the first one the person may use that is ready. When none is there, one is paused, or a budget is used up, the chat says so. On a computer without any harness Helm starts with Claude through the Anthropic API. As long as nobody has chosen another model there, and the Hub has no Claude for the person, OpenAI's or else Gemini's best model answers instead. The run says which one it was; the model shown for Helm stays the saved one. Antigravity's own CLI (`agy`) and OpenCode can only be pointed at another address in their settings files, so Helm runs them with their own login only.
 
 Each pod tells the others which harnesses it can run, and by whose login (`capabilities.harnesses`).
 
@@ -161,6 +161,8 @@ Pass `--provider <slug>` if you have multiple providers of the same type (e.g., 
 | **Codex (`codex`)** | `~/.codex/config.toml` (`model_provider = "helm"` + managed `# >>> helm-hub >>>` `[model_providers.helm]` block with `wire_api = "responses"`) | Routes Responses API & live `/models` directly to `https://<hub>/p/<slug>/v1`. |
 | **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
 | **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<your-hub-api-key>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your Hub API key) and any OpenAI SDK. |
+
+Helm itself never takes a Hub key from `OPENAI_API_KEY` or `GEMINI_API_KEY` for a key of the vendor, so it is not sent to OpenAI or Google.
 
 #### Clean rollback (`helm hub unsetup`)
 

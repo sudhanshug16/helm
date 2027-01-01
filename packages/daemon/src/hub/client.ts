@@ -916,7 +916,7 @@ export class HubClient implements HubAgents, HubLlm {
     if (ready) return { ready: true, url: `${base.url}/p/${ready.slug}`, apiKey: base.apiKey, unreachable: this.providers?.error };
     if (items[0]) return { ready: false, message: `${items[0].access!.message}${whenAgain(items[0].access!.resetAt, new Date(this.now()))}` };
     if (!this.providers?.list) return { ready: false, message: this.providers?.error ?? "Helm Hub has not answered yet." };
-    return { ready: false, message: `Your Hub has no ${AGENT_LABEL[type]} for you. Whoever runs the Hub can add it.` };
+    return { ready: false, message: `Your Hub has no ${AGENT_LABEL[type]} for you. Whoever runs the Hub can add it.`, absent: true };
   }
 
   /** Where a direct API call to `provider` goes on the Hub, from its last answer (`undefined`: no Hub for it). */
@@ -927,7 +927,7 @@ export class HubClient implements HubAgents, HubLlm {
     const known = type && this.knownProvider(type);
     if (known?.ready) return { ready: true, baseUrl: `${known.url}${suffix}`, apiKey: known.apiKey, unreachable: known.unreachable };
     if (this.providers?.list?.vendors.includes(provider)) return { ready: true, baseUrl: `${base.url}/proxy/llm/${provider}${suffix}`, apiKey: base.apiKey, unreachable: this.providers.error };
-    return known ?? { ready: false, message: `Your Hub has no ${provider} for you. Whoever runs the Hub can add it.` };
+    return known ?? { ready: false, message: `Your Hub has no ${provider} for you. Whoever runs the Hub can add it.`, absent: true };
   }
 
   async refreshLlm(maxAgeMs: number): Promise<void> {

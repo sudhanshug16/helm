@@ -383,6 +383,22 @@ describe("Helm Dictation service", () => {
     }
   });
 
+  test("a Hub key that `helm hub setup` put in the shell is no vendor's key", async () => {
+    const core = new HelmCore({ path: ":memory:" });
+    try {
+      const calls: string[] = [];
+      const env = { OPENAI_API_KEY: "hk_FROM_SHELL", GEMINI_API_KEY: "hk_FROM_SHELL", ANTHROPIC_API_KEY: "hka_FROM_SHELL" }, secrets = new SecretStore(undefined, env);
+      const svc = new DictationService({ core, secrets, env, retryDelayMs: 1, fetch: (async (input: string) => { calls.push(String(input)); return Response.json({ text: "ship it" }); }) as unknown as typeof fetch });
+      const { status } = svc.setConfig({ provider: "openai" });
+      expect(status.providers.filter((p) => ["openai", "gemini"].includes(p.id)).map((p) => p.available)).toEqual([false, false]);
+      expect(status.polishAvailable).toBe(false);
+      await expect(svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 })).rejects.toThrow();
+      expect(calls).toEqual([]);
+    } finally {
+      core.close();
+    }
+  });
+
   describe("a polish address the person typed", () => {
     const POLISH_URL = "https://polish.other.example/v1";
     const HUB = "https://hub.test/proxy/dictation";
