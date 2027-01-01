@@ -239,7 +239,7 @@ async function checkCloudHost(ctx: HubContext, host: StoredCloudHost): Promise<S
   return ctx.store.syncCloud.updateCloudHost(host.id, { ...patch, lastHealthAt: new Date().toISOString() }) ?? host;
 }
 
-/** Longer than Docker waits before it kills a container. */
+/** Longer than Podman waits before it kills a container. */
 const STOP_TIMEOUT_MS = 45_000;
 /** That, and the time a container may take to answer after its start. */
 const RESTART_TIMEOUT_MS = 120_000;
