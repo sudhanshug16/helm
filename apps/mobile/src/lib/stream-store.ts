@@ -1,6 +1,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingText, type AgentRun, type HelmStreamEvent, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  isTerminalRunStatus, NOBODY, REPLICATION_EVENT_LIMIT, RUN_CHECKING_TEXT, runningCallsText, runWaitingText,
+  type AgentRun, type ChatUi, type HelmStreamEvent, type MessageOrder, type PodId, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
 import { localTimezone } from "./timezone";
@@ -14,7 +15,14 @@ export interface LiveStream {
   messageId: string;
   runId: string;
   text: string;
+  /** Tool calls with the character offset in `text` where each appeared (matches `LiveMessage.tools`). */
+  tools: { at: number; call: ToolCall }[];
+  /** Convenience flat view of `tools.map(t => t.call)` kept in sync for callers. */
   toolCalls: ToolCall[];
+  /** Interleaved text/tool order matching stored `ThreadMessage.order`. */
+  order?: MessageOrder;
+  /** Inline UIs emitted for this live reply via `message.ui` or `message.live`. */
+  uis?: ChatUi[];
   startedAt: number;
   updatedAt: number;
   /** The connection dropped: text is missing here unless the pod sends `message.live` (pods before it do not). */
@@ -48,6 +56,10 @@ export interface StreamSnapshot {
   awayPods: readonly string[];
   /** Runs the connected pod holds still until the Hub answers (`run.checking`). */
   checkingRunIds: readonly string[];
+  /** Inline UIs received live (`message.ui`) per thread so they appear before `chats.uis` refetches. */
+  uisByThread: Record<string, ChatUi[]>;
+  /** Live computer move for an active turn before its first message from the new pod arrives. */
+  movedByThread: Record<string, { runId: string; from: PodId; to: PodId; back: boolean; seen: PodId[] }>;
   summaryAt?: number;
 }
 
@@ -60,6 +72,10 @@ export interface ThreadLive {
   /** What the run does right now, in words (`runningCallsText`), and when the oldest of its commands started. */
   doing?: { text: string; since?: string };
   pendingSecrets: SecretRequest[];
+  /** Live inline UIs received for this thread. */
+  uis: ChatUi[];
+  /** Live computer switch for the active turn, if it moved mid-run. */
+  moved?: { from: PodId; to: PodId; back: boolean };
 }
 
 export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_input"] as const;
@@ -146,6 +162,7 @@ export class HelmStreamStore {
       lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
       pendingSecrets: [], threads: active ? { active } : {},
       badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {}, awayPods: [], checkingRunIds: [],
+      uisByThread: {}, movedByThread: {},
     };
   }
 
@@ -223,45 +240,114 @@ export class HelmStreamStore {
     switch (event.type) {
       case "message.delta": {
         const entry = state.streamingByThread[event.threadId];
+        const added = (entry && entry.messageId === event.messageId && entry.cut ? " […] " : "") + event.delta;
         const next: LiveStream = entry && entry.messageId === event.messageId
-          ? { ...entry, text: entry.text + (entry.cut ? " […] " : "") + event.delta, updatedAt: now, cut: undefined }
-          : { messageId: event.messageId, runId: event.runId, text: event.delta, toolCalls: [], startedAt: now, updatedAt: now };
+          ? {
+              ...entry,
+              text: entry.text + added,
+              order: appendTextOrder(entry.order, added.length),
+              updatedAt: now,
+              cut: undefined,
+            }
+          : {
+              messageId: event.messageId,
+              runId: event.runId,
+              text: event.delta,
+              tools: [],
+              toolCalls: [],
+              order: event.delta.length ? [{ text: event.delta.length }] : undefined,
+              startedAt: now,
+              updatedAt: now,
+            };
         this.set({ ...state, streamingByThread: { ...state.streamingByThread, [event.threadId]: next } });
         return;
       }
       case "message.live": {
         const streamingByThread: Record<string, LiveStream> = {};
+        let uisByThread = state.uisByThread;
         // The newest reply of a thread comes last.
-        for (const { threadId, runId, messageId, text, tools } of event.messages) {
+        for (const { threadId, runId, messageId, text, tools, order, uis } of event.messages) {
           const entry = state.streamingByThread[threadId];
           const known = entry?.messageId === messageId ? entry : undefined;
-          const toolCalls = tools.map(({ call }) => {
+          const mappedTools = tools.map(({ at, call }) => {
             const had = known?.toolCalls.find((candidate) => candidate.id === call.id);
             // The pod leaves out large values. Those of a finished call no longer change.
-            return call.omitted && had && call.finishedAt && had.finishedAt === call.finishedAt ? had : call;
+            const merged = call.omitted && had && call.finishedAt && had.finishedAt === call.finishedAt ? had : call;
+            return { at, call: merged };
           });
-          streamingByThread[threadId] = { messageId, runId, text, toolCalls, startedAt: known?.startedAt ?? now, updatedAt: now };
+          const mergedUis = uis?.length ? mergeUiList(known?.uis, uis) : known?.uis;
+          if (uis?.length) {
+            uisByThread = { ...uisByThread, [threadId]: mergeUiList(uisByThread[threadId], uis) };
+          }
+          streamingByThread[threadId] = {
+            messageId,
+            runId,
+            text,
+            tools: mappedTools,
+            toolCalls: mappedTools.map((t) => t.call),
+            ...(order?.length && { order }),
+            ...(mergedUis?.length && { uis: mergedUis }),
+            startedAt: known?.startedAt ?? now,
+            updatedAt: now,
+          };
         }
-        if (event.messages.length || Object.keys(state.streamingByThread).length) this.set({ ...state, streamingByThread });
+        if (event.messages.length || Object.keys(state.streamingByThread).length) {
+          this.set({ ...state, streamingByThread, uisByThread });
+        }
         return;
       }
       case "message.tool_call": {
         const entry = state.streamingByThread[event.threadId];
         const base: LiveStream = entry && entry.messageId === event.messageId
           ? entry
-          : { messageId: event.messageId, runId: event.runId, text: "", toolCalls: [], startedAt: now, updatedAt: now };
-        const index = base.toolCalls.findIndex((call) => call.id === event.toolCall.id);
-        const toolCalls = index === -1
-          ? [...base.toolCalls, event.toolCall]
-          : base.toolCalls.map((call, position) => position === index ? event.toolCall : call);
-        this.set({ ...state, streamingByThread: { ...state.streamingByThread, [event.threadId]: { ...base, toolCalls, updatedAt: now } } });
+          : { messageId: event.messageId, runId: event.runId, text: "", tools: [], toolCalls: [], startedAt: now, updatedAt: now };
+        const index = base.tools.findIndex((item) => item.call.id === event.toolCall.id);
+        const at = typeof event.at === "number" ? event.at : base.text.length;
+        const tools = index === -1
+          ? [...base.tools, { at, call: event.toolCall }]
+          : base.tools.map((item, position) => position === index ? { ...item, call: event.toolCall } : item);
+        const order = index === -1 ? appendToolOrder(base.order, event.toolCall.id, base.text.length) : base.order;
+        this.set({
+          ...state,
+          streamingByThread: {
+            ...state.streamingByThread,
+            [event.threadId]: { ...base, tools, toolCalls: tools.map((t) => t.call), order, updatedAt: now },
+          },
+        });
+        return;
+      }
+      case "message.ui": {
+        const ui = event.ui;
+        const existingUis = state.uisByThread[ui.threadId];
+        const nextThreadUis = mergeUiList(existingUis, [ui]);
+        let streamingByThread = state.streamingByThread;
+        const live = streamingByThread[ui.threadId];
+        if (live && (!ui.runId || ui.runId === live.runId)) {
+          streamingByThread = {
+            ...streamingByThread,
+            [ui.threadId]: { ...live, uis: mergeUiList(live.uis, [ui]), updatedAt: now },
+          };
+        }
+        this.set({
+          ...state,
+          streamingByThread,
+          uisByThread: { ...state.uisByThread, [ui.threadId]: nextThreadUis },
+        });
         return;
       }
       case "message.created": {
         const message = event.message;
         const entry = state.streamingByThread[message.threadId];
-        if (entry && (message.id === entry.messageId || message.authorType === "agent")) {
-          this.set({ ...state, streamingByThread: without(state.streamingByThread, message.threadId) });
+        const moved = state.movedByThread[message.threadId];
+        const clearMoved = moved && message.authorType === "agent" && message.podId === moved.to;
+        if ((entry && (message.id === entry.messageId || message.authorType === "agent")) || clearMoved) {
+          this.set({
+            ...state,
+            streamingByThread: entry && (message.id === entry.messageId || message.authorType === "agent")
+              ? without(state.streamingByThread, message.threadId)
+              : state.streamingByThread,
+            movedByThread: clearMoved ? without(state.movedByThread, message.threadId) : state.movedByThread,
+          });
         }
         // Older pods announce a message in a task's thread without the thread, whose unread count it raised.
         this.expectThread(message.threadId, () => true);
@@ -347,8 +433,20 @@ export class HelmStreamStore {
     const streamingByThread = terminal && (!live || live.runId === run.id)
       ? without(state.streamingByThread, run.threadId)
       : state.streamingByThread;
+    let movedByThread = state.movedByThread;
+    if (terminal) {
+      if (movedByThread[run.threadId]?.runId === run.id) movedByThread = without(movedByThread, run.threadId);
+    } else if (active && active.id === run.id && active.podId && run.podId && active.podId !== run.podId && active.podId !== NOBODY && run.podId !== NOBODY) {
+      const prevMoved = movedByThread[run.threadId];
+      const seen = prevMoved?.runId === run.id ? prevMoved.seen : [active.podId];
+      const back = seen.includes(run.podId);
+      movedByThread = {
+        ...movedByThread,
+        [run.threadId]: { runId: run.id, from: active.podId, to: run.podId, back, seen: back ? seen : [...seen, run.podId] },
+      };
+    }
     this.set(withBadges({
-      ...state, activeRunsByThread, queuedRunsByThread, streamingByThread,
+      ...state, activeRunsByThread, queuedRunsByThread, streamingByThread, movedByThread,
       lastRunByThread: { ...state.lastRunByThread, [run.threadId]: run },
     }));
   }
@@ -594,16 +692,40 @@ export class HelmStreamStore {
 
   /** Derived live view of one thread. */
   threadLive(threadId: string | undefined, snapshot = this.snapshot): ThreadLive {
-    if (!threadId) return { pendingSecrets: [] };
+    if (!threadId) return NO_THREAD;
     return selectThreadLive(snapshot, threadId);
   }
 }
 
 const reason = (error: unknown) => error instanceof Error ? error.message : "Summary refresh failed";
 
+function appendTextOrder(order: MessageOrder | undefined, len: number): MessageOrder | undefined {
+  if (len <= 0) return order;
+  if (!order?.length) return [{ text: len }];
+  const last = order.at(-1)!;
+  if ("text" in last) return [...order.slice(0, -1), { text: last.text + len }];
+  return [...order, { text: len }];
+}
+
+function appendToolOrder(order: MessageOrder | undefined, toolId: string, textLen: number): MessageOrder {
+  const base = order?.length ? order : (textLen > 0 ? [{ text: textLen }] : []);
+  return [...base, { tool: toolId }];
+}
+
+function mergeUiList(existing: readonly ChatUi[] | undefined, incoming: readonly ChatUi[]): ChatUi[] {
+  if (!existing?.length) return [...incoming];
+  const byId = new Map<string, ChatUi>();
+  for (const ui of existing) byId.set(ui.id, ui);
+  for (const ui of incoming) byId.set(ui.id, ui);
+  return [...byId.values()];
+}
+
+const EMPTY_UIS: ChatUi[] = [];
+
 export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): ThreadLive {
   const live = snapshot.streamingByThread[threadId];
   const doing = live && runningCallsText(live.toolCalls);
+  const movedRaw = snapshot.movedByThread[threadId];
   return {
     live,
     activeRun: snapshot.activeRunsByThread[threadId],
@@ -611,10 +733,12 @@ export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): Th
     queuedRuns: snapshot.queuedRunsByThread[threadId],
     doing,
     pendingSecrets: snapshot.pendingSecrets.filter((request) => request.threadId === threadId),
+    uis: snapshot.uisByThread[threadId] ?? EMPTY_UIS,
+    ...(movedRaw && { moved: { from: movedRaw.from, to: movedRaw.to, back: movedRaw.back } }),
   };
 }
 
-const NO_THREAD: ThreadLive = { pendingSecrets: [] };
+const NO_THREAD: ThreadLive = { pendingSecrets: [], uis: EMPTY_UIS };
 
 /** Reads one thread's live view, returning the same object until something in that thread changes. */
 export function threadLiveReader(store: Pick<HelmStreamStore, "getSnapshot">, threadId: string | undefined): () => ThreadLive {
@@ -626,9 +750,26 @@ export function threadLiveReader(store: Pick<HelmStreamStore, "getSnapshot">, th
     if (snapshot === seen) return view;
     seen = snapshot;
     const next = selectThreadLive(snapshot, threadId);
-    // Streamed text can be long and is a new object only when it changed. The rest is also new after each summary refresh.
-    const same = next.live === view.live && JSON.stringify({ ...next, live: undefined }) === JSON.stringify({ ...view, live: undefined });
-    if (!same) view = next;
+    const sameSecrets = next.pendingSecrets.length === view.pendingSecrets.length
+      && (next.pendingSecrets.every((req, i) => req === view.pendingSecrets[i])
+        || JSON.stringify(next.pendingSecrets) === JSON.stringify(view.pendingSecrets));
+    const sameMoved = next.moved?.from === view.moved?.from
+      && next.moved?.to === view.moved?.to
+      && next.moved?.back === view.moved?.back;
+    const stabilized: ThreadLive = {
+      ...next,
+      pendingSecrets: sameSecrets ? view.pendingSecrets : next.pendingSecrets,
+      ...(sameMoved ? (view.moved ? { moved: view.moved } : {}) : next.moved ? { moved: next.moved } : {}),
+    };
+    // Streamed text and inline UIs can be large and keep object identity unless changed.
+    // The rest comes fresh from each summary refresh, so compare by value to avoid needless re-renders.
+    const same = stabilized.live === view.live
+      && stabilized.uis === view.uis
+      && stabilized.pendingSecrets === view.pendingSecrets
+      && stabilized.moved === view.moved
+      && JSON.stringify({ ...stabilized, live: undefined, uis: undefined, pendingSecrets: undefined, moved: undefined })
+        === JSON.stringify({ ...view, live: undefined, uis: undefined, pendingSecrets: undefined, moved: undefined });
+    if (!same) view = stabilized;
     return view;
   };
 }

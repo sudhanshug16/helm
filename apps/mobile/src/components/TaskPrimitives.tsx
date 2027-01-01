@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CiStatus, Project, Task, TaskPriority, TaskStatus } from "@helm/protocol";
 import { Banner, Button, Chip, StatusDot, VoiceWaveform, useUi, type Tone } from "./ui";
-import { formatElapsed } from "./ThreadPrimitives";
+import { formatElapsed } from "./chat";
 import { useDictation } from "../lib/helm";
 import { useThemeColors } from "../lib/theme";
 

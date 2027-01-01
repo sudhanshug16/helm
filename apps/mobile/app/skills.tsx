@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { SkillEffort, SkillSlug, slugifySkillName, type Skill } from "@helm/protocol";
-import { MarkdownText } from "../src/components/MarkdownText";
+import { MarkdownText } from "../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, monoFont, useUi,
 } from "../src/components/ui";

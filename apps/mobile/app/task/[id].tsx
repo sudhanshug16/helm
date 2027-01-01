@@ -6,7 +6,7 @@ import {
   PendingId, runOnOf, TASK_STATUS_TRANSITIONS, type AgentRole, type Breadcrumb, type BreadcrumbKind, type Project, type ProjectId, type RpcInput, type RunOn, type Task,
   type TaskId, type TaskPriority, type TaskStatus, type Thread, type ThreadId,
 } from "@helm/protocol";
-import { MarkdownText, safeLinkUrl } from "../../src/components/MarkdownText";
+import { MarkdownText, safeLinkUrl, ThreadConversation } from "../../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, ModalSheet, SectionHeader, SegmentedControl, StatusDot, useUi,
 } from "../../src/components/ui";
@@ -15,7 +15,6 @@ import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
 import { CiBadge, PRIORITY_TONE, ProjectPill, TASK_STATUS_LABEL, TaskStatusPill } from "../../src/components/TaskPrimitives";
 import { RunOnSheet } from "../../src/components/ComposerSheets";
-import { ThreadConversation } from "../../src/components/ThreadConversation";
 
 const PRIORITIES: TaskPriority[] = ["urgent", "high", "normal", "low"];
 

@@ -113,6 +113,9 @@ export class ChatSync implements StreamPod {
       case "message.created":
         this.store.save({ messages: [event.message] });
         return;
+      case "message.ui":
+        this.store.saveUis([event.ui]);
+        return;
       case "run.started":
       case "run.updated":
       case "run.finished": {

@@ -1,0 +1,886 @@
+import { Fragment, memo, useMemo, useState, type ReactNode } from "react";
+import { Image, Linking, Modal, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
+import { useRouter, type Href } from "expo-router";
+import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
+import { copyText } from "../../lib/clipboard";
+import { pod } from "../../lib/helm";
+import { useThemeColors, type ThemeColors } from "../../lib/theme";
+import { monoFont } from "../ui";
+
+/* ------------------------------------------------------------------------ */
+/* Pure GFM parser (tables, task lists, strikethrough, images, helm://)     */
+/* ------------------------------------------------------------------------ */
+
+export type InlineNode =
+  | { type: "text"; text: string }
+  | { type: "bold"; children: InlineNode[] }
+  | { type: "italic"; children: InlineNode[] }
+  | { type: "strike"; children: InlineNode[] }
+  | { type: "code"; text: string }
+  /** `url` is `null` when the target uses a disallowed scheme (rendered as plain text). */
+  | { type: "link"; url: string | null; children: InlineNode[] }
+  /** `src` is `null` when the target uses a disallowed scheme (rendered as alt text). */
+  | { type: "image"; src: string | null; alt: string };
+
+export interface MarkdownListItem {
+  text: string;
+  /** Set for GFM task list items (`- [x]`, `- [ ]`). */
+  checked?: boolean;
+}
+
+export type TableAlign = "left" | "center" | "right";
+
+export type MarkdownBlock =
+  | { type: "heading"; level: 1 | 2 | 3; text: string }
+  | { type: "paragraph"; text: string }
+  | { type: "code"; lang?: string; code: string; /** Fence not closed yet (streaming). */ open?: boolean }
+  | { type: "quote"; text: string }
+  | { type: "list"; ordered: boolean; start: number; items: MarkdownListItem[] }
+  | { type: "table"; headers: string[]; alignments: TableAlign[]; rows: string[][] }
+  | { type: "image"; src: string | null; alt: string }
+  | { type: "rule" };
+
+/** Lightweight parse counter used by tests/benchmarks to prove zero re-parsing of history during streaming. */
+export const markdownParseStats = {
+  blocks: 0,
+  inline: 0,
+  reset() {
+    this.blocks = 0;
+    this.inline = 0;
+  },
+};
+
+const FENCE = /^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)\s*$/;
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const QUOTE = /^\s{0,3}>\s?(.*)$/;
+const BULLET = /^\s{0,3}[-*+]\s+(.*)$/;
+const ORDERED = /^\s{0,3}(\d{1,9})[.)]\s+(.*)$/;
+const TASK_PREFIX = /^\[([ xX])\]\s+(.*)$/;
+const CONTINUATION = /^\s{2,}\S/;
+const STANDALONE_IMAGE = /^\s*!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)\s*$/;
+
+const TABLE_SEP_CELL = /^:?-+:?$/;
+
+/** Split a GFM table row into trimmed cells, respecting `\|` escapes and inline `` `code` `` spans. */
+function splitTableCells(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && trimmed[i + 1] === "|" && !inCode) {
+      current += "|";
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseTableSeparator(line: string): TableAlign[] | null {
+  if (!line.includes("|") && !line.includes("-")) return null;
+  const cells = splitTableCells(line);
+  if (!cells.length) return null;
+  const aligns: TableAlign[] = [];
+  for (const raw of cells) {
+    const cell = raw.replace(/\s+/g, "");
+    if (!cell || !TABLE_SEP_CELL.test(cell) || !cell.includes("-")) return null;
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    aligns.push(left && right ? "center" : right ? "right" : "left");
+  }
+  return aligns;
+}
+
+function startsTable(lines: readonly string[], index: number): TableAlign[] | null {
+  if (index + 1 >= lines.length) return null;
+  const header = lines[index]!;
+  const sep = lines[index + 1]!;
+  if (!header.includes("|") || !sep.includes("-")) return null;
+  const aligns = parseTableSeparator(sep);
+  if (!aligns) return null;
+  const headers = splitTableCells(header);
+  if (headers.length === 0 || (headers.length === 1 && !header.trim().includes("|"))) return null;
+  return aligns;
+}
+
+const startsBlock = (lines: readonly string[], index: number) => {
+  const line = lines[index]!;
+  return (
+    FENCE.test(line) ||
+    HEADING.test(line) ||
+    RULE.test(line) ||
+    QUOTE.test(line) ||
+    BULLET.test(line) ||
+    ORDERED.test(line) ||
+    STANDALONE_IMAGE.test(line) ||
+    startsTable(lines, index) !== null
+  );
+};
+
+function parseListItem(raw: string, ordered: boolean): MarkdownListItem {
+  if (!ordered) {
+    const task = TASK_PREFIX.exec(raw);
+    if (task) return { text: task[2]!, checked: task[1]!.toLowerCase() === "x" };
+  }
+  return { text: raw };
+}
+
+/** Splits GitHub-flavored Markdown into blocks: headings, tables, fenced code, quotes, lists/tasks, images, rules, and paragraphs. */
+export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
+  markdownParseStats.blocks += 1;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index]!;
+    if (!line.trim()) { index++; continue; }
+
+    const fence = FENCE.exec(line);
+    if (fence) {
+      const marker = fence[1]!;
+      const body: string[] = [];
+      index++;
+      let closed = false;
+      while (index < lines.length) {
+        const candidate = lines[index]!;
+        if (candidate.trim().startsWith(marker[0]!.repeat(marker.length)) && /^\s{0,3}(`{3,}|~{3,})\s*$/.test(candidate)) {
+          closed = true;
+          index++;
+          break;
+        }
+        body.push(candidate);
+        index++;
+      }
+      blocks.push({ type: "code", ...(fence[2] && { lang: fence[2] }), code: body.join("\n"), ...(!closed && { open: true }) });
+      continue;
+    }
+
+    const tableAligns = startsTable(lines, index);
+    if (tableAligns) {
+      const headers = splitTableCells(lines[index]!);
+      const colCount = Math.max(headers.length, tableAligns.length);
+      const normHeaders = Array.from({ length: colCount }, (_, i) => headers[i] ?? "");
+      const alignments: TableAlign[] = Array.from({ length: colCount }, (_, i) => tableAligns[i] ?? "left");
+      index += 2;
+      const rows: string[][] = [];
+      while (index < lines.length) {
+        const candidate = lines[index]!;
+        if (!candidate.trim() || !candidate.includes("|") || FENCE.test(candidate) || HEADING.test(candidate) || QUOTE.test(candidate)) break;
+        const cells = splitTableCells(candidate);
+        rows.push(Array.from({ length: colCount }, (_, i) => cells[i] ?? ""));
+        index++;
+      }
+      blocks.push({ type: "table", headers: normHeaders, alignments, rows });
+      continue;
+    }
+
+    if (RULE.test(line)) {
+      blocks.push({ type: "rule" });
+      index++;
+      continue;
+    }
+
+    const heading = HEADING.exec(line);
+    if (heading) {
+      blocks.push({ type: "heading", level: Math.min(3, heading[1]!.length) as 1 | 2 | 3, text: heading[2]! });
+      index++;
+      continue;
+    }
+
+    const img = STANDALONE_IMAGE.exec(line);
+    if (img) {
+      blocks.push({ type: "image", alt: img[1]!.trim(), src: safeImageUrl(img[2]!) });
+      index++;
+      continue;
+    }
+
+    if (QUOTE.test(line)) {
+      const body: string[] = [];
+      while (index < lines.length && QUOTE.test(lines[index]!)) {
+        body.push(QUOTE.exec(lines[index]!)![1]!);
+        index++;
+      }
+      blocks.push({ type: "quote", text: body.join("\n") });
+      continue;
+    }
+
+    const bullet = BULLET.exec(line);
+    const ordered = ORDERED.exec(line);
+    if (bullet || ordered) {
+      const isOrdered = !bullet;
+      const pattern = isOrdered ? ORDERED : BULLET;
+      const items: MarkdownListItem[] = [];
+      const start = isOrdered ? Number(ordered![1]) : 1;
+      while (index < lines.length) {
+        const current = lines[index]!;
+        const match = pattern.exec(current);
+        if (match) {
+          items.push(parseListItem(isOrdered ? match[2]! : match[1]!, isOrdered));
+        } else if (items.length && CONTINUATION.test(current) && !FENCE.test(current)) {
+          items[items.length - 1]!.text += ` ${current.trim()}`;
+        } else {
+          break;
+        }
+        index++;
+      }
+      blocks.push({ type: "list", ordered: isOrdered, start, items });
+      continue;
+    }
+
+    const body: string[] = [];
+    while (index < lines.length && lines[index]!.trim() && (body.length === 0 || !startsBlock(lines, index))) {
+      body.push(lines[index]!);
+      index++;
+    }
+    blocks.push({ type: "paragraph", text: body.join("\n") });
+  }
+  return blocks;
+}
+
+const SAFE_WEB_LINK = /^(https?:\/\/[^\s]+|mailto:[^\s]+|tel:[+\d][\d\s().-]*)$/i;
+const SAFE_SLACK_LINK = /^slack:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/i;
+const SAFE_DATA_IMAGE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_POD_ATTACHMENT = /^\/api\/attachments\/[A-Za-z0-9._~/%-]+$/;
+
+/**
+ * Returns the URL when it uses an allowed scheme (`https:`, `http:`, `mailto:`, `tel:`, `slack://`,
+ * or validated `helm://` chat/join links), else `null`.
+ */
+export function safeLinkUrl(url: string): string | null {
+  const trimmed = url.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (SAFE_WEB_LINK.test(trimmed)) return trimmed;
+  if (SAFE_SLACK_LINK.test(trimmed)) return trimmed;
+  if (/^helm:\/\//i.test(trimmed)) {
+    if (parseChatDebugUri(trimmed) || parseHubJoinLink(trimmed)) return trimmed;
+    return null;
+  }
+  return null;
+}
+
+/** Returns an allowed image source (`data:image/*`, pod `/api/attachments/*`, or `http(s)://`), else `null`. */
+export function safeImageUrl(url: string): string | null {
+  const trimmed = url.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (SAFE_DATA_IMAGE.test(trimmed)) return trimmed;
+  if (SAFE_POD_ATTACHMENT.test(trimmed) && !trimmed.includes("..")) return trimmed;
+  if (/^https?:\/\/[^\s]+$/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+const ESCAPABLE = /[\\`*_~[\]()#>!+.-]/;
+const isSpace = (char: string | undefined) => char === undefined || /\s/.test(char);
+const isWord = (char: string | undefined) => char !== undefined && /[A-Za-z0-9]/.test(char);
+
+function findItalicEnd(text: string, from: number, marker: string): number {
+  for (let index = from; index < text.length; index++) {
+    const char = text[index];
+    if (char === "`") {
+      const close = text.indexOf("`", index + 1);
+      if (close !== -1) { index = close; continue; }
+    }
+    if (char !== marker) continue;
+    if (text[index + 1] === marker) { index++; continue; }
+    if (isSpace(text[index - 1])) continue;
+    if (marker === "_" && isWord(text[index + 1])) continue;
+    return index;
+  }
+  return -1;
+}
+
+/** Parses inline `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, `![alt](src)`, `[text](url)`, and bare links (`https://`, `helm://`, `slack://`). */
+export function parseInline(text: string): InlineNode[] {
+  markdownParseStats.inline += 1;
+  return parseInlineInner(text);
+}
+
+function parseInlineInner(text: string): InlineNode[] {
+  const nodes: InlineNode[] = [];
+  let buffer = "";
+  const flush = () => {
+    if (buffer) nodes.push({ type: "text", text: buffer });
+    buffer = "";
+  };
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index]!;
+    const next = text[index + 1];
+    if (char === "\\" && next !== undefined && ESCAPABLE.test(next)) {
+      buffer += next;
+      index += 2;
+      continue;
+    }
+    if (char === "`") {
+      const close = text.indexOf("`", index + 1);
+      if (close > index + 1) {
+        flush();
+        nodes.push({ type: "code", text: text.slice(index + 1, close) });
+        index = close + 1;
+        continue;
+      }
+    }
+    if (char === "~" && next === "~") {
+      const close = text.indexOf("~~", index + 2);
+      if (close > index + 2 && !isSpace(text[index + 2]) && !isSpace(text[close - 1])) {
+        flush();
+        nodes.push({ type: "strike", children: parseInlineInner(text.slice(index + 2, close)) });
+        index = close + 2;
+        continue;
+      }
+    }
+    if ((char === "*" || char === "_") && next === char) {
+      const marker = char + char;
+      const close = text.indexOf(marker, index + 2);
+      if (close > index + 2 && !isSpace(text[index + 2]) && (char === "*" || !isWord(text[index - 1]))) {
+        flush();
+        nodes.push({ type: "bold", children: parseInlineInner(text.slice(index + 2, close)) });
+        index = close + 2;
+        continue;
+      }
+    }
+    if ((char === "*" || char === "_") && next !== char && !isSpace(next) && (char === "*" || !isWord(text[index - 1]))) {
+      const close = findItalicEnd(text, index + 1, char);
+      if (close > index + 1) {
+        flush();
+        nodes.push({ type: "italic", children: parseInlineInner(text.slice(index + 1, close)) });
+        index = close + 1;
+        continue;
+      }
+    }
+    if (char === "!" && next === "[") {
+      const match = /^!\[([^\]\n]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/.exec(text.slice(index));
+      if (match) {
+        flush();
+        nodes.push({ type: "image", alt: match[1]!.trim(), src: safeImageUrl(match[2]!) });
+        index += match[0].length;
+        continue;
+      }
+    }
+    if (char === "[") {
+      const match = /^\[([^\]\n]+)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/.exec(text.slice(index));
+      if (match) {
+        flush();
+        nodes.push({ type: "link", url: safeLinkUrl(match[2]!), children: parseInlineInner(match[1]!) });
+        index += match[0].length;
+        continue;
+      }
+    }
+    if ((char === "h" || char === "H" || char === "s" || char === "S") && !isWord(text[index - 1])) {
+      const match = /^(?:https?|helm|slack):\/\/[^\s<>()[\]]+/i.exec(text.slice(index));
+      if (match) {
+        const url = match[0].replace(/[.,;:!?'"]+$/, "");
+        const safe = safeLinkUrl(url);
+        if (safe) {
+          flush();
+          nodes.push({ type: "link", url: safe, children: [{ type: "text", text: url }] });
+          index += url.length;
+          continue;
+        }
+      }
+    }
+    buffer += char;
+    index++;
+  }
+  flush();
+  return nodes;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Bounded LRU parse cache (settled messages never re-parse on scroll/word) */
+/* ------------------------------------------------------------------------ */
+
+interface ParsedMarkdownDoc {
+  blocks: MarkdownBlock[];
+  inlines: Map<string, InlineNode[]>;
+}
+
+const MAX_CACHE_ENTRIES = 300;
+const MAX_CACHE_TEXT_CHARS = 24_000;
+const docCache = new Map<string, ParsedMarkdownDoc>();
+
+function buildDoc(text: string): ParsedMarkdownDoc {
+  const blocks = parseMarkdownBlocks(text);
+  const inlines = new Map<string, InlineNode[]>();
+  const cacheInline = (s: string) => {
+    if (!inlines.has(s)) inlines.set(s, parseInline(s));
+  };
+  for (const block of blocks) {
+    switch (block.type) {
+      case "heading":
+      case "paragraph":
+      case "quote":
+        cacheInline(block.text);
+        break;
+      case "list":
+        for (const item of block.items) cacheInline(item.text);
+        break;
+      case "table":
+        for (const h of block.headers) cacheInline(h);
+        for (const r of block.rows) for (const cell of r) cacheInline(cell);
+        break;
+    }
+  }
+  return { blocks, inlines };
+}
+
+function getParsedDoc(text: string, cached: boolean): ParsedMarkdownDoc {
+  if (!cached || text.length > MAX_CACHE_TEXT_CHARS) return buildDoc(text);
+  const hit = docCache.get(text);
+  if (hit) {
+    docCache.delete(text);
+    docCache.set(text, hit);
+    return hit;
+  }
+  const built = buildDoc(text);
+  if (docCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = docCache.keys().next().value;
+    if (oldest !== undefined) docCache.delete(oldest);
+  }
+  docCache.set(text, built);
+  return built;
+}
+
+export function clearMarkdownCache(): void {
+  docCache.clear();
+}
+
+/* ------------------------------------------------------------------------ */
+/* Link & image helpers                                                     */
+/* ------------------------------------------------------------------------ */
+
+export function resolveImageUri(src: string | null): string | null {
+  if (!src) return null;
+  if (src.startsWith("/api/attachments/")) {
+    const base = pod.getSnapshot().url;
+    return base ? `${base}${src}` : null;
+  }
+  return src;
+}
+
+function openLinkDefault(url: string, router: ReturnType<typeof useRouter>) {
+  const debug = parseChatDebugUri(url);
+  if (debug) {
+    if (debug.kind === "thread") router.push(`/thread/${debug.threadId}` as Href);
+    else router.push(`/studio/${debug.appId}` as Href);
+    return;
+  }
+  if (/^helm:\/\/join\b/i.test(url) && parseHubJoinLink(url)) {
+    router.push({ pathname: "/join", params: { link: url } } as Href);
+    return;
+  }
+  void Linking.openURL(url).catch(() => undefined);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Renderer                                                                 */
+/* ------------------------------------------------------------------------ */
+
+function Inline({
+  nodes, c, onLink,
+}: {
+  nodes: InlineNode[];
+  c: ThemeColors;
+  onLink: (url: string) => void;
+}) {
+  return (
+    <>
+      {nodes.map((node, position) => {
+        switch (node.type) {
+          case "text":
+            return <Fragment key={position}>{node.text}</Fragment>;
+          case "bold":
+            return <Text key={position} style={{ fontWeight: "700" }}><Inline nodes={node.children} c={c} onLink={onLink} /></Text>;
+          case "italic":
+            return <Text key={position} style={{ fontStyle: "italic" }}><Inline nodes={node.children} c={c} onLink={onLink} /></Text>;
+          case "strike":
+            return (
+              <Text key={position} style={{ textDecorationLine: "line-through", color: c.muted }}>
+                <Inline nodes={node.children} c={c} onLink={onLink} />
+              </Text>
+            );
+          case "code":
+            return (
+              <Text key={position} style={{ fontFamily: monoFont, backgroundColor: c.panelAlt, color: c.text, fontSize: 13 }}>
+                {` ${node.text} `}
+              </Text>
+            );
+          case "image": {
+            const label = node.alt || "Image";
+            const resolved = resolveImageUri(node.src);
+            return resolved ? (
+              <Text
+                key={position}
+                accessibilityRole="link"
+                accessibilityLabel={`Image: ${label}`}
+                style={{ color: c.accent, textDecorationLine: "underline" }}
+                onPress={() => onLink(resolved)}
+              >
+                {`[${label}]`}
+              </Text>
+            ) : (
+              <Text key={position} style={{ color: c.muted }}>{`[${label}]`}</Text>
+            );
+          }
+          case "link": {
+            const children = <Inline nodes={node.children} c={c} onLink={onLink} />;
+            const url = node.url;
+            return url ? (
+              <Text
+                key={position}
+                accessibilityRole="link"
+                style={{ color: c.accent, textDecorationLine: "underline" }}
+                onPress={() => onLink(url)}
+              >
+                {children}
+              </Text>
+            ) : (
+              <Text key={position}>{children}</Text>
+            );
+          }
+        }
+      })}
+    </>
+  );
+}
+
+function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: boolean }) {
+  const c = useThemeColors();
+  const [copied, setCopied] = useState(false);
+  return (
+    <View style={{ backgroundColor: c.panel, borderColor: c.line, borderWidth: 1, borderRadius: 12, overflow: "hidden" }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          backgroundColor: c.panelAlt,
+          borderBottomWidth: 1,
+          borderBottomColor: c.line,
+        }}
+      >
+        <Text style={{ color: c.muted, fontSize: 11, fontWeight: "700" }}>{lang || "code"}{open ? " …" : ""}</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={copied ? "Copied code" : "Copy code"}
+          hitSlop={8}
+          onPress={() => void copyText(code).then((ok) => {
+            if (!ok) return;
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          })}
+        >
+          <Text style={{ color: copied ? c.green : c.accent, fontSize: 12, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
+        </Pressable>
+      </View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ padding: 10 }}>
+        <Text selectable style={{ fontFamily: monoFont, fontSize: 12.5, lineHeight: 18, color: c.text }}>{code}</Text>
+      </ScrollView>
+    </View>
+  );
+}
+
+function MarkdownImageBlock({ src, alt, onLink }: { src: string | null; alt: string; onLink: (url: string) => void }) {
+  const c = useThemeColors();
+  const { width } = useWindowDimensions();
+  const [failed, setFailed] = useState(false);
+  const [lightbox, setLightbox] = useState(false);
+  const resolved = resolveImageUri(src);
+  const label = alt || "Image";
+  const maxImgWidth = Math.max(180, Math.min(460, width - 48));
+
+  if (!resolved || failed) {
+    return (
+      <Pressable
+        disabled={!resolved}
+        accessibilityRole={resolved ? "link" : undefined}
+        accessibilityLabel={`Image: ${label}`}
+        onPress={() => { if (resolved) onLink(resolved); }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          alignSelf: "flex-start",
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: c.line,
+          backgroundColor: c.panelAlt,
+        }}
+      >
+        <Text style={{ color: c.muted, fontSize: 12 }}>▣</Text>
+        <Text numberOfLines={1} style={{ color: resolved ? c.accent : c.muted, fontSize: 13 }}>{label}</Text>
+      </Pressable>
+    );
+  }
+
+  return (
+    <>
+      <Pressable
+        accessibilityRole="imagebutton"
+        accessibilityLabel={`View image: ${label}`}
+        onPress={() => setLightbox(true)}
+        style={{
+          alignSelf: "flex-start",
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: c.line,
+          backgroundColor: c.panel,
+          overflow: "hidden",
+          maxWidth: maxImgWidth,
+        }}
+      >
+        <Image
+          source={{ uri: resolved }}
+          accessibilityLabel={label}
+          resizeMode="cover"
+          onError={() => setFailed(true)}
+          style={{ width: Math.min(maxImgWidth, 320), height: 180, backgroundColor: c.panelAlt }}
+        />
+        {alt ? (
+          <Text numberOfLines={2} style={{ color: c.muted, fontSize: 12, paddingHorizontal: 10, paddingVertical: 6 }}>
+            {alt}
+          </Text>
+        ) : null}
+      </Pressable>
+      <Modal visible={lightbox} transparent animationType="fade" onRequestClose={() => setLightbox(false)}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Close image preview"
+          onPress={() => setLightbox(false)}
+          style={{ flex: 1, backgroundColor: "#000000dd", alignItems: "center", justifyContent: "center", padding: 16, gap: 12 }}
+        >
+          <Image
+            source={{ uri: resolved }}
+            accessibilityLabel={label}
+            resizeMode="contain"
+            style={{ width: "100%", height: "75%" }}
+          />
+          {alt ? <Text style={{ color: "#ffffff", fontSize: 13, textAlign: "center" }}>{alt}</Text> : null}
+        </Pressable>
+      </Modal>
+    </>
+  );
+}
+
+function MarkdownTable({
+  headers,
+  alignments,
+  rows,
+  renderInline,
+}: {
+  headers: string[];
+  alignments: TableAlign[];
+  rows: string[][];
+  renderInline: (value: string) => ReactNode;
+}) {
+  const c = useThemeColors();
+  const { width } = useWindowDimensions();
+  const colWidths = useMemo(() => {
+    return headers.map((header, colIdx) => {
+      let longest = header.length;
+      for (const row of rows) {
+        const len = (row[colIdx] ?? "").replace(/[`*_~[\]()]/g, "").length;
+        if (len > longest) longest = len;
+      }
+      return Math.max(72, Math.min(180, longest * 8.2 + 24));
+    });
+  }, [headers, rows]);
+
+  const minTableWidth = Math.max(0, Math.min(width - 36, 680));
+
+  return (
+    <View style={{ borderWidth: 1, borderColor: c.line, borderRadius: 12, overflow: "hidden", backgroundColor: c.panel }}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+        <View style={{ minWidth: minTableWidth }}>
+          {/* Header row */}
+          <View style={{ flexDirection: "row", backgroundColor: c.panelAlt, borderBottomWidth: 1, borderBottomColor: c.line }}>
+            {headers.map((cell, colIdx) => (
+              <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
+                <Text
+                  selectable
+                  style={{
+                    color: c.muted,
+                    fontSize: 12,
+                    fontWeight: "700",
+                    textAlign: alignments[colIdx] ?? "left",
+                  }}
+                >
+                  {renderInline(cell)}
+                </Text>
+              </View>
+            ))}
+          </View>
+          {/* Body rows */}
+          {rows.map((row, rowIdx) => (
+            <View
+              key={rowIdx}
+              style={{
+                flexDirection: "row",
+                borderTopWidth: rowIdx === 0 ? 0 : 1,
+                borderTopColor: c.line,
+              }}
+            >
+              {row.map((cell, colIdx) => (
+                <View key={colIdx} style={{ width: colWidths[colIdx], flexGrow: 1, paddingHorizontal: 10, paddingVertical: 8 }}>
+                  <Text
+                    selectable
+                    style={{
+                      color: c.text,
+                      fontSize: 13.5,
+                      lineHeight: 19,
+                      textAlign: alignments[colIdx] ?? "left",
+                    }}
+                  >
+                    {renderInline(cell)}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ))}
+        </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+export const MarkdownText = memo(function MarkdownText({
+  text,
+  cached = false,
+  onOpenLink,
+}: {
+  text: string;
+  /** Set true for settled messages so scrolling/streaming never re-parses history. */
+  cached?: boolean;
+  onOpenLink?: (url: string) => void;
+}) {
+  const c = useThemeColors();
+  const router = useRouter();
+  const doc = useMemo(() => getParsedDoc(text, cached), [text, cached]);
+  const handleLink = (url: string) => {
+    if (onOpenLink) onOpenLink(url);
+    else openLinkDefault(url, router);
+  };
+  const base = { color: c.text, fontSize: 15, lineHeight: 22 };
+  const renderInline = (value: string): ReactNode => (
+    <Inline nodes={doc.inlines.get(value) ?? parseInline(value)} c={c} onLink={handleLink} />
+  );
+
+  return (
+    <View style={{ gap: 8 }}>
+      {doc.blocks.map((block, position) => {
+        switch (block.type) {
+          case "heading":
+            return (
+              <Text
+                key={position}
+                accessibilityRole="header"
+                selectable
+                style={[
+                  base,
+                  {
+                    fontWeight: "800",
+                    fontSize: block.level === 1 ? 20 : block.level === 2 ? 17.5 : 15.5,
+                    lineHeight: block.level === 1 ? 26 : block.level === 2 ? 24 : 22,
+                    marginTop: position > 0 ? 4 : 0,
+                  },
+                ]}
+              >
+                {renderInline(block.text)}
+              </Text>
+            );
+          case "code":
+            return <CodeBlock key={position} code={block.code} lang={block.lang} open={block.open} />;
+          case "table":
+            return (
+              <MarkdownTable
+                key={position}
+                headers={block.headers}
+                alignments={block.alignments}
+                rows={block.rows}
+                renderInline={renderInline}
+              />
+            );
+          case "image":
+            return <MarkdownImageBlock key={position} src={block.src} alt={block.alt} onLink={handleLink} />;
+          case "quote":
+            return (
+              <View key={position} style={{ borderLeftWidth: 3, borderLeftColor: c.line, paddingLeft: 10 }}>
+                <Text selectable style={[base, { color: c.muted }]}>{renderInline(block.text)}</Text>
+              </View>
+            );
+          case "list":
+            return (
+              <View key={position} style={{ gap: 6 }}>
+                {block.items.map((item, itemIndex) => (
+                  <View key={itemIndex} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, paddingLeft: 2 }}>
+                    {item.checked !== undefined ? (
+                      <View
+                        accessibilityRole="checkbox"
+                        accessibilityState={{ checked: item.checked }}
+                        accessibilityLabel={item.checked ? "Done" : "Not done"}
+                        style={{
+                          width: 17,
+                          height: 17,
+                          marginTop: 3,
+                          borderRadius: 4,
+                          borderWidth: 1.5,
+                          borderColor: item.checked ? c.accent : c.line,
+                          backgroundColor: item.checked ? c.accent : "transparent",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                      >
+                        {item.checked ? (
+                          <Text style={{ color: "#ffffff", fontSize: 11, fontWeight: "800", lineHeight: 13 }}>✓</Text>
+                        ) : null}
+                      </View>
+                    ) : (
+                      <Text style={[base, { color: c.muted, minWidth: block.ordered ? 20 : 10 }]}>
+                        {block.ordered ? `${block.start + itemIndex}.` : "•"}
+                      </Text>
+                    )}
+                    <Text
+                      selectable
+                      style={[
+                        base,
+                        { flex: 1 },
+                        item.checked ? { color: c.muted } : null,
+                      ]}
+                    >
+                      {renderInline(item.text)}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            );
+          case "rule":
+            return <View key={position} style={{ height: 1, backgroundColor: c.line, marginVertical: 4 }} />;
+          case "paragraph":
+            return <Text key={position} selectable style={base}>{renderInline(block.text)}</Text>;
+        }
+      })}
+    </View>
+  );
+});

@@ -9,7 +9,7 @@ import { FakeSocket, healthFixture, inboundEventFixture, installRpc, messageFixt
 // Loading the DOM is slow on a busy machine. Every wait below ends as soon as its condition holds.
 setDefaultTimeout(30_000);
 
-const { ThreadConversation } = await import("../components/ThreadConversation");
+const { ThreadConversation } = await import("../components/chat");
 const { outbox, pod, streamStore } = await import("../lib/helm");
 const { PodRpcError } = await import("../lib/pod-client");
 

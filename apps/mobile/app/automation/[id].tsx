@@ -8,7 +8,7 @@ import type {
   AutomationRunRecord, AutomationUiActionDef, AutomationUiBlock, AutomationUiConfirm, AutomationUiField,
   AutomationUiRenderResult, AutomationUiTone, DaemonSystemOutput,
 } from "@helm/protocol";
-import { MarkdownText } from "../../src/components/MarkdownText";
+import { MarkdownText } from "../../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, SectionHeader, StatusDot, monoFont, useUi, type ButtonTone, type Tone,
 } from "../../src/components/ui";

@@ -13,7 +13,7 @@ import {
   type StudioLivePageResult, type StudioPageState, type StudioQueryResult, type StudioRecordWidget, type StudioResolvedLink,
   type StudioRow, type StudioScalar, type StudioTableComponent, type StudioTone, type StudioWidgetComponent,
 } from "@helm/protocol";
-import { MarkdownText } from "../../src/components/MarkdownText";
+import { MarkdownText } from "../../src/components/chat";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, StatusDot, monoFont, useUi, type Tone,
 } from "../../src/components/ui";
