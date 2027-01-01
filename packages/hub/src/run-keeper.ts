@@ -145,7 +145,8 @@ export class RunKeeper {
     const top = run && holdOf(run.claim ?? run.holder);
     const owner = { runId: asked.runId, ...from };
     const no = (holder = top ?? owner, keeps = false): RunClaimResponse => ({ ok: false, holder, ...(keeps && { keeps: true }) });
-    if (top && !sameHold(top, asked) && (outranks(top, from) || !outranks(asked, top))) return no();
+    // `from` is who has it, or somebody later whom this Hub has not heard of yet.
+    if (top && !sameHold(top, asked) && !sameHold(top, from) && top.epoch >= from.epoch) return no();
     if (!outranks(asked, from) || (run?.ended && (run.ended === "cancelled" || !outranks(owner, run.holder)))) return no();
     if (from.podId !== asked.podId) {
       if (!memory.yields(from.podId)) return no(owner, true);

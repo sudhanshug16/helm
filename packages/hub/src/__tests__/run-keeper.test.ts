@@ -122,6 +122,20 @@ describe("who gets a run", () => {
     expect(claim(runId, third, holder)).toEqual({ ok: true, holder: { runId, epoch: 5, podId: third } });
   });
 
+  test("who asks for the run of a claimer that gave it back does not get it from the one that has it now", () => {
+    const { beat, claim } = keeper();
+    const { runId } = checkpoint();
+    beat({ leaving: "sleep" });
+    for (const claimer of [server, third].sort().reverse()) {
+      // The one with the higher id claims first, gives it back and leaves; the other one gets the same epoch.
+      expect(claim(runId, claimer).ok).toBe(true);
+      if (claimer === [server, third].sort()[1]) beat({ podId: claimer, leaving: "sleep" });
+      else beat({ podId: claimer, working: [{ runId, epoch: 3 }] });
+    }
+    const [now, before] = [server, third].sort() as [PodId, PodId];
+    expect(claim(runId, newId("pod") as PodId, { epoch: 3, podId: before })).toEqual({ ok: false, holder: { runId, epoch: 3, podId: now } });
+  });
+
   test("of many that claim a run at once exactly one gets it, and may ask again", () => {
     const { beat, claim } = keeper();
     const { runId } = checkpoint();
