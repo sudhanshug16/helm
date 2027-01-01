@@ -684,7 +684,7 @@ done:
     if (en) IMMDeviceEnumerator_Release(en);
     if (ws->wav_fh != INVALID_HANDLE_VALUE) {
         // Patch RIFF WAV header (16 kHz mono s16le) on thread exit so owner never races on wav_fh.
-        uint8_t hdr[44];
+        uint8_t hdr[44] = { 0 };
         uint32_t data_sz = ws->wav_bytes;
         uint32_t riff_sz = 36u + data_sz;
         memcpy(hdr + 0, "RIFF", 4); memcpy(hdr + 4, &riff_sz, 4);

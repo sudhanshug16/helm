@@ -309,8 +309,11 @@ static LRESULT CALLBACK cp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
             if (dis) {
                 bool primary = (dis->CtlID == IDC_CP_REC || dis->CtlID == IDC_CP_ALL);
-                if (dis->CtlID >= CP_BTN_BASE && dis->CtlID < CP_BTN_BASE + (UINT)cp_btn_count) {
-                    primary = cp_btn_active[dis->CtlID - CP_BTN_BASE];
+                if (dis->CtlID >= CP_BTN_BASE && cp_btn_count > 0) {
+                    UINT idx = dis->CtlID - CP_BTN_BASE;
+                    if (idx < (UINT)cp_btn_count && idx < CP_MAX_BTNS) {
+                        primary = cp_btn_active[idx];
+                    }
                 }
                 HelmWinDrawFluentButton(dis, &cp_theme, HelmWinDpiForHwnd(hwnd), primary);
                 return TRUE;
@@ -325,9 +328,11 @@ static LRESULT CALLBACK cp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 UINT id = LOWORD(wParam);
                 if (id == IDC_CP_REC) HelmWinPost("clips", "record", "");
                 else if (id == IDC_CP_ALL) HelmWinPost("clips", "allow", "");
-                else if (id >= CP_BTN_BASE && id < CP_BTN_BASE + (UINT)cp_btn_count) {
-                    int idx = (int)(id - CP_BTN_BASE);
-                    post_clip_pick(cp_btn_id[idx], cp_btn_val[idx]);
+                else if (id >= CP_BTN_BASE && cp_btn_count > 0) {
+                    UINT idx = id - CP_BTN_BASE;
+                    if (idx < (UINT)cp_btn_count && idx < CP_MAX_BTNS) {
+                        post_clip_pick(cp_btn_id[idx], cp_btn_val[idx]);
+                    }
                 }
             }
             return 0;

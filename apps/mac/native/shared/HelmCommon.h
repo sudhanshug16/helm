@@ -21,8 +21,12 @@ static inline uint8_t *HelmPackMessage(const char *to, const char *kind, const c
     size_t a = to ? strlen(to) : 0;
     size_t b = kind ? strlen(kind) : 0;
     size_t c = data ? strlen(data) : 0;
+    if (a > (size_t)-1 / 4 || b > (size_t)-1 / 4 || c > (size_t)-1 / 4) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
     size_t total = a + 1 + b + 1 + c;
-    uint8_t *buf = (uint8_t *)malloc(total ? total : 1);
+    uint8_t *buf = (uint8_t *)malloc(total);
     if (!buf) {
         if (out_len) *out_len = 0;
         return NULL;

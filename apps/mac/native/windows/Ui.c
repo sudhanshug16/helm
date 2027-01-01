@@ -436,6 +436,7 @@ bool HelmWinWritePngBgra(const char *path_utf8, const uint8_t *bgra, int width, 
     size_t blocks = (raw_len + 65534u) / 65535u;
     if (blocks == 0) blocks = 1;
     size_t zlen = 2u + raw_len + blocks * 5u + 4u;
+    if (zlen < 11u || zlen < raw_len) { free(raw); return false; }
     uint8_t *zbuf = (uint8_t *)malloc(zlen);
     if (!zbuf) { free(raw); return false; }
 

@@ -74,12 +74,14 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
-            if (dis && dis->CtlID >= SETUP_BTN_BASE && dis->CtlID < SETUP_BTN_BASE + (UINT)btn_count) {
-                int idx = (int)(dis->CtlID - SETUP_BTN_BASE);
-                HelmWinTheme btn_th = cur_theme;
-                if (has_now_card) btn_th.bg = cur_theme.card;
-                HelmWinDrawFluentButton(dis, &btn_th, HelmWinDpiForHwnd(hwnd), btn_primary[idx]);
-                return TRUE;
+            if (dis && dis->CtlID >= SETUP_BTN_BASE && btn_count > 0) {
+                UINT idx = dis->CtlID - SETUP_BTN_BASE;
+                if (idx < (UINT)btn_count && idx < SETUP_MAX_BTNS) {
+                    HelmWinTheme btn_th = cur_theme;
+                    if (has_now_card) btn_th.bg = cur_theme.card;
+                    HelmWinDrawFluentButton(dis, &btn_th, HelmWinDpiForHwnd(hwnd), btn_primary[idx]);
+                    return TRUE;
+                }
             }
             break;
         }
@@ -97,9 +99,12 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         case WM_COMMAND: {
             UINT id = (UINT)LOWORD(wParam);
-            if (HIWORD(wParam) == BN_CLICKED && id >= SETUP_BTN_BASE && id < SETUP_BTN_BASE + (UINT)btn_count) {
-                const char *act = btn_acts[id - SETUP_BTN_BASE];
-                if (act[0]) HelmWinPost("setup", "act", act);
+            if (HIWORD(wParam) == BN_CLICKED && id >= SETUP_BTN_BASE && btn_count > 0) {
+                UINT idx = id - SETUP_BTN_BASE;
+                if (idx < (UINT)btn_count && idx < SETUP_MAX_BTNS) {
+                    const char *act = btn_acts[idx];
+                    if (act[0]) HelmWinPost("setup", "act", act);
+                }
             }
             return 0;
         }

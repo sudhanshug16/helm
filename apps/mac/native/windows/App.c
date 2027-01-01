@@ -402,6 +402,7 @@ static void handover_to_existing(const wchar_t *folder) {
     char *payload = NULL;
     if (url[0]) {
         size_t ulen = strlen(url);
+        if (ulen >= sizeof(url)) return;
         size_t plen = 64 + 1 + ulen;
         payload = (char *)malloc(plen);
         if (!payload) return;
@@ -540,7 +541,7 @@ typedef BOOL (WINAPI *fn_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
 
 void helm_run(void) {
     HelmWinHardenDllSearchOrder();
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool com_inited = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         fn_SetProcessDpiAwarenessContext fn =
@@ -575,7 +576,7 @@ void helm_run(void) {
     HelmWinDictationStop();
     HelmWinTrayStop();
     HelmWinUiCleanup();
-    CoUninitialize();
+    if (com_inited) CoUninitialize();
     if (lock_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(lock_handle);
         lock_handle = INVALID_HANDLE_VALUE;

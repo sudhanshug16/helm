@@ -288,11 +288,13 @@ static void test_zip_security(const wchar_t *root) {
                    L"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\cccccccccccccccccccccccccccccccccccccccc\\"
                    L"dddddddddddddddddddddddddddddddddddddddd\\eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\\Helm",
                    root);
+        long_dir[4095] = L'\0';
         CHECK(wcslen(long_dir) > 270, "test path exceeds 270 chars");
         CHECK(HelmWinZipExtractVerified(zip_path, 0, 0, sha, long_dir, false, NULL, NULL, NULL, NULL, err, sizeof(err)),
               "extract into >270-char Unicode path");
         wchar_t check_f[4096], long_f[8192];
         _snwprintf(check_f, 4096, L"%s\\deep\\file.txt", long_dir);
+        check_f[4095] = L'\0';
         CHECK(HelmWinZipToLongPath(check_f, long_f, 8192), "long path normalize");
         CHECK(GetFileAttributesW(long_f) != INVALID_FILE_ATTRIBUTES, "extracted file exists at >280-char path");
     }
@@ -302,6 +304,7 @@ static void test_zip_security(const wchar_t *root) {
         wchar_t jdst[4096], jsub[4096];
         _snwprintf(jdst, 4096, L"%s\\junction_dst", root);
         _snwprintf(jsub, 4096, L"%s\\junction_dst\\sub", root);
+        jdst[4095] = jsub[4095] = L'\0';
         DWORD attr = GetFileAttributesW(jsub);
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
             CHECK(write_crafted_zip(zip_path, "sub/pwn.txt", "escaped", NULL, NULL), "write junction test zip");

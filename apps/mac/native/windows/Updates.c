@@ -540,11 +540,12 @@ void helm_report_watch(const uint8_t *path, size_t len) {
     SetFilePointerEx(h, zero, NULL, FILE_END);
     int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_APPEND);
     if (fd >= 0) {
-        _dup2(fd, 2);
+        if (_dup2(fd, 2) == 0) {
+            intptr_t osf = _get_osfhandle(2);
+            if (osf != -1) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
+            setvbuf(stderr, NULL, _IONBF, 0);
+        }
         _close(fd);
-        intptr_t osf = _get_osfhandle(2);
-        if (osf != -1) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
-        setvbuf(stderr, NULL, _IONBF, 0);
     } else {
         CloseHandle(h);
     }

@@ -311,6 +311,7 @@ static uint64_t dir_size_bytes_safe(const wchar_t *long_dir, int depth) {
     wchar_t *pat = (wchar_t *)malloc((dlen + 4) * sizeof(wchar_t));
     if (!pat) return 0;
     _snwprintf(pat, dlen + 4, L"%s\\*", long_dir);
+    pat[dlen + 3] = L'\0';
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
     free(pat);
@@ -344,6 +345,7 @@ static void remove_owned_tree_no_reparse(const wchar_t *long_dir, int depth) {
     wchar_t *pat = (wchar_t *)malloc((dlen + 4) * sizeof(wchar_t));
     if (!pat) return;
     _snwprintf(pat, dlen + 4, L"%s\\*", long_dir);
+    pat[dlen + 3] = L'\0';
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
     free(pat);
@@ -690,6 +692,7 @@ static void rollback_committed(CommittedItem *items, size_t count) {
 }
 
 static void free_committed(CommittedItem *items, size_t count) {
+    if (!items) return;
     for (size_t i = 0; i < count; i++) {
         free(items[i].dst_long);
         free(items[i].bak_long);
@@ -810,7 +813,7 @@ static bool run_install(char *err, size_t err_cap) {
         return false;
     }
 
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool com_inited = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
     if (g_hwnd) PostMessageW(g_hwnd, WM_INST_PROGRESS, 5, 0);
 
     wchar_t *install_long = (wchar_t *)malloc(INST_PATH_CAP * sizeof(wchar_t));
@@ -819,7 +822,7 @@ static bool run_install(char *err, size_t err_cap) {
     if (!install_long || !stage_long || !backup_long) {
         free(install_long); free(stage_long); free(backup_long);
         snprintf(err, err_cap, "Out of memory.");
-        CoUninitialize();
+        if (com_inited) CoUninitialize();
         return false;
     }
 
@@ -1059,7 +1062,7 @@ done:
     free(install_long);
     free(stage_long);
     free(backup_long);
-    CoUninitialize();
+    if (com_inited) CoUninitialize();
     return ok;
 }
 
@@ -1301,6 +1304,7 @@ static LRESULT CALLBACK inst_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             if (g_status) {
                 wchar_t txt[128];
                 _snwprintf(txt, 128, L"Installing Helm... %d%%", pct);
+                txt[127] = L'\0';
                 SetWindowTextW(g_status, txt);
             }
             return 0;
@@ -1314,6 +1318,7 @@ static LRESULT CALLBACK inst_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             } else {
                 wchar_t txt[384];
                 _snwprintf(txt, 384, L"Installation failed: %s", (werr && werr[0]) ? werr : L"Unknown error.");
+                txt[383] = L'\0';
                 if (g_status) SetWindowTextW(g_status, txt);
                 if (g_btn) ShowWindow(g_btn, SW_SHOW);
             }
@@ -1385,7 +1390,7 @@ static void parse_args(void) {
     LocalFree(argv);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nCmdShow) {
+int WINAPI wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrev, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow) {
     (void)hPrev; (void)lpCmdLine; (void)nCmdShow;
 
     harden_dll_search_order();

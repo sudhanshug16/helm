@@ -282,7 +282,7 @@ bool HelmWinZipToLongPath(const wchar_t *path, wchar_t *out, size_t wcap) {
     if (!norm) return false;
     for (size_t i = 0; i <= len; i++) norm[i] = (path[i] == L'/') ? L'\\' : path[i];
 
-    if (wcsncmp(norm, L"\\\\?\\", 4) == 0) {
+    if (len >= 4 && wcsncmp(norm, L"\\\\?\\", 4) == 0) {
         if (len >= wcap) { free(norm); return false; }
         memcpy(out, norm, (len + 1) * sizeof(wchar_t));
         free(norm);
@@ -497,13 +497,13 @@ static bool zip_mkdir_p_long(const wchar_t *long_dir) {
     memcpy(tmp, long_dir, (n + 1) * sizeof(wchar_t));
 
     size_t start = 0;
-    if (wcsncmp(tmp, L"\\\\?\\UNC\\", 8) == 0) {
+    if (n >= 8 && wcsncmp(tmp, L"\\\\?\\UNC\\", 8) == 0) {
         start = 8;
         while (start < n && tmp[start] != L'\\') start++;
         if (start < n) start++;
         while (start < n && tmp[start] != L'\\') start++;
         if (start < n) start++;
-    } else if (wcsncmp(tmp, L"\\\\?\\", 4) == 0 && n >= 7 && tmp[5] == L':' && tmp[6] == L'\\') {
+    } else if (n >= 7 && wcsncmp(tmp, L"\\\\?\\", 4) == 0 && tmp[5] == L':' && tmp[6] == L'\\') {
         start = 7;
     } else if (n >= 3 && tmp[1] == L':' && tmp[2] == L'\\') {
         start = 3;

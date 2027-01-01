@@ -161,6 +161,8 @@ static void rebuild_menu_ui(void) {
     int n = 0;
     AcquireSRWLockShared(&tray_mu);
     n = item_count;
+    if (n < 0) n = 0;
+    if (n > HELM_MAX_MENU_ITEMS) n = HELM_MAX_MENU_ITEMS;
     if (n > 0) memcpy(copy, items, (size_t)n * sizeof(HelmMenuItem));
     ReleaseSRWLockShared(&tray_mu);
 

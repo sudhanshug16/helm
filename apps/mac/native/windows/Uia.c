@@ -15,34 +15,32 @@
 #include <uiautomation.h>
 
 static const char *control_type_role(CONTROLTYPEID ct) {
-    switch (ct) {
-        case UIA_ButtonControlTypeId:      return "button";
-        case UIA_CheckBoxControlTypeId:    return "check box";
-        case UIA_ComboBoxControlTypeId:    return "combo box";
-        case UIA_EditControlTypeId:        return "text field";
-        case UIA_HyperlinkControlTypeId:   return "link";
-        case UIA_ImageControlTypeId:       return "image";
-        case UIA_ListItemControlTypeId:    return "list item";
-        case UIA_ListControlTypeId:        return "list";
-        case UIA_MenuControlTypeId:        return "menu";
-        case UIA_MenuBarControlTypeId:     return "menu bar";
-        case UIA_MenuItemControlTypeId:    return "menu item";
-        case UIA_RadioButtonControlTypeId: return "radio button";
-        case UIA_SliderControlTypeId:      return "slider";
-        case UIA_TabControlTypeId:         return "tab group";
-        case UIA_TabItemControlTypeId:     return "tab";
-        case UIA_TextControlTypeId:        return "static text";
-        case UIA_ToolBarControlTypeId:     return "toolbar";
-        case UIA_TreeControlTypeId:        return "outline";
-        case UIA_TreeItemControlTypeId:    return "outline row";
-        case UIA_DocumentControlTypeId:    return "document";
-        case UIA_WindowControlTypeId:      return "window";
-        case UIA_PaneControlTypeId:        return "pane";
-        case UIA_GroupControlTypeId:       return "group";
-        case UIA_DataItemControlTypeId:    return "row";
-        case UIA_TableControlTypeId:       return "table";
-        default:                           return "element";
-    }
+    if (ct == UIA_ButtonControlTypeId)      return "button";
+    if (ct == UIA_CheckBoxControlTypeId)    return "check box";
+    if (ct == UIA_ComboBoxControlTypeId)    return "combo box";
+    if (ct == UIA_EditControlTypeId)        return "text field";
+    if (ct == UIA_HyperlinkControlTypeId)   return "link";
+    if (ct == UIA_ImageControlTypeId)       return "image";
+    if (ct == UIA_ListItemControlTypeId)    return "list item";
+    if (ct == UIA_ListControlTypeId)        return "list";
+    if (ct == UIA_MenuControlTypeId)        return "menu";
+    if (ct == UIA_MenuBarControlTypeId)     return "menu bar";
+    if (ct == UIA_MenuItemControlTypeId)    return "menu item";
+    if (ct == UIA_RadioButtonControlTypeId) return "radio button";
+    if (ct == UIA_SliderControlTypeId)      return "slider";
+    if (ct == UIA_TabControlTypeId)         return "tab group";
+    if (ct == UIA_TabItemControlTypeId)     return "tab";
+    if (ct == UIA_TextControlTypeId)        return "static text";
+    if (ct == UIA_ToolBarControlTypeId)     return "toolbar";
+    if (ct == UIA_TreeControlTypeId)        return "outline";
+    if (ct == UIA_TreeItemControlTypeId)    return "outline row";
+    if (ct == UIA_DocumentControlTypeId)    return "document";
+    if (ct == UIA_WindowControlTypeId)      return "window";
+    if (ct == UIA_PaneControlTypeId)        return "pane";
+    if (ct == UIA_GroupControlTypeId)       return "group";
+    if (ct == UIA_DataItemControlTypeId)    return "row";
+    if (ct == UIA_TableControlTypeId)       return "table";
+    return "element";
 }
 
 static bool bstr_to_utf8(BSTR b, char *out, size_t cap) {
