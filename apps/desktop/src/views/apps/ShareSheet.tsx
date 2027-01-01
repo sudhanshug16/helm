@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { AlertCircle, Check, Eye, Globe, Info, ShieldAlert, Users } from "lucide-react";
-import { staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
+import { formatFrozenShareWarning, staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { summarizeAppAccess } from "./app-helpers";
@@ -18,12 +18,14 @@ export interface ShareSheetProps {
     about: string;
     audience: "everybody" | "opt_in";
     words?: string;
+    frozenParts?: "omit" | "include";
   }): Promise<{ state: "waiting" | "live"; release: number; message: string }>;
+  onMakeLiveFirst?(): void;
   onFixIssues?(): void;
   onClose(): void;
 }
 
-export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onFixIssues, onClose }: ShareSheetProps) {
+export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeWords, onShare, onMakeLiveFirst, onFixIssues, onClose }: ShareSheetProps) {
   const isUpdate = Boolean(summary.origin);
   const needsReview = userRole === "person";
   const coLabel = companyName?.trim() || "the company";
@@ -46,10 +48,11 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
   const [result, setResult] = useState<{ state: "waiting" | "live"; release: number; message: string }>();
 
   const access = useMemo(() => summarizeAppAccess(doc), [doc]);
+  const frozenWarning = useMemo(() => formatFrozenShareWarning(doc), [doc]);
   const check = useMemo(() => staticCheckApp(doc), [doc]);
   const blockers = check.issues.filter((i) => i.severity === "error" || i.severity === "blocker");
 
-  const submit = async () => {
+  const submit = async (frozenParts?: "omit" | "include") => {
     setBusy(true);
     setError(undefined);
     try {
@@ -58,6 +61,7 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
         about: about.trim(),
         audience,
         ...(isUpdate && changeWords.trim() ? { words: changeWords.trim() } : {}),
+        ...(frozenParts ? { frozenParts } : {}),
       });
       clearForm();
       setResult(res);
@@ -109,7 +113,7 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
           data-share-form
           onSubmit={(e) => {
             e.preventDefault();
-            if (!busy && blockers.length === 0) void submit();
+            if (!busy && blockers.length === 0) void submit(frozenWarning ? "omit" : undefined);
           }}
         >
           {/* Name & one-line summary */}
@@ -263,6 +267,17 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
             </div>
           )}
 
+          {frozenWarning && (
+            <div
+              role="status"
+              data-share-frozen-warning
+              className="flex items-start gap-2.5 rounded-xl border border-warn/40 bg-warn/10 p-3 text-xs text-fg"
+            >
+              <AlertCircle size={14} className="mt-0.5 shrink-0 text-warn" />
+              <span>{frozenWarning.sentence}</span>
+            </div>
+          )}
+
           {needsReview && (
             <div className="flex items-start gap-2 rounded-xl border border-line bg-field px-3 py-2 text-xs text-fg-2" data-share-approval-note data-share-approval-hint>
               <Info size={14} className="mt-0.5 shrink-0 text-fg-3" />
@@ -276,19 +291,57 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
             </p>
           )}
 
-          <div className="flex justify-end gap-2 pt-1">
-            <button type="button" className="btn" onClick={onClose} disabled={busy}>
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={busy || !name.trim() || blockers.length > 0}
-            >
-              {busy && <Spinner size={12} className="text-primary-ink" />}
-              {needsReview ? (isUpdate ? "Send update for approval" : "Send for approval") : isUpdate ? "Share the new version" : "Share"}
-            </button>
-          </div>
+          {frozenWarning ? (
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1" data-share-frozen-actions>
+              <button type="button" className="btn" onClick={onClose} disabled={busy}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-share-make-live
+                disabled={busy}
+                onClick={() => {
+                  onClose();
+                  onMakeLiveFirst?.();
+                }}
+              >
+                Make them live first
+              </button>
+              <button
+                type="button"
+                className="btn"
+                data-share-as-is
+                disabled={busy || !name.trim() || blockers.length > 0}
+                onClick={() => void submit("include")}
+              >
+                Share them as they are
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                data-share-leave-out
+                disabled={busy || !name.trim() || blockers.length > 0}
+              >
+                {busy && <Spinner size={12} className="text-primary-ink" />}
+                Leave them out
+              </button>
+            </div>
+          ) : (
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" className="btn" onClick={onClose} disabled={busy}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={busy || !name.trim() || blockers.length > 0}
+              >
+                {busy && <Spinner size={12} className="text-primary-ink" />}
+                {needsReview ? (isUpdate ? "Send update for approval" : "Send for approval") : isUpdate ? "Share the new version" : "Share"}
+              </button>
+            </div>
+          )}
         </form>
       )}
     </Modal>

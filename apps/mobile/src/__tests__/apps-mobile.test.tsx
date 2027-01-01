@@ -26,6 +26,7 @@ const { default: AppInUseScreen } = await import("../../app/app/[id]");
 const { default: CompanySettingsScreen } = await import("../../app/company");
 const { default: DeviceScreen } = await import("../../app/(tabs)/device");
 const { UiPart } = await import("../components/chat/UiPart");
+const { ShareAppSheet } = await import("../components/apps/ShareAppSheet");
 const { AppPageRenderer } = await import("../components/apps/AppPageRenderer");
 import type { MobileAppHost } from "../components/apps/types";
 const { primaryRowLabel, humanizeValue, displayValue, searchPlaceholder, searchA11yLabel, isRealUpdateWords } = await import("../components/apps/types");
@@ -1178,4 +1179,73 @@ test("Chat UiPart turns Keep as app into Open app after keeping", async () => {
   screen.labelled("Keep as app")[0]!.press!();
   await until(() => screen!.labelled("Open app").length === 1);
   expect(screen.labelled("Keep as app").length).toBe(0);
+});
+
+test("ShareAppSheet warns about frozen parts with exact wording and 3 choices (Leave them out, Make them live first, Share them as they are)", async () => {
+  const snapAt = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+  const baseDoc = makeLaundryDoc();
+  const frozenDoc: AppDoc = {
+    ...baseDoc,
+    components: {
+      ...baseDoc.components,
+      cmp_froz1: { type: "widget", kind: "stat", label: "Total value", text: "$1,240", snapshotAt: snapAt },
+      cmp_froz2: { type: "widget", kind: "stat", label: "Late rush orders", value: 5, snapshotAt: snapAt },
+    },
+  };
+  const sharedInputs: { frozenParts?: string }[] = [];
+  let makeLiveCount = 0;
+
+  screen = await openScreen(
+    createElement(ShareAppSheet, {
+      visible: true,
+      doc: frozenDoc,
+      origin: null,
+      offline: false,
+      onShare: async (input) => {
+        sharedInputs.push({ frozenParts: input.frozenParts });
+        return { state: "live" as const, release: 1, message: "Shared" };
+      },
+      onMakeLiveFirst: () => {
+        makeLiveCount++;
+      },
+      onClose: () => {},
+    }),
+  );
+
+  await until(() => screen!.text().includes("Leave them out"));
+  const text = screen.text();
+  expect(text).toContain(
+    "These parts hold numbers and rows saved on 2 January and everybody will see them: Total value, Late rush orders.",
+  );
+  expect(screen.labelled("Leave them out").length).toBe(1);
+  expect(screen.labelled("Make them live first").length).toBe(1);
+  expect(screen.labelled("Share them as they are").length).toBe(1);
+
+  screen.labelled("Make them live first")[0]!.press!();
+  expect(makeLiveCount).toBe(1);
+
+  screen.labelled("Leave them out")[0]!.press!();
+  await until(() => sharedInputs.length === 1);
+  expect(sharedInputs[0]?.frozenParts).toBe("omit");
+
+  screen.labelled("Share them as they are")[0]!.press!();
+  await until(() => sharedInputs.length === 2);
+  expect(sharedInputs[1]?.frozenParts).toBe("include");
+
+  await screen.close();
+
+  // Clean live app without frozen parts must NOT show the frozen warning!
+  screen = await openScreen(
+    createElement(ShareAppSheet, {
+      visible: true,
+      doc: baseDoc,
+      origin: null,
+      offline: false,
+      onShare: async () => ({ state: "live" as const, release: 1, message: "Shared" }),
+      onClose: () => {},
+    }),
+  );
+  await until(() => screen!.text().includes("Share with the company"));
+  expect(screen.text()).not.toContain("everybody will see them");
+  expect(screen.labelled("Leave them out").length).toBe(0);
 });

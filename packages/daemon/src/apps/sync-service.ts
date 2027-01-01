@@ -9,6 +9,8 @@ import {
   enforceLocks,
   hashAppDoc,
   merge,
+  prepareAppDocForSharing,
+  sanitizeOutboundAppText,
   semanticHashAppDoc,
   sha256Hex,
   staticCheckApp,
@@ -507,6 +509,7 @@ export class AppSyncService {
       about?: string;
       audience: "everybody" | "opt_in";
       words?: string;
+      frozenParts?: "omit" | "include";
     },
     signal?: AbortSignal,
   ): Promise<{ hubAppId: HubAppId; release: number; state: "waiting" | "live"; message: string }> {
@@ -515,24 +518,33 @@ export class AppSyncService {
     const currentDoc = deps.core.apps.getDoc(input.appId);
     if (!currentDoc) throw new HelmError("not_found", `App ${input.appId} has no readable version.`);
 
-    const name = input.name?.trim() || currentDoc.name;
-    const about = input.about !== undefined ? input.about.trim() : (currentDoc.description ?? app.about);
-    const shareDoc = canonicalAppDoc({
-      ...currentDoc,
-      name,
-      ...(about ? { description: about } : {}),
-    });
+    const name = sanitizeOutboundAppText(input.name?.trim() || currentDoc.name, currentDoc);
+    const rawAbout = input.about !== undefined ? input.about.trim() : (currentDoc.description ?? app.about);
+    const about = sanitizeOutboundAppText(rawAbout, currentDoc);
+    // THE ONE outbound sanitizer: always strips local-only `keptFrom` / `recordedAnswer`,
+    // and omits frozen snapshot parts unless the person explicitly chose `frozenParts: "include"`.
+    const shareDoc = prepareAppDocForSharing(
+      {
+        ...currentDoc,
+        name,
+        ...(about ? { description: about } : {}),
+      },
+      { frozenParts: input.frozenParts ?? "omit" },
+    );
 
     const check = staticCheckApp(shareDoc);
     if (!check.ok) {
       throw new HelmError("bad_request", scrubPlainWords(check.oneLineIssues[0] ?? "Fix the issues on this app before sharing it."));
     }
 
-    let releaseWords = input.words?.trim() || "";
+    let releaseWords = sanitizeOutboundAppText(input.words?.trim() || "", currentDoc);
     if (!releaseWords && app.origin) {
       const prevBase = deps.core.apps.getBaseVersion(app.id, app.origin.hubAppId, app.origin.release)?.doc;
       if (prevBase) {
-        releaseWords = scrubPlainWords(deterministicChangeWords(changes(prevBase, shareDoc), { maxItems: 3 }), 240);
+        releaseWords = scrubPlainWords(
+          sanitizeOutboundAppText(deterministicChangeWords(changes(prevBase, shareDoc), { maxItems: 3 }), currentDoc),
+          240,
+        );
       }
     }
     if (!releaseWords) {

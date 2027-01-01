@@ -1017,7 +1017,14 @@ export const DaemonSystemMethods = {
     "Install a company app from Helm Hub into this person's local apps.",
   ),
   "apps.share": method(
-    z.object({ appId: AppIdSchema, name: z.string().trim().min(1).max(120).optional(), about: z.string().max(500).optional(), audience: z.enum(["everybody", "opt_in"]), words: z.string().max(500).optional() }),
+    z.object({
+      appId: AppIdSchema,
+      name: z.string().trim().min(1).max(120).optional(),
+      about: z.string().max(500).optional(),
+      audience: z.enum(["everybody", "opt_in"]),
+      words: z.string().max(500).optional(),
+      frozenParts: z.enum(["omit", "include"]).optional(),
+    }),
     z.object({ hubAppId: HubAppIdSchema, release: z.number().int().nonnegative(), state: z.enum(["waiting", "live"]), message: z.string() }),
     "Share an app (or a new version of it) with the company on Helm Hub.",
   ),

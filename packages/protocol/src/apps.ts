@@ -962,6 +962,18 @@ export const AppDocSchema = z.strictObject({
 });
 export type AppDoc = z.infer<typeof AppDocSchema>;
 
+const SNAPSHOT_DATE_MONTHS = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+export interface AppFrozenDataPart {
+  componentId: ComponentId;
+  label: string;
+  kind: "stat" | "progress" | "code";
+  snapshotAt?: string;
+}
+
 /** Collect snapshot parts on an app (parts with `snapshotAt` that are not bound to a live query/source). */
 export function appSnapshotParts(doc: AppDoc): { componentId: ComponentId; label: string; snapshotAt: string; kind: "code" | "stat" | "progress" }[] {
   const out: { componentId: ComponentId; label: string; snapshotAt: string; kind: "code" | "stat" | "progress" }[] = [];
@@ -970,6 +982,224 @@ export function appSnapshotParts(doc: AppDoc): { componentId: ComponentId; label
       out.push({ componentId: cid, label: c.title || doc.name, snapshotAt: c.snapshotAt, kind: "code" });
     } else if (c.type === "widget" && (c.kind === "stat" || c.kind === "progress") && c.snapshotAt && !c.query) {
       out.push({ componentId: cid, label: c.label, snapshotAt: c.snapshotAt, kind: c.kind });
+    }
+  }
+  return out;
+}
+
+/**
+ * Collect every part on an app that embeds literal saved/frozen data (snapshot stats/progress,
+ * snapshot code parts, or unbound code parts containing kept chat data or literal HTML tables).
+ * Never over-warns on normal query filter constants or static copy/headings.
+ */
+export function appFrozenDataParts(doc: AppDoc): AppFrozenDataPart[] {
+  const out: AppFrozenDataPart[] = [];
+  const seen = new Set<ComponentId>();
+  const add = (part: AppFrozenDataPart) => {
+    if (seen.has(part.componentId)) return;
+    seen.add(part.componentId);
+    out.push(part);
+  };
+  for (const snap of appSnapshotParts(doc)) {
+    add(snap);
+  }
+  for (const [cid, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+    if (seen.has(cid)) continue;
+    if (c.type === "code" && Object.keys(c.sources ?? {}).length === 0) {
+      const hasKeptData = Boolean(c.js?.includes("__keptChatData") || c.html?.includes("__keptChatData"));
+      const hasSnapshotMarkup = Boolean(c.html && (/class=["'][^"']*snap-card/i.test(c.html) || /<table\b/i.test(c.html)));
+      if (hasKeptData || hasSnapshotMarkup) {
+        add({
+          componentId: cid,
+          label: c.title || doc.name,
+          kind: "code",
+          ...(c.snapshotAt ? { snapshotAt: c.snapshotAt } : {}),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function formatDayMonth(iso: string | undefined): string | undefined {
+  if (!iso) return undefined;
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return undefined;
+  return `${d.getDate()} ${SNAPSHOT_DATE_MONTHS[d.getMonth()] ?? ""}`;
+}
+
+/**
+ * Plain-English share warning naming frozen parts and the date they were saved.
+ * Returns null when the app has no frozen data parts.
+ */
+export function formatFrozenShareWarning(
+  doc: AppDoc,
+): { parts: AppFrozenDataPart[]; dateLabel?: string; sentence: string } | null {
+  const parts = appFrozenDataParts(doc);
+  if (parts.length === 0) return null;
+  const stamps = parts
+    .map((p) => p.snapshotAt)
+    .filter((s): s is string => Boolean(s))
+    .sort();
+  const dateLabel = formatDayMonth(stamps[0] ?? doc.keptFrom?.at);
+  const names = parts.map((p) => p.label).join(", ");
+  const sentence = dateLabel
+    ? `These parts hold numbers and rows saved on ${dateLabel} and everybody will see them: ${names}.`
+    : `These parts hold saved numbers and rows and everybody will see them: ${names}.`;
+  return { parts, ...(dateLabel ? { dateLabel } : {}), sentence };
+}
+
+/**
+ * Detect local-only chat/recording fields (`keptFrom`, `recordedAnswer`) anywhere in a raw or parsed AppDoc.
+ * Used by the Hub and Git pre-receive hook to refuse documents that still carry personal provenance.
+ */
+export function findLocalOnlyAppFields(raw: unknown): string[] {
+  const issues: string[] = [];
+  const seen = new Set<string>();
+  const walk = (val: unknown, path: string, depth: number) => {
+    if (depth > 16 || val === null || val === undefined || typeof val !== "object") return;
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) walk(val[i], `${path}[${i}]`, depth + 1);
+      return;
+    }
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      const nextPath = path ? `${path}.${k}` : k;
+      if (k === "keptFrom" || k === "recordedAnswer") {
+        if (!seen.has(nextPath)) {
+          seen.add(nextPath);
+          issues.push(`Remove local-only field "${nextPath}" before sharing this app.`);
+        }
+        continue;
+      }
+      walk(v, nextPath, depth + 1);
+    }
+  };
+  walk(raw, "", 0);
+  return issues;
+}
+
+function deepStripLocalOnlyKeys<T>(val: T, depth = 0): T {
+  if (depth > 16 || val === null || val === undefined || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map((item) => deepStripLocalOnlyKeys(item, depth + 1)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (k === "keptFrom" || k === "recordedAnswer") continue;
+    out[k] = deepStripLocalOnlyKeys(v, depth + 1);
+  }
+  return out as T;
+}
+
+/** Remove a component id from every page and container in `doc`, pruning containers that become empty. */
+function detachComponentAndPruneContainers(doc: AppDoc, targetIds: ReadonlySet<ComponentId>): void {
+  const removeIds = new Set<ComponentId>(targetIds);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const page of Object.values(doc.pages)) {
+      const before = page.components.length;
+      page.components = page.components.filter((id) => !removeIds.has(id));
+      if (page.components.length !== before) changed = true;
+    }
+    for (const [cid, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+      if (removeIds.has(cid)) continue;
+      if (c.type === "section" || c.type === "dialog") {
+        const had = c.children.length;
+        c.children = c.children.filter((id) => !removeIds.has(id));
+        if (had > 0 && c.children.length === 0) {
+          removeIds.add(cid);
+          changed = true;
+        }
+      } else if (c.type === "columns") {
+        const hadPanels = c.columns.length;
+        for (const col of c.columns) col.children = col.children.filter((id) => !removeIds.has(id));
+        c.columns = c.columns.filter((col) => col.children.length > 0);
+        if (hadPanels > 0 && c.columns.length === 0) {
+          removeIds.add(cid);
+          changed = true;
+        }
+      } else if (c.type === "tabs") {
+        const hadTabs = c.tabs.length;
+        for (const tab of c.tabs) tab.children = tab.children.filter((id) => !removeIds.has(id));
+        c.tabs = c.tabs.filter((tab) => tab.children.length > 0);
+        if (hadTabs > 0 && c.tabs.length === 0) {
+          removeIds.add(cid);
+          changed = true;
+        }
+      }
+    }
+  }
+  for (const cid of removeIds) {
+    delete doc.components[cid];
+  }
+}
+
+/**
+ * The ONE canonical outbound sanitizer for an `AppDoc` leaving the person (sharing, Hub, Git, export).
+ * - Always strips `keptFrom` and any `recordedAnswer` fields.
+ * - When `frozenParts` is `"omit"` (the safe default), removes all frozen snapshot/data parts and prunes
+ *   containers left empty by their removal.
+ * - When `frozenParts` is `"include"`, keeps frozen parts as chosen by the user while still stripping
+ *   all local-only `keptFrom` / `recordedAnswer` metadata.
+ */
+export function prepareAppDocForSharing(
+  doc: AppDoc,
+  opts: { frozenParts?: "omit" | "include" } = {},
+): AppDoc {
+  const cleaned = deepStripLocalOnlyKeys(structuredClone(doc));
+  delete cleaned.keptFrom;
+
+  if ((opts.frozenParts ?? "omit") === "omit") {
+    const frozenIds = new Set(appFrozenDataParts(cleaned).map((p) => p.componentId));
+    if (frozenIds.size > 0) {
+      detachComponentAndPruneContainers(cleaned, frozenIds);
+    }
+  }
+
+  return canonicalAppDoc(cleaned);
+}
+
+const KEPT_FROM_META_KEYS = new Set([
+  "at", "chatUiId", "componentId", "kind", "label", "connection", "tool", "resource", "sampleKeys", "id",
+]);
+
+/**
+ * Scrub local-only fields (`keptFrom`, `recordedAnswer`) and any recorded personal values from
+ * `doc.keptFrom` out of outbound text (release notes, change lists, reported issue details).
+ */
+export function sanitizeOutboundAppText(text: string, doc?: AppDoc): string {
+  if (!text) return text;
+  let out = text
+    .replace(/"keptFrom"\s*:\s*(?:\{[\s\S]*?\}|\[[\s\S]*?\]|"[^"]*"|null)/gi, '"keptFrom":"[omitted]"')
+    .replace(/"recordedAnswer"\s*:\s*(?:\{[\s\S]*?\}|\[[\s\S]*?\]|"[^"]*"|null)/gi, '"recordedAnswer":"[omitted]"')
+    .replace(/\b(?:keptFrom|recordedAnswer)\b/g, "[omitted]");
+
+  if (doc?.keptFrom) {
+    const sensitive = new Set<string>();
+    const walk = (val: unknown, key: string, depth: number) => {
+      if (depth > 10 || val === null || val === undefined) return;
+      if (typeof val === "string") {
+        if (KEPT_FROM_META_KEYS.has(key)) return;
+        const trimmed = val.trim();
+        // Only redact specific literal strings (length >= 6) so we don't mangle ordinary short words/numbers.
+        if (trimmed.length >= 6) sensitive.add(trimmed);
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) walk(item, key, depth + 1);
+        return;
+      }
+      if (typeof val === "object") {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          walk(v, k, depth + 1);
+        }
+      }
+    };
+    walk(doc.keptFrom, "", 0);
+    // Redact longest tokens first so substrings never leave fragments behind.
+    for (const token of [...sensitive].sort((a, b) => b.length - a.length)) {
+      if (out.includes(token)) {
+        out = out.split(token).join("[omitted]");
+      }
     }
   }
   return out;
@@ -1294,9 +1524,9 @@ export function canonicalAppJson(doc: AppDoc): string {
   return canonicalJson(canonicalAppDoc(doc));
 }
 
-/** Pretty 2-space canonical JSON string of `doc` (used for Git `app.json`). */
+/** Pretty 2-space canonical JSON string of `doc` (used for Git `app.json` and export; always strips local-only `keptFrom`). */
 export function prettyAppJson(doc: AppDoc): string {
-  return prettyCanonicalJson(canonicalAppDoc(doc));
+  return prettyCanonicalJson(prepareAppDocForSharing(doc, { frozenParts: "include" }));
 }
 
 /** SHA-256 hex digest of `canonicalAppJson(doc)`. */

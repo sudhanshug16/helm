@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,8 +7,12 @@ import {
   buildMakeItLivePrompt,
   canonicalAppDoc,
   createBlankApp,
+  findLocalOnlyAppFields,
+  formatFrozenShareWarning,
   newStudioId,
   normalizeQueryResult,
+  prepareAppDocForSharing,
+  prettyAppJson,
   readField,
   staticCheckApp,
   type AppDoc,
@@ -23,10 +27,12 @@ import {
   type StudioRow,
   type ThreadId,
 } from "@helm/protocol";
+import { appRepoPath, commitFilesFastImport, ensureHookedBareRepo, inspectAndAssembleAppCommit } from "../../../hub/src/apps-git";
 import { createHubServer } from "../../../hub/src/server";
 import { HelmDaemon } from "../server";
 import { chatUiToAppDoc, keepChatUiAsApp, parseMetricDisplay } from "../agents/app-tools";
 import { formatStatHeadline, htmlReadsRuntimeData, verifyColumnMatchesRows } from "../agents/live-proof";
+import { buildSharePreviewPageResult, renderAppPageHtml } from "../apps/look";
 import { createLaundryMcpServer } from "./fixtures/laundry-mcp";
 
 const tempDirs: string[] = [];
@@ -260,10 +266,15 @@ describe("xd/first-make regressions", () => {
       about: "Daily queue",
       audience: "everybody",
     });
+    const curSetupRes = await fetch(`${hubUrl}/api/setup`, {
+      headers: { authorization: `Bearer ${admin.apiKey}` },
+    });
+    const curSetup = (await curSetupRes.json()) as { release: number };
     const putSetup = await fetch(`${hubUrl}/api/setup`, {
       method: "PUT",
       headers: { authorization: `Bearer ${admin.apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({
+        baseRelease: curSetup.release,
         words: "Initial setup with locked connections",
         confirmRemovals: true,
         items: [
@@ -1129,5 +1140,437 @@ describe("xd/first-make regressions", () => {
     expect(totalLiveTables).toBeGreaterThan(60);
     expect(totalLiveStats).toBeGreaterThan(150);
     expect(totalLiveHtml).toBeGreaterThan(8);
+  });
+
+  test("Privacy on share: keptFrom/recordedAnswer never leave the person, Hub refuses them, picture inputs use synthetic data, and all 3 choices are byte-verified on Hub", async () => {
+    const KEPT_FROM_CANARY = "CANARY-KEPTFROM-66209-QUARTZ";
+    const FROZEN_CANARY = "CANARY-FROZEN-44107-COBALT";
+    const SNAP_AT = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+
+    // Start a real Hub + real Laundry MCP server.
+    const hubDir = makeTempDir("helm-hub-privacy-");
+    const hub = createHubServer({ dataDir: hubDir, env: {}, log: () => {} });
+    hub.listen(0);
+    const hubUrl = hub.ctx.publicUrl;
+    cleanups.push(() => hub.close());
+
+    const laundry = createLaundryMcpServer({ orderCount: 10, driverCount: 4, customerCount: 6 });
+    const laundryUrl = laundry.listen();
+    cleanups.push(() => laundry.close());
+
+    const firstLiveOrder = laundry.getOrderById(1)!;
+    const LIVE_CANARY = String(firstLiveOrder.order_number); // e.g. "LD-100001" — live MCP record, never in synthetic data!
+    expect(LIVE_CANARY.length).toBeGreaterThanOrEqual(6);
+
+    // Create two Hub accounts: one `editor` (publishes straight to live) and one `person` (lands in waiting approval).
+    async function registerHubUser(email: string, name: string, role: "editor" | "person"): Promise<{ apiKey: string }> {
+      const res = await fetch(`${hubUrl}/api/admin/users`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ name, email, role }),
+      });
+      expect(res.status).toBe(201);
+      const { invite } = (await res.json()) as { invite: { url: string } };
+      const accRes = await fetch(`${hubUrl}/api/invites/accept`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: invite.url.split("#")[1], deviceName: `${name}-mac` }),
+      });
+      expect(accRes.status).toBe(201);
+      const accepted = (await accRes.json()) as { apiKey: { key: string } };
+      return { apiKey: accepted.apiKey.key };
+    }
+
+    const editorUser = await registerHubUser("editor-priv@example.com", "Dana Editor", "editor");
+    const personUser = await registerHubUser("person-priv@example.com", "Sam Person", "person");
+
+    // Helper: scan EVERY byte that reached Hub across git objects (commits/trees/blobs),
+    // EVERY SQLite table, EVERY blob file on disk, and EVERY captured picture input!
+    function collectAllHubBytes(pictureInputs: string[]): string {
+      const chunks: string[] = [...pictureInputs];
+
+      // 1. Every Git object in every bare repo under hub.ctx.reposDir/apps/*.git
+      const appsReposDir = join(hub.ctx.reposDir, "apps");
+      if (existsSync(appsReposDir)) {
+        for (const entry of readdirSync(appsReposDir)) {
+          if (!entry.endsWith(".git")) continue;
+          const repoDir = join(appsReposDir, entry);
+          const rev = Bun.spawnSync(["git", "--git-dir", repoDir, "rev-list", "--all", "--objects"], {
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          if (rev.exitCode !== 0) continue;
+          const lines = new TextDecoder().decode(rev.stdout).split("\n").filter(Boolean);
+          for (const line of lines) {
+            const oid = line.split(" ")[0]!;
+            const cat = Bun.spawnSync(["git", "--git-dir", repoDir, "cat-file", "-p", oid], {
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            if (cat.exitCode === 0) {
+              chunks.push(new TextDecoder().decode(cat.stdout));
+            }
+          }
+        }
+      }
+
+      // 2. Every row of every SQLite table in Hub's database
+      const tables = hub.ctx.store.raw
+        .query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .all() as { name: string }[];
+      for (const { name } of tables) {
+        const rows = hub.ctx.store.raw.query(`SELECT * FROM "${name}"`).all();
+        chunks.push(JSON.stringify(rows));
+      }
+
+      // 3. Every file under Hub's blobs directory (if any)
+      const blobsDir = join(hubDir, "blobs");
+      const walkBlobs = (dir: string) => {
+        if (!existsSync(dir)) return;
+        for (const item of readdirSync(dir)) {
+          const full = join(dir, item);
+          if (statSync(full).isDirectory()) walkBlobs(full);
+          else chunks.push(readFileSync(full, "utf8"));
+        }
+      };
+      walkBlobs(blobsDir);
+
+      return chunks.join("\n");
+    }
+
+    const requester = { type: "owner" as const, id: "owner", name: "Maya" };
+
+    // Helper: create a kept mixed app on a daemon with live table + frozen stats + keptFrom.
+    async function setupDaemonWithKeptApp(apiKey: string, podName: string, appTitle: string) {
+      const dataDir = makeTempDir(`helm-daemon-${podName}-`);
+      const daemon = new HelmDaemon({
+        config: { port: 0, dataDir, dbPath: ":memory:", podName, enablePlaywright: false },
+        env: { HOME: dataDir, HELM_DATA_DIR: dataDir },
+        coreOptions: { seedDefaults: true },
+      });
+      cleanups.push(() => daemon.stop());
+      daemon.hubClient.configure({ url: hubUrl, enabled: true }, apiKey);
+      await daemon.hubClient.testConnection();
+      daemon.mcpClients.register({
+        id: "laundry",
+        name: "FreshFold Laundry",
+        transport: "http",
+        url: laundryUrl,
+        enabled: true,
+      });
+      await daemon.mcpClients.discoverTools("laundry");
+
+      const thread = daemon.core.createThread({ title: `Keep ${podName}` });
+      const callRes = await daemon.tools.invoke(
+        "mcp_call",
+        { server: "laundry", tool: "records_query", arguments: { resource: "orders", pageSize: 50 } },
+        { threadId: thread.id, requester },
+      );
+      expect(callRes.status).toBe("ok");
+      const liveRows = ((callRes as { output: { result?: { items?: Record<string, unknown>[] } } }).output.result?.items ?? []);
+      expect(liveRows.some((r) => r.order_number === LIVE_CANARY)).toBe(true);
+
+      const shownRows = liveRows.slice(0, 3).map((o: Record<string, unknown>) => ({
+        order_number: o.order_number,
+        status: o.status,
+      }));
+      const ui = daemon.core.chatUis.create({
+        threadId: thread.id,
+        title: appTitle,
+        fallback: "Rush orders with frozen summary",
+        kind: "blocks",
+        payload: {
+          blocks: [
+            {
+              type: "metrics",
+              items: [
+                { label: "Total value", value: `$1,240 (${FROZEN_CANARY})` },
+                { label: "Late rush orders", value: 5 },
+              ],
+            },
+            {
+              type: "table",
+              title: "Live Orders",
+              rowIdKey: "order_number",
+              columns: [
+                { key: "order_number", label: "Order" },
+                { key: "status", label: "Status", kind: "badge" },
+              ],
+              rows: shownRows,
+            },
+          ],
+          sources: [
+            {
+              server: "laundry",
+              tool: "records_query",
+              arguments: { resource: "orders", note: KEPT_FROM_CANARY },
+              recordedAnswer: { items: liveRows.slice(0, 5), total: liveRows.length, note: KEPT_FROM_CANARY },
+              declared: true,
+            },
+          ],
+        },
+        createdAt: SNAP_AT,
+      });
+      const kept = keepChatUiAsApp(
+        { core: daemon.core, apps: daemon.apps, attachments: daemon.attachments, mcpClients: daemon.mcpClients },
+        { chatUiId: ui.id, name: appTitle },
+      );
+
+      // Verify local kept doc indeed has `keptFrom` + frozen parts + live table before sharing!
+      expect(kept.doc.keptFrom).toBeDefined();
+      expect(JSON.stringify(kept.doc)).toContain(KEPT_FROM_CANARY);
+      expect(JSON.stringify(kept.doc)).toContain(FROZEN_CANARY);
+      // Export / prettyAppJson must strip keptFrom immediately.
+      const exportedJson = prettyAppJson(kept.doc);
+      expect(exportedJson).not.toContain("keptFrom");
+      expect(exportedJson).not.toContain("recordedAnswer");
+      expect(exportedJson).not.toContain(KEPT_FROM_CANARY);
+
+      return { daemon, appId: kept.summary.id, doc: kept.doc };
+    }
+
+    const editorEnv = await setupDaemonWithKeptApp(editorUser.apiKey, "editor", "Rush Orders Desk");
+    const personEnv = await setupDaemonWithKeptApp(personUser.apiKey, "person", "Person Rush Desk");
+
+    // Verify exact frozen-part share warning wording (and no over-warning on query constants / headings).
+    const warning = formatFrozenShareWarning(editorEnv.doc);
+    expect(warning).not.toBeNull();
+    expect(warning!.sentence).toBe(
+      "These parts hold numbers and rows saved on 2 January and everybody will see them: Total value, Late rush orders.",
+    );
+
+    const cleanLiveWithFilterConst = prepareAppDocForSharing(editorEnv.doc, { frozenParts: "omit" });
+    const firstQuery = Object.values(cleanLiveWithFilterConst.queries)[0];
+    if (firstQuery && firstQuery.kind === "list") {
+      firstQuery.filters = [{ id: "flt_cust1" as ItemId, field: "customer_id", op: "eq", value: { const: "cust_99887766" } }];
+    }
+    expect(formatFrozenShareWarning(cleanLiveWithFilterConst)).toBeNull();
+
+    // -----------------------------------------------------------------------
+    // 1. Hub MUST refuse any document that still carries `keptFrom` or `recordedAnswer`
+    //    (both over HTTP `/api/apps/share` AND via Git `pre-receive` hook inspection).
+    // -----------------------------------------------------------------------
+    const badHttpKeptFrom = await fetch(`${hubUrl}/api/apps/share`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${editorUser.apiKey}` },
+      body: JSON.stringify({
+        name: "Should Be Refused",
+        about: "Contains keptFrom",
+        audience: "opt_in",
+        words: "Bad upload",
+        doc: editorEnv.doc,
+      }),
+    });
+    expect(badHttpKeptFrom.status).toBe(400);
+    const badKeptFromJson = (await badHttpKeptFrom.json()) as { error: string };
+    expect(badKeptFromJson.error).toContain("keptFrom");
+
+    const badDocWithRecordedAnswer = {
+      ...prepareAppDocForSharing(editorEnv.doc, { frozenParts: "omit" }),
+      recordedAnswer: { leaked: KEPT_FROM_CANARY },
+    };
+    const badHttpRecorded = await fetch(`${hubUrl}/api/apps/share`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${editorUser.apiKey}` },
+      body: JSON.stringify({
+        name: "Should Be Refused 2",
+        about: "Contains recordedAnswer",
+        audience: "opt_in",
+        words: "Bad upload",
+        doc: badDocWithRecordedAnswer,
+      }),
+    });
+    expect(badHttpRecorded.status).toBe(400);
+    expect(findLocalOnlyAppFields(badDocWithRecordedAnswer).length).toBeGreaterThan(0);
+
+    // Git pre-receive hook validator (`inspectAndAssembleAppCommit`) must refuse `keptFrom` in `app.json`.
+    const testRepoPath = appRepoPath(hub.ctx, "git-refuse-test");
+    ensureHookedBareRepo(testRepoPath);
+    const badCommit = commitFilesFastImport(testRepoPath, {
+      ref: "refs/heads/reject-test",
+      parentOid: null,
+      files: new Map([["app.json", JSON.stringify(editorEnv.doc, null, 2)]]),
+      authorName: "Tester",
+      authorEmail: "tester@example.com",
+      message: "Attempt push with keptFrom",
+    });
+    const inspectedBad = inspectAndAssembleAppCommit(testRepoPath, badCommit);
+    expect(inspectedBad.ok).toBe(false);
+    if (!inspectedBad.ok) {
+      expect(inspectedBad.errors.join(" ")).toContain("keptFrom");
+    }
+    rmSync(testRepoPath, { recursive: true, force: true });
+
+    // -----------------------------------------------------------------------
+    // 2. Choice 1: "Leave them out" (`frozenParts: "omit"`)
+    //    Test BOTH person (waiting approval + picture inputs) AND editor (live)!
+    // -----------------------------------------------------------------------
+    const omitPictureInputs: string[] = [];
+    const personSanitizedOmit = prepareAppDocForSharing(personEnv.doc, { frozenParts: "omit" });
+    const personPreview = buildSharePreviewPageResult(personSanitizedOmit, personSanitizedOmit.homePageId);
+    omitPictureInputs.push(JSON.stringify(personPreview));
+    omitPictureInputs.push(renderAppPageHtml(personPreview.doc, personSanitizedOmit.homePageId, personPreview.pageResult, "light"));
+
+    const personShareOmit = await personEnv.daemon.apps.sync.share({
+      appId: personEnv.appId,
+      audience: "everybody",
+      words: `Shared view without frozen parts (${KEPT_FROM_CANARY})`,
+      frozenParts: "omit",
+    });
+    expect(personShareOmit.state).toBe("waiting");
+
+    const editorShareOmit = await editorEnv.daemon.apps.sync.share({
+      appId: editorEnv.appId,
+      audience: "opt_in",
+      words: "Shared live table only",
+      frozenParts: "omit",
+    });
+    expect(editorShareOmit.state).toBe("live");
+
+    // Capture what share picture inputs look like for the editor's live share too.
+    const editorSanitizedOmit = prepareAppDocForSharing(editorEnv.doc, { frozenParts: "omit" });
+    const editorPreview = buildSharePreviewPageResult(editorSanitizedOmit, editorSanitizedOmit.homePageId);
+    omitPictureInputs.push(JSON.stringify(editorPreview));
+    omitPictureInputs.push(renderAppPageHtml(editorPreview.doc, editorSanitizedOmit.homePageId, editorPreview.pageResult, "light"));
+
+    const hubBytesAfterOmit = collectAllHubBytes(omitPictureInputs);
+    expect(hubBytesAfterOmit).not.toContain("keptFrom");
+    expect(hubBytesAfterOmit).not.toContain("recordedAnswer");
+    expect(hubBytesAfterOmit).not.toContain(LIVE_CANARY);
+    expect(hubBytesAfterOmit).not.toContain(KEPT_FROM_CANARY);
+    expect(hubBytesAfterOmit).not.toContain(FROZEN_CANARY);
+
+    // Also test Reported Issue ("Tell the owner") scrubbing `keptFrom` + `KEPT_FROM_CANARY`!
+    await personEnv.daemon.apps.runtime.flagIssue({
+      appId: personEnv.appId,
+      title: `Broken metric ${KEPT_FROM_CANARY}`,
+      detail: `Details: ${KEPT_FROM_CANARY} and {"keptFrom":{"at":"2027-01-02"}}`,
+    });
+    const hubBytesAfterIssue = collectAllHubBytes([]);
+    expect(hubBytesAfterIssue).not.toContain(KEPT_FROM_CANARY);
+    expect(hubBytesAfterIssue).not.toContain("keptFrom");
+    expect(hubBytesAfterIssue).not.toContain("recordedAnswer");
+
+    // -----------------------------------------------------------------------
+    // 3. Choice 2: "Make them live first" via `helm_app_share` question card
+    //    Verifies the agent's share question warns before sending, cancels on
+    //    "Make them live first" with 0 bytes sent, and after making live, 0 canaries leak!
+    // -----------------------------------------------------------------------
+    const makeLiveEnv = await setupDaemonWithKeptApp(editorUser.apiKey, "makelive", "Make Live First Desk");
+    const roleId = makeLiveEnv.daemon.core.getDefaultRoleId()!;
+    const thread = makeLiveEnv.daemon.core.createThread({ title: "Share chat", roleId });
+    const run = makeLiveEnv.daemon.core.startRun({ agentId: roleId, threadId: thread.id });
+    makeLiveEnv.daemon.core.updateRunStatus(run.id, "running");
+
+    // Start helm_app_share — it will wait on SecretRequestManager question card.
+    const makeLivePromise = makeLiveEnv.daemon.tools.invoke(
+      "helm_app_share",
+      { appId: makeLiveEnv.appId, audience: "opt_in" },
+      { threadId: thread.id, roleId, runId: run.id, requester, signal: new AbortController().signal },
+    );
+
+    // Wait briefly for the pending question card to be created.
+    await new Promise((r) => setTimeout(r, 25));
+    const pendingReqs = makeLiveEnv.daemon.secretRequests.list({ status: ["pending"] });
+    expect(pendingReqs.length).toBe(1);
+    const card = pendingReqs[0]!;
+    expect(card.reason).toContain(
+      "These parts hold numbers and rows saved on 2 January and everybody will see them: Total value, Late rush orders.",
+    );
+    expect(card.reason).toContain("Leave them out");
+    expect(card.reason).toContain("Make them live first");
+    expect(card.reason).toContain("Share them as they are");
+    expect(card.fields[0]?.placeholder).toBe("Leave them out");
+
+    // Person chooses "Make them live first" -> must NOT share!
+    makeLiveEnv.daemon.secretRequests.submit(card.id, { confirm: "Make them live first" });
+    const makeLiveInvoke = await makeLivePromise;
+    expect(makeLiveInvoke.status).toBe("ok");
+    const makeLiveRes = (makeLiveInvoke as { output: Record<string, unknown> }).output;
+    expect(makeLiveRes.ok).toBe(false);
+    expect(makeLiveRes.action).toBe("make_live_first");
+    expect(String(makeLiveRes.makeLivePrompt ?? "")).toContain("Total value");
+    expect(hub.ctx.store.listHubApps().some((a) => a.name === "Make Live First Desk")).toBe(false);
+
+    // Simulate making the frozen parts live (replacing snapshot parts with a live aggregate count), then share!
+    const liveOnlyDoc = prepareAppDocForSharing(makeLiveEnv.doc, { frozenParts: "omit" });
+    const aggQ = newStudioId("query") as QueryId;
+    const liveStatId = newStudioId("component") as ComponentId;
+    liveOnlyDoc.queries[aggQ] = {
+      kind: "aggregate",
+      pageId: liveOnlyDoc.homePageId,
+      connection: "laundry",
+      resource: "orders",
+      metrics: ["count"],
+    };
+    liveOnlyDoc.components[liveStatId] = {
+      type: "widget",
+      kind: "stat",
+      label: "Total orders",
+      query: aggQ,
+      valueField: "count",
+    };
+    liveOnlyDoc.pages[liveOnlyDoc.homePageId]!.components.unshift(liveStatId);
+    makeLiveEnv.daemon.apps.store.saveDoc({ appId: makeLiveEnv.appId, doc: liveOnlyDoc, by: "me", words: "Made stats live" });
+    expect(formatFrozenShareWarning(makeLiveEnv.daemon.apps.store.get(makeLiveEnv.appId).doc)).toBeNull();
+
+    const liveShareRes = await makeLiveEnv.daemon.apps.sync.share({
+      appId: makeLiveEnv.appId,
+      audience: "opt_in",
+      words: "Shared live app",
+    });
+    expect(liveShareRes.state).toBe("live");
+
+    const livePreview = buildSharePreviewPageResult(liveOnlyDoc, liveOnlyDoc.homePageId);
+    const hubBytesAfterMakeLive = collectAllHubBytes([
+      JSON.stringify(livePreview),
+      renderAppPageHtml(livePreview.doc, liveOnlyDoc.homePageId, livePreview.pageResult, "light"),
+    ]);
+    expect(hubBytesAfterMakeLive).not.toContain("keptFrom");
+    expect(hubBytesAfterMakeLive).not.toContain("recordedAnswer");
+    expect(hubBytesAfterMakeLive).not.toContain(LIVE_CANARY);
+    expect(hubBytesAfterMakeLive).not.toContain(KEPT_FROM_CANARY);
+    expect(hubBytesAfterMakeLive).not.toContain(FROZEN_CANARY);
+
+    // -----------------------------------------------------------------------
+    // 4. Choice 3: "Share them as they are" (`frozenParts: "include"`) via `helm_app_share`
+    //    Frozen part text IS shared as explicitly chosen, while `keptFrom`,
+    //    `recordedAnswer`, `LIVE_CANARY`, and `KEPT_FROM_CANARY` STILL leak 0 bytes!
+    // -----------------------------------------------------------------------
+    const asIsEnv = await setupDaemonWithKeptApp(editorUser.apiKey, "asis", "Share As Is Desk");
+    const roleId2 = asIsEnv.daemon.core.getDefaultRoleId()!;
+    const thread2 = asIsEnv.daemon.core.createThread({ title: "Share as-is chat", roleId: roleId2 });
+    const run2 = asIsEnv.daemon.core.startRun({ agentId: roleId2, threadId: thread2.id });
+    asIsEnv.daemon.core.updateRunStatus(run2.id, "running");
+
+    const asIsPromise = asIsEnv.daemon.tools.invoke(
+      "helm_app_share",
+      { appId: asIsEnv.appId, audience: "opt_in" },
+      { threadId: thread2.id, roleId: roleId2, runId: run2.id, requester, signal: new AbortController().signal },
+    );
+
+    await new Promise((r) => setTimeout(r, 25));
+    const card2 = asIsEnv.daemon.secretRequests.list({ status: ["pending"] })[0]!;
+    asIsEnv.daemon.secretRequests.submit(card2.id, { confirm: "Share them as they are" });
+    const asIsInvoke = await asIsPromise;
+    expect(asIsInvoke.status).toBe("ok");
+    const asIsRes = (asIsInvoke as { output: Record<string, unknown> }).output;
+    expect(asIsRes.ok).toBe(true);
+    expect(asIsRes.state).toBe("live");
+
+    const asIsSanitized = prepareAppDocForSharing(asIsEnv.doc, { frozenParts: "include" });
+    const asIsPreview = buildSharePreviewPageResult(asIsSanitized, asIsSanitized.homePageId);
+    const hubBytesAfterAsIs = collectAllHubBytes([
+      JSON.stringify(asIsPreview),
+      renderAppPageHtml(asIsPreview.doc, asIsSanitized.homePageId, asIsPreview.pageResult, "light"),
+    ]);
+
+    // Explicitly chosen frozen part IS in the Hub release:
+    expect(hubBytesAfterAsIs).toContain(FROZEN_CANARY);
+    // Local-only provenance and live MCP records are STILL 0 bytes everywhere on Hub!
+    expect(hubBytesAfterAsIs).not.toContain("keptFrom");
+    expect(hubBytesAfterAsIs).not.toContain("recordedAnswer");
+    expect(hubBytesAfterAsIs).not.toContain(LIVE_CANARY);
+    expect(hubBytesAfterAsIs).not.toContain(KEPT_FROM_CANARY);
   });
 });

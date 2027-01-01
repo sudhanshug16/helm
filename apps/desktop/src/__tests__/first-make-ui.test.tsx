@@ -312,7 +312,21 @@ describe("xd/first-make UI regressions", () => {
   });
 
   test("ShareSheet keeps Name distinct from One line, shows upfront approval hint for person role", () => {
-    const doc = makeSnapshotDoc("2027-01-02T03:10:00.000Z");
+    const home = "pg_clean01" as PageId;
+    const doc = canonicalAppDoc({
+      schemaVersion: APP_SCHEMA_VERSION,
+      id: "app_clean001" as AppId,
+      name: "Today's Late Rush Orders",
+      description: "Live rush orders",
+      revision: 0,
+      connections: {},
+      homePageId: home,
+      pages: { [home]: { name: "Home", components: ["cmp_hd01" as ComponentId] } },
+      components: {
+        ["cmp_hd01" as ComponentId]: { type: "widget", kind: "heading", label: "Heading", text: "Late Rush Orders" },
+      },
+      queries: {},
+    });
     const html = renderToStaticMarkup(
       createElement(ShareSheet, {
         summary: makeSummary(doc),
@@ -324,8 +338,148 @@ describe("xd/first-make UI regressions", () => {
     );
     expect(html).toContain('data-share-name');
     expect(html).toContain('data-share-about');
-    expect(html).toContain("An admin will review this before it goes live for your company.");
+    expect(html).toContain("An admin will review what this app reads and changes before it goes live for the company.");
     expect(html).toContain("Send for approval");
+  });
+
+  test("ShareSheet warns about frozen parts with exact wording and 3 choices (Share them as they are is never default)", async () => {
+    const snapAt = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+    const home = "pg_sharef1" as PageId;
+    const qList = "qry_sharef1" as QueryId;
+    const frozenDoc: AppDoc = canonicalAppDoc({
+      schemaVersion: APP_SCHEMA_VERSION,
+      id: "app_sharef01" as AppId,
+      name: "Rush Orders Desk",
+      description: "Live table with frozen stats",
+      revision: 0,
+      connections: { laundry: { name: "FreshFold", template: "freshfold", why: "Reads orders" } },
+      homePageId: home,
+      pages: { [home]: { name: "Home", components: ["cmp_sf01" as ComponentId, "cmp_sf02" as ComponentId, "cmp_stbl" as ComponentId] } },
+      components: {
+        ["cmp_sf01" as ComponentId]: { type: "widget", kind: "stat", label: "Total value", text: "$1,240", snapshotAt: snapAt },
+        ["cmp_sf02" as ComponentId]: { type: "widget", kind: "stat", label: "Late rush orders", value: 5, snapshotAt: snapAt },
+        ["cmp_stbl" as ComponentId]: {
+          type: "table",
+          title: "Orders",
+          query: qList,
+          columns: [{ id: "itm_o001" as ItemId, field: "order_number", label: "Order" }],
+          emptyText: "No orders.",
+          errorText: "Couldn't load.",
+        },
+      },
+      queries: {
+        [qList]: { kind: "list", pageId: home, connection: "laundry", resource: "orders" },
+      },
+    });
+
+    const html = renderToStaticMarkup(
+      createElement(ShareSheet, {
+        summary: makeSummary(frozenDoc),
+        doc: frozenDoc,
+        onShare: async () => ({ state: "live" as const, release: 1, message: "Shared" }),
+        onMakeLiveFirst: () => {},
+        onClose: () => {},
+      }),
+    );
+
+    expect(html).toContain("data-share-frozen-warning");
+    expect(html).toContain(
+      "These parts hold numbers and rows saved on 2 January and everybody will see them: Total value, Late rush orders.",
+    );
+    expect(html).toContain("Leave them out");
+    expect(html).toContain("Make them live first");
+    expect(html).toContain("Share them as they are");
+
+    // Verify interactive buttons: Leave them out is primary+submit, Share them as they are is NOT primary/submit!
+    const received: { frozenParts?: string }[] = [];
+    let makeLiveCalled = 0;
+    await withDom(async (win) => {
+      const container = win.document.createElement("div") as unknown as HTMLElement;
+      win.document.body.appendChild(container as any);
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          createElement(ShareSheet, {
+            summary: makeSummary(frozenDoc),
+            doc: frozenDoc,
+            onShare: async (input) => {
+              received.push({ frozenParts: input.frozenParts });
+              return { state: "live" as const, release: 1, message: "Shared" };
+            },
+            onMakeLiveFirst: () => {
+              makeLiveCalled++;
+            },
+            onClose: () => {},
+          }),
+        );
+      });
+
+      const leaveOut = container.querySelector<HTMLButtonElement>("[data-share-leave-out]")!;
+      const makeLive = container.querySelector<HTMLButtonElement>("[data-share-make-live]")!;
+      const asIs = container.querySelector<HTMLButtonElement>("[data-share-as-is]")!;
+      expect(leaveOut).toBeTruthy();
+      expect(makeLive).toBeTruthy();
+      expect(asIs).toBeTruthy();
+
+      expect(leaveOut.className).toContain("btn-primary");
+      expect(leaveOut.type).toBe("submit");
+      expect(asIs.className).not.toContain("btn-primary");
+      expect(asIs.type).toBe("button");
+
+      await act(async () => {
+        makeLive.click();
+      });
+      expect(makeLiveCalled).toBe(1);
+
+      await act(async () => {
+        asIs.click();
+      });
+      expect(received[0]?.frozenParts).toBe("include");
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+
+    // Clean live app (even with query filter constants) must NOT show frozen warning!
+    const cleanDoc = canonicalAppDoc({
+      schemaVersion: APP_SCHEMA_VERSION,
+      id: "app_clean01" as AppId,
+      name: "Clean Live App",
+      description: "All live",
+      revision: 0,
+      connections: { laundry: { name: "FreshFold", template: "freshfold", why: "Reads orders" } },
+      homePageId: home,
+      pages: { [home]: { name: "Home", components: ["cmp_stbl" as ComponentId] } },
+      components: {
+        ["cmp_stbl" as ComponentId]: {
+          type: "table",
+          title: "Orders",
+          query: qList,
+          columns: [{ id: "itm_o001" as ItemId, field: "order_number", label: "Order" }],
+          emptyText: "No orders.",
+          errorText: "Couldn't load.",
+        },
+      },
+      queries: {
+        [qList]: {
+          kind: "list",
+          pageId: home,
+          connection: "laundry",
+          resource: "orders",
+          filters: [{ id: "itm_f001" as ItemId, field: "customer_id", op: "eq", value: { const: "cust_12345" } }],
+        },
+      },
+    });
+    const cleanHtml = renderToStaticMarkup(
+      createElement(ShareSheet, {
+        summary: makeSummary(cleanDoc),
+        doc: cleanDoc,
+        onShare: async () => ({ state: "live" as const, release: 1, message: "Shared" }),
+        onClose: () => {},
+      }),
+    );
+    expect(cleanHtml).not.toContain("data-share-frozen-warning");
   });
 
   test("Finding #25: compact Composer hides keyboard send hint, and AppUiRenderer humanizes status badges", () => {

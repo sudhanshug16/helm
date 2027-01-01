@@ -26,8 +26,10 @@ import {
   type StudioOp,
   type StudioQuery,
   type StudioResourceMeta,
+  buildMakeItLivePrompt,
   canonicalAppDoc,
   createBlankApp,
+  formatFrozenShareWarning,
   newStudioId,
   pageAllComponentIds,
   staticCheckApp,
@@ -1910,7 +1912,20 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
       }
       const writes = [...writesSet];
       const targetName = i.name ?? doc.name;
-      const preview = { appId: doc.id, name: targetName, audience: i.audience, reads, writes };
+      const frozenWarning = formatFrozenShareWarning(doc);
+      const preview = {
+        appId: doc.id,
+        name: targetName,
+        audience: i.audience,
+        reads,
+        writes,
+        ...(frozenWarning
+          ? {
+              frozenPartsWarning: frozenWarning.sentence,
+              frozenPartChoices: ["Leave them out", "Make them live first", "Share them as they are"] as const,
+            }
+          : {}),
+      };
 
       // Guard 1: NEVER allow sharing in the same agent turn that built/edited/inspected untrusted record data!
       if (ctx.runId && appBuildTurns.has(ctx.runId)) {
@@ -1948,8 +1963,9 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           needsUserConfirmation: true,
           blocked: "requires_user_confirmation",
           preview,
-          message:
-            "Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).",
+          message: frozenWarning
+            ? `${frozenWarning.sentence} Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).`
+            : "Sharing requires the person's confirmation through Helm's question card in an active chat (or clicking Share in the app).",
         };
       }
 
@@ -1965,16 +1981,26 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           taskId: ctx.taskId,
           runId: ctx.runId,
           title: `Share "${targetName}" with ${audienceWords}?`,
-          reason: `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Type "share" to confirm, or cancel to keep it private.`,
+          reason: frozenWarning
+            ? `${frozenWarning.sentence} Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Choose "Leave them out", "Make them live first", or "Share them as they are", or cancel to keep it private.`
+            : `Who gets it: ${audienceWords}. Reads: ${readsWords}. Changes: ${writesWords}. Type "share" to confirm, or cancel to keep it private.`,
           delivery: "secretRef",
           fields: [
-            {
-              name: "confirm",
-              label: 'Type "share" to confirm',
-              placeholder: "share",
-              secret: false,
-              required: true,
-            },
+            frozenWarning
+              ? {
+                  name: "confirm",
+                  label: 'Choose: "Leave them out", "Make them live first", or "Share them as they are"',
+                  placeholder: "Leave them out",
+                  secret: false,
+                  required: true,
+                }
+              : {
+                  name: "confirm",
+                  label: 'Type "share" to confirm',
+                  placeholder: "share",
+                  secret: false,
+                  required: true,
+                },
           ],
         },
         ctx.signal,
@@ -1989,7 +2015,30 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
         };
       }
       const typed = answer.results.confirm?.kind === "value" ? answer.results.confirm.value.trim().toLowerCase() : "";
-      if (typed !== "share" && typed !== "yes") {
+      let frozenPartsChoice: "omit" | "include" = "omit";
+      if (frozenWarning) {
+        if (typed === "leave them out" || typed === "leave out" || typed === "omit") {
+          frozenPartsChoice = "omit";
+        } else if (typed === "make them live first" || typed === "make live first" || typed === "make live") {
+          return {
+            ok: false,
+            cancelled: true,
+            action: "make_live_first",
+            makeLivePrompt: buildMakeItLivePrompt(doc),
+            preview,
+            message: "Did not share. Let's make those saved parts live first.",
+          };
+        } else if (typed === "share them as they are" || typed === "as they are" || typed === "include") {
+          frozenPartsChoice = "include";
+        } else {
+          return {
+            ok: false,
+            cancelled: true,
+            preview,
+            message: 'Sharing was not confirmed. Choose "Leave them out", "Make them live first", or "Share them as they are".',
+          };
+        }
+      } else if (typed !== "share" && typed !== "yes") {
         return {
           ok: false,
           cancelled: true,
@@ -2003,6 +2052,7 @@ export function registerAppTools(tools: ToolRegistry, deps: AppToolsDeps): void 
           {
             appId: i.appId,
             audience: i.audience,
+            frozenParts: frozenPartsChoice,
             ...(i.name ? { name: i.name } : {}),
             ...(i.about ? { about: i.about } : {}),
             ...(i.words ? { words: i.words } : {}),

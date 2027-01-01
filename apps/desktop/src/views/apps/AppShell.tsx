@@ -539,6 +539,11 @@ export function AppShell({
             userRole={shareMeta.role}
             companyName={shareMeta.companyName}
             onClose={() => setShareOpen(false)}
+            onMakeLiveFirst={() => {
+              setShareOpen(false);
+              setEditorPrompt({ text: buildMakeItLivePrompt(doc), autoSend: false, nonce: Date.now() });
+              setMode("change");
+            }}
             onShare={async (input) => {
               const res = await api.share({ appId: doc.id, ...input });
               const refreshed = await api.get(doc.id).catch(() => undefined);
@@ -961,6 +966,11 @@ export function AppShell({
           userRole={shareMeta.role}
           companyName={shareMeta.companyName}
           onClose={() => setShareOpen(false)}
+          onMakeLiveFirst={() => {
+            setShareOpen(false);
+            setEditorPrompt({ text: buildMakeItLivePrompt(doc), autoSend: false, nonce: Date.now() });
+            setMode("change");
+          }}
           onFixIssues={() => setMode("change")}
           onShare={async (input) => {
             const res = await api.share({ appId: doc.id, ...input });

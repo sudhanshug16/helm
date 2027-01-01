@@ -1,4 +1,5 @@
 import {
+  sanitizeOutboundAppText,
   summarizeUpdateWords,
   words as deterministicChangeWords,
   type Change,
@@ -59,7 +60,7 @@ const JARGON_REPLACEMENTS: [RegExp, string][] = [
 
 /** Scrub internal technical jargon and control characters from any user-facing sentence. */
 export function scrubPlainWords(raw: string, maxChars = 320): string {
-  let out = raw
+  let out = sanitizeOutboundAppText(raw)
     .replace(/[\r\n\t]+/g, " ")
     .replace(/<\/?untrusted-release-data>/gi, "")
     .replace(/\s+/g, " ")

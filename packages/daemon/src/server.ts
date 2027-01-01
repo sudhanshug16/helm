@@ -47,6 +47,7 @@ import {
   HUB_RUN_BEAT_PATH,
   HUB_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  sanitizeOutboundAppText,
   toolValueBudget,
   type HelmServerFrame,
   type HelmStreamEvent,
@@ -478,17 +479,20 @@ export class HelmDaemon {
         identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
         reportIssueToHub: async (entry) => {
           const app = this.core.apps.get(entry.appId);
-          const appName = app?.name ?? entry.appId;
+          const localDoc = this.core.apps.getDoc(entry.appId) ?? undefined;
+          const appName = sanitizeOutboundAppText(app?.name ?? entry.appId, localDoc);
           const reporter = this.hubClient.identity?.name;
+          const safeTitle = sanitizeOutboundAppText(entry.title, localDoc);
+          const safeDetail = entry.detail ? sanitizeOutboundAppText(entry.detail, localDoc) : undefined;
           const detailParts = [
             `App: ${appName}`,
             ...(reporter ? [`Reported by: ${reporter}`] : []),
-            ...(entry.detail ? [entry.detail] : []),
+            ...(safeDetail ? [safeDetail] : []),
           ];
           const saved = await this.hubClient.createIssue({
             kind: "automation_bug",
             severity: "medium",
-            title: entry.title,
+            title: safeTitle,
             description: detailParts.join("\n"),
             automationId: app?.origin?.hubAppId ?? entry.appId,
             attachments: entry.componentId || entry.sourceId
@@ -898,10 +902,10 @@ export class HelmDaemon {
       ...(this.opts.which ? { which: this.opts.which } : {}),
       dataDir: this.config.dataDir,
       purgeAppCache: () => this.apps.runtime.purgeCache(),
-      captureScreenshots: async (appId) => {
+      captureScreenshots: async (appId, shareDoc) => {
         try {
           const looked = await Promise.race([
-            self.appLook.look({ appId, size: "wide", theme: "light" }),
+            self.appLook.look({ appId, doc: shareDoc, syntheticData: true, size: "wide", theme: "light" }),
             new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
           ]);
           const b64 = looked?.screenshot?.base64;

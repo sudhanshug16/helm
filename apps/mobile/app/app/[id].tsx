@@ -1040,6 +1040,12 @@ export default function AppInUseScreen() {
           origin={summary.origin}
           offline={isOffline}
           onShare={(input) => pod.appsApi().share({ appId, ...input })}
+          onMakeLiveFirst={() => {
+            setShareOpen(false);
+            setChangeFocus(undefined);
+            setChangePrompt(buildMakeItLivePrompt(doc));
+            setChangeOpen(true);
+          }}
           onClose={() => setShareOpen(false)}
         />
       ) : null}
