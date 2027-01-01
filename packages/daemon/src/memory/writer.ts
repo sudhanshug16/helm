@@ -1,5 +1,5 @@
 import type { HelmCore, MatterAssociationSpec } from "@helm/core";
-import { MatterEntityType, type Matter, type Thread } from "@helm/protocol";
+import { MatterEntityType, messageParts, plainText, type Matter, type Thread } from "@helm/protocol";
 import { z } from "zod";
 import type { CompleteInput, CompleteResult } from "../agents/runtime";
 import { errorMessage, type Logger } from "../util/log";
@@ -439,14 +439,30 @@ export class MemoryWriter {
     const chunk = fresh.slice(0, MEMORY_WRITER_MAX_ITEMS);
     const last = chunk[chunk.length - 1];
     if (!last) return { status: "empty" };
-    const items = await this.withSlackNames(chunk.map((m) => ({
-      kind: "thread_message" as const,
-      id: m.id,
-      author: m.authorName || m.authorId,
-      authorType: m.authorType,
-      text: m.content,
-      occurredAt: m.createdAt,
-    })));
+    const threadUis = core.chatUis.listByThread(threadId);
+    const items = await this.withSlackNames(chunk.map((m) => {
+      const full = threadUis.length && m.authorType === "agent" ? core.threads.getMessage(m.id) : undefined;
+      const parts = messageParts(
+        full ?? {
+          id: m.id,
+          authorType: m.authorType,
+          authorId: m.authorId,
+          authorName: m.authorName,
+          content: m.content,
+          attachments: [],
+          toolCalls: [],
+        },
+        threadUis.length ? { uis: threadUis } : {},
+      );
+      return {
+        kind: "thread_message" as const,
+        id: m.id,
+        author: m.authorName || m.authorId,
+        authorType: m.authorType,
+        text: plainText(parts, { mode: "model", includeContext: false }),
+        occurredAt: m.createdAt,
+      };
+    }));
     const sourceFacts: MatterAssociationSpec[] = [{ entityType: "thread", entityId: thread.id }];
     const projectId = thread.projectId ?? thread.handoff?.projectId ?? (thread.taskId ? core.tasks.get(thread.taskId)?.projectId : undefined);
     if (projectId) sourceFacts.push({ entityType: "project", entityId: projectId });

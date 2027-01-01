@@ -104,6 +104,15 @@ export type ThreadStatus = z.infer<typeof ThreadStatus>;
 export const ThreadBulkAction = z.enum(["mark_read", "archive", "unarchive"]);
 export type ThreadBulkAction = z.infer<typeof ThreadBulkAction>;
 
+/** Finished display/notification copy computed by helmd from `chatPreview` (never persisted). */
+export const ThreadNotices = z.object({
+  shortTitle: z.string(),
+  replyReady: z.string(),
+  waiting: z.string(),
+  handoffFailed: z.string(),
+});
+export type ThreadNotices = z.infer<typeof ThreadNotices>;
+
 export const Thread = z
   .object({
     id: ThreadId,
@@ -114,6 +123,8 @@ export const Thread = z
     kind: ThreadKind,
     /** Optional redacted list preview for automatically titled chats. Never persisted. */
     firstQuestion: z.string().optional(),
+    /** Optional finished display & notification texts from helmd (`chatPreview`). Never persisted. */
+    notices: ThreadNotices.optional(),
     parentThreadId: ThreadId.optional(),
     /** Only the runtime can mark a background handoff. Ordinary forks remain independent. */
     handoff: z.object({

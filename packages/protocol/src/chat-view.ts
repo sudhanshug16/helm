@@ -19,10 +19,11 @@ import {
   type MessageOrderEntry,
   type Thread,
   type ThreadMessage,
+  type ThreadNotices,
 } from "./agents";
 import type { ChatUi } from "./chat-ui";
 import type { Attachment, ToolCall } from "./common";
-import { redactChatDebugText } from "./debug-chat";
+import { redactChatDebugText } from "./redact";
 import { isIdOf, type ChatUiId, type MessageId, type PodId, type ProjectId, type ThreadId } from "./ids";
 import type { SecretRequest } from "./secret-requests";
 import type { LiveMessage } from "./rpc";
@@ -464,14 +465,28 @@ export function parseCitationsBlock(inner: string): Extract<MessagePart, { kind:
 
 const HELM_TAG_RE = /<(\/?)(helm_[a-z][a-z0-9_]*)>/gi;
 
+function isFenceCloser(text: string, start: number, end: number, ch: string, minCount: number): boolean {
+  let l = start;
+  let r = end;
+  while (l < r && (text[l] === " " || text[l] === "\t" || text[l] === "\r")) l++;
+  while (r > l && (text[r - 1] === " " || text[r - 1] === "\t" || text[r - 1] === "\r")) r--;
+  if (r - l < minCount) return false;
+  for (let k = l; k < r; k++) {
+    if (text[k] !== ch) return false;
+  }
+  return true;
+}
+
 /**
  * Find ranges of fenced code blocks (``` / ~~~) and inline code spans (`…`) so we never parse
  * documentation/code mentioning `<helm_point_context>` as a live context block.
+ * Strictly O(N) even on adversarial backtick / fence inputs.
  */
 function findCodeRanges(text: string): [number, number][] {
   const ranges: [number, number][] = [];
   let i = 0;
   const n = text.length;
+  let noTicksAtOrAbove = Infinity;
   while (i < n) {
     // Fenced code block at start of line
     if ((i === 0 || text[i - 1] === "\n") && (text[i] === "`" || text[i] === "~")) {
@@ -480,7 +495,7 @@ function findCodeRanges(text: string): [number, number][] {
       while (i + count < n && text[i + count] === ch) count++;
       if (count >= 3) {
         const start = i;
-        let lineEnd = text.indexOf("\n", i + count);
+        const lineEnd = text.indexOf("\n", i + count);
         if (lineEnd === -1) {
           ranges.push([start, n]);
           break;
@@ -490,8 +505,7 @@ function findCodeRanges(text: string): [number, number][] {
         while (i < n) {
           const nextNl = text.indexOf("\n", i);
           const end = nextNl === -1 ? n : nextNl;
-          const line = text.slice(i, end).trim();
-          if (line.length >= count && [...line].every((c) => c === ch)) {
+          if (isFenceCloser(text, i, end, ch, count)) {
             ranges.push([start, end]);
             i = nextNl === -1 ? n : nextNl + 1;
             closed = true;
@@ -508,12 +522,15 @@ function findCodeRanges(text: string): [number, number][] {
       let ticks = 0;
       while (i + ticks < n && text[i + ticks] === "`") ticks++;
       const start = i;
-      const delim = "`".repeat(ticks);
-      const close = text.indexOf(delim, i + ticks);
-      if (close !== -1) {
-        ranges.push([start, close + ticks]);
-        i = close + ticks;
-        continue;
+      if (ticks < noTicksAtOrAbove) {
+        const delim = "`".repeat(ticks);
+        const close = text.indexOf(delim, i + ticks);
+        if (close !== -1) {
+          ranges.push([start, close + ticks]);
+          i = close + ticks;
+          continue;
+        }
+        noTicksAtOrAbove = ticks;
       }
       i += ticks;
       continue;
@@ -521,14 +538,6 @@ function findCodeRanges(text: string): [number, number][] {
     i++;
   }
   return ranges;
-}
-
-function insideRanges(pos: number, ranges: readonly [number, number][]): boolean {
-  for (const [start, end] of ranges) {
-    if (pos >= start && pos < end) return true;
-    if (start > pos) return false;
-  }
-  return false;
 }
 
 function pushTextPart(out: MessagePart[], raw: string): void {
@@ -564,11 +573,24 @@ function parseContentSlice(slice: string, allowTabPrefix: boolean, out: MessageP
 
   const codeRanges = findCodeRanges(text);
   const tags: { index: number; end: number; closing: boolean; name: string }[] = [];
+  const closingByName = new Map<string, { list: number[]; ptr: number }>();
   HELM_TAG_RE.lastIndex = 0;
+  let rangeIdx = 0;
   let m: RegExpExecArray | null;
   while ((m = HELM_TAG_RE.exec(text)) !== null) {
-    if (insideRanges(m.index, codeRanges)) continue;
-    tags.push({ index: m.index, end: m.index + m[0].length, closing: m[1] === "/", name: m[2]!.toLowerCase() });
+    while (rangeIdx < codeRanges.length && codeRanges[rangeIdx]![1] <= m.index) rangeIdx++;
+    if (rangeIdx < codeRanges.length && m.index >= codeRanges[rangeIdx]![0] && m.index < codeRanges[rangeIdx]![1]) {
+      continue;
+    }
+    const closing = m[1] === "/";
+    const name = m[2]!.toLowerCase();
+    const tagIdx = tags.length;
+    tags.push({ index: m.index, end: m.index + m[0].length, closing, name });
+    if (closing) {
+      let bucket = closingByName.get(name);
+      if (!bucket) closingByName.set(name, bucket = { list: [], ptr: 0 });
+      bucket.list.push(tagIdx);
+    }
   }
   if (!tags.length) {
     pushTextPart(out, text);
@@ -587,13 +609,12 @@ function parseContentSlice(slice: string, allowTabPrefix: boolean, out: MessageP
       continue;
     }
 
-    // Find the matching closing tag `</name>`
+    // Amortized O(1) lookup for the next closing tag `</name>` after `i`.
     let closeIdx = -1;
-    for (let j = i + 1; j < tags.length; j++) {
-      if (tags[j]!.closing && tags[j]!.name === tag.name) {
-        closeIdx = j;
-        break;
-      }
+    const bucket = closingByName.get(tag.name);
+    if (bucket) {
+      while (bucket.ptr < bucket.list.length && bucket.list[bucket.ptr]! <= i) bucket.ptr++;
+      if (bucket.ptr < bucket.list.length) closeIdx = bucket.list[bucket.ptr]!;
     }
 
     if (closeIdx === -1) {
@@ -1494,40 +1515,404 @@ export function timeline(input: TimelineInput): TimelineRow[] {
 /* plainText, stripMarkdown, searchSnippet, stripChatContext                  */
 /* ========================================================================== */
 
-/** Remove Markdown formatting signs while preserving readable text (for lists, search, Slack, notifications). */
+const MARKDOWN_SYNTAX_RE = /[*_`#~\[|>\-]/;
+
+function isWordCharCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isSpaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+/** Strictly O(L) check for a Markdown table separator row (`| --- | :---: |`). */
+function isMarkdownTableSep(line: string, minDashes = 1): boolean {
+  const s = line.trim();
+  if (!s.includes("|")) return false;
+  const start = s.startsWith("|") ? 1 : 0;
+  const end = s.endsWith("|") ? s.length - 1 : s.length;
+  if (end <= start) return false;
+  let cellCount = 0;
+  let i = start;
+  while (i <= end) {
+    let pipe = s.indexOf("|", i);
+    if (pipe === -1 || pipe > end) pipe = end;
+    let l = i;
+    let r = pipe;
+    while (l < r && isSpaceCode(s.charCodeAt(l))) l++;
+    while (r > l && isSpaceCode(s.charCodeAt(r - 1))) r--;
+    if (l >= r) return false;
+    if (s[l] === ":") l++;
+    if (r > l && s[r - 1] === ":") r--;
+    if (r - l < minDashes) return false;
+    for (let k = l; k < r; k++) {
+      if (s[k] !== "-") return false;
+    }
+    cellCount++;
+    i = pipe + 1;
+  }
+  return cellCount > 0;
+}
+
+/** Strictly O(L) check for a Markdown horizontal rule (`---`, `***`, `___`). */
+function isHorizontalRule(line: string): boolean {
+  let mark = "";
+  let count = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r") continue;
+    if (ch !== "-" && ch !== "*" && ch !== "_") return false;
+    if (!mark) mark = ch;
+    else if (ch !== mark) return false;
+    count++;
+  }
+  return count >= 3;
+}
+
+/** Strictly O(L) check for a fenced code opener (``` or ~~~). */
+function parseFenceOpen(line: string): { ch: string; count: number } | undefined {
+  let i = 0;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+  const ch = line[i];
+  if (ch !== "`" && ch !== "~") return undefined;
+  let count = 0;
+  while (i + count < line.length && line[i + count] === ch) count++;
+  return count >= 3 ? { ch, count } : undefined;
+}
+
+/** Strictly O(L) heading parser (`# Title ###` -> `{ level, text }`). */
+function parseHeadingLine(line: string): { level: number; text: string } | undefined {
+  let i = 0;
+  while (i < line.length && i < 3 && line[i] === " ") i++;
+  let level = 0;
+  while (i + level < line.length && level < 6 && line[i + level] === "#") level++;
+  if (level === 0) return undefined;
+  const after = i + level;
+  if (after >= line.length || (line[after] !== " " && line[after] !== "\t")) return undefined;
+  let start = after;
+  while (start < line.length && (line[start] === " " || line[start] === "\t")) start++;
+  let end = line.length;
+  while (end > start && (line[end - 1] === " " || line[end - 1] === "\t" || line[end - 1] === "\r")) end--;
+  let trimHash = end;
+  while (trimHash > start && line[trimHash - 1] === "#") trimHash--;
+  if (trimHash < end && (trimHash === start || line[trimHash - 1] === " " || line[trimHash - 1] === "\t")) {
+    end = trimHash;
+    while (end > start && (line[end - 1] === " " || line[end - 1] === "\t")) end--;
+  }
+  return start < end ? { level, text: line.slice(start, end) } : { level, text: "" };
+}
+
+/**
+ * Strictly O(L) inline Markdown stripper (no backtracking regexes).
+ * Maintains lazy "no more delimiter" cutoffs so adversarial inputs with tens of thousands
+ * of unclosed `[`, `*`, `_`, `` ` ``, or `~~` finish in linear time.
+ */
+function stripInlineMarkdown(line: string, depth = 0): string {
+  const n = line.length;
+  let out = "";
+  let i = 0;
+  let noBacktick = false;
+  let nextCloseBracket = -1; // -1 unknown, n none
+  let noCloseParen = false;
+  let noDStar = false;
+  let noDUnder = false;
+  let noDTilde = false;
+  let nextEmStar = -1; // -1 unknown, n none
+  let nextEmUnder = -1;
+
+  const findEmClose = (mark: string, from: number): number => {
+    for (let k = from; k < n; k++) {
+      if (line[k] !== mark) continue;
+      if (k > 0 && (isSpaceCode(line.charCodeAt(k - 1)) || line[k - 1] === "*" || line[k - 1] === "_")) continue;
+      if (k + 1 < n && isWordCharCode(line.charCodeAt(k + 1))) continue;
+      return k;
+    }
+    return n;
+  };
+
+  while (i < n) {
+    const ch = line[i]!;
+
+    // Inline code span `` `code` ``
+    if (ch === "`" && !noBacktick) {
+      const close = line.indexOf("`", i + 1);
+      if (close === -1) {
+        noBacktick = true;
+      } else if (close > i + 1) {
+        out += line.slice(i + 1, close);
+        i = close + 1;
+        continue;
+      }
+    }
+
+    // Images `![alt](url)` and links `[label](url)`
+    if ((ch === "[" || (ch === "!" && line[i + 1] === "[")) && nextCloseBracket !== n && !noCloseParen) {
+      const isImg = ch === "!";
+      const labelStart = isImg ? i + 2 : i + 1;
+      if (nextCloseBracket < labelStart) {
+        const found = line.indexOf("]", labelStart);
+        nextCloseBracket = found === -1 ? n : found;
+      }
+      const closeBracket = nextCloseBracket;
+      if (closeBracket < n && line[closeBracket + 1] === "(" && (isImg || closeBracket > labelStart)) {
+        const closeParen = line.indexOf(")", closeBracket + 2);
+        if (closeParen === -1) {
+          noCloseParen = true;
+        } else {
+          const label = line.slice(labelStart, closeBracket);
+          out += depth < 3 ? stripInlineMarkdown(label, depth + 1) : label;
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
+    // Double-character marks: `**`, `__`, `~~`
+    if ((ch === "*" || ch === "_" || ch === "~") && line[i + 1] === ch) {
+      const dead = ch === "*" ? noDStar : ch === "_" ? noDUnder : noDTilde;
+      if (!dead) {
+        const mark = ch + ch;
+        const close = line.indexOf(mark, i + 2);
+        if (close === -1) {
+          if (ch === "*") noDStar = true;
+          else if (ch === "_") noDUnder = true;
+          else noDTilde = true;
+        } else {
+          const inner = line.slice(i + 2, close);
+          out += depth < 3 ? stripInlineMarkdown(inner, depth + 1) : inner;
+          i = close + 2;
+          continue;
+        }
+      }
+    }
+
+    // Single-character emphasis `*em*` / `_em_` with word boundaries
+    if ((ch === "*" || ch === "_") && (i === 0 || !isWordCharCode(line.charCodeAt(i - 1)))) {
+      const nextCh = line[i + 1];
+      if (nextCh !== undefined && !isSpaceCode(line.charCodeAt(i + 1)) && nextCh !== "*" && nextCh !== "_") {
+        let close = ch === "*" ? nextEmStar : nextEmUnder;
+        if (close !== n && close <= i) {
+          close = findEmClose(ch, i + 2);
+          if (ch === "*") nextEmStar = close;
+          else nextEmUnder = close;
+        }
+        if (close < n) {
+          const inner = line.slice(i + 1, close);
+          out += depth < 3 ? stripInlineMarkdown(inner, depth + 1) : inner;
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** Remove Markdown formatting signs while preserving readable text (for lists, search, Slack, notifications). Strictly O(N). */
 export function stripMarkdown(markdown: string): string {
-  return markdown
-    // Fenced code blocks: keep inner code without fence lines
-    .replace(/```[^\n]*\n([\s\S]*?)```/g, "$1")
-    .replace(/~~~[^\n]*\n([\s\S]*?)~~~/g, "$1")
-    // Images: `![alt](url)` → `alt`
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    // Links: `[label](url)` → `label`
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    // Inline code backticks
-    .replace(/`([^`]+)`/g, "$1")
-    // Headings & blockquotes
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/^\s{0,3}>\s?/gm, "")
-    // Task checkboxes
-    .replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, "")
-    // Table separator rows & pipes
-    .replace(/^\s*\|?(?:\s*:?-+:?\s*\|)+\s*$/gm, " ")
-    .replace(/^\s*\|(.*)\|\s*$/gm, (_, row: string) => `${row.split("|").map((c) => c.trim()).filter(Boolean).join(" · ")} `)
-    // Bold, italic, strikethrough
-    .replace(/(\*\*|__|~~)(.*?)\1/g, "$2")
-    .replace(/(^|[^\w])([*_])([^\s*_](?:.*?[^\s*_])?)\2(?=[^\w]|$)/g, "$1$3")
-    // Horizontal rules
-    .replace(/^\s*(?:[-*_]){3,}\s*$/gm, "")
-    // Collapse whitespace
-    .replace(/\s+/g, " ")
-    .trim();
+  if (!MARKDOWN_SYNTAX_RE.test(markdown)) {
+    return markdown.replace(/\s+/g, " ").trim();
+  }
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let fence: { ch: string; count: number } | undefined;
+
+  for (const rawLine of lines) {
+    if (fence) {
+      if (isFenceCloser(rawLine, 0, rawLine.length, fence.ch, fence.count)) {
+        fence = undefined;
+      } else {
+        out.push(rawLine);
+      }
+      continue;
+    }
+
+    const open = parseFenceOpen(rawLine);
+    if (open) {
+      fence = open;
+      continue;
+    }
+
+    if (isHorizontalRule(rawLine)) continue;
+    if (isMarkdownTableSep(rawLine, 1)) continue;
+
+    let line = rawLine;
+    // Strip leading blockquote markers `> ` (linear, handles nested `> > `)
+    let bq = 0;
+    while (bq < line.length) {
+      let sp = bq;
+      while (sp < line.length && sp - bq < 3 && line[sp] === " ") sp++;
+      if (line[sp] === ">") {
+        bq = sp + 1;
+        if (line[bq] === " ") bq++;
+      } else {
+        break;
+      }
+    }
+    if (bq > 0) line = line.slice(bq);
+
+    // Strip heading prefix
+    const heading = parseHeadingLine(line);
+    if (heading) line = heading.text;
+
+    // Strip task checkbox prefix (`- [x] `, `* [ ] `, `+ [X] `)
+    const taskMatch = /^\s*[-*+]\s+\[[ xX]\]\s+/.exec(line);
+    if (taskMatch) line = line.slice(taskMatch[0].length);
+
+    // Flatten table pipe rows (`| a | b |` -> `a · b`)
+    const trimmed = line.trim();
+    if (trimmed.length >= 2 && trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      const cells = trimmed
+        .slice(1, -1)
+        .split("|")
+        .map((c) => stripInlineMarkdown(c.trim()).trim())
+        .filter(Boolean);
+      if (cells.length) out.push(cells.join(" · "));
+      continue;
+    }
+
+    out.push(stripInlineMarkdown(line));
+  }
+
+  return out.join(" ").replace(/\s+/g, " ").trim();
+}
+
+function findSlackUrlEnd(line: string, start: number): number {
+  if (!line.startsWith("https://", start) && !line.startsWith("http://", start)) return -1;
+  for (let i = start; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === ")") return i;
+    if (isSpaceCode(line.charCodeAt(i))) return -1;
+  }
+  return -1;
+}
+
+/** Strictly O(L) inline Markdown → Slack `mrkdwn` converter (preserves inline code verbatim). */
+function convertInlineToSlack(line: string, depth = 0): string {
+  const n = line.length;
+  let out = "";
+  let i = 0;
+  let noBacktick = false;
+  let nextCloseBracket = -1; // -1 unknown, n none
+  let lastUrlStart = -1;
+  let lastUrlEnd = -1;
+  let noDStar = false;
+  let noDUnder = false;
+  let noDTilde = false;
+
+  while (i < n) {
+    const ch = line[i]!;
+
+    // Inline code spans stay verbatim
+    if (ch === "`" && !noBacktick) {
+      const close = line.indexOf("`", i + 1);
+      if (close === -1) {
+        noBacktick = true;
+      } else {
+        out += line.slice(i, close + 1);
+        i = close + 1;
+        continue;
+      }
+    }
+
+    // Links `[label](https://...)` -> `<url|label>`
+    if (ch === "[" && nextCloseBracket !== n) {
+      const labelStart = i + 1;
+      if (nextCloseBracket < labelStart) {
+        const found = line.indexOf("]", labelStart);
+        nextCloseBracket = found === -1 ? n : found;
+      }
+      const closeBracket = nextCloseBracket;
+      if (closeBracket < n && closeBracket > labelStart && line[closeBracket + 1] === "(") {
+        const urlStart = closeBracket + 2;
+        if (urlStart !== lastUrlStart) {
+          lastUrlStart = urlStart;
+          lastUrlEnd = findSlackUrlEnd(line, urlStart);
+        }
+        if (lastUrlEnd > urlStart) {
+          const url = line.slice(urlStart, lastUrlEnd);
+          const label = line.slice(labelStart, closeBracket);
+          const renderedLabel = depth < 3 ? convertInlineToSlack(label, depth + 1) : label;
+          out += `<${url}|${renderedLabel}>`;
+          i = lastUrlEnd + 1;
+          continue;
+        }
+      }
+    }
+
+    // Bold `**...**` / `__...__` -> `*...*`, strike `~~...~~` -> `~...~`
+    if ((ch === "*" || ch === "_" || ch === "~") && line[i + 1] === ch) {
+      const dead = ch === "*" ? noDStar : ch === "_" ? noDUnder : noDTilde;
+      if (!dead) {
+        const mark = ch + ch;
+        const close = line.indexOf(mark, i + 2);
+        if (close === -1) {
+          if (ch === "*") noDStar = true;
+          else if (ch === "_") noDUnder = true;
+          else noDTilde = true;
+        } else if (close > i + 2) {
+          const inner = line.slice(i + 2, close);
+          const rendered = depth < 3 ? convertInlineToSlack(inner, depth + 1) : inner;
+          const slackMark = ch === "~" ? "~" : "*";
+          out += `${slackMark}${rendered}${slackMark}`;
+          i = close + 2;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Convert standard Markdown to Slack `mrkdwn`: bold, strikethrough, links, headings, bullet lists,
+ * and tables. Fenced code blocks and inline code spans stay untouched. Strictly O(N).
+ */
+export function markdownToSlack(markdown: string): string {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of markdown.replace(/\r\n?/g, "\n").split("\n")) {
+    const trimmedStart = line.trimStart();
+    if (trimmedStart.startsWith("```")) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    // Drop Markdown table separator rows (`| --- | --- |`) and flatten table cells cleanly.
+    if (isMarkdownTableSep(line, 2)) continue;
+    let next = line;
+    const trimmed = next.trim();
+    if (trimmed.length >= 2 && trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      next = trimmed.slice(1, -1).split("|").map((cell) => cell.trim()).filter(Boolean).join(" · ");
+    }
+    const heading = parseHeadingLine(next);
+    if (heading && heading.text) {
+      next = `*${heading.text.replace(/\*\*/g, "")}*`;
+    } else {
+      const bullet = /^([ \t]*)[-*+][ \t]+(.*)$/.exec(next);
+      if (bullet) next = `${bullet[1]!.replace(/ {2}/g, "    ")}• ${bullet[2]}`;
+    }
+    out.push(convertInlineToSlack(next));
+  }
+  return out.join("\n");
 }
 
 function blockquote(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
-    .replace(/[^\S\n]+$/gm, "")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim()
     .split("\n")
@@ -1535,15 +1920,36 @@ function blockquote(text: string): string {
     .join("\n");
 }
 
+function clipPlain(text: string, maxLength: number | undefined): string {
+  if (maxLength === undefined || maxLength <= 0 || text.length <= maxLength) return text;
+  if (maxLength === 1) return "…";
+  return `${text.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+function formatContextForModel(part: Extract<MessagePart, { kind: "context" }>): string {
+  if (part.source === "tab") {
+    const id = part.tabId !== undefined ? `#${part.tabId}` : "";
+    const app = part.appName ? ` (${part.appName})` : "";
+    return `[Browser Tab ${id}${app}: ${part.detail}]`.replace("[Browser Tab :", "[Browser Tab:");
+  }
+  const head = `[Context: ${part.label}${part.url && !part.detail.includes(part.url) ? ` — ${part.url}` : ""}]`;
+  return part.detail.trim() ? `${head}\n${part.detail.trim()}` : head;
+}
+
 export interface PlainTextOptions {
   /**
-   * - `"plain"` (default): single-line clean text without XML or Markdown signs (lists, search, notifications, Slack).
-   * - `"copy"`: human-readable multi-line text preserving Markdown + blockquoted citations + UI fallback (Copy action).
-   * - `"model"`: what a model reads of a message in history (keeps Markdown + expands UI fallbacks).
+   * - `"plain"` (default): single-line clean text without XML or Markdown signs (lists, search, notifications).
+   * - `"copy"`: human-readable multi-line Markdown + blockquoted citations + UI fallback (Copy / export).
+   * - `"model"`: what a model reads of a message in history (keeps Markdown + expands UI fallbacks + clean context).
+   * - `"slack"`: Slack `mrkdwn` (bold, links, bullets, code blocks, UI fallback; no raw XML).
    */
-  mode?: "plain" | "copy" | "model";
+  mode?: "plain" | "copy" | "model" | "slack";
   /** Redact secrets before returning (default false; set true for search snippets / previews / exports). */
   redact?: boolean;
+  /** Whether to include `context` parts in `"model"` mode (default true; pass false for memory writer / peeks). */
+  includeContext?: boolean;
+  /** Optional character limit (clips with `…`). */
+  maxLength?: number;
 }
 
 /** Project `MessagePart[]` into clean text with no raw `<helm_…>` XML. */
@@ -1552,6 +1958,7 @@ export function plainText(parts: readonly MessagePart[], opts: PlainTextOptions 
   const chunks: string[] = [];
 
   if (mode === "copy") {
+    const attachmentNames: string[] = [];
     for (const part of parts) {
       if (part.kind === "citation") {
         const quoted = blockquote(part.quote);
@@ -1563,13 +1970,16 @@ export function plainText(parts: readonly MessagePart[], opts: PlainTextOptions 
         if (body) chunks.push(body);
       } else if (part.kind === "event") {
         chunks.push(part.detail?.trim() || part.summary);
+      } else if (part.kind === "attachment") {
+        if (part.attachment.name.trim()) attachmentNames.push(part.attachment.name.trim());
       }
     }
-    const text = chunks.join("\n\n");
-    return opts.redact ? redactChatDebugText(text) : text;
+    const text = chunks.length ? chunks.join("\n\n") : attachmentNames.map((n) => `_Attachment: ${n}_`).join("\n");
+    return clipPlain(opts.redact ? redactChatDebugText(text) : text, opts.maxLength);
   }
 
   if (mode === "model") {
+    const includeContext = opts.includeContext !== false;
     for (const part of parts) {
       if (part.kind === "text") {
         if (part.markdown.trim()) chunks.push(part.markdown.trim());
@@ -1578,12 +1988,40 @@ export function plainText(parts: readonly MessagePart[], opts: PlainTextOptions 
       } else if (part.kind === "citation") {
         const quoted = blockquote(part.quote);
         chunks.push(part.comment?.trim() ? `${quoted}\n${part.comment.trim()}` : quoted);
+      } else if (part.kind === "context" && includeContext) {
+        chunks.push(formatContextForModel(part));
       } else if (part.kind === "event") {
         chunks.push(part.detail?.trim() || part.summary);
       }
     }
     const text = chunks.join("\n\n");
-    return opts.redact ? redactChatDebugText(text) : text;
+    return clipPlain(opts.redact ? redactChatDebugText(text) : text, opts.maxLength);
+  }
+
+  if (mode === "slack") {
+    for (const part of parts) {
+      if (part.kind === "text") {
+        const formatted = markdownToSlack(part.markdown.trim());
+        if (formatted) chunks.push(formatted);
+      } else if (part.kind === "ui") {
+        const title = part.ui.title.trim();
+        const body = markdownToSlack(part.ui.fallback.trim());
+        if (title && body && !body.startsWith(`*${title}*`)) chunks.push(`*${title}*\n${body}`);
+        else if (body) chunks.push(body);
+        else if (title) chunks.push(`*${title}*`);
+      } else if (part.kind === "citation") {
+        const quoted = blockquote(part.quote);
+        const comment = part.comment?.trim() ? markdownToSlack(part.comment.trim()) : "";
+        chunks.push(comment ? `${quoted}\n${comment}` : quoted);
+      } else if (part.kind === "attachment") {
+        if (part.attachment.name.trim()) chunks.push(`_Attachment: ${part.attachment.name.trim()}_`);
+      } else if (part.kind === "event") {
+        const formatted = markdownToSlack(part.detail?.trim() || part.summary);
+        if (formatted) chunks.push(formatted);
+      }
+    }
+    const text = chunks.join("\n\n");
+    return clipPlain(opts.redact ? redactChatDebugText(text) : text, opts.maxLength);
   }
 
   // Default: `"plain"` — single-line, no XML, no Markdown signs.
@@ -1612,7 +2050,7 @@ export function plainText(parts: readonly MessagePart[], opts: PlainTextOptions 
       ? citationChunks[0]!
       : attachmentNames.join(", ");
   const collapsed = raw.replace(/\s+/g, " ").trim();
-  return opts.redact ? redactChatDebugText(collapsed) : collapsed;
+  return clipPlain(opts.redact ? redactChatDebugText(collapsed) : collapsed, opts.maxLength);
 }
 
 /** Drop attached context/citation blocks from raw message content, returning plain body (or citation summary if citations-only). */
@@ -1733,19 +2171,47 @@ export function isPlaceholderChatTitle(title: string, firstOwnerContent: string)
   return truncated && (line.startsWith(prefix) || squash(visible).toLowerCase().startsWith(prefix));
 }
 
-/** Normalize a model-generated chat title; `undefined` when empty or junk. */
+const TITLE_QUOTE_CHARS = new Set(['"', "'", "`", "“", "”", "‘", "’", "«", "»"]);
+const TITLE_END_PUNCT = new Set([".", "。", "!", "！", " ", "\t", "\r", "\n"]);
+
+/** Normalize a model-generated chat title; `undefined` when empty or junk. Strictly O(N). */
 export function cleanChatTitle(raw: string, maxChars = 72): string | undefined {
   let s = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
-  s = s.replace(/^(?:#+\s*|[-*•]\s+|>\s*)+/, "");
-  s = s.replace(/^\*\*(.*)\*\*$/, "$1").replace(/^__(.*)__$/, "$1");
+  // Strip leading Markdown list / heading / blockquote prefixes in one linear pass.
+  let pos = 0;
+  while (pos < s.length) {
+    const ch = s[pos]!;
+    if (ch === "#") {
+      while (pos < s.length && s[pos] === "#") pos++;
+      while (pos < s.length && isSpaceCode(s.charCodeAt(pos))) pos++;
+    } else if (ch === ">") {
+      pos++;
+      while (pos < s.length && isSpaceCode(s.charCodeAt(pos))) pos++;
+    } else if ((ch === "-" || ch === "*" || ch === "•") && pos + 1 < s.length && isSpaceCode(s.charCodeAt(pos + 1))) {
+      pos++;
+      while (pos < s.length && isSpaceCode(s.charCodeAt(pos))) pos++;
+    } else {
+      break;
+    }
+  }
+  if (pos > 0) s = s.slice(pos);
+  if ((s.startsWith("**") && s.endsWith("**") && s.length >= 4) || (s.startsWith("__") && s.endsWith("__") && s.length >= 4)) {
+    s = s.slice(2, -2);
+  }
   s = s.replace(/^(?:chat\s+)?title\s*[:：-]\s*/i, "");
   s = squash(s);
   for (let i = 0; i < 3; i++) {
-    const unq = s.replace(/^["'`“”‘’«»]+|["'`“”‘’«»]+$/g, "").trim();
+    let l = 0;
+    let r = s.length;
+    while (l < r && TITLE_QUOTE_CHARS.has(s[l]!)) l++;
+    while (r > l && TITLE_QUOTE_CHARS.has(s[r - 1]!)) r--;
+    const unq = s.slice(l, r).trim();
     if (unq === s) break;
     s = unq;
   }
-  s = s.replace(/[.。!！\s]+$/u, "").trim();
+  let end = s.length;
+  while (end > 0 && TITLE_END_PUNCT.has(s[end - 1]!)) end--;
+  s = s.slice(0, end).trim();
   if (s.length > maxChars) {
     const cut = s.slice(0, maxChars + 1);
     const word = cut.lastIndexOf(" ");
@@ -1930,4 +2396,163 @@ export function chatPreview(input: ChatPreviewInput): ChatPreview {
     unreadCount: thread.unreadCount,
     listed: isListedChat(thread),
   };
+}
+
+/* ========================================================================== */
+/* Clean Markdown copy & export                                               */
+/* ========================================================================== */
+
+function formatAttachmentBytes(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Clean Markdown copy of a single message (no raw XML, citations blockquoted, inline UI fallbacks expanded). */
+export function copyMessageMarkdown(
+  message: MessagePartsInput,
+  opts: MessagePartsOptions & { redact?: boolean } = {},
+): string {
+  return plainText(messageParts(message, opts), { mode: "copy", redact: opts.redact });
+}
+
+export interface ExportChatMarkdownInput {
+  title: string;
+  messages: readonly ThreadMessage[];
+  uis?: ChatUiLookup;
+  /** Include collapsed step summaries (default false for clean human Markdown). */
+  includeTools?: boolean;
+  /** Redact credentials (default true). */
+  redact?: boolean;
+}
+
+/**
+ * Export a whole chat (or copy an entire conversation) as clean, readable Markdown:
+ * chronological order, interleaved text and UI fallbacks, blockquoted citations, named
+ * attachments, clean context summaries (never raw `<helm_…>` XML), and optional folded steps.
+ */
+export function exportChatMarkdown(input: ExportChatMarkdownInput): string {
+  const redact = input.redact !== false;
+  const clean = (s: string) => (redact ? redactChatDebugText(s) : s);
+  const title = clean(stripMarkdown(input.title || "Chat")) || "Chat";
+  const sorted = isSortedAsc(input.messages)
+    ? input.messages
+    : [...input.messages].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+
+  const out: string[] = [`# ${title}`, ""];
+  if (!sorted.length) {
+    out.push("_No messages._", "");
+    return out.join("\n");
+  }
+
+  for (const msg of sorted) {
+    const parts = messageParts(msg, { uis: input.uis });
+    const blocks = groupMessageParts(msg.id, parts, { messageId: msg.id, live: false });
+    const body: string[] = [];
+
+    for (const block of blocks) {
+      if (block.kind === "tools") {
+        if (!input.includeTools) continue;
+        const lines = block.group.steps.map((step) => {
+          const f = cachedFormatToolCall(step.call);
+          const label = f.label ?? (f.detail ? `${f.verb} ${f.detail}` : f.verb);
+          const count = step.count > 1 ? ` ×${step.count}` : "";
+          const status = step.call.status === "succeeded" ? "" : ` (${step.call.status})`;
+          return `- ${clean(label)}${count}${status}`;
+        });
+        if (lines.length) body.push(lines.join("\n"));
+        continue;
+      }
+      const part = block.part;
+      if (part.kind === "text") {
+        const text = clean(part.markdown.trim());
+        if (text) body.push(text);
+      } else if (part.kind === "ui") {
+        const uiTitle = clean(part.ui.title.trim());
+        const fb = clean(part.ui.fallback.trim());
+        if (uiTitle && fb) body.push(`### ${uiTitle}\n\n${fb}`);
+        else if (fb) body.push(fb);
+        else if (uiTitle) body.push(`### ${uiTitle}`);
+      } else if (part.kind === "citation") {
+        const quoted = blockquote(clean(part.quote));
+        const by = part.author?.trim() ? ` — ${clean(part.author.trim())}` : "";
+        const comment = part.comment?.trim() ? `\n${clean(part.comment.trim())}` : "";
+        body.push(`${quoted}${by}${comment}`);
+      } else if (part.kind === "context") {
+        const label = clean(part.label.trim());
+        const url = part.url && /^https?:\/\//i.test(part.url) ? ` (${clean(part.url)})` : "";
+        if (label) body.push(`_Context: ${label}${url}_`);
+      } else if (part.kind === "attachment") {
+        const name = clean(part.attachment.name.trim() || "Attachment");
+        const meta = [part.attachment.mimeType, formatAttachmentBytes(part.attachment.sizeBytes)].filter(Boolean).join(", ");
+        body.push(`_Attachment: ${name}${meta ? ` (${meta})` : ""}_`);
+      } else if (part.kind === "event") {
+        body.push(`_${clean(part.summary)}_`);
+      }
+    }
+
+    if (!body.length) continue;
+    const author = clean(msg.authorName?.trim() || (msg.authorType === "owner" ? "You" : msg.authorType === "agent" ? "Helm" : msg.authorType));
+    out.push(`## ${author} · ${msg.createdAt}`, "");
+    out.push(body.join("\n\n"), "");
+  }
+
+  return out.join("\n");
+}
+
+/* ========================================================================== */
+/* Canonical notification texts (Mac, Linux, desktop, phone)                  */
+/* ========================================================================== */
+
+/** Canonical finished display & notification texts for one chat, computed via `chatPreview`. */
+export function threadNotices(input: ChatPreviewInput): ThreadNotices {
+  const preview = chatPreview(input);
+  const shortTitle = preview.shortTitle || "Chat";
+  return {
+    shortTitle,
+    replyReady: input.thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${shortTitle}`,
+    waiting: `Waiting for you · ${shortTitle}`,
+    handoffFailed: "Background work needs attention in Chat",
+  };
+}
+
+function cleanNoticeDetail(error: string | undefined, maxChars = 200): string {
+  if (!error) return "";
+  const cleaned = redactChatDebugText(stripMarkdown(error)).replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
+}
+
+/** Finished notification text for a failed agent turn (redacted, no Markdown/XML). */
+export function failedRunNoticeText(error?: string, maxChars = 200): string {
+  const detail = cleanNoticeDetail(error, maxChars);
+  return `Agent run failed: ${detail || "unknown error"}`;
+}
+
+/** Finished notification text for a missed scheduled turn (`skipped` with an error). */
+export function missedRunNoticeText(error?: string, maxChars = 200): string | undefined {
+  const detail = cleanNoticeDetail(error, maxChars);
+  return detail ? `Missed: ${detail}` : undefined;
+}
+
+/** Finished notification text for a `run.finished` event, or `undefined` when silent. */
+export function runNoticeText(input: {
+  run: Pick<AgentRun, "status" | "error">;
+  thread?: ChatPreviewInput["thread"];
+  task?: ChatPreviewInput["task"];
+  firstOwnerMessage?: string;
+}): string | undefined {
+  const { run, thread, task, firstOwnerMessage } = input;
+  if (run.status === "failed") return failedRunNoticeText(run.error);
+  if (run.status === "skipped") return missedRunNoticeText(run.error);
+  if (run.status === "completed" && thread) {
+    return threadNotices({ thread, task, firstOwnerMessage }).replyReady;
+  }
+  return undefined;
+}
+
+/** Privacy-safe notification text when an agent waits on the owner (never names the secret). */
+export function waitingNoticeText(input?: ChatPreviewInput): string {
+  return input ? threadNotices(input).waiting : "Waiting for you";
 }

@@ -976,6 +976,21 @@ export const DaemonSystemMethods = {
     z.object({ items: z.array(ChatUi) }),
     "Fetch immutable inline UI snapshots for a chat or by UI id (resolving >64 KB payloads from the attachment store).",
   ),
+  "chats.export": method(
+    z.object({
+      threadId: ThreadId,
+      /** Include collapsed step summaries (default false for clean human Markdown). */
+      includeTools: z.boolean().default(false),
+      /** Redact detected credentials (default true). */
+      redact: z.boolean().default(true),
+    }),
+    z.object({
+      threadId: ThreadId,
+      title: z.string(),
+      markdown: z.string(),
+    }),
+    "Export a chat conversation as clean Markdown (ordered text, citations, attachments, and inline UI fallbacks; no raw XML).",
+  ),
   "activity.record": method(
     ActivityRecordInput,
     z.object({ ok: z.literal(true), recorded: z.number().int().nonnegative() }),
@@ -1103,6 +1118,7 @@ export const RpcMethods = {
       projectId: ProjectId.optional(),
       status: ThreadStatus.optional(),
       includeQuestions: z.boolean().optional(),
+      includeNotices: z.boolean().optional(),
     }),
     pageOut(Thread),
     "List threads.",
@@ -1505,7 +1521,12 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("trigger.updated"), triggerId: TriggerId }),
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
-  z.object({ type: z.literal("run.finished"), run: AgentRun }),
+  z.object({
+    type: z.literal("run.finished"),
+    run: AgentRun,
+    /** Finished notification text from helmd (`Reply ready · …`, `Agent run failed: …`, `Missed: …`). */
+    noticeText: z.string().optional(),
+  }),
   /**
    * Runs this pod holds still until the Hub says whether they are still its own. Always the whole list; empty: none. Also sent to every new subscriber while there are any.
    */

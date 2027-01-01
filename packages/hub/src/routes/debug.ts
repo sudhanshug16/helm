@@ -11,7 +11,8 @@ import { Hono, type Context } from "hono";
 import { isAdmin, principalUser, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 import { nowIso, type HubDebugSnapshotRecord } from "../db";
-import { escapeHtml, newShareToken, SHARE_TOKEN_RE } from "./clips";
+import { renderDebugConversationHtml } from "../debug-html";
+import { newShareToken, SHARE_TOKEN_RE } from "./clips";
 
 /**
  * Chat debug links: pods upload a redacted chat debug snapshot
@@ -33,10 +34,6 @@ export function debugSnapshotLinks(ctx: HubContext, token: string): { url: strin
   const url = `${ctx.publicUrl}/d/${token}`;
   return { url, mdUrl: `${url}.md`, jsonUrl: `${url}.json` };
 }
-
-/** JSON safe to embed in an inline `<script type="application/json">`. */
-const scriptJson = (value: unknown): string =>
-  JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 
 type Format = "html" | "md" | "json";
 
@@ -60,60 +57,7 @@ export function negotiateDebugFormat(accept: string | undefined): Format {
 }
 
 export function renderDebugSnapshotPage(ctx: HubContext, record: HubDebugSnapshotRecord): string {
-  const links = debugSnapshotLinks(ctx, record.token);
-  const title = escapeHtml(record.title || "Helm chat debug");
-  const kind = record.kind === "studio" ? "Studio App Editor chat" : "Agent thread";
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="robots" content="noindex, nofollow" />
-<title>${title} · Helm debug</title>
-<style>
-  :root { color-scheme: dark; --bg: #0d0f14; --panel: #151821; --fg: #f3f4f6; --fg2: #9ca3af; --line: rgba(255,255,255,0.1); --accent: #93c5fd; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg); font-family: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif; }
-  main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
-  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; justify-content: space-between; margin-bottom: 16px; }
-  h1 { font-size: 18px; margin: 0 0 6px; overflow-wrap: anywhere; }
-  .meta { color: var(--fg2); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
-  .meta code { color: var(--fg); }
-  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-  button, a.btn { font: inherit; font-size: 13px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; text-decoration: none; }
-  button:hover, a.btn:hover { border-color: rgba(255,255,255,0.25); }
-  pre { margin: 0; padding: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .hint { color: var(--fg2); font-size: 12px; margin: 14px 0 0; }
-</style>
-</head>
-<body>
-<main>
-  <header>
-    <div>
-      <h1>${title}</h1>
-      <div class="meta">${kind} · <code>${escapeHtml(record.uri)}</code><br />Captured ${escapeHtml(record.createdAt)} · expires ${escapeHtml(record.expiresAt)} · redacted</div>
-    </div>
-    <div class="actions">
-      <button type="button" id="copy">Copy Markdown</button>
-      <a class="btn" href="${escapeHtml(links.jsonUrl)}">Raw JSON</a>
-      <a class="btn" href="${escapeHtml(links.mdUrl)}">Raw Markdown</a>
-    </div>
-  </header>
-  <pre id="report">${escapeHtml(record.markdown)}</pre>
-  <p class="hint">Agents: fetch <code>${escapeHtml(links.mdUrl)}</code> (or send <code>Accept: text/markdown</code>) for the plain report.</p>
-</main>
-<script type="application/json" id="md">${scriptJson(record.markdown)}</script>
-<script>
-  const button = document.getElementById("copy");
-  button.addEventListener("click", async () => {
-    const text = JSON.parse(document.getElementById("md").textContent);
-    try { await navigator.clipboard.writeText(text); button.textContent = "Copied"; }
-    catch { const r = document.createRange(); r.selectNodeContents(document.getElementById("report")); const s = getSelection(); s.removeAllRanges(); s.addRange(r); button.textContent = "Press Ctrl/⌘+C"; }
-    setTimeout(() => { button.textContent = "Copy Markdown"; }, 1600);
-  });
-</script>
-</body>
-</html>`;
+  return renderDebugConversationHtml(record, debugSnapshotLinks(ctx, record.token));
 }
 
 const PUBLIC_HEADERS = {
@@ -202,7 +146,7 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
       "content-type": "text/html; charset=utf-8",
       vary: "accept",
       "x-frame-options": "DENY",
-      "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     });
   };
   app.get("/d/:token", serve);

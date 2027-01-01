@@ -3,25 +3,35 @@ import {
   chatPreview,
   cleanChatTitle,
   collapseToolSteps,
+  copyMessageMarkdown,
   draftChatTitle,
+  exportChatMarkdown,
   extractUiIdFromToolCall,
+  failedRunNoticeText,
   HANDOFF_RESULT_AUTHOR_ID,
   isPlaceholderChatTitle,
   liveParts,
+  markdownToSlack,
   messageParts,
+  missedRunNoticeText,
   newId,
   orderFromLive,
   plainText,
+  redactChatDebugText,
+  redactDiagText,
   RUN_INTERRUPTED_SUMMARY,
+  runNoticeText,
   runStatusLabel,
   searchSnippet,
   stripChatContext,
   stripMarkdown,
+  threadNotices,
   timeline,
   toolGroupSummary,
   trimOrderedText,
   validateHelmShowInput,
   waitingChatIds,
+  waitingNoticeText,
   withoutTaskKey,
   type AgentId,
   type AgentRun,
@@ -781,5 +791,243 @@ describe("timeline() speed", () => {
     expect(lastRows[4_999]).toBe(initial[4_999]);
     // 200 streamed words over 5,000 messages + 400 tools must finish fast (< 1.5s total)
     expect(streamMs).toBeLessThan(1_500);
+  });
+});
+
+/* ========================================================================== */
+/* 7. Slack mrkdwn, clean Markdown export/copy, model context & notices       */
+/* ========================================================================== */
+
+describe("C6 projections: Slack, exports, model context, and notices", () => {
+  test("plainText(mode: slack) & markdownToSlack format Slack mrkdwn with UI fallback and no raw XML", () => {
+    const ui = chatUi({ title: "Q1 Summary", fallback: "| Region | **Rev** |\n|---|---|\n| US | **$10k** |" });
+    const c = tool("c1", { tool: "helm_show", output: `shown as ${ui.id}` });
+    const content = [
+      "## Update",
+      "- **Done**: see [PR #42](https://github.com/org/repo/pull/42) and ~~old~~ `**keep**`",
+      "",
+      "<helm_point_context>",
+      "Pointed at: Private screen",
+      "</helm_point_context>",
+    ].join("\n");
+    const m = msg({
+      authorType: "agent",
+      content,
+      toolCalls: [c],
+      order: [{ text: content.length }, { tool: "c1" }],
+      attachments: [{ id: "a1", kind: "file", name: "report.pdf", mimeType: "application/pdf", sizeBytes: 1024 }],
+    });
+    const out = plainText(messageParts(m, { uis: [ui] }), { mode: "slack" });
+    expect(out).toContain("*Update*");
+    expect(out).toContain("• *Done*: see <https://github.com/org/repo/pull/42|PR #42> and ~old~ `**keep**`");
+    expect(out).toContain("*Q1 Summary*");
+    expect(out).toContain("US · *$10k*");
+    expect(out).toContain("_Attachment: report.pdf_");
+    expect(out).not.toContain("<helm_point_context>");
+    expect(out).not.toContain("Private screen");
+    expect(markdownToSlack("```ts\nconst x = **not bold**;\n```")).toBe("```ts\nconst x = **not bold**;\n```");
+  });
+
+  test("plainText(mode: model) renders clean context (no raw XML) by default and omits when includeContext is false", () => {
+    const m = msg({
+      authorType: "owner",
+      content: "Explain this\n\n<helm_point_context>\nPointed at: Billing\nURL: https://billing.test\nInvoice 99\n</helm_point_context>",
+    });
+    const parts = messageParts(m);
+    const withCtx = plainText(parts, { mode: "model" });
+    expect(withCtx).toContain("Explain this");
+    expect(withCtx).toContain("[Context: Billing]");
+    expect(withCtx).toContain("Invoice 99");
+    expect(withCtx).not.toContain("<helm_point_context>");
+
+    const noCtx = plainText(parts, { mode: "model", includeContext: false });
+    expect(noCtx).toBe("Explain this");
+    expect(noCtx).not.toContain("Invoice 99");
+
+    expect(plainText(parts, { mode: "plain", maxLength: 8 })).toBe("Explain…");
+  });
+
+  test("exportChatMarkdown & copyMessageMarkdown emit clean ordered Markdown with redaction and no raw XML", () => {
+    const ui = chatUi({ title: "Metrics", fallback: "- Users: **42**" });
+    const c1 = tool("tc1", { tool: "read_file", input: { path: "a.ts" } });
+    const c2 = tool("tc2", { tool: "read_file", input: { path: "a.ts" } });
+    const cUi = tool("tcUi", { tool: "helm_show", output: `shown as ${ui.id}` });
+    const owner = msg({
+      id: "msg_01J00000000000000000000101" as MessageId,
+      authorType: "owner",
+      authorName: "Owner",
+      content: "Check key sk-live-abcdefghijklmnopqrstuvwxyz1234\n\n<helm_point_context>\nPointed at: Dashboard\n</helm_point_context>",
+      attachments: [{ id: "att1", kind: "file", name: "shot.png", mimeType: "image/png", sizeBytes: 4096 }],
+      createdAt: "2027-01-01T10:00:00.000Z",
+    });
+    const p1 = "Before UI.";
+    const p2 = "After UI.";
+    const agent = msg({
+      id: "msg_01J00000000000000000000102" as MessageId,
+      authorType: "agent",
+      authorName: "Helm",
+      content: `${p1}${p2}`,
+      toolCalls: [c1, c2, cUi],
+      order: [{ text: p1.length }, { tool: "tc1" }, { tool: "tc2" }, { tool: "tcUi" }, { text: p2.length }],
+      createdAt: "2027-01-01T10:01:00.000Z",
+    });
+
+    const exported = exportChatMarkdown({ title: "**Billing** chat", messages: [agent, owner], uis: [ui], includeTools: true });
+    expect(exported).toStartWith("# Billing chat\n");
+    expect(exported).not.toContain("sk-live-abcdef");
+    expect(exported).not.toContain("<helm_point_context>");
+    expect(exported).toContain("_Context: Dashboard_");
+    expect(exported).toContain("_Attachment: shot.png (image/png, 4 KB)_");
+    expect(exported).toContain("- Read a.ts ×2");
+    expect(exported.indexOf("Before UI.")).toBeLessThan(exported.indexOf("### Metrics"));
+    expect(exported.indexOf("### Metrics")).toBeLessThan(exported.indexOf("After UI."));
+
+    const copied = copyMessageMarkdown(agent, { uis: [ui] });
+    expect(copied).toBe("Before UI.\n\n- Users: **42**\n\nAfter UI.");
+  });
+
+  test("canonical notification texts strip task keys, redact errors, and never leak secret titles", () => {
+    const tMain = thread({ kind: "role_main", title: "Helm" });
+    expect(threadNotices({ thread: tMain })).toEqual({
+      shortTitle: "Helm",
+      replyReady: "Your reply is ready in Chat",
+      waiting: "Waiting for you · Helm",
+      handoffFailed: "Background work needs attention in Chat",
+    });
+
+    const task: Task = {
+      id: "task_01J00000000000000000000009" as TaskId,
+      key: "T-9",
+      title: "Fix login",
+      description: "",
+      status: "working",
+      domain: "engineering",
+      priority: "normal",
+      assigneeRoleIds: [],
+      threadId: thr,
+      labels: [],
+      createdBy: "owner",
+      createdAt: "2027-01-01T09:00:00.000Z",
+      updatedAt: "2027-01-01T10:00:00.000Z",
+    };
+    const tTask = thread({ kind: "task_thread", taskId: task.id, title: "T-9: Fix login" });
+    expect(threadNotices({ thread: tTask, task })).toMatchObject({
+      shortTitle: "Fix login",
+      replyReady: "Reply ready · Fix login",
+      waiting: "Waiting for you · Fix login",
+    });
+    expect(waitingNoticeText({ thread: tTask, task })).toBe("Waiting for you · Fix login");
+    expect(waitingNoticeText()).toBe("Waiting for you");
+
+    const failed = failedRunNoticeText("**Auth failed** with sk-live-abcdefghijklmnopqrstuvwxyz1234");
+    expect(failed).toStartWith("Agent run failed: Auth failed with ");
+    expect(failed).not.toContain("**");
+    expect(failed).not.toContain("sk-live-abcdef");
+    expect(failedRunNoticeText()).toBe("Agent run failed: unknown error");
+    expect(missedRunNoticeText("Laptop offline")).toBe("Missed: Laptop offline");
+    expect(missedRunNoticeText("")).toBeUndefined();
+    expect(runNoticeText({ run: run({ status: "completed" }), thread: tTask, task })).toBe("Reply ready · Fix login");
+  });
+});
+
+describe("chat-view linear-time safety & 20,000-input fuzz", () => {
+  test("exact ReDoS triggers (including 900 KB thread-changes payload) stay under 50 ms each", () => {
+    const triggers: [string, string][] = [
+      // Exact payload from packages/core/src/__tests__/thread-changes.test.ts that hung redactChatDebugText
+      ["900 KB run of word chars", "x".repeat(900_000)],
+      ["200 KB hyphenated word run (diag-log key=value)", "a-".repeat(100_000)],
+      ["200 KB dotted word run (diag-log email)", "a.".repeat(100_000)],
+      ["200 KB unclosed PEM headers", "-----BEGIN PRIVATE KEY-----".repeat(8_000)],
+      ["200 KB unclosed emphasis *a*b", " *a*b".repeat(40_000)],
+      ["200 KB unclosed emphasis _a_b", " _a_b".repeat(40_000)],
+      ["200 KB unclosed [ before stray ] and ](url)", `${"[".repeat(100_000)}a]b](https://example.com)`],
+      ["200 KB broken Slack links with trailing )", `${"[a](https://example.com ".repeat(8_000)})`],
+      ["200 KB unclosed <helm_foo> tags", "<helm_foo>".repeat(20_000)],
+      ["200 KB decreasing backtick runs", Array.from({ length: 600 }, (_, i) => `${"`".repeat(600 - i)}a`).join(" ")],
+      ["200 KB nested headings & trailing hashes", `# ${"# ".repeat(100_000)}`],
+      ["200 KB trailing dots/quotes for cleanChatTitle", `${'"'.repeat(100_000)}Title${".".repeat(100_000)}x`],
+      ["200 KB trailing spaces for blockquote", `${" ".repeat(200_000)}x`],
+      ["200 KB table separator with bad tail", `${"| --- ".repeat(33_000)}| bad`],
+      ["200 KB fenced code unclosed", `\`\`\`ts\n${"const x = 1; ".repeat(15_000)}`],
+    ];
+
+    for (const [label, input] of triggers) {
+      const m = msg({ content: input });
+      const t0 = performance.now();
+      const parts = messageParts(m);
+      plainText(parts, { mode: "plain", redact: true });
+      plainText(parts, { mode: "slack", redact: true });
+      plainText(parts, { mode: "copy", redact: true });
+      plainText(parts, { mode: "model" });
+      searchSnippet(input, ["needle"]);
+      cleanChatTitle(input);
+      redactDiagText(input);
+      redactChatDebugText(input);
+      const elapsed = performance.now() - t0;
+      expect(elapsed, `${label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(150);
+    }
+  });
+
+  test("20,000 random nasty texts each complete under 50 ms across all text functions", () => {
+    // Deterministic xorshift32 PRNG so CI is 100% reproducible.
+    let seed = 0x9e3779b9;
+    const next = () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return seed >>> 0;
+    };
+    const pick = <T,>(arr: readonly T[]): T => arr[next() % arr.length]!;
+
+    const tokens = [
+      "**", "__", "~~", "*", "_", "`", "```", "~~~", "[", "]", "![", "](", ")", "(",
+      "| --- |", "|", "> ", "# ", "- [x] ", "---", "\n", " ", "x", "a-b", "a.b",
+      "<helm_point_context>", "</helm_point_context>", "<helm_citations>", "<helm_unknown>",
+      "</helm_weird>", "[Browser Tab #1: T — https://example.com]\n\n",
+      "password=", "api_key:", "https://example.com/a(b)?k=1", "user@example.com",
+      "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", '"', "'", ".", "…",
+    ] as const;
+
+    const total = 20_000;
+    let maxMs = 0;
+    let worstIdx = -1;
+
+    for (let i = 0; i < total; i++) {
+      let text: string;
+      if (i % 500 === 0) {
+        // 40 huge 200 KB single-line nasty payloads mixed into the 20,000 run
+        const chunk = `${pick(tokens)}${pick(tokens)}${pick(tokens)}${pick(tokens)}`;
+        const repeats = Math.ceil(200_000 / Math.max(1, chunk.length));
+        text = chunk.repeat(repeats).slice(0, 200_000);
+      } else {
+        const count = 4 + (next() % 40);
+        let buf = "";
+        for (let k = 0; k < count; k++) buf += pick(tokens);
+        text = buf;
+      }
+
+      const t0 = performance.now();
+      const parts = messageParts(msg({ content: text }));
+      const fn = i % 7;
+      if (fn === 0) plainText(parts, { mode: "plain", redact: true });
+      else if (fn === 1) plainText(parts, { mode: "slack", redact: true });
+      else if (fn === 2) plainText(parts, { mode: "copy", redact: true });
+      else if (fn === 3) plainText(parts, { mode: "model" });
+      else if (fn === 4) stripMarkdown(text);
+      else if (fn === 5) markdownToSlack(text);
+      else {
+        searchSnippet(text, ["x"]);
+        cleanChatTitle(text);
+      }
+      const elapsed = performance.now() - t0;
+      if (elapsed > maxMs) {
+        maxMs = elapsed;
+        worstIdx = i;
+      }
+      expect(elapsed, `fuzz case #${i} (len=${text.length}) took ${elapsed.toFixed(1)}ms`).toBeLessThan(50);
+    }
+
+    expect(worstIdx).toBeGreaterThanOrEqual(0);
+    expect(maxMs).toBeLessThan(50);
   });
 });

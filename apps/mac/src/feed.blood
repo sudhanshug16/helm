@@ -7,6 +7,15 @@ namespace helm.feed
 @derive(std.Json)
 pub struct Handoff { @std.Json(rename: "originRunId") pub origin: str = "" }
 
+/// Finished menu and notification texts supplied by helmd (`chatPreview` / `threadNotices`).
+@derive(std.Json)
+pub struct Notices {
+    @std.Json(rename: "shortTitle") pub short_title: str = ""
+    @std.Json(rename: "replyReady") pub reply_ready: str = ""
+    pub waiting: str = ""
+    @std.Json(rename: "handoffFailed") pub handoff_failed: str = ""
+}
+
 @derive(std.Json)
 pub struct Thread {
     pub id: str = ""
@@ -17,6 +26,8 @@ pub struct Thread {
     @std.Json(rename: "taskId") pub task: str = ""
     /// Work that was handed on. It reports in the chat it came from, and isn't a chat of its own.
     pub handoff: Option<Handoff> = .None
+    /// Finished menu and notification texts from helmd.
+    pub notices: Notices = Notices {}
     @std.Json(rename: "unreadCount") pub unread: u64 = 0
     @std.Json(rename: "createdAt") pub created: str = ""
     @std.Json(rename: "updatedAt") pub updated: str = ""
@@ -34,6 +45,8 @@ priv struct Ask {
     @std.Json(rename: "threadId") thread: str = ""
     @std.Json(rename: "taskId") task: str = ""
     @std.Json(rename: "runId") run: str = ""
+    /// Finished privacy-safe notification text from helmd (`secret_request.created`).
+    notice: str = ""
 }
 
 @derive(std.Json)
@@ -204,7 +217,7 @@ priv fn ask_lists(c: helm.Config) -> Option<Lists> needs { http.Client, std.sys.
     // A list of a million chats would have another problem.
     for _ in 0..200 {
         let cursor = if at.is_empty() { "" } else { ",\"cursor\":${helm.quote(at)}" }
-        let .Ok(got) = helm.helmd.rpc(c, "threads.list", "{\"limit\":500$cursor}", CALL_MS) else { return .None }
+        let .Ok(got) = helm.helmd.rpc(c, "threads.list", "{\"limit\":500,\"includeNotices\":true$cursor}", CALL_MS) else { return .None }
         let page = std.json.decode<Threads>(got) catch { std.json.Bad { .. } => return .None }
         for t in page.items { out.threads.push(t.clone()) }
         if page.next.is_empty() || page.next == at { break }
@@ -263,6 +276,8 @@ priv struct Event {
     run: Run = Run {}
     request: Ask = Ask {}
     config: Quiet = Quiet {}
+    /// Finished notification text computed by helmd (`run.finished`, `secret_request.created`).
+    @std.Json(rename: "noticeText") notice: str = ""
 }
 
 fn event(mut app: helm.App, json: str) needs { helm.Quick } {
@@ -287,10 +302,14 @@ fn event(mut app: helm.App, json: str) needs { helm.Quick } {
         }
         "message.created" => message(mut app, e.message)
         "run.started" | "run.updated" => keep(mut app, e.run)
-        "run.finished" => { let about = ended(mut app, e.run); keep(mut app, e.run); if about is .Some(n) { send(mut app, n) } }
+        "run.finished" => { let about = ended(mut app, e.run, e.notice); keep(mut app, e.run); if about is .Some(n) { send(mut app, n) } }
         "secret_request.created" | "secret_request.resolved" => {
             app.feed.asks.retain { a => a.id != e.request.id }
-            if e.request.status == "pending" { app.feed.asks.push(e.request.clone()) }
+            if e.request.status == "pending" {
+                let req = e.request.clone()
+                if !e.notice.is_empty() { req.notice = e.notice.clone() }
+                app.feed.asks.push(req)
+            }
         }
         "quiet_time.changed" => app.feed.quiet = e.config.clone()
         "trigger.updated" => app.work("feed", "triggers", "")
@@ -320,7 +339,8 @@ priv struct Due { text: str, chat: str, reply: bool }
 
 /// What a run that has ended is worth. Trigger turns announce like any reply; failed and missed (`skipped` with `error`)
 /// turns announce too (only the first of several consecutive misses), and Quiet Time holds trigger notices back except `once`.
-priv fn ended(mut app: helm.App, r: Run) -> Option<Due> needs { helm.Quick } {
+/// Notification text comes finished from helmd (`noticeText` on `run.finished`, or `thread.notices`).
+priv fn ended(mut app: helm.App, r: Run, notice: str) -> Option<Due> needs { helm.Quick } {
     let before = app.feed.runs.get_cloned(r.id)
     if before is .Some(b) && b.is_over() { return .None }
     let thread = app.feed.threads.get_cloned(r.thread)
@@ -329,20 +349,18 @@ priv fn ended(mut app: helm.App, r: Run) -> Option<Due> needs { helm.Quick } {
     let triggered = !r.trigger.is_empty()
     let breaks_quiet = triggered && app.feed.once.contains(r.trigger)
     if r.status == "skipped" {
-        let why = r.error.trim()
-        if why.is_empty() { return .None }
+        if r.error.trim().is_empty() || notice.is_empty() { return .None }
         if triggered {
             if app.feed.missed.contains(r.trigger) { return .None }
             app.feed.missed.push(r.trigger.clone())
         }
         if !breaks_quiet && is_quiet(app.feed.quiet) { return .None }
-        return .Some(Due { text: "Missed: ${helm.cut(why, 200)}", chat: if thread is .Some(t) { t.id.clone() } else { "" }, reply: false })
+        return .Some(Due { text: notice.clone(), chat: if thread is .Some(t) { t.id.clone() } else { "" }, reply: false })
     }
     if r.status == "failed" {
         if triggered { app.feed.missed.retain { id => id != r.trigger } }
         if triggered && !breaks_quiet && is_quiet(app.feed.quiet) { return .None }
-        let why = r.error.trim()
-        let text = "Agent run failed: ${if why.is_empty() { "unknown error" } else { helm.cut(why, 200) }}"
+        let text = if !notice.is_empty() { notice.clone() } else { "Agent run failed" }
         return .Some(Due { text, chat: if thread is .Some(t) { t.id.clone() } else { "" }, reply: false })
     }
     if r.status == "completed" && triggered { app.feed.missed.retain { id => id != r.trigger } }
@@ -350,15 +368,16 @@ priv fn ended(mut app: helm.App, r: Run) -> Option<Due> needs { helm.Quick } {
     if before.is_none() || r.status != "completed" { return .None }
     // Its work was handed on, and the answer comes later.
     for id in app.feed.threads.keys_view() { if app.feed.threads.get_view(id) is .Some(one) && one.handoff is .Some(h) && h.origin == r.id { return .None } }
-    done(app, t, r)
+    done(app, t, r, notice)
 }
 
-priv fn done(app: helm.App, t: Thread, r: Run) -> Option<Due> needs { helm.Quick } {
+priv fn done(app: helm.App, t: Thread, r: Run, notice: str) -> Option<Due> needs { helm.Quick } {
     let triggered = !r.trigger.is_empty()
     let breaks_quiet = triggered && app.feed.once.contains(r.trigger)
     if (!triggered && (app.feed.writers.get_cloned(t.id) ?? "") != "owner") || (!breaks_quiet && is_quiet(app.feed.quiet)) { return .None }
-    let title = helm.search.chat_title(app.search, t.title, t.task)
-    .Some(Due { text: if t.kind == "role_main" { "Your reply is ready in Chat" } else { "Reply ready · $title" }, chat: t.id.clone(), reply: true })
+    let text = if !notice.is_empty() { notice.clone() } else { t.notices.reply_ready.clone() }
+    if text.is_empty() { return .None }
+    .Some(Due { text, chat: t.id.clone(), reply: true })
 }
 
 /// A zone macOS doesn't know means no notification, as an error does.
@@ -394,10 +413,11 @@ priv fn answered(mut app: helm.App, a: Answer) needs { helm.Quick } {
         let triggered = !r.trigger.is_empty()
         let breaks_quiet = triggered && app.feed.once.contains(r.trigger)
         if triggered && !breaks_quiet && is_quiet(app.feed.quiet) { return }
-        send(mut app, Due { text: "Background work needs attention in Chat", chat: t.id.clone(), reply: false })
+        let text = if !t.notices.handoff_failed.is_empty() { t.notices.handoff_failed.clone() } else { "Background work needs attention in Chat" }
+        send(mut app, Due { text, chat: t.id.clone(), reply: false })
         return
     }
-    if done(app, t, r) is .Some(n) { send(mut app, n) }
+    if done(app, t, r, "") is .Some(n) { send(mut app, n) }
 }
 
 @derive(std.Json) priv struct Waits { text: str = "", since: u64 = 0 }
@@ -470,18 +490,17 @@ priv fn say_asks(mut app: helm.App) needs { helm.Quick } {
         let since = app.feed.since.get_cloned(q.id) ?? { continue }
         if app.now < since + ASK_WAIT_MS { continue }
         let place = q.place()
-        let title = if q.chat is .Some(t) { helm.search.chat_title(app.search, t.title, t.task) } else { "" }
-        if due.find_index({ d => d.0 == place }) is .Some(n) { due[n].2 = std.num.max(due[n].2, since) } else { due.push((place.clone(), title, since)) }
+        let text = if q.chat is .Some(t) && !t.notices.waiting.is_empty() { t.notices.waiting.clone() } else if !q.notice.is_empty() { q.notice.clone() } else { "Waiting for you" }
+        if due.find_index({ d => d.0 == place }) is .Some(n) { due[n].2 = std.num.max(due[n].2, since) } else { due.push((place.clone(), text, since)) }
         let _ = app.feed.since.remove(q.id)
         app.feed.said.push(q.id.clone())
         app.feed.told.insert(q.id.clone(), place)
     }
     if !due.is_empty() { save_asks(mut app) }
-    for (chat, title, since) in due {
+    for (chat, text, since) in due {
         // Told after the question came: a page that closed without a word showed only the one before.
         let read = app.feed.on_screen.get_cloned(chat) is .Some(at) && app.now < at + ON_SCREEN_MS && at + SOONER_MS > since
-        let text = if chat.is_empty() { "Waiting for you" } else { "Waiting for you · $title" }
-        helm.notices.show(mut app, helm.notices.Notice { text, chat: chat.clone(), section: if chat.is_empty() { "settings" } else { "" }, hash: if chat.is_empty() { "tab=secrets" } else { "" }, read, asks: true })
+        helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), chat: chat.clone(), section: if chat.is_empty() { "settings" } else { "" }, hash: if chat.is_empty() { "tab=secrets" } else { "" }, read, asks: true })
     }
     plan_asks(mut app, ASK_WAIT_MS)
 }
@@ -506,7 +525,7 @@ pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply {
 /// A new one counts after a moment, in case its chat is on screen and says it was read. What is gone goes at once.
 priv fn changed(mut app: helm.App) needs { helm.Quick } {
     look_at_asks(mut app)
-    let now = news(app.feed, app.search, wall())
+    let now = news(app.feed, wall())
     if now == app.feed.next { return }
     let more = now.len() > app.feed.shown.len()
     app.feed.next = now
@@ -533,6 +552,8 @@ pub struct Question {
     pub id: str
     pub chat: Option<Thread> = .None
     pub title: str = ""
+    /// Finished privacy-safe notification text from helmd.
+    pub notice: str = ""
     /// It can only be answered on another computer.
     pub elsewhere: bool = false
 }
@@ -541,7 +562,7 @@ priv fn Question.place(q: Question) -> str { if q.chat is .Some(t) { t.id.clone(
 /// Everything that waits for the person: the menu, its number and the notifications come from this. `now`: the time of day, in ms.
 pub fn questions(s: State, now: u64) -> Vec<Question> {
     let out: Vec<Question> = []
-    for a in s.asks { if a.status == "pending" { out.push(Question { id: a.id.clone(), chat: asked_in(s, a.thread, a.task), title: a.title.clone() }) } }
+    for a in s.asks { if a.status == "pending" { out.push(Question { id: a.id.clone(), chat: asked_in(s, a.thread, a.task), title: a.title.clone(), notice: a.notice.clone() }) } }
     for id in s.runs.keys_view() {
         let .Some(r) = s.runs.get_view(id) else { continue }
         if r.status != "waiting_input" || s.asks.any({ a => a.status == "pending" && a.run == r.id }) { continue }
@@ -554,9 +575,9 @@ pub fn questions(s: State, now: u64) -> Vec<Question> {
     out
 }
 
-/// What the number counts, each chat once: those that wait for the person, then those with something new, newest first. `names`
-/// has the tasks that chats belong to.
-pub fn news(s: State, names: helm.search.State, now: u64) -> Vec<News> {
+/// What the number counts, each chat once: those that wait for the person, then those with something new, newest first.
+/// Menu titles come finished from helmd (`thread.notices.shortTitle`).
+pub fn news(s: State, now: u64) -> Vec<News> {
     let (waiting, fresh): (Vec<Thread>, Vec<Thread>) = ([], [])
     let loose: Vec<News> = []
     for q in questions(s, now) {
@@ -565,16 +586,21 @@ pub fn news(s: State, names: helm.search.State, now: u64) -> Vec<News> {
     for id in s.threads.keys_view() {
         if s.threads.get_view(id) is .Some(t) && t.unread > 0 && t.is_listed() && !waiting.any({ w => w.id == t.id }) { fresh.push(t.to_owned()) }
     }
-    let out = lines(names, true, waiting)
+    let out = lines(true, waiting)
     for l in loose { out.push(l.clone()) }
-    for l in lines(names, false, fresh) { out.push(l.clone()) }
+    for l in lines(false, fresh) { out.push(l.clone()) }
     out
 }
-priv fn lines(names: helm.search.State, waits: bool, threads: [Thread]) -> Vec<News> {
+priv fn menu_title(t: Thread) -> str {
+    if !t.notices.short_title.is_empty() { t.notices.short_title.clone() }
+    else if !t.title.is_empty() { t.title.clone() }
+    else { "Chat" }
+}
+priv fn lines(waits: bool, threads: [Thread]) -> Vec<News> {
     let all = threads.to_vec()
     all.sort_by({ a, b => if a.updated != b.updated { b.updated.cmp(a.updated) } else { b.id.cmp(a.id) } })
     let out: Vec<News> = []
-    for t in all { out.push(News { waits, chat: t.id.clone(), title: helm.search.chat_title(names, t.title, t.task) }) }
+    for t in all { out.push(News { waits, chat: t.id.clone(), title: menu_title(t) }) }
     out
 }
 

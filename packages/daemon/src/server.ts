@@ -118,6 +118,7 @@ import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
 import { STUDIO_MESH_SETTING_PREFIX } from "./studio/mesh-sync";
 import { AUTOMATIONS_MESH_SETTING_PREFIX } from "./automations/mesh-sync";
 import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
+import { enrichStreamEvent } from "./stream/notices";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
@@ -371,7 +372,7 @@ export class HelmDaemon {
     this.hub = new EventHub();
     // Hidden `system_internal` threads (AgentRuntime.complete) never reach clients: no list rows, badges or notices.
     this.unsubs.push(this.core.subscribe((e) => {
-      if (!isSystemInternalEvent(this.core, e)) this.hub.publish(e);
+      if (!isSystemInternalEvent(this.core, e)) this.hub.publish(enrichStreamEvent(this.core, e));
     }));
 
     const env = opts.env ?? process.env;

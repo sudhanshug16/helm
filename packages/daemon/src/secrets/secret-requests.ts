@@ -6,6 +6,7 @@ import { MAX_SECRET_ASKS, SecretAnswer, SecretAsk, SecretRequest, type AgentRun,
 import { z } from "zod";
 import type { SecretStore } from "../secrets";
 import type { EventHub } from "../stream/event-hub";
+import { waitingNoticeForRequest } from "../stream/notices";
 import { errorMessage, type Logger } from "../util/log";
 import { untilStored } from "../util/until-stored";
 import { AnswerKeys, sealAnswer } from "./seal";
@@ -125,7 +126,7 @@ export class SecretRequestManager {
         },
       });
       signal?.addEventListener("abort", abort, { once: true });
-      this.hub.publish({ type: "secret_request.created", request });
+      this.hub.publish({ type: "secret_request.created", request, noticeText: waitingNoticeForRequest(this.core, request) });
       this.onNews();
       if (signal?.aborted) abort();
     });
@@ -157,7 +158,7 @@ export class SecretRequestManager {
     for (const [id, a] of now) {
       if (this.foreign.has(id)) continue;
       this.foreign.set(id, a);
-      this.hub.publish({ type: "secret_request.created", request: a.ask.request });
+      this.hub.publish({ type: "secret_request.created", request: a.ask.request, noticeText: waitingNoticeForRequest(this.core, a.ask.request) });
     }
   }
 

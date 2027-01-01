@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CHAT_DEBUG_MAX_BYTES, ChatDebugSnapshotSchema, type ChatDebugSnapshot } from "@helm/protocol";
+import { renderSafeMarkdown } from "../debug-html";
 import { negotiateDebugFormat } from "../routes/debug";
 import { createHubServer, type HubServer } from "../server";
 import { createUser as newUser } from "./helpers";
@@ -89,21 +90,20 @@ describe("Hub chat debug snapshots", () => {
       expect(ChatDebugSnapshotSchema.parse(body.snapshot).messages[0]?.content).not.toContain("sk-live-abcdefghij");
     }
 
-    // HTML viewer: escaped, locked down, with Copy Markdown + Raw JSON.
+    // HTML viewer: readable script-free conversation, strictly escaped and locked down.
     for (const headers of [{}, { accept: "text/html,application/xhtml+xml,*/*;q=0.8" }, { accept: "*/*" }] as Record<string, string>[]) {
       const page = await req(hub, "GET", `/d/${created.token}`, { headers });
       expect(page.headers.get("content-type")).toBe("text/html; charset=utf-8");
       expect(page.headers.get("cache-control")).toBe("no-store");
       expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
+      expect(page.headers.get("content-security-policy")).not.toContain("script-src");
       const html = await page.text();
-      expect(html).toContain("Copy Markdown");
+      expect(html).toContain(`href="${created.mdUrl}"`);
       expect(html).toContain(`href="${created.jsonUrl}"`);
       expect(html).toContain("Checkout &lt;script&gt;alert(1)&lt;/script&gt; bug");
-      expect(html).not.toContain("<script>alert(1)</script>");
+      expect(html).not.toMatch(/<script\b/i);
       expect(html).not.toContain("<img src=x");
-      // The embedded copy payload cannot close its <script> tag.
       expect(html).not.toMatch(/<\/pre><img/);
-      expect(html.match(/<\/script>/g)?.length).toBe(2);
     }
   });
 
@@ -154,5 +154,131 @@ describe("Hub chat debug snapshots", () => {
     expect(negotiateDebugFormat("application/json")).toBe("json");
     expect(negotiateDebugFormat("text/html, application/json")).toBe("html");
     expect(negotiateDebugFormat("application/json;q=0.2, text/plain;q=0.9")).toBe("md");
+  });
+
+  test("renders ordered conversation, folded steps, named attachments, UI fallbacks, no raw XML, and escapes HTML in every field", async () => {
+    const hub = makeHub();
+    const key = await createUser(hub, "sec@example.com");
+    const XSS = `<script>alert("xss")</script><img src=x onerror=alert(1)><svg/onload=alert(2)>`;
+    const uiId = "ui_01J00000000000000000000077";
+    const citationsJson = JSON.stringify([{ text: `Quoted ${XSS}`, author: `Auth ${XSS}`, comment: `Note ${XSS}` }]);
+    const ownerContent = [
+      `[Browser Tab #7 (${XSS}): Page ${XSS} — https://example.test/page]`,
+      "",
+      `Check [safe link](https://example.test/ok) and [evil](javascript:alert(1)) and ${XSS}`,
+      "",
+      `<helm_citations>\n${citationsJson}\n</helm_citations>`,
+      "",
+      `<helm_point_context>\nPointed at: App ${XSS}\nURL: javascript:alert(9)\nDetail ${XSS}\n</helm_point_context>`,
+    ].join("\n");
+    const part1 = "First part before tools.";
+    const part2 = "Second part after UI.";
+    const evilSnap = snapshot({
+      title: `Title ${XSS}`,
+      helm: { version: `1.0 ${XSS}`, podId: "pod_1", podName: `Pod ${XSS}`, platform: `mac ${XSS}` },
+      model: { roleName: `Role ${XSS}`, provider: `prov ${XSS}`, model: `mod ${XSS}`, harness: `har ${XSS}` },
+      runs: [
+        { id: "run_1", status: "completed", podId: "pod_1", podName: `Pod ${XSS}`, summary: `Sum ${XSS}`, error: `Err ${XSS}` },
+      ],
+      secretRequests: [{ id: "sr_1", status: "pending", title: `Sec ${XSS}` }],
+      uis: [
+        {
+          id: uiId,
+          toolCallId: "tc_ui",
+          title: `Revenue ${XSS}`,
+          fallback: `| Metric | Value |\n|---|---|\n| Q1 | **$10k** ${XSS} [bad](javascript:alert(3)) |`,
+          kind: "html",
+        },
+      ],
+      messages: [
+        {
+          id: "m_owner",
+          at: "2026-12-12T09:58:00.000Z",
+          authorType: "owner",
+          authorName: `Owner ${XSS}`,
+          podName: `Pod ${XSS}`,
+          content: ownerContent,
+          attachments: [{ id: "att_1", kind: "file", name: `report-${XSS}.pdf`, mimeType: `application/pdf ${XSS}`, sizeBytes: 2048 }],
+          toolCalls: [],
+        },
+        {
+          id: "m_agent",
+          at: "2026-12-12T09:59:00.000Z",
+          authorType: "agent",
+          authorName: `Helm ${XSS}`,
+          content: `${part1}${part2}`,
+          order: [{ text: part1.length }, { tool: "tc_1" }, { tool: "tc_2" }, { tool: "tc_ui" }, { text: part2.length }],
+          attachments: [],
+          toolCalls: [
+            { id: "tc_1", tool: "read_file", status: "succeeded", input: { path: `src/${XSS}.ts` }, output: `out ${XSS}`, durationMs: 42 },
+            { id: "tc_2", tool: "read_file", status: "succeeded", input: { path: `src/${XSS}.ts` }, output: `out ${XSS}`, durationMs: 38 },
+            { id: "tc_ui", tool: "helm_show", status: "succeeded", output: `shown as ${uiId}` },
+          ],
+          error: `MsgErr ${XSS}`,
+        },
+      ],
+      logs: [{ ts: "2026-12-12T09:59:01.000Z", level: "warn", area: "app", msg: `Log ${XSS}`, data: { evil: XSS } }],
+      notes: [`Note ${XSS}`],
+    });
+
+    const created = (await (await upload(hub, key, evilSnap)).json()) as { token: string };
+    const page = await req(hub, "GET", `/d/${created.token}`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-security-policy")).not.toContain("script-src");
+    const html = await page.text();
+
+    // 1. Zero scripts or executable XSS vectors in ANY real HTML tag in the document!
+    const tags = html.match(/<[^>]+>/g) ?? [];
+    expect(tags.length).toBeGreaterThan(10);
+    for (const tag of tags) {
+      expect(tag).not.toMatch(/^<\s*\/?\s*(script|img|svg|iframe|object|embed|form)\b/i);
+      expect(tag).not.toMatch(/\son[a-z]+\s*=/i);
+      expect(tag).not.toMatch(/(?:href|src)\s*=\s*["']?\s*(?:javascript|data|vbscript):/i);
+    }
+
+    // 2. No raw <helm_...> XML on screen!
+    expect(html).not.toContain("<helm_point_context>");
+    expect(html).not.toContain("&lt;helm_point_context&gt;");
+    expect(html).not.toContain("<helm_citations>");
+    expect(html).not.toContain("&lt;helm_citations&gt;");
+    expect(html).toContain("class=\"cite-card\"");
+    expect(html).toContain("class=\"ctx-card\"");
+
+    // 3. Interleaved order preserved: First part -> folded steps (×2) -> UI fallback card -> Second part!
+    const idxFirst = html.indexOf("First part before tools.");
+    const idxSteps = html.indexOf("<details class=\"steps");
+    const idxUi = html.indexOf("class=\"ui-card\"");
+    const idxSecond = html.indexOf("Second part after UI.");
+    expect(idxFirst).toBeGreaterThan(0);
+    expect(idxSteps).toBeGreaterThan(idxFirst);
+    expect(idxUi).toBeGreaterThan(idxSteps);
+    expect(idxSecond).toBeGreaterThan(idxUi);
+
+    // 4. Folded steps collapse identical repeats (×2), attachment is named, safe link works, UI shows fallback!
+    expect(html).toContain("×2");
+    expect(html).toContain("2 steps");
+    expect(html).toContain("report-&lt;script&gt;");
+    expect(html).toContain("2 KB");
+    expect(html).toContain('href="https://example.test/ok"');
+    expect(html).toContain("<strong>$10k</strong>");
+    expect(html).toContain("Revenue &lt;script&gt;");
+  });
+
+  test("renderSafeMarkdown stays linear and stack-safe on 200 KB nasty Markdown and deep blockquotes", () => {
+    const cases = [
+      "> ".repeat(5_000) + "deeply quoted",
+      `${"[".repeat(100_000)}a]b](https://example.test)`,
+      `${"[".repeat(50_000)}](${"a".repeat(50_000)} )`,
+      " *a*b".repeat(40_000),
+      `# ${"# ".repeat(80_000)}`,
+      `${"| --- ".repeat(30_000)}| nope`,
+    ];
+    for (const md of cases) {
+      const t0 = performance.now();
+      const out = renderSafeMarkdown(md);
+      const elapsed = performance.now() - t0;
+      expect(out.length).toBeGreaterThan(0);
+      expect(elapsed, `len=${md.length} took ${elapsed.toFixed(1)}ms`).toBeLessThan(100);
+    }
   });
 });

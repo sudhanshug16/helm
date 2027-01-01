@@ -30,6 +30,8 @@ import {
   SkillEffort,
   SkillSlug,
   formatChatDebugUri,
+  messageParts,
+  plainText,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AndroidCommandQueue } from "../android/command-queue";
@@ -178,6 +180,7 @@ export function threadPeek(core: HelmCore, threadId: string) {
   const thread = core.getThread(threadId);
   if (!thread) throw new Error(`unknown thread ${threadId}`);
   const latest = core.threads.latestMessage(thread.id, "agent") ?? core.threads.latestMessage(thread.id);
+  const uis = latest ? core.chatUis.listByThread(thread.id) : [];
   const active = core.listActiveRuns().filter((r) => r.threadId === thread.id);
   return {
     threadId: thread.id,
@@ -189,7 +192,12 @@ export function threadPeek(core: HelmCore, threadId: string) {
     activeRunStatus: active[0]?.status ?? null,
     messageCount: core.threads.messageCount(thread.id),
     latestMessage: latest
-      ? { id: latest.id, author: `${latest.authorName || latest.authorId} (${latest.authorType})`, content: latest.content, createdAt: latest.createdAt }
+      ? {
+          id: latest.id,
+          author: `${latest.authorName || latest.authorId} (${latest.authorType})`,
+          content: plainText(messageParts(latest, { uis }), { mode: "model", includeContext: false }),
+          createdAt: latest.createdAt,
+        }
       : null,
   };
 }
@@ -444,7 +452,12 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     readOnly: true,
     run: async (i) => {
       const { task, breadcrumbs } = core.getTask(i.task);
-      return { task, breadcrumbs: breadcrumbs.slice(-50), messages: core.listTaskMessages(task.id).slice(-50) };
+      const uis = task.threadId ? core.chatUis.listByThread(task.threadId) : [];
+      const messages = core.listTaskMessages(task.id).slice(-50).map((m) => ({
+        ...m,
+        content: plainText(messageParts(m, { uis }), { mode: "model", includeContext: false }),
+      }));
+      return { task, breadcrumbs: breadcrumbs.slice(-50), messages };
     },
   });
 

@@ -15,6 +15,8 @@ export const UpdateClientCommandEvent = z.object({
 export const SecretRequestCreatedEvent = z.object({
   type: z.literal("secret_request.created"),
   request: SecretRequest,
+  /** Finished privacy-safe notification text from helmd (`Waiting for you · <chat>`). Never names the secret. */
+  noticeText: z.string().optional(),
 });
 
 export const SecretRequestResolvedEvent = z.object({

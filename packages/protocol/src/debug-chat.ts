@@ -1,5 +1,13 @@
 import { z } from "zod";
-import { DiagLogEntry, formatDiagEntry, redactDiagText } from "./diag-log";
+import { MessageOrder } from "./agents";
+import { ChatUiKind, type ChatUi } from "./chat-ui";
+import { messageParts } from "./chat-view";
+import type { ToolCall } from "./common";
+import { DiagLogEntry, formatDiagEntry } from "./diag-log";
+import type { ChatUiId, MessageId, RunId, ThreadId } from "./ids";
+import { CHAT_DEBUG_SENSITIVE_KEY, redactChatDebugText, redactChatDebugValue } from "./redact";
+
+export { CHAT_DEBUG_SENSITIVE_KEY, redactChatDebugText, redactChatDebugValue };
 
 /**
  * Chat debug links: one canonical URI per Helm chat and a redacted, self-contained
@@ -113,14 +121,38 @@ export const ChatDebugToolCallSchema = z.object({
   id: z.string(),
   tool: z.string(),
   status: z.string(),
+  label: z.string().optional(),
+  inputLine: z.string().optional(),
   input: z.unknown().optional(),
   output: z.unknown().optional(),
   error: z.string().optional(),
+  exitCode: z.number().int().optional(),
+  background: z.boolean().optional(),
   startedAt: z.string().optional(),
   finishedAt: z.string().optional(),
   durationMs: z.number().nonnegative().optional(),
 });
 export type ChatDebugToolCall = z.infer<typeof ChatDebugToolCallSchema>;
+
+export const ChatDebugAttachmentSchema = z.object({
+  id: z.string(),
+  kind: z.string().default("file"),
+  name: z.string(),
+  mimeType: z.string().optional(),
+  sizeBytes: z.number().int().nonnegative().optional(),
+});
+export type ChatDebugAttachment = z.infer<typeof ChatDebugAttachmentSchema>;
+
+export const ChatDebugUiSchema = z.object({
+  id: z.string(),
+  runId: z.string().optional(),
+  toolCallId: z.string().optional(),
+  title: z.string(),
+  fallback: z.string(),
+  kind: ChatUiKind.default("blocks"),
+  createdAt: z.string().optional(),
+});
+export type ChatDebugUi = z.infer<typeof ChatDebugUiSchema>;
 
 export const ChatDebugMessageSchema = z.object({
   id: z.string(),
@@ -132,6 +164,8 @@ export const ChatDebugMessageSchema = z.object({
   podId: z.string().optional(),
   podName: z.string().optional(),
   toolCalls: z.array(ChatDebugToolCallSchema).default([]),
+  order: MessageOrder.optional(),
+  attachments: z.array(ChatDebugAttachmentSchema).optional(),
   /** Studio turns: status / summary / error. */
   status: z.string().optional(),
   error: z.string().optional(),
@@ -164,6 +198,7 @@ export const ChatDebugLiveRunSchema = z.object({
   text: z.string().default(""),
   /** Tool calls streamed during the current run, including the one currently in flight. */
   toolCalls: z.array(ChatDebugToolCallSchema).default([]),
+  order: MessageOrder.optional(),
   /** The live run summary (`Running git status`), as shown in the run bar. */
   summary: z.string().optional(),
   harness: z.string().optional(),
@@ -212,6 +247,7 @@ export const ChatDebugSnapshotSchema = z.object({
   activeRun: ChatDebugLiveRunSchema.optional(),
   runs: z.array(ChatDebugRunSchema).default([]),
   messages: z.array(ChatDebugMessageSchema).default([]),
+  uis: z.array(ChatDebugUiSchema).default([]),
   secretRequests: z.array(z.object({ id: z.string(), status: z.string(), title: z.string(), createdAt: z.string().optional() })).default([]),
   logs: z.array(DiagLogEntry).default([]),
   /** Truncation and other notes for the reader. */
@@ -255,81 +291,6 @@ export const HubDebugSnapshotCreatedSchema = z.object({
 export type HubDebugSnapshotCreated = z.infer<typeof HubDebugSnapshotCreatedSchema>;
 
 /* ------------------------------ redaction ------------------------------ */
-
-/**
- * Keys whose string values are credentials. Narrower than the diagnostic-log key
- * list on purpose: a debug report must keep prompts and transcripts readable,
- * while counts like `inputTokens` stay (numbers are never redacted).
- */
-export const CHAT_DEBUG_SENSITIVE_KEY =
-  /(^|[_-])?(access[_-]?token|refresh[_-]?token|id[_-]?token|bearer|token|secret|password|passwd|passphrase|authorization|api[_-]?key|apikey|cookie|credential|private[_-]?key|client[_-]?secret|session[_-]?key)s?$/i;
-
-const DEBUG_MAX_DEPTH = 8;
-const DEBUG_MAX_ARRAY = 200;
-const DEBUG_MAX_KEYS = 100;
-const DEBUG_MAX_STRING = 16_000;
-
-const isAlreadyRedacted = (v: string) => /^\[redacted( \d+ chars)?\]$/.test(v);
-
-/**
- * Deep-redact any value for a chat debug report: token / key / JWT / cookie / password patterns in
- * every string (via the shared diagnostic redactor), credential-named keys, and bounded size.
- * Idempotent.
- */
-export function redactChatDebugValue(value: unknown, depth = 0): unknown {
-  if (value === null || value === undefined) return value;
-  if (typeof value === "string") {
-    const clean = redactChatDebugText(value);
-    return clean.length > DEBUG_MAX_STRING ? `${clean.slice(0, DEBUG_MAX_STRING)}… [${clean.length - DEBUG_MAX_STRING} more chars]` : clean;
-  }
-  if (typeof value === "number" || typeof value === "boolean") return value;
-  if (typeof value === "bigint") return value.toString();
-  if (typeof value === "function" || typeof value === "symbol") return undefined;
-  if (value instanceof Date) return value.toISOString();
-  if (value instanceof Error) return { name: value.name, message: redactChatDebugValue(value.message, depth + 1) };
-  if (depth >= DEBUG_MAX_DEPTH) return "[truncated]";
-  if (Array.isArray(value)) {
-    const items = value.slice(0, DEBUG_MAX_ARRAY).map((item) => redactChatDebugValue(item, depth + 1));
-    if (value.length > DEBUG_MAX_ARRAY) items.push(`[${value.length - DEBUG_MAX_ARRAY} more]`);
-    return items;
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    const entries = Object.entries(value as Record<string, unknown>);
-    for (const [key, item] of entries.slice(0, DEBUG_MAX_KEYS)) {
-      if (item === undefined) continue;
-      if (CHAT_DEBUG_SENSITIVE_KEY.test(key) && typeof item !== "number" && typeof item !== "boolean" && item !== null) {
-        out[key] = typeof item === "string" ? (!item.length || isAlreadyRedacted(item) ? item : `[redacted ${item.length} chars]`) : "[redacted]";
-      } else {
-        out[key] = redactChatDebugValue(item, depth + 1);
-      }
-    }
-    if (entries.length > DEBUG_MAX_KEYS) out["…"] = `${entries.length - DEBUG_MAX_KEYS} more keys`;
-    return out;
-  }
-  return String(value);
-}
-
-const EXTRA_TEXT_RULES: [RegExp, string | ((m: string, ...g: string[]) => string)][] = [
-  // `Cookie: a=b; c=d` / `Set-Cookie: …` headers.
-  [/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, (_m, name: string) => `${name}: [redacted]`],
-  // `"password": "…"` / `api_key: '…'` inside JSON-ish or YAML-ish text.
-  [/(["']?)([A-Za-z0-9_-]*(?:password|passwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key)[A-Za-z0-9_-]*)\1(\s*[:=]\s*)(["'])(?!\[redacted)[^"'\r\n]{1,4096}\4/gi,
-    (_m, q: string, key: string, sep: string, vq: string) => `${q}${key}${q}${sep}${vq}[redacted]${vq}`],
-  // AWS access key ids.
-  [/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]"],
-  // PEM private keys.
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted private key]"],
-];
-
-/** {@link redactDiagText} plus cookie headers, quoted credential assignments, AWS ids and PEM keys. */
-export function redactChatDebugText(text: string): string {
-  let out = text;
-  for (const [pattern, replacement] of EXTRA_TEXT_RULES) {
-    out = typeof replacement === "string" ? out.replace(pattern, replacement) : out.replace(pattern, replacement as (s: string, ...a: unknown[]) => string);
-  }
-  return redactDiagText(out);
-}
 
 /** Redact a whole snapshot (idempotent; used by helmd before returning and by the Hub before storing). */
 export function redactChatDebugSnapshot(snapshot: ChatDebugSnapshot): ChatDebugSnapshot {
@@ -391,6 +352,76 @@ function toolCallMarkdown(call: ChatDebugToolCall, live = false): string {
 }
 
 const indent = (text: string, pad = "  ") => text.split("\n").map((l) => (l ? pad + l : l)).join("\n");
+
+/** Adapt `ChatDebugSnapshot` UI summaries into `ChatUi[]` for `messageParts` / `timeline`. */
+export function debugSnapshotUis(snapshot: ChatDebugSnapshot): ChatUi[] {
+  const threadId = (snapshot.thread?.id ?? (snapshot.target.kind === "thread" ? snapshot.target.threadId : "thr_00000000000000000000000000")) as ThreadId;
+  return (snapshot.uis ?? []).map((u) => ({
+    id: u.id as ChatUiId,
+    threadId,
+    ...(u.runId ? { runId: u.runId as RunId } : {}),
+    ...(u.toolCallId ? { toolCallId: u.toolCallId } : {}),
+    title: u.title,
+    fallback: u.fallback,
+    kind: u.kind,
+    payload: {},
+    createdAt: u.createdAt ?? snapshot.generatedAt,
+  }));
+}
+
+function debugToolCallToProtocol(c: ChatDebugToolCall): ToolCall {
+  return {
+    id: c.id,
+    tool: c.tool,
+    status: (["pending", "running", "succeeded", "failed", "blocked", "stopped"].includes(c.status) ? c.status : "succeeded") as ToolCall["status"],
+    input: c.input,
+    ...(c.label ? { label: c.label } : {}),
+    ...(c.inputLine ? { inputLine: c.inputLine } : {}),
+    ...(c.output !== undefined ? { output: c.output } : {}),
+    ...(c.error ? { error: c.error } : {}),
+    ...(c.exitCode !== undefined ? { exitCode: c.exitCode } : {}),
+    ...(c.background !== undefined ? { background: c.background } : {}),
+    ...(c.startedAt ? { startedAt: c.startedAt } : {}),
+    ...(c.finishedAt ? { finishedAt: c.finishedAt } : {}),
+  };
+}
+
+/** Adapt one `ChatDebugMessage` into a `messageParts` input. */
+export function debugMessageToPartsInput(m: ChatDebugMessage) {
+  const toolCalls: ToolCall[] = m.toolCalls.map(debugToolCallToProtocol);
+  const attachments = (m.attachments ?? []).map((a) => ({
+    id: a.id,
+    kind: (["image", "file", "screenshot", "link", "snippet"].includes(a.kind) ? a.kind : "file") as "image" | "file" | "screenshot" | "link" | "snippet",
+    name: a.name,
+    ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+    ...(a.sizeBytes !== undefined ? { sizeBytes: a.sizeBytes } : {}),
+  }));
+  const authorType = (["owner", "team_member", "agent", "system"].includes(m.authorType) ? m.authorType : "system") as "owner" | "team_member" | "agent" | "system";
+  return {
+    id: m.id as MessageId,
+    authorType,
+    authorId: m.authorName || m.authorType,
+    authorName: m.authorName || m.authorType,
+    content: m.content,
+    attachments,
+    toolCalls,
+    ...(m.order?.length ? { order: m.order } : {}),
+  };
+}
+
+/** Adapt a `ChatDebugLiveRun` into a `messageParts` input so live text, tools, and UIs keep their order. */
+export function debugLiveRunToPartsInput(live: ChatDebugLiveRun) {
+  return {
+    id: `live_${live.run.id}` as MessageId,
+    authorType: "agent" as const,
+    authorId: "agent",
+    authorName: "Helm",
+    content: live.text,
+    attachments: [],
+    toolCalls: live.toolCalls.map(debugToolCallToProtocol),
+    ...(live.order?.length ? { order: live.order } : {}),
+  };
+}
 
 /**
  * A concise Markdown report another coding agent can read top to bottom: what the chat is, how its
@@ -494,18 +525,47 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
   out.push(`## Transcript (${s.messages.length} message${s.messages.length === 1 ? "" : "s"}, oldest first)`);
   out.push("");
   if (!s.messages.length) out.push("_No messages._");
+  const uis = debugSnapshotUis(s);
   for (const m of s.messages) {
     const msgPod = m.podName ? oneLine(m.podName, 80) : m.podId ? `\`${m.podId}\`` : undefined;
     const head = [`### ${m.authorName || m.authorType} (${m.authorType})`, m.at, msgPod && `pod ${msgPod}`, `\`${m.id}\``, m.runId && `run \`${m.runId}\``, m.status && `**${m.status}**`].filter(Boolean);
     out.push(head.join(" · "));
     out.push("");
-    if (m.content.trim()) out.push(clip(m.content));
-    if (m.error) out.push("", `Error: ${oneLine(m.error, 1000)}`);
-    if (m.toolCalls.length) {
-      out.push("", `Tool calls (${m.toolCalls.length}):`);
-      for (const c of m.toolCalls) out.push(toolCallMarkdown(c));
+    const debugById = new Map(m.toolCalls.map((c) => [c.id, c]));
+    const parts = messageParts(debugMessageToPartsInput(m), { uis });
+    let pendingTools: ChatDebugToolCall[] = [];
+    const flushTools = () => {
+      if (!pendingTools.length) return;
+      out.push(`Tool calls (${pendingTools.length}):`);
+      for (const c of pendingTools) out.push(toolCallMarkdown(c));
+      out.push("");
+      pendingTools = [];
+    };
+    for (const part of parts) {
+      if (part.kind === "tool") {
+        const orig = debugById.get(part.call.id);
+        if (orig) pendingTools.push(orig);
+        continue;
+      }
+      flushTools();
+      if (part.kind === "text") {
+        if (part.markdown.trim()) out.push(clip(part.markdown), "");
+      } else if (part.kind === "ui") {
+        out.push(`> **View: ${oneLine(part.ui.title, 160)}** (\`${part.ui.id}\`, ${part.ui.kind})`, "", clip(part.ui.fallback), "");
+      } else if (part.kind === "attachment") {
+        const meta = [part.attachment.mimeType, part.attachment.sizeBytes !== undefined ? `${part.attachment.sizeBytes} B` : ""].filter(Boolean).join(", ");
+        out.push(`- Attachment: **${oneLine(part.attachment.name, 160)}**${meta ? ` (${meta})` : ""}`, "");
+      } else if (part.kind === "context") {
+        out.push(`_Context (${part.source}): ${oneLine(part.label, 160)}${part.url ? ` — ${oneLine(part.url, 200)}` : ""}_`, "");
+      } else if (part.kind === "citation") {
+        const quote = part.quote.split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+        out.push(part.comment ? `${quote}\n${clip(part.comment, 1000)}` : quote, "");
+      } else if (part.kind === "event") {
+        out.push(`_${oneLine(part.summary, 240)}_`, "");
+      }
     }
-    out.push("");
+    flushTools();
+    if (m.error) out.push(`Error: ${oneLine(m.error, 1000)}`, "");
   }
 
   out.push(`## helmd log (${s.logs.length} matching line${s.logs.length === 1 ? "" : "s"}, redacted)`);
