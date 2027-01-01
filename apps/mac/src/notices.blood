@@ -49,10 +49,12 @@ pub fn show(mut app: helm.App, n: Notice) needs { helm.Quick } {
     })
     app.notices.held.insert(n.key(), n.asks)
     // A test build never makes macOS ask. What it would have shown is in its folder.
-    // On Linux and Windows, tests still exercise native notification hooks alongside notice.json.
+    // On Linux and Windows, tests still exercise native notification hooks before writing notice.json
+    // so observers polling notice.json see the native state already recorded.
     if app.config.bundle != helm.RELEASED {
+        if std.os.target() is .Linux || std.os.target() is .Windows { Native.show(shown) }
         let _: Option<()> = try std.sys.write_text("${app.config.own}/notice.json", shown)
-        if !(std.os.target() is .Linux || std.os.target() is .Windows) { return }
+        return
     }
     Native.show(shown)
 }

@@ -126,7 +126,8 @@ public static class HelmWinProbe {
             try {
                 Marshal.StructureToPtr(cds, cdsPtr, false);
                 IntPtr res;
-                return SendMessageTimeoutW(hwnd, WM_COPYDATA, IntPtr.Zero, cdsPtr, SMTO_NORMAL, 5000, out res) != IntPtr.Zero;
+                bool ok = SendMessageTimeoutW(hwnd, WM_COPYDATA, IntPtr.Zero, cdsPtr, SMTO_NORMAL, 5000, out res) != IntPtr.Zero;
+                return ok && res != IntPtr.Zero;
             } finally {
                 Marshal.FreeHGlobal(cdsPtr);
             }

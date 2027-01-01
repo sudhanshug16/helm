@@ -156,7 +156,7 @@ void HelmWinNoticesPumpUi(void) {
     HelmWinTrayShowBalloon(L"Helm", wbody);
 }
 
-void HelmWinNoticesOnClickById(const char *id_or_empty) {
+bool HelmWinNoticesOnClickById(const char *id_or_empty) {
     char at[512] = "";
     AcquireSRWLockExclusive(&n_mu);
     int ix = -1;
@@ -178,9 +178,14 @@ void HelmWinNoticesOnClickById(const char *id_or_empty) {
 
     if (at[0]) {
         HelmWinPost("notices", "clicked", at);
+        return true;
     }
+    fprintf(stderr, "[helm-win] notice click did not match any active notice (id=%s)\n",
+            (id_or_empty && id_or_empty[0]) ? id_or_empty : "<latest>");
+    fflush(stderr);
+    return false;
 }
 
 void HelmWinNoticesOnBalloonClick(void) {
-    HelmWinNoticesOnClickById("");
+    (void)HelmWinNoticesOnClickById("");
 }

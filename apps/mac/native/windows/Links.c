@@ -259,8 +259,7 @@ bool HelmWinLinksHandleCopyData(const COPYDATASTRUCT *cds) {
             memcpy(id, cds->lpData, n);
             id[n] = '\0';
         }
-        HelmWinNoticesOnClickById(id);
-        return true;
+        return HelmWinNoticesOnClickById(id);
     }
     return false;
 }

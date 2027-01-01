@@ -62,7 +62,7 @@ void HelmWinTrayShowBalloon(const wchar_t *title, const wchar_t *body);
 // Notifications with click routing (Notices.c).
 void HelmWinNoticesPumpUi(void);
 void HelmWinNoticesOnBalloonClick(void);
-void HelmWinNoticesOnClickById(const char *id_or_empty);
+bool HelmWinNoticesOnClickById(const char *id_or_empty);
 
 // Sleep & wake power notifications (Power.c).
 void    HelmWinPowerStart(HWND hwnd);
