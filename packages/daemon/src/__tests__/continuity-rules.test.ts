@@ -1,4 +1,4 @@
-import { isTerminalRunStatus, NOBODY, RUN_BEAT_MAX_BYTES, type MessageId, type RunBeatRequest, type RunCheckpoint, type Trigger } from "@helm/protocol";
+import { dueBetween, isTerminalRunStatus, NOBODY, RUN_BEAT_MAX_BYTES, RUN_TAKEN_UP_SUMMARY, type MessageId, type RunBeatRequest, type RunCheckpoint, type Trigger } from "@helm/protocol";
 import { afterEach, describe, expect, test } from "bun:test";
 import { HubStore } from "../../../hub/src/db";
 import { RunKeepers } from "../../../hub/src/run-keeper";
@@ -198,6 +198,64 @@ describe("whatever breaks, one computer works on a turn and every turn ends", ()
       for (const seed of one ? [Number(one)] : Array.from({ length: count }, (_, i) => first + i)) await playSeed(seed, name, options);
     }, Math.max(60_000, count * 5_000));
   }
+});
+
+describe("S25: random play with the real clock, due times and events", () => {
+  async function playClockSeed(seed: number): Promise<void> {
+    const w = world = new World(seed, { pods: 3, linked: (a, b) => a + b === 1, clock: true, work: { steps: 2, stepMs: 400 } });
+    try {
+      checkWork(w);
+      await w.play(15 * SECOND);
+      const schedule = w.pods[0]!.core.saveTrigger({
+        name: "Every 5m", when: { kind: "repeat", cron: "*/5 * * * *", timezone: "UTC" }, say: "Check status",
+        threadId: w.pods[0]!.core.createThread({ title: "Clock schedule" }).id,
+      });
+      const events = w.pods[0]!.core.saveTrigger({
+        name: "Alerts", when: { kind: "event", topic: "test.event", about: [] }, say: "Handle alert",
+        threadId: w.pods[0]!.core.createThread({ title: "Clock events" }).id,
+      });
+      await w.play(20 * SECOND);
+      // Advance 25 minutes with random sleeps, cuts, kills, Hub restarts and events.
+      for (let i = 0; i < 15; i++) {
+        if (w.random() < 0.6) {
+          const pod = w.pods[Math.floor(w.random() * w.pods.length)]!;
+          if (pod.helmd && !pod.asleep && pod.core.getTrigger(events.id) && pod.core.getThread(events.threadId)) pod.event(events, `ev-${i}`);
+        }
+        trouble(w);
+        await w.play(100 * SECOND);
+      }
+      // Pause the schedule so no new due times arrive while we settle, then heal everything.
+      const untilAt = new Date(w.now);
+      w.heal();
+      await w.play(20 * SECOND);
+      w.pods[0]!.core.saveTrigger({ id: schedule.id, enabled: false });
+      const rows = (pod: Computer) => pod.core.listRuns({ limit: 200 }).items.map((r) => [r.id, r.status, r.podId, r.epoch, r.summary]).sort();
+      const settled = () => w.pods.every((p) => p.helmd && p.core.listActiveRuns().length === 0 && JSON.stringify(rows(p)) === JSON.stringify(rows(w.pods[0]!)));
+      await w.play(10 * MINUTE, settled);
+      expect(settled()).toBe(true);
+      expect(w.wrong).toEqual([]);
+      // Every due time before we paused ended as a completed turn, was taken up into one, or left a missed line.
+      const dueTimes = dueBetween(schedule.when, new Date(schedule.since), untilAt);
+      const runs = w.pods[0]!.core.runs.list({ triggerId: schedule.id, limit: 200 }).items;
+      expect(dueTimes.length).toBeGreaterThanOrEqual(3);
+      for (const at of dueTimes) {
+        const iso = at.toISOString();
+        const covered = runs.some((r) =>
+          (r.status === "completed" && r.dueAt && r.dueAt >= iso)
+          || (r.status === "cancelled" && r.summary === RUN_TAKEN_UP_SUMMARY && r.dueAt === iso)
+          || (r.status === "skipped" && !!r.error && r.dueAt && r.dueAt >= iso),
+        );
+        if (!covered) throw new Error(`SIM_SEED=${seed}: due time ${iso} has no turn or missed line (${JSON.stringify(runs.map((r) => [r.status, r.dueAt, r.error, r.summary]))})`);
+      }
+    } finally {
+      w.close();
+      world = undefined;
+    }
+  }
+
+  test("never two starts, and every due time ends as a turn or missed line", async () => {
+    for (const seed of [101, 102, 103, 104, 105]) await playClockSeed(seed);
+  }, 60_000);
 });
 
 /* ------------------------------ one trouble at a time ------------------------------ */

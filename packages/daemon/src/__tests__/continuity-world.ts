@@ -12,6 +12,7 @@ import type { Computers } from "../continuity/computers";
 import type { RunHub } from "../continuity/hub-link";
 import { CheckpointStore } from "../continuity/store";
 import { EventHub } from "../stream/event-hub";
+import { Triggers } from "../triggers";
 import { silentLogger } from "../util/log";
 
 /**
@@ -53,6 +54,8 @@ export interface WorldOptions {
   steady?: boolean;
   /** Steps of a turn, and how long each one takes. */
   work?: { steps: number; stepMs: number };
+  /** Run the real `Triggers` clock on every computer. */
+  clock?: boolean;
 }
 
 export class World {
@@ -276,6 +279,7 @@ export class Computer {
     const { helmd } = this;
     this.helmd = undefined;
     this.life++;
+    helmd?.triggers?.stop();
     helmd?.runtime.stop();
     await helmd?.continuity.stop(opts);
     helmd?.crash();
@@ -411,6 +415,7 @@ export class Helmd {
   readonly clock: Clock;
   readonly continuity: RunContinuity;
   readonly runtime: Runtime;
+  readonly triggers?: Triggers;
   private dead = false;
   private readonly unsub: () => void;
 
@@ -448,6 +453,21 @@ export class Helmd {
       },
     });
     this.continuity.start(true);
+    if (world.opts.clock) {
+      this.triggers = new Triggers({
+        core,
+        lateMs: TIMING.lateMs,
+        after: this.clock.after,
+        logger: { ...silentLogger, info: say, warn: say },
+        desk: {
+          hubSetUp: () => computer.usesHub,
+          decides: () => this.continuity.decides(),
+          leads: (among) => this.continuity.leads(among),
+          sync: () => this.continuity.sync(),
+        },
+      });
+      this.triggers.start();
+    }
     // Direct connections know nothing of who works on what: they only carry ops.
     let soon = false;
     const exchange = () => { soon = false; for (const pod of world.pods) if (pod !== computer && world.opts.linked(computer.index, pod.index)) void this.exchange(pod).catch(() => undefined); };
@@ -487,6 +507,7 @@ export class Helmd {
     if (this.dead) return;
     this.dead = true;
     this.unsub();
+    this.triggers?.stop();
     this.runtime.stop();
     for (const unsub of (this.continuity as unknown as { unsubs: (() => void)[] }).unsubs.splice(0)) unsub();
     // These are helmd itself.

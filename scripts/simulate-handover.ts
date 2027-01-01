@@ -24,6 +24,7 @@
  *
  * HELM_RUN_TIMING, SIM_STEP_MS and SIM_WAIT_MS change the pace.
  */
+import { createHmac } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer, request, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -79,6 +80,8 @@ function runAgent(pod: string, dir: string): void {
     const [finished = "", unknown = ""] = (text.split("<helm-go-on>")[1] ?? "").split("Steps with an UNKNOWN result");
     const goesOn = text.includes("<helm-go-on>");
     log(token, goesOn ? "goes on" : "starts");
+    if (text.includes("late")) log(token, "saw-late");
+    if (text.includes("waits for a computer")) log(token, "saw-waits");
     if (!goesOn) appendFileSync(ledger, "");
     if (plan.reads) {
       const file = text.match(/ saved at: ([^\]\n]+)\]/)?.[1];
@@ -269,7 +272,11 @@ function localProcess(name: string, command: string[], health: string, env: Reco
 
 /** Addresses that nobody reaches, and that reach nobody. */
 const cutOff = new Set<string>();
+/** Individual pairs (`from>to`) that cannot reach each other, while staying connected to everyone else. */
+const cutLinks = new Set<string>();
 const open = new Set<{ from: string; to: string; answer: ServerResponse }>();
+/** Optional hook fired when a pod receives a response to `/api/runs/claim`. */
+let onClaimResponse: ((from: string) => void) | undefined;
 
 /** Everything that the computer `from` asks another one goes through this. Returns its address. */
 async function network(from: string): Promise<string> {
@@ -277,17 +284,25 @@ async function network(from: string): Promise<string> {
     const to = new URL(req.url!);
     const ask = { from, to: to.origin, answer };
     const drop = () => void answer.destroy();
-    if (cutOff.has(from) || cutOff.has(to.origin)) return drop();
+    if (cutOff.has(from) || cutOff.has(to.origin) || cutLinks.has(`${from}>${to.origin}`) || cutLinks.has(`${to.origin}>${from}`)) return drop();
     open.add(ask);
     answer.on("close", () => open.delete(ask));
+    const isClaim = req.method === "POST" && to.pathname === "/api/sync/runs/claim";
     req.pipe(request(to, { method: req.method, headers: req.headers }, (res) => {
       answer.writeHead(res.statusCode!, res.headers);
+      if (isClaim && res.statusCode === 200) res.once("end", () => onClaimResponse?.(from));
       res.pipe(answer);
     }).on("error", drop));
   }).listen(0, "127.0.0.1");
   await new Promise((ready) => server.once("listening", ready));
   cleanups.push(() => server.close());
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}
+
+function cutLinkBetween(a: string, b: string): void {
+  cutLinks.add(`${a}>${b}`);
+  cutLinks.add(`${b}>${a}`);
+  for (const { from, to, answer } of open) if ((from === a && to === b) || (from === b && to === a)) answer.destroy();
 }
 
 async function localComputer(name: string, helmd: string, dir: string): Promise<Computer> {
@@ -339,14 +354,24 @@ function remoteComputer(spec: PodSpec): Computer {
 class Skip extends Error {}
 
 const numberFrom = (name: string, otherwise: number) => Number(process.env[name] ?? otherwise);
-const TIMING = { beatMs: 200, idleBeatMs: 400, silentMs: 3_000, gapMs: 1_000, ...JSON.parse(process.env.HELM_RUN_TIMING ?? "{}") as object };
+const TIMING = { beatMs: 200, idleBeatMs: 400, silentMs: 3_000, gapMs: 1_000, lateMs: 16_000, ...JSON.parse(process.env.HELM_RUN_TIMING ?? "{}") as object };
 const STEP_MS = numberFrom("SIM_STEP_MS", 700);
-const WAIT_MS = numberFrom("SIM_WAIT_MS", 15_000);
+const WAIT_MS = numberFrom("SIM_WAIT_MS", 20_000);
 /** After this, the others know that a step has started. */
 const NEWS_MS = Math.min(STEP_MS * 0.6, 2 * TIMING.beatMs);
+const NOBODY = "pod_00000000000000000000000000";
 
 interface Turn { threadId: string; runId: string; plan: Plan }
-interface World { laptop: Computer; others: Computer[]; all: Computer[]; hub: { down(): Promise<void>; up(): Promise<void> }; mesh: boolean }
+interface World {
+  laptop: Computer;
+  others: Computer[];
+  all: Computer[];
+  hub: { url: string; down(): Promise<void>; up(): Promise<void> };
+  mesh: boolean;
+  cutLink(a: string, b: string): void;
+  healLinks(): void;
+  resetPlacement(): Promise<void>;
+}
 interface Outcome { by?: string; note?: string; takenMs?: number }
 
 const sharedDir = (pods: readonly Computer[]) => new Set(pods.map((p) => p.dir)).size === 1;
@@ -637,7 +662,290 @@ const SCENARIOS: Record<string, { title: string; play(world: World): Promise<Out
   },
   cancel: { title: "Cancelled from another computer while it works", play: (w) => cancelled(w, false) },
   "cancel-asleep": { title: "Cancelled from another computer while the laptop sleeps", play: (w) => cancelled(w, true) },
+  s1: {
+    title: "S1: Schedule on a Hub, all awake: one turn, on the first in the order",
+    play: async (world) => {
+      const [cloud, desk] = world.others as [Computer, Computer];
+      try {
+        await setPlacement(world, [cloud.id, desk.id, world.laptop.id]);
+        const plan = makePlan({ steps: 2 });
+        const { item } = await rpc(world.laptop, "triggers.save", {
+          name: `S1 ${plan.token}`, say: `Scheduled task. PLAN:${JSON.stringify(plan)}:END`,
+          when: { kind: "once", at: new Date(Date.now() + 1_500).toISOString(), timezone: "UTC" },
+        });
+        const r = await waitTriggerRun(world.laptop, item.id, (x) => x.status === "completed");
+        const turn: Turn = { threadId: item.threadId, runId: r.id, plan };
+        const outcome = await finishedOnce(world, turn);
+        check((await triggerRuns(world.laptop, item.id)).length === 1, "more than one run was created for S1");
+        check(outcome.by === `${cloud.name}, epoch 3`, `expected ${cloud.name} to run S1, got ${outcome.by}`);
+        return outcome;
+      } finally {
+        await world.resetPlacement();
+      }
+    },
+  },
+  s2: {
+    title: "S2: Only computer asleep past due time: done late with notice, then missed past lateMs",
+    play: async (world) => {
+      const { laptop } = world;
+      // Part A: asleep 3 s past due time (within lateMs): runs late once and agent is told it is late.
+      const latePlan = makePlan({ steps: 1, stepMs: 300 });
+      const { item: lateTrig } = await rpc(laptop, "triggers.save", {
+        name: `S2 late ${latePlan.token}`, say: `Late job. PLAN:${JSON.stringify(latePlan)}:END`,
+        when: { kind: "once", at: new Date(Date.now() + 1_200).toISOString(), timezone: "UTC" },
+        runOn: { podId: laptop.id, only: true },
+      });
+      await waitTriggerKnown(world, lateTrig.id);
+      const lid1 = await closeLid(world, true);
+      await Bun.sleep(2_800);
+      await lid1.open();
+      const lateRun = await waitTriggerRun(laptop, lateTrig.id, (x) => x.status === "completed");
+      const lateTurn: Turn = { threadId: lateTrig.threadId, runId: lateRun.id, plan: latePlan };
+      const outcome = await finishedOnce(world, lateTurn);
+      check((await agentLog(laptop, lateTurn)).some((l) => l.what === "saw-late"), "agent was not told the turn was late");
+
+      // Part B: asleep past lateMs + margin: skipped with a missed reason and 0 steps executed.
+      const missPlan = makePlan({ steps: 1, stepMs: 300 });
+      const { item: missTrig } = await rpc(laptop, "triggers.save", {
+        name: `S2 miss ${missPlan.token}`, say: `Missed job. PLAN:${JSON.stringify(missPlan)}:END`,
+        when: { kind: "once", at: new Date(Date.now() + 1_000).toISOString(), timezone: "UTC" },
+        runOn: { podId: laptop.id, only: true },
+      });
+      await waitTriggerKnown(world, missTrig.id);
+      const lid2 = await closeLid(world, true);
+      await Bun.sleep(TIMING.lateMs + 2_500);
+      await lid2.open();
+      const missed = await waitTriggerRun(laptop, missTrig.id, (x) => x.status === "skipped", WAIT_MS + 5_000);
+      check(typeof missed.error === "string" && /missed/i.test(missed.error), `expected missed error, got ${JSON.stringify(missed)}`);
+      await agree(world, { threadId: missTrig.threadId, runId: missed.id, plan: missPlan }, "skipped");
+      check((await ledger(world, { threadId: missTrig.threadId, runId: missed.id, plan: missPlan })).length === 0, "missed turn executed a step");
+      return { ...outcome, note: "late ran once, past-lateMs missed" };
+    },
+  },
+  s5: {
+    title: "S5: Laptop and desk lose internet while paired: cloud does it, they show it later",
+    play: async (world) => {
+      const [cloud, desk] = world.others as [Computer, Computer];
+      try {
+        await setPlacement(world, [world.laptop.id, desk.id, cloud.id]);
+        const plan = makePlan({ steps: 2, stepMs: 400 });
+        const { item } = await rpc(world.laptop, "triggers.save", {
+          name: `S5 ${plan.token}`, say: `Split job. PLAN:${JSON.stringify(plan)}:END`,
+          when: { kind: "once", at: new Date(Date.now() + 2_500).toISOString(), timezone: "UTC" },
+        });
+        await waitTriggerKnown(world, item.id);
+        // Cut laptop and desk from both Hub and cloud; laptop <-> desk stay paired.
+        world.cutLink(world.laptop.url, world.hub.url);
+        world.cutLink(desk.url, world.hub.url);
+        world.cutLink(world.laptop.url, cloud.url);
+        world.cutLink(desk.url, cloud.url);
+        const cloudRun = await waitTriggerRun(cloud, item.id, (x) => x.status === "completed", WAIT_MS + 5_000);
+        const turn: Turn = { threadId: item.threadId, runId: cloudRun.id, plan };
+        check((await agentLog(world.laptop, turn)).length === 0, "laptop ran while cut off from Hub");
+        check((await agentLog(desk, turn)).length === 0, "desk ran while cut off from Hub");
+        world.healLinks();
+        const outcome = await finishedOnce(world, turn);
+        check(outcome.by === `${cloud.name}, epoch 3`, `expected ${cloud.name} to finish S5, got ${outcome.by}`);
+        return outcome;
+      } finally {
+        world.healLinks();
+        await world.resetPlacement();
+      }
+    },
+  },
+  s9: {
+    title: "S9: Hub restarts 100 ms after a schedule's claim (awake and cut off): one turn",
+    play: async (world) => {
+      const playHalf = async (gone: boolean) => {
+        const plan = makePlan(gone ? { steps: 2, stepMs: TIMING.silentMs, effect: "late" } : { steps: 3, stepMs: 600 });
+        let claimer: Computer | undefined;
+        let hubRestarted: Promise<void> | undefined;
+        onClaimResponse = (from) => {
+          if (claimer) return;
+          claimer = world.all.find((p) => p.url === from);
+          onClaimResponse = undefined;
+          hubRestarted = (async () => {
+            if (gone && claimer) await claimer.cut();
+            await Bun.sleep(100);
+            await world.hub.down();
+            await world.hub.up();
+          })();
+        };
+        try {
+          const { item } = await rpc(world.laptop, "triggers.save", {
+            name: `S9${gone ? "b" : "a"} ${plan.token}`, say: `Restart ${gone ? "cut" : "awake"}. PLAN:${JSON.stringify(plan)}:END`,
+            when: { kind: "once", at: new Date(Date.now() + 1_500).toISOString(), timezone: "UTC" },
+          });
+          await waitTriggerKnown(world, item.id);
+          await until("Hub answered a claim", () => !!hubRestarted);
+          await hubRestarted;
+          const watcher = world.all.find((p) => p !== claimer)!;
+          const done = await waitTriggerRun(gone ? watcher : claimer!, item.id, (r) => r.status === "completed", WAIT_MS + 10_000);
+          if (gone && claimer) await claimer.heal();
+          const out = await finishedOnce(world, { threadId: item.threadId, runId: done.id, plan });
+          if (gone) check(!out.by!.startsWith(claimer!.name), `expected failover from ${claimer!.name}, got ${out.by}`);
+          else check(out.by === `${claimer!.name}, epoch 3`, `expected ${claimer!.name} to keep S9a at epoch 3, got ${out.by}`);
+          return out.by!;
+        } finally {
+          onClaimResponse = undefined;
+          if (claimer) await claimer.heal().catch(() => undefined);
+        }
+      };
+      const byA = await playHalf(false);
+      const byB = await playHalf(true);
+      return { by: `${byA} / ${byB}` };
+    },
+  },
+  s10: {
+    title: "S10: Claimer killed in the middle of a scheduled turn: the next computer finishes it once",
+    play: async (world) => {
+      const [cloud, desk] = world.others as [Computer, Computer];
+      try {
+        await setPlacement(world, [world.laptop.id, cloud.id, desk.id]);
+        const plan = makePlan({ steps: 3, stepMs: 800, effect: "early" });
+        const { item } = await rpc(world.laptop, "triggers.save", {
+          name: `S10 ${plan.token}`, say: `Kill mid-turn. PLAN:${JSON.stringify(plan)}:END`,
+          when: { kind: "once", at: new Date(Date.now() + 1_500).toISOString(), timezone: "UTC" },
+        });
+        await waitTriggerKnown(world, item.id);
+        const claimed = await waitTriggerRun(world.laptop, item.id, (r) => r.podId === world.laptop.id && r.epoch >= 3);
+        const turn: Turn = { threadId: item.threadId, runId: claimed.id, plan };
+        await until("laptop starts step 2", async () => (await agentLog(world.laptop, turn)).some((l) => l.what === "step 2"));
+        await Bun.sleep(NEWS_MS);
+        await world.laptop.kill();
+        await until("laptop agent killed", () => !world.laptop.leftovers(), 3_000);
+        await doneElsewhere(world, turn);
+        await world.laptop.start();
+        const outcome = await finishedOnce(world, turn);
+        check(outcome.by === `${cloud.name}, epoch 5`, `expected ${cloud.name} to finish at epoch 5, got ${outcome.by}`);
+        return outcome;
+      } finally {
+        await world.resetPlacement();
+      }
+    },
+  },
+  s12: {
+    title: "S12: Owner writes while a turn waits for the sleeping laptop: server answers at once",
+    play: async (world) => {
+      const [cloud] = world.others as [Computer];
+      const waitPlan = makePlan({ steps: 1, stepMs: 300 });
+      const { item } = await rpc(world.laptop, "triggers.save", {
+        name: `S12 ${waitPlan.token}`, say: `Laptop-only job. PLAN:${JSON.stringify(waitPlan)}:END`,
+        when: { kind: "once", at: new Date(Date.now() + 1_200).toISOString(), timezone: "UTC" },
+        runOn: { podId: world.laptop.id, only: true },
+      });
+      await waitTriggerKnown(world, item.id);
+      const lid = await closeLid(world, true);
+      let waitRun: any;
+      try {
+        waitRun = await waitTriggerRun(cloud, item.id, (r) => r.status === "queued" && r.podId === NOBODY);
+        const ownerPlan = makePlan({ steps: 1, stepMs: 250 });
+        const { runId: ownerRunId } = await rpc(cloud, "threads.send", {
+          threadId: item.threadId, targetPodId: cloud.id,
+          content: `Quick question now. PLAN:${JSON.stringify(ownerPlan)}:END`,
+        });
+        const ownerTurn: Turn = { threadId: item.threadId, runId: ownerRunId, plan: ownerPlan };
+        await until("cloud answers owner while laptop sleeps", async () => (await run(cloud, ownerTurn)).status === "completed");
+        // The waiting trigger turn was untouched and never executed by cloud.
+        check((await run(cloud, { threadId: item.threadId, runId: waitRun.id, plan: waitPlan })).status === "queued", "waiting trigger turn did not stay queued");
+        check((await ledger(world, { threadId: item.threadId, runId: waitRun.id, plan: waitPlan })).length === 0, "cloud executed the waiting laptop trigger");
+        check((await ledger(world, ownerTurn)).length === 1, "owner question did not run once");
+      } finally {
+        await lid.open();
+      }
+      const outcome = await finishedOnce(world, { threadId: item.threadId, runId: waitRun.id, plan: waitPlan });
+      check(outcome.by === `${world.laptop.name}, epoch 3`, `expected ${world.laptop.name} to finish waiting turn, got ${outcome.by}`);
+      return { ...outcome, note: "cloud answered owner immediately without touching waiting turn" };
+    },
+  },
+  s14: {
+    title: "S14: Two phone messages wait in one chat, two computers wake at once: both answered in order",
+    play: async (world) => {
+      const [cloud, desk] = world.others as [Computer, Computer];
+      try {
+        // Laptop runs no agents (like a paired laptop with agents off), cloud and desk both sleep.
+        await setPlacement(world, [cloud.id, desk.id], [world.laptop.id]);
+        await Promise.all([cloud.stop(), desk.stop()]);
+        await Bun.sleep(TIMING.silentMs + 500);
+        const { thread } = await rpc(world.laptop, "threads.create", { title: "S14 phone queue" });
+        const plan1 = makePlan({ steps: 1, stepMs: 300 });
+        const plan2 = makePlan({ steps: 1, stepMs: 300 });
+        const { runId: r1 } = await rpc(world.laptop, "threads.send", { threadId: thread.id, from: "phone", content: `First phone ask. PLAN:${JSON.stringify(plan1)}:END` });
+        await Bun.sleep(50);
+        const { runId: r2 } = await rpc(world.laptop, "threads.send", { threadId: thread.id, from: "phone", content: `Second phone ask. PLAN:${JSON.stringify(plan2)}:END` });
+        check((await run(world.laptop, { threadId: thread.id, runId: r1, plan: plan1 })).podId === NOBODY, "first phone run did not queue for NOBODY");
+        check((await run(world.laptop, { threadId: thread.id, runId: r2, plan: plan2 })).podId === NOBODY, "second phone run did not queue for NOBODY");
+        await Promise.all([cloud.cont(), desk.cont()]);
+        const turn1: Turn = { threadId: thread.id, runId: r1, plan: plan1 };
+        const turn2: Turn = { threadId: thread.id, runId: r2, plan: plan2 };
+        await until("both phone turns finished everywhere", async () =>
+          (await Promise.all(world.all.flatMap((p) => [run(p, turn1), run(p, turn2)]))).every((r) => r.status === "completed"));
+        const { run: done2, transcript } = await agree(world, turn2, "completed");
+        const done1 = await run(world.laptop, turn1);
+        check(done1.status === "completed", `first phone turn is ${done1.status}`);
+        const answers = transcript.filter((m) => m.authorType === "agent");
+        const text = answers.map((m) => m.content).join("\n");
+        check(count(text, `Finished ${plan1.token}.`) === 1, "first phone turn did not finish once");
+        check(count(text, `Finished ${plan2.token}.`) === 1, "second phone turn did not finish once");
+        check((await ledger(world, turn1)).length === 1, "first phone step did not run once");
+        check((await ledger(world, turn2)).length === 1, "second phone step did not run once");
+        const i1 = text.indexOf(`Finished ${plan1.token}.`);
+        const i2 = text.indexOf(`Finished ${plan2.token}.`);
+        check(i1 >= 0 && i2 > i1, `expected answers in order (${i1}, ${i2})`);
+        const by1 = `${world.all.find((p) => p.id === done1.podId)!.name}, epoch ${done1.epoch}`;
+        const by2 = `${world.all.find((p) => p.id === done2.podId)!.name}, epoch ${done2.epoch}`;
+        return { by: `${by1} -> ${by2}` };
+      } finally {
+        await Promise.all([cloud.cont().catch(() => undefined), desk.cont().catch(() => undefined)]);
+        await world.resetPlacement();
+      }
+    },
+  },
+  s17: {
+    title: "S17: Leading computer dies when a Hub webhook arrives: another polls and runs it once",
+    play: async (world) => {
+      const plan = makePlan({ steps: 2, stepMs: 400 });
+      const topic = `sim.s17.${plan.token}`;
+      const { webhook, secret } = await rpc(world.laptop, "hub.webhooks.create", { name: `S17 ${plan.token}`, kind: "generic", defaultTopic: topic });
+      const { item } = await rpc(world.laptop, "triggers.save", {
+        name: `S17 ${plan.token}`, say: `Webhook task. PLAN:${JSON.stringify(plan)}:END`,
+        when: { kind: "event", topic, about: [] },
+      });
+      await waitTriggerKnown(world, item.id);
+      const leader = [...world.all].sort((a, b) => a.id.localeCompare(b.id))[0]!;
+      const survivor = world.all.find((p) => p !== leader)!;
+      const body = JSON.stringify({ id: plan.token, note: "alert" });
+      const sig = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+      const res = await fetch(webhook.url, { method: "POST", headers: { "content-type": "application/json", "x-helm-signature": sig }, body });
+      check(res.ok, `webhook POST failed: ${res.status}`);
+      await leader.kill();
+      await until("leader killed cleanly", () => !leader.leftovers(), 3_000);
+      const done = await waitTriggerRun(survivor, item.id, (r) => r.status === "completed", WAIT_MS + 15_000);
+      await leader.start();
+      const turn: Turn = { threadId: item.threadId, runId: done.id, plan };
+      const outcome = await finishedOnce(world, turn);
+      check((await triggerRuns(survivor, item.id)).length === 1, "more than one run created for S17 webhook");
+      return outcome;
+    },
+  },
 };
+
+const makePlan = (over: Partial<Plan> = {}): Plan => ({ token: `t${crypto.randomUUID().slice(0, 8)}`, steps: 2, stepMs: STEP_MS, effect: "early", ...over });
+const triggerRuns = async (pod: Computer, triggerId: string): Promise<any[]> => (await rpc(pod, "runs.list", { triggerId, limit: 20 })).items;
+const waitTriggerRun = (pod: Computer, triggerId: string, match: (run: any) => boolean, ms = WAIT_MS) =>
+  until(`trigger ${triggerId} run matches`, async () => (await triggerRuns(pod, triggerId)).find(match), ms);
+const waitTriggerKnown = (world: World, triggerId: string) =>
+  until(`all computers know trigger ${triggerId}`, async () =>
+    (await Promise.all(world.all.map(async (p) => (await rpc(p, "triggers.list")).items.some((t: any) => t.id === triggerId)))).every(Boolean));
+async function setPlacement(world: World, order: string[], off: string[] = []): Promise<void> {
+  await rpc(world.laptop, "runPlacement.set", { placement: { order, off } });
+  await until("all computers see new run placement", async () =>
+    (await Promise.all(world.all.map(async (p) => {
+      const { placement } = await rpc(p, "runPlacement.get");
+      return JSON.stringify(placement.order) === JSON.stringify(order) && JSON.stringify(placement.off ?? []) === JSON.stringify(off);
+    }))).every(Boolean));
+  await Bun.sleep(2 * TIMING.beatMs);
+}
 
 async function cancelled(world: World, asleep: boolean): Promise<Outcome> {
   const turn = await begin(world.laptop, {});
@@ -716,7 +1024,14 @@ async function setUp(dir: string, flags: Flags): Promise<World> {
   }))).every(Boolean), 30_000);
   // Each says what it can run now, and the others hear it.
   await Bun.sleep(1_000 + 3 * TIMING.idleBeatMs);
-  return { laptop: all[0]!, others: all.slice(1), all, mesh: !flags.noMesh, hub: { down: hub.down, up: hub.up } };
+  const world: World = {
+    laptop: all[0]!, others: all.slice(1), all, mesh: !flags.noMesh,
+    hub: { url: hub.url, down: hub.down, up: hub.up },
+    cutLink: cutLinkBetween,
+    healLinks: () => cutLinks.clear(),
+    resetPlacement: () => setPlacement(world, ["here", ...all.map((p) => p.id)], []),
+  };
+  return world;
 }
 
 async function hubCommand(command: string | undefined): Promise<void> {
