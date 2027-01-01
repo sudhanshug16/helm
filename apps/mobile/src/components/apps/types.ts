@@ -3,7 +3,7 @@ import type {
   ComponentId, PageId, QueryId, StudioColumn, StudioFormat, StudioInputValue, StudioLink, StudioResolvedLink,
   StudioRow, StudioScalar, StudioTableComponent, StudioTone,
 } from "@helm/protocol";
-import { detectMoneyField, formatDisplayNumber, readField, statusTone } from "@helm/protocol";
+import { detectMoneyField, formatDisplayNumber, readCurrencyFromRecord, readField, statusTone } from "@helm/protocol";
 import type { ThemeColors } from "../../lib/theme";
 import type { Tone } from "../ui";
 import { parseDate } from "../../lib/dates";
@@ -150,30 +150,35 @@ export function formatNumber(n: number): string {
 export function displayValue(
   value: unknown,
   format?: StudioFormat,
-  fieldHint?: { field?: string; label?: string; currency?: unknown },
+  fieldHint?: { field?: string; label?: string; currency?: unknown; columnCurrency?: string; row?: StudioRow },
 ): string {
   if (value === undefined || value === null || value === "") return "—";
   if (format === "date" || format === "datetime") {
     const date = typeof value === "string" || typeof value === "number" ? parseDate(value) : undefined;
     if (date && !Number.isNaN(date.getTime())) {
       const sameYear = date.getFullYear() === new Date().getFullYear();
-      const day = date.toLocaleDateString("en-US", {
+      const day = date.toLocaleDateString(undefined, {
         month: "short",
         day: "numeric",
         ...(sameYear ? {} : { year: "numeric" }),
       });
       if (format === "date") return day;
-      const time = date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+      const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
       return `${day} · ${time}`;
     }
   }
   if (format === "number" || (typeof value === "number" && fieldHint?.field)) {
-    const money = fieldHint ? detectMoneyField(fieldHint.field ?? "", fieldHint.label ?? "", fieldHint.currency) : { isMoney: false, isCents: false };
+    const rowCur = readCurrencyFromRecord(fieldHint?.row) ?? fieldHint?.currency;
+    const money = fieldHint
+      ? detectMoneyField(fieldHint.field ?? "", fieldHint.label ?? "", rowCur, {
+          ...(fieldHint.columnCurrency ? { columnCurrency: fieldHint.columnCurrency } : {}),
+        })
+      : { isMoney: false, isCents: false, fractionDigits: 2, minorDivisor: 1 };
     if (money.isMoney) {
       return formatDisplayNumber(value, {
-        fractionDigits: 2,
+        fractionDigits: money.fractionDigits,
         ...(money.currency ? { currency: money.currency } : {}),
-        ...(money.isCents ? { isCents: true } : {}),
+        ...(money.isCents ? { isCents: true, minorDivisor: money.minorDivisor } : {}),
       });
     }
     const n = toNumber(value);

@@ -190,6 +190,14 @@ function StatStrip({
     const rows = sourceRows(state);
     const first = rows?.[0];
     const bound = widget.valueField && first ? readField(first, widget.valueField) : undefined;
+    const fallbackCount =
+      !widget.valueField && state && (state.status === "ok" || state.status === "cached")
+        ? state.total !== undefined
+          ? state.total
+          : first && typeof first.count === "number"
+            ? first.count
+            : rows?.length
+        : undefined;
     const queryDef = query ? host.doc.queries[query] : undefined;
     const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
     const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
@@ -203,7 +211,13 @@ function StatStrip({
       );
     }
 
-    const raw = waitingForConn ? undefined : bound !== undefined ? bound : widget.value;
+    const raw = waitingForConn
+      ? undefined
+      : bound !== undefined
+        ? bound
+        : fallbackCount !== undefined
+          ? fallbackCount
+          : widget.value;
     const n = toNumber(raw);
     const ink = toneColor(c, widget.tone);
     const showDot = Boolean(widget.tone && widget.tone !== "neutral");

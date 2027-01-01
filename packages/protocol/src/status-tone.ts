@@ -35,43 +35,139 @@ export function statusTone(value: unknown): StatusTone {
   return "neutral";
 }
 
-/** True when a field name represents an integer cent amount (e.g. `total_cents`, `amount_cents`). */
+/** True when a field name represents minor currency units (e.g. `total_cents`, `amount_paise`, `price_fils`). */
 export function isCentsField(fieldOrHint: string): boolean {
-  return /(?:^|[_\s.-])cents\b|_cents\b/i.test(fieldOrHint);
+  return /(?:^|[_\s.-])(cents|paise|paisa|pence|fils|minor|minor_units)\b|_(cents|paise|paisa|pence|fils|minor)\b/i.test(fieldOrHint);
+}
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "BIF", "CLP", "DJF", "GNF", "HUF", "IDR", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
+
+/** Return standard decimal places for an ISO 4217 currency code (JPY=0, KWD=3, INR/USD=2). */
+export function currencyFractionDigits(currency?: string): number {
+  if (!currency) return 2;
+  const code = currency.trim().toUpperCase();
+  if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
+  if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
+  try {
+    const resolved = new Intl.NumberFormat("en", { style: "currency", currency: code }).resolvedOptions();
+    if (typeof resolved.maximumFractionDigits === "number") return resolved.maximumFractionDigits;
+  } catch {
+    // Fall back to 2 decimals for unrecognized codes
+  }
+  return 2;
+}
+
+const CURRENCY_TEXT_PATTERNS: readonly [RegExp, string][] = [
+  [/₹|\binr\b|_inr\b|\brupees?\b|\bpaise\b|_paise\b|\bpaisa\b/i, "INR"],
+  [/\bjpy\b|_jpy\b|\byen\b|¥/i, "JPY"],
+  [/\bkwd\b|_kwd\b|\bkuwaiti\s+dinars?\b|\bfils\b|_fils\b/i, "KWD"],
+  [/€|\beur\b|_eur\b|\beuros?\b/i, "EUR"],
+  [/£|\bgbp\b|_gbp\b|\bpounds?\b|\bpence\b|_pence\b/i, "GBP"],
+  [/\$|\busd\b|_usd\b|\bdollars?\b/i, "USD"],
+  [/\bcad\b|_cad\b/i, "CAD"],
+  [/\baud\b|_aud\b/i, "AUD"],
+  [/\bchf\b|_chf\b/i, "CHF"],
+  [/\bsgd\b|_sgd\b/i, "SGD"],
+  [/\baed\b|_aed\b/i, "AED"],
+  [/\bsar\b|_sar\b/i, "SAR"],
+  [/\bbhd\b|_bhd\b/i, "BHD"],
+  [/\bomr\b|_omr\b/i, "OMR"],
+  [/\bjod\b|_jod\b/i, "JOD"],
+  [/\btnd\b|_tnd\b/i, "TND"],
+  [/\bkrw\b|_krw\b|₩/i, "KRW"],
+  [/\bvnd\b|_vnd\b|₫/i, "VND"],
+  [/\bmxn\b|_mxn\b/i, "MXN"],
+  [/\bbrl\b|_brl\b/i, "BRL"],
+  [/\bzar\b|_zar\b/i, "ZAR"],
+  [/\bnzd\b|_nzd\b/i, "NZD"],
+  [/\bhkd\b|_hkd\b/i, "HKD"],
+  [/\bcny\b|_cny\b|\brmb\b/i, "CNY"],
+  [/\bsek\b|_sek\b/i, "SEK"],
+  [/\bnok\b|_nok\b/i, "NOK"],
+  [/\bdkk\b|_dkk\b/i, "DKK"],
+];
+
+/** Extract an explicit ISO currency code from a field name, label, or schema description; never guesses. */
+export function extractCurrencyFromText(text?: string | null): string | undefined {
+  if (!text) return undefined;
+  for (const [re, code] of CURRENCY_TEXT_PATTERNS) {
+    if (re.test(text)) return code;
+  }
+  return undefined;
+}
+
+/** Read an explicit 3-letter ISO currency code from a record or answer object (`currency`, `currency_code`, etc.). */
+export function readCurrencyFromRecord(record: Record<string, unknown> | undefined | null): string | undefined {
+  if (!record || typeof record !== "object") return undefined;
+  for (const key of ["currency", "currency_code", "iso_currency", "currencyCode", "isoCurrency"]) {
+    const val = record[key];
+    if (typeof val === "string" && /^[A-Z]{3}$/i.test(val.trim())) {
+      return val.trim().toUpperCase();
+    }
+  }
+  return undefined;
 }
 
 const MONEY_FIELD_RE =
-  /(?:^|[_\s-])(price|amount|total|subtotal|cost|fee|payout|revenue|balance|refund|tip|tax|spend|budget|usd|eur|gbp|dollars?|cents)(?:$|[_\s-])|[$€£]/i;
+  /(?:^|[_\s-])(price|amount|total|subtotal|cost|fee|payout|revenue|balance|refund|tip|tax|spend|budget|usd|eur|gbp|inr|jpy|kwd|cad|aud|chf|sgd|aed|sar|dollars?|rupees?|euros?|pounds?|yen|dinars?|cents|paise|paisa|pence|fils|minor)(?:$|[_\s-])|[$€£₹¥₩₫]/i;
 
 const NON_MONEY_COUNT_RE = /(?:count|qty|quantity|bags|items|orders|num|index|id)\b/i;
 
-/** Detect whether a field + label represents money and which currency code to use. */
+/**
+ * Detect whether a field + label represents money and which currency code is KNOWN.
+ * NEVER invents a currency: when currency is unknown, returns `currency: undefined`
+ * so callers format with decimals (and divide minor units) without adding a bogus symbol.
+ */
 export function detectMoneyField(
   field: string,
   label = "",
   rowCurrency?: unknown,
-): { isMoney: boolean; isCents: boolean; currency?: string } {
+  opts?: { columnCurrency?: string; schemaHint?: string },
+): { isMoney: boolean; isCents: boolean; currency?: string; fractionDigits: number; minorDivisor: number } {
   const hint = `${field} ${label}`;
-  const cents = isCentsField(field) || isCentsField(label);
-  const isMoney = cents || (MONEY_FIELD_RE.test(hint) && !NON_MONEY_COUNT_RE.test(hint));
-  if (!isMoney) return { isMoney: false, isCents: false };
+  const minor = isCentsField(field) || isCentsField(label);
 
   let currency: string | undefined;
-  if (/€|\beur\b/i.test(hint)) currency = "EUR";
-  else if (/£|\bgbp\b/i.test(hint)) currency = "GBP";
-  else if (/\$|\busd\b|\bdollars?\b/i.test(hint)) currency = "USD";
-  else if (typeof rowCurrency === "string" && /^[A-Z]{3}$/i.test(rowCurrency.trim())) {
-    currency = rowCurrency.trim().toUpperCase();
-  } else if (cents || /(?:total|amount|price|cost|fee|payout|revenue|balance|refund|subtotal|spend)/i.test(hint)) {
-    currency = "USD";
+  if (typeof opts?.columnCurrency === "string" && /^[A-Z]{3}$/i.test(opts.columnCurrency.trim())) {
+    currency = opts.columnCurrency.trim().toUpperCase();
+  } else {
+    currency = extractCurrencyFromText(field) ?? extractCurrencyFromText(label);
   }
-  return { isMoney: true, isCents: cents, ...(currency ? { currency } : {}) };
+  if (!currency && typeof rowCurrency === "string" && /^[A-Z]{3}$/i.test(rowCurrency.trim())) {
+    currency = rowCurrency.trim().toUpperCase();
+  }
+  if (!currency && opts?.schemaHint) {
+    currency = extractCurrencyFromText(opts.schemaHint);
+  }
+
+  const isMoney = minor || Boolean(opts?.columnCurrency) || Boolean(extractCurrencyFromText(hint)) || (MONEY_FIELD_RE.test(hint) && !NON_MONEY_COUNT_RE.test(hint));
+  if (!isMoney) return { isMoney: false, isCents: false, fractionDigits: 2, minorDivisor: 1 };
+
+  const fractionDigits = currency ? currencyFractionDigits(currency) : 2;
+  const minorDivisor = minor
+    ? (/(?:^|[_\s.-])cents\b|_cents\b/i.test(hint) && !currency ? 100 : 10 ** fractionDigits)
+    : 1;
+
+  return {
+    isMoney: true,
+    isCents: minor,
+    ...(currency ? { currency } : {}),
+    fractionDigits,
+    minorDivisor,
+  };
 }
 
-/** Format a numeric value consistently across desktop, phone, and previews. */
+/**
+ * Format a numeric value consistently across desktop, phone, Hub, and previews.
+ * Uses the person's region (`locale: undefined` by default) for grouping/decimal separators,
+ * and shows a currency symbol ONLY when `opts.currency` is explicitly known.
+ */
 export function formatDisplayNumber(
   value: unknown,
-  opts?: { currency?: string; fractionDigits?: number; isCents?: boolean },
+  opts?: { currency?: string; fractionDigits?: number; isCents?: boolean; minorDivisor?: number; locale?: string },
 ): string {
   const raw =
     typeof value === "number"
@@ -80,24 +176,30 @@ export function formatDisplayNumber(
         ? Number(value)
         : Number.NaN;
   if (!Number.isFinite(raw)) return value === undefined || value === null || value === "" ? "—" : String(value);
-  const n = opts?.isCents ? raw / 100 : raw;
+
+  const digits = opts?.fractionDigits ?? (opts?.currency ? currencyFractionDigits(opts.currency) : undefined);
+  const divisor = opts?.minorDivisor ?? (opts?.isCents ? 10 ** (digits ?? 2) : 1);
+  const n = divisor > 1 ? raw / divisor : raw;
+  const locale = opts?.locale;
+
   if (opts?.currency) {
+    const curDigits = opts?.fractionDigits ?? currencyFractionDigits(opts.currency);
     try {
-      return n.toLocaleString("en-US", {
+      return n.toLocaleString(locale, {
         style: "currency",
         currency: opts.currency,
-        minimumFractionDigits: opts.fractionDigits ?? 2,
-        maximumFractionDigits: opts.fractionDigits ?? 2,
+        minimumFractionDigits: curDigits,
+        maximumFractionDigits: curDigits,
       });
     } catch {
-      // Fallback to fixed-decimal if unknown currency code
+      // Fall back to fixed-decimal if unknown currency code
     }
   }
-  if (opts?.fractionDigits !== undefined) {
-    return n.toLocaleString("en-US", {
-      minimumFractionDigits: opts.fractionDigits,
-      maximumFractionDigits: opts.fractionDigits,
+  if (digits !== undefined) {
+    return n.toLocaleString(locale, {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
     });
   }
-  return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  return n.toLocaleString(locale, { maximumFractionDigits: 2 });
 }

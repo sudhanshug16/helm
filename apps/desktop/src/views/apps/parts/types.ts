@@ -63,6 +63,7 @@ export interface SourceView {
   hasMore?: boolean;
   page?: number;
   pageSize?: number;
+  currency?: string;
   fetchedAt?: string;
   stale: boolean;
   cached: boolean;
@@ -114,6 +115,7 @@ export function resolveSourceView(
         ...(prev.hasMore !== undefined ? { hasMore: prev.hasMore } : {}),
         ...(prev.page !== undefined ? { page: prev.page } : {}),
         ...(prev.pageSize !== undefined ? { pageSize: prev.pageSize } : {}),
+        ...(prev.currency ? { currency: prev.currency } : {}),
         ...(prev.fetchedAt ? { fetchedAt: prev.fetchedAt } : {}),
         stale: true,
         cached: Boolean(prev.cached),
@@ -145,6 +147,7 @@ export function resolveSourceView(
       ...(!hidePrevious && cur.hasMore !== undefined ? { hasMore: cur.hasMore } : !hidePrevious && prev?.hasMore !== undefined ? { hasMore: prev.hasMore } : {}),
       ...(!hidePrevious && cur.page !== undefined ? { page: cur.page } : !hidePrevious && prev?.page !== undefined ? { page: prev.page } : {}),
       ...(!hidePrevious && cur.pageSize !== undefined ? { pageSize: cur.pageSize } : !hidePrevious && prev?.pageSize !== undefined ? { pageSize: prev.pageSize } : {}),
+      ...(!hidePrevious && cur.currency ? { currency: cur.currency } : !hidePrevious && prev?.currency ? { currency: prev.currency } : {}),
       ...(fallbackFetchedAt ? { fetchedAt: fallbackFetchedAt } : {}),
       stale: Boolean(fallbackRows && fallbackRows.length > 0),
       cached: Boolean(!hidePrevious && (cur.cached || prev?.cached)),
@@ -184,6 +187,7 @@ export function resolveSourceView(
     ...(cur.hasMore !== undefined ? { hasMore: cur.hasMore } : {}),
     ...(cur.page !== undefined ? { page: cur.page } : {}),
     ...(cur.pageSize !== undefined ? { pageSize: cur.pageSize } : {}),
+    ...(cur.currency ? { currency: cur.currency } : {}),
     ...(cur.fetchedAt ? { fetchedAt: cur.fetchedAt } : {}),
     stale: Boolean(cur.stale),
     cached: Boolean(cur.cached || cur.status === "cached"),

@@ -138,7 +138,13 @@ export function TablePart({
 
   function renderCellInline(col: StudioColumn, row: StudioRow, emphasis: "title" | "sub" | "meta") {
     const raw = readTableCell(host.doc, col, row, sources);
-    const text = displayValue(raw, col.format, { field: col.field, label: col.label, currency: row.currency });
+    const text = displayValue(raw, col.format, {
+      field: col.field,
+      label: col.label,
+      ...(col.currency ? { columnCurrency: col.currency } : {}),
+      ...(state?.currency ? { currency: state.currency } : {}),
+      row,
+    });
     if (emphasis === "title") {
       return (
         <Text

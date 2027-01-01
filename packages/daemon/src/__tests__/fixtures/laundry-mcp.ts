@@ -1258,14 +1258,13 @@ export class LaundryMcpServer {
           // For aggregate across filtered sets, compute directly on matched orders:
           if (Array.isArray(args.filters) && args.filters.length > 0) {
             const filters = args.filters as { field: string; op: string; value?: unknown }[];
-            const idFilter = filters.find((f) => f.op === "in" && Array.isArray(f.value));
             const allMatched: Row[] = [];
             const scanLimit = Math.min(this.orderCount, 2000);
             for (let id = 1; id <= scanLimit; id++) {
               const r = this.getOrderById(id);
               if (r && filters.every((f) => matchesFilter(r, f))) allMatched.push(r);
             }
-            if (idFilter || allMatched.length > 0) rows = allMatched;
+            rows = allMatched;
           }
         } else if (resource === "customers") {
           rows = this.customersData;

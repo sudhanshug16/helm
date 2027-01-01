@@ -1,11 +1,13 @@
 import { useMemo, useState } from "react";
-import { Check, Copy, FileText } from "lucide-react";
+import { Check, ChevronDown, Copy, ExternalLink, FileText, Image as ImageIcon } from "lucide-react";
 import {
   appActionId,
   detectMoneyField,
   isActionVisibleForRow,
+  readCurrencyFromRecord,
   readField,
   renderConfirmText,
+  studioImageSource,
   type AppAction,
   type ComponentId,
   type StudioDetailComponent,
@@ -21,6 +23,62 @@ import {
 import { InlineActionErrorBar, PartErrorCard, RefreshHairline, SkeletonBar, StaleDataStrip } from "./PartErrorCard";
 import { CellLink, CellValueDisplay } from "./TablePart";
 import type { AppPageContext } from "./types";
+
+const TECHNICAL_DETAIL_FIELD_RE = /^(id|lat|lng|latitude|longitude|.*_id|.*_uuid|.*_key)$/i;
+const IMAGE_URL_PATH_RE = /\.(?:jpe?g|png|webp|gif|avif|svg)$/i;
+
+function safeImageUrl(value: unknown, fieldName?: string): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const checked = studioImageSource(trimmed);
+  if (!checked) return undefined;
+  if (checked.startsWith("data:image/")) return checked;
+  try {
+    const parsed = new URL(checked);
+    if (IMAGE_URL_PATH_RE.test(parsed.pathname)) return checked;
+    if (fieldName && /(?:photo|image|avatar|picture|pic)_url$/i.test(fieldName)) return checked;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function DetailImageOrLink({ url, label }: { url: string; label: string }) {
+  const [failed, setFailed] = useState(false);
+  let host = url;
+  try {
+    host = new URL(url).host || url;
+  } catch {
+    // data URI or non-standard
+  }
+  if (failed) {
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        className="inline-flex min-h-7 items-center gap-1.5 text-fg underline decoration-line-2 underline-offset-[3px] hover:decoration-fg"
+      >
+        <ImageIcon size={13} className="shrink-0 text-fg-3" aria-hidden />
+        <span>Open {label.toLowerCase()}</span>
+        <span className="text-xs text-fg-3">({host})</span>
+        <ExternalLink size={11} className="shrink-0 text-fg-3" aria-hidden />
+      </a>
+    );
+  }
+  return (
+    <a href={url} target="_blank" rel="noreferrer" className="group inline-flex flex-col gap-1">
+      <img
+        src={url}
+        alt={label}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        className="max-h-44 max-w-full rounded-lg border border-line bg-field object-cover"
+      />
+    </a>
+  );
+}
 
 /**
  * Record detail page part:
@@ -55,31 +113,32 @@ export function DetailPart({
   const statusValue = statusField && record ? readField(record, statusField.field) : undefined;
   const shownInHeader = Boolean(statusField && statusValue !== undefined && statusValue !== null && statusValue !== "");
 
-  // Group fields cleanly into primary summary vs secondary details when there are many fields.
-  const fieldGroups = useMemo(() => {
+  // Group fields cleanly: human fields in the main card, technical IDs & coordinates collapsed under "More details".
+  const { primaryGroups, technicalFields } = useMemo(() => {
     const fields = shownInHeader && statusField
       ? detail.fields.filter((f) => f !== statusField)
       : detail.fields;
-    if (fields.length <= 6) return [{ title: undefined as string | undefined, fields }];
+    const technical: StudioDetailField[] = [];
+    const human: StudioDetailField[] = [];
+    for (const f of fields) {
+      if (TECHNICAL_DETAIL_FIELD_RE.test(f.field)) technical.push(f);
+      else human.push(f);
+    }
+    if (human.length === 0) {
+      return { primaryGroups: [{ title: undefined as string | undefined, fields: technical }], technicalFields: [] as StudioDetailField[] };
+    }
     const longFields: StudioDetailField[] = [];
     const regularFields: StudioDetailField[] = [];
-    for (const f of fields) {
+    for (const f of human) {
       const val = record ? readField(record, f.field) : undefined;
-      const isLong = typeof val === "string" && val.length > 90;
+      const isLong = typeof val === "string" && val.length > 90 && !safeImageUrl(val, f.field);
       if (isLong) longFields.push(f);
       else regularFields.push(f);
     }
-    if (longFields.length > 0 && regularFields.length > 0) {
-      return [
-        { title: "Details", fields: regularFields },
-        { title: "Notes & long text", fields: longFields },
-      ];
-    }
-    const mid = Math.ceil(fields.length / 2);
-    return [
-      { title: "Overview", fields: fields.slice(0, mid) },
-      { title: "More details", fields: fields.slice(mid) },
-    ];
+    const groups: { title: string | undefined; fields: StudioDetailField[] }[] = [];
+    if (regularFields.length > 0) groups.push({ title: undefined, fields: regularFields });
+    if (longFields.length > 0) groups.push({ title: "Notes", fields: longFields });
+    return { primaryGroups: groups, technicalFields: technical };
   }, [detail.fields, record, shownInHeader, statusField]);
 
   if (!queryId || !source) {
@@ -244,31 +303,39 @@ export function DetailPart({
           source.refreshing && "opacity-60",
         )}
       >
-        {fieldGroups.map((group, gIdx) => (
-          <div key={group.title ?? gIdx} className="overflow-hidden rounded-xl border border-line bg-surface shadow-card">
-            {group.title && (
-              <div className="border-b border-line bg-field px-3.5 py-2 text-[11px] font-semibold tracking-[0.04em] text-fg-3 uppercase">
-                {group.title}
-              </div>
-            )}
+        {(() => {
+          const rowCurrency = readCurrencyFromRecord(record) ?? source.currency;
+          const renderFieldRows = (fields: StudioDetailField[], singleCol: boolean) => (
             <dl
               className={cx(
                 "grid text-[13px]",
-                narrow || group.title === "Notes & long text"
+                narrow || singleCol
                   ? "grid-cols-1"
                   : "grid-cols-1 md:grid-cols-2",
               )}
             >
-              {group.fields.map((field, fIdx) => {
+              {fields.map((field, fIdx) => {
                 const value = readField(record, field.field);
                 const fieldKey = field.id ?? `${field.field}-${fIdx}`;
-                const money = detectMoneyField(field.field, field.label, readField(record, "currency"));
+                const imgUrl = !field.link ? safeImageUrl(value, field.field) : undefined;
+                const money = detectMoneyField(field.field, field.label, rowCurrency, {
+                  ...(field.currency ? { columnCurrency: field.currency } : {}),
+                });
                 const numberStyle = money.isMoney
-                  ? { fractionDigits: 2, ...(money.currency ? { currency: money.currency } : {}), ...(money.isCents ? { isCents: true } : {}) }
+                  ? {
+                      fractionDigits: money.fractionDigits,
+                      ...(money.currency ? { currency: money.currency } : {}),
+                      ...(money.isCents ? { isCents: true, minorDivisor: money.minorDivisor } : {}),
+                    }
                   : undefined;
                 const formatted = formatCellText(value, field.format ?? (money.isMoney ? "number" : undefined), ctx.now, numberStyle);
                 const copyable = field.format === "mono" && formatted !== EMPTY_MARK;
                 const isNumeric = field.format === "number" || typeof value === "number";
+                const displayLabel = imgUrl
+                  ? field.label.replace(/\s+url$/i, "")
+                  : money.isCents
+                    ? field.label.replace(/\s+(cents|paise|paisa|pence|fils)$/i, "")
+                    : field.label;
 
                 return (
                   <div
@@ -276,11 +343,13 @@ export function DetailPart({
                     className="flex min-w-0 flex-col gap-0.5 border-b border-line px-3.5 py-2.5 last:border-b-0 md:odd:border-r md:odd:border-line"
                   >
                     <dt className="text-[11px] font-medium text-fg-3">
-                      {money.isCents ? field.label.replace(/\s+cents$/i, "") : field.label}
+                      {displayLabel}
                     </dt>
                     <dd className="flex min-w-0 items-center gap-1.5 text-fg selectable">
                       <div className="min-w-0 flex-1 break-words">
-                        {field.link && value !== undefined && value !== null && value !== "" ? (
+                        {imgUrl ? (
+                          <DetailImageOrLink url={imgUrl} label={displayLabel} />
+                        ) : field.link && value !== undefined && value !== null && value !== "" ? (
                           <CellLink
                             ctx={ctx}
                             link={field.link}
@@ -304,7 +373,7 @@ export function DetailPart({
                         <button
                           type="button"
                           className="icon-btn size-7 shrink-0"
-                          aria-label={`Copy ${field.label}`}
+                          aria-label={`Copy ${displayLabel}`}
                           title="Copy"
                           onClick={() => handleCopy(fieldKey, formatted)}
                         >
@@ -320,8 +389,34 @@ export function DetailPart({
                 );
               })}
             </dl>
-          </div>
-        ))}
+          );
+
+          return (
+            <>
+              {primaryGroups.map((group, gIdx) => (
+                <div key={group.title ?? gIdx} className="overflow-hidden rounded-xl border border-line bg-surface shadow-card">
+                  {group.title && (
+                    <div className="border-b border-line bg-field px-3.5 py-2 text-[11px] font-semibold tracking-[0.04em] text-fg-3 uppercase">
+                      {group.title}
+                    </div>
+                  )}
+                  {renderFieldRows(group.fields, group.title === "Notes")}
+                </div>
+              ))}
+              {technicalFields.length > 0 && (
+                <details className="group overflow-hidden rounded-xl border border-line bg-surface shadow-card" data-detail-more>
+                  <summary className="flex min-h-7 cursor-pointer list-none items-center justify-between gap-2 bg-field px-3.5 py-2 text-[11px] font-semibold tracking-[0.04em] text-fg-3 uppercase hover:text-fg-2">
+                    <span>More details ({technicalFields.length})</span>
+                    <ChevronDown size={13} className="transition-transform group-open:rotate-180" aria-hidden />
+                  </summary>
+                  <div className="border-t border-line">
+                    {renderFieldRows(technicalFields, false)}
+                  </div>
+                </details>
+              )}
+            </>
+          );
+        })()}
       </div>
 
       {/* Narrow (420px): actions pinned cleanly at the foot of the screen */}

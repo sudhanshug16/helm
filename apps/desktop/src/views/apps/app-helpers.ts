@@ -301,10 +301,21 @@ export function summarizeAppAccess(doc: AppDoc): { reads: string[]; writes: stri
   const writeSet = new Set<string>();
 
   for (const q of Object.values(doc.queries)) {
-    if (q.kind === "list" || q.kind === "lookup" || q.kind === "aggregate" || q.kind === "get") {
+    if (q.kind === "list" || q.kind === "lookup" || q.kind === "get") {
       readSet.add(`Reads ${q.resource.replace(/[_-]+/g, " ")} from ${connName(q.connection)}`);
+    } else if (q.kind === "aggregate") {
+      readSet.add(`Reads counts of ${q.resource.replace(/[_-]+/g, " ")} from ${connName(q.connection)}`);
     } else if (q.kind === "tool") {
-      readSet.add(`Reads ${q.tool.replace(/[_-]+/g, " ")} from ${connName(q.connection)}`);
+      const resArg = q.args?.resource && typeof q.args.resource === "object" && "const" in q.args.resource && typeof q.args.resource.const === "string"
+        ? q.args.resource.const.replace(/[_-]+/g, " ")
+        : undefined;
+      if (q.tool === "records_aggregate") {
+        readSet.add(resArg ? `Reads counts of ${resArg} from ${connName(q.connection)}` : `Reads summary counts from ${connName(q.connection)}`);
+      } else if (q.tool === "records_query" || q.tool === "records_list" || q.tool === "records_get") {
+        readSet.add(resArg ? `Reads ${resArg} from ${connName(q.connection)}` : `Reads records from ${connName(q.connection)}`);
+      } else {
+        readSet.add(`Reads ${q.tool.replace(/[_-]+/g, " ")} from ${connName(q.connection)}`);
+      }
     } else if (q.kind === "script") {
       readSet.add(`Runs a read-only check (${q.automationId.replace(/[_-]+/g, " ")})`);
     }

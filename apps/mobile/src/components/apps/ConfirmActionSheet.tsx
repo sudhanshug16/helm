@@ -115,7 +115,7 @@ export function ConfirmActionSheet({
                           ? val.length > 5
                             ? `${val.slice(0, 5).map((v) => displayValue(v)).join(", ")} (+${val.length - 5} more)`
                             : val.map((v) => displayValue(v)).join(", ")
-                          : displayValue(val, undefined, { field: key, label: humanizeValue(key) })}
+                          : displayValue(val, undefined, { field: key, label: humanizeValue(key), row: pending.summary?.args })}
                       </Text>
                     </View>
                   ))}

@@ -39,7 +39,7 @@ import type { AppPageContext } from "./types";
 const textOf = (value: unknown, max = 180): string => {
   if (value === undefined || value === null || value === "") return "";
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (typeof value === "number") return Number.isFinite(value) ? value.toLocaleString("en-US", { maximumFractionDigits: 2 }) : "";
+  if (typeof value === "number") return Number.isFinite(value) ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "";
   if (typeof value === "string") return value.trim().slice(0, max);
   return "";
 };
@@ -147,7 +147,7 @@ export function CollectionPart({
       <header className="flex items-baseline gap-2">
         <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-fg">{label}</h3>
         <span className="text-xs text-fg-3 tnum">
-          {source.total !== undefined ? source.total.toLocaleString("en-US") : rows.length}
+          {source.total !== undefined ? source.total.toLocaleString() : rows.length.toLocaleString()}
         </span>
       </header>
 

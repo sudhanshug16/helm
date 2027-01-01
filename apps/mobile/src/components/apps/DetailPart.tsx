@@ -1,13 +1,64 @@
-import { useEffect, useMemo } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { appActionId, isActionVisibleForRow, readField, type ComponentId, type StudioDetailComponent, type StudioFormat, type StudioLink, type StudioRow } from "@helm/protocol";
+import { useEffect, useMemo, useState } from "react";
+import { ActivityIndicator, Image, Linking, Pressable, Text, View } from "react-native";
+import {
+  appActionId, isActionVisibleForRow, readField, studioImageSource,
+  type ComponentId, type StudioDetailComponent, type StudioDetailField, type StudioFormat, type StudioLink, type StudioRow,
+} from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, EmptyState, monoFont, useUi } from "../ui";
+import { ChevronDownIcon, ChevronRightIcon } from "../Icons";
 import { PartErrorCard } from "./PartErrorCard";
 import {
   badgeToneFor, connectionForSlot, displayValue, present, sourceRows,
   type FootActionItem, type MobileAppHost,
 } from "./types";
+
+const TECHNICAL_DETAIL_FIELD_RE = /^(id|lat|lng|latitude|longitude|.*_id|.*_uuid|.*_key)$/i;
+const IMAGE_URL_PATH_RE = /\.(?:jpe?g|png|webp|gif|avif|svg)$/i;
+
+function safeImageUrl(value: unknown, fieldName?: string): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const checked = studioImageSource(value.trim());
+  if (!checked) return undefined;
+  if (checked.startsWith("data:image/")) return checked;
+  try {
+    const parsed = new URL(checked);
+    if (IMAGE_URL_PATH_RE.test(parsed.pathname)) return checked;
+    if (fieldName && /(?:photo|image|avatar|picture|pic)_url$/i.test(fieldName)) return checked;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function MobileImageOrLink({ url, label }: { url: string; label: string }) {
+  const c = useThemeColors();
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <Pressable
+        accessibilityRole="link"
+        onPress={() => void Linking.openURL(url)}
+        style={{ minHeight: 44, justifyContent: "center" }}
+      >
+        <Text style={{ color: c.accent, fontSize: 14, fontWeight: "700", textDecorationLine: "underline" }}>
+          Open {label.toLowerCase()} ↗
+        </Text>
+      </Pressable>
+    );
+  }
+  return (
+    <Pressable accessibilityRole="link" onPress={() => void Linking.openURL(url)} style={{ width: "100%" }}>
+      <Image
+        accessibilityLabel={label}
+        source={{ uri: url }}
+        resizeMode="cover"
+        onError={() => setFailed(true)}
+        style={{ width: "100%", height: 150, borderRadius: 10, backgroundColor: c.panelAlt }}
+      />
+    </Pressable>
+  );
+}
 
 function DetailValue({
   host,
@@ -20,11 +71,15 @@ function DetailValue({
   host: MobileAppHost;
   value: unknown;
   format?: StudioFormat;
-  fieldHint?: { field?: string; label?: string; currency?: unknown };
+  fieldHint?: { field?: string; label?: string; currency?: unknown; columnCurrency?: string; row?: StudioRow };
   link?: StudioLink;
   row?: StudioRow;
 }) {
   const c = useThemeColors();
+  const imgUrl = !link ? safeImageUrl(value, fieldHint?.field) : undefined;
+  if (imgUrl) {
+    return <MobileImageOrLink url={imgUrl} label={(fieldHint?.label || "Photo").replace(/\s+url$/i, "")} />;
+  }
   const text = displayValue(value, format, fieldHint);
   if (link && text !== "—") {
     const resolved = host.resolve(link, row, value);
@@ -89,10 +144,20 @@ export function DetailPart({
   );
   const statusVal = row && statusField ? readField(row, statusField.field) : undefined;
   const hasHeaderStatus = Boolean(titleText && statusField && present(statusVal));
-  const displayFields = useMemo(
-    () => (hasHeaderStatus && statusField ? component.fields.filter((f) => f !== statusField) : component.fields),
-    [component.fields, hasHeaderStatus, statusField],
-  );
+  const [moreOpen, setMoreOpen] = useState(false);
+  const { primaryFields, technicalFields } = useMemo(() => {
+    const base = hasHeaderStatus && statusField
+      ? component.fields.filter((f) => f !== statusField)
+      : component.fields;
+    const technical: StudioDetailField[] = [];
+    const primary: StudioDetailField[] = [];
+    for (const f of base) {
+      if (TECHNICAL_DETAIL_FIELD_RE.test(f.field)) technical.push(f);
+      else primary.push(f);
+    }
+    if (primary.length === 0) return { primaryFields: technical, technicalFields: [] as StudioDetailField[] };
+    return { primaryFields: primary, technicalFields: technical };
+  }, [component.fields, hasHeaderStatus, statusField]);
 
   const visibleActions = useMemo(
     () => (row ? (component.actions ?? []).filter((act) => isActionVisibleForRow(act, row)) : []),
@@ -171,7 +236,7 @@ export function DetailPart({
           ) : null}
 
           <View style={{ gap: 10 }}>
-            {displayFields.map((field, index) => (
+            {primaryFields.map((field, index) => (
               <View
                 key={field.id ?? `${field.field}-${index}`}
                 style={[
@@ -180,14 +245,14 @@ export function DetailPart({
                 ]}
               >
                 <Text style={{ color: c.muted, fontSize: 13, width: "36%", maxWidth: 120, flexShrink: 0 }} numberOfLines={2}>
-                  {field.label}
+                  {field.label.replace(/\s+(url|cents|paise|paisa|pence|fils)$/i, "")}
                 </Text>
                 <View style={{ flex: 1, alignItems: "flex-start", minWidth: 0 }}>
                   <DetailValue
                     host={host}
                     value={readField(row, field.field)}
                     format={field.format}
-                    fieldHint={{ field: field.field, label: field.label, currency: row.currency }}
+                    fieldHint={{ field: field.field, label: field.label, ...(field.currency ? { columnCurrency: field.currency } : {}), ...(state?.currency ? { currency: state.currency } : {}), row }}
                     link={field.link}
                     row={row}
                   />
@@ -195,6 +260,49 @@ export function DetailPart({
               </View>
             ))}
           </View>
+
+          {technicalFields.length > 0 ? (
+            <View style={{ borderTopWidth: 1, borderTopColor: c.line, paddingTop: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: moreOpen }}
+                onPress={() => setMoreOpen((v) => !v)}
+                style={{ minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+              >
+                <Text style={{ color: c.muted, fontSize: 12, fontWeight: "700", textTransform: "uppercase", letterSpacing: 0.6 }}>
+                  More details ({technicalFields.length})
+                </Text>
+                {moreOpen ? <ChevronDownIcon size={14} color={c.muted} /> : <ChevronRightIcon size={14} color={c.muted} />}
+              </Pressable>
+              {moreOpen ? (
+                <View style={{ gap: 10, paddingTop: 6 }}>
+                  {technicalFields.map((field, index) => (
+                    <View
+                      key={field.id ?? `tech-${field.field}-${index}`}
+                      style={[
+                        { flexDirection: "row", alignItems: "flex-start", gap: 12 },
+                        index > 0 ? { borderTopWidth: 1, borderTopColor: c.line + "55", paddingTop: 10 } : null,
+                      ]}
+                    >
+                      <Text style={{ color: c.muted, fontSize: 13, width: "36%", maxWidth: 120, flexShrink: 0 }} numberOfLines={2}>
+                        {field.label}
+                      </Text>
+                      <View style={{ flex: 1, alignItems: "flex-start", minWidth: 0 }}>
+                        <DetailValue
+                          host={host}
+                          value={readField(row, field.field)}
+                          format={field.format}
+                          fieldHint={{ field: field.field, label: field.label, ...(field.currency ? { columnCurrency: field.currency } : {}), ...(state?.currency ? { currency: state.currency } : {}), row }}
+                          link={field.link}
+                          row={row}
+                        />
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
 
           {/* Fallback inline actions if no screen-level foot bar is mounted (e.g., inside a dialog) */}
           {!registerFoot && visibleActions.length > 0 ? (

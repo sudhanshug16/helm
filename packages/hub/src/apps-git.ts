@@ -765,11 +765,23 @@ export function summarizeAppCapabilities(doc: AppDoc): AppCapabilitiesSummary {
 
   const connDisplayName = (slot: string): string => connections.get(slot)?.name || slot;
 
-  const humanReadTool = (connection: string, tool: string): string => {
+  const humanReadTool = (connection: string, tool: string, args?: Record<string, unknown>): string => {
     const connName = connDisplayName(connection);
+    const resRaw = args?.resource && typeof args.resource === "object" && "const" in (args.resource as Record<string, unknown>)
+      ? (args.resource as Record<string, unknown>).const
+      : undefined;
+    const niceRes = typeof resRaw === "string" && resRaw.trim() ? resRaw.trim().replace(/[_-]+/g, " ") : undefined;
     const niceTool = tool.replace(/^records_/, "").replace(/[_-]+/g, " ").trim();
-    if (tool === "records_aggregate") return `Reads summary counts from ${connName} (${connection}.${tool})`;
-    if (tool === "records_list" || tool === "records_get") return `Reads records from ${connName} (${connection}.${tool})`;
+    if (tool === "records_aggregate") {
+      return niceRes
+        ? `Reads counts of ${niceRes} from ${connName} (${connection}.${tool})`
+        : `Reads summary counts from ${connName} (${connection}.${tool})`;
+    }
+    if (tool === "records_query" || tool === "records_list" || tool === "records_get") {
+      return niceRes
+        ? `Reads ${niceRes} from ${connName} (${connection}.${tool})`
+        : `Reads records from ${connName} (${connection}.${tool})`;
+    }
     return `Reads ${niceTool} from ${connName} (${connection}.${tool})`;
   };
 
@@ -802,7 +814,7 @@ export function summarizeAppCapabilities(doc: AppDoc): AppCapabilitiesSummary {
       });
     } else if (q.kind === "tool") {
       ensureSlot(q.connection);
-      reads.add(humanReadTool(q.connection, q.tool));
+      reads.add(humanReadTool(q.connection, q.tool, q.args));
     } else {
       ensureSlot(q.connection);
       const niceRes = q.resource.replace(/[_-]+/g, " ").trim();

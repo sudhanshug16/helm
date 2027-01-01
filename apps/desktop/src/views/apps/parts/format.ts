@@ -3,6 +3,7 @@ import {
   detectMoneyField,
   formatDisplayNumber,
   plainErrorMessage,
+  readCurrencyFromRecord,
   readField,
   rowIdOf,
   statusTone,
@@ -218,32 +219,36 @@ export interface ColumnNumberStyle {
   fractionDigits?: number;
   currency?: string;
   isCents?: boolean;
+  minorDivisor?: number;
 }
 
 /**
  * Inspect a numeric column across visible rows so money and decimals format alike
- * in the same column (`$22.50`, `$34.00`; `*_cents` divided by 100; or `4.2`, `5.0`).
+ * in the same column (`22.50`, `34.00`, or with currency symbol ONLY when known).
  */
 export function detectColumnNumberStyle(
   column: StudioColumn,
   rows: readonly StudioRow[],
   doc: AppDoc,
   results: StudioQueryResults,
+  sourceCurrency?: string,
 ): ColumnNumberStyle {
-  let rowCurrency: unknown;
+  let rowCurrency: string | undefined;
   for (const row of rows.slice(0, 10)) {
-    const cur = readField(row, "currency");
-    if (typeof cur === "string" && cur.trim()) {
+    const cur = readCurrencyFromRecord(row);
+    if (cur) {
       rowCurrency = cur;
       break;
     }
   }
-  const money = detectMoneyField(column.field, column.label, rowCurrency);
+  const money = detectMoneyField(column.field, column.label, rowCurrency ?? sourceCurrency, {
+    ...(column.currency ? { columnCurrency: column.currency } : {}),
+  });
   if (money.isMoney) {
     return {
-      fractionDigits: 2,
+      fractionDigits: money.fractionDigits,
       ...(money.currency ? { currency: money.currency } : {}),
-      ...(money.isCents ? { isCents: true } : {}),
+      ...(money.isCents ? { isCents: true, minorDivisor: money.minorDivisor } : {}),
     };
   }
 

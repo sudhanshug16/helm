@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { AlertTriangle, FlaskConical, RefreshCw, ShieldCheck, X } from "lucide-react";
-import { detectMoneyField, formatDisplayNumber, type AppsActionResult } from "@helm/protocol";
+import { detectMoneyField, formatDisplayNumber, readCurrencyFromRecord, type AppsActionResult } from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
 import { plainIdentifier } from "./format";
 
@@ -35,21 +35,25 @@ export interface PendingConfirmation {
   triggerEl?: HTMLElement | null;
 }
 
-function formatSummaryArgValue(key: string, value: unknown): string {
+function formatSummaryArgValue(key: string, value: unknown, rowCurrency?: string): string {
   if (value === null || value === undefined) return "—";
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "number") {
-    const money = detectMoneyField(key);
+    const money = detectMoneyField(key, "", rowCurrency);
     if (money.isMoney) {
-      return formatDisplayNumber(value, { fractionDigits: 2, ...(money.currency ? { currency: money.currency } : {}), ...(money.isCents ? { isCents: true } : {}) });
+      return formatDisplayNumber(value, {
+        fractionDigits: money.fractionDigits,
+        ...(money.currency ? { currency: money.currency } : {}),
+        ...(money.isCents ? { isCents: true, minorDivisor: money.minorDivisor } : {}),
+      });
     }
-    return value.toLocaleString("en-US");
+    return value.toLocaleString();
   }
   if (typeof value === "string") return value.length > 180 ? `${value.slice(0, 177)}…` : value;
   if (Array.isArray(value)) {
     if (value.length === 0) return "None";
-    if (value.length <= 5) return value.map((v) => formatSummaryArgValue("", v)).join(", ");
-    return `${value.slice(0, 4).map((v) => formatSummaryArgValue("", v)).join(", ")} (+${value.length - 4} more)`;
+    if (value.length <= 5) return value.map((v) => formatSummaryArgValue("", v, rowCurrency)).join(", ");
+    return `${value.slice(0, 4).map((v) => formatSummaryArgValue("", v, rowCurrency)).join(", ")} (+${value.length - 4} more)`;
   }
   try {
     const json = JSON.stringify(value);
@@ -193,14 +197,15 @@ export function ConfirmActionSheet({
                 {argEntries
                   .filter(([key]) => !(pending.targetLabel && /^(id|record_id|order_id|item_id|customer_id)$/.test(key.toLowerCase())))
                   .map(([key, value]) => {
-                    const money = detectMoneyField(key);
-                    const displayKey = money.isCents ? plainIdentifier(key.replace(/_?cents$/i, "")) : plainIdentifier(key);
+                    const rowCurrency = readCurrencyFromRecord(pending.summary.args);
+                    const money = detectMoneyField(key, "", rowCurrency);
+                    const displayKey = money.isCents ? plainIdentifier(key.replace(/_?(cents|paise|paisa|pence|fils)$/i, "")) : plainIdentifier(key);
                     return (
                       <div key={key} className="contents">
                         <dt className="truncate text-fg-3" title={key}>
                           {displayKey}
                         </dt>
-                        <dd className="min-w-0 break-words text-fg selectable">{formatSummaryArgValue(key, value)}</dd>
+                        <dd className="min-w-0 break-words text-fg selectable">{formatSummaryArgValue(key, value, rowCurrency)}</dd>
                       </div>
                     );
                   })}

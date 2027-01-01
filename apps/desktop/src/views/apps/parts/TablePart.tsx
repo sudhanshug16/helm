@@ -175,11 +175,11 @@ export function TablePart({
       return {
         column: col,
         numeric,
-        numberStyle: numeric ? detectColumnNumberStyle(col, rows, ctx.doc, ctx.studioResults) : undefined,
+        numberStyle: numeric ? detectColumnNumberStyle(col, rows, ctx.doc, ctx.studioResults, source?.currency) : undefined,
         widths: computeColumnWidths(col, rows, ctx.doc, ctx.studioResults, ctx.now),
       };
     });
-  }, [columns, rows, ctx.doc, ctx.studioResults, ctx.now]);
+  }, [columns, rows, ctx.doc, ctx.studioResults, ctx.now, source?.currency]);
 
   const sort: StudioSort | undefined = queryId
     ? (ctx.paging[queryId]?.sort ?? defaultSortForQuery(ctx.doc, queryId))
@@ -419,12 +419,12 @@ export function TablePart({
     rows.length === 0
       ? "0 items"
       : source.total !== undefined
-        ? `${startRowNum.toLocaleString("en-US")}–${endRowNum.toLocaleString("en-US")} of ${source.total.toLocaleString("en-US")}`
+        ? `${startRowNum.toLocaleString()}–${endRowNum.toLocaleString()} of ${source.total.toLocaleString()}`
         : source.scanned !== undefined
-          ? `${rows.length.toLocaleString("en-US")} shown · looked at ${source.scanned.toLocaleString("en-US")}`
+          ? `${rows.length.toLocaleString()} shown · looked at ${source.scanned.toLocaleString()}`
           : pageNo > 1 || source.hasMore
-            ? `${startRowNum.toLocaleString("en-US")}–${endRowNum.toLocaleString("en-US")}${source.hasMore ? "+" : ""}`
-            : `${rows.length.toLocaleString("en-US")} ${rows.length === 1 ? "item" : "items"}`;
+            ? `${startRowNum.toLocaleString()}–${endRowNum.toLocaleString()}${source.hasMore ? "+" : ""}`
+            : `${rows.length.toLocaleString()} ${rows.length === 1 ? "item" : "items"}`;
 
   const rowTarget = rowLink ? describeLinkTarget(ctx.doc, rowLink, { apps: ctx.appNames, sites: ctx.siteNames }) : undefined;
   const batchError = ctx.getAnchorError(`batch:${componentId}`);

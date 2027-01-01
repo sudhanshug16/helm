@@ -78,7 +78,18 @@ export function ShareAppSheet({
     for (const q of Object.values(doc.queries)) {
       if ("connection" in q) {
         const slot = doc.connections?.[q.connection]?.name ?? humanizeValue(q.connection);
-        reads.add("resource" in q ? `${humanizeValue(q.resource)} (${slot})` : slot);
+        if (q.kind === "aggregate") {
+          reads.add(`Counts of ${q.resource.replace(/[_-]+/g, " ")} (${slot})`);
+        } else if ("resource" in q) {
+          reads.add(`${humanizeValue(q.resource)} (${slot})`);
+        } else if (q.kind === "tool" && q.tool === "records_aggregate") {
+          const resArg = q.args?.resource && typeof q.args.resource === "object" && "const" in q.args.resource && typeof q.args.resource.const === "string"
+            ? q.args.resource.const.replace(/[_-]+/g, " ")
+            : undefined;
+          reads.add(resArg ? `Counts of ${resArg} (${slot})` : `Summary counts (${slot})`);
+        } else {
+          reads.add(slot);
+        }
       }
     }
     for (const comp of Object.values(doc.components)) {

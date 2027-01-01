@@ -178,7 +178,7 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
     if (record.recalled && !adminView) {
       return recalledAppForbidden(c, record, user);
     }
-    if (record.state === "waiting" && !adminView) {
+    if (record.state === "waiting" && !adminView && (!user || record.ownerId !== user.id)) {
       return c.json({ error: "This app is not available." }, 403);
     }
 

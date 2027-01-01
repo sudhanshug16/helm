@@ -26,7 +26,10 @@ import {
   STUDIO_METADATA_TOOL,
   STUDIO_RESERVED_TOOLS,
   SANDBOX_SHELL_HEADERS,
+  detectMoneyField,
+  formatDisplayNumber,
   pageAllComponentIds,
+  readCurrencyFromRecord,
   statusTone,
 } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -444,7 +447,11 @@ function badgeToneClass(raw: unknown): string {
   }
 }
 
-function formatCellValue(value: unknown, format?: string): string {
+function formatCellValue(
+  value: unknown,
+  format?: string,
+  hint?: { field?: string; label?: string; columnCurrency?: string; row?: Record<string, unknown> },
+): string {
   if (value === null || value === undefined || value === "") return `<span class="muted">—</span>`;
   if (format === "badge") {
     return `<span class="badge ${badgeToneClass(value)}">${escapeHtml(humanizeBadge(value))}</span>`;
@@ -452,16 +459,31 @@ function formatCellValue(value: unknown, format?: string): string {
   if (format === "mono") {
     return `<code class="mono">${escapeHtml(value)}</code>`;
   }
-  if (format === "number") {
+  if (format === "number" || (typeof value === "number" && hint?.field)) {
+    const rowCur = readCurrencyFromRecord(hint?.row);
+    const money = hint?.field
+      ? detectMoneyField(hint.field, hint.label ?? "", rowCur, {
+          ...(hint.columnCurrency ? { columnCurrency: hint.columnCurrency } : {}),
+        })
+      : { isMoney: false, isCents: false, fractionDigits: 2, minorDivisor: 1 };
+    if (money.isMoney) {
+      return escapeHtml(
+        formatDisplayNumber(value, {
+          fractionDigits: money.fractionDigits,
+          ...(money.currency ? { currency: money.currency } : {}),
+          ...(money.isCents ? { isCents: true, minorDivisor: money.minorDivisor } : {}),
+        }),
+      );
+    }
     const n = Number(value);
-    return Number.isFinite(n) ? escapeHtml(n.toLocaleString("en-US")) : escapeHtml(value);
+    return Number.isFinite(n) ? escapeHtml(n.toLocaleString()) : escapeHtml(value);
   }
   if (format === "date" || format === "datetime") {
     const d = new Date(String(value));
     if (!Number.isNaN(d.getTime())) {
       const txt = format === "date"
-        ? d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })
-        : d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+        ? d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })
+        : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
       return `<span class="nowrap">${escapeHtml(txt)}</span>`;
     }
   }
@@ -572,7 +594,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
                     return `
                       <tr>
                         ${c.selection ? `<td class="col-check"><input type="checkbox" aria-label="Select row" /></td>` : ""}
-                        ${c.columns.map((col) => `<td class="cell-trunc" title="${escapeHtml(cellVal(col) ?? "")}">${formatCellValue(cellVal(col), col.format)}</td>`).join("")}
+                        ${c.columns.map((col) => `<td class="cell-trunc" title="${escapeHtml(cellVal(col) ?? "")}">${formatCellValue(cellVal(col), col.format, { field: col.field, label: col.label, ...(col.currency ? { columnCurrency: col.currency } : {}), row })}</td>`).join("")}
                         ${hasButtons ? `<td class="col-actions">${c.rowButtons!.map((b) => `<button type="button" class="btn btn-sm btn-${escapeHtml(b.tone ?? "neutral")}">${escapeHtml(b.label)}</button>`).join("")}</td>` : ""}
                         ${hasLink ? `<td class="col-chev sticky-right" aria-hidden="true">›</td>` : ""}
                       </tr>`;
@@ -590,13 +612,13 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
                 return `
                   <article class="m-card">
                     <div class="m-card-top">
-                      <div class="m-card-title">${primaryCol ? formatCellValue(cellVal(primaryCol), primaryCol.format) : "Item"}</div>
+                      <div class="m-card-title">${primaryCol ? formatCellValue(cellVal(primaryCol), primaryCol.format, { field: primaryCol.field, label: primaryCol.label, ...(primaryCol.currency ? { columnCurrency: primaryCol.currency } : {}), row }) : "Item"}</div>
                       <div class="m-card-right">
                         ${statusCol ? formatCellValue(cellVal(statusCol), statusCol.format) : ""}
                         ${hasLink ? `<span class="m-chev" aria-hidden="true">›</span>` : ""}
                       </div>
                     </div>
-                    ${otherCols.length ? `<div class="m-card-meta">${otherCols.map((col) => `<span class="m-meta-item"><span class="muted">${escapeHtml(col.label)}:</span> ${formatCellValue(cellVal(col), col.format)}</span>`).join("")}</div>` : ""}
+                    ${otherCols.length ? `<div class="m-card-meta">${otherCols.map((col) => `<span class="m-meta-item"><span class="muted">${escapeHtml(col.label)}:</span> ${formatCellValue(cellVal(col), col.format, { field: col.field, label: col.label, ...(col.currency ? { columnCurrency: col.currency } : {}), row })}</span>`).join("")}</div>` : ""}
                     ${hasButtons ? `<div class="m-card-actions">${c.rowButtons!.map((b) => `<button type="button" class="btn btn-touch btn-${escapeHtml(b.tone ?? "neutral")}">${escapeHtml(b.label)}</button>`).join("")}</div>` : ""}
                   </article>`;
               }).join("")}
@@ -631,7 +653,7 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
               ${c.fields.map((f) => `
                 <div class="detail-item">
                   <dt>${escapeHtml(f.label)}</dt>
-                  <dd>${formatCellValue(readPath(rec, f.field), f.format)}</dd>
+                  <dd>${formatCellValue(readPath(rec, f.field), f.format, { field: f.field, label: f.label, ...(f.currency ? { columnCurrency: f.currency } : {}), row: rec })}</dd>
                 </div>`).join("")}
             </dl>
             ${actionsHtml ? `<div class="mobile-only detail-foot">${actionsHtml}</div>` : ""}
@@ -781,10 +803,11 @@ export function renderAppPageHtml(doc: AppDoc, pageId: PageId, pageResult: AppsP
           else if (rows[0] && typeof rows[0].count === "number") val = rows[0].count;
           else val = rows.length;
         }
+        const formattedStat = typeof val === "number" ? formatDisplayNumber(val) : (val ?? "—");
         return `
           <div class="card stat-card tone-${escapeHtml(w.tone ?? "neutral")}" data-part="${escapeHtml(cid)}" data-part-type="stat">
             <div class="stat-label">${escapeHtml(w.label)}</div>
-            <div class="stat-val">${escapeHtml(val ?? "—")}${w.unit ? `<span class="stat-unit"> ${escapeHtml(w.unit)}</span>` : ""}</div>
+            <div class="stat-val">${escapeHtml(formattedStat)}${w.unit ? `<span class="stat-unit"> ${escapeHtml(w.unit)}</span>` : ""}</div>
           </div>`;
       }
       case "progress": {

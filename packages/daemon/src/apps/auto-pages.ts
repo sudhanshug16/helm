@@ -441,9 +441,18 @@ export function buildAutoPageDoc(opts: {
       };
     }
 
-    const detailFields: StudioDetailField[] = (described?.columns ?? [{ name: "id", type: "bigint" }]).map((col, idx) => ({
+    const isTechnicalCol = (name: string) =>
+      /^(id|lat|lng|latitude|longitude|.*_id|.*_uuid|.*_key)$/i.test(name);
+    const orderedCols = [...(described?.columns ?? [{ name: "id", type: "bigint" }])].sort((a, b) => {
+      const ta = isTechnicalCol(a.name) ? 1 : 0;
+      const tb = isTechnicalCol(b.name) ? 1 : 0;
+      return ta - tb;
+    });
+    const detailFields: StudioDetailField[] = orderedCols.map((col, idx) => ({
       id: deterministicItemId("fld", `auto:${resource}:detail:${col.name}:${idx}`),
-      label: humanize(col.name),
+      label: /_(photo|image|avatar|pic|picture)_url$/i.test(col.name)
+        ? humanize(col.name.replace(/_url$/i, ""))
+        : humanize(col.name),
       field: col.name,
       format: formatForColumn(col, described?.enums ?? {}),
       ...(col.references

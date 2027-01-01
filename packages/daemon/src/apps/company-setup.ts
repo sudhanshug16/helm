@@ -574,9 +574,17 @@ export class CompanySetupEngine {
         else if (kind === "harness" && target) done = which(target);
         else if (kind === "signin" && target) done = this.deps.mcpOAuth?.status(target).state === "authorized";
         else if (kind === "connection" && target) done = Boolean(this.deps.mcp.get(target));
+        const rawStepLabel =
+          (typeof rec.base.label === "string" && rec.base.label.trim())
+            ? rec.base.label.trim()
+            : (typeof rec.base.title === "string" && rec.base.title.trim())
+              ? rec.base.title.trim()
+              : (typeof rec.base.name === "string" && rec.base.name.trim())
+                ? rec.base.name.trim()
+                : rec.itemId.replace(/[_-]+/g, " ").replace(/^\w/, (ch) => ch.toUpperCase());
         steps.push({
           id,
-          label: scrubPlainWords(typeof rec.base.label === "string" ? rec.base.label : rec.itemId, 120),
+          label: scrubPlainWords(rawStepLabel, 120),
           done,
           kind,
           ...(target ? { target } : {}),

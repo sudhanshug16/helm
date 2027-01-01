@@ -439,6 +439,8 @@ export const StudioColumnSchema = z.strictObject({
   field: z.union([StudioFieldPathSchema, StudioMetricSchema]),
   from: QueryIdSchema.optional(),
   format: StudioFormatSchema.optional(),
+  /** Optional explicit 3-letter ISO currency code (e.g. `INR`, `USD`, `JPY`, `KWD`). */
+  currency: z.string().trim().regex(/^[A-Z]{3}$/).optional(),
   /** Offer this column as a sort key (own, non-dotted fields only). */
   sortable: z.boolean().optional(),
   link: StudioLinkSchema.optional(),
@@ -500,6 +502,8 @@ export const StudioDetailFieldSchema = z.strictObject({
   label,
   field: StudioFieldPathSchema,
   format: StudioFormatSchema.optional(),
+  /** Optional explicit 3-letter ISO currency code (e.g. `INR`, `USD`, `JPY`, `KWD`). */
+  currency: z.string().trim().regex(/^[A-Z]{3}$/).optional(),
   link: StudioLinkSchema.optional(),
 });
 export type StudioDetailField = z.infer<typeof StudioDetailFieldSchema>;
