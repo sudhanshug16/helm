@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   output_tokens INTEGER NOT NULL DEFAULT 0,
   cached_tokens INTEGER NOT NULL DEFAULT 0,
   estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  -- Kept for op-log compatibility; nothing reads or writes trigger_event_id any more.
   trigger_event_id TEXT,
   started_at TEXT,
   finished_at TEXT,
@@ -411,6 +412,7 @@ CREATE TABLE IF NOT EXISTS event_inbox (
 );
 CREATE INDEX IF NOT EXISTS idx_event_inbox_received ON event_inbox(received_at);
 
+-- Unused since schema v21 (replaced by triggers); kept so old op-log history still replays.
 CREATE TABLE IF NOT EXISTS event_routing_rules (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -549,6 +551,7 @@ CREATE TABLE IF NOT EXISTS macro_runs (
   macro_id TEXT NOT NULL,
   macro_name TEXT NOT NULL,
   trigger_kind TEXT NOT NULL,
+  -- Kept for op-log compatibility; nothing reads or writes trigger_event_id any more.
   trigger_event_id TEXT,
   status TEXT NOT NULL,
   started_at TEXT NOT NULL,
@@ -1175,6 +1178,7 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE agent_runs ADD COLUMN topic TEXT;
       CREATE INDEX idx_agent_runs_trigger ON agent_runs(trigger_id, created_at);
       ALTER TABLE threads ADD COLUMN first_pod_id TEXT;
+      DROP TABLE IF EXISTS event_inbox;
     `,
   },
 ];

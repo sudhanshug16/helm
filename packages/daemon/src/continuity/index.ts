@@ -559,7 +559,7 @@ export class RunContinuity {
   }
 
   /** Tell the registry who is gone, and clients who came or went. */
-  private announceComputers(): void {
+  announceComputers(): void {
     const { core, hub } = this.deps;
     for (const { id, status } of core.mesh.listPods().pods) if (id !== core.podId && status !== "offline" && this.link.word(id)?.leaving) core.podGone(id);
     const computers = this.computers();

@@ -17,7 +17,7 @@ const sameRunOn = (a: RunOn | null | undefined, b: RunOn | null | undefined): bo
   (a?.podId ?? null) === (b?.podId ?? null) && (!a?.podId || a.only === b?.only);
 
 /** The chat that a trigger has for itself carries the id of the trigger, which is how one knows it. */
-const ownThread = (id: TriggerId): ThreadId => ThreadId.parse(`thr_${id.slice("trg_".length)}`);
+export const ownThread = (id: TriggerId): ThreadId => ThreadId.parse(`thr_${id.slice("trg_".length)}`);
 
 /** Schedules, reminders and events that start Helm: the one list, and the one clock. */
 export class Triggers {
@@ -63,8 +63,9 @@ export class Triggers {
 
     const id = known?.id ?? newId("trigger");
     const own = ownThread(id);
-    // An unchanged `runOn` sent by an editor is not a move.
-    const nextRunOn = runOn !== undefined && known && sameRunOn(runOn, runOnOf(core.threads.require(known.threadId))) ? undefined : runOn;
+    // An unchanged `runOn` sent by an editor is not a move — unless the trigger is moving to a different chat.
+    const sameChat = !input.threadId || input.threadId === known?.threadId;
+    const nextRunOn = runOn !== undefined && known && sameChat && sameRunOn(runOn, runOnOf(core.threads.require(known.threadId))) ? undefined : runOn;
     let threadId = input.threadId ?? known?.threadId ?? own;
     if (nextRunOn !== undefined && threadId !== own) {
       const chat = runOnOf(core.threads.require(threadId));

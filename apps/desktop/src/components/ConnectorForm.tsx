@@ -17,7 +17,7 @@ const emptySecret = (ref = ""): SecretFieldValue => ({ ref, raw: "" });
 
 const str = (value: unknown): string => (typeof value === "string" ? value : "");
 
-const EDITABLE_KINDS: ConnectorKind[] = ConnectorKind.options.filter((kind) => kind !== "cron" && kind !== "webhook");
+const EDITABLE_KINDS: ConnectorKind[] = [...ConnectorKind.options];
 
 const KNOWN_KEYS: Partial<Record<ConnectorKind, readonly string[]>> = {
   slack: ["socketMode", "appToken", "botToken", "ownerUserId", "botUserId"],

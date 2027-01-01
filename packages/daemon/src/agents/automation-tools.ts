@@ -3,7 +3,6 @@ import {
   IssueReportInputSchema,
   AutomationIdSchema,
   AutomationKindSchema,
-  AutomationManifestSchema,
   AutomationRunStatusSchema,
   AutomationScopeSchema,
   AutomationSourceSchema,
@@ -92,9 +91,7 @@ export function appsAndAutomationsPromptSection(opts: AutomationPromptOptions = 
 }
 
 const Id = z.object({ id: AutomationIdSchema });
-/** Without `triggers`, which nothing reads any more: schedules start the agent, and it runs automations. */
-const SaveInput = AutomationSourceSchema.omit({ repoPath: true }).extend({ manifest: AutomationManifestSchema.in.omit({ triggers: true }) });
-const withoutTriggers = ({ manifest: { triggers: _, ...manifest }, ...source }: AutomationSource) => ({ ...source, manifest });
+const SaveInput = AutomationSourceSchema.omit({ repoPath: true });
 
 export function registerAutomationAndHubTools(reg: ToolRegistry, deps: AutomationToolDeps): void {
   const { core, store, runner, hub } = deps;
@@ -128,7 +125,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
     run: async (i) => {
       const source = store.require(i.id);
       const { manifest: _, ...summary } = automationSummary(core, source);
-      return { source: withoutTriggers(source), summary };
+      return { source, summary };
     },
   });
 
@@ -144,7 +141,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
       const dropped = store.legacyTriggers(i.manifest.id, i.manifest.scope);
       const res = store.save(i);
       return {
-        source: withoutTriggers(res.source),
+        source: res.source,
         warnings: res.warnings,
         ...(res.commitSha ? { commitSha: res.commitSha } : {}),
         ...(dropped.length ? {

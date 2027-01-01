@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, parseMeshJoinCode, helmAgentTemplate } from "@helm/protocol";
+import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, SLACK_TRIGGER_ID, parseMeshJoinCode, helmAgentTemplate } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { runJoin } from "../mesh/join-cli";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
@@ -36,7 +36,7 @@ describe("live mesh pairing", () => {
       const list = await d.rpc("agents.list");
       expect(roleIds(list)).toEqual([DEFAULT_MAIN_AGENT_ID]);
       expect(list.defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
-      expect((await d.rpc("routing.rules.list")).rules.map((r: { id: string }) => r.id)).toEqual([DEFAULT_CATCH_ALL_RULE_ID]);
+      expect((await d.rpc("triggers.list")).items.map((t: { id: string }) => t.id)).toEqual([SLACK_TRIGGER_ID]);
     }
 
     const { task: onA } = await a.rpc("tasks.create", { title: "Made on A before pairing" });
@@ -87,7 +87,7 @@ describe("live mesh pairing", () => {
     expect(role.id).toBe(DEFAULT_MAIN_AGENT_ID);
     expect(listA.defaultRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
     for (const d of [a, b]) {
-      expect((await d.rpc("routing.rules.list")).rules.map((r: { id: string }) => r.id)).toEqual([DEFAULT_CATCH_ALL_RULE_ID]);
+      expect((await d.rpc("triggers.list")).items.map((t: { id: string }) => t.id)).toEqual([SLACK_TRIGGER_ID]);
       expect((await d.rpc("threads.list", {})).items.filter((t: { kind: string }) => t.kind === "role_main")).toHaveLength(1);
     }
   });

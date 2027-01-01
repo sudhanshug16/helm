@@ -336,7 +336,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function podNode(patch: { id: string; name: string; baseUrl: string; tailscaleIp?: string }) {
   return {
     capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, os: "macos", arch: "arm64", labels: [] },
-    status: "online", isAnchor: false, lastHeartbeatAt: now(), version: "1.0.0", ...patch,
+    status: "online", lastHeartbeatAt: now(), version: "1.0.0", ...patch,
   };
 }
 
@@ -358,7 +358,7 @@ test("syncMeshPeers saves reachable mesh pods with the mesh token in SecureStore
   const rpc = installRpc({
     "system.health": () => health,
     "mesh.status": () => ({
-      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", mode: "mesh", isAnchor: true,
+      podId: selfId, podName: "jalebi", advertiseUrl: "https://jalebi.example", mode: "mesh",
       peers: [{ baseUrl: "http://100.64.0.20:4242", podId: mbaId, podName: "sudhanshu-mba", failures: 0, source: "tailscale" }],
       pods: [
         podNode({ id: selfId, name: "jalebi", baseUrl: "https://jalebi.example" }),

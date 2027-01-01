@@ -63,7 +63,7 @@ describe("fresh daemon defaults", () => {
   test("opt out with seedMainAgent: false or HELM_SEED_MAIN_AGENT=0", async () => {
     for (const d of [await pod({ seedMainAgent: false }), await pod({ env: { HELM_SEED_MAIN_AGENT: "0" } })]) {
       expect(await d.rpc("agents.list")).toEqual({ roles: [] });
-      expect((await d.rpc("routing.rules.list")).rules).toEqual([]);
+      expect((await d.rpc("triggers.list")).items).toEqual([]);
     }
   });
 
@@ -74,7 +74,6 @@ describe("fresh daemon defaults", () => {
     expect((await d.rpc("agents.list")).roles).toHaveLength(1);
     const other = await d.rpcRaw("agents.upsert", { id: "agt_01JZZZZZZZZZZZZZZZZZZZZZZZ", role: HELM_ROLE });
     expect(other.body).toMatchObject({ ok: false, error: { code: "not_found" } });
-    expect((await d.rpc("routing.rules.list")).rules[0].targetRoleId).toBe(DEFAULT_MAIN_AGENT_ID);
   });
 });
 

@@ -181,13 +181,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     }),
     "memory.matters.archive": async (p) => ({ matter: core.matters.archive(p) }),
 
-    "events.list": async (p) => core.listEvents(p),
-    "routing.rules.list": async () => core.listRoutingRules(),
-    "routing.rules.upsert": async (p) => core.upsertRoutingRule(p),
-    "routing.rules.delete": async (p) => {
-      core.deleteRoutingRule(p.id);
-      return { ok: true as const };
-    },
     "connectors.list": async () => core.listConnectors(),
     "connectors.upsert": async (p) => core.upsertConnector(p),
 

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CLAIM_EPOCHS, DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, matchesEvent, newId, NOBODY, RUN_TAKEN_UP_SUMMARY, runOnOf, SLACK_MENTIONS_TRIGGER_ID,
-  SLACK_TRIGGER_ID, type AgentRun, type EventRoutingRule, type HelmStreamEvent, type PodId, type RunId, type Trigger, type TriggerId, type When,
+  SLACK_TRIGGER_ID, type AgentRun, type HelmStreamEvent, type PodId, type RunId, type Trigger, type TriggerId, type When,
 } from "@helm/protocol";
 import { HelmCore, MAX_JOINED_MESSAGES } from "../core";
 import { MIGRATIONS } from "../db/schema";
@@ -411,8 +411,21 @@ describe("where a chat runs", () => {
 });
 
 describe("the Slack trigger", () => {
-  const rule = (core: HelmCore, over: Partial<EventRoutingRule>) =>
-    core.upsertRoutingRule({ rule: { name: "r", source: "slack", matchPattern: "**", targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "wake_role", ...over } });
+  const rule = (core: HelmCore, over: { id?: string; name?: string; source?: string; matchPattern?: string; action?: string; priority?: number; enabled?: boolean }) => {
+    const id = over.id ?? newId("rule");
+    core.oplog.commit("event_routing_rules", id, "upsert", {
+      id,
+      name: over.name ?? "r",
+      enabled: over.enabled ?? true,
+      source: over.source ?? "slack",
+      match_pattern: over.matchPattern ?? "**",
+      target_role_id: DEFAULT_MAIN_AGENT_ID,
+      action: over.action ?? "wake_role",
+      project_id: null,
+      priority: over.priority ?? 0,
+      deleted_at: null,
+    });
+  };
   /** Which triggers start for a message in `channel`. */
   const starts = (core: HelmCore, channel: string, topic = "slack.message") =>
     core.listTriggers().filter((t) => t.enabled && matchesEvent(t.when, { topic, about: channel })).map((t) => t.id);
@@ -439,6 +452,7 @@ describe("the Slack trigger", () => {
     const core = new HelmCore();
     open.push(core);
     core.ensureDefaultMainAgent(); // the trigger is a seed already, as on a new computer before the old rules came
+    rule(core, { name: "catch-all", source: "all", matchPattern: "**", priority: -100 });
     rule(core, { name: "quiet", matchPattern: "C0LOUD:**", action: "ignore", priority: 10 });
     rule(core, { name: "named", matchPattern: "C0LOUD:**@helm**", priority: 20 });
     rule(core, { name: "never", matchPattern: "C0OFF:**", action: "ignore", priority: 10 });
@@ -460,8 +474,7 @@ describe("the Slack trigger", () => {
   test("it is off where no rule woke Helm for Slack", () => {
     const core = new HelmCore();
     open.push(core);
-    const { rule: catchAll } = core.ensureDefaultMainAgent();
-    core.deleteRoutingRule(catchAll!.id);
+    core.ensureDefaultMainAgent();
     rule(core, { name: "named", matchPattern: "**@helm**" });
     core.seedSlackTrigger();
     expect(core.getTrigger(SLACK_TRIGGER_ID)).toMatchObject({ enabled: false });
@@ -473,15 +486,25 @@ describe("S22: data from before triggers", () => {
     const time = testClock();
     const old = new HelmCore({ seedDefaults: true, clock: time.clock });
     open.push(old);
-    old.upsertRoutingRule({ rule: { name: "Ops", source: "slack", matchPattern: "C0OPS:**", targetRoleId: DEFAULT_MAIN_AGENT_ID, action: "create_task" } });
+    const ruleId = newId("rule");
+    old.oplog.commit("event_routing_rules", ruleId, "upsert", {
+      id: ruleId, name: "Ops", enabled: true, source: "slack", match_pattern: "C0OPS:**",
+      target_role_id: DEFAULT_MAIN_AGENT_ID, action: "create_task", project_id: null, priority: 0, deleted_at: null,
+    });
     const thread = old.createThread({ title: "Kept", pinnedPodId: old.podId });
-    const run = old.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: thread.id, triggerEventId: newId("event") });
-    old.updateRunStatus(run.id, "completed");
+    const runId = newId("run");
+    const at = time.clock().toISOString();
+    old.oplog.commit("agent_runs", runId, "upsert", {
+      id: runId, agent_id: DEFAULT_MAIN_AGENT_ID, thread_id: thread.id, task_id: null,
+      pod_id: old.podId, epoch: 1, stays: 0, status: "completed", model: "m",
+      input_tokens: 0, output_tokens: 0, cached_tokens: 0, estimated_cost_usd: 0,
+      trigger_event_id: newId("event"), started_at: at, finished_at: at, summary: null, error: null, created_at: at,
+    });
     const [fresh, next] = [new HelmCore({ clock: time.clock }), new HelmCore({ clock: time.clock })];
     open.push(fresh, next);
     for (const [to, from] of [[fresh, old], [next, fresh]] as const) expect(to.pullFrom(from).rejected).toEqual([]);
     expect(next.getThread(thread.id)?.pinnedPodId).toBe(old.podId);
-    expect(next.runs.require(run.id)).toMatchObject({ status: "completed", triggerEventId: run.triggerEventId });
+    expect(next.runs.require(runId)).toMatchObject({ status: "completed" });
     expect(replicatedSnapshot(next)).toEqual(replicatedSnapshot(old));
   });
 
@@ -499,7 +522,8 @@ describe("S22: data from before triggers", () => {
       const core = new HelmCore({ path });
       open.push(core);
       expect(core.getThread("thr_A")).toMatchObject({ title: "Chat", pinnedPodId: "pod_x" });
-      expect(core.runs.get("run_1")).toMatchObject({ status: "completed", triggerEventId: "evt_1" });
+      expect(core.runs.get("run_1")).toMatchObject({ status: "completed" });
+      expect(core.db.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'event_inbox'")).toBeUndefined();
       expect(core.listTriggers()).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });

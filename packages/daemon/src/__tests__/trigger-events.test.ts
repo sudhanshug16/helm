@@ -192,7 +192,11 @@ describe("Slack", () => {
     const { first } = pods(1);
     const { core } = first, role = core.getDefaultRoleId()!;
     for (const [name, matchPattern, action] of [["quiet", "C-QUIET:**", "ignore"], ["named", "C-QUIET:*@helm*", "wake_role"], ["all", "**", "wake_role"]] as const) {
-      core.upsertRoutingRule({ rule: { name, source: "slack", matchPattern, action, targetRoleId: role } });
+      const id = newId("rule");
+      core.oplog.commit("event_routing_rules", id, "upsert", {
+        id, name, enabled: true, source: "slack", match_pattern: matchPattern,
+        target_role_id: role, action, project_id: null, priority: 0, deleted_at: null,
+      });
     }
     core.seedSlackTrigger();
     const connector = slack(first);

@@ -56,12 +56,11 @@ describe("Hub Master Template engine", () => {
       .toEqual({ Authorization: "Bearer ${secret:tok}" });
   });
 
-  test("a template's routing rules are ignored, also those of an older Hub", async () => {
-    const { core, deps } = setup();
-    const before = core.listRoutingRules().rules;
-    const template = tpl({ routingRules: [{ id: "alerts", name: "Alerts", source: "webhook", pattern: "**" }] });
-    expect(await applyHubMasterTemplate(template, deps)).toMatchObject({ addedRoutingRules: 0, skippedExisting: 0, checklist: [] });
-    expect(core.listRoutingRules().rules).toEqual(before);
+  test("legacy routingRules from an older Hub are stripped by the schema and ignored on apply", async () => {
+    const { deps } = setup();
+    const template = HubMasterTemplateSchema.parse({ routingRules: [{ id: "alerts", name: "Alerts", source: "webhook", pattern: "**" }] });
+    expect(template).not.toHaveProperty("routingRules");
+    expect(await applyHubMasterTemplate(template, deps)).toMatchObject({ addedWebApps: 0, skippedExisting: 0, checklist: [] });
   });
 
   test("dictation caps and fill-only-unset defaults are respected; legacy template agents are ignored", async () => {

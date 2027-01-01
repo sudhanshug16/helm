@@ -3,7 +3,7 @@ import { HubNPlusOneWarningSchema, AutomationRunStatusSchema, AutomationTriggerK
 
 /**
  * Apps & Automations: small TypeScript programs that call MCP tools under a
- * hard budget, run manually / on webhooks / on cron, and optionally render a
+ * hard budget, run manually or by Helm in a schedule's turn, and optionally render a
  * UI — either a structured `AutomationUiSpec` drawn by Helm's UI Kit, or a
  * sandboxed HTML document.
  */
@@ -20,23 +20,6 @@ export type AutomationScope = z.infer<typeof AutomationScopeSchema>;
 
 export const AutomationUiModeSchema = z.enum(["structured", "sandbox"]);
 export type AutomationUiMode = z.infer<typeof AutomationUiModeSchema>;
-
-export const AutomationTriggerSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("manual") }),
-  z.object({
-    kind: z.literal("webhook"),
-    /** Glob over the topics of the user's own Hub events (e.g. `github.pull_request.*`). Runs once per event. */
-    topicPattern: z.string().min(1),
-  }),
-  z.object({
-    kind: z.literal("cron"),
-    /** Standard 5-field cron expression. */
-    expression: z.string().min(1),
-    /** IANA timezone; defaults to the pod's local zone. */
-    timezone: z.string().optional(),
-  }),
-]);
-export type AutomationTrigger = z.infer<typeof AutomationTriggerSchema>;
 
 /** Hard per-run limits; exceeding any ends the run with `budget_exceeded`. */
 export const AutomationBudgetSchema = z.object({
@@ -57,7 +40,6 @@ const AutomationManifestObject = z.object({
   scope: AutomationScopeSchema.default("personal"),
   version: z.string().min(1).default("1.0.0"),
   enabled: z.boolean().default(true),
-  triggers: z.array(AutomationTriggerSchema).default([{ kind: "manual" }]),
   /** MCP server ids the automation needs; the runner refuses to start if any is missing. */
   requiredMcps: z.array(z.string().min(1)).default([]),
   budget: AutomationBudgetSchema.prefault({}),

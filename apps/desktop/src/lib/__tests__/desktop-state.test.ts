@@ -145,12 +145,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       emit({ type: "message.created", message });
       return {
         task,
-        event: {
-          id: newId("event"), dedupeKey: `board:${task.id}`, source: "board", connectorId: "conn_00000000000000000000000006",
-          actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "routed",
-        },
-        matchedRuleId: newId("rule"),
-        action: "wake_role",
         threadId: thread.id,
         runId: newId("run"),
       };

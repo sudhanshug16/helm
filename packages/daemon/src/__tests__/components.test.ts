@@ -287,27 +287,3 @@ describe("Slack Socket Mode", () => {
   });
 });
 
-describe("anchor failover", () => {
-  test("when the anchor pod stops heartbeating, the survivor takes the anchor lease", async () => {
-    const p1 = await startDaemon({ coreOptions: { podOfflineAfterMs: 250 } });
-    const p2 = await startDaemon({ config: { peers: [p1.url] }, coreOptions: { podOfflineAfterMs: 250, seedDefaults: false } });
-    try {
-      await p2.rpc("mesh.sync");
-      await p1.rpc("mesh.sync");
-      const anchor = [p1.daemon.core.podId, p2.daemon.core.podId].sort()[0];
-      expect((await p1.rpc("mesh.status")).anchorPodId).toBe(anchor);
-      expect((await p2.rpc("mesh.status")).anchorPodId).toBe(anchor);
-      const [dead, survivor] = anchor === p1.daemon.core.podId ? [p1, p2] : [p2, p1];
-      await dead.stop();
-      await Bun.sleep(300);
-      await survivor.rpc("mesh.sync");
-      const status = await survivor.rpc("mesh.status");
-      expect(status.anchorPodId).toBe(survivor.daemon.core.podId);
-      expect(status.isAnchor).toBe(true);
-    } finally {
-      await p1.stop().catch(() => undefined);
-      await p2.stop().catch(() => undefined);
-    }
-  });
-});
-

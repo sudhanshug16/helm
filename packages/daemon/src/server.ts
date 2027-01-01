@@ -529,7 +529,6 @@ export class HelmDaemon {
       fetch: opts.fetch,
       sync: opts.meshSync,
       onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
-      onAnchorChanged: () => this.reloadConnectors(),
       secrets: this.secrets,
     });
 
@@ -1289,7 +1288,7 @@ export class HelmDaemon {
       removed.add(pod.baseUrl);
     }
     if (!removed.size) throw new MeshPeerError(`No peer matches ${url ?? podId}.`, "protocol");
-    this.mesh.electAnchor();
+    this.continuity.announceComputers();
     this.syncSharedPods([...[...removed].map((u) => ({ url: u })), ...(podId ? [{ podId }] : [])]);
     return { ok: true as const, removed: [...removed], peers: this.mesh.peerStates(), pods: this.core.listPods().pods };
   }
@@ -1487,7 +1486,6 @@ export class HelmDaemon {
     this.t3McpWatcher.start();
     await Promise.all([this.cdpBrowser.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
-    this.mesh.electAnchor();
     this.reconcileMesh();
     this.syncSharedPods();
     this.startTailscaleWatch();
@@ -1835,7 +1833,6 @@ export class HelmDaemon {
         listen: this.listeners.map((l) => l.url),
         advertiseUrl: this.advertisedUrl,
         mode: this.mesh.mode,
-        anchorPodId: this.mesh.anchorPodId(),
         activeRuns: active.length,
         /** Work without a run of its own, which stopping helmd would also cut off. */
         activeJobs: this.studio.working + this.automationRunner.running,
@@ -1846,7 +1843,7 @@ export class HelmDaemon {
           managedPlaywright: { available: this.cdpBrowser.available, running: this.cdpBrowser.running },
         },
         peers: this.mesh.peerStates(),
-        pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, isAnchor: p.isAnchor, browsers: p.capabilities.browsers })),
+        pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, browsers: p.capabilities.browsers })),
         connectors: {
           slack: { ...this.slack.configured, socket: this.slack.connectionStatus },
           github: { configured: this.github.configured },

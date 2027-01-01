@@ -543,10 +543,10 @@ describe("master template", () => {
     // Validation errors come back as 400 with Zod issues, and nothing is stored.
     const bad = await call(hub, "PUT", "/api/admin/template", {
       key: hub.adminKey,
-      body: { webApps: [{ id: "x", name: "X", url: "not a url" }], routingRules: [{ id: "", name: "", source: "slack", pattern: "**" }] },
+      body: { webApps: [{ id: "x", name: "X", url: "not a url" }], mcpServers: [{ id: "", name: "", transport: "http" }] },
     });
     expect(bad.status).toBe(400);
-    expect(bad.json.issues.map((i: { path: unknown[] }) => i.path.join("."))).toEqual(expect.arrayContaining(["webApps.0.url", "routingRules.0.id"]));
+    expect(bad.json.issues.map((i: { path: unknown[] }) => i.path.join("."))).toEqual(expect.arrayContaining(["webApps.0.url", "mcpServers.0.id"]));
     expect(hub.store.getSetting(MASTER_TEMPLATE_SETTING_KEY)).toBeUndefined();
     expect((await call(hub, "PUT", "/api/admin/template", { key: hub.adminKey, body: "{nope", headers: { "content-type": "application/json" } })).status).toBe(400);
 
@@ -557,7 +557,7 @@ describe("master template", () => {
     });
     expect(saved.status).toBe(200);
     const template = HubMasterTemplateSchema.parse(saved.json.template);
-    expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", routingRules: [], memory: { facts: [], workingBlocks: [] } });
+    expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", memory: { facts: [], workingBlocks: [] } });
     expect(saved.json.template).not.toHaveProperty("extraneous");
     expect(Date.parse(template.updatedAt ?? "")).toBeGreaterThan(0);
 
@@ -640,11 +640,11 @@ describe("master template schema-driven form", () => {
       ...JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)),
       futureFlag: { keep: true },
       mcpServers: [{ id: "db", name: "DB", transport: "stdio", command: "db-mcp", url: "https://stale.example.com", args: ["--ro", " "] }],
-      routingRules: [{ id: "r", name: "R", source: "slack", pattern: "**", priority: "" }],
+      recommendedHarnesses: [{ id: "gh", name: "GitHub CLI", command: "gh", installHint: "brew install gh", docsUrl: "" }],
     };
     const pruned = form.prune(draft, schema, schema);
     expect(pruned.mcpServers[0]).toEqual({ id: "db", name: "DB", transport: "stdio", command: "db-mcp", args: ["--ro"] });
-    expect(pruned.routingRules[0]).not.toHaveProperty("priority");
+    expect(pruned.recommendedHarnesses[0]).not.toHaveProperty("docsUrl");
     expect(pruned.futureFlag).toEqual({ keep: true });
     expect(HubMasterTemplateSchema.safeParse(pruned).success).toBe(true);
   });

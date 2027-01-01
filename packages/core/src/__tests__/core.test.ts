@@ -359,47 +359,19 @@ describe("agent runs", () => {
   });
 });
 
-describe("events & connectors", () => {
-  test("ingestion is deduplicated and routed deterministically in one transaction", () => {
+describe("connectors", () => {
+  test("connectors reject inline secrets and listConnectors hides deleted kinds", () => {
     const core = new HelmCore();
-    core.upsertRole({ role: helmAgentTemplate() });
-    const support = roleId(core, "helm");
-    const builder = roleId(core, "helm");
     const { connector } = core.upsertConnector({ connector: { kind: "slack", name: "Workspace", config: { botToken: "env:SLACK_BOT_TOKEN" } } });
     expect(() => core.upsertConnector({ connector: { kind: "slack", name: "Bad", config: { botToken: "xoxb-raw" } } })).toThrow(/inline secret/);
 
-    core.upsertRoutingRule({ rule: { name: "support channel", source: "slack", matchPattern: "#support:**", targetRoleId: support, action: "create_task", priority: 10 } });
-    core.upsertRoutingRule({ rule: { name: "bot noise", source: "slack", matchPattern: "#support:[bot]**", targetRoleId: support, action: "ignore", priority: 20 } });
-    core.upsertRoutingRule({ rule: { name: "repo", source: "github", matchPattern: "acme/api:**", targetRoleId: builder, action: "wake_role" } });
-
-    const base = { source: "slack" as const, connectorId: connector.id, actorId: "U1", actorName: "Casey", channelOrRepo: "#support" };
-    const first = core.ingestEvent({ ...base, dedupeKey: "Ev1", summary: "Login is broken for me" });
-    expect(first.duplicate).toBe(false);
-    expect(first.event).toMatchObject({ status: "routed", routedRoleId: support });
-    expect(first.task?.title).toBe("Login is broken for me");
-    expect(first.task?.ownerRoleId).toBe(support);
-    expect(core.getTaskMeta(first.task?.id as string)).toMatchObject({ source: "slack", reporter: "Casey" });
-
-    const again = core.ingestEvent({ ...base, dedupeKey: "Ev1", summary: "Login is broken for me" });
-    expect(again.duplicate).toBe(true);
-    expect(again.event.id).toBe(first.event.id);
-    expect(core.listTasks().items).toHaveLength(1);
-
-    // Same dedupe key from a different connector is a different event.
-    const other = core.upsertConnector({ connector: { kind: "slack", name: "Other" } }).connector;
-    expect(core.ingestEvent({ ...base, connectorId: other.id, dedupeKey: "Ev1", channelOrRepo: "#random", summary: "hi" }).event.status).toBe("pending");
-
-    // Higher-priority ignore rule wins.
-    expect(core.ingestEvent({ ...base, dedupeKey: "Ev2", summary: "[bot] deploy finished" }).event.status).toBe("filtered");
-    const gh = core.ingestEvent({ source: "github", connectorId: connector.id, dedupeKey: "d-1", channelOrRepo: "acme/api", summary: "PR opened" });
-    expect(gh.event).toMatchObject({ status: "routed", routedRoleId: builder });
-    expect(gh.task).toBeUndefined();
-
-    expect(core.listEvents().items).toHaveLength(4);
-    expect(core.listEvents({ source: "github" }).items).toHaveLength(1);
-    expect(core.events.getConnector(connector.id)?.lastEventAt).toBeDefined();
-    const crumbs = core.getTask(first.task?.id as string).breadcrumbs.map((b) => b.kind);
-    expect(crumbs).toEqual(["task_created", "event_linked"]);
+    // Legacy cron and webhook rows synced from older pods stay in SQLite, but listConnectors hides them.
+    for (const [id, kind, name] of [["conn_legacy_cron", "cron", "Old Cron"], ["conn_legacy_wh", "webhook", "Old Webhook"]] as const) {
+      core.oplog.commit("connectors", id, "upsert", {
+        id, kind, name, enabled: true, config_json: "{}", status: "disconnected", status_message: null, last_event_at: null, deleted_at: null,
+      });
+    }
+    expect(core.listConnectors().connectors.map((c) => c.id)).toEqual([connector.id]);
     core.close();
   });
 });
@@ -526,7 +498,6 @@ describe("pods & leases", () => {
     if (!a.ok) throw new Error(a.reason);
     expect(a.lease.fenceToken).toBe(1);
     expect(core.acquireLease("anchor", podB, 30_000).ok).toBe(false);
-    expect(core.listPods().pods.find((p) => p.id === podA)?.isAnchor).toBe(true);
 
     t.advance(20_000);
     expect(core.renewLease("anchor", podA, 1, 30_000).ok).toBe(true);
@@ -542,7 +513,7 @@ describe("pods & leases", () => {
     expect(core.releaseLease("anchor", podA, 1).ok).toBe(false);
 
     const pods = core.listPods().pods;
-    expect(pods.find((p) => p.id === podB)).toMatchObject({ isAnchor: true, status: "online" });
+    expect(pods.find((p) => p.id === podB)).toMatchObject({ status: "online" });
     t.advance(61_000);
     expect(core.listPods().pods.find((p) => p.id === podA)?.status).toBe("offline");
 
@@ -618,7 +589,7 @@ describe("rpc surface", () => {
     const qt = await dispatchRpc(handlers, { id: "6", method: "quietTime.set", params: { config: { enabled: true, startHour: 21, endHour: 7 } } });
     expect(qt.ok).toBe(true);
     expect(core.getQuietTime().startHour).toBe(21);
-    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.matters.list", "events.list", "runs.list", "threads.list", "memory.matters.list"]) {
+    for (const method of ["agents.list", "connectors.list", "mesh.pods.list", "memory.matters.list", "runs.list", "threads.list", "memory.matters.list"]) {
       const r = await dispatchRpc(handlers, { id: method, method, params: {} });
       expect(r.ok).toBe(true);
     }

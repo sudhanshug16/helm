@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import {
   DEFAULT_AGENT_SETTING_KEY,
-  DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_MAIN_AGENT_ID,
   DICTATION_HISTORY_SETTING_KEY,
   isIdOf,
@@ -28,9 +27,7 @@ import {
   type AgentRunStatus,
   type AuthorType,
   type Breadcrumb,
-  type EventRoutingRule,
   type HelmStreamEvent,
-  type InboundEvent,
   type MessageDelivery,
   type ModelConfig,
   type OpLogEntry,
@@ -70,7 +67,7 @@ import {
   type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable,
 } from "./oplog/sync";
 import type { CoreContext } from "./repositories/context";
-import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
+import { EventRepository } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
 import { IssueReportsRepository } from "./repositories/issues";
 import { AutomationKvRepository, AutomationRunsRepository } from "./repositories/automations";
@@ -295,9 +292,7 @@ export class HelmCore {
     this.automationKv = new AutomationKvRepository(ctx);
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
-    this.events = new EventRepository(ctx, {
-      routeTask: (event, rule) => this.routeTask(event, rule),
-    });
+    this.events = new EventRepository(ctx);
     this.matters = new MatterStore(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), {
       bump: () => this.bumpMemoryRev(),
       changed: (matter) => this.emit({ type: "memory.matter.updated", matter }),
@@ -676,7 +671,7 @@ export class HelmCore {
    */
   sendToThread(
     threadId: string,
-    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery; triggerEventId?: string; triggerId?: TriggerId; fromPhone?: boolean },
+    input: PostMessageInput & { wake?: boolean; targetPodId?: PodId; delivery?: MessageDelivery; triggerId?: TriggerId; fromPhone?: boolean },
   ): SentMessage {
     const thread = this.threads.require(threadId);
     const sent = input.id && this.threads.getMessage(input.id);
@@ -721,7 +716,7 @@ export class HelmCore {
     if (input.wake !== false) {
       agentId = this.resolveThreadWakeRole(thread);
     }
-    const { delivery: _delivery, wake: _wake, targetPodId: _target, triggerEventId, triggerId, fromPhone, ...post } = input;
+    const { delivery: _delivery, wake: _wake, targetPodId: _target, triggerId, fromPhone, ...post } = input;
     const message = this.replyToThread(threadId, post);
     if (!agentId) return { message };
     if (wakeDelivery(input) === "steer" && !input.targetPodId && this.steerHandler) {
@@ -735,7 +730,7 @@ export class HelmCore {
         }
       }
     }
-    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerEventId, triggerId, fromPhone, messageId: message.id });
+    const run = this.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: input.targetPodId, triggerId, fromPhone, messageId: message.id });
     return { message, runId: run.id };
   }
 
@@ -924,14 +919,14 @@ export class HelmCore {
   /**
    * Seed the out-of-the-box setup on a pod with no agents: the canonical Helm agent
    * (`DEFAULT_MAIN_AGENT_ID`) with its main thread, the default-agent setting,
-   * and the catch-all routing rule (`DEFAULT_CATCH_ALL_RULE_ID`) that wakes it.
+   * and the Slack trigger.
    *
-   * Idempotent, and never resurrects: once Helm or the catch-all rule existed
-   * (even if since deleted), it is not seeded again. Everything is written as
-   * seed ops under fixed ids, so pods that booted independently converge on
-   * one Helm agent and one rule, and any real edit or delete wins over a seed.
+   * Idempotent, and never resurrects: once Helm existed (even if since deleted),
+   * it is not seeded again. Everything is written as seed ops under fixed ids,
+   * so pods that booted independently converge on one Helm agent, and any real
+   * edit or delete wins over a seed.
    */
-  ensureDefaultMainAgent(opts: { modelConfig?: ModelConfig } = {}): { created: boolean; role?: AgentRole; rule?: EventRoutingRule } {
+  ensureDefaultMainAgent(opts: { modelConfig?: ModelConfig } = {}): { created: boolean; role?: AgentRole } {
     if (!this.needsDefaultMainAgent()) return { created: false };
     const before = this.getDefaultRoleId();
     const seeded = this.db.tx(() => {
@@ -943,14 +938,13 @@ export class HelmCore {
         value_json: JSON.stringify(role.id),
         updated_at: this.clock().toISOString(),
       }, { seed: true });
-      const rule = this.events.ruleEverExisted(DEFAULT_CATCH_ALL_RULE_ID) ? undefined : this.events.seedCatchAllRule(role.id);
-      return { role, rule, main };
+      return { role, main };
     });
     if (!seeded) return { created: false };
     if (seeded.main.created) this.emit({ type: "thread.created", thread: seeded.main.thread });
     this.emitDefaultChange(before);
     this.seedSlackTrigger();
-    return seeded.rule ? { created: true, role: seeded.role, rule: seeded.rule } : { created: true, role: seeded.role };
+    return { created: true, role: seeded.role };
   }
 
   /** The computers that take a turn, in the owner's order (replicated setting). */
@@ -1317,104 +1311,8 @@ export class HelmCore {
   }
 
   /* ======================================================================== */
-  /* Events & connectors                                                      */
+  /* Connectors                                                               */
   /* ======================================================================== */
-
-  ingestEvent(input: IngestEventInput): IngestEventResult {
-    const before = this.boardTask(input);
-    const r = this.events.ingest(input);
-    if (!r.duplicate) {
-      this.emit({ type: "event.received", event: r.event });
-      if (r.task && !before) this.emit({ type: "task.created", task: r.task });
-      if (r.task && before) {
-        const task = r.task;
-        const fields = ["ownerRoleId", "projectId", "status"] as const;
-        const changed = fields.filter((key) => before[key] !== task[key]);
-        if (changed.length) this.emit({ type: "task.updated", task, changed });
-      }
-    }
-    return r;
-  }
-
-  private boardTask(event: Pick<IngestEventInput, "source" | "payload">): Task | undefined {
-    const id = event.payload?.taskId;
-    return event.source === "board" && typeof id === "string" ? this.tasks.get(id) : undefined;
-  }
-
-  private routeTask(event: InboundEvent, rule?: EventRoutingRule): Task | undefined {
-    const existing = this.boardTask(event);
-    if (existing) {
-      if (!rule || rule.action === "ignore") {
-        return existing.status === "backlog" ? existing :
-          this.tasks.update(existing.id, { status: "backlog" }, "system", true);
-      }
-      return this.tasks.update(existing.id, {
-        ownerRoleId: this.getDefaultRoleId() ?? rule.targetRoleId,
-        ...(existing.projectId ? {} : { projectId: rule.projectId }),
-        status: rule.action === "create_task" ? "backlog" : "working",
-      }, "system", true);
-    }
-    if (rule?.action !== "create_task" && rule?.action !== "create_task_and_wake") return undefined;
-    const { threadTs, thread_ts, ts, prNumber, issueNumber } = event.payload;
-    const threadRef = threadTs ?? thread_ts ?? ts ?? prNumber ?? issueNumber;
-    const role = this.roles.get(DEFAULT_MAIN_AGENT_ID);
-    const title = (event.summary || `${event.source} event from ${event.actorName || event.actorId}`).slice(0, 300);
-    const description = [
-      `From ${event.actorName || event.actorId}${event.isOwner ? " (owner)" : ""} via ${event.source}`,
-      event.channelOrRepo ? `in ${event.channelOrRepo}` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    const task = this.tasks.create(
-      {
-        title,
-        description,
-        domain: role?.defaultDomain ?? "hybrid",
-        ownerRoleId: role?.id ?? rule.targetRoleId,
-        projectId: rule.projectId,
-        status: rule.action === "create_task_and_wake" ? "working" : "backlog",
-        origin: {
-          source: event.source,
-          connectorId: event.connectorId,
-          eventId: event.id,
-          channelOrRepo: event.channelOrRepo,
-          threadRef: typeof threadRef === "string" || typeof threadRef === "number" ? String(threadRef) : undefined,
-          actorId: event.actorId,
-          actorName: event.actorName,
-        },
-      },
-      {
-        actor: "system",
-        source: event.source,
-        sourceRef: `event:${event.id}`,
-        reporter: event.actorName || event.actorId,
-      },
-    );
-    this.tasks.addBreadcrumb({
-      taskId: task.id,
-      kind: "event_linked",
-      label: `Linked ${event.source} event ${event.dedupeKey} via rule "${rule.name}"`,
-      actorId: "system",
-      payload: { eventId: event.id, ruleId: rule.id },
-    });
-    return this.tasks.get(task.id) as Task;
-  }
-
-  listEvents(q: Parameters<EventRepository["list"]>[0] = {}) {
-    return this.events.list(q);
-  }
-
-  listRoutingRules(): { rules: EventRoutingRule[] } {
-    return this.events.listRules();
-  }
-
-  upsertRoutingRule(input: Parameters<EventRepository["upsertRule"]>[0]): { rule: EventRoutingRule } {
-    return this.events.upsertRule(input);
-  }
-
-  deleteRoutingRule(id: string): void {
-    this.events.deleteRule(id);
-  }
 
   listConnectors() {
     return this.events.listConnectors();

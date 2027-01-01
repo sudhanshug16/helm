@@ -192,7 +192,7 @@ describe("AutomationStore", () => {
     const dir = tmp();
     const store = new AutomationStore({ dataDir: dir });
     const saved = store.save({
-      manifest: manifest({ triggers: [{ kind: "cron", expression: "*/5 * * * *" }] }),
+      manifest: manifest(),
       code: `export async function run(ctx) {\n  for (const id of ctx.input.ids) await ctx.mcp.call("db", "get", { id });\n}\n`,
     });
     expect(saved.source.manifest).toMatchObject({ id: "demo", scope: "personal", enabled: true, entryFile: "index.ts" });
@@ -727,15 +727,16 @@ describe("daemon RPC", () => {
       });
       // Old times in a file are kept until somebody saves it, and no agent takes them for a schedule.
       t.daemon.automationStore.save({
-        manifest: manifest({
-          id: "old",
-          triggers: [
-            { kind: "cron", expression: "0 9 * * 1-5", timezone: "Asia/Kolkata" },
-            { kind: "webhook", topicPattern: "github.pull_request.merged" },
-          ],
-        }),
+        manifest: manifest({ id: "old" }),
         code: "export function run() { return 1 }",
       });
+      const oldManifestPath = join(t.daemon.config.dataDir, "workspace/automations/personal/old/automation.json");
+      const rawOld = JSON.parse(readFileSync(oldManifestPath, "utf8"));
+      rawOld.triggers = [
+        { kind: "cron", expression: "0 9 * * 1-5", timezone: "Asia/Kolkata" },
+        { kind: "webhook", topicPattern: "github.pull_request.merged" },
+      ];
+      writeFileSync(oldManifestPath, JSON.stringify(rawOld, null, 2));
       const old = await t.rpc("tools.call", { name: "helm_automation_get", arguments: { id: "old" } });
       expect(old.output).toMatchObject({ source: { manifest: { id: "old" } }, summary: { lastRunAt: null } });
       const items = await t.rpc("tools.call", { name: "helm_automation_list", arguments: {} });

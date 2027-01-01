@@ -4,7 +4,7 @@ import {
   type PodId, type RunOn, type TriggerView, type When,
 } from "@helm/protocol";
 import { z } from "zod";
-import type { Triggers } from "../triggers";
+import { ownThread, type Triggers } from "../triggers";
 import type { ToolContext, ToolRegistry } from "./tool-registry";
 
 const LocalTime = z.iso.datetime({ local: true });
@@ -124,7 +124,7 @@ export function registerTriggerTools(registry: ToolRegistry, { core, triggers }:
   };
   /** A new reminder comes where it was asked for; a worker's chat is not where the owner reads. The others have a chat of their own. */
   const chatOf = (when: When | undefined, known: TriggerView | undefined, ctx: ToolContext): ThreadId | undefined => {
-    if (known) return known.when.kind === "once" && when && when.kind !== "once" ? ThreadId.parse(`thr_${known.id.slice("trg_".length)}`) : undefined;
+    if (known) return known.when.kind === "once" && when && when.kind !== "once" ? ownThread(known.id) : undefined;
     const here = ctx.threadId && core.getThread(ctx.threadId);
     return when?.kind === "once" && here ? (here.handoff && here.parentThreadId) || here.id : undefined;
   };

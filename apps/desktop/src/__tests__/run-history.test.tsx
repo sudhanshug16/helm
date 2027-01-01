@@ -347,14 +347,6 @@ describe("a background answer whose originating run is old", () => {
     expect(store().messages[main.id]!.filter((item) => item.id === message.id)).toHaveLength(1);
     expect(pod.calls.filter(({ method }) => method === "runs.get")).toHaveLength(1);
   });
-
-  test("stays quiet when an event, not the owner, started it", async () => {
-    const origin = makeRun(1, { triggerEventId: newId("event") });
-    const { answer } = await setup(origin);
-    answer("completed");
-    await waitFor(() => loaded(origin.id), "origin");
-    expect(store().notices).toEqual([]);
-  });
 });
 
 test("runs still loading when the pod changes never reach the next pod's view", async () => {

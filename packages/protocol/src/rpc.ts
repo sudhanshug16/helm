@@ -81,7 +81,6 @@ import {
   MessageId,
   PodId,
   ProjectId,
-  RuleId,
   RunId,
   TaskId,
   TaskKey,
@@ -105,7 +104,7 @@ import {
 } from "./agents";
 import { AcpAgentInfo, AcpPreset } from "./acp";
 import { AcpModelsResult } from "./models";
-import { ConnectorConfig, ConnectorStatus, EventRoutingRule, EventSource, InboundEvent, RoutingAction } from "./events";
+import { ConnectorConfig, ConnectorStatus } from "./events";
 import {
   Matter,
   MatterDetail,
@@ -328,9 +327,6 @@ export const DaemonSystemMethods = {
     }),
     z.object({
       task: Task,
-      event: InboundEvent.optional(),
-      matchedRuleId: RuleId.optional(),
-      action: RoutingAction.optional(),
       threadId: ThreadId.optional(),
       runId: RunId.optional(),
     }),
@@ -454,11 +450,9 @@ export const DaemonSystemMethods = {
     podName: z.string(),
     advertiseUrl: z.string(),
     mode: z.enum(["standalone", "mesh"]),
-    anchorPodId: z.string().optional(),
-    isAnchor: z.boolean(),
     peers: z.array(MeshPeerState),
     pods: z.array(PodNode),
-  }), "Mesh mode, peers, anchor."),
+  }), "Mesh mode and peers."),
   "mesh.sync": method(Empty, z.object({
     results: z.record(z.string(), z.union([MeshSyncStats, z.object({ error: z.string() })])),
   }), "Sync with all peers now."),
@@ -1338,19 +1332,7 @@ export const RpcMethods = {
     "Archive (or restore with archived=false) a Matter. Archived Matters leave agent context and default search.",
   ),
 
-  /* events & connectors */
-  "events.list": method(
-    Page.extend({ source: EventSource.optional() }),
-    pageOut(InboundEvent),
-    "List inbound events.",
-  ),
-  "routing.rules.list": method(Empty, z.object({ rules: z.array(EventRoutingRule) }), "List routing rules."),
-  "routing.rules.upsert": method(
-    z.object({ rule: EventRoutingRule.partial({ id: true }) }),
-    z.object({ rule: EventRoutingRule }),
-    "Create or update a routing rule.",
-  ),
-  "routing.rules.delete": method(z.object({ id: RuleId }), Ok, "Delete a routing rule."),
+  /* connectors */
   "connectors.list": method(Empty, z.object({ connectors: z.array(ConnectorConfig) }), "List connectors."),
   "connectors.upsert": method(
     z.object({ connector: ConnectorConfig.partial({ id: true, status: true }) }),
@@ -1502,7 +1484,6 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   /** A computer came or went. Always the whole list, as in `mesh.pods.list`. */
   z.object({ type: z.literal("run.computers"), computers: z.array(RunComputer) }),
   z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
-  z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),
   z.object({ type: z.literal("pod.status"), podId: PodId, status: PodStatus }),
   /** Chunked op-log sync progress with one peer (throttled; always sent on phase changes). */

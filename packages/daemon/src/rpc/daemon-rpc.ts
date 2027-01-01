@@ -160,8 +160,6 @@ export const DaemonMethods = {
     podName: d.config.podName,
     advertiseUrl: d.advertisedUrl,
     mode: d.mesh.mode,
-    anchorPodId: d.mesh.anchorPodId(),
-    isAnchor: d.mesh.isAnchor(),
     peers: d.mesh.peerStates(),
     pods: d.core.listPods().pods,
   })),

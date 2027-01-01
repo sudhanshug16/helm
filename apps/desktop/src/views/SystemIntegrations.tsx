@@ -29,7 +29,7 @@ type Cli = DaemonSystemOutput<"cli.list">["clis"][number];
 const connectorIcons: Partial<Record<ConnectorKind, typeof Slack>> = {
   slack: Slack, github: Github, android: Smartphone, board: LayoutGrid, internal: Activity,
 };
-const isVisibleConnector = (item: ConnectorConfig) => item.kind !== "cron" && item.kind !== "webhook";
+const isVisibleConnector = (_item: ConnectorConfig) => true;
 const connectorTone = (item: ConnectorConfig): Tone => !item.enabled ? "quiet" : item.status === "connected" ? "ok" : item.status === "error" ? "bad" : item.status === "connecting" ? "warn" : "quiet";
 
 function Row({ icon: Icon, title, detail, children, mono = false }: { icon: typeof Bot; title: string; detail?: string; children?: React.ReactNode; mono?: boolean }) {

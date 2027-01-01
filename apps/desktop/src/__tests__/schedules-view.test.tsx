@@ -26,7 +26,7 @@ const laptop = "pod_01SCHEDV1EW00000000000000A" as PodId;
 const server = "pod_01SCHEDV1EW00000000000000B" as PodId;
 const role = { ...helmAgentTemplate(), id: "agt_00000000000000000000000001", createdAt: nowIso(), updatedAt: nowIso() } as AgentRole;
 const pod = (id: PodId, name: string, status: PodNode["status"] = "online"): PodNode => ({
-  id, name, baseUrl: `http://${name}.test:4242`, status, isAnchor: false, lastHeartbeatAt: nowIso(), version: "0.1.0",
+  id, name, baseUrl: `http://${name}.test:4242`, status, lastHeartbeatAt: nowIso(), version: "0.1.0",
   capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "macos", arch: "arm64", labels: [] },
 });
 const PODS = [pod(laptop, "macbook"), pod(server, "studio-server")];

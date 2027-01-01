@@ -12,7 +12,6 @@ import {
   AutomationManifestSchema,
   AutomationRunRecordSchema,
   AutomationSourceSchema,
-  AutomationTriggerSchema,
   AutomationUiRenderResultSchema,
   AutomationUiSpecSchema,
   mergeHubConfig,
@@ -134,7 +133,6 @@ describe("Automation contracts", () => {
       scope: "personal",
       version: "1.0.0",
       enabled: true,
-      triggers: [{ kind: "manual" }],
       requiredMcps: [],
       entryFile: "index.ts",
       tags: [],
@@ -152,16 +150,6 @@ describe("Automation contracts", () => {
       expect(() => AutomationManifestSchema.parse({ id, name: "n", kind: "headless" })).toThrow();
     }
     expect(AutomationManifestSchema.parse({ id: "ok_id-2", name: "n", kind: "headless" }).id).toBe("ok_id-2");
-  });
-
-  test("triggers are a discriminated union ", () => {
-    expect(AutomationTriggerSchema.parse({ kind: "webhook", topicPattern: "github.*" })).toEqual({
-      kind: "webhook",
-      topicPattern: "github.*",
-    });
-    expect(AutomationTriggerSchema.parse({ kind: "cron", expression: "0 9 * * 1" })).toEqual({ kind: "cron", expression: "0 9 * * 1" });
-    expect(() => AutomationTriggerSchema.parse({ kind: "webhook" })).toThrow();
-    expect(() => AutomationTriggerSchema.parse({ kind: "interval" })).toThrow();
   });
 
   test("AutomationSource wraps a parsed manifest", () => {

@@ -41,10 +41,28 @@ test("a pod still on a retired shipped text gets the current one, once, and keep
   core.close();
 });
 
+/** The text shipped right before schedules replaced routing rules and helm_event_list. */
+const BEFORE_SCHEDULES = CURRENT
+  .replace(
+    '- When someone says "hook up Slack #ops" or "check billing every morning", use connectors, schedules, projects, and skills to set it up. Explain the result in their words.',
+    '- When someone says "hook up Slack #ops" or "route billing messages to a project", use connectors, routing rules, projects, and skills to set it up. Explain the result in their words.',
+  )
+  .replace(
+    "- When something fails or does not trigger, start with helm_diagnostics and helm_schedule_list. Fix safe issues directly and explain what happened in plain English.",
+    "- When something fails or does not trigger, start with helm_diagnostics and helm_event_list. Fix safe issues directly and explain what happened in plain English.",
+  );
+
+test("a pod on the text before schedules (which named routing rules and helm_event_list) gets the current one", () => {
+  const core = podWith(BEFORE_SCHEDULES);
+  expect(core.refreshShippedInstructions()).toBe(true);
+  expect(core.getRole(DEFAULT_MAIN_AGENT_ID)!.systemInstructions).toBe(CURRENT);
+  core.close();
+});
+
 test("a pod on the text of v0.2.6, which named policies and allowances, gets the current one", () => {
   const rule = "the owner's habits and what the owner says in chat decide what you may do on the owner's behalf";
-  expect(CURRENT).toContain(rule);
-  const core = podWith(CURRENT.replace(rule, "the owner's policies and allowances decide what you may do on their behalf"));
+  expect(BEFORE_SCHEDULES).toContain(rule);
+  const core = podWith(BEFORE_SCHEDULES.replace(rule, "the owner's policies and allowances decide what you may do on their behalf"));
   expect(core.refreshShippedInstructions()).toBe(true);
   expect(core.getRole(DEFAULT_MAIN_AGENT_ID)!.systemInstructions).toBe(CURRENT);
   core.close();

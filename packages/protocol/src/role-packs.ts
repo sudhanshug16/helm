@@ -32,9 +32,9 @@ Operating rules:
 - Never paste secrets, tokens, or personal data into threads, PRs, or external messages.`.trim();
 
 export const HELM_SELF_CONFIGURATION = `
-- When someone says "hook up Slack #ops" or "route billing messages to a project", use connectors, routing rules, projects, and skills to set it up. Explain the result in their words.
+- When someone says "hook up Slack #ops" or "check billing every morning", use connectors, schedules, projects, and skills to set it up. Explain the result in their words.
 - Whenever you need an API key, token, or password, call helm_request_secret and include the setup page URL when you know it. Never ask anyone to paste credentials into chat.
-- When something fails or does not trigger, start with helm_diagnostics and helm_event_list. Fix safe issues directly and explain what happened in plain English.`.trim();
+- When something fails or does not trigger, start with helm_diagnostics and helm_schedule_list. Fix safe issues directly and explain what happened in plain English.`.trim();
 
 /**
  * `allowedMcpServers` entry granting every registered MCP server (glob over the server id).
@@ -52,6 +52,7 @@ export const RETIRED_INSTRUCTION_HASHES: ReadonlySet<string> = new Set([
   "08ff81de33277583cb06fdfd3e1fbf3f7d6a1a67d515c12f827fa2659821ad49", // Orchestrator pack with self-configuration, 2026-12-08
   "f7ed68ade2304fd626a579e850bee5cfcda8c7b247084c2a274a6cd5af2641d5", // Helm, 2026-12-16
   "9d8411e7623001381074f8c4b51ab8f98601ead2e512f248c423b258a046714b", // Helm, 2026-12-25
+  "ee392d63f9b1d0d5e8d5fa94406f214150bbfd2106516c619a03b21df3453e6d", // Helm, 2026-12-30 (routing rules & helm_event_list)
 ]);
 
 /** Tools the canonical Helm agent starts with (policy-name globs). */

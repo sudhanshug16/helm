@@ -343,7 +343,6 @@ describe("HubSettings", () => {
 const masterTemplate = HubMasterTemplateSchema.parse({
   version: "2.1.0", name: "Acme Onboarding", description: "Starter bundle for every Acme pod", updatedAt: "2026-12-10T09:00:00.000Z",
   webApps: [{ id: "chat", name: "Team Chat", url: "https://chat.example.com" }, { id: "docs", name: "Docs", url: "https://docs.example.com" }, { id: "crm", name: "CRM", url: "https://crm.example.com" }],
-  routingRules: [{ id: "r1", name: "Support", source: "slack", pattern: "#support:**" }, { id: "r2", name: "PRs", source: "github", pattern: "**" }],
   mcpServers: [{ id: "tracker", name: "Tracker", transport: "http", url: "https://mcp.example.com",
     requiredSecrets: [{ key: "tracker_token", label: "Tracker token", target: "header", name: "Authorization", prefix: "Bearer " }] }],
   memory: { facts: [{ id: "f1", content: "Deploys on Tuesdays." }], workingBlocks: [{ id: "b1", title: "Glossary", content: "ACV" }] },
@@ -358,7 +357,7 @@ const checklist = [
 ];
 const templateState: HubTemplateState = { template: masterTemplate, appliedVersion: null, checklist, agents: [], error: null };
 const applyResult: HubTemplateApplyResult = {
-  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedRoutingRules: 2, addedMcpServers: 1, addedMemoryItems: 0, addedHabits: 0,
+  appliedVersion: "2.1.0", dryRun: false, addedWebApps: 3, addedMcpServers: 1, addedMemoryItems: 0, addedHabits: 0,
   addedDictionaryWords: 12, addedSnippets: 1, skippedExisting: 4, checklist,
 };
 
@@ -381,8 +380,8 @@ describe("Org Master Template & Onboarding Checklist", () => {
 
   test("apply summary and template counts", () => {
     expect(templateApplySummary(applyResult)).toBe("+3 sites · +1 MCP server · +12 dictation words · +1 snippet");
-    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedRoutingRules: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 site");
-    expect(templateApplySummary({ ...applyResult, addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 }))
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 1, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 })).toBe("+1 site");
+    expect(templateApplySummary({ ...applyResult, addedWebApps: 0, addedMcpServers: 0, addedDictionaryWords: 0, addedSnippets: 0 }))
       .toBe("Everything is already in place");
     expect(templateCounts(masterTemplate)).toEqual([
       { label: "Sites", value: 3 }, { label: "MCP servers", value: 1 }, { label: "Memory items", value: 2 }, { label: "Dictation words", value: 4 },
@@ -541,8 +540,7 @@ const summary = (input: Parameters<typeof AutomationManifestSchema.parse>[0], ex
   manifest: AutomationManifestSchema.parse(input), lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0, ...extra,
 });
 const uiAutomation = summary({ id: "scrubbers", name: "Scrubber Admin", kind: "ui", description: "ActiveAdmin replacement" }, { lastRunStatus: "ok", recentNPlusOneCount: 3 });
-const headless = summary({ id: "deactivation-alert", name: "Deactivation Alert", kind: "headless", scope: "shared",
-  triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*" }, { kind: "cron", expression: "0 9 * * 1-5" }], requiredMcps: ["backend", "slack"] });
+const headless = summary({ id: "deactivation-alert", name: "Deactivation Alert", kind: "headless", scope: "shared", requiredMcps: ["backend", "slack"] });
 const run: AutomationRunRecord = {
   runId: "run_9", automationId: "deactivation-alert", automationName: "Deactivation Alert", triggerKind: "webhook", status: "ok",
   startedAt: "2026-12-10T10:00:00.000Z", finishedAt: "2026-12-10T10:00:01.000Z", durationMs: 1000,

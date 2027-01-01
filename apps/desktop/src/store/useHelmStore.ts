@@ -664,7 +664,7 @@ export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined 
   const previous = state.runs.find(item => item.id === run.id);
   if (previous && isTerminalRunStatus(previous.status)) return;
   const thread = state.threads.find(t => t.id === run.threadId);
-  if (thread?.handoff || run.triggerEventId || run.status === "cancelled") return;
+  if (thread?.handoff || run.status === "cancelled") return;
   if (run.status === "skipped") {
     if (!isMissedRun(run) || hadConsecutiveMiss(state, run) || heldByQuietTime(state, run)) return;
     if (isBrowserTab() && state.threadId !== run.threadId) return;
@@ -686,7 +686,6 @@ const chatPlace = (thread: Thread): HelmPlace => ({ place: "chat", id: thread.id
 function completionNotice(state: HelmState, thread: Thread, run: AgentRun): Notice | undefined {
   // Every open chat tab would show it, and the browser's sidebar already marks the chat.
   if (isBrowserTab()) return;
-  if (run.triggerEventId) return;
   if (!run.triggerId) {
     const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
     if (request?.authorType !== "owner") return;
@@ -707,7 +706,7 @@ function handoffAnswered(state: HelmState, message: ThreadMessage) {
 
 function handoffNotice(state: HelmState, answered: NonNullable<ReturnType<typeof handoffAnswered>>): Notice | undefined {
   const origin = state.runs.find((run) => run.id === answered.originRunId);
-  if (!origin || origin.triggerEventId || isBrowserTab() && state.threadId !== answered.parent.id) return;
+  if (!origin || isBrowserTab() && state.threadId !== answered.parent.id) return;
   return answered.run.status === "failed" ? { text: "Background work needs attention in Chat", at: chatPlace(answered.parent) } : completionNotice(state, answered.parent, origin);
 }
 
@@ -826,8 +825,6 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return { habits: state.habits.filter((habit) => habit.id !== event.habitId) };
     case "memory.matter.updated":
       return { matters: upsert(state.matters, event.matter) };
-    case "event.received":
-      return {};
     case "connector.status":
       return { connectors: state.connectors.map((item) => item.id === event.connectorId ? { ...item, status: event.status } : item) };
     case "pod.status":
@@ -1642,7 +1639,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             if (items.length) set((s) => ({ threads: items.reduce(upsert, s.threads) }));
           }).catch(() => {});
         }
-        if (routed.action === "ignore" || (!routed.runId && !routed.threadId && !routed.matchedRuleId)) {
+        if (!routed.runId && !routed.threadId) {
           get().notify(`${routed.task.key} parked in Backlog`);
         } else {
           get().notify(`${routed.task.key} created and dispatched`);

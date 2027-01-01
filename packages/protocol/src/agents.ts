@@ -2,7 +2,7 @@ import { z } from "zod";
 import { SkillEffort, SkillSlug } from "./skills";
 import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
-import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId, TriggerId } from "./ids";
+import { AgentId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId, TriggerId } from "./ids";
 import { TaskDomain } from "./work-graph";
 
 /** Direct API providers plus `acp`: a local ACP agent harness (no API key; it brings its own login). */
@@ -209,7 +209,6 @@ export const AgentRun = z.object({
   outputTokens: z.number().int().nonnegative().default(0),
   cachedTokens: z.number().int().nonnegative().default(0),
   estimatedCostUsd: z.number().nonnegative().default(0),
-  triggerEventId: EventId.optional(),
   /** What started it. Without `dueAt` and `topic` somebody asked for it ("run now"). */
   triggerId: TriggerId.optional(),
   /** For a trigger that is a time: when it was due. It begins at most `LATE_MS` after that. */

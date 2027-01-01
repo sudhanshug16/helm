@@ -8,7 +8,6 @@ import {
   decodeHlc,
   DEFAULT_MAIN_AGENT_ID,
   encodeHlc,
-  EventRoutingRule,
   formatTaskKey,
   globMatch,
   HelmServerFrame,
@@ -18,7 +17,6 @@ import {
   isPRReadyToShip,
   isQuietTime,
   isTerminalRunStatus,
-  matchRoutingRule,
   ModelConfig,
   newId,
   NOBODY,
@@ -196,22 +194,6 @@ describe("triggers", () => {
     expect(DaemonSystemMethods["triggers.save"].input.safeParse({ when: { kind: "cron", cron: "0 9 * * *" } }).success).toBe(false);
     expect(parseRpcParams("threads.setPod", { threadId: newId("thread"), podId: null })).toMatchObject({ only: true });
     expect(HubEventsDoneRequest.safeParse({ ids: Array(101).fill("evt") }).success).toBe(false);
-  });
-});
-
-describe("events", () => {
-  test("routing picks highest-priority enabled match for the source", () => {
-    const role = newId("agent");
-    const mk = (over: Partial<EventRoutingRule>) =>
-      EventRoutingRule.parse({ id: newId("rule"), name: "r", source: "slack", matchPattern: "**", targetRoleId: role, action: "wake_role", ...over });
-    const catchAll = mk({ name: "catch-all", priority: 0 });
-    const support = mk({ name: "support", matchPattern: "#support:**", priority: 10 });
-    const disabled = mk({ name: "off", matchPattern: "#support:**", priority: 100, enabled: false });
-    const gh = mk({ name: "gh", source: "github", priority: 50 });
-    const rules = [catchAll, support, disabled, gh];
-    expect(matchRoutingRule(rules, { source: "slack", channelOrRepo: "#support", summary: "help" })?.name).toBe("support");
-    expect(matchRoutingRule(rules, { source: "slack", channelOrRepo: "#random", summary: "hi" })?.name).toBe("catch-all");
-    expect(matchRoutingRule(rules, { source: "cron", channelOrRepo: "daily", summary: "x" })).toBeUndefined();
   });
 });
 

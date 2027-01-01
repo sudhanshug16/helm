@@ -228,7 +228,7 @@ describe("every sender", () => {
       if (method !== "board.dispatch") return new Promise(() => {});
       dispatches.push(params);
       if (!dropped) { dropped = true; throw new Error("Daemon request timed out."); }
-      return { task: store.get(params.taskId), matchedRuleId: newId("rule") };
+      return { task: store.get(params.taskId), threadId: newId("thread"), runId: newId("run") };
     }) as unknown as HelmState["callSystem"] });
     lose = "reply";
     const { container } = await dom.mount(<BoardView addFocus={0} />);

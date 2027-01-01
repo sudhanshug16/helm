@@ -36,9 +36,6 @@ export interface Lease {
 
 export type LeaseResult = { ok: true; lease: Lease } | { ok: false; reason: string; holder?: Lease };
 
-/** The lease whose holder is the mesh's sequencing authority and connector owner. */
-export const ANCHOR_LEASE = "anchor";
-
 const leaseFromRow = (r: LeaseRow): Lease => ({
   resourceKey: r.resource_key,
   holderPodId: r.holder_pod_id,
@@ -82,7 +79,6 @@ export class MeshRepository {
       tailscaleIp: input.tailscaleIp,
       capabilities: caps,
       status: input.status ?? "online",
-      isAnchor: false,
       lastHeartbeatAt: now,
       version: input.version ?? "0.0.0",
     });
@@ -130,14 +126,13 @@ export class MeshRepository {
     return r ? this.podFromRow(r) : undefined;
   }
 
-  /** `mesh.pods.list`: stale heartbeats read as `offline`; `isAnchor` reflects the live anchor lease. */
+  /** `mesh.pods.list`: stale heartbeats read as `offline`. */
   listPods(): { pods: PodNode[] } {
     return { pods: this.ctx.db.all<PodRow>("SELECT * FROM pods ORDER BY registered_at, id").map((r) => this.podFromRow(r)) };
   }
 
   private podFromRow(r: PodRow): PodNode {
     const stale = this.ctx.clock().getTime() - Date.parse(r.last_heartbeat_at) > this.offlineAfterMs;
-    const anchor = this.getLease(ANCHOR_LEASE);
     return compact({
       id: r.id as PodId,
       name: r.name,
@@ -145,7 +140,6 @@ export class MeshRepository {
       baseUrl: r.base_url,
       capabilities: parseJson<PodCapabilities>(r.capabilities_json, PodCapabilities.parse({ os: "linux", arch: "x64" })),
       status: stale ? "offline" : (r.status as PodStatus),
-      isAnchor: !!anchor && anchor.holderPodId === r.id,
       lastHeartbeatAt: r.last_heartbeat_at,
       version: r.version,
     });

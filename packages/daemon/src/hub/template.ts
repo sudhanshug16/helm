@@ -276,7 +276,7 @@ export async function applyHubMasterTemplate(
   const applied = new Set(prior?.appliedIds ?? []);
   const failures: HubTemplateChecklistItem[] = [];
   const counts = {
-    addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0,
+    addedWebApps: 0, addedMcpServers: 0,
     addedMemoryItems: 0, addedHabits: 0, addedDictionaryWords: 0, addedSnippets: 0, skippedExisting: 0,
   };
   const skip = (key: string) => {

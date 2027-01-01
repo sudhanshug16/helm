@@ -73,15 +73,17 @@ test("Slack hot-reloads synced config and local secret refs, with Socket Mode ow
     expect(calls).toContainEqual({ path: "/api/chat.postMessage", auth: "Bearer db-bot" });
 
     const lowerPod = PodId.parse("pod_00000000000000000000000001");
-    core.registerPod({ ...daemon.daemon.mesh.selfInfo(), id: lowerPod, name: "anchor", baseUrl: "http://127.0.0.1:1" });
-    expect(daemon.daemon.mesh.electAnchor()).toBe(lowerPod);
+    core.registerPod({ ...daemon.daemon.mesh.selfInfo(), id: lowerPod, name: "leader", baseUrl: "http://127.0.0.1:1" });
+    daemon.daemon.continuity.announceComputers();
+    expect(daemon.daemon.desk.leads()).toBe(false);
     expect(first.closed).toBe(true);
     expect(core.events.getConnector(id)?.status).toBe("disconnected");
     await daemon.rpc("secrets.set", { name: "app", value: "second-app" });
     expect(SlackSocket.instances).toHaveLength(1);
 
     core.unregisterPod(lowerPod);
-    expect(daemon.daemon.mesh.electAnchor()).toBe(core.podId);
+    daemon.daemon.continuity.announceComputers();
+    expect(daemon.daemon.desk.leads()).toBe(true);
     const second = await until(() => SlackSocket.instances[1]);
     second.hello();
     expect(calls).toContainEqual({ path: "/api/apps.connections.open", auth: "Bearer second-app" });
@@ -123,16 +125,11 @@ test("a deleted connector stays deleted when helmd starts again", async () => {
   }
 });
 
-test("routing.rules.delete, scoped threads.message, and unfiltered tasks.list counts are available over RPC", async () => {
+test("scoped threads.message and unfiltered tasks.list counts are available over RPC", async () => {
   const daemon = await startDaemon({ seedMainAgent: false });
   try {
     const core = daemon.daemon.core;
     const { role } = core.upsertRole({ role: HELM_ROLE });
-    const { rule } = await daemon.rpc("routing.rules.upsert", {
-      rule: { name: "Intake", source: "github", matchPattern: "**", targetRoleId: role.id, action: "create_task" },
-    });
-    expect(await daemon.rpc("routing.rules.delete", { id: rule.id })).toEqual({ ok: true });
-    expect(await daemon.rpc("routing.rules.list", {})).toEqual({ rules: [] });
 
     const task = core.createTask({ title: "Active" });
     const archived = core.createTask({ title: "Archived" });

@@ -29,7 +29,7 @@ const runId = "run_01C0NT1NV1TY00000000000000" as RunId;
 const role = { ...helmAgentTemplate(), id: "agt_00000000000000000000000001", createdAt: nowIso(), updatedAt: nowIso() } as AgentRole;
 
 const pod = (id: PodId, name: string, status: PodNode["status"] = "online"): PodNode => ({
-  id, name, baseUrl: `http://${name}.test:4242`, status, isAnchor: false, lastHeartbeatAt: nowIso(), version: "0.1.0",
+  id, name, baseUrl: `http://${name}.test:4242`, status, lastHeartbeatAt: nowIso(), version: "0.1.0",
   capabilities: { browsers: [], hasAndroidControl: false, hasT3: false, harnesses: [], os: "macos", arch: "arm64", labels: [] },
 });
 const chat = (over: Partial<Thread> = {}) => ({

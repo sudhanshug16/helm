@@ -360,7 +360,6 @@ test("only the originating chat announces requested work once, and only when awa
   const finish = (state: HelmState, job = origin) => receive(state, { type: "run.finished", run: { ...job, status: "completed" } });
   expect(finish(away).notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
   expect(finish(away).notices[0]!.at).toEqual({ place: "chat", id: main.id });
-  expect(finish(away, { ...origin, triggerEventId: newId("event") }).notices).toEqual([]);
   const hour = new Date().getUTCHours();
   expect(finish({ ...away, quiet: { ...initial.quiet, enabled: true, timezone: "UTC", startHour: hour, endHour: (hour + 2) % 24 } }).notices).toEqual([]);
 

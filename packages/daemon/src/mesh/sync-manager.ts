@@ -1,4 +1,4 @@
-import { ANCHOR_LEASE, receivedSyncProgress, REPLICATION_EVENT_LIMIT, type ApplyResult, type HelmCore, type SyncCursor } from "@helm/core";
+import { receivedSyncProgress, REPLICATION_EVENT_LIMIT, type ApplyResult, type HelmCore, type SyncCursor } from "@helm/core";
 import {
   isSyncActive,
   PodCapabilities,
@@ -167,13 +167,11 @@ export const verifyBody = (secret: string, body: string, signature: string | nul
 /**
  * Multi-pod sync over plain HTTP (Tailscale or any private network).
  *
- * Standalone mode (no peers) needs nothing: the pod registers itself and holds
- * the anchor lease. In mesh mode each tick heartbeats every peer (exchanging
- * pod info, browser capabilities and op-log cursors), pulls missing ops
- * (`GET /api/mesh/ops`), pushes ops the peer lacks (`POST /api/mesh/ops`) —
- * each only when the cursors show there is something to move —
- * and re-elects the anchor: the current holder while it stays online, else the
- * lowest online pod id — so a dead anchor fails over within one lease TTL.
+ * Standalone mode (no peers) needs nothing: the pod registers itself.
+ * In mesh mode each tick heartbeats every peer (exchanging pod info, browser
+ * capabilities and op-log cursors), pulls missing ops (`GET /api/mesh/ops`),
+ * and pushes ops the peer lacks (`POST /api/mesh/ops`) — each only when the
+ * cursors show there is something to move.
  * Every mesh body is HMAC-signed with the shared mesh token.
  */
 export class SyncManager implements BrowserPeerDirectory {
@@ -184,7 +182,6 @@ export class SyncManager implements BrowserPeerDirectory {
   private readonly tuning: SyncTuning;
   /** Last published progress per peer URL. */
   private readonly progress = new Map<string, PeerSyncProgress>();
-  private electedAnchor?: string;
   /** Pods pulling from us, by pod id: one pod can have several addresses, and several pods can share one. */
   private readonly pulls = new Map<string, PeerPull>();
 
@@ -205,7 +202,6 @@ export class SyncManager implements BrowserPeerDirectory {
       harnesses?: () => PodHarness[];
       logger: Logger;
       fetch?: typeof fetch;
-      onAnchorChanged?: () => void;
       /** Persist a peer learned from an authenticated heartbeat. */
       onPeerLearned?: (peer: { url: string; podId: string; podName: string }) => void;
       /** Owner removed this peer: do not re-learn it from heartbeats. */
@@ -311,7 +307,6 @@ export class SyncManager implements BrowserPeerDirectory {
 
   start(): void {
     this.registerSelf();
-    this.electAnchor();
     if (this.opts.tailscale) {
       void this.discoverTailscale();
       this.discoverTimer = setInterval(() => void this.discoverTailscale(), 60_000);
@@ -325,14 +320,13 @@ export class SyncManager implements BrowserPeerDirectory {
   }
 
   /**
-   * One full round: self heartbeat, all peers heartbeat + sync, anchor election. A peer still syncing from an
+   * One full round: self heartbeat, all peers heartbeat + sync. A peer still syncing from an
    * earlier round is left to finish: on a slow link that takes minutes, and must not hold up the other peers.
    */
   async tick(): Promise<void> {
     this.registerSelf();
     const idle = [...this.peers.values()].filter((p) => !p.running);
     await Promise.all(idle.map((p) => this.syncPeer(p).done.catch(() => undefined)));
-    this.electAnchor();
   }
 
   /* ------------------------------ transport ------------------------------ */
@@ -730,10 +724,7 @@ export class SyncManager implements BrowserPeerDirectory {
     if (!peer) throw new MeshPeerError(`${baseUrl} is not a peer of this pod.`, "protocol");
     this.registerSelf();
     const run = this.syncPeer(peer, true);
-    const done = run.done.then((stats) => {
-      this.electAnchor();
-      return { ...stats, podId: peer.podId, podName: peer.podName };
-    });
+    const done = run.done.then((stats) => ({ ...stats, podId: peer.podId, podName: peer.podName }));
     done.catch(() => undefined);
     return { handshake: run.handshake, done, progress: () => ({ ...run.progress }) };
   }
@@ -751,7 +742,6 @@ export class SyncManager implements BrowserPeerDirectory {
         }
       }),
     );
-    this.electAnchor();
     return out;
   }
 
@@ -891,49 +881,6 @@ export class SyncManager implements BrowserPeerDirectory {
     if (applied > 0) {
       for (const progress of receivedSyncProgress(received, applied, iso(Date.now()))) this.emit(progress);
     }
-  }
-
-  /* ------------------------------- anchor --------------------------------- */
-
-  /**
-   * Deterministic anchor election over this pod's view of online pods: the
-   * lowest online pod id holds the anchor lease. Every pod converges on the
-   * same holder once heartbeats agree; when the holder stops heartbeating it
-   * drops out of the online set and the next-lowest pod takes over. The lease
-   * (with its fence token) is recorded locally so guarded work can check it.
-   */
-  electAnchor(): string {
-    const core = this.opts.core;
-    const online = new Set(
-      core
-        .listPods()
-        .pods.filter((p) => p.status !== "offline")
-        .map((p) => p.id as string),
-    );
-    online.add(core.podId);
-    const desired = [...online].sort()[0] as string;
-    const ttl = Math.max(this.opts.intervalMs * 3, 15_000);
-    const current = core.getLease(ANCHOR_LEASE);
-    if (current && current.holderPodId === desired) {
-      core.renewLease(ANCHOR_LEASE, desired, current.fenceToken, ttl);
-    } else {
-      if (current) core.releaseLease(ANCHOR_LEASE, current.holderPodId, current.fenceToken);
-      const r = core.acquireLease(ANCHOR_LEASE, desired, ttl);
-      if (r.ok && current) this.opts.logger.info("anchor changed", { from: current.holderPodId, to: desired, fence: r.lease.fenceToken });
-    }
-    if (this.electedAnchor !== desired) {
-      this.electedAnchor = desired;
-      this.opts.onAnchorChanged?.();
-    }
-    return desired;
-  }
-
-  anchorPodId(): string | undefined {
-    return this.opts.core.getLease(ANCHOR_LEASE)?.holderPodId;
-  }
-
-  isAnchor(): boolean {
-    return (this.anchorPodId() ?? this.electAnchor()) === this.opts.core.podId;
   }
 
   /* --------------------------- browser directory -------------------------- */

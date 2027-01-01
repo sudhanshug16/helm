@@ -7,7 +7,6 @@ import {
   TERMINAL_RUN_STATUSES,
   type AgentId,
   type AgentRun,
-  type EventId,
   type MessageId,
   type PodId,
   type RunId,
@@ -36,7 +35,6 @@ interface RunRow {
   output_tokens: number;
   cached_tokens: number;
   estimated_cost_usd: number;
-  trigger_event_id: string | null;
   trigger_id: string | null;
   due_at: string | null;
   topic: string | null;
@@ -63,7 +61,6 @@ const runFromRow = (r: RunRow): AgentRun =>
     outputTokens: r.output_tokens,
     cachedTokens: r.cached_tokens,
     estimatedCostUsd: r.estimated_cost_usd,
-    triggerEventId: opt(r.trigger_event_id) as EventId | undefined,
     triggerId: opt(r.trigger_id) as TriggerId | undefined,
     dueAt: opt(r.due_at),
     topic: opt(r.topic),
@@ -81,7 +78,6 @@ export interface NewRunInput {
   threadId: string;
   taskId?: string;
   model?: string;
-  triggerEventId?: string;
   triggerId?: TriggerId;
   dueAt?: string;
   topic?: string;
@@ -175,7 +171,6 @@ export class RunRepository {
       output_tokens: 0,
       cached_tokens: 0,
       estimated_cost_usd: 0,
-      trigger_event_id: input.triggerEventId ?? null,
       trigger_id: input.triggerId,
       due_at: input.dueAt,
       topic: input.topic,
@@ -314,12 +309,6 @@ export class RunRepository {
   /** The newest due time of a trigger that has a run, however that ended. */
   lastDue(triggerId: string): string | undefined {
     return this.ctx.db.get<{ due_at: string | null }>("SELECT MAX(due_at) AS due_at FROM agent_runs WHERE trigger_id = ?", triggerId)?.due_at ?? undefined;
-  }
-
-  /** The run an event started, if any. */
-  forEvent(eventId: string): AgentRun | undefined {
-    const r = this.ctx.db.get<RunRow>("SELECT * FROM agent_runs WHERE trigger_event_id = ? ORDER BY created_at, rowid LIMIT 1", eventId);
-    return r ? runFromRow(r) : undefined;
   }
 
   /**

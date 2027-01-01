@@ -67,7 +67,6 @@ export interface DaemonConfig {
   webDir?: string;
   /** Slack connector (secrets are `env:` / `secret:` references or raw env values read at startup). */
   slack: {
-    signingSecret?: string;
     botToken?: string;
     appToken?: string;
     ownerUserId?: string;
@@ -75,7 +74,7 @@ export interface DaemonConfig {
     apiBaseUrl: string;
     socketMode: boolean;
   };
-  github: { webhookSecret?: string; reviewerLogin?: string };
+  github: { reviewerLogin?: string };
 }
 
 export type DaemonConfigInput = Partial<Omit<DaemonConfig, "slack" | "github" | "meshTokenPinned">> & {
@@ -177,7 +176,6 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
     logLevel: input.logLevel ?? ((env.HELM_LOG_LEVEL as LogLevel | undefined) ?? "info"),
     webDir: input.webDir ?? (env.HELM_WEB_DIR?.trim() || undefined),
     slack: {
-      signingSecret: input.slack?.signingSecret ?? env.SLACK_SIGNING_SECRET,
       botToken: input.slack?.botToken ?? env.SLACK_BOT_TOKEN,
       appToken: input.slack?.appToken ?? env.SLACK_APP_TOKEN,
       ownerUserId: input.slack?.ownerUserId ?? env.HELM_SLACK_OWNER_ID,
@@ -186,7 +184,6 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
       socketMode: input.slack?.socketMode ?? bool(env.HELM_SLACK_SOCKET_MODE, !!(input.slack?.appToken ?? env.SLACK_APP_TOKEN)),
     },
     github: {
-      webhookSecret: input.github?.webhookSecret ?? env.GITHUB_WEBHOOK_SECRET,
       reviewerLogin: (input.github?.reviewerLogin ?? env.HELM_GITHUB_REVIEWER_LOGIN)?.trim().toLowerCase(),
     },
   };
