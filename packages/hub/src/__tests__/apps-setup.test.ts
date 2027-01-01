@@ -150,7 +150,7 @@ describe("Company Setup: releases, accidental wipe guard, rollback, secret strip
     const emptyDoc: SetupDoc = { schemaVersion: 1, name: "Laundry Co Setup", description: "", items: [] };
     const refusedHttp = await reqJson(hub, "POST", "/api/setup/release", {
       token: admin.key,
-      body: { doc: emptyDoc, words: "Oops wiped" },
+      body: { doc: emptyDoc, baseRelease: 1, words: "Oops wiped" },
     });
     expect(refusedHttp.status).toBe(409);
     expect(refusedHttp.json.requiresConfirmation).toBe(true);
@@ -185,7 +185,7 @@ describe("Company Setup: releases, accidental wipe guard, rollback, secret strip
     // 4. Admin confirms accidental wipe via HTTP -> lands as r2 (0 items).
     const wiped = await reqJson(hub, "POST", "/api/setup/release", {
       token: admin.key,
-      body: { doc: emptyDoc, words: "Removed everything", confirmRemovals: true },
+      body: { doc: emptyDoc, baseRelease: 1, words: "Removed everything", confirmRemovals: true },
     });
     expect(wiped.status).toBe(201);
     expect(wiped.json).toMatchObject({ ok: true, release: 2, itemCount: 0 });

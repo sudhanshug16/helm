@@ -13,7 +13,7 @@ import { AppPageRenderer } from "../../src/components/apps/AppPageRenderer";
 import { ChangeAppSheet } from "../../src/components/apps/ChangeAppSheet";
 import { ConfirmActionSheet, type PendingConfirmState } from "../../src/components/apps/ConfirmActionSheet";
 import { HistorySheet } from "../../src/components/apps/HistorySheet";
-import { AppNewsBanner, QuestionsCard } from "../../src/components/apps/NewsAndConflicts";
+import { AppHeldBackBanner, AppNewsBanner, QuestionsCard } from "../../src/components/apps/NewsAndConflicts";
 import {
   loadAppDocCache, loadAppPageCache, saveAppDocCache, saveAppPageCache,
 } from "../../src/components/apps/offline-cache";
@@ -584,14 +584,14 @@ export default function AppInUseScreen() {
     setFeedback({ text: "Undid the last change." });
   }
 
-  async function handleCheckUpdates() {
+  async function handleCheckUpdates(force = false) {
     setMoreOpen(false);
     if (!online) {
       setFeedback({ text: "You're offline. Updates can be checked once your computer reconnects.", error: true });
       return;
     }
     try {
-      const res = await pod.appsApi().updateCheck({ appId });
+      const res = await pod.appsApi().updateCheck({ appId, ...(force ? { force: true } : {}) });
       await loadApp();
       if (res.updated.includes(appId)) setFeedback({ text: "Updated to the newest version." });
       else if (res.conflicts.includes(appId)) setFeedback({ text: "New update ready — answer the question at the top." });
@@ -779,7 +779,7 @@ export default function AppInUseScreen() {
             </View>
           ) : null}
 
-          {/* Compact one-line News & Question above the page (never on a record's page) */}
+          {/* Compact one-line News, Held-back & Question above the page (never on a record's page) */}
           {!isRecordPage && summary?.news && !summary.news.dismissedAt ? (
             <AppNewsBanner
               news={summary.news}
@@ -787,6 +787,14 @@ export default function AppInUseScreen() {
               onSeeHistory={() => setHistoryOpen(true)}
               onGoBack={() => setHistoryOpen(true)}
               onDismiss={() => void handleDismissNews()}
+            />
+          ) : null}
+
+          {!isRecordPage && summary?.origin?.heldBackFromRelease !== undefined ? (
+            <AppHeldBackBanner
+              origin={summary.origin}
+              offline={isOffline}
+              onUpdate={() => void handleCheckUpdates(true)}
             />
           ) : null}
 

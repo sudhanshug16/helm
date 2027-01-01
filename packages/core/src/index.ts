@@ -25,7 +25,6 @@ export * from "./repositories/events";
 export * from "./repositories/triggers";
 export * from "./repositories/mesh";
 export * from "./repositories/automations";
-export * from "./repositories/app-blobs";
 export * from "./repositories/apps";
 export * from "./repositories/studio-migrate";
 export * from "./repositories/issues";

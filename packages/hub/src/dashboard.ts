@@ -328,6 +328,7 @@ const SCRIPT = `
       err.status = res.status;
       err.issues = json.issues || null;
       err.canForget = json.canForget === true;
+      err.data = json;
       throw err;
     }
     return json;
@@ -1862,19 +1863,55 @@ const SCRIPT = `
       if (act === "open-review") {
         var diff = HelmSetup.computeDiff(setup.saved, setup.draft, setup.peopleCounts);
         setup.reviewOpen = true; setup.pickerOpen = false; setup.previewOpen = false;
-        setup.confirmRemovals = false; setup.releaseError = "";
+        setup.confirmRemovals = false; setup.releaseError = ""; setup.clashes = [];
         setup.releaseWords = diff.autoSummary;
         return paintSetup();
       }
-      if (act === "close-review") { setup.reviewOpen = false; return paintSetup(); }
+      if (act === "close-review") { setup.reviewOpen = false; setup.clashes = []; return paintSetup(); }
+      if (act === "resolve-clash-theirs") {
+        var curItems = (setup.conflictCurrentItems || []).map(HelmSetup.normalizeItem);
+        var mergedItems = (setup.conflictMergedItems || curItems).map(HelmSetup.normalizeItem);
+        setup.release = Number(setup.conflictCurrentRelease || setup.release);
+        setup.saved = curItems;
+        setup.draft = JSON.parse(JSON.stringify(mergedItems));
+        setup.clashes = []; setup.releaseError = ""; setup.pendingRequestId = null; setup.pendingRequestFp = null;
+        setup.notice = "Loaded Release " + setup.release + " and kept your other edits. Review and release when ready.";
+        return paintSetup();
+      }
+      if (act === "resolve-clash-mine") {
+        var curItemsM = (setup.conflictCurrentItems || []).map(HelmSetup.normalizeItem);
+        var clashKeys = {};
+        (setup.clashes || []).forEach(function (c) { clashKeys[c.key] = true; });
+        var draftByKey = {};
+        setup.draft.forEach(function (it) { draftByKey[HelmSetup.itemKey(it)] = it; });
+        var baseMerged = (setup.conflictMergedItems || curItemsM).map(HelmSetup.normalizeItem);
+        var nextDraft = baseMerged.filter(function (it) { return !clashKeys[HelmSetup.itemKey(it)]; });
+        Object.keys(clashKeys).forEach(function (k) {
+          if (draftByKey[k]) nextDraft.push(JSON.parse(JSON.stringify(draftByKey[k])));
+        });
+        setup.release = Number(setup.conflictCurrentRelease || setup.release);
+        setup.saved = curItemsM;
+        setup.draft = nextDraft;
+        setup.clashes = []; setup.releaseError = ""; setup.pendingRequestId = null; setup.pendingRequestFp = null;
+        setup.notice = "Updated base to Release " + setup.release + " keeping your choices. Click Release to save.";
+        return paintSetup();
+      }
       if (act === "release-now") {
         var curDiff = HelmSetup.computeDiff(setup.saved, setup.draft, setup.peopleCounts);
         if (curDiff.removed.length && !setup.confirmRemovals) return;
-        setup.releasing = true; setup.releaseError = ""; paintSetup();
+        setup.releasing = true; setup.releaseError = ""; setup.clashes = []; paintSetup();
         try {
           var words = (setup.releaseWords || curDiff.autoSummary || "Updated company setup").trim();
+          var wireItems = setup.draft.map(HelmSetup.toWireItem);
+          var fp = JSON.stringify({ baseRelease: setup.release, items: wireItems, words: words });
+          if (setup.pendingRequestFp !== fp || !setup.pendingRequestId) {
+            setup.pendingRequestFp = fp;
+            setup.pendingRequestId = "setup_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+          }
           var savedRes = await api("PUT", "/api/setup", {
-            items: setup.draft.map(HelmSetup.toWireItem),
+            baseRelease: setup.release,
+            requestId: setup.pendingRequestId,
+            items: wireItems,
             words: words,
             confirmRemovals: !!setup.confirmRemovals,
           });
@@ -1884,11 +1921,22 @@ const SCRIPT = `
           setup.saved = (savedRes.items || setup.draft).map(HelmSetup.normalizeItem);
           setup.draft = JSON.parse(JSON.stringify(setup.saved));
           setup.reviewOpen = false; setup.confirmRemovals = false; setup.editOpen = {};
-          setup.notice = "Released Release " + setup.release + " to the company.";
+          setup.clashes = []; setup.pendingRequestId = null; setup.pendingRequestFp = null;
+          setup.notice = savedRes.merged
+            ? "Released Release " + setup.release + " to the company (combined with changes made meanwhile)."
+            : "Released Release " + setup.release + " to the company.";
           toast("Company setup released");
           api("GET", "/api/setup/releases?limit=25").then(function (r) { setup.releases = r.releases || []; paintSetup(); }).catch(function () {});
         } catch (err) {
-          setup.releaseError = err.message || "Could not release setup.";
+          if (err && err.status === 409 && err.data && err.data.conflict) {
+            setup.clashes = err.data.clashes || [];
+            setup.conflictCurrentRelease = Number(err.data.currentRelease || setup.release);
+            setup.conflictCurrentItems = err.data.currentItems || [];
+            setup.conflictMergedItems = err.data.mergedNonConflictingItems || err.data.currentItems || [];
+            setup.releaseError = err.message || "Someone else changed the same items while you were editing.";
+          } else {
+            setup.releaseError = err.message || "Could not release setup.";
+          }
         } finally {
           setup.releasing = false;
           paintSetup();
@@ -1915,12 +1963,17 @@ const SCRIPT = `
         var targetRel = Number(el.dataset.release);
         setup.releasing = true; paintSetup();
         try {
-          var rb = await api("POST", "/api/setup/rollback", { release: targetRel });
+          var rbKey = "rb_" + setup.release + "_" + targetRel;
+          if (setup.pendingRollbackKey !== rbKey || !setup.pendingRollbackId) {
+            setup.pendingRollbackKey = rbKey;
+            setup.pendingRollbackId = "rb_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+          }
+          var rb = await api("POST", "/api/setup/rollback", { release: targetRel, requestId: setup.pendingRollbackId });
           setup.release = Number(rb.release || (setup.release + 1));
           setup.at = rb.at || new Date().toISOString();
           setup.saved = (rb.items || []).map(HelmSetup.normalizeItem);
           setup.draft = JSON.parse(JSON.stringify(setup.saved));
-          setup.rollbackConfirm = null;
+          setup.rollbackConfirm = null; setup.pendingRollbackId = null; setup.pendingRollbackKey = null;
           setup.notice = "Went back to Release " + targetRel + " (now Release " + setup.release + ").";
           toast("Restored Release " + targetRel);
           api("GET", "/api/setup/releases?limit=25").then(function (r) { setup.releases = r.releases || []; paintSetup(); }).catch(function () {});
@@ -1963,8 +2016,14 @@ const SCRIPT = `
         appsSt.decisionDraft[id] = draft;
         paintApps();
         try {
+          var decFp = act + "|" + (draft.word || "").trim() + "|" + (act === "approve" ? !!draft.trustAuthor : false);
+          if (draft.requestFp !== decFp || !draft.requestId) {
+            draft.requestFp = decFp;
+            draft.requestId = "dec_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+          }
           await api("POST", "/api/approvals/" + encodeURIComponent(id) + "/decide", {
             approve: act === "approve",
+            requestId: draft.requestId,
             word: (draft.word || "").trim() || undefined,
             trustAuthor: act === "approve" ? !!draft.trustAuthor : false,
           });

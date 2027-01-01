@@ -1,13 +1,14 @@
 import { Hono } from "hono";
 import { z } from "zod";
 import { effectiveAppRole, isEditor, principalUser, type HubEnv } from "../auth";
-import { gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
+import { extractRequestId, gitSetupRepoUrl, intParam, parseJsonBody, type HubContext } from "../context";
 import {
   AppForbiddenError,
   AppNotFoundError,
   AppValidationError,
   SetupDocSchema,
   SetupItemSchema,
+  SetupMergeConflictError,
   SetupRemovalConfirmError,
   canonicalSetupDoc,
   diffSetupDocs,
@@ -36,6 +37,8 @@ const PreviewBodySchema = z.union([
 
 const ReleaseBodySchema = z.object({
   doc: z.unknown(),
+  baseRelease: z.number().int().nonnegative().optional(),
+  requestId: z.string().trim().min(1).max(160).optional(),
   words: z.string().trim().max(500).optional(),
   confirmRemovals: z.boolean().optional(),
 });
@@ -48,11 +51,13 @@ const GiveBodySchema = z.object({
   must: z.boolean().optional(),
   locked: z.array(z.string().trim().min(1).max(160)).max(50).optional(),
   data: z.record(z.string(), z.unknown()),
+  requestId: z.string().trim().min(1).max(160).optional(),
   words: z.string().trim().max(500).optional(),
 });
 
 const RollbackBodySchema = z.object({
   release: z.number().int().positive(),
+  requestId: z.string().trim().min(1).max(160).optional(),
   words: z.string().trim().max(500).optional(),
 });
 
@@ -190,6 +195,8 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
       items: z.array(SetupItemSchema).max(500).optional(),
       name: z.string().trim().min(1).max(120).optional(),
       description: z.string().max(2000).optional(),
+      baseRelease: z.number().int().nonnegative().optional(),
+      requestId: z.string().trim().min(1).max(160).optional(),
       words: z.string().trim().max(500).optional(),
       confirmRemovals: z.boolean().optional(),
     });
@@ -211,17 +218,22 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!nextDoc) return c.json({ error: "Provide `items` or `doc`." }, 400);
 
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const res = await releaseSetupLocked(ctx, {
         doc: nextDoc,
+        baseRelease: body.data.baseRelease,
+        requestId,
         words: body.data.words,
         confirmRemovals: body.data.confirmRemovals,
         principal,
         authorUser,
       });
-      ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
-        user: authorUser,
-        detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
-      });
+      if (!res.replayed) {
+        ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
+          user: authorUser,
+          detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
+        });
+      }
       return c.json({
         ok: true,
         release: res.release.number,
@@ -233,8 +245,24 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
         items: res.doc.items,
         diff: res.diff,
         doc: res.doc,
+        ...(res.merged ? { merged: true, mergedFromRelease: res.mergedFromRelease } : {}),
       });
     } catch (err) {
+      if (err instanceof SetupMergeConflictError) {
+        return c.json(
+          {
+            error: err.message,
+            conflict: true,
+            currentRelease: err.currentRelease,
+            baseRelease: err.baseRelease,
+            clashes: err.clashes,
+            currentItems: err.currentDoc.items,
+            currentDoc: err.currentDoc,
+            mergedNonConflictingItems: err.mergedNonConflictingItems,
+          },
+          409,
+        );
+      }
       if (err instanceof SetupRemovalConfirmError) {
         return c.json({ error: err.message, requiresConfirmation: true, diff: err.diff }, 409);
       }
@@ -289,17 +317,22 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     const authorUser = principalUser(principal);
 
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const res = await releaseSetupLocked(ctx, {
         doc: body.data.doc,
+        baseRelease: body.data.baseRelease,
+        requestId,
         words: body.data.words,
         confirmRemovals: body.data.confirmRemovals,
         principal,
         authorUser,
       });
-      ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
-        user: authorUser,
-        detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
-      });
+      if (!res.replayed) {
+        ctx.auth.audit(c, `Released company setup (r${res.release.number})`, {
+          user: authorUser,
+          detail: `+${res.diff.added.length} ~${res.diff.changed.length} -${res.diff.removedCount}`,
+        });
+      }
       return c.json(
         {
           ok: true,
@@ -310,10 +343,26 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
           itemCount: res.release.itemCount,
           diff: res.diff,
           doc: res.doc,
+          ...(res.merged ? { merged: true, mergedFromRelease: res.mergedFromRelease } : {}),
         },
         201,
       );
     } catch (err) {
+      if (err instanceof SetupMergeConflictError) {
+        return c.json(
+          {
+            error: err.message,
+            conflict: true,
+            currentRelease: err.currentRelease,
+            baseRelease: err.baseRelease,
+            clashes: err.clashes,
+            currentItems: err.currentDoc.items,
+            currentDoc: err.currentDoc,
+            mergedNonConflictingItems: err.mergedNonConflictingItems,
+          },
+          409,
+        );
+      }
       if (err instanceof SetupRemovalConfirmError) {
         return c.json({ error: err.message, requiresConfirmation: true, diff: err.diff }, 409);
       }
@@ -332,6 +381,7 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     const authorUser = principalUser(principal);
 
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const res = await giveSetupItemLocked(ctx, {
         item: {
           kind: body.data.kind,
@@ -342,14 +392,17 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
           locked: body.data.locked ?? [],
           data: body.data.data,
         },
+        requestId,
         words: body.data.words,
         principal,
         authorUser,
       });
-      ctx.auth.audit(c, `Added ${res.item.kind}:${res.item.id} to company setup (r${res.release.number})`, {
-        user: authorUser,
-        detail: res.item.label,
-      });
+      if (!res.replayed) {
+        ctx.auth.audit(c, `Added ${res.item.kind}:${res.item.id} to company setup (r${res.release.number})`, {
+          user: authorUser,
+          detail: res.item.label,
+        });
+      }
       return c.json(
         {
           ok: true,
@@ -378,16 +431,20 @@ export function setupRoutes(ctx: HubContext): Hono<HubEnv> {
     const authorUser = principalUser(principal);
 
     try {
+      const requestId = extractRequestId(c.req.raw, body.data.requestId);
       const res = await rollbackSetupLocked(ctx, {
         targetRelease: body.data.release,
+        requestId,
         words: body.data.words,
         principal,
         authorUser,
       });
-      ctx.auth.audit(c, `Rolled back company setup to r${res.rolledBackTo} (as r${res.release.number})`, {
-        user: authorUser,
-        detail: `${res.release.itemCount} item(s)`,
-      });
+      if (!res.replayed) {
+        ctx.auth.audit(c, `Rolled back company setup to r${res.rolledBackTo} (as r${res.release.number})`, {
+          user: authorUser,
+          detail: `${res.release.itemCount} item(s)`,
+        });
+      }
       return c.json({
         ok: true,
         release: res.release.number,

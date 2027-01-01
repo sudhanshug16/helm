@@ -412,6 +412,7 @@ class RealHubAdapter implements FuzzHubDriver {
       data: (i.data && typeof i.data === "object" && !Array.isArray(i.data) ? i.data : { value: i.data }) as Record<string, unknown>,
     }));
     const res = await this.adminCall("PUT", "/api/setup", {
+      baseRelease: this.setupCount,
       items: wireItems,
       words,
       confirmRemovals: true,

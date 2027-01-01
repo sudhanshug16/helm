@@ -10,17 +10,17 @@ import {
   applyStudioEdit,
   canonicalJson,
   createBlankApp,
+  deterministicId,
   hashAppDoc,
   newId,
   sha256Hex,
   staticCheckApp,
   type StudioEdit,
+  type ThreadId,
 } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
-import { APP_INLINE_DOC_BYTES, FileAppBlobStore } from "../repositories/app-blobs";
-import { baseVersionId } from "../repositories/apps";
-import { getLocalMeta } from "../repositories/settings";
+import { APP_INLINE_DOC_BYTES, baseVersionId } from "../repositories/apps";
 import { migrateLegacyStudioData } from "../repositories/studio-migrate";
 import { syncPair, testClock } from "./helpers";
 
@@ -178,7 +178,7 @@ describe("Migration 23 & repositories", () => {
     expect(core.apps.get(appId, { includeDeleted: true })?.deletedAt).toBeTruthy();
   });
 
-  test("stores large documents (>16 KB) in blob store with doc_json = NULL so op_log stays small", () => {
+  test("stores large documents (>16 KB) compressed inline in doc_json so they sync without separate blob files, and rejects oversized docs in plain words", () => {
     const dir = mkTempDir();
     const core = new HelmCore({ path: join(dir, "helm.db") });
     openCores.push(core);
@@ -191,21 +191,34 @@ describe("Migration 23 & repositories", () => {
       "SELECT doc_hash, doc_json FROM app_versions WHERE id = ?",
       version.id,
     );
-    expect(rawRow?.doc_json).toBeNull();
-    expect(core.appBlobs.has(version.docHash)).toBe(true);
-    expect(existsSync(join(dir, "app-blobs", `${version.docHash}.json`))).toBe(true);
+    expect(rawRow?.doc_json?.startsWith("gz+b64:")).toBe(true);
+    expect(Buffer.byteLength(rawRow!.doc_json!, "utf8")).toBeLessThan(Buffer.byteLength(JSON.stringify(doc), "utf8"));
+    expect(existsSync(join(dir, "app-blobs"))).toBe(false);
 
-    // op_log payload for app_versions must stay tiny (no huge doc_json embedded).
-    const opRow = core.db.get<{ payload_json: string }>(
-      "SELECT payload_json FROM op_log WHERE entity_id = ?",
-      version.id,
-    );
-    expect(opRow).toBeDefined();
-    expect(Buffer.byteLength(opRow!.payload_json, "utf8")).toBeLessThan(2048);
-
-    // Transparently reads back the full doc from blob store.
+    // Transparently reads back the full doc.
     const loaded = core.apps.getDoc(appId);
     expect(loaded?.components.cmp_blk06).toMatchObject({ label: "Section 6" });
+
+    // Syncing op_log to a second computer transfers the full large doc cleanly.
+    const podB = new HelmCore({ podId: newId("pod") });
+    openCores.push(podB);
+    syncPair(core, podB);
+    expect(podB.apps.getDoc(appId)?.components.cmp_blk06).toMatchObject({ label: "Section 6" });
+
+    // Hard limit rejects oversized apps in plain words.
+    const hugeAppId = "app_HUGEDOC1" as AppId;
+    const blank = createBlankApp({ id: hugeAppId, name: "Huge App" });
+    const hugeOps: StudioEdit["ops"] = [];
+    for (let i = 1; i <= 6; i++) {
+      hugeOps.push({
+        op: "addComponent",
+        pageId: blank.homePageId,
+        componentId: `cmp_huge0${i}`,
+        component: { type: "code", title: `Code ${i}`, html: "x".repeat(190_000), fallback: "big" },
+      });
+    }
+    const hugeDoc = editDoc(blank, hugeOps);
+    expect(() => core.apps.create({ doc: hugeDoc })).toThrow(/too large to save and sync/i);
   });
 });
 
@@ -242,7 +255,7 @@ describe("Undo, goBack, and pruning", () => {
     expect(core.apps.listVersions(appId)).toHaveLength(5);
   });
 
-  test("pruneVersions keeps newest N plus always keeps base snapshots, head, published, and removes orphan blobs", () => {
+  test("pruneVersions keeps newest N plus always keeps base snapshots, head, and published", () => {
     const dir = mkTempDir();
     const time = testClock("2026-12-20T09:00:00.000Z");
     const core = new HelmCore({ path: join(dir, "helm.db"), clock: time.clock });
@@ -255,7 +268,7 @@ describe("Undo, goBack, and pruning", () => {
     const first = core.apps.create({ doc: baseDoc, origin, publish: true, words: "Installed" });
     const baseVer = core.apps.putBaseSnapshot(appId, origin, baseDoc, "Company release 1");
 
-    // Create 12 versions with >16 KB docs so each writes a distinct blob.
+    // Create 12 versions with >16 KB docs.
     let prevDoc = first.doc;
     for (let i = 1; i <= 12; i++) {
       time.advance(1_000);
@@ -264,15 +277,13 @@ describe("Undo, goBack, and pruning", () => {
     }
 
     // Prune keeping only newest 5 non-base versions.
-    const { pruned, blobsRemoved } = core.apps.pruneVersions(appId, 5);
+    const { pruned } = core.apps.pruneVersions(appId, 5);
     expect(pruned).toBe(7); // 13 total non-base -> keep 5 newest + published (first) = 6 kept, 7 pruned
-    expect(blobsRemoved).toBe(7);
 
     // Base snapshot, published version, and head must all survive.
     expect(core.apps.getVersion(baseVer.id)).toBeDefined();
     expect(core.apps.getVersion(first.version.id)).toBeDefined();
     expect(core.apps.getDoc(appId)?.name).toBe("Big App rev 12");
-    expect(new FileAppBlobStore(join(dir, "app-blobs")).has(baseVer.docHash)).toBe(true);
   });
 });
 
@@ -551,10 +562,10 @@ describe("One-time Studio data migration", () => {
     expect(versions).toHaveLength(2);
     expect(versions.map((v) => v.words)).toEqual(["Added logo", "Created Legacy Board"]);
 
-    // Legacy Ask turns preserved in local_meta.
-    const savedTurns = JSON.parse(getLocalMeta({ db: core.db }, `studio_legacy_turns:${appId}`) ?? "[]");
-    expect(savedTurns).toHaveLength(1);
-    expect(savedTurns[0].prompt).toBe("Add logo");
+    // Legacy Ask turns migrated into the app page's canonical chat thread.
+    const pageThreadId = deterministicId("thread", `app:${appId}:page:pg_home`) as ThreadId;
+    const transcript = core.threads.transcript(pageThreadId);
+    expect(transcript.map((m) => m.content)).toEqual(["Add logo", "Done"]);
 
     // Mesh-only app also imported.
     expect(core.apps.getDoc(meshOnlyId)?.name).toBe("Mesh Synced");

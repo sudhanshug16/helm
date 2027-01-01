@@ -489,9 +489,24 @@ function makeFakeAppsApi(seed: {
         message: input.audience === "everybody" ? "Shared with everybody in FreshFold." : "Listed under More from the company.",
       };
     },
-    async updateCheck() {
-      calls.push("apps.updateCheck");
-      return { checked: store.size, updated: [], conflicts: [] };
+    async updateCheck(input = {}) {
+      calls.push(input.force ? `apps.updateCheck:force:${input.appId ?? ""}` : "apps.updateCheck");
+      const updated: AppId[] = [];
+      if (input.force && input.appId) {
+        const entry = store.get(input.appId);
+        if (entry?.summary.origin) {
+          entry.summary = {
+            ...entry.summary,
+            origin: {
+              hubAppId: entry.summary.origin.hubAppId,
+              release: entry.summary.origin.offeredRelease ?? entry.summary.origin.heldBackFromRelease ?? entry.summary.origin.release,
+              baseHash: entry.summary.origin.baseHash,
+            },
+          };
+          updated.push(input.appId);
+        }
+      }
+      return { checked: store.size, updated, conflicts: [] };
     },
     async resolveConflict(input) {
       calls.push(`apps.resolveConflict:${input.appId}:${input.answers[0]?.choice}`);
@@ -1112,5 +1127,42 @@ describe("Interactive journey & failure recovery (happy-dom)", () => {
     await click(button(view.container, "Save now"));
     expect(calls).toContain(`apps.saveDoc:${serverDoc.id}`);
     expect(readWorkingCopy(serverDoc.id)).toBeUndefined();
+  });
+
+  test("shows held-back version notice with Update button and clears it on forced update", async () => {
+    const doc = makeLateOrdersDoc({ revision: 1 });
+    const summary = makeSummary(doc, {
+      origin: {
+        hubAppId: "late-orders" as HubAppId,
+        release: 1,
+        baseHash: hashAppDoc(doc),
+        heldBackFromRelease: 2,
+        offeredRelease: 3,
+      },
+    });
+    const { api, calls } = makeFakeAppsApi({ apps: [{ summary, doc }] });
+
+    const view = await dom.mount(
+      <AppShell
+        api={api}
+        initialSummary={summary}
+        initialDoc={doc}
+        initialVersionId={summary.headVersionId}
+        initialPageData={makeLaundryPageData(doc)}
+        now={NOW}
+        onBack={() => {}}
+        onDeleted={() => {}}
+        onChanged={() => {}}
+      />,
+    );
+
+    const banner = view.container.querySelector("[data-app-held-back-banner]");
+    expect(banner).toBeTruthy();
+    expect(banner?.textContent).toContain("You went back from version 2.");
+    expect(banner?.textContent).toContain("Version 3 is available.");
+
+    await click(button(banner!, "Update"));
+    expect(calls).toContain(`apps.updateCheck:force:${doc.id}`);
+    expect(view.container.querySelector("[data-app-held-back-banner]")).toBeNull();
   });
 });

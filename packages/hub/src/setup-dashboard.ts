@@ -620,6 +620,19 @@ var HelmSetup = (function () {
 
       body += '<label class="st-field-lbl"><span>Plain-English note for teammates (shown in "What\u2019s new")</span>' +
         '<input class="field" data-setup-release-words="1" value="' + esc(state.releaseWords || diff.autoSummary) + '" placeholder="Describe what changed in one sentence"></label>';
+      if (state.clashes && state.clashes.length) {
+        body += '<div class="st-danger-box" data-setup-clashes="1"><h4>Someone else saved changes while you were editing (Release ' + esc(state.conflictCurrentRelease || "") + ')</h4>' +
+          '<div class="dim" style="font-size:12.5px">Changes to other items were combined automatically, but these items were changed by both of you:</div>' +
+          state.clashes.map(function (c) {
+            return '<div class="st-diff-item rem"><span class="badge danger">Clash</span><div><strong>' + esc(c.label || c.key) + '</strong>' +
+              ' <span class="muted">(' + esc(c.changedBy || "Another admin") + ' \u00b7 Release ' + esc(c.changedInRelease || "") + ')</span>' +
+              '<div style="font-size:12px">' + esc(c.summary || "") + '</div></div></div>';
+          }).join("") +
+          '<div class="form-row">' +
+            '<button type="button" class="btn small primary" data-setup-act="resolve-clash-theirs">Use their changes &amp; keep my others</button>' +
+            '<button type="button" class="btn small" data-setup-act="resolve-clash-mine">Keep mine &amp; update to Release ' + esc(state.conflictCurrentRelease || "") + '</button>' +
+          '</div></div>';
+      }
       if (state.releaseError) {
         body += '<div class="err" style="margin:0">' + esc(state.releaseError) + "</div>";
       }

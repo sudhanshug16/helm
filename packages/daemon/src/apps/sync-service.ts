@@ -12,6 +12,7 @@ import {
   pageAllComponentIds,
   sha256Hex,
   staticCheckApp,
+  ulid,
   words as deterministicChangeWords,
   type ActionId,
   type AppDoc,
@@ -55,6 +56,8 @@ import {
 } from "./update-words";
 
 const PENDING_SHARES_KEY = "local.company.pendingShares";
+/** Stable share request ids persisted before the first HTTP attempt so crashes/retries never duplicate Hub apps. */
+const PENDING_SHARE_REQUESTS_KEY = "local.company.pendingShareRequests";
 /** Synced per-hubAppId active recalls so offline devices coming back later never resurrect a recalled part. */
 const ACTIVE_APP_RECALLS_KEY = "company.apps.recalls";
 
@@ -249,6 +252,35 @@ export class AppSyncService {
       delete map[hubAppId];
       this.deps.core.settings.set(PENDING_SHARES_KEY, map);
     }
+  }
+
+  private getOrCreateShareRequestId(appId: AppId, fingerprint: string): string {
+    if (!this.deps) return `shr_${ulid()}`;
+    const raw = this.deps.core.settings.get<Record<string, { requestId: string; fingerprint: string }> | null>(
+      PENDING_SHARE_REQUESTS_KEY,
+      null,
+    );
+    const map = isObj(raw) ? ({ ...raw } as Record<string, { requestId: string; fingerprint: string }>) : {};
+    const existing = map[appId];
+    if (existing && existing.fingerprint === fingerprint && typeof existing.requestId === "string" && existing.requestId) {
+      return existing.requestId;
+    }
+    const requestId = `shr_${ulid()}`;
+    map[appId] = { requestId, fingerprint };
+    this.deps.core.settings.set(PENDING_SHARE_REQUESTS_KEY, map);
+    return requestId;
+  }
+
+  private clearShareRequestId(appId: AppId): void {
+    if (!this.deps) return;
+    const raw = this.deps.core.settings.get<Record<string, { requestId: string; fingerprint: string }> | null>(
+      PENDING_SHARE_REQUESTS_KEY,
+      null,
+    );
+    if (!isObj(raw) || !(appId in raw)) return;
+    const next = { ...raw };
+    delete next[appId];
+    this.deps.core.settings.set(PENDING_SHARE_REQUESTS_KEY, next);
   }
 
   private getActiveRecalls(hubAppId: HubAppId): HubAppRecallSpec[] {
@@ -469,9 +501,21 @@ export class AppSyncService {
       releaseWords = app.origin ? `Updated "${name}".` : `Shared "${name}".`;
     }
 
+    const shareFingerprint = sha256Hex(
+      canonicalJson({
+        hubAppId: app.origin?.hubAppId ?? null,
+        name,
+        about,
+        audience: input.audience,
+        docHash: hashAppDoc(shareDoc),
+      }),
+    );
+    const requestId = this.getOrCreateShareRequestId(app.id, shareFingerprint);
+
     const res = await hubApps.shareApp(
       {
         ...(app.origin?.hubAppId ? { hubAppId: app.origin.hubAppId } : {}),
+        requestId,
         name,
         about,
         icon: app.icon || shareDoc.icon || "",
@@ -502,6 +546,7 @@ export class AppSyncService {
       // Remember pending share so when an admin approves it, next sync adopts this app without duplicating.
       this.savePendingShare(res.hubAppId, app.id);
     }
+    this.clearShareRequestId(app.id);
 
     return {
       hubAppId: res.hubAppId,
@@ -514,7 +559,7 @@ export class AppSyncService {
   /* ------------------------------ Update check & merge ------------------------------ */
 
   async updateCheck(
-    input: { appId?: AppId } = {},
+    input: { appId?: AppId; force?: boolean } = {},
     signal?: AbortSignal,
   ): Promise<{ checked: number; updated: AppId[]; conflicts: AppId[] }> {
     const { deps, hubApps, setup } = this.requireAttached();
@@ -625,6 +670,20 @@ export class AppSyncService {
           ...(detail.app.activeRecalls ?? []),
           ...(detail.latestRelease?.recalls ?? []),
         ]);
+
+        // If the person went back from release R, never silently re-apply R or newer releases;
+        // offer R+1 (and higher) until they explicitly click Update (`force: true`).
+        const heldBackR = current.origin.heldBackFromRelease;
+        if (heldBackR !== undefined && !input.force) {
+          if (this.enforceActiveRecallsOnApp(current, hubAppId, allActiveRecalls, latestRelNum)) {
+            updated.push(current.id);
+          }
+          if (latestRelNum > heldBackR && current.origin.offeredRelease !== latestRelNum) {
+            deps.core.apps.setOrigin(current.id, { ...current.origin, offeredRelease: latestRelNum });
+          }
+          continue;
+        }
+
         const alreadyCurrent =
           latestRelNum === current.origin.release &&
           (!latestHash || latestHash === current.origin.baseHash);
@@ -991,6 +1050,27 @@ export class AppSyncService {
     const rel = await loadRelease();
 
     const allRecalls = this.rememberRecalls(hubAppId, rel.recalls);
+
+    // If the person went back from release R, respect their rollback during setup sync;
+    // still enforce security recalls and offer newer releases (R+1) instead of silently applying.
+    const heldBackR = current.origin?.heldBackFromRelease;
+    if (heldBackR !== undefined && current.origin) {
+      const enforced = this.enforceActiveRecallsOnApp(current, hubAppId, allRecalls, rel.number);
+      const after = deps.core.apps.get(current.id);
+      if (after && after.origin && rel.number > heldBackR && after.origin.offeredRelease !== rel.number) {
+        deps.core.apps.setOrigin(current.id, { ...after.origin, offeredRelease: rel.number });
+      }
+      deps.core.setupItems.upsert({
+        kind: "app",
+        itemId: spec.itemId,
+        base: { hubAppId, release: current.origin.release, appId: current.id },
+        release: setupRelease,
+        state: !after ? "removed_upstream" : after.conflicts.length > 0 ? "conflict" : "on",
+        conflicts: after?.conflicts ?? [],
+      });
+      return { updated: enforced, conflict: (after?.conflicts.length ?? 0) > 0 };
+    }
+
     const alreadyAtRelease =
       current.origin?.hubAppId === hubAppId &&
       current.origin.release === rel.number &&
@@ -1245,7 +1325,8 @@ export class AppSyncService {
     signal?: AbortSignal,
   ): Promise<{ ok: true; state: "live" | "rejected" }> {
     const { hubApps } = this.requireAttached();
-    return hubApps.decideApproval(input, signal);
+    const requestId = `dec_${sha256Hex(`${input.id}|${input.approve}|${input.word ?? ""}|${Boolean(input.trustAuthor)}`).slice(0, 20)}`;
+    return hubApps.decideApproval({ ...input, requestId }, signal);
   }
 
   /* ------------------------------ Lifecycle: Periodic sync & Leave ------------------------------ */

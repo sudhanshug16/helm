@@ -395,9 +395,9 @@ export function AppShell({
     }
   };
 
-  const handleCheckUpdates = async () => {
+  const handleCheckUpdates = async (force = false) => {
     try {
-      const res = await api.updateCheck({ appId: doc.id });
+      const res = await api.updateCheck({ appId: doc.id, ...(force ? { force: true } : {}) });
       const latest = await api.get(doc.id);
       setSummary(latest.summary);
       setDoc(latest.doc);
@@ -721,10 +721,12 @@ export function AppShell({
             {!previewVersion && (
               <NewsAndConflicts
                 news={summary.news}
+                origin={summary.origin}
                 conflicts={summary.conflicts}
                 showPostUpdateRollback={showPostUpdateRollback}
                 onSeeNews={() => setHistoryOpen(true)}
                 onGoBackBeforeUpdate={handleGoBackBeforeUpdate}
+                onUpdateFromRollback={() => handleCheckUpdates(true)}
                 onDismissNews={async () => {
                   const res = await api.dismissNews(doc.id);
                   setSummary(res.summary);

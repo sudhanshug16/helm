@@ -5,6 +5,7 @@ import {
   HubApprovalItemSchema,
   HubCatalogueAppSchema,
   SetupItemKindSchema,
+  sha256Hex,
   type AppDoc,
   type HubAppId,
   type HubApprovalItem,
@@ -408,6 +409,7 @@ export class HubAppsClient {
   async shareApp(
     input: {
       hubAppId?: HubAppId;
+      requestId?: string;
       name: string;
       about: string;
       icon: string;
@@ -427,9 +429,10 @@ export class HubAppsClient {
 
   async recordInstall(hubAppId: HubAppId, release: number, signal?: AbortSignal): Promise<void> {
     try {
+      const requestId = `inst_${sha256Hex(`${hubAppId}|${release}`).slice(0, 20)}`;
       await this.requestJson(`/api/apps/${encodeURIComponent(hubAppId)}/install`, {
         method: "POST",
-        body: { release },
+        body: { release, requestId },
         signal,
         timeoutMs: 5_000,
       });
@@ -522,6 +525,7 @@ export class HubAppsClient {
       role?: string;
       must: boolean;
       locked: string[];
+      requestId?: string;
       words?: string;
     },
     signal?: AbortSignal,
@@ -543,6 +547,7 @@ export class HubAppsClient {
         must: input.must,
         locked: input.locked,
         data: dataWire,
+        ...(input.requestId ? { requestId: input.requestId } : {}),
         ...(input.words ? { words: input.words } : {}),
       },
       signal,
@@ -563,7 +568,7 @@ export class HubAppsClient {
   }
 
   async decideApproval(
-    input: { id: string; approve: boolean; word?: string; trustAuthor?: boolean },
+    input: { id: string; approve: boolean; word?: string; trustAuthor?: boolean; requestId?: string },
     signal?: AbortSignal,
   ): Promise<{ ok: true; state: "live" | "rejected" }> {
     const raw = await this.requestJson<{ ok?: boolean; state?: unknown }>(
@@ -574,6 +579,7 @@ export class HubAppsClient {
           approve: input.approve,
           ...(input.word ? { word: input.word } : {}),
           ...(input.trustAuthor !== undefined ? { trustAuthor: input.trustAuthor } : {}),
+          ...(input.requestId ? { requestId: input.requestId } : {}),
         },
         signal,
       },

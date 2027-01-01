@@ -156,6 +156,10 @@ export const AppOriginSchema = z.strictObject({
   hubAppId: HubAppIdSchema,
   release: z.number().int().nonnegative(),
   baseHash: z.string().min(1).max(128),
+  /** Set when the person went back from company release R so automatic sync does not silently re-apply R or newer. */
+  heldBackFromRelease: z.number().int().positive().optional(),
+  /** Newer company release (> heldBackFromRelease) offered while the person stays on an older version. */
+  offeredRelease: z.number().int().positive().optional(),
 });
 export type AppOrigin = z.infer<typeof AppOriginSchema>;
 

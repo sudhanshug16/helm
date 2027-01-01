@@ -750,6 +750,7 @@ function readPreviousChangesMd(repoPath: string, commitOid: string | null): stri
 
 export interface ShareAppInput {
   hubAppId?: string;
+  requestId?: string;
   name: string;
   about: string;
   icon: string;
@@ -791,196 +792,223 @@ export async function shareAppLocked(ctx: HubContext, input: ShareAppInput): Pro
   if (!check.ok) {
     throw new AppValidationError(check.oneLineIssues);
   }
-  const hubAppId = allocateUniqueHubAppId(ctx, input.hubAppId, input.name);
+  const actorKey = input.authorUser?.id ?? "admin_key";
+  const reqId = input.requestId?.trim() || undefined;
 
-  return withRepoLock(ctx, `app:${hubAppId}`, async () => {
-    const repoPath = appRepoPath(ctx, hubAppId);
-    ensureHookedBareRepo(repoPath);
-    reconcileAppRepoUnlocked(ctx, hubAppId);
-
-    const existing = ctx.store.getHubApp(hubAppId);
-    if (existing?.recalled) {
-      throw new AppConflictError("This app was recalled by an admin and cannot be updated.");
+  const execute = async (): Promise<ShareAppResult> => {
+    if (reqId) {
+      const prev = ctx.store.getIdempotencyRecord("app.share", actorKey, reqId);
+      if (prev) return JSON.parse(prev.responseJson) as ShareAppResult;
     }
-    if (existing && !isEditor(input.principal)) {
-      if (!input.authorUser || existing.ownerId !== input.authorUser.id) {
-        throw new AppForbiddenError("Only the app's owner or an editor can share a new version of this app.");
+
+    const hubAppId = allocateUniqueHubAppId(ctx, input.hubAppId, input.name);
+
+    return withRepoLock(ctx, `app:${hubAppId}`, async () => {
+      if (reqId) {
+        const prev = ctx.store.getIdempotencyRecord("app.share", actorKey, reqId);
+        if (prev) return JSON.parse(prev.responseJson) as ShareAppResult;
       }
-    }
 
-    let previousDoc: AppDoc | null = null;
-    if (existing && existing.release > 0) {
-      const prevRel = ctx.store.getHubAppReleaseWithDoc(hubAppId, existing.release);
-      if (prevRel) {
-        try {
-          previousDoc = JSON.parse(prevRel.docJson) as AppDoc;
-        } catch {
-          previousDoc = null;
+      const repoPath = appRepoPath(ctx, hubAppId);
+      ensureHookedBareRepo(repoPath);
+      reconcileAppRepoUnlocked(ctx, hubAppId);
+
+      const existing = ctx.store.getHubApp(hubAppId);
+      if (existing?.recalled) {
+        throw new AppConflictError("This app was recalled by an admin and cannot be updated.");
+      }
+      if (existing && !isEditor(input.principal)) {
+        if (!input.authorUser || existing.ownerId !== input.authorUser.id) {
+          throw new AppForbiddenError("Only the app's owner or an editor can share a new version of this app.");
         }
       }
-    }
 
-    const approvalReason = detectApprovalRequirement(input.principal, input.authorUser, previousDoc, input.doc);
-    const parentOid = readRefOidFast(repoPath, "refs/heads/main");
-    const nextRelease = Math.max(existing?.release ?? 0, ctx.store.getMaxHubAppReleaseNumber(hubAppId)) + 1;
-    const at = nowIso();
-    const authorId = input.authorUser?.id ?? null;
-    const authorName = input.authorUser?.name ?? "Admin";
-    const authorEmail = input.authorUser?.email ?? "admin@helm.local";
-    const prevChanges = readPreviousChangesMd(repoPath, parentOid);
-    const words = input.words.trim() || (nextRelease === 1 ? `Shared ${input.name}` : `Updated ${input.name}`);
+      let previousDoc: AppDoc | null = null;
+      if (existing && existing.release > 0) {
+        const prevRel = ctx.store.getHubAppReleaseWithDoc(hubAppId, existing.release);
+        if (prevRel) {
+          try {
+            previousDoc = JSON.parse(prevRel.docJson) as AppDoc;
+          } catch {
+            previousDoc = null;
+          }
+        }
+      }
 
-    const { files, canonicalDoc, docJson, hash } = serializeAppRepoFiles(input.doc, {
-      about: input.about,
-      release: nextRelease,
-      words,
-      at,
-      previousChangesMd: prevChanges,
-    });
+      const approvalReason = detectApprovalRequirement(input.principal, input.authorUser, previousDoc, input.doc);
+      const parentOid = readRefOidFast(repoPath, "refs/heads/main");
+      const nextRelease = Math.max(existing?.release ?? 0, ctx.store.getMaxHubAppReleaseNumber(hubAppId)) + 1;
+      const at = nowIso();
+      const authorId = input.authorUser?.id ?? null;
+      const authorName = input.authorUser?.name ?? "Admin";
+      const authorEmail = input.authorUser?.email ?? "admin@helm.local";
+      const prevChanges = readPreviousChangesMd(repoPath, parentOid);
+      const words = input.words.trim() || (nextRelease === 1 ? `Shared ${input.name}` : `Updated ${input.name}`);
 
-    if (!approvalReason) {
-      const approvedBy = input.authorUser?.email ?? "The server's admin key";
+      const { files, canonicalDoc, docJson, hash } = serializeAppRepoFiles(input.doc, {
+        about: input.about,
+        release: nextRelease,
+        words,
+        at,
+        previousChangesMd: prevChanges,
+      });
+
+      if (!approvalReason) {
+        const approvedBy = input.authorUser?.email ?? "The server's admin key";
+        const message = buildAppCommitMessage({
+          subject: `Release ${nextRelease}: ${words}`,
+          release: nextRelease,
+          words,
+          authorId: authorId ?? undefined,
+          authorName,
+          approvedBy,
+          audience: input.audience,
+          about: input.about,
+          icon: input.icon,
+        });
+        const commitSha = commitFilesFastImport(repoPath, {
+          ref: "refs/heads/main",
+          parentOid,
+          files,
+          authorName,
+          authorEmail,
+          message,
+          tag: `r${nextRelease}`,
+        });
+
+        const liveResult: ShareAppResult = {
+          state: "live",
+          hubAppId,
+          release: nextRelease,
+          commit: commitSha,
+          hash,
+          message: nextRelease === 1 ? "Shared with the company." : `Released version ${nextRelease} to the company.`,
+        };
+
+        ctx.store.raw.transaction(() => {
+          ctx.store.upsertHubApp({
+            id: hubAppId,
+            name: input.name,
+            about: input.about,
+            icon: input.icon,
+            ownerId: existing?.ownerId ?? authorId,
+            ownerName: existing?.ownerName || authorName,
+            audience: input.audience,
+            state: "live",
+            recalled: false,
+            stateReason: "",
+            release: nextRelease,
+            latestCommit: commitSha,
+            latestHash: hash,
+            at,
+          });
+          ctx.store.insertHubAppRelease({
+            appId: hubAppId,
+            number: nextRelease,
+            commitSha,
+            hash,
+            words,
+            authorId,
+            authorName,
+            approvedBy,
+            docJson,
+            at,
+          });
+          if (reqId) {
+            ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(liveResult), at);
+          }
+        })();
+
+        return liveResult;
+      }
+
+      // Needs admin approval -> commit on `refs/pending/<approvalId>`, never touching `refs/heads/main`.
+      const approvalId = newHubId("apr");
+      const pendingRef = `refs/pending/${approvalId}`;
+      const caps = summarizeAppCapabilities(canonicalDoc);
+      const diffLines = summarizeAppChanges(previousDoc, canonicalDoc);
       const message = buildAppCommitMessage({
-        subject: `Release ${nextRelease}: ${words}`,
+        subject: `Pending release ${nextRelease}: ${words}`,
         release: nextRelease,
         words,
         authorId: authorId ?? undefined,
         authorName,
-        approvedBy,
         audience: input.audience,
         about: input.about,
         icon: input.icon,
+        approvalId,
       });
       const commitSha = commitFilesFastImport(repoPath, {
-        ref: "refs/heads/main",
+        ref: pendingRef,
         parentOid,
         files,
         authorName,
         authorEmail,
         message,
-        tag: `r${nextRelease}`,
       });
 
-      ctx.store.raw.transaction(() => {
-        ctx.store.upsertHubApp({
-          id: hubAppId,
-          name: input.name,
-          about: input.about,
-          icon: input.icon,
-          ownerId: existing?.ownerId ?? authorId,
-          ownerName: existing?.ownerName || authorName,
-          audience: input.audience,
-          state: "live",
-          recalled: false,
-          stateReason: "",
-          release: nextRelease,
-          latestCommit: commitSha,
-          latestHash: hash,
-          at,
-        });
-        ctx.store.insertHubAppRelease({
-          appId: hubAppId,
-          number: nextRelease,
-          commitSha,
-          hash,
-          words,
-          authorId,
-          authorName,
-          approvedBy,
-          docJson,
-          at,
-        });
-      })();
-
-      return {
-        state: "live",
+      const waitingResult: ShareAppResult = {
+        state: "waiting",
         hubAppId,
+        approvalId,
         release: nextRelease,
         commit: commitSha,
         hash,
-        message: nextRelease === 1 ? "Shared with the company." : `Released version ${nextRelease} to the company.`,
+        reason: approvalReason,
+        message: "Sent to an admin for approval.",
       };
-    }
 
-    // Needs admin approval -> commit on `refs/pending/<approvalId>`, never touching `refs/heads/main`.
-    const approvalId = newHubId("apr");
-    const pendingRef = `refs/pending/${approvalId}`;
-    const caps = summarizeAppCapabilities(canonicalDoc);
-    const diffLines = summarizeAppChanges(previousDoc, canonicalDoc);
-    const message = buildAppCommitMessage({
-      subject: `Pending release ${nextRelease}: ${words}`,
-      release: nextRelease,
-      words,
-      authorId: authorId ?? undefined,
-      authorName,
-      audience: input.audience,
-      about: input.about,
-      icon: input.icon,
-      approvalId,
-    });
-    const commitSha = commitFilesFastImport(repoPath, {
-      ref: pendingRef,
-      parentOid,
-      files,
-      authorName,
-      authorEmail,
-      message,
-    });
-
-    ctx.store.raw.transaction(() => {
-      if (!existing) {
-        ctx.store.upsertHubApp({
-          id: hubAppId,
+      ctx.store.raw.transaction(() => {
+        if (!existing) {
+          ctx.store.upsertHubApp({
+            id: hubAppId,
+            name: input.name,
+            about: input.about,
+            icon: input.icon,
+            ownerId: authorId,
+            ownerName: authorName,
+            audience: input.audience,
+            state: "waiting",
+            recalled: false,
+            stateReason: "",
+            release: 0,
+            latestCommit: null,
+            latestHash: null,
+            at,
+          });
+        }
+        ctx.store.insertHubAppApproval({
+          id: approvalId,
+          appId: hubAppId,
+          releaseNumber: nextRelease,
+          pendingRef,
+          commitSha,
+          hash,
           name: input.name,
           about: input.about,
           icon: input.icon,
-          ownerId: authorId,
-          ownerName: authorName,
           audience: input.audience,
-          state: "waiting",
-          recalled: false,
-          stateReason: "",
-          release: 0,
-          latestCommit: null,
-          latestHash: null,
-          at,
+          authorId,
+          authorName,
+          words,
+          reads: caps.reads,
+          writes: caps.writes,
+          changes: diffLines,
+          screenshots: (input.screenshots ?? []).slice(0, APP_REPO_LIMITS.maxScreenshots),
+          requiresApprovalReason: approvalReason,
+          docJson,
+          createdAt: at,
         });
-      }
-      ctx.store.insertHubAppApproval({
-        id: approvalId,
-        appId: hubAppId,
-        releaseNumber: nextRelease,
-        pendingRef,
-        commitSha,
-        hash,
-        name: input.name,
-        about: input.about,
-        icon: input.icon,
-        audience: input.audience,
-        authorId,
-        authorName,
-        words,
-        reads: caps.reads,
-        writes: caps.writes,
-        changes: diffLines,
-        screenshots: (input.screenshots ?? []).slice(0, APP_REPO_LIMITS.maxScreenshots),
-        requiresApprovalReason: approvalReason,
-        docJson,
-        createdAt: at,
-      });
-    })();
+        if (reqId) {
+          ctx.store.putIdempotencyRecord("app.share", actorKey, reqId, 201, JSON.stringify(waitingResult), at);
+        }
+      })();
 
-    return {
-      state: "waiting",
-      hubAppId,
-      approvalId,
-      release: nextRelease,
-      commit: commitSha,
-      hash,
-      reason: approvalReason,
-      message: "Sent to an admin for approval.",
-    };
-  });
+      return waitingResult;
+    });
+  };
+
+  return reqId ? withRepoLock(ctx, `idem:share:${actorKey}:${reqId}`, execute) : execute();
 }
 
 /** Approve or reject a waiting app release under the app's per-repo lock. */
@@ -992,12 +1020,25 @@ export async function decideApprovalLocked(
     word: string;
     trustAuthor?: boolean;
     decidedBy: string;
+    actorKey?: string;
+    requestId?: string;
   },
-): Promise<{ state: "live" | "rejected"; hubAppId: string; release?: number; approval: HubAppApprovalRecord }> {
+): Promise<{ state: "live" | "rejected"; hubAppId: string; release?: number; approval: HubAppApprovalRecord; replayed?: boolean }> {
   const initial = ctx.store.getHubAppApproval(input.approvalId);
   if (!initial) throw new AppNotFoundError("Approval request not found.");
+  const reqId = input.requestId?.trim() || undefined;
+  const actorKey = input.actorKey ?? input.decidedBy;
 
   return withRepoLock(ctx, `app:${initial.appId}`, async () => {
+    if (reqId) {
+      const prev = ctx.store.getIdempotencyRecord(`approval.decide:${input.approvalId}`, actorKey, reqId);
+      if (prev) {
+        const cached = JSON.parse(prev.responseJson) as { state: "live" | "rejected"; hubAppId: string; release?: number };
+        const approval = ctx.store.getHubAppApproval(input.approvalId) ?? initial;
+        return { ...cached, approval, replayed: true };
+      }
+    }
+
     const repoPath = appRepoPath(ctx, initial.appId);
     ensureHookedBareRepo(repoPath);
     reconcileAppRepoUnlocked(ctx, initial.appId);
@@ -1016,7 +1057,17 @@ export async function decideApprovalLocked(
         if (app && app.release === 0 && otherWaiting.length === 0) {
           ctx.store.updateHubAppState(app.id, "withdrawn", { recalled: true, reason: input.word || "Rejected by admin." });
         }
-        return ctx.store.decideHubAppApproval(approval.id, "rejected", input.decidedBy, input.word)!;
+        const decided = ctx.store.decideHubAppApproval(approval.id, "rejected", input.decidedBy, input.word)!;
+        if (reqId) {
+          ctx.store.putIdempotencyRecord(
+            `approval.decide:${input.approvalId}`,
+            actorKey,
+            reqId,
+            200,
+            JSON.stringify({ state: "rejected", hubAppId: approval.appId }),
+          );
+        }
+        return decided;
       })();
       return { state: "rejected", hubAppId: approval.appId, approval: updated };
     }
@@ -1101,7 +1152,18 @@ export async function decideApprovalLocked(
       if (input.trustAuthor && approval.authorId) {
         ctx.store.setUserTrustedAppAuthor(approval.authorId, true);
       }
-      return ctx.store.decideHubAppApproval(approval.id, "approved", input.decidedBy, input.word)!;
+      const decided = ctx.store.decideHubAppApproval(approval.id, "approved", input.decidedBy, input.word)!;
+      if (reqId) {
+        ctx.store.putIdempotencyRecord(
+          `approval.decide:${input.approvalId}`,
+          actorKey,
+          reqId,
+          200,
+          JSON.stringify({ state: "live", hubAppId: approval.appId, release: nextRelease }),
+          at,
+        );
+      }
+      return decided;
     })();
 
     return { state: "live", hubAppId: approval.appId, release: nextRelease, approval: updated };
