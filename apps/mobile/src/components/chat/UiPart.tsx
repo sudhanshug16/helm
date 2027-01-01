@@ -43,6 +43,9 @@ export interface SandboxWebViewProps {
   allowUniversalAccessFromFileURLs?: boolean;
   setSupportMultipleWindows?: boolean;
   javaScriptCanOpenWindowsAutomatically?: boolean;
+  injectedJavaScriptBeforeContentLoaded?: string;
+  injectedJavaScriptForMainFrameOnly?: boolean;
+  injectedJavaScriptBeforeContentLoadedForMainFrameOnly?: boolean;
   mixedContentMode?: "never";
   scrollEnabled?: boolean;
   style?: { height: number; width?: string | number; backgroundColor?: string };
@@ -78,6 +81,29 @@ export type UiPartProps = MobileUiPartProps;
 
 export const MOBILE_SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';";
+
+/**
+ * Injected into the WebView main frame AND every child frame (`srcdoc` / `about:blank`) before any
+ * page script runs, removing WebRTC and WebTransport constructors since inline WebView HTML carries
+ * no HTTP `Connection-Allowlist` header.
+ */
+export const MOBILE_SANDBOX_BEFORE_CONTENT_JS = `(function(){
+  "use strict";
+  var blocked = [
+    "RTCPeerConnection",
+    "webkitRTCPeerConnection",
+    "mozRTCPeerConnection",
+    "RTCDataChannel",
+    "RTCSessionDescription",
+    "RTCIceCandidate",
+    "WebTransport"
+  ];
+  for (var i = 0; i < blocked.length; i++) {
+    try {
+      Object.defineProperty(window, blocked[i], { value: undefined, writable: false, configurable: false });
+    } catch (e) {}
+  }
+})(); true;`;
 
 const STRIP_META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh\b)[^>]*>/gi;
 const STRIP_BASE_RE = /<base\b[^>]*>/gi;
@@ -162,7 +188,7 @@ export function buildMobileSandboxDocument(opts: {
       }
     }
     try {
-      ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel"].forEach(function (name) {
+      ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription", "RTCIceCandidate", "WebTransport"].forEach(function (name) {
         if (name in window) {
           Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
         }
@@ -778,6 +804,9 @@ export function UiPart({
               allowUniversalAccessFromFileURLs={false}
               setSupportMultipleWindows={false}
               javaScriptCanOpenWindowsAutomatically={false}
+              injectedJavaScriptBeforeContentLoaded={MOBILE_SANDBOX_BEFORE_CONTENT_JS}
+              injectedJavaScriptForMainFrameOnly={false}
+              injectedJavaScriptBeforeContentLoadedForMainFrameOnly={false}
               mixedContentMode="never"
               style={{ height: webHeight, width: "100%", backgroundColor: "transparent" }}
               onShouldStartLoadWithRequest={(req) => isAllowedMobileSandboxUrl(req.url)}
@@ -808,8 +837,8 @@ export function UiPart({
                   {pendingLink.href}
                 </Text>
                 <View style={[s.actions, { justifyContent: "flex-end" }]}>
-                  <Button size="sm" label="Cancel" onPress={cancelPendingLink} />
-                  <Button size="sm" tone="primary" label="Open" onPress={confirmPendingLink} />
+                  <Button label="Cancel" onPress={cancelPendingLink} />
+                  <Button tone="primary" label="Open" onPress={confirmPendingLink} />
                 </View>
               </View>
             ) : null}

@@ -4,6 +4,8 @@ import {
   CHAT_UI_MAX_HEIGHT,
   CHAT_UI_MAX_PAYLOAD_BYTES,
   CHAT_UI_MIN_HEIGHT,
+  SANDBOX_CONNECTION_ALLOWLIST,
+  SANDBOX_SHELL_HEADERS,
   type AutomationUiRenderResult,
 } from "@helm/protocol";
 import type { HubAutomationsApi } from "../lib/helm-client";
@@ -38,6 +40,7 @@ import { cx, openExternal, validWebUrl } from "./ui";
  *   `notifications/message`, `ping`).
  */
 
+export { SANDBOX_CONNECTION_ALLOWLIST, SANDBOX_SHELL_HEADERS };
 export const SANDBOX_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none';";
 /** Only scripts may run: no same-origin, top navigation, popups, forms, or modals. */
@@ -306,9 +309,9 @@ export function bridgeScript(nonce: string, initialData: unknown, initialTheme: 
     }
   });
   var initial = ${scriptJson(initialData)};
-  // Disable WebRTC constructors inside the sandbox before user markup runs so ICE/STUN cannot bypass CSP.
+  // Disable WebRTC / WebTransport constructors inside the sandbox before user markup runs (defense in depth alongside Connection-Allowlist: ()).
   try {
-    ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel"].forEach(function (name) {
+    ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCDataChannel", "RTCSessionDescription", "RTCIceCandidate", "WebTransport"].forEach(function (name) {
       if (name in window) {
         Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
       }
@@ -1260,7 +1263,7 @@ export function AppSandboxFrame({
 
   return (
     <div
-      className={cx("flex w-full min-w-0 flex-col", isFullscreen && "h-full min-h-0")}
+      className={cx("@container flex w-full min-w-0 flex-col", isFullscreen && "h-full min-h-0")}
       data-app-sandbox-wrap={automationId}
     >
       {iframeEl}
@@ -1270,7 +1273,7 @@ export function AppSandboxFrame({
           aria-label="Open external address confirmation"
           data-sandbox-link-confirm
           className={cx(
-            "flex flex-wrap items-start justify-between gap-x-3 gap-y-2 border-t border-line bg-field px-3.5 py-2 text-xs",
+            "flex flex-col gap-2.5 border-t border-line bg-field px-3.5 py-2.5 text-xs @min-[480px]:flex-row @min-[480px]:items-start @min-[480px]:justify-between @min-[480px]:gap-3 @min-[480px]:py-2",
             !className && "rounded-b-xl border-x border-b border-line",
           )}
         >
@@ -1289,10 +1292,10 @@ export function AppSandboxFrame({
               </p>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1.5 self-center">
+          <div className="flex w-full shrink-0 items-center justify-end gap-2 @min-[480px]:w-auto @min-[480px]:gap-1.5 @min-[480px]:self-center">
             <button
               type="button"
-              className="btn h-6 px-2 text-xs"
+              className="btn h-11 min-w-[84px] px-4 text-sm @min-[480px]:h-7 @min-[480px]:min-w-0 @min-[480px]:px-2.5 @min-[480px]:text-xs"
               data-sandbox-link-cancel
               onClick={cancelPendingLink}
             >
@@ -1300,7 +1303,7 @@ export function AppSandboxFrame({
             </button>
             <button
               type="button"
-              className="btn btn-primary h-6 px-2.5 text-xs"
+              className="btn btn-primary h-11 min-w-[84px] px-4 text-sm @min-[480px]:h-7 @min-[480px]:min-w-0 @min-[480px]:px-2.5 @min-[480px]:text-xs"
               data-sandbox-link-open
               onClick={confirmPendingLink}
             >

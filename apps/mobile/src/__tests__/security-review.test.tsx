@@ -15,6 +15,7 @@ const {
   UiPart,
   buildMobileSandboxDocument,
   isAllowedMobileSandboxUrl,
+  MOBILE_SANDBOX_BEFORE_CONTENT_JS,
   MOBILE_SANDBOX_CSP,
 } = await import("../components/chat/UiPart");
 const { VoiceComposer } = await import("../components/chat/Composer");
@@ -355,7 +356,7 @@ describe("Phone company data cleanup", () => {
 });
 
 describe("Phone sandbox CSP and navigation boundaries", () => {
-  test("Mobile WebView enforces strict CSP, neutralizes WebRTC, and restricts navigation strictly to about:blank", () => {
+  test("Mobile WebView enforces strict CSP, strips WebRTC and WebTransport in all frames before content loads, and restricts navigation strictly to about:blank", async () => {
     expect(MOBILE_SANDBOX_CSP).toContain("default-src 'none'");
     expect(MOBILE_SANDBOX_CSP).toContain("connect-src 'none'");
     expect(MOBILE_SANDBOX_CSP).toContain("worker-src 'none'");
@@ -365,6 +366,21 @@ describe("Phone sandbox CSP and navigation boundaries", () => {
     expect(isAllowedMobileSandboxUrl("https://evil.example/")).toBe(false);
     expect(isAllowedMobileSandboxUrl("file:///etc/passwd")).toBe(false);
     expect(isAllowedMobileSandboxUrl("javascript:alert(1)")).toBe(false);
+
+    expect(MOBILE_SANDBOX_BEFORE_CONTENT_JS).toContain("RTCPeerConnection");
+    expect(MOBILE_SANDBOX_BEFORE_CONTENT_JS).toContain("webkitRTCPeerConnection");
+    expect(MOBILE_SANDBOX_BEFORE_CONTENT_JS).toContain("RTCDataChannel");
+    expect(MOBILE_SANDBOX_BEFORE_CONTENT_JS).toContain("WebTransport");
+
+    let capturedProps: Record<string, unknown> | undefined;
+    const InspectWebView = (props: Record<string, unknown>) => {
+      capturedProps = props;
+      return null;
+    };
+    await dom.mount(<UiPart ui={makeHtmlUi("<p>Check</p>")} WebViewComponent={InspectWebView as never} />);
+    expect(capturedProps?.injectedJavaScriptBeforeContentLoaded).toBe(MOBILE_SANDBOX_BEFORE_CONTENT_JS);
+    expect(capturedProps?.injectedJavaScriptForMainFrameOnly).toBe(false);
+    expect(capturedProps?.injectedJavaScriptBeforeContentLoadedForMainFrameOnly).toBe(false);
 
     const doc = buildMobileSandboxDocument({
       html: `<meta http-equiv="refresh" content="0;url=https://evil.test"><p>Safe</p>`,

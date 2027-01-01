@@ -15,6 +15,14 @@ export const CHAT_UI_MAX_ACTIONS = 20;
 export const CHAT_UI_MIN_HEIGHT = 80;
 export const CHAT_UI_MAX_HEIGHT = 520;
 
+/** Deny all network connections from sandboxed HTML views (including WebRTC STUN/TURN, WebTransport, DNS/preconnect, and child srcdoc/about:blank frames). */
+export const SANDBOX_CONNECTION_ALLOWLIST = "()";
+/** HTTP response headers sent whenever `app-sandbox.html` is served. */
+export const SANDBOX_SHELL_HEADERS = {
+  "content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'",
+  "connection-allowlist": SANDBOX_CONNECTION_ALLOWLIST,
+} as const;
+
 export const ChatUiKind = z.enum(["blocks", "html", "app", "mcp_app"]);
 export type ChatUiKind = z.infer<typeof ChatUiKind>;
 

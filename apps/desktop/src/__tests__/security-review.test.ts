@@ -10,8 +10,10 @@ import {
   createViewDraftGate,
   createViewLinkGate,
   SANDBOX_ALLOW,
+  SANDBOX_CONNECTION_ALLOWLIST,
   SANDBOX_CSP,
   SANDBOX_FLAGS,
+  SANDBOX_SHELL_HEADERS,
   sanitizeSandboxHtml,
   type PendingLinkRequest,
 } from "../components/AppSandboxFrame";
@@ -377,6 +379,9 @@ describe("Desktop sandbox isolation and HTML renderer escaping", () => {
     expect(SANDBOX_CSP).toContain("worker-src 'none'");
     expect(SANDBOX_CSP).toContain("form-action 'none'");
     expect(SANDBOX_CSP).toContain("base-uri 'none'");
+    expect(SANDBOX_CONNECTION_ALLOWLIST).toBe("()");
+    expect(SANDBOX_SHELL_HEADERS["connection-allowlist"]).toBe("()");
+    expect(SANDBOX_SHELL_HEADERS["content-security-policy"]).toBe("sandbox allow-scripts; frame-ancestors 'self'");
 
     const { bodyHtml } = sanitizeSandboxHtml(
       `<meta http-equiv="refresh" content="0;url=https://evil.test"><base href="https://evil.test/"><link rel="dns-prefetch" href="//evil.test"><a href="https://x.test" ping="https://evil.test">x</a>`,

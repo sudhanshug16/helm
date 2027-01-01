@@ -1,12 +1,13 @@
 import { realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
+import { SANDBOX_SHELL_HEADERS } from "@helm/protocol";
 
 /**
  * Only the browser itself may show Helm, never a frame in another page. The one exception runs code written by people and
  * agents: Helm frames it, and it never gets Helm's own origin, however it is opened.
  */
 const frameRules = (file: string): Record<string, string> => file === "app-sandbox.html"
-  ? { "content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'" }
+  ? { ...SANDBOX_SHELL_HEADERS }
   : { "x-frame-options": "DENY" };
 
 /** One file of Helm's built interface. Nothing outside `root` is served, not even through a link. */

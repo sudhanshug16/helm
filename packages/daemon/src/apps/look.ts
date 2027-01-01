@@ -16,6 +16,7 @@ import {
   STUDIO_LIMITS,
   STUDIO_METADATA_TOOL,
   STUDIO_RESERVED_TOOLS,
+  SANDBOX_SHELL_HEADERS,
   pageAllComponentIds,
 } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -1245,7 +1246,10 @@ export class AppLookService {
           const safe = resolve(webRoot, relPath);
           if (safe.startsWith(webRoot) && existsSync(safe)) {
             return new Response(Bun.file(safe), {
-              headers: { "cache-control": "no-store" },
+              headers: {
+                "cache-control": "no-store",
+                ...(relPath === "app-sandbox.html" ? SANDBOX_SHELL_HEADERS : {}),
+              },
             });
           }
           return new Response(Bun.file(join(webRoot, "index.html")), {
