@@ -1,0 +1,477 @@
+import { useMemo, useState } from "react";
+import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
+import {
+  isRowSelectable, renderConfirmText, rowIdOf,
+  type ComponentId, type StudioColumn, type StudioRow, type StudioTableComponent,
+} from "@helm/protocol";
+import { useThemeColors } from "../../lib/theme";
+import { Button, Chip, EmptyState, monoFont, useUi } from "../ui";
+import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
+import {
+  actionKeyFor, badgeToneFor, connectionForSlot, displayValue, present, primaryRowLabel,
+  readTableCell, sourceRows, type MobileAppHost,
+} from "./types";
+
+function rangeSummary(
+  rowCount: number,
+  page: number,
+  pageSize: number,
+  total?: number,
+  scanned?: number,
+  hasMore?: boolean,
+): string {
+  if (rowCount === 0) return total === 0 ? "0 items" : "";
+  const start = (page - 1) * pageSize + 1;
+  const end = start + rowCount - 1;
+  if (total !== undefined) return `${start}–${Math.min(end, total)} of ${total.toLocaleString()}`;
+  if (scanned !== undefined) return `Showing ${rowCount} · looked at ${scanned.toLocaleString()}`;
+  return hasMore || page > 1 ? `${start}–${end}${hasMore ? "+" : ""}` : `${rowCount} ${rowCount === 1 ? "item" : "items"}`;
+}
+
+/**
+ * Mobile table rendered as clean touch cards:
+ * - Each card leads with its name (primary column + secondary title), state chip, key details, and a right-aligned `›`.
+ * - Slow reloads keep old rows visible, softly dimmed, with a hairline indicator at the top.
+ * - Row actions work directly on the card; selecting rows pins a clear action bar at the foot.
+ * - Never clips text mid-character; handles empty, loading, error, offline, and 300+ row paged lists.
+ */
+export function TablePart({
+  host,
+  cid,
+  component,
+}: {
+  host: MobileAppHost;
+  cid: ComponentId;
+  component: StudioTableComponent;
+}) {
+  const s = useUi();
+  const c = useThemeColors();
+  const [quickFind, setQuickFind] = useState("");
+  const query = component.query;
+  const sources = host.pageData?.sources ?? {};
+  const state = query ? sources[query] : undefined;
+  const rows = sourceRows(state);
+  const queryDef = query ? host.doc.queries[query] : undefined;
+  const connSlot = queryDef && "connection" in queryDef ? queryDef.connection : undefined;
+  const connMatch = connectionForSlot(host.pageData?.connections, connSlot);
+  const sort = query
+    ? host.entry.state.sorts?.[query] ?? (queryDef?.kind === "list" ? queryDef.sort : undefined)
+    : undefined;
+  const sortable = component.columns.filter((col) => col.sortable && !col.from);
+  const selected = host.selected(cid);
+  const page = state?.page ?? host.entry.state.pages?.[query!] ?? 1;
+  const pageSize = state?.pageSize ?? (queryDef?.kind === "list" ? queryDef.pageSize ?? 25 : 25);
+
+  // Pick which columns serve as title, subtitle, status badge, and secondary fields on each mobile card.
+  const layout = useMemo(() => {
+    const badgeCol = component.columns.find((col) => col.format === "badge");
+    const nonBadge = component.columns.filter((col) => col !== badgeCol);
+    const primary = nonBadge[0] ?? component.columns[0];
+    const secondary = nonBadge[1];
+    const details = nonBadge.slice(2, 6);
+    return { primary, secondary, badgeCol, details };
+  }, [component.columns]);
+
+  // Client-side quick filter over currently loaded rows when the page doesn't have a separate Filters part.
+  const visibleRows = useMemo(() => {
+    if (!rows) return undefined;
+    const needle = quickFind.trim().toLowerCase();
+    if (!needle) return rows;
+    return rows.filter((row) =>
+      component.columns.some((col) => {
+        const val = readTableCell(host.doc, col, row, sources);
+        return present(val) && String(val).toLowerCase().includes(needle);
+      }),
+    );
+  }, [component.columns, host.doc, quickFind, rows, sources]);
+
+  const countLine = rows
+    ? rangeSummary(rows.length, page, pageSize, state?.total, state?.scanned, state?.hasMore)
+    : "";
+
+  const noun = component.title?.trim() || "list";
+
+  function openBatchAction() {
+    const action = component.batchAction;
+    if (!action || selected.length === 0) return;
+    const idList = selected.map(String);
+    const firstRow = rows?.find((r) => {
+      const rid = rowIdOf(component, r);
+      return rid !== undefined && String(rid) === idList[0];
+    });
+    const targetLabel =
+      idList.length === 1 && firstRow
+        ? primaryRowLabel(host.doc, component, firstRow, sources)
+        : `${idList.length} selected items`;
+    const recordRow = action.record ? sourceRows(sources[action.record])?.[0] : undefined;
+    host.runAction({
+      actionKey: actionKeyFor(cid, "batch"),
+      label: action.label,
+      tone: action.tone,
+      componentId: cid,
+      rowIds: idList,
+      targetLabel,
+      confirm: {
+        title: renderConfirmText(action.confirm.title, { count: idList.length, record: recordRow }),
+        message: action.confirm.message
+          ? renderConfirmText(action.confirm.message, { count: idList.length, record: recordRow })
+          : undefined,
+        confirmLabel: action.confirm.confirmLabel
+          ? renderConfirmText(action.confirm.confirmLabel, { count: idList.length, record: recordRow })
+          : undefined,
+      },
+      onDone: () => host.clearSelected(cid),
+    });
+  }
+
+  function renderCellInline(col: StudioColumn, row: StudioRow, emphasis: "title" | "sub" | "meta") {
+    const raw = readTableCell(host.doc, col, row, sources);
+    const text = displayValue(raw, col.format);
+    if (emphasis === "title") {
+      return (
+        <Text
+          numberOfLines={2}
+          style={{
+            color: text === "—" ? c.muted : c.text,
+            fontSize: 15,
+            fontWeight: "800",
+            fontFamily: col.format === "mono" ? monoFont : undefined,
+          }}
+        >
+          {text}
+        </Text>
+      );
+    }
+    if (emphasis === "sub") {
+      return (
+        <Text numberOfLines={2} style={{ color: c.text, fontSize: 14, lineHeight: 20 }}>
+          {text}
+        </Text>
+      );
+    }
+    return (
+      <Text
+        numberOfLines={2}
+        style={{
+          color: text === "—" ? c.muted : c.text,
+          fontSize: 13,
+          lineHeight: 18,
+          fontFamily: col.format === "mono" ? monoFont : undefined,
+        }}
+      >
+        {text}
+      </Text>
+    );
+  }
+
+  return (
+    <View style={{ gap: 10 }}>
+      {/* Section heading + count */}
+      {component.title || countLine ? (
+        <View style={s.spread}>
+          {component.title ? (
+            <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flex: 1 }}>
+              {component.title}
+            </Text>
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          {countLine ? <Text style={[s.muted, { fontWeight: "600" }]}>{countLine}</Text> : null}
+        </View>
+      ) : null}
+
+      {/* Inline quick search when many rows are loaded and no dedicated filter bar is needed */}
+      {rows && rows.length > 6 ? (
+        <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: c.panel, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 12, minHeight: 40 }}>
+          <Text style={{ color: c.muted, fontSize: 14, marginRight: 6 }}>⌕</Text>
+          <TextInput
+            value={quickFind}
+            onChangeText={setQuickFind}
+            placeholder={`Search ${noun.toLowerCase()}…`}
+            placeholderTextColor={c.muted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            accessibilityLabel={`Search ${noun}`}
+            style={{ flex: 1, color: c.text, fontSize: 14, paddingVertical: 6 }}
+          />
+          {quickFind ? (
+            <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setQuickFind("")}>
+              <Text style={{ color: c.muted, fontSize: 14, fontWeight: "700" }}>✕</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Sort chips */}
+      {sortable.length > 0 && query ? (
+        <View style={[s.actions, { gap: 6 }]}>
+          <Text style={s.muted}>Sort</Text>
+          {sortable.map((col) => {
+            const active = sort?.field === col.field;
+            return (
+              <Chip
+                key={col.id ?? col.field}
+                selected={active}
+                disabled={host.offline}
+                label={`${col.label}${active ? (sort?.dir === "asc" ? " ↑" : " ↓") : ""}`}
+                onPress={() => host.setSort(query, col.field)}
+              />
+            );
+          })}
+        </View>
+      ) : null}
+
+      {/* Connection prompt if slot is missing/needs sign-in/consent */}
+      {connMatch && connMatch.state !== "matched" ? (
+        <ConnectionPromptCard
+          match={connMatch}
+          offline={host.offline}
+          onBind={host.bindSlot}
+          onRefresh={host.refresh}
+        />
+      ) : null}
+
+      {/* Source error or cached banner (never hides last-known rows!) */}
+      {state && state.status !== "ok" ? (
+        <PartErrorCard
+          host={host}
+          state={state}
+          queryId={query}
+          componentId={cid}
+          noun={noun}
+          customErrorText={component.errorText}
+          hasLastGood={Boolean(rows && rows.length > 0)}
+        />
+      ) : null}
+
+      {/* Thin top loading strip while refreshing existing rows */}
+      {host.loading && rows && rows.length > 0 ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
+          <ActivityIndicator size="small" color={c.accent} />
+          <Text style={[s.muted, { color: c.accent, fontWeight: "600" }]}>Updating…</Text>
+        </View>
+      ) : null}
+
+      {/* Initial loading / empty / card list */}
+      {!rows ? (
+        host.loading ? (
+          <View style={[s.panel, { alignItems: "center", paddingVertical: 24, gap: 8 }]}>
+            <ActivityIndicator color={c.accent} />
+            <Text style={s.muted}>Loading {noun.toLowerCase()}…</Text>
+          </View>
+        ) : state?.status === "error" || (connMatch && connMatch.state !== "matched") ? null : (
+          <View style={s.panel}>
+            <EmptyState title={`No ${noun.toLowerCase()} yet`} body={component.emptyText ?? "Nothing to show right now."} />
+          </View>
+        )
+      ) : visibleRows && visibleRows.length === 0 ? (
+        <View style={s.panel}>
+          <EmptyState
+            title={quickFind ? "No matches on this page" : "Nothing here yet"}
+            body={quickFind ? `Try another search term or clear "${quickFind}".` : (component.emptyText ?? "No rows match your current view.")}
+            action={quickFind ? <Button size="sm" label="Clear search" onPress={() => setQuickFind("")} /> : undefined}
+          />
+        </View>
+      ) : (
+        <View style={{ gap: 10, opacity: host.loading ? 0.58 : 1 }}>
+          {(visibleRows ?? []).map((row, index) => {
+            const id = rowIdOf(component, row);
+            const selectable = isRowSelectable(component, row);
+            const isSelected = id !== undefined && selected.some((v) => String(v) === String(id));
+            const badgeRaw = layout.badgeCol ? readTableCell(host.doc, layout.badgeCol, row, sources) : undefined;
+            const badgeText = present(badgeRaw) ? displayValue(badgeRaw, "badge") : undefined;
+            const rowTitle = primaryRowLabel(host.doc, component, row, sources);
+
+            const mainInfo = (
+              <View style={{ flex: 1, gap: 8, minWidth: 0 }}>
+                {/* Header row: primary name + status badge + right-aligned disclosure chevron */}
+                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                  <View style={{ flex: 1, gap: 3, minWidth: 0 }}>
+                    {layout.primary ? renderCellInline(layout.primary, row, "title") : null}
+                    {layout.secondary ? renderCellInline(layout.secondary, row, "sub") : null}
+                  </View>
+
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    {badgeText ? <Chip label={badgeText} tone={badgeToneFor(badgeRaw)} selected /> : null}
+                    {component.rowLink ? (
+                      <Text style={{ color: c.muted, fontSize: 22, fontWeight: "600", marginLeft: 2 }}>›</Text>
+                    ) : null}
+                  </View>
+                </View>
+
+                {/* Secondary key-value pairs (cleanly ellipsized, never clipped mid-letter) */}
+                {layout.details.length > 0 ? (
+                  <View style={{ gap: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: c.line + "66" }}>
+                    {layout.details.map((col, colIdx) => {
+                      const val = readTableCell(host.doc, col, row, sources);
+                      if (!present(val)) return null;
+                      return (
+                        <View key={col.id ?? `${col.field}-${colIdx}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                          <Text numberOfLines={1} style={{ color: c.muted, fontSize: 12, width: 74, flexShrink: 0 }}>
+                            {col.label}
+                          </Text>
+                          <View style={{ flex: 1, minWidth: 0 }}>{renderCellInline(col, row, "meta")}</View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
+              </View>
+            );
+
+            const key = id !== undefined ? String(id) : String(index);
+            const rowLink = component.rowLink;
+            return (
+              <View
+                key={key}
+                style={[
+                  s.panel,
+                  {
+                    padding: 14,
+                    gap: 10,
+                    backgroundColor: c.panel,
+                    borderColor: isSelected ? c.accent : c.line,
+                  },
+                ]}
+              >
+                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+                  {component.selection ? (
+                    <Pressable
+                      accessibilityRole="checkbox"
+                      accessibilityLabel={`Select ${rowTitle}`}
+                      accessibilityState={{ checked: isSelected, disabled: !selectable }}
+                      hitSlop={8}
+                      disabled={!selectable || id === undefined}
+                      onPress={() => id !== undefined && host.toggleSelected(cid, id)}
+                      style={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: 7,
+                        borderWidth: 2,
+                        marginTop: 1,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderColor: isSelected ? c.accent : c.line,
+                        backgroundColor: isSelected ? c.accent : "transparent",
+                        opacity: selectable ? 1 : 0.35,
+                      }}
+                    >
+                      {isSelected ? <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "900" }}>✓</Text> : null}
+                    </Pressable>
+                  ) : null}
+
+                  {rowLink ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${rowTitle}`}
+                      onPress={() => host.follow(rowLink, row)}
+                      style={({ pressed }) => ({ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1 })}
+                    >
+                      {mainInfo}
+                    </Pressable>
+                  ) : (
+                    mainInfo
+                  )}
+                </View>
+
+                {/* Row buttons sit outside the rowLink Pressable so clicks never conflict on web or native */}
+                {component.rowButtons && component.rowButtons.length > 0 ? (
+                  <View style={[s.actions, { paddingTop: 2 }]}>
+                    {component.rowButtons.map((btn, btnIdx) => {
+                      if (btn.action) {
+                        const act = btn.action;
+                        return (
+                          <Button
+                            key={btn.id ?? btnIdx}
+                            size="sm"
+                            tone={btn.tone === "danger" ? "danger" : btn.tone === "accent" ? "primary" : "normal"}
+                            label={btn.label}
+                            disabled={host.offline}
+                            onPress={() =>
+                              host.runAction({
+                                actionKey: actionKeyFor(cid, "rowButton", btn.id ?? String(btnIdx)),
+                                label: act.label,
+                                tone: act.tone ?? btn.tone,
+                                componentId: cid,
+                                row,
+                                rowIds: id !== undefined ? [String(id)] : undefined,
+                                targetLabel: rowTitle,
+                                confirm: act.confirm,
+                              })
+                            }
+                          />
+                        );
+                      }
+                      if (btn.link) {
+                        const link = btn.link;
+                        return (
+                          <Button
+                            key={btn.id ?? btnIdx}
+                            size="sm"
+                            tone={btn.tone === "danger" ? "danger" : btn.tone === "accent" ? "primary" : "normal"}
+                            label={`${btn.label} →`}
+                            onPress={() => host.follow(link, row)}
+                          />
+                        );
+                      }
+                      return null;
+                    })}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+      {/* Selection action bar when rows are chosen */}
+      {component.batchAction && selected.length > 0 ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            backgroundColor: c.accentSoft,
+            borderColor: c.accent + "66",
+            borderWidth: 1,
+            borderRadius: 14,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+          }}
+        >
+          <View style={s.row}>
+            <Text style={{ color: c.accent, fontWeight: "800", fontSize: 13 }}>{selected.length} chosen</Text>
+            <Button size="sm" tone="ghost" label="Clear" onPress={() => host.clearSelected(cid)} />
+          </View>
+          <Button
+            size="sm"
+            tone={component.batchAction.tone === "danger" ? "danger" : "primary"}
+            label={component.batchAction.label}
+            disabled={host.offline}
+            onPress={openBatchAction}
+          />
+        </View>
+      ) : null}
+
+      {/* Paging controls */}
+      {query && state && (page > 1 || state.hasMore) ? (
+        <View style={[s.row, { justifyContent: "space-between", paddingTop: 4 }]}>
+          <Button
+            size="sm"
+            label="‹ Previous"
+            disabled={page <= 1 || host.loading || host.offline}
+            onPress={() => host.setPage(query, page - 1)}
+          />
+          <Text style={s.muted}>Page {page}</Text>
+          <Button
+            size="sm"
+            label="Next ›"
+            disabled={!state.hasMore || host.loading || host.offline}
+            onPress={() => host.setPage(query, page + 1)}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+}

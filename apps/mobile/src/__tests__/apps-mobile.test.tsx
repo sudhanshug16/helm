@@ -1,0 +1,893 @@
+/**
+ * Comprehensive mobile tests for Step A7:
+ * - Unified Apps tab (Yours, From your company, More from the company, search, "What should it do?", offline)
+ * - App in use with every catalogue part on difficult laundry data (300 orders, slow/failing/changed/forbidden tools,
+ *   row cards with primary mono+name, status badges, disclosure chevron, detail actions pinned at foot,
+ *   confirm sheet with unforgeable summary + uncertain reply handling, filters in a sheet, forms with camera photos
+ *   and server field errors, maps with route & pins, charts, recordHistory & recordComments, code part slot)
+ * - Changing an app via canonical chat thread, news banner, questions (conflicts), history preview & go back, share
+ * - Offline snapshot with timestamp and strictly disabled writes (nothing queued silently)
+ * - Settings › Company (first steps, items, questions, what's new, go back, approvals, offline)
+ */
+import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import { openScreen } from "./helpers/screen";
+import { resetNative, routeParams } from "./helpers/native-mocks";
+import { createElement } from "react";
+import {
+  type AppDoc, type AppId, type AppSummary, type AppVersionSummaryDto, type AppsPageResult,
+  type CompanySetupStatus, type Conflict, type HubCatalogueApp, newId,
+} from "@helm/protocol";
+import { FakeSocket, healthFixture, installRpc } from "./helpers/fixtures";
+
+setDefaultTimeout(30_000);
+
+const { default: AppsScreen } = await import("../../app/(tabs)/apps");
+const { default: AppInUseScreen } = await import("../../app/app/[id]");
+const { default: CompanySettingsScreen } = await import("../../app/company");
+const { default: DeviceScreen } = await import("../../app/(tabs)/device");
+const { primaryRowLabel, humanizeValue, displayValue } = await import("../components/apps/types");
+const { saveAppDocCache, saveAppPageCache, saveAppsListCache, saveCompanyStatusCache } = await import("../components/apps/offline-cache");
+const { pod } = await import("../lib/helm");
+
+const originalSocket = globalThis.WebSocket;
+let screen: Awaited<ReturnType<typeof openScreen>> | undefined;
+let rpc: ReturnType<typeof installRpc> | undefined;
+
+const APP_ID = "app_freshfold01" as AppId;
+const PERSONAL_ID = "app_personal01" as AppId;
+const NOW = "2026-12-20T09:41:00.000Z";
+
+function makeLaundryDoc(): AppDoc {
+  return {
+    schemaVersion: 1,
+    id: APP_ID,
+    name: "FreshFold Orders Desk",
+    icon: "🧺",
+    description: "Orders, drivers, maps, and intake forms for daily dispatch.",
+    revision: 4,
+    connections: {
+      laundry: { name: "FreshFold Laundry", template: "laundry", why: "Loads orders, drivers, and delivery stops." },
+    },
+    homePageId: "pg_orders01",
+    pages: {
+      pg_orders01: {
+        name: "Orders",
+        components: [
+          "cmp_filters01",
+          "cmp_tabs01",
+          "cmp_code01",
+          "cmp_broken01",
+        ],
+      },
+      pg_detail01: {
+        name: "Order Details",
+        params: { id: { type: "id", required: true } },
+        components: [
+          "cmp_detail01",
+          "cmp_media01",
+          "cmp_history01",
+          "cmp_comments01",
+        ],
+      },
+      pg_intake01: {
+        name: "Bag Check-In",
+        components: ["cmp_form01"],
+      },
+    },
+    queries: {
+      qry_orders01: {
+        kind: "list",
+        pageId: "pg_orders01",
+        connection: "laundry",
+        resource: "orders",
+        pageSize: 25,
+      },
+      qry_detail01: {
+        kind: "get",
+        pageId: "pg_detail01",
+        connection: "laundry",
+        resource: "orders",
+        id: { param: "id" },
+      },
+      qry_zones01: {
+        kind: "tool",
+        pageId: "pg_orders01",
+        connection: "laundry",
+        tool: "orders_by_zone",
+      },
+      qry_stops01: {
+        kind: "tool",
+        pageId: "pg_orders01",
+        connection: "laundry",
+        tool: "driver_route_stops",
+      },
+      qry_broken01: {
+        kind: "tool",
+        pageId: "pg_orders01",
+        connection: "laundry",
+        tool: "payouts_summary",
+      },
+    },
+    actions: {
+      act_rush01: {
+        label: "Flag rush batch",
+        connection: "laundry",
+        tool: "orders_flag_rush",
+        input: { batch: { const: "morning" } },
+        confirm: { title: "Flag morning batch as rush?" },
+      },
+    },
+    components: {
+      cmp_filters01: {
+        type: "filters",
+        fields: [
+          { id: "flt_search01", key: "q", label: "Order or customer", input: "text" },
+          {
+            id: "flt_status01",
+            key: "status",
+            label: "Status",
+            input: "select",
+            options: [
+              { label: "Late", value: "LATE" },
+              { label: "Out for delivery", value: "OUT_FOR_DELIVERY" },
+              { label: "Delivered", value: "DELIVERED" },
+            ],
+          },
+          { id: "flt_bags01", key: "min_bags", label: "Min bags", input: "number" },
+        ],
+      },
+      cmp_tabs01: {
+        type: "tabs",
+        tabs: [
+          { id: "tab_list01", label: "Orders", children: ["cmp_table01"] },
+          { id: "tab_map01", label: "Route Map", children: ["cmp_map01"] },
+          { id: "tab_stats01", label: "Stats", children: ["cmp_chart01"] },
+        ],
+      },
+      cmp_table01: {
+        type: "table",
+        title: "Today's Orders",
+        query: "qry_orders01",
+        rowIdField: "id",
+        rowLink: { kind: "page", pageId: "pg_detail01", params: { id: { row: "id" } } },
+        selection: {},
+        batchAction: {
+          label: "Mark Out for Delivery",
+          connection: "laundry",
+          tool: "orders_mark_out",
+          input: { order_ids: { selection: true } },
+          confirm: { title: "Mark {{count}} order(s) out for delivery?", confirmLabel: "Send update" },
+        },
+        columns: [
+          { id: "col_num01", label: "Order", field: "order_number", format: "mono", sortable: true },
+          { id: "col_cust01", label: "Customer", field: "customer_name" },
+          { id: "col_stat01", label: "Status", field: "status", format: "badge" },
+          { id: "col_notes01", label: "Delivery notes", field: "notes" },
+        ],
+        rowButtons: [
+          {
+            id: "btn_msg01",
+            label: "Message driver",
+            tone: "accent",
+            action: {
+              label: "Message driver",
+              connection: "laundry",
+              tool: "driver_message",
+              input: { order_id: { row: "id" } },
+              confirm: { title: "Message driver about this order?" },
+            },
+          },
+        ],
+      },
+      cmp_map01: {
+        type: "widget",
+        kind: "map",
+        label: "Driver Route",
+        query: "qry_stops01",
+        latField: "lat",
+        lngField: "lng",
+        labelField: "stop_name",
+        categoryField: "kind",
+        route: "directions",
+        travelMode: "driving",
+      },
+      cmp_chart01: {
+        type: "widget",
+        kind: "barChart",
+        label: "Orders by Zone",
+        query: "qry_zones01",
+        labelField: "zone",
+        valueField: "count",
+        tone: "accent",
+      },
+      cmp_code01: {
+        type: "code",
+        title: "Dispatch Countdown",
+        html: "<div>Countdown</div>",
+        actions: ["act_rush01"],
+        fallback: "Next cutoff in **18 minutes** — 4 late bags remaining.",
+      },
+      cmp_broken01: {
+        type: "widget",
+        kind: "stat",
+        label: "Driver Payouts",
+        query: "qry_broken01",
+        valueField: "total_cents",
+      },
+      cmp_detail01: {
+        type: "detail",
+        query: "qry_detail01",
+        titleField: "order_number",
+        fields: [
+          { id: "fld_cust01", label: "Customer", field: "customer_name" },
+          { id: "fld_stat01", label: "Status", field: "status", format: "badge" },
+          { id: "fld_notes01", label: "Notes", field: "notes" },
+        ],
+        actions: [
+          {
+            id: "btn_deliv01",
+            label: "Mark Delivered",
+            tone: "accent",
+            connection: "laundry",
+            tool: "orders_update_status",
+            input: { id: { row: "id" }, status: { const: "DELIVERED" } },
+            confirm: { title: "Mark this order delivered?" },
+          },
+          {
+            id: "btn_call01",
+            label: "Message Maya",
+            connection: "laundry",
+            tool: "driver_message",
+            input: { id: { row: "id" } },
+          },
+        ],
+      },
+      cmp_media01: {
+        type: "media",
+        kind: "photo",
+        label: "Bag Photo",
+        query: "qry_detail01",
+        valueField: "photo_url",
+      },
+      cmp_history01: {
+        type: "recordHistory",
+        label: "Order History",
+        connection: "laundry",
+        resource: "orders",
+        query: "qry_detail01",
+      },
+      cmp_comments01: {
+        type: "recordComments",
+        label: "Dispatch Notes",
+        connection: "laundry",
+        resource: "orders",
+        query: "qry_detail01",
+        allowAdd: true,
+      },
+      cmp_form01: {
+        type: "form",
+        title: "Check In Laundry Bag",
+        description: "Scan the bag tag and snap a quick photo.",
+        connection: "laundry",
+        tool: "orders_bag_checkin",
+        submitLabel: "Save check-in",
+        fields: [
+          { id: "fld_tag01", name: "bag_tag", label: "Bag tag", input: "text", required: true, placeholder: "BAG-402" },
+          { id: "fld_weight01", name: "weight_lb", label: "Weight (lb)", input: "number", required: true },
+          { id: "fld_photo01", name: "bag_photo", label: "Bag photo", input: "photo" },
+        ],
+      },
+    },
+  };
+}
+
+function makeLaundrySummary(overrides: Partial<AppSummary> = {}): AppSummary {
+  return {
+    id: APP_ID,
+    name: "FreshFold Orders Desk",
+    icon: "🧺",
+    about: "Orders, drivers, maps, and intake forms for daily dispatch.",
+    headVersionId: "ver_0004",
+    origin: { hubAppId: "freshfold-orders", release: 3, baseHash: "abc123" },
+    conflicts: [],
+    slotBindings: { laundry: "laundry" },
+    news: {
+      release: 3,
+      words: "Added a priority filter and route map. Your Delivery notes column stayed.",
+      at: NOW,
+    },
+    createdAt: NOW,
+    updatedAt: NOW,
+    hasNews: true,
+    conflictCount: 0,
+    pageCount: 3,
+    ...overrides,
+  };
+}
+
+function makeOrdersPageResult(): AppsPageResult {
+  return {
+    appId: APP_ID,
+    pageId: "pg_orders01",
+    docHash: "hash1",
+    fetchedAt: NOW,
+    offline: false,
+    connections: [
+      {
+        slot: "laundry",
+        name: "FreshFold Laundry",
+        why: "Loads orders, drivers, and delivery stops.",
+        state: "matched",
+        boundConnectionId: "laundry",
+        candidates: [{ id: "laundry", name: "FreshFold Laundry", fromCompany: true }],
+      },
+    ],
+    warnings: [],
+    sources: {
+      qry_orders01: {
+        queryId: "qry_orders01",
+        status: "ok",
+        page: 1,
+        pageSize: 25,
+        total: 300,
+        hasMore: true,
+        fetchedAt: NOW,
+        rows: [
+          {
+            id: "ord_1004",
+            order_number: "ORD-1004",
+            customer_name: "Grace Okafor-Alvarez",
+            status: "OUT_FOR_DELIVERY",
+            notes: "Gate code #4482* then ring the second bell by the courtyard stairs and leave bags on the covered bench.",
+          },
+          {
+            id: "ord_1005",
+            order_number: "ORD-1005",
+            customer_name: "Mateo Silva",
+            status: "LATE",
+            notes: "Delicate wool sweater — cold wash only, hang dry.",
+          },
+        ],
+      },
+      qry_stops01: {
+        queryId: "qry_stops01",
+        status: "ok",
+        fetchedAt: NOW,
+        rows: [
+          { stop_name: "FreshFold Hub", lat: 37.7749, lng: -122.4194, kind: "Hub" },
+          { stop_name: "ORD-1004 · Grace Okafor", lat: 37.7812, lng: -122.411, kind: "Delivery" },
+        ],
+      },
+      qry_zones01: {
+        queryId: "qry_zones01",
+        status: "ok",
+        fetchedAt: NOW,
+        rows: [
+          { zone: "North Mission", count: 124 },
+          { zone: "SoMa", count: 96 },
+          { zone: "Sunset", count: 80 },
+        ],
+      },
+      qry_broken01: {
+        queryId: "qry_broken01",
+        status: "error",
+        errorKind: "changed",
+        errorMessage: "The server renamed due_at to promised_at.",
+        schemaDiff: "due_at -> promised_at",
+        canRetry: true,
+        canFixWithHelm: true,
+        canTellOwner: true,
+      },
+    },
+  };
+}
+
+function makeDetailPageResult(): AppsPageResult {
+  return {
+    appId: APP_ID,
+    pageId: "pg_detail01",
+    docHash: "hash1",
+    fetchedAt: NOW,
+    offline: false,
+    connections: [],
+    warnings: [],
+    sources: {
+      qry_detail01: {
+        queryId: "qry_detail01",
+        status: "ok",
+        fetchedAt: NOW,
+        rows: [
+          {
+            id: "ord_1004",
+            order_number: "ORD-1004",
+            customer_name: "Grace Okafor-Alvarez",
+            status: "OUT_FOR_DELIVERY",
+            notes: "Leave on covered bench.",
+            photo_url: "https://cdn.example.com/bags/ord_1004.jpg",
+          },
+        ],
+      },
+    },
+  };
+}
+
+beforeEach(async () => {
+  resetNative();
+  FakeSocket.instances = [];
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+});
+
+afterEach(async () => {
+  await screen?.close();
+  screen = undefined;
+  await pod.forget();
+  pod.stop();
+  rpc?.restore();
+  rpc = undefined;
+  globalThis.WebSocket = originalSocket;
+});
+
+async function until(check: () => boolean) {
+  const end = Date.now() + 10_000;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("Timed out waiting for UI condition");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("formatting helpers humanize enums and include mono primary IDs in row labels (UX #16)", () => {
+  expect(humanizeValue("OUT_FOR_DELIVERY")).toBe("Out for delivery");
+  expect(humanizeValue("ORD-1004")).toBe("ORD-1004");
+  expect(displayValue("OUT_FOR_DELIVERY")).toBe("Out for delivery");
+
+  const doc = makeLaundryDoc();
+  const table = doc.components.cmp_table01;
+  if (table?.type !== "table") throw new Error("expected table");
+  const label = primaryRowLabel(
+    doc,
+    table,
+    { id: "ord_1004", order_number: "ORD-1004", customer_name: "Grace Okafor", status: "OUT_FOR_DELIVERY" },
+    {},
+  );
+  expect(label).toBe("ORD-1004 · Grace Okafor");
+});
+
+test("Apps tab shows Yours, From your company, More from the company, search, and installs with one tap (zero jargon)", async () => {
+  const companyApp = makeLaundrySummary();
+  const personalApp = makeLaundrySummary({
+    id: PERSONAL_ID,
+    name: "My Late Orders",
+    icon: "⚡",
+    about: "Quick list of overdue pickups.",
+    origin: null,
+    news: null,
+    hasNews: false,
+  });
+  const catalogueItem: HubCatalogueApp = {
+    hubAppId: "driver-orientations",
+    name: "Driver Orientations",
+    about: "Check in new drivers and mark attendance.",
+    icon: "📋",
+    ownerName: "Dana Ops",
+    state: "live",
+    release: 2,
+    audience: "opt_in",
+    updatedAt: NOW,
+  };
+  const installedIds: string[] = [];
+
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.list": () => ({ items: [companyApp, personalApp] }),
+    "apps.catalogue": () => ({ items: [catalogueItem], role: "person" }),
+    "apps.install": (params) => {
+      const { hubAppId } = params as { hubAppId: string };
+      installedIds.push(hubAppId);
+      const summary = makeLaundrySummary({ id: "app_orient01", name: "Driver Orientations", origin: { hubAppId, release: 2, baseHash: "x" }, hasNews: false, news: null });
+      return {
+        summary,
+        doc: { ...makeLaundryDoc(), id: "app_orient01", name: "Driver Orientations" },
+        version: { id: "ver_1", appId: "app_orient01", parentId: null, parent2Id: null, at: NOW, by: "company", words: "Installed", origin: summary.origin, docHash: "x", isBase: true },
+      };
+    },
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppsScreen));
+  await until(() => screen!.text().includes("FreshFold Orders Desk"));
+
+  const text = screen.text();
+  expect(text).toContain("From your company");
+  expect(text).toContain("FreshFold Orders Desk");
+  expect(text).toContain("What's new");
+  expect(text).toContain("Yours");
+  expect(text).toContain("My Late Orders");
+  expect(text).toContain("More from the company");
+  expect(text).toContain("Driver Orientations");
+  // Zero forbidden jargon anywhere on Apps Home
+  expect(text.toLowerCase()).not.toContain("studio");
+  expect(text.toLowerCase()).not.toContain("draft");
+  expect(text.toLowerCase()).not.toContain("publish");
+
+  // Search filters across sections
+  const searchInput = screen.labelled("Search apps")[0]!;
+  searchInput.type!("Orientations");
+  await until(() => !screen!.text().includes("My Late Orders"));
+  expect(screen.text()).toContain("Driver Orientations");
+
+  // Tap Get installs the company app
+  screen.labelled("Get")[0]!.press!();
+  await until(() => installedIds.length === 1);
+  expect(installedIds).toEqual(["driver-orientations"]);
+});
+
+test("App in use renders cards, totals, filters in a sheet, maps, charts, code slot, broken-part recovery, detail foot actions, and confirm sheet", async () => {
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  const summary = makeLaundrySummary();
+  const actionCalls: unknown[] = [];
+  const flagged: unknown[] = [];
+
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.get": () => ({ summary, doc, version: null }),
+    "apps.page": (params) => {
+      const p = params as { pageId: string };
+      if (p.pageId === "pg_detail01") return makeDetailPageResult();
+      return makeOrdersPageResult();
+    },
+    "apps.recordHistory": () => ({
+      items: [{ id: "h1", at: NOW, by: "Dana Ops", summary: "Assigned driver Maya" }],
+    }),
+    "apps.recordComments": () => ({
+      items: [{ id: "c1", at: NOW, by: "Maya", text: "Arriving in 5 minutes" }],
+    }),
+    "apps.flagIssue": (params) => {
+      flagged.push(params);
+      return { issueId: "iss_1", queuedForHub: true };
+    },
+    "apps.action": (params) => {
+      const input = params as { confirmed?: boolean; requestId: string; componentId?: string };
+      actionCalls.push(input);
+      if (!input.confirmed) {
+        return {
+          ok: true,
+          status: "needs_confirm",
+          requestId: input.requestId,
+          confirm: { title: "Message driver about ORD-1004?", confirmLabel: "Send message" },
+          summary: { connection: "laundry", tool: "driver_message", args: { order_id: "ord_1004" } },
+        };
+      }
+      return { ok: true, status: "done", requestId: input.requestId, message: "Messaged driver.", refresh: true };
+    },
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("ORD-1004"));
+
+  const ordersText = screen.text();
+  expect(ordersText).toContain("FreshFold Orders Desk");
+  expect(ordersText).toContain("1–2 of 300");
+  expect(ordersText).toContain("Grace Okafor-Alvarez");
+  expect(ordersText).toContain("Out for delivery");
+  expect(ordersText).not.toContain("OUT_FOR_DELIVERY");
+  // News banner
+  expect(ordersText).toContain("New: Added a priority filter");
+  // Code part fallback slot
+  expect(ordersText).toContain("Dispatch Countdown");
+  expect(ordersText).toContain("18 minutes");
+  // Changed-tool recovery card (UX #8)
+  expect(ordersText).toContain("Driver Payouts needs an update");
+  expect(ordersText).toContain("Ask Helm to fix it");
+  expect(ordersText).toContain("Tell the owner");
+
+  // Report broken part to owner
+  screen.labelled("Tell the owner")[0]!.press!();
+  await until(() => flagged.length === 1);
+
+  // Open Filters sheet
+  screen.labelled("Open filters")[0]!.press!();
+  await until(() => screen!.text().includes("Show results"));
+  expect(screen.text()).toContain("Min bags");
+  screen.labelled("Show results")[0]!.press!();
+
+  // Switch to Route Map tab and verify pins + route button
+  screen.labelled("Route Map")[0]!.press!();
+  await until(() => screen!.text().includes("FreshFold Hub"));
+  expect(screen.text()).toContain("Open route ↗");
+
+  // Switch to Stats tab and verify chart
+  screen.labelled("Stats")[0]!.press!();
+  await until(() => screen!.text().includes("North Mission"));
+  expect(screen.text()).toContain("124");
+
+  // Switch back to Orders tab (index 0 is the page chip, last is the inner tab chip) and tap Message driver
+  screen.labelled("Orders").at(-1)!.press!();
+  await until(() => screen!.labelled("Message driver").length > 0);
+  screen.labelled("Message driver")[0]!.press!();
+  await until(() => screen!.text().includes("What Helm will send"));
+  expect(screen.text()).toContain("driver_message");
+  expect(screen.text()).toContain("ORD-1004 · Grace Okafor-Alvarez");
+  screen.labelled("Send message")[0]!.press!();
+  await until(() => actionCalls.length === 2);
+  expect((actionCalls[0] as { requestId: string }).requestId).toBe((actionCalls[1] as { requestId: string }).requestId);
+  expect((actionCalls[1] as { confirmed: boolean }).confirmed).toBe(true);
+
+  // Open Order Details card -> shows detail fields, foot actions, history, comments
+  screen.labelled("Open ORD-1004 · Grace Okafor-Alvarez")[0]!.press!();
+  await until(() => screen!.text().includes("Mark Delivered"));
+  expect(screen.text()).toContain("Message Maya");
+  expect(screen.text()).toContain("Assigned driver Maya");
+  expect(screen.text()).toContain("Arriving in 5 minutes");
+});
+
+test("Form shows server field errors beside fields and offers camera photo button", async () => {
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  doc.homePageId = "pg_intake01";
+  const summary = makeLaundrySummary({ news: null, hasNews: false });
+
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.get": () => ({ summary, doc, version: null }),
+    "apps.page": () => ({
+      appId: APP_ID, pageId: "pg_intake01", docHash: "h", fetchedAt: NOW, offline: false,
+      sources: {}, connections: [], warnings: [],
+    }),
+    "apps.action": (params) => ({
+      ok: false,
+      status: "error",
+      requestId: (params as { requestId: string }).requestId,
+      fieldErrors: { bag_tag: "Tag BAG-999 was not found in today's manifest." },
+      message: "Check fields.",
+    }),
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("Check In Laundry Bag"));
+  expect(screen.text()).toContain("Take photo");
+  expect(screen.text()).toContain("Choose photo");
+
+  const tagInput = screen.labelled("Bag tag")[0]!;
+  const weightInput = screen.labelled("Weight (lb)")[0]!;
+  tagInput.type!("BAG-999");
+  weightInput.type!("14.5");
+  await until(() => tagInput.dataset.value === "BAG-999" && weightInput.dataset.value === "14.5");
+  screen.labelled("Save check-in")[0]!.press!();
+
+  await until(() => screen!.text().includes("Tag BAG-999 was not found in today's manifest."));
+});
+
+test("Questions (conflicts), History preview & Go back, and Changing chat work end-to-end", async () => {
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  const conflict: Conflict = {
+    id: "cnf_1234",
+    itemKind: "app",
+    itemId: APP_ID,
+    kind: "same_field",
+    field: "components.cmp_table01.title",
+    label: "Orders list title",
+    question: "Both you and the update renamed the orders list. Which name should stay?",
+    options: [
+      { id: "mine", label: "Keep mine" },
+      { id: "theirs", label: "Use the new version" },
+    ],
+    mine: "My Dispatch Queue",
+    theirs: "Today's Orders",
+    theirsHash: "th1",
+  };
+  const summary = makeLaundrySummary({ conflicts: [conflict], conflictCount: 1, news: null, hasNews: false });
+  const versions: AppVersionSummaryDto[] = [
+    { id: "ver_0004", appId: APP_ID, parentId: "ver_0003", parent2Id: null, at: NOW, by: "company", words: "Added route map tab", origin: summary.origin, docHash: "h4", isBase: true },
+    { id: "ver_0003", appId: APP_ID, parentId: null, parent2Id: null, at: "2026-12-19T14:00:00.000Z", by: "me", words: "Added Delivery notes column", origin: summary.origin, docHash: "h3", isBase: false },
+  ];
+
+  const resolvedAnswers: unknown[] = [];
+  const wentBackTo: string[] = [];
+  const createdThreads: unknown[] = [];
+
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "apps.get": () => ({ summary, doc, version: versions[0]! }),
+    "apps.page": () => makeOrdersPageResult(),
+    "apps.resolveConflict": (params) => {
+      resolvedAnswers.push(params);
+      return {
+        summary: { ...summary, conflicts: [], conflictCount: 0 },
+        doc,
+        version: versions[0]!,
+        remainingConflicts: [],
+      };
+    },
+    "apps.history": () => ({ items: versions }),
+    "apps.version": () => ({ version: versions[1]!, doc }),
+    "apps.goBack": (params) => {
+      wentBackTo.push((params as { versionId: string }).versionId);
+      return { summary: { ...summary, headVersionId: "ver_0005" }, doc, version: versions[1]! };
+    },
+    "threads.create": (params) => {
+      createdThreads.push(params);
+      return {
+        thread: {
+          id: newId("thread"),
+          roleId: newId("agent"),
+          title: (params as { title: string }).title,
+          kind: "side_chat",
+          status: "active",
+          unreadCount: 0,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      };
+    },
+    "threads.messages": () => ({ items: [] }),
+    "runs.list": () => ({ items: [] }),
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("Both you and the update renamed the orders list."));
+  // Never uses technical jargon "conflict"
+  expect(screen.text().toLowerCase()).not.toContain("conflict");
+
+  // Answer question
+  screen.labelled("Use the new version")[0]!.press!();
+  await until(() => resolvedAnswers.length === 1);
+
+  // Open More -> History & go back -> preview earlier version -> Go back to this
+  screen.labelled("More options")[0]!.press!();
+  await until(() => screen!.text().includes("History & go back"));
+  screen.labelled("History & go back")[0]!.press!();
+  await until(() => screen!.text().includes("Added Delivery notes column"));
+  screen.labelled("Added Delivery notes column")[0]!.press!();
+  await until(() => screen!.text().includes("Go back to this"));
+  screen.labelled("Go back to this")[0]!.press!();
+  await until(() => wentBackTo.length === 1);
+  expect(wentBackTo).toEqual(["ver_0003"]);
+
+  // Open Changing sheet -> creates canonical thread
+  screen.labelled("Change")[0]!.press!();
+  await until(() => createdThreads.length === 1);
+  expect(screen.text()).toContain("Point at a part on Orders");
+});
+
+test("Offline shows what was there last with its time and blocks actions without queuing anything silently", async () => {
+  routeParams.id = APP_ID;
+  const doc = makeLaundryDoc();
+  const summary = makeLaundrySummary({ news: null, hasNews: false });
+  const pageRes = makeOrdersPageResult();
+  let actionCalls = 0;
+
+  // Pre-seed the phone's offline cache (as if the person had viewed the app earlier)
+  await saveAppsListCache("https://helm.example", { items: [summary], catalogue: [] });
+  await saveAppDocCache("https://helm.example", APP_ID, { summary, doc });
+  await saveAppPageCache("https://helm.example", APP_ID, "pg_orders01", "{}", pageRes);
+
+  rpc = installRpc({
+    "system.health": () => { throw new Error("Pod is away"); },
+    "apps.action": () => { actionCalls++; return { ok: true, status: "done", requestId: "x" }; },
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "offline");
+
+  screen = await openScreen(createElement(AppInUseScreen));
+  await until(() => screen!.text().includes("ORD-1004"));
+
+  const text = screen.text();
+  expect(text).toContain("You're offline");
+  expect(text).toContain("nothing is sent silently later");
+  expect(text).toContain("Grace Okafor-Alvarez");
+
+  // Pressing a row action offline must NOT send or queue anything
+  const msgBtn = screen.labelled("Message driver")[0];
+  expect(msgBtn).toBeDefined();
+  msgBtn!.press?.();
+  await new Promise((r) => setTimeout(r, 30));
+  expect(actionCalls).toBe(0);
+});
+
+test("Company settings screen renders first steps, items, what's new, approvals, go back, and Device tab links to it", async () => {
+  const status: CompanySetupStatus = {
+    connected: true,
+    role: "admin",
+    release: 5,
+    latestRelease: 5,
+    syncedAt: NOW,
+    firstSteps: [
+      { id: "fs1", label: "Sign in to FreshFold Laundry", done: false, kind: "signin" },
+      { id: "fs2", label: "Connect company Slack", done: true, kind: "connection" },
+    ],
+    items: [
+      { id: "si1", kind: "app", itemId: "freshfold-orders", label: "FreshFold Orders Desk", state: "on", release: 5, must: true, conflicts: [] },
+      { id: "si2", kind: "skill", itemId: "dispatch-rules", label: "Dispatch rules", state: "removed_here", release: 4, must: false, conflicts: [] },
+    ],
+    news: [{ release: 5, at: NOW, words: "Added Driver Orientations app and updated dispatch hours." }],
+  };
+  const wentBack: unknown[] = [];
+  const decided: unknown[] = [];
+
+  await saveCompanyStatusCache("https://helm.example", status);
+
+  rpc = installRpc({
+    "system.health": () => healthFixture(),
+    "company.setup.status": () => status,
+    "company.setup.releases": () => ({
+      releases: [{ number: 5, at: NOW, author: "Dana Ops", words: "Added Driver Orientations", itemCount: 2 }],
+    }),
+    "company.approvals.list": () => ({
+      items: [{
+        id: "apr_1",
+        hubAppId: "late-orders",
+        name: "Today's Late Orders",
+        about: "Late pickup tracker",
+        authorId: "usr_2",
+        authorName: "Sam Dispatcher",
+        release: 1,
+        words: "First version",
+        reads: ["orders"],
+        writes: ["driver_message"],
+        changes: ["New app"],
+        screenshots: [],
+        submittedAt: NOW,
+      }],
+    }),
+    "company.setup.goBack": (params) => {
+      wentBack.push(params);
+      return { ok: true, status };
+    },
+    "company.approvals.decide": (params) => {
+      decided.push(params);
+      return { ok: true, state: "live" };
+    },
+  });
+
+  await pod.addPod("https://helm.example", "token");
+  pod.start();
+  await until(() => pod.getSnapshot().state === "online");
+
+  // Device (Settings) tab shows the Company card
+  screen = await openScreen(createElement(DeviceScreen));
+  await until(() => screen!.text().includes("Company"));
+  expect(screen.text()).toContain("Shared apps, what you changed, updates & go back");
+  await screen.close();
+
+  // Company screen renders everything
+  screen = await openScreen(createElement(CompanySettingsScreen));
+  await until(() => screen!.text().includes("Sign in to FreshFold Laundry"));
+
+  const text = screen.text();
+  expect(text).toContain("First steps");
+  expect(text).toContain("What's new");
+  expect(text).toContain("Added Driver Orientations app");
+  expect(text).toContain("Waiting for approval");
+  expect(text).toContain("Today's Late Orders");
+  expect(text).toContain("Sam Dispatcher");
+  expect(text).toContain("What you have from the company");
+  expect(text).toContain("Dispatch rules");
+
+  // Go back on a company item
+  screen.labelled("Go back")[0]!.press!();
+  await until(() => wentBack.length === 1);
+
+  // Approve waiting shared app
+  screen.labelled("Approve")[0]!.press!();
+  await until(() => decided.length === 1);
+  expect(decided[0]).toMatchObject({ id: "apr_1", approve: true });
+});

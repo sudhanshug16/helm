@@ -20,9 +20,10 @@ interface ListProps { data: unknown[]; renderItem: (row: { item: unknown }) => R
 const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent }: ListProps) => createElement(Fragment, null,
   ListHeaderComponent, data.map((item) => createElement(Fragment, { key: keyExtractor(item) }, renderItem({ item }))), ListFooterComponent);
 
+const Modal = ({ visible, children }: Props) => (visible === false ? null : createElement("div", { "data-view": "Modal" }, typeof children === "function" ? children({ pressed: false }) : children));
 const native = await import("react-native") as unknown as Record<string, unknown>;
-const views = ["View", "Text", "Pressable", "ScrollView", "TextInput", "Modal", "ActivityIndicator", "KeyboardAvoidingView", "RefreshControl"];
-mock.module("react-native", () => ({ ...native, ...Object.fromEntries(views.map((name) => [name, view(name)])), FlatList }));
+const views = ["View", "Text", "Pressable", "ScrollView", "TextInput", "ActivityIndicator", "KeyboardAvoidingView", "RefreshControl", "Image", "Switch"];
+mock.module("react-native", () => ({ ...native, ...Object.fromEntries(views.map((name) => [name, view(name)])), Modal, FlatList }));
 
 const GLOBALS = ["window", "document", "navigator", "HTMLElement", "HTMLIFrameElement", "Element", "Node", "Event"] as const;
 const resolve = (name: string, from: string) => import(Bun.resolveSync(name, `${import.meta.dir}/../../../../${from}`));

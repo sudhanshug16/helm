@@ -79,14 +79,16 @@ mock.module("react-native", () => ({
   View: host("View"), Text: host("Text"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
   KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"), FlatList: host("FlatList"),
+  Image: host("Image"),
 }));
 mock.module("react-native-safe-area-context", () => ({
   SafeAreaView: host("SafeAreaView"), useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
-const router = { push: () => undefined, back: () => undefined, replace: () => undefined };
+export const router = { push: (_href?: unknown) => undefined, back: () => undefined, replace: (_href?: unknown) => undefined, canGoBack: () => true };
+export const routeParams: Record<string, string | undefined> = {};
 mock.module("expo-router", () => ({
   useRouter: () => router,
-  useLocalSearchParams: () => ({}),
+  useLocalSearchParams: () => routeParams,
   useRootNavigationState: () => ({ key: "root" }),
   useFocusEffect: (effect: () => void | (() => void)) => useEffect(effect, [effect]),
 }));
@@ -119,4 +121,5 @@ export function resetNative() {
   androidListeners.clear();
   platform.OS = "ios";
   android.isSupported = false;
+  for (const key of Object.keys(routeParams)) delete routeParams[key];
 }

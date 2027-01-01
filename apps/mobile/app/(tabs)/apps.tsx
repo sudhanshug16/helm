@@ -1,48 +1,48 @@
-import { useCallback, useEffect, useState } from "react";
-import { Pressable, Switch, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ActivityIndicator, Pressable, Switch, Text, TextInput, View } from "react-native";
 import { useFocusEffect, useRouter, type Href } from "expo-router";
-import { isTerminalRunStatus, NOBODY, type AutomationSummary, type StudioAppSummary, type TriggerView, type WebApp } from "@helm/protocol";
+import {
+  isTerminalRunStatus, NOBODY,
+  type AppSummary, type HubCatalogueApp, type TriggerView, type WebApp,
+} from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
 import { SitesList, openOnPhone } from "../../src/components/sites-list";
+import { loadAppsListCache, saveAppsListCache } from "../../src/components/apps/offline-cache";
+import { shortClockTime, timeAgo } from "../../src/components/apps/types";
 import { errorText, useHelm, usePodNames, usePolled } from "../../src/lib/helm";
 import { resolveMobilePodLabel } from "../../src/lib/stream-store";
 import { useThemeColors } from "../../src/lib/theme";
 
-type Tab = "studio" | "automations" | "schedules" | "sites";
-type KindFilter = "all" | "ui" | "headless";
+type Tab = "apps" | "schedules" | "sites";
 
 const TABS = [
-  { value: "studio", label: "Studio" },
-  { value: "automations", label: "Automations" },
+  { value: "apps", label: "Apps" },
   { value: "schedules", label: "Schedules" },
   { value: "sites", label: "Sites" },
 ] as const;
-const KIND_FILTERS: { value: KindFilter; label: string }[] = [
-  { value: "all", label: "All" }, { value: "ui", label: "UI Apps" }, { value: "headless", label: "Headless" },
-];
-
-function timeAgo(iso?: string | null) {
-  if (!iso) return "never";
-  const ms = Date.now() - new Date(iso).getTime();
-  if (!Number.isFinite(ms)) return iso;
-  if (ms < 60_000) return "just now";
-  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`;
-  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`;
-  return `${Math.floor(ms / 86_400_000)}d ago`;
-}
 
 function formatNextTime(iso?: string, timeZone?: string): string {
   if (!iso) return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  const make = (tz?: string) => new Intl.DateTimeFormat("en-GB", {
-    weekday: "short", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", hourCycle: "h23",
-    ...(tz ? { timeZone: tz } : {}),
-  });
+  const make = (tz?: string) =>
+    new Intl.DateTimeFormat("en-GB", {
+      weekday: "short",
+      day: "numeric",
+      month: "long",
+      hour: "numeric",
+      minute: "2-digit",
+      hourCycle: "h23",
+      ...(tz ? { timeZone: tz } : {}),
+    });
   let parts: Intl.DateTimeFormatPart[];
-  try { parts = make(timeZone).formatToParts(date); } catch { parts = make().formatToParts(date); }
+  try {
+    parts = make(timeZone).formatToParts(date);
+  } catch {
+    parts = make().formatToParts(date);
+  }
   const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
   return `${get("weekday")} ${get("day")} ${get("month")}, ${Number(get("hour"))}:${get("minute").padStart(2, "0")}`;
 }
@@ -60,27 +60,42 @@ function scheduleLastSummary(item: TriggerView): { label: string; tone: Tone; de
     return item.waits ? undefined : { label: "Waits for a computer that can do this", tone: "gold" };
   }
   switch (run.status) {
-    case "completed": return { label: `Done · ${timeAgo(run.finishedAt ?? run.startedAt)}`, tone: "green" };
-    case "failed": return { label: "Failed", tone: "red", detail: run.error?.trim() };
+    case "completed":
+      return { label: `Done · ${timeAgo(run.finishedAt ?? run.startedAt)}`, tone: "green" };
+    case "failed":
+      return { label: "Failed", tone: "red", detail: run.error?.trim() };
     case "skipped": {
       const err = run.error?.trim();
       if (err) return /^missed\b/i.test(err) ? { label: err, tone: "gold" } : { label: "Missed", tone: "gold", detail: err };
       const summary = run.summary?.trim();
-      return { label: "Called off", tone: "neutral", detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined };
+      return {
+        label: "Called off",
+        tone: "neutral",
+        detail: summary && summary.toLowerCase() !== "called off" ? summary : undefined,
+      };
     }
-    case "cancelled": return { label: "Stopped", tone: "neutral" };
-    case "running": return { label: "Running", tone: "accent" };
-    case "waiting_input": return { label: "Needs input", tone: "gold" };
-    case "queued": return { label: "Queued", tone: "neutral" };
+    case "cancelled":
+      return { label: "Stopped", tone: "neutral" };
+    case "running":
+      return { label: "Running", tone: "accent" };
+    case "waiting_input":
+      return { label: "Needs input", tone: "gold" };
+    case "queued":
+      return { label: "Queued", tone: "neutral" };
   }
 }
 
-function runTone(status?: string | null): Tone {
-  if (!status) return "neutral";
-  if (status === "ok") return "green";
-  if (status === "budget_exceeded") return "gold";
-  if (status === "cancelled") return "neutral";
-  return "red";
+function appGlyph(icon: string, name: string): string {
+  const trimmed = icon.trim();
+  if (trimmed) return trimmed.slice(0, 2);
+  return name.trim().charAt(0).toUpperCase() || "A";
+}
+
+function deriveAppNameFromIdea(idea: string): string {
+  const clean = idea.trim().replace(/[.!?]+$/, "");
+  if (!clean) return "New App";
+  const words = clean.split(/\s+/).slice(0, 5).join(" ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 export default function AppsScreen() {
@@ -90,10 +105,12 @@ export default function AppsScreen() {
   const { connection, pod, pods, refresh: streamRefresh } = useHelm("trigger");
   const podNamesById = usePodNames();
   const online = connection.state === "online";
-  const [tab, setTab] = useState<Tab>("studio");
-  const [kind, setKind] = useState<KindFilter>("all");
-  const [apps, setApps] = useState<StudioAppSummary[]>();
-  const [automations, setAutomations] = useState<AutomationSummary[]>();
+  const [tab, setTab] = useState<Tab>("apps");
+  const [search, setSearch] = useState("");
+  const [newIdea, setNewIdea] = useState("");
+  const [apps, setApps] = useState<AppSummary[]>();
+  const [catalogue, setCatalogue] = useState<HubCatalogueApp[]>();
+  const [savedAt, setSavedAt] = useState<string>();
   const [schedules, setSchedules] = useState<TriggerView[]>();
   const [webApps, setWebApps] = useState<WebApp[]>();
   const [refreshing, setRefreshing] = useState(false);
@@ -102,63 +119,108 @@ export default function AppsScreen() {
   const [busy, setBusy] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
 
-  usePolled(() => [...(apps ?? []).map((app) => app.updatedAt), ...(automations ?? []).map((item) => item.lastRunAt)].map(timeAgo).join());
+  usePolled(() => (apps ?? []).map((app) => timeAgo(app.updatedAt)).join());
 
-  const load = useCallback(async (which: Tab) => {
-    if (pod.getSnapshot().state !== "online") return;
-    try {
-      if (which === "studio") setApps((await pod.callSystem("studio.list", {})).items);
-      else if (which === "automations") setAutomations((await pod.callSystem("automations.list", {})).items);
-      else if (which === "schedules") setSchedules((await pod.callSystem("triggers.list", {})).items);
-      else setWebApps((await pod.callSystem("browser.apps.list", {})).apps);
-      setError(undefined);
-    } catch (cause) {
-      setError(errorText(cause));
-    }
-  }, [pod]);
+  // Hydrate last-known apps list from device storage so offline always shows what was there last.
+  useEffect(() => {
+    if (!connection.url) return;
+    let active = true;
+    void loadAppsListCache(connection.url).then((cached) => {
+      if (!active || !cached) return;
+      setApps((current) => current ?? cached.data.items);
+      setCatalogue((current) => current ?? cached.data.catalogue);
+      setSavedAt((current) => current ?? cached.savedAt);
+    });
+    return () => { active = false; };
+  }, [connection.url]);
+
+  const load = useCallback(
+    async (which: Tab) => {
+      if (pod.getSnapshot().state !== "online") return;
+      try {
+        if (which === "apps") {
+          const api = pod.appsApi();
+          const [listRes, catRes] = await Promise.all([
+            api.list({}),
+            api.catalogue().catch(() => ({ items: [] as HubCatalogueApp[], role: null })),
+          ]);
+          setApps(listRes.items);
+          setCatalogue(catRes.items);
+          const url = pod.getSnapshot().url;
+          if (url) {
+            const saved = await saveAppsListCache(url, { items: listRes.items, catalogue: catRes.items });
+            setSavedAt(saved.savedAt);
+          }
+        } else if (which === "schedules") {
+          setSchedules((await pod.callSystem("triggers.list", {})).items);
+        } else {
+          setWebApps((await pod.callSystem("browser.apps.list", {})).apps);
+        }
+        setError(undefined);
+      } catch (cause) {
+        setError(errorText(cause));
+      }
+    },
+    [pod],
+  );
 
   useEffect(() => {
     setApps(undefined);
-    setAutomations(undefined);
+    setCatalogue(undefined);
+    setSavedAt(undefined);
     setSchedules(undefined);
     setWebApps(undefined);
   }, [connection.revision]);
 
-  // Reloads on focus, tab switch, reconnect, trigger events and pod change.
-  useFocusEffect(useCallback(() => { if (online) void load(tab); }, [connection.revision, load, online, streamRefresh, tab]));
+  useFocusEffect(
+    useCallback(() => {
+      if (online) void load(tab);
+    }, [connection.revision, load, online, streamRefresh, tab]),
+  );
 
   async function refresh() {
     setRefreshing(true);
-    try { await load(tab); } finally { setRefreshing(false); }
+    try {
+      await load(tab);
+    } finally {
+      setRefreshing(false);
+    }
   }
 
-  async function toggle(item: AutomationSummary, enabled: boolean) {
-    const id = item.manifest.id;
-    setBusy(`toggle-${id}`);
-    setAutomations((items) => items?.map((entry) => entry.manifest.id === id ? { ...entry, manifest: { ...entry.manifest, enabled } } : entry));
+  async function startNewApp() {
+    const idea = newIdea.trim();
+    if (!idea || !online || busy) return;
+    setBusy("create-app");
+    setFeedback(undefined);
     try {
-      const { manifest } = await pod.callSystem("automations.toggle", { id, enabled });
-      setAutomations((items) => items?.map((entry) => entry.manifest.id === id ? { ...entry, manifest } : entry));
+      const name = deriveAppNameFromIdea(idea);
+      const created = await pod.appsApi().create({ name, description: idea.slice(0, 200) });
+      setNewIdea("");
+      setApps((prev) => [created.summary, ...(prev ?? [])]);
+      router.push(`/app/${created.summary.id}?change=1&prompt=${encodeURIComponent(idea)}` as Href);
     } catch (cause) {
-      setAutomations((items) => items?.map((entry) => entry.manifest.id === id ? item : entry));
       setFeedback({ text: errorText(cause), error: true });
     } finally {
       setBusy(undefined);
     }
   }
 
-  async function run(item: AutomationSummary) {
-    const id = item.manifest.id;
-    setBusy(`run-${id}`);
+  async function installCatalogueApp(item: HubCatalogueApp) {
+    if (!online || busy) return;
+    setBusy(`install-${item.hubAppId}`);
     setFeedback(undefined);
     try {
-      const { run: record } = await pod.callSystem("automations.run", { id });
-      setFeedback({
-        text: `${item.manifest.name}: ${record.status} in ${(record.durationMs / 1000).toFixed(1)}s${record.error ? ` — ${record.error}` : ""}`,
-        error: record.status !== "ok",
-      });
-      setAutomations((items) => items?.map((entry) => entry.manifest.id === id
-        ? { ...entry, lastRunAt: record.finishedAt, lastRunStatus: record.status } : entry));
+      const installed = await pod.appsApi().install(item.hubAppId);
+      setApps((prev) => [installed.summary, ...(prev ?? []).filter((a) => a.id !== installed.summary.id)]);
+      setCatalogue((prev) =>
+        prev?.map((entry) =>
+          entry.hubAppId === item.hubAppId
+            ? { ...entry, installedAppId: installed.summary.id, installedRelease: item.release }
+            : entry,
+        ),
+      );
+      setFeedback({ text: `Added ${installed.summary.name}` });
+      router.push(`/app/${installed.summary.id}` as Href);
     } catch (cause) {
       setFeedback({ text: errorText(cause), error: true });
     } finally {
@@ -168,12 +230,12 @@ export default function AppsScreen() {
 
   async function toggleSchedule(item: TriggerView, enabled: boolean) {
     setBusy(`sched-toggle-${item.id}`);
-    setSchedules((list) => list?.map((entry) => entry.id === item.id ? { ...entry, enabled } : entry));
+    setSchedules((list) => list?.map((entry) => (entry.id === item.id ? { ...entry, enabled } : entry)));
     try {
       const { item: saved } = await pod.callSystem("triggers.save", { id: item.id, enabled });
-      setSchedules((list) => list?.map((entry) => entry.id === saved.id ? saved : entry));
+      setSchedules((list) => list?.map((entry) => (entry.id === saved.id ? saved : entry)));
     } catch (cause) {
-      setSchedules((list) => list?.map((entry) => entry.id === item.id ? item : entry));
+      setSchedules((list) => list?.map((entry) => (entry.id === item.id ? item : entry)));
       setFeedback({ text: errorText(cause), error: true });
     } finally {
       setBusy(undefined);
@@ -198,17 +260,111 @@ export default function AppsScreen() {
     openOnPhone(url).catch((cause: unknown) => setFeedback({ text: errorText(cause), error: true }));
   }
 
-  const visible = (automations ?? []).filter((item) => kind === "all" || item.manifest.kind === kind);
+  const needle = search.trim().toLowerCase();
+  const matchesSearch = useCallback(
+    (name: string, about: string) =>
+      !needle || name.toLowerCase().includes(needle) || about.toLowerCase().includes(needle),
+    [needle],
+  );
+
+  const personalApps = useMemo(
+    () => (apps ?? []).filter((a) => !a.origin && matchesSearch(a.name, a.about)),
+    [apps, matchesSearch],
+  );
+  const companyApps = useMemo(
+    () => (apps ?? []).filter((a) => Boolean(a.origin) && matchesSearch(a.name, a.about)),
+    [apps, matchesSearch],
+  );
+  const installedHubIds = useMemo(
+    () => new Set((apps ?? []).map((a) => a.origin?.hubAppId).filter((id): id is string => Boolean(id))),
+    [apps],
+  );
+  const moreFromCompany = useMemo(
+    () =>
+      (catalogue ?? []).filter(
+        (item) =>
+          item.state === "live"
+          && !item.installedAppId
+          && !installedHubIds.has(item.hubAppId)
+          && matchesSearch(item.name, item.about),
+      ),
+    [catalogue, installedHubIds, matchesSearch],
+  );
+
   const currentSchedules = (schedules ?? []).filter((item) => !isPastSchedule(item));
   const pastSchedules = (schedules ?? []).filter(isPastSchedule);
+
+  const appRow = (app: AppSummary) => (
+    <Pressable
+      key={app.id}
+      accessibilityRole="button"
+      accessibilityLabel={app.name}
+      onPress={() => router.push(`/app/${app.id}` as Href)}
+    >
+      {({ pressed }) => (
+        <View style={[s.panel, { gap: 8, padding: 14, backgroundColor: pressed ? c.panelAlt : c.panel }]}>
+          <View style={s.row}>
+            <View
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 12,
+                backgroundColor: app.origin ? c.accentSoft : c.panelAlt,
+                borderWidth: 1,
+                borderColor: app.origin ? c.accent + "55" : c.line,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontSize: 18, fontWeight: "800", color: app.origin ? c.accent : c.text }}>
+                {appGlyph(app.icon, app.name)}
+              </Text>
+            </View>
+            <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flexShrink: 1 }}>
+                  {app.name}
+                </Text>
+                {app.hasNews ? <StatusDot tone="accent" size={8} /> : null}
+              </View>
+              {app.about ? (
+                <Text numberOfLines={1} style={s.muted}>{app.about}</Text>
+              ) : (
+                <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text>
+              )}
+            </View>
+            <Text style={{ color: c.muted, fontSize: 22 }}>›</Text>
+          </View>
+
+          {(app.about || app.hasNews || app.conflictCount > 0) ? (
+            <View style={[s.actions, { paddingLeft: 50 }]}>
+              {app.hasNews ? <Chip label="What's new" tone="accent" selected /> : null}
+              {app.conflictCount > 0 ? (
+                <Chip
+                  label={app.conflictCount === 1 ? "1 question" : `${app.conflictCount} questions`}
+                  tone="gold"
+                  selected
+                />
+              ) : null}
+              {app.about ? <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text> : null}
+            </View>
+          ) : null}
+        </View>
+      )}
+    </Pressable>
+  );
 
   const scheduleCard = (item: TriggerView, past = false) => {
     const tz = item.when.kind === "event" ? undefined : item.when.timezone;
     const computer = item.runOn ? resolveMobilePodLabel(item.runOn.podId, podNamesById, pods) : undefined;
     const last = scheduleLastSummary(item);
     return (
-      <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={item.name}
-        onPress={() => router.push(`/schedule/${item.id}` as Href)}>
+      <Pressable
+        key={item.id}
+        accessibilityRole="button"
+        accessibilityLabel={item.name}
+        onPress={() => router.push(`/schedule/${item.id}` as Href)}
+      >
         {({ pressed }) => (
           <View style={[s.panel, { gap: 8, padding: 14, backgroundColor: pressed ? c.panelAlt : c.panel }]}>
             <View style={s.spread}>
@@ -218,15 +374,23 @@ export default function AppsScreen() {
               </View>
               {!past ? (
                 <Switch
-                  accessibilityLabel={`${item.name} enabled`} value={item.enabled}
+                  accessibilityLabel={`${item.name} enabled`}
+                  value={item.enabled}
                   disabled={busy === `sched-toggle-${item.id}` || !online}
                   onValueChange={(enabled) => void toggleSchedule(item, enabled)}
-                  thumbColor={item.enabled ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
+                  thumbColor={item.enabled ? c.green : c.muted}
+                  trackColor={{ false: c.line, true: c.greenDark }}
                 />
-              ) : <Chip label="Past" />}
+              ) : (
+                <Chip label="Past" />
+              )}
             </View>
             <View style={s.actions}>
-              <Chip label={item.next ? formatNextTime(item.next, tz) : !item.enabled && !past ? "Paused" : item.inWords} tone={item.next ? "accent" : "neutral"} selected={Boolean(item.next)} />
+              <Chip
+                label={item.next ? formatNextTime(item.next, tz) : !item.enabled && !past ? "Paused" : item.inWords}
+                tone={item.next ? "accent" : "neutral"}
+                selected={Boolean(item.next)}
+              />
               {computer ? <Chip label={`${computer}${item.runOn?.only ? "" : " first"}`} /> : null}
             </View>
             {item.waits ? <Text style={[s.muted, { color: c.gold }]}>{item.waits}</Text> : null}
@@ -235,12 +399,23 @@ export default function AppsScreen() {
                 {last ? (
                   <>
                     <StatusDot tone={last.tone} />
-                    <Text style={s.muted} numberOfLines={1}>{last.label}{last.detail ? ` · ${last.detail}` : ""}</Text>
+                    <Text style={s.muted} numberOfLines={1}>
+                      {last.label}
+                      {last.detail ? ` · ${last.detail}` : ""}
+                    </Text>
                   </>
-                ) : <Text style={s.muted} numberOfLines={1}>{item.inWords}</Text>}
+                ) : (
+                  <Text style={s.muted} numberOfLines={1}>{item.inWords}</Text>
+                )}
               </View>
-              <Button size="sm" label="Run now" tone="primary" disabled={!online || Boolean(busy)}
-                loading={busy === `sched-run-${item.id}`} onPress={() => void runScheduleNow(item)} />
+              <Button
+                size="sm"
+                label="Run now"
+                tone="primary"
+                disabled={!online || Boolean(busy)}
+                loading={busy === `sched-run-${item.id}`}
+                onPress={() => void runScheduleNow(item)}
+              />
             </View>
           </View>
         )}
@@ -248,16 +423,43 @@ export default function AppsScreen() {
     );
   };
 
+  const hasAnyApps = (apps?.length ?? 0) > 0 || moreFromCompany.length > 0;
+  const hasMatches = personalApps.length > 0 || companyApps.length > 0 || moreFromCompany.length > 0;
+
   return (
     <Screen
-      title="Apps" subtitle="Studio, Automations, Schedules & Sites"
-      refreshing={refreshing} onRefresh={connection.url ? () => void refresh() : undefined}
+      title="Apps"
+      subtitle="Your apps, schedules & sites"
+      refreshing={refreshing}
+      onRefresh={connection.url ? () => void refresh() : undefined}
     >
-      {!connection.url ? <ConnectPodCard /> : (
+      {!connection.url ? (
+        <ConnectPodCard />
+      ) : (
         <>
           <SegmentedControl options={TABS} value={tab} onChange={setTab} />
-          {!online ? <Banner tone="gold" title="Pod offline" body="Apps and automations load when your pod reconnects." /> : null}
-          {error ? <Banner tone="red" title="Couldn't load" body={error} action={<View style={s.actions}><Button size="sm" label="Retry" onPress={() => void refresh()} /></View>} /> : null}
+
+          {!online ? (
+            <Banner
+              tone="gold"
+              title={savedAt ? `You're offline · saved at ${shortClockTime(savedAt)}` : "You're offline"}
+              body="You can open saved apps to read what was loaded last. Creating or getting new apps waits until your computer reconnects."
+            />
+          ) : null}
+
+          {error ? (
+            <Banner
+              tone="red"
+              title="Couldn't load"
+              body={error}
+              action={
+                <View style={s.actions}>
+                  <Button size="sm" label="Try again" onPress={() => void refresh()} />
+                </View>
+              }
+            />
+          ) : null}
+
           <Feedback {...feedback} />
 
           {tab === "sites" ? (
@@ -265,116 +467,185 @@ export default function AppsScreen() {
           ) : tab === "schedules" ? (
             <View style={{ gap: 10 }}>
               <View style={s.actions}>
-                <Button size="sm" tone="primary" label="+ New schedule" disabled={!online} onPress={() => router.push("/schedule/new" as Href)} />
+                <Button
+                  size="sm"
+                  tone="primary"
+                  label="+ New schedule"
+                  disabled={!online}
+                  onPress={() => router.push("/schedule/new" as Href)}
+                />
               </View>
-              {schedules === undefined ? (online && !error ? <Text style={s.muted}>Loading schedules…</Text> : null)
-                : schedules.length === 0 ? (
-                  <EmptyState icon="⏱" title="No schedules yet"
-                    body="Set up repeating checks, one-time reminders, or event triggers." />
-                ) : (
-                  <View style={{ gap: 10 }}>
-                    {currentSchedules.map((item) => scheduleCard(item, false))}
-                    {pastSchedules.length > 0 ? (
-                      <View style={{ gap: 8 }}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={`Past (${pastSchedules.length})`}
-                          accessibilityState={{ expanded: showPast }}
-                          onPress={() => setShowPast((open) => !open)}
-                          style={{ paddingVertical: 6 }}
-                        >
-                          <SectionHeader title={`Past (${pastSchedules.length})`} detail={showPast ? "Hide" : "Show"} />
-                        </Pressable>
-                        {showPast ? pastSchedules.map((item) => scheduleCard(item, true)) : null}
-                      </View>
-                    ) : null}
-                  </View>
-                )}
-            </View>
-          ) : tab === "studio" ? (
-            apps === undefined ? (online && !error ? <Text style={s.muted}>Loading Studio Apps…</Text> : null)
-              : apps.length === 0 ? (
-                <EmptyState icon="▦" title="No Studio Apps yet" body="Build an App in Helm Desktop's Studio and publish it to run it live here." />
+              {schedules === undefined ? (
+                online && !error ? <Text style={s.muted}>Loading schedules…</Text> : null
+              ) : schedules.length === 0 ? (
+                <EmptyState
+                  icon="⏱"
+                  title="No schedules yet"
+                  body="Set up repeating checks, one-time reminders, or event triggers."
+                />
               ) : (
                 <View style={{ gap: 10 }}>
-                  {apps.map((app) => (
-                    <Pressable key={app.id} accessibilityRole="button" accessibilityLabel={app.name}
-                      onPress={() => router.push(`/studio/${app.id}` as Href)}>
-                      {({ pressed }) => (
-                        <View style={[s.panel, { gap: 8, padding: 14, backgroundColor: pressed ? c.panelAlt : c.panel }]}>
-                          <View style={s.spread}>
-                            <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800", flex: 1 }}>{app.name}</Text>
-                            <Text style={{ color: c.muted, fontSize: 20 }}>›</Text>
-                          </View>
-                          {app.description ? <Text numberOfLines={2} style={s.muted}>{app.description}</Text> : null}
-                          <View style={s.actions}>
-                            {app.publishedRevision !== null
-                              ? <Chip label={`Published v${app.publishedRevision}`} tone="green" selected />
-                              : <Chip label="Draft only" tone="gold" selected />}
-                            {app.hasUnpublishedChanges && app.publishedRevision !== null ? <Chip label="Unpublished changes" tone="violet" selected /> : null}
-                            <Text style={s.muted}>Updated {timeAgo(app.updatedAt)}</Text>
+                  {currentSchedules.map((item) => scheduleCard(item, false))}
+                  {pastSchedules.length > 0 ? (
+                    <View style={{ gap: 8 }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Past (${pastSchedules.length})`}
+                        accessibilityState={{ expanded: showPast }}
+                        onPress={() => setShowPast((open) => !open)}
+                        style={{ paddingVertical: 6 }}
+                      >
+                        <SectionHeader title={`Past (${pastSchedules.length})`} detail={showPast ? "Hide" : "Show"} />
+                      </Pressable>
+                      {showPast ? pastSchedules.map((item) => scheduleCard(item, true)) : null}
+                    </View>
+                  ) : null}
+                </View>
+              )}
+            </View>
+          ) : (
+            <View style={{ gap: 14 }}>
+              {/* Search box */}
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  backgroundColor: c.panel,
+                  borderWidth: 1,
+                  borderColor: c.line,
+                  borderRadius: 14,
+                  paddingHorizontal: 12,
+                  minHeight: 46,
+                }}
+              >
+                <Text style={{ color: c.muted, fontSize: 16, marginRight: 8 }}>⌕</Text>
+                <TextInput
+                  value={search}
+                  onChangeText={setSearch}
+                  placeholder="Search apps"
+                  placeholderTextColor={c.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  accessibilityLabel="Search apps"
+                  style={{ flex: 1, color: c.text, fontSize: 15, paddingVertical: 8 }}
+                />
+                {search ? (
+                  <Pressable accessibilityRole="button" accessibilityLabel="Clear search" hitSlop={8} onPress={() => setSearch("")}>
+                    <Text style={{ color: c.muted, fontSize: 15, fontWeight: "700" }}>✕</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+
+              {/* "New app" one-box prompt */}
+              <View style={[s.panel, { gap: 10, padding: 14 }]}>
+                <Text style={s.label}>New app</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <TextInput
+                    value={newIdea}
+                    onChangeText={setNewIdea}
+                    placeholder="What should it do?"
+                    placeholderTextColor={c.muted}
+                    editable={online && busy !== "create-app"}
+                    returnKeyType="go"
+                    onSubmitEditing={() => void startNewApp()}
+                    accessibilityLabel="What should it do?"
+                    style={[s.input, { flex: 1 }]}
+                  />
+                  <Button
+                    tone="primary"
+                    label="Make"
+                    loading={busy === "create-app"}
+                    disabled={!online || !newIdea.trim() || Boolean(busy)}
+                    onPress={() => void startNewApp()}
+                  />
+                </View>
+                {!online ? (
+                  <Text style={s.muted}>Making a new app needs your computer online.</Text>
+                ) : null}
+              </View>
+
+              {/* Loading / empty / sections */}
+              {apps === undefined ? (
+                online && !error ? (
+                  <View style={[s.row, { justifyContent: "center", paddingVertical: 20 }]}>
+                    <ActivityIndicator color={c.accent} />
+                    <Text style={s.muted}>Loading apps…</Text>
+                  </View>
+                ) : null
+              ) : !hasAnyApps ? (
+                <EmptyState
+                  icon="▦"
+                  title="No apps yet"
+                  body="Type what you want above — like “Today's late orders with a button to message the driver” — and Helm will build it."
+                />
+              ) : !hasMatches ? (
+                <EmptyState
+                  title="No apps match"
+                  body={`Nothing matched "${search}".`}
+                  action={<Button size="sm" label="Clear search" onPress={() => setSearch("")} />}
+                />
+              ) : (
+                <View style={{ gap: 16 }}>
+                  {companyApps.length > 0 ? (
+                    <View style={{ gap: 10 }}>
+                      <SectionHeader title="From your company" detail={String(companyApps.length)} />
+                      {companyApps.map(appRow)}
+                    </View>
+                  ) : null}
+
+                  {personalApps.length > 0 ? (
+                    <View style={{ gap: 10 }}>
+                      <SectionHeader title="Yours" detail={String(personalApps.length)} />
+                      {personalApps.map(appRow)}
+                    </View>
+                  ) : null}
+
+                  {moreFromCompany.length > 0 ? (
+                    <View style={{ gap: 10 }}>
+                      <SectionHeader title="More from the company" detail={String(moreFromCompany.length)} />
+                      {moreFromCompany.map((item) => (
+                        <View key={item.hubAppId} style={[s.panel, { gap: 10, padding: 14 }]}>
+                          <View style={s.row}>
+                            <View
+                              style={{
+                                width: 40,
+                                height: 40,
+                                borderRadius: 12,
+                                backgroundColor: c.panelAlt,
+                                borderWidth: 1,
+                                borderColor: c.line,
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <Text style={{ fontSize: 18, fontWeight: "800", color: c.text }}>
+                                {appGlyph(item.icon, item.name)}
+                              </Text>
+                            </View>
+                            <View style={{ flex: 1, gap: 2, minWidth: 0 }}>
+                              <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>
+                                {item.name}
+                              </Text>
+                              <Text numberOfLines={2} style={s.muted}>
+                                {item.about || `By ${item.ownerName}`}
+                              </Text>
+                            </View>
+                            <Button
+                              size="sm"
+                              tone="primary"
+                              label="Get"
+                              loading={busy === `install-${item.hubAppId}`}
+                              disabled={!online || Boolean(busy)}
+                              onPress={() => void installCatalogueApp(item)}
+                            />
                           </View>
                         </View>
-                      )}
-                    </Pressable>
-                  ))}
+                      ))}
+                    </View>
+                  ) : null}
                 </View>
-              )
-          ) : (
-            <>
-              <View style={s.actions}>
-                {KIND_FILTERS.map((filter) => (
-                  <Chip key={filter.value} label={filter.label} selected={kind === filter.value} onPress={() => setKind(filter.value)} />
-                ))}
-              </View>
-              {automations === undefined ? (online && !error ? <Text style={s.muted}>Loading automations…</Text> : null)
-                : visible.length === 0 ? (
-                  <EmptyState icon="⚙" title={automations.length ? "Nothing matches this filter" : "No automations yet"}
-                    body="Automations are small tools that call your MCP servers when you start them or an agent uses them. Author them from Helm Desktop." />
-                ) : (
-                  <View style={{ gap: 10 }}>
-                    {visible.map((item) => {
-                      const { manifest } = item;
-                      return (
-                        <Pressable key={manifest.id} accessibilityRole="button" accessibilityLabel={manifest.name}
-                          onPress={() => router.push(`/automation/${manifest.id}` as Href)}>
-                          {({ pressed }) => (
-                            <View style={[s.panel, { gap: 8, padding: 14, backgroundColor: pressed ? c.panelAlt : c.panel }]}>
-                              <View style={s.spread}>
-                                <View style={{ flex: 1, gap: 2 }}>
-                                  <Text numberOfLines={1} style={{ color: c.text, fontSize: 16, fontWeight: "800" }}>{manifest.name}</Text>
-                                  {manifest.description ? <Text numberOfLines={2} style={s.muted}>{manifest.description}</Text> : null}
-                                </View>
-                                <Switch
-                                  accessibilityLabel={`${manifest.name} enabled`} value={manifest.enabled}
-                                  disabled={busy === `toggle-${manifest.id}` || !online}
-                                  onValueChange={(enabled) => void toggle(item, enabled)}
-                                  thumbColor={manifest.enabled ? c.green : c.muted} trackColor={{ false: c.line, true: c.greenDark }}
-                                />
-                              </View>
-                              <View style={s.actions}>
-                                <Chip label={manifest.kind === "ui" ? "UI App" : "Headless"} tone={manifest.kind === "ui" ? "violet" : "accent"} selected />
-                                <Chip label={manifest.scope} />
-                              </View>
-                              <View style={s.spread}>
-                                <View style={[s.row, { flexShrink: 1 }]}>
-                                  <StatusDot tone={runTone(item.lastRunStatus)} />
-                                  <Text style={s.muted} numberOfLines={1}>
-                                    {item.lastRunStatus ? `${item.lastRunStatus} · ${timeAgo(item.lastRunAt)}` : "Never run"}
-                                    {item.recentErrorCount ? ` · ${item.recentErrorCount} recent error${item.recentErrorCount === 1 ? "" : "s"}` : ""}
-                                  </Text>
-                                </View>
-                                <Button size="sm" label="Run now" tone="primary" disabled={!online || Boolean(busy)}
-                                  loading={busy === `run-${manifest.id}`} onPress={() => void run(item)} />
-                              </View>
-                            </View>
-                          )}
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                )}
-            </>
+              )}
+            </View>
           )}
         </>
       )}

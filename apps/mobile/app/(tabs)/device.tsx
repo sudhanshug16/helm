@@ -189,6 +189,8 @@ export default function Device() {
 
       <HubCard icon="▤" title="Cloud Files" subtitle="Browse, download & send files synced with ~/Helm/Cloud" onPress={() => router.push("/files" as Href)} />
 
+      <HubCard icon="⚑" title="Company" subtitle="Shared apps, what you changed, updates & go back" onPress={() => router.push("/company" as Href)} />
+
       <HubCard icon="⇄" title="Pods & Hub" subtitle={connection.url ? `${connection.url.replace(/^https?:\/\//, "")} · ${pods.length} saved` : "Switch pods, probe latency, Mesh & Hub sync"}
         onPress={() => router.push("/pods" as Href)}>
         {connection.url ? (

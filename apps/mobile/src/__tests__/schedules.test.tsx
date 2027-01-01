@@ -109,8 +109,9 @@ test("Schedules tab renders active schedules, waits notice, missed reason, past 
 
   rpc = installRpc({
     "system.health": () => healthFixture(),
-    "studio.list": () => ({ items: [] }),
-    "automations.list": () => ({ items: [] }),
+    "apps.list": () => ({ items: [] }),
+    "apps.catalogue": () => ({ items: [], role: null }),
+    "browser.apps.list": () => ({ apps: [] }),
     "triggers.list": () => ({ items: triggers }),
     "triggers.runNow": (params) => {
       const { id } = params as { id: TriggerId };
@@ -155,8 +156,8 @@ test("Schedules tab renders active schedules, waits notice, missed reason, past 
 
   // Empty state renders cleanly.
   triggers = [];
-  pressTab("Automations");
-  await until(() => screen!.text().includes("No automations"));
+  pressTab("Sites");
+  await until(() => !screen!.text().includes("Morning briefing"));
   pressTab("Schedules");
   await until(() => screen!.text().includes("No schedules yet"));
 });
@@ -216,8 +217,8 @@ test("Schedules tab does not duplicate Missed prefix when error already starts w
   });
   rpc = installRpc({
     "system.health": () => healthFixture(),
-    "studio.list": () => ({ items: [] }),
-    "automations.list": () => ({ items: [] }),
+    "apps.list": () => ({ items: [] }),
+    "apps.catalogue": () => ({ items: [], role: null }),
     "triggers.list": () => ({ items: [missed] }),
     "mesh.pods.list": () => ({ pods: [], computers: [] }),
   });
