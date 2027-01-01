@@ -286,8 +286,8 @@ describe("HubSettings", () => {
     expect(show(null)).not.toContain("<button");
   });
 
-  test("Settings rail has a Helm Hub tab", () => {
-    expect(SETTINGS_TABS.find((tab) => tab.id === "hub")).toMatchObject({ label: "Helm Hub" });
+  test("Settings rail has a Company tab", () => {
+    expect(SETTINGS_TABS.find((tab) => tab.id === "hub")).toMatchObject({ label: "Company" });
   });
 
   test("renders the account choice, dictation proxy, throttling, and issues", () => {

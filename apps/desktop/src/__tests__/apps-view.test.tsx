@@ -27,20 +27,20 @@ const tabState = (html: string, label: string) => html.split('role="tab" ').slic
 const switchButton = (html: string, label: string) => html.match(new RegExp(`<button[^>]*aria-pressed="(true|false)"[^>]*>${label}</button>`))?.[1];
 
 describe("Apps section frame", () => {
-  test("defaults to Apps (Studio) with one quiet switcher for Scripted and Automations", () => {
+  test("defaults to Apps home with one quiet switcher for Apps and Schedules", () => {
     expect(useHelmStore.getState().appsMode).toBe("apps");
     const html = renderToStaticMarkup(<AppsView />);
     expect(html).toContain('data-apps-mode="apps"');
     expect(html).toContain(">Apps</h1>");
     expect(html).toContain('role="group" aria-label="Apps section"');
-    expect(APPS_MODES.map((mode) => mode.label)).toEqual(["Apps", "Scripted", "Automations", "Schedules"]);
+    expect(APPS_MODES.map((mode) => mode.label)).toEqual(["Apps", "Schedules"]);
     expect(switchButton(html, "Apps")).toBe("true");
-    expect(switchButton(html, "Scripted")).toBe("false");
-    expect(switchButton(html, "Automations")).toBe("false");
     expect(switchButton(html, "Schedules")).toBe("false");
-    // The default slot is Studio, not the automation list.
-    expect(html).toContain('aria-label="Apps library"');
-    expect(html).not.toContain("Search scripted apps");
+    expect(html).not.toContain(">Scripted<");
+    expect(html).not.toContain(">Automations<");
+    // The default slot is the unified Apps home, not the legacy Studio library.
+    expect(html).toContain('aria-label="Apps home"');
+    expect(html).toContain("What should it do?");
   });
 
   test("Scripted lists structured and sandbox UI scripts only; Automations lists headless only", () => {
@@ -48,17 +48,15 @@ describe("Apps section frame", () => {
     expect(appsModeKind("automations")).toBe("headless");
 
     const scripted = renderToStaticMarkup(<AppsView initialMode="scripted" api={api} automationsInitial={{ automations: scripts }} />);
-    expect(switchButton(scripted, "Scripted")).toBe("true");
     expect(scripted).toContain("Scrubber Admin");
     expect(scripted).toContain("Custom Board");
     expect(scripted).not.toContain("Deactivation Alert");
     expect(scripted).toContain('aria-label="Search scripted apps"');
     expect(scripted).toContain('aria-label="New scripted app"');
     expect(scripted).not.toContain('aria-label="Kind"');
-    expect(scripted).not.toContain('aria-label="Apps library"');
+    expect(scripted).not.toContain('aria-label="Apps home"');
 
     const automations = renderToStaticMarkup(<AppsView initialMode="automations" api={api} automationsInitial={{ automations: scripts }} />);
-    expect(switchButton(automations, "Automations")).toBe("true");
     expect(automations).toContain("Deactivation Alert");
     expect(automations).not.toContain("Scrubber Admin");
     expect(automations).toContain('aria-label="Search Automations"');
