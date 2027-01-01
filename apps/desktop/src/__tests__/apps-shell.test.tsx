@@ -407,7 +407,7 @@ function makeFakeAppsApi(seed: {
       return { summary: entry.summary };
     },
     async keep(input) {
-      return api.create({ name: input.name, description: input.description, doc: input.doc });
+      return api.create({ name: input.name ?? "Kept App", description: input.description, doc: input.doc });
     },
     async page(input) {
       calls.push(`apps.page:${input.appId}:${input.pageId}`);

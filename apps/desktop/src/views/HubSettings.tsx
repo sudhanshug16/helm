@@ -1,18 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, Camera, Check, ChevronDown, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, FolderOpen, GitBranch, Globe, KeyRound, LayoutTemplate, LogIn, Plus, PlugZap, RefreshCw, Route,
-  Server, ShieldCheck, TriangleAlert, Upload, WandSparkles,
+  ArrowUpRight, Check, Cloud, Copy, Eye, EyeOff, Flag, FolderOpen, GitBranch, Globe, KeyRound, Plus, PlugZap, RefreshCw, Route,
+  Server,
 } from "lucide-react";
 import type {
-  DaemonSystemOutput, HubAgentMode, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
-  HubTemplateExportResult, IssueReport, IssueStatus,
+  HubAgentMode, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubStatus, IssueReport, IssueStatus,
 } from "@helm/protocol";
-import { templateCommands } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { HubAccountPanel, type HubAccount } from "../components/HubAccountPanel";
-import { CommandList, companyItems, JoinHubPanel } from "../components/HubJoin";
+import { JoinHubPanel } from "../components/HubJoin";
 import { IssueReportModal } from "../components/IssueReportModal";
-import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
 import { openAppCloudFolder } from "../lib/helm-app";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
@@ -139,397 +136,6 @@ export function IssuesList({ issues, onStatus }: { issues: IssueReport[]; onStat
   </ul>;
 }
 
-export type HubTemplateState = DaemonSystemOutput<"hub.template.get">;
-
-const plural = (n: number, one: string, many: string) => `+${formatInt(n)} ${n === 1 ? one : many}`;
-
-/** One-line summary of a template apply (`+3 sites · +12 dictation words`). */
-export function templateApplySummary(result: HubTemplateApplyResult): string {
-  const parts: [number, string, string][] = [
-    [result.addedWebApps, "site", "sites"],
-    [result.addedMcpServers, "MCP server", "MCP servers"],
-    [result.addedMemoryItems, "memory item", "memory items"],
-    [result.addedHabits, "habit", "habits"],
-    [result.addedDictionaryWords, "dictation word", "dictation words"],
-    [result.addedSnippets, "snippet", "snippets"],
-  ];
-  return parts.filter(([n]) => n > 0).map(([n, one, many]) => plural(n, one, many)).join(" · ") || "Everything is already in place";
-}
-
-/** Headline counts shown for a template. */
-export function templateCounts(template: HubMasterTemplate): { label: string; value: number }[] {
-  return [
-    { label: "Sites", value: template.webApps.length },
-    { label: "MCP servers", value: template.mcpServers.length },
-    { label: "Memory items", value: template.memory.facts.length + template.memory.workingBlocks.length },
-    { label: "Dictation words", value: template.dictation.dictionaryWords.length },
-  ];
-}
-
-const checklistKindLabel: Record<string, string> = {
-  web_app: "Site", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", automation: "Script", error: "Error",
-  agents: "AI", habits: "Habits", container: "Container",
-};
-
-/** Template MCP servers each teammate signs in to with OAuth 2.1 (HTTP + `oauth` not disabled). */
-export function templateOAuthServerIds(template: HubMasterTemplate | null | undefined): Set<string> {
-  return new Set((template?.mcpServers ?? []).filter((s) => s.transport === "http" && s.oauth && s.oauth.enabled !== false).map((s) => s.id));
-}
-
-function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret, oauth }: {
-  item: HubTemplateChecklistItem; draft: string; saving: boolean; onDraft: (value: string) => void; onSaveSecret: () => void;
-  /** Present for a not-yet-done MCP item whose server uses OAuth sign-in. */
-  oauth?: { signingIn: boolean; onSignIn: () => void };
-}) {
-  const isError = item.kind === "error";
-  const needsSecret = item.kind === "secret" && !item.done && !!item.refId;
-  return <li className="flex items-start gap-3 border-b border-line px-4 py-2.5 last:border-0" data-done={item.done ? "true" : "false"}>
-    <span className={cx("mt-0.5 grid size-4 shrink-0 place-items-center rounded-full", item.done ? "bg-ok text-primary-ink" : isError ? "text-bad" : "text-fg-3")}
-      aria-label={item.done ? "Done" : isError ? "Failed" : "Pending"}>
-      {item.done ? <Check size={10} strokeWidth={3} /> : isError ? <TriangleAlert size={13} /> : <Circle size={13} />}
-    </span>
-    <div className="flex min-w-0 flex-1 flex-col gap-1">
-      <p className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
-        <span className={cx("font-medium", item.done ? "text-fg-2" : "text-fg")}>{item.title}</span>
-        <Pill tone={isError ? "bad" : item.done ? "ok" : "quiet"}>{checklistKindLabel[item.kind] ?? item.kind}</Pill>
-      </p>
-      {item.description && <p className="text-xs text-fg-3">{item.description}</p>}
-      {item.detail && (item.kind === "harness" && !item.done
-        ? <code className="w-fit max-w-full truncate rounded border border-line bg-field px-1.5 py-0.5 font-mono text-2xs text-fg-2 selectable" title={item.detail}>{item.detail}</code>
-        : <p className={cx("text-2xs", isError ? "text-bad" : "text-fg-3")}>{item.detail}</p>)}
-      {needsSecret && <form className="mt-0.5 flex max-w-md items-center gap-2" onSubmit={(e) => { e.preventDefault(); onSaveSecret(); }}>
-        <input className="field h-7 flex-1 font-mono text-xs" type="password" name={`templateSecret-${item.refId}`} autoComplete="off" spellCheck={false}
-          aria-label={`Value for secret:${item.refId}`} placeholder={`secret:${item.refId}`} value={draft} onChange={(e) => onDraft(e.target.value)} />
-        <button type="submit" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={saving || !draft.trim()}>
-          {saving ? <Spinner size={11} /> : <KeyRound size={11} />} Save secret</button>
-      </form>}
-      {oauth && <button type="button" className="btn mt-0.5 h-7 w-fit px-2.5 text-xs" disabled={oauth.signingIn} aria-label={`Sign in to ${item.refId}`} onClick={oauth.onSignIn}>
-        {oauth.signingIn ? <><Spinner size={11} /> Waiting for browser…</> : <><LogIn size={11} /> Sign in</>}</button>}
-    </div>
-  </li>;
-}
-
-/** Settings → Helm Hub → what the company set up, and what is left for the person to do. */
-export function HubTemplatePanel({ api, status, initial, initialApply, connected = true }: {
-  api: HubAutomationsApi; status?: HubStatus; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
-}) {
-  const notify = useHelmStore((state) => state.notify);
-  const [state, setState] = useState<HubTemplateState | undefined>(initial);
-  const [lastApply, setLastApply] = useState<HubTemplateApplyResult | undefined>(initialApply);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [savingKey, setSavingKey] = useState<string>();
-  const [error, setError] = useState("");
-  const applying = useAction();
-  const previewing = useAction();
-  const refreshing = useAction();
-  const oauthFlow = useMcpOAuthSignIn(api, {
-    onDone: async (serverId, status) => {
-      notify(status?.state === "authorized" ? `Signed in to ${serverId}` : status?.state === "error" ? `Sign-in failed: ${status.lastError ?? "unknown error"}` : "Sign-in timed out — try again");
-      await load().catch((reason) => setError(errorText(reason)));
-    },
-    onError: (reason) => notify(errorText(reason)),
-  });
-
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const next = await api.hubTemplateGet(signal);
-    if (signal?.aborted) return;
-    setState(next);
-    setError("");
-  }, [api]);
-
-  const preloaded = !!initial;
-  useEffect(() => {
-    if (preloaded || !connected) return;
-    const controller = new AbortController();
-    void load(controller.signal).catch((reason) => { if (!controller.signal.aborted) setError(errorText(reason)); });
-    return () => controller.abort();
-  }, [connected, load, preloaded]);
-
-  async function apply(dryRun: boolean) {
-    const { result } = await api.hubTemplateApply({ dryRun, agreed: commands.map(({ command }) => command) }).catch(async (reason) => {
-      // It may have changed since it was shown here.
-      await load().catch(() => undefined);
-      throw reason;
-    });
-    setLastApply(result);
-    setState((prev) => prev && { ...prev, checklist: result.checklist, appliedVersion: result.dryRun ? prev.appliedVersion : result.appliedVersion });
-    notify(dryRun ? `Template preview · ${templateApplySummary(result)}` : `Template v${result.appliedVersion} applied · ${templateApplySummary(result)}`);
-  }
-
-  async function saveSecret(key: string) {
-    const value = drafts[key]?.trim();
-    if (!value) return;
-    setSavingKey(key);
-    try {
-      await api.secretsSet(key, value);
-      setDrafts((prev) => ({ ...prev, [key]: "" }));
-      notify(`Saved secret:${key} · stored write-only in this pod's secret store`);
-      await load();
-    } catch (reason) {
-      notify(errorText(reason));
-    } finally {
-      setSavingKey(undefined);
-    }
-  }
-
-  const template = state?.template ?? null;
-  const oauthServers = useMemo(() => templateOAuthServerIds(template), [template]);
-  // What is left to do comes first.
-  const checklist = [...state ? companyItems({ ...state, status }) : [], ...state?.checklist ?? []].sort((a, b) => Number(a.done) - Number(b.done));
-  const done = checklist.filter((item) => item.done).length;
-  const commands = templateCommands(template);
-  const outdated = !!template && state?.appliedVersion !== template.version;
-
-  return <Panel title="Set up by your company" icon={LayoutTemplate} actions={<>
-    <button type="button" className="btn h-7 px-2.5 text-xs" aria-label="Refresh template" disabled={refreshing.busy || !connected}
-      onClick={() => void refreshing.run(() => load().catch((reason) => setError(errorText(reason))))}>
-      {refreshing.busy ? <Spinner size={12} /> : <RefreshCw size={12} />}</button>
-    {template && <button type="button" className="btn h-7 px-2.5 text-xs" disabled={previewing.busy || applying.busy} onClick={() => void previewing.run(() => apply(true))}>
-      {previewing.busy ? <Spinner size={12} /> : <Eye size={12} />} Preview</button>}
-    {template && <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={applying.busy || previewing.busy} onClick={() => void applying.run(() => apply(false))}>
-      {applying.busy ? <Spinner size={12} className="text-primary-ink" /> : <WandSparkles size={12} />} Apply / Sync Template</button>}
-  </>}>
-    {error || state?.error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error || state?.error}</p>
-      : !state ? <div className="grid h-20 place-items-center"><Spinner /></div>
-      : !template && !checklist.length ? <EmptyState compact icon={LayoutTemplate} title="Nothing here yet">
-          A Hub admin can add sites, connectors, habits and skills for everyone in the Hub dashboard, under Master Template.
-        </EmptyState>
-      : <div className="flex flex-col">
-          {template && <div className="flex flex-col gap-3 p-4">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-fg">{template.name}</span>
-              <Pill tone="info">v{template.version}</Pill>
-              {state.appliedVersion
-                ? <Pill tone={outdated ? "warn" : "ok"}>{outdated ? `Applied v${state.appliedVersion} · update available` : "Applied"}</Pill>
-                : <Pill tone="warn">Not applied yet</Pill>}
-              {template.updatedAt && <span className="ml-auto text-2xs text-fg-3 tnum">Updated {formatDate(template.updatedAt)}</span>}
-            </div>
-            {template.description && <p className="text-sm text-fg-2">{template.description}</p>}
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-              {templateCounts(template).map((count) => <Stat key={count.label} label={count.label}>{formatInt(count.value)}</Stat>)}
-            </div>
-            {commands.length > 0 && <div className="flex flex-col gap-1.5 text-xs text-fg-2"><p>Tools in it run these commands on this computer:</p><CommandList commands={commands} /></div>}
-            {lastApply && <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-fg-2">
-              <Pill tone={lastApply.dryRun ? "info" : "ok"}>{lastApply.dryRun ? "Preview" : `Applied v${lastApply.appliedVersion}`}</Pill>
-              <span>{lastApply.dryRun ? "Would add " : ""}{templateApplySummary(lastApply)}</span>
-              {lastApply.skippedExisting > 0 && <span className="text-fg-3">· {formatInt(lastApply.skippedExisting)} already present or customized</span>}
-            </p>}
-            <p className="text-2xs text-fg-3">Applying only adds what is missing. Anything you renamed, edited or removed stays the way you left it.</p>
-          </div>}
-          <div className="flex items-center gap-2 border-t border-line px-4 py-2 text-xs text-fg-2">
-            <ClipboardCheck size={13} className="text-fg-3" />
-            <span className="font-medium text-fg">Your list</span>
-            <span className="ml-auto tnum">{formatInt(done)} of {formatInt(checklist.length)} done</span>
-          </div>
-          {checklist.length
-            ? <ul className="flex flex-col border-t border-line">
-                {checklist.map((item) => <ChecklistRow key={item.id} item={item} draft={item.refId ? drafts[item.refId] ?? "" : ""}
-                  saving={!!item.refId && savingKey === item.refId}
-                  onDraft={(value) => item.refId && setDrafts((prev) => ({ ...prev, [item.refId as string]: value }))}
-                  onSaveSecret={() => item.refId && void saveSecret(item.refId)}
-                  oauth={item.kind === "mcp" && !item.done && item.refId && oauthServers.has(item.refId)
-                    ? { signingIn: oauthFlow.busyId === item.refId, onSignIn: () => void oauthFlow.signIn(item.refId as string) } : undefined} />)}
-              </ul>
-            : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing left for you to do.</p>}
-        </div>}
-  </Panel>;
-}
-
-/* ------------------------------------------------------------------------ */
-/* Populate the Master Template from this pod                                */
-/* ------------------------------------------------------------------------ */
-
-export type SnapshotSection = "webApps" | "mcpServers" | "memory" | "dictation" | "proxy";
-export type SnapshotSelection = Record<SnapshotSection, boolean>;
-
-/** The checkboxes of "Populate from this pod", with how each one counts items in an export. */
-export const SNAPSHOT_SECTIONS: { key: SnapshotSection; label: string; count: (c: Record<string, number>, t: HubMasterTemplate) => string }[] = [
-  { key: "webApps", label: "Web apps", count: (c) => formatInt(c.webApps ?? 0) },
-  { key: "mcpServers", label: "MCP servers", count: (c) => formatInt(c.mcpServers ?? 0) },
-  { key: "memory", label: "Memory", count: (c) => formatInt((c.memoryFacts ?? 0) + (c.workingBlocks ?? 0)) },
-  { key: "dictation", label: "Dictation & dictionary", count: (c) => formatInt((c.dictionaryWords ?? 0) + (c.snippets ?? 0)) },
-  {
-    key: "proxy", label: "Dictation via Hub",
-    count: (_c, t) => t.dictation.proxyViaHub ? "On" : "Off",
-  },
-];
-
-export const ALL_SNAPSHOT_SECTIONS: SnapshotSelection = { webApps: true, mcpServers: true, memory: true, dictation: true, proxy: true };
-
-/** Checkbox selection → `hub.template.export` include flags (onboarding steps follow what is exported). */
-export function snapshotInclude(selection: SnapshotSelection): HubTemplateExportInclude {
-  return {
-    webApps: selection.webApps, mcpServers: selection.mcpServers,
-    memory: selection.memory, dictation: selection.dictation, proxyDictation: selection.proxy, onboardingSteps: true,
-  };
-}
-
-/** `1.2.3` → `1.2.4` (anything else is returned unchanged). */
-export function bumpTemplateVersion(version: string | undefined): string {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(version?.trim() ?? "");
-  return m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : version?.trim() || "1.0.0";
-}
-
-/**
- * What "Publish to Hub" sends when the Hub already has a template: the selected sections come from
- * this pod's snapshot; everything else (unselected sections, recommended harnesses, pinned shared
- * scripts, hand-written onboarding steps) is kept from the Hub's current template.
- */
-export function mergeSnapshotIntoTemplate(existing: HubMasterTemplate | null | undefined, snapshot: HubMasterTemplate, selection: SnapshotSelection): HubMasterTemplate {
-  if (!existing) return snapshot;
-  const { updatedAt: _stamped, ...base } = existing;
-  const out: HubMasterTemplate = { ...base, name: snapshot.name, version: snapshot.version, ...(snapshot.description ? { description: snapshot.description } : {}) };
-  if (selection.webApps) out.webApps = snapshot.webApps;
-  if (selection.mcpServers) out.mcpServers = snapshot.mcpServers;
-  if (selection.memory) out.memory = snapshot.memory;
-  if (selection.dictation || selection.proxy) {
-    const { proxyViaHub: existingProxy, ...existingDictation } = existing.dictation;
-    const { proxyViaHub: snapshotProxy, ...snapshotDictation } = snapshot.dictation;
-    const proxyViaHub = selection.proxy ? snapshotProxy : existingProxy;
-    out.dictation = { ...(selection.dictation ? snapshotDictation : existingDictation), ...(proxyViaHub !== undefined ? { proxyViaHub } : {}) };
-  }
-  const generated = new Set(snapshot.onboardingSteps.map((step) => step.id));
-  out.onboardingSteps = [...existing.onboardingSteps.filter((step) => !generated.has(step.id)), ...snapshot.onboardingSteps];
-  return out;
-}
-
-export interface SnapshotPanelInitial {
-  open?: boolean;
-  full?: HubTemplateExportResult;
-  existing?: HubMasterTemplate | null;
-  selection?: SnapshotSelection;
-  confirming?: boolean;
-}
-
-/**
- * Settings → Helm Hub → "Populate from this pod": snapshot this pod's apps, routing rules, MCP
- * servers (credentials stripped), memory and dictation into a Master Template, then copy it or (Hub
- * admins) publish it and fine-tune it in the Hub's schema-driven form.
- */
-export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, initial, onPublished }: {
-  api: HubAutomationsApi; hubUrl: string; isAdmin: boolean; connected: boolean; initial?: SnapshotPanelInitial; onPublished?: (template: HubMasterTemplate) => void;
-}) {
-  const notify = useHelmStore((state) => state.notify);
-  const [open, setOpen] = useState(!!initial?.open);
-  const [full, setFull] = useState<HubTemplateExportResult | undefined>(initial?.full);
-  const [existing, setExisting] = useState<HubMasterTemplate | null | undefined>(initial?.existing);
-  const [selection, setSelection] = useState<SnapshotSelection>(initial?.selection ?? ALL_SNAPSHOT_SECTIONS);
-  const [name, setName] = useState(() => initial?.existing?.name ?? initial?.full?.template.name ?? "Workspace Template");
-  const [version, setVersion] = useState(() => initial?.existing ? bumpTemplateVersion(initial.existing.version) : initial?.full?.template.version ?? "1.0.0");
-  const [confirming, setConfirming] = useState(!!initial?.confirming);
-  const [error, setError] = useState("");
-  const loading = useAction();
-  const copying = useAction();
-  const publishing = useAction();
-
-  const load = useCallback(async () => {
-    setError("");
-    const [snapshot, hub] = await Promise.all([
-      api.hubTemplateExport({}),
-      connected ? api.hubTemplateGet().then((state) => state.template).catch(() => null) : Promise.resolve(null),
-    ]);
-    setFull(snapshot);
-    setExisting(hub);
-    setName(hub?.name ?? snapshot.template.name);
-    setVersion(hub ? bumpTemplateVersion(hub.version) : snapshot.template.version);
-  }, [api, connected]);
-
-  function toggleOpen() {
-    const next = !open;
-    setOpen(next);
-    if (next && !full) void loading.run(() => load().catch((reason) => setError(errorText(reason))));
-  }
-
-  const exportInput = () => ({ include: snapshotInclude(selection), name: name.trim() || "Workspace Template", version: version.trim() || "1.0.0" });
-  const nothingSelected = !Object.values(selection).some(Boolean);
-
-  async function copyJson() {
-    try {
-      const { template } = await api.hubTemplateExport(exportInput());
-      await navigator.clipboard.writeText(JSON.stringify(template, null, 2));
-      notify("Template JSON copied · paste it into Hub → Master Template → Raw JSON");
-    } catch (reason) {
-      notify(errorText(reason));
-    }
-  }
-
-  async function publish(confirmed: boolean) {
-    setError("");
-    try {
-      const current = confirmed ? existing : connected ? await api.hubTemplateGet().then((state) => state.template) : null;
-      if (!confirmed && current) {
-        setExisting(current);
-        setConfirming(true);
-        return;
-      }
-      const { template } = await api.hubTemplateExport(exportInput());
-      const { template: saved } = await api.hubTemplatePublish(mergeSnapshotIntoTemplate(current, template, selection));
-      setConfirming(false);
-      setExisting(saved);
-      setVersion(bumpTemplateVersion(saved.version));
-      notify(`Published ${saved.name} v${saved.version} to Helm Hub`);
-      onPublished?.(saved);
-    } catch (reason) {
-      setError(errorText(reason));
-    }
-  }
-
-  const counts = full?.counts ?? {};
-  const redacted = full?.redactedSecrets ?? 0;
-  const secretPrompts = counts.requiredSecrets ?? 0;
-
-  return <Panel title="Populate Template from this Pod" icon={Camera} actions={
-    <button type="button" className="btn h-7 px-2.5 text-xs" aria-expanded={open} onClick={toggleOpen}>
-      {loading.busy ? <Spinner size={12} /> : <ChevronDown size={12} className={cx("transition-transform", open && "rotate-180")} />} {open ? "Hide" : "Snapshot this pod"}</button>}>
-    {!open ? <p className="p-4 text-xs text-fg-3">
-      Already set this pod up the way the team should work? Snapshot its sites, MCP servers, memory and dictation into a Master Template — credentials are never copied.
-    </p>
-    : !full ? (error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error}</p> : <div className="grid h-20 place-items-center"><Spinner /></div>)
-    : <div className="flex flex-col gap-4 p-4">
-        <fieldset className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-          <legend className="mb-1.5 text-xs font-medium text-fg-2">Include</legend>
-          {SNAPSHOT_SECTIONS.map((section) => <label key={section.key}
-            className="flex min-w-0 cursor-default items-center gap-2 rounded-lg border border-line bg-field px-3 py-2 text-sm">
-            <input type="checkbox" name={`snapshot-${section.key}`} className="size-3.5 accent-[var(--c-fg-2)]" checked={selection[section.key]}
-              onChange={(e) => { const checked = e.target.checked; setSelection((prev) => ({ ...prev, [section.key]: checked })); }} />
-            <span className="min-w-0 flex-1 truncate text-fg">{section.label}</span>
-            <span className="text-2xs text-fg-3 tnum">{section.count(counts, full.template)}</span>
-          </label>)}
-        </fieldset>
-        {(secretPrompts > 0 || redacted > 0) && <p className="flex items-start gap-2 rounded-lg border border-line bg-field px-3 py-2 text-xs text-fg-2">
-          <ShieldCheck size={13} className="mt-0.5 shrink-0 text-ok" />
-          <span>{redacted > 0 ? `${formatInt(redacted)} ${redacted === 1 ? "credential" : "credentials"} stripped → per-user prompts. ` : ""}
-            MCP credentials are exported only as {formatInt(secretPrompts)} per-teammate {secretPrompts === 1 ? "secret prompt" : "secret prompts"} (requiredSecrets) — no values leave this pod.</span>
-        </p>}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px]">
-          <label className="label">Template name
-            <input className="field text-sm" name="snapshotName" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></label>
-          <label className="label">Version
-            <input className="field font-mono text-sm" name="snapshotVersion" value={version} maxLength={40} onChange={(e) => setVersion(e.target.value)} /></label>
-        </div>
-        {confirming && existing && <div role="alertdialog" aria-label="Replace Hub template" className="flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-fg-2">
-          <TriangleAlert size={13} className="shrink-0 text-warn" />
-          <span className="min-w-0 flex-1">The Hub already has <span className="font-medium text-fg">{existing.name} v{existing.version}</span>. Publishing replaces the selected sections; harnesses, pinned scripts, other sections and hand-written onboarding steps are kept.</span>
-          <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" onClick={() => setConfirming(false)}>Cancel</button>
-          <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={publishing.busy} onClick={() => void publishing.run(() => publish(true))}>
-            {publishing.busy ? <Spinner size={12} className="text-primary-ink" /> : <Upload size={12} />} Replace on Hub</button>
-        </div>}
-        {error && <p role="alert" className="text-xs text-bad selectable">{error}</p>}
-        <div className="flex flex-wrap items-center gap-2">
-          <button type="button" className="btn" disabled={copying.busy || nothingSelected} onClick={() => void copying.run(copyJson)}>
-            {copying.busy ? <Spinner size={12} /> : <Copy size={12} />} Copy Template JSON</button>
-          {isAdmin && <button type="button" className="btn btn-primary" disabled={publishing.busy || nothingSelected || !connected || confirming}
-            onClick={() => void publishing.run(() => publish(false))}>
-            {publishing.busy && !confirming ? <Spinner size={12} className="text-primary-ink" /> : <Upload size={12} />} Publish to Hub</button>}
-          <button type="button" className="btn ml-auto" disabled={!hubUrl}
-            onClick={() => void openInHelm(`${hubUrl}/dashboard#template`).catch((reason) => notify(errorText(reason)))}>
-            <ArrowUpRight size={12} /> Edit in Hub Form</button>
-        </div>
-        {!isAdmin && <p className="text-2xs text-fg-3">Only Hub admins can publish. Copy the JSON and send it to an admin, or paste it into the Hub dashboard if you are one.</p>}
-      </div>}
-  </Panel>;
-}
-
 /** What keeps the Cloud folder from syncing, and what the owner can answer. */
 export function CloudFolderProblems({ status, busy, onAnswer }: {
   status: HubCloudFolderStatus;
@@ -559,7 +165,7 @@ export function CloudFolderProblems({ status, busy, onAnswer }: {
 
 /** Settings → Helm Hub: connection, proxying, sync throttling, and issue reports. */
 export function HubSettings({ initial, api: apiOverride }: {
-  initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial; account?: HubAccount };
+  initial?: { status?: HubStatus; issues?: IssueReport[]; account?: HubAccount };
   api?: HubAutomationsApi;
 }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
@@ -584,8 +190,7 @@ export function HubSettings({ initial, api: apiOverride }: {
   const cloudAct = useAction();
   const filesSyncAct = useAction();
   /** Bumped after "Publish to Hub" so the template panel reloads. */
-  const [templateRev, setTemplateRev] = useState(0);
-
+  
   const loadCloudAndFiles = useCallback(async () => {
     const [cloudRes, fStatus, fFleet] = await Promise.all([
       callSystem("hub.cloud.status", {}).catch(() => null),
@@ -715,14 +320,12 @@ export function HubSettings({ initial, api: apiOverride }: {
   }
 
   return <>
-    <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); setTemplateRev((n) => n + 1); void loadCloudAndFiles(); }} />
-    {(status?.connected || initial?.template) && <HubTemplatePanel key={templateRev} api={api} status={status} connected={!!status?.connected}
-      {...(initial?.template && templateRev === 0 ? { initial: initial.template } : {})} {...(initial?.templateApply && templateRev === 0 ? { initialApply: initial.templateApply } : {})} />}
+    <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); void loadCloudAndFiles(); }} />
     {status?.connected && <HubAccountPanel key={status.identity?.userId} api={api} {...(initial?.account && { initial: initial.account })} />}
 
     <Panel title="Connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
       <div className="flex flex-col gap-4 p-4">
-        <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared scripted apps and Automations, LLM / dictation proxying, and issue reports.</p>
+        <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared company apps and automations, LLM / dictation proxying, and issue reports.</p>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <label className="label">Hub URL
             <input className="field font-mono text-sm" name="hubUrl" value={draft.url} placeholder="https://hub.example.com" spellCheck={false} autoComplete="off"
@@ -760,9 +363,6 @@ export function HubSettings({ initial, api: apiOverride }: {
         {status?.identity && !test && <p className="flex items-center gap-2 text-xs text-fg-3">Signed in as <IdentityLine identity={status.identity} /></p>}
       </div>
     </Panel>
-
-    {(status?.configured || initial?.snapshot) && <HubTemplateSnapshotPanel api={api} hubUrl={hubUrl} isAdmin={identity?.role === "admin"} connected={!!status?.connected}
-      {...(initial?.snapshot ? { initial: initial.snapshot } : {})} onPublished={() => setTemplateRev((n) => n + 1)} />}
 
     <Panel title="Cloud Pod & Synced Folder" icon={Server} actions={cloudPod
       ? <Pill tone={cloudPod.status === "running" ? "ok" : cloudPod.status === "error" ? "bad" : "warn"}>{cloudPod.status} · {cloudPod.region}</Pill>

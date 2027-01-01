@@ -101,7 +101,7 @@ function goTo(want: HelmPlace) {
   } else if (want.place === "clips") { if (want.id || state.viewDetail) state.openClip(want.id ?? ""); }
   else if (want.place === "scripted" || want.place === "automations") {
     if (want.id) state.openAutomation(want.id, want.place === "scripted" ? "ui" : "headless");
-    else state.setAppsMode(want.place);
+    else state.openSettings("automations");
   } else if (want.place === "schedules") state.setAppsMode("schedules");
   else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
   else if (want.place === "settings") {

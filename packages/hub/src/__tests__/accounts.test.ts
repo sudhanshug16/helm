@@ -213,43 +213,6 @@ describe("a key is its user's alone", () => {
     expect(got.filter((body) => body === "first second")).toHaveLength(1);
   });
 
-  test("a push held open until after its key stopped changes no repository", async () => {
-    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), path = `/git/users/${alice.userId}.git`;
-    const git = (args: string[], stdin?: string) => Bun.spawnSync(["git", ...args], { stdin: stdin === undefined ? "ignore" : Buffer.from(stdin), env: { PATH: process.env.PATH, HOME: "/nonexistent", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" } }).stdout;
-    const work = tempDir();
-    git(["init", "--quiet", work]);
-    const tree = git(["-C", work, "mktree"], "").toString().trim(), commit = git(["-C", work, "commit-tree", tree, "-m", "x"]).toString().trim();
-    const pack = git(["-C", work, "pack-objects", "--stdout"], `${commit}\n${tree}\n`);
-    const command = `${"0".repeat(40)} ${commit} refs/heads/main\0 report-status\n`;
-    const body = Buffer.concat([Buffer.from(`${(command.length + 4).toString(16).padStart(4, "0")}${command}0000`), pack]);
-    const refs = (repo = join("users", `${alice.userId}.git`)) => git(["-C", join(hub.dir, "repos", repo), "for-each-ref"]).toString();
-    const push = async (between: () => Promise<unknown>, to = path, key = alice.key) => {
-      const stream = new ReadableStream<Uint8Array>({ async start(c) {
-        c.enqueue(body.subarray(0, -10));
-        await between();
-        try { c.enqueue(body.subarray(-10)); c.close(); } catch { /* the Hub hung up */ }
-      } });
-      const res = await hub.fetch(new Request(`http://hub.local${to}/git-receive-pack`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/x-git-receive-pack-request" }, body: stream, duplex: "half" } as RequestInit));
-      await res.text().catch(() => "");
-    };
-    await push(async () => { await Bun.sleep(50); await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`); await Bun.sleep(50); });
-    await Bun.sleep(200);
-    expect(refs()).toBe("");
-    // The same push is a good one while the key works.
-    alice.key = await acceptInvite(hub, (await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`)).json.invite.url);
-    await push(async () => {});
-    expect(refs()).toContain("refs/heads/main");
-
-    // So is a push to everybody's repo that is held open until its sender no longer is an admin.
-    const boss = await createUser(hub, "boss@example.com", { role: "admin" }), role = (to: string) => admin(hub, "PATCH", `/api/admin/users/${boss.userId}`, { role: to });
-    await push(async () => { await Bun.sleep(50); await role("member"); }, "/git/org/shared.git", boss.key);
-    await Bun.sleep(200);
-    expect(refs(join("org", "shared.git"))).toBe("");
-    await role("admin");
-    await push(async () => {}, "/git/org/shared.git", boss.key);
-    expect(refs(join("org", "shared.git"))).toContain("refs/heads/main");
-  });
-
   test("a device that is signed out also loses its place in the mesh, and the mesh gets a new token", async () => {
     const hub = makeHub(), alice = await createUser(hub, "alice@example.com");
     const lost = await acceptInvite(hub, (await call(hub, "POST", "/api/me/invites", { key: alice.key })).json.invite.url, "Lost");
@@ -704,8 +667,6 @@ describe("how far an admin reaches", () => {
       ["POST", "/api/admin/providers", provider],
       ["PATCH", "/api/admin/providers/or", { name: "Other" }],
       ["DELETE", "/api/admin/providers/or"],
-      ["PUT", "/api/admin/template", { name: "T", version: "1.0.0" }],
-      ["DELETE", "/api/admin/template"],
       ["PATCH", `/api/admin/users/${alice.userId}`, { role: "admin" }],
       ["PATCH", `/api/admin/cloud/hosts/${hostId}`, { enabled: false }],
       ["DELETE", `/api/admin/cloud/hosts/${hostId}`],

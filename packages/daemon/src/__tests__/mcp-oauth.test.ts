@@ -1,17 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { HelmCore } from "@helm/core";
-import { DEFAULT_FLAGSHIP_MODEL, HubMasterTemplateSchema } from "@helm/protocol";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { WebAppsStore } from "../browser/web-apps";
-import { DictationService } from "../dictation/service";
-import { applyHubMasterTemplate, evaluateTemplateChecklist, type HubTemplateDeps } from "../hub/template";
-import { SecretStore } from "../secrets";
 import { oauthCallbackPage } from "../server";
-import { McpClientManager } from "../tools/mcp-client";
 import {
-  authServerMetadataUrls, isSecureOAuthUrl, McpOAuthManager, parseWwwAuthenticate, pkceChallenge, protectedResourceMetadataUrls,
+  authServerMetadataUrls, isSecureOAuthUrl, parseWwwAuthenticate, pkceChallenge, protectedResourceMetadataUrls,
 } from "../tools/mcp-oauth";
 import { startDaemon, type TestDaemon } from "./helpers";
 
@@ -395,46 +388,5 @@ describe("MCP OAuth 2.1 end to end", () => {
     // stdio servers cannot use OAuth.
     await t.rpc("mcp.servers.register", { id: "local", transport: "stdio", command: "true" });
     expect((await t.rpcRaw("mcp.oauth.start", { serverId: "local" })).body.error.message).toContain("not an HTTP server");
-  });
-});
-
-describe("Hub Master Template OAuth MCP servers", () => {
-  test("applies `oauth` to registered servers and adds a live sign-in checklist item", async () => {
-    const core = new HelmCore({});
-    try {
-      core.ensureDefaultMainAgent({ modelConfig: DEFAULT_FLAGSHIP_MODEL });
-      const secrets = new SecretStore(undefined, {});
-      const oauth = new McpOAuthManager({ redirectBaseUrl: () => "http://127.0.0.1:4242" });
-      const mcp = new McpClientManager(secrets, undefined, undefined, oauth);
-      let state: "disconnected" | "authorized" = "disconnected";
-      const deps: HubTemplateDeps = {
-        core, webApps: new WebAppsStore(core), mcp, secrets, dictation: new DictationService({ core, secrets, env: {} }),
-        which: () => null, mcpOAuthState: () => state,
-      };
-      const template = HubMasterTemplateSchema.parse({
-        mcpServers: [
-          { id: "backend", name: "Backend", transport: "http", url: "https://app.example.com/mcp", oauth: { scopes: ["mcp:read", "mcp:write"] } },
-          { id: "plain", name: "Plain", transport: "http", url: "https://plain.example.com/mcp" },
-        ],
-      });
-      const before = evaluateTemplateChecklist(template, deps).find((i) => i.id === "mcp-oauth:backend");
-      expect(before).toMatchObject({ kind: "mcp", refId: "backend", done: false, title: "Sign in to Backend", detail: expect.stringContaining("Apply the template") });
-      const result = await applyHubMasterTemplate(template, deps);
-      expect(result.addedMcpServers).toBe(2);
-      expect(mcp.get("backend")?.oauth).toEqual({ enabled: true, scopes: ["mcp:read", "mcp:write"], clientName: "Helm" });
-      expect(mcp.get("plain")?.oauth).toBeUndefined();
-      expect(result.checklist.find((i) => i.id === "mcp-oauth:backend")).toMatchObject({ done: false, detail: "Sign in with your browser (OAuth 2.1)" });
-      expect(result.checklist.some((i) => i.id === "mcp-oauth:plain")).toBe(false);
-      state = "authorized";
-      expect(evaluateTemplateChecklist(template, deps).find((i) => i.id === "mcp-oauth:backend")).toMatchObject({ done: true, detail: "Signed in with OAuth" });
-
-      // An explicit onboarding step for the server covers the auto item and checks sign-in itself.
-      const stepped = HubMasterTemplateSchema.parse({ ...template, onboardingSteps: [{ id: "connect-backend", title: "Connect Backend", kind: "mcp", refId: "backend" }] });
-      state = "disconnected";
-      const items = evaluateTemplateChecklist(stepped, deps);
-      expect(items.filter((i) => i.refId === "backend")).toEqual([expect.objectContaining({ id: "connect-backend", done: false, detail: "Sign in with your browser (OAuth 2.1)" })]);
-    } finally {
-      core.close();
-    }
   });
 });

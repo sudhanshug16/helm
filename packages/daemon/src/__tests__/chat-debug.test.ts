@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, type StudioAskTurn, type StudioOp, helmAgentTemplate } from "@helm/protocol";
+import { ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, helmAgentTemplate } from "@helm/protocol";
 import { z } from "zod";
 import { matchingLogLines } from "../debug/chat-debug";
-import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 import { startHub } from "./hub-helper";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -172,48 +172,13 @@ describe("chat debug: Agent threads", () => {
   });
 });
 
-describe("chat debug: Studio App Editor", () => {
-  test("shows the live phase, model and elapsed time while Working, then the redacted underlying error", async () => {
+describe("chat debug: App Editor", () => {
+  test("resolves an app debug link to the app's canonical page thread or empty snapshot", async () => {
     const t = await daemon();
-    const { draft } = t.daemon.studio.create({ name: "Orders" });
-    const { id: appId, homePageId: pageId } = draft;
-    const add: StudioOp = { op: "addComponent", componentId: "cmp_title", pageId, component: { type: "widget", kind: "markdown", label: "Title", text: "Untitled" } };
-    t.daemon.studio.save({ appId, baseRevision: draft.revision, ops: [add] });
-
-    const hang = gate();
-    t.llm.setScript(async () => {
-      await hang.pending;
-      throw new Error(`upstream 502 from provider (${BEARER})`);
-    });
-    const { turn } = await t.rpc<{ turn: StudioAskTurn }>("studio.ask", {
-      appId, prompt: "Make the title say Orders", anchor: { kind: "component", componentId: "cmp_title" }, baseRevision: t.daemon.studio.draft(appId).revision,
-    });
-
-    const uri = formatChatDebugUri({ kind: "studio", appId, pageId });
-    const live = await until(async () => {
-      const r = await t.rpc<ChatDebugInspectResult>("debug.inspectChat", { ref: uri });
-      return r.snapshot.studio?.live?.phase === "waiting_llm" ? r : undefined;
-    });
-    const trace = live.snapshot.studio!.live!;
-    expect(trace).toMatchObject({ appId, turnId: turn.id, outcome: "running", provider: "anthropic", harness: "direct-api:anthropic" });
-    expect(trace.phases.map((p) => p.phase)).toEqual(["queued", "loading_sources", "waiting_llm"]);
-    expect(live.snapshot.studio).toMatchObject({ name: "Orders", pageId });
-    expect(live.snapshot.model).toMatchObject({ provider: "anthropic", harness: "direct-api:anthropic" });
-    expect(live.snapshot.messages.find((m) => m.id === turn.id)?.status).toBe("running");
-    expect(live.markdown).toContain(`**Studio request \`${turn.id}\` is in phase \`waiting_llm\`**`);
-
-    hang.release();
-    await until(() => t.daemon.studio.jobs.chat({ appId }).items.find((x) => x.id === turn.id && x.status === "failed"));
-    const failed = await t.rpc<ChatDebugInspectResult>("debug.inspectChat", { ref: appId });
-    const end = failed.snapshot.studio!.live!;
-    expect(end.outcome).toBe("failed");
-    expect(end.phase).toBe("waiting_llm");
-    expect(end.rawError).toContain("upstream 502 from provider");
-    expect(JSON.stringify(failed)).not.toContain("abcdefghijklmnopqrstuvwxyz");
-    expect(failed.markdown).toContain(`**Last Studio request \`${turn.id}\` failed** in phase \`waiting_llm\``);
-    expect(failed.snapshot.logs.some((l) => l.area === "studio" && l.msg === "studio ask failed")).toBe(true);
-    // The author-facing turn error is in the transcript too.
-    expect(failed.snapshot.messages.find((m) => m.id === turn.id)).toMatchObject({ status: "failed", authorName: "App Builder" });
+    const { doc } = t.daemon.apps.store.create({ name: "Orders" });
+    const uri = formatChatDebugUri({ kind: "studio", appId: doc.id, pageId: doc.homePageId });
+    const snap = await t.rpc<ChatDebugInspectResult>("debug.inspectChat", { ref: uri });
+    expect(snap.snapshot.studio).toMatchObject({ appId: doc.id, name: "Orders", pageId: doc.homePageId });
   });
 });
 

@@ -23,7 +23,6 @@ import {
 } from "./routes/cloud";
 import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
-import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { gitAppRoutes } from "./routes/git-apps";
 import { providerRoutes } from "./routes/providers";
 import { joinRoutes } from "./routes/join";
@@ -31,7 +30,6 @@ import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
 import { setupRoutes } from "./routes/setup";
 import { syncRoutes } from "./routes/sync";
 import { telemetryRoutes } from "./routes/telemetry";
-import { templateRoutes } from "./routes/template";
 import { webhookRoutes } from "./routes/webhooks";
 import { migrateLegacyTemplateAndSharedRepo, reconcileSetupRepoUnlocked } from "./setup-git";
 
@@ -177,12 +175,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     log,
   };
 
-  try {
-    ensureBareRepo(orgRepoPath(ctx));
-  } catch (err) {
-    ctx.log(`could not initialise org repo: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
   // Crash recovery: reconcile any git commits written right before an unexpected shutdown,
   // then run the one-time non-destructive migration of legacy `master_template` + `org/shared.git`.
   try {
@@ -242,12 +234,10 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", syncRoutes(ctx));
   app.route("/", cloudRoutes(ctx));
   app.route("/", telemetryRoutes(ctx));
-  app.route("/", templateRoutes(ctx));
   app.route("/", appRoutes(ctx));
   app.route("/", approvalRoutes(ctx));
   app.route("/", setupRoutes(ctx));
   app.route("/", gitAppRoutes(ctx));
-  app.route("/", gitRoutes(ctx));
   app.route("/", clipRoutes(ctx));
   app.route("/", debugRoutes(ctx));
 

@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HubStore, HUB_MIGRATIONS } from "../db";
-import { MASTER_TEMPLATE_SETTING_KEY } from "../routes/template";
+
+const MASTER_TEMPLATE_SETTING_KEY = "master_template";
 
 const dirs: string[] = [];
 const stores: HubStore[] = [];

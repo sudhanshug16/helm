@@ -555,7 +555,7 @@ describe("helm_show validation, limits, blob store, chats.uis RPC, and model his
     }
 
     // Unified app snapshot (no draft/published split: created apps are immediately live)
-    const created = t.daemon.studio.create({ name: "Orders" });
+    const created = t.daemon.apps.store.create({ name: "Orders" });
     const appRes = await t.daemon.tools.invoke(
       "helm_show",
       {
@@ -572,7 +572,7 @@ describe("helm_show validation, limits, blob store, chats.uis RPC, and model his
     }
     const storedAppUi = t.daemon.core.chatUis.listByThread(thread.id).find((u) => u.kind === "app")!;
     expect(storedAppUi.payload.snapshotAt).toBeDefined();
-    expect(storedAppUi.payload.snapshot).toMatchObject({ appName: "Orders", pageId: created.draft.homePageId });
+    expect(storedAppUi.payload.snapshot).toMatchObject({ appId: created.summary.id, pageId: created.doc.homePageId });
 
     // Unknown pageId returns a single-line error
     const badPage = await t.daemon.tools.invoke(

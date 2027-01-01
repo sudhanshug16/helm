@@ -103,10 +103,6 @@ const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
   "chats.uiAction": 90_000,
   "chats.uis": 30_000,
   "apps.keep": 30_000,
-  "studio.live.action": 100_000,
-  "studio.live.page": 45_000,
-  "studio.metadata": 45_000,
-  "studio.publish": 45_000,
   "apps.page": 45_000,
   "apps.action": 100_000,
   "apps.autoPage": 45_000,
@@ -128,11 +124,9 @@ const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {
   "mesh.add_peer": 60_000,
   "hub.test": 30_000,
   "hub.syncNow": 30_000,
-  "hub.template.get": 30_000,
-  "hub.template.apply": 30_000,
 };
 
-/** Default timeout for a daemon system method (long-running transcription, automations, Studio, mesh). */
+/** Default timeout for a daemon system method (long-running transcription, automations, apps, mesh). */
 export function systemMethodTimeout(method: DaemonSystemMethod): number {
   return methodTimeouts[method] ?? 15_000;
 }

@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  DaemonSystemMethods,
   getHubMasterTemplateJsonSchema,
   HubMasterTemplateSchema,
   HubTemplateDictationSchema,
@@ -64,12 +63,5 @@ describe("Master Template JSON Schema", () => {
     expect(at(["mcpServers", "[]", "args"])["x-ui"].visibleWhen).toEqual({ field: "transport", equals: "stdio" });
     expect(at(["mcpServers", "[]", "oauth"])["x-ui"]).toMatchObject({ optionalToggle: "Enable OAuth 2.1", visibleWhen: { field: "transport", equals: "http" } });
     expect(at(["onboardingSteps", "[]", "kind"]).enum).toContain("web_app");
-  });
-
-  test("hub.template.export / publish are registered with parseable inputs", () => {
-    expect(DaemonSystemMethods["hub.template.export"].input.parse(undefined)).toEqual({});
-    expect(DaemonSystemMethods["hub.template.export"].input.parse({ include: { memory: false }, name: "Acme" })).toEqual({ include: { memory: false }, name: "Acme" });
-    expect(DaemonSystemMethods["hub.template.publish"].input.parse({ template: {} })).toMatchObject({ template: { version: "1.0.0", webApps: [] } });
-    expect(() => DaemonSystemMethods["hub.template.publish"].input.parse({})).toThrow();
   });
 });

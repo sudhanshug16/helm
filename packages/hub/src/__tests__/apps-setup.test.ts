@@ -4,8 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commitFilesFastImport, ensureHookedBareRepo, gitBaseEnv, readRefOidFast } from "../apps-git";
 import { HubStore } from "../db";
-import { ensureBareRepo, orgRepoPath } from "../routes/git";
-import { MASTER_TEMPLATE_SETTING_KEY } from "../routes/template";
 import { createHubServer, type HubServer } from "../server";
 import {
   SETUP_MIGRATION_SETTING_KEY,
@@ -294,7 +292,7 @@ describe("One-time migration of legacy master_template and org/shared.git", () =
 
     // 1. Seed legacy DB `master_template` + legacy `repos/org/shared.git` BEFORE Hub boots.
     const store = new HubStore(join(dir, "hub.db"));
-    store.setSetting(MASTER_TEMPLATE_SETTING_KEY, {
+    store.setSetting("master_template", {
       version: "2.0.0",
       name: "Laundry HQ Template",
       description: "Legacy template",
@@ -330,7 +328,7 @@ describe("One-time migration of legacy master_template and org/shared.git", () =
 
     // Populate legacy `org/shared.git` with 1 UI app (`orders-screen`) and 1 headless automation (`nightly-cleanup`).
     const orgGit = join(dir, "repos", "org", "shared.git");
-    ensureBareRepo(orgGit);
+    ensureHookedBareRepo(orgGit);
     const legacyFiles = new Map<string, string>([
       [
         "orders-screen/automation.json",
@@ -406,6 +404,6 @@ describe("One-time migration of legacy master_template and org/shared.git", () =
     expect(hub2.store.listHubSetupReleases().length).toBe(1);
     expect(hub2.store.getHubApp("orders-screen")!.release).toBe(1);
     // Keep unused import check satisfied
-    expect(orgRepoPath(hub2.ctx)).toBe(orgGit);
+    expect(join(hub2.ctx.reposDir, "org", "shared.git")).toBe(orgGit);
   });
 });

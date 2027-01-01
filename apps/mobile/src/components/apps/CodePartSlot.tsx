@@ -47,7 +47,7 @@ export const CodePartSlot = memo(function CodePartSlot({
   const dataSnapshot = useMemo(() => {
     const sources: Record<string, unknown> = {};
     for (const [name, qid] of Object.entries(component.sources ?? {})) {
-      const res = host.pageData?.results?.[qid];
+      const res = host.pageData?.sources?.[qid];
       sources[name] = res?.rows?.length ? res.rows : (res?.data ?? []);
     }
     return {

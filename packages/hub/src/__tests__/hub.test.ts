@@ -1,12 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "zod";
 import {
-  getHubMasterTemplateJsonSchema,
   HubIdentitySchema,
-  HubMasterTemplateSchema,
   IssueReportSchema,
   type HubAutomationRunReport,
 } from "@helm/protocol";
@@ -14,8 +11,6 @@ import { createHubServer, type HubServer, type HubServerOptions } from "../serve
 import { sha256Hex } from "../auth";
 import { HUB_VERSION } from "../context";
 import { HUB_MIGRATIONS, HubStore } from "../db";
-import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
-import { loadTemplateSchemaForm, TEMPLATE_FORM_SCRIPT } from "../template-schema-form";
 import { USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
 import { acceptInvite, call, createUser, sse, type Json } from "./helpers";
 
@@ -41,7 +36,7 @@ describe("bootstrap + users + keys", () => {
     const path = join(dir, "admin-key.txt");
     expect(readFileSync(path, "utf8").trim()).toBe(hub.adminKey);
     expect(statSync(path).mode & 0o777).toBe(0o600);
-    expect(existsSync(join(dir, "repos", "org", "shared.git", "HEAD"))).toBe(true);
+    expect(existsSync(join(dir, "repos", "org", "shared.git", "HEAD"))).toBe(false);
     const adminKey = hub.adminKey;
     await hub.close();
     const again = createHubServer({ dataDir: dir, env: {}, log: () => {} });
@@ -65,8 +60,7 @@ describe("bootstrap + users + keys", () => {
     const alice = await createUser(hub, "Alice@Example.com", { name: "Alice", allowedProviders: ["anthropic"], monthlyTokenLimit: 5000 });
     expect(alice.key.startsWith("hk_")).toBe(true);
     expect(alice.userId.startsWith("usr_")).toBe(true);
-    expect(alice.res.json.gitUserRepoUrl).toBe(`https://hub.test/git/users/${alice.userId}.git`);
-    expect(existsSync(join(dir, "repos", "users", `${alice.userId}.git`, "HEAD"))).toBe(true);
+    expect(existsSync(join(dir, "repos", "users", `${alice.userId}.git`, "HEAD"))).toBe(false);
 
     // Raw key never stored — only its SHA-256.
     const rows = hub.store.raw.query("SELECT key_hash, key_prefix FROM hub_api_keys").all() as { key_hash: string; key_prefix: string }[];
@@ -517,7 +511,6 @@ describe("telemetry + issues + dashboard", () => {
     expect(res.text).toContain("<title>Helm Hub</title>");
     expect(res.text).toContain("sessionStorage");
     expect(res.text).toContain(USAGE_DASHBOARD_SCRIPT);
-    expect(res.text).toContain(TEMPLATE_FORM_SCRIPT);
     expect(res.text).not.toMatch(/<script[^>]+src=/);
     expect(res.text).not.toContain("${");
     // The inline script must at least parse.
@@ -527,267 +520,3 @@ describe("telemetry + issues + dashboard", () => {
   });
 });
 
-describe("master template", () => {
-  test("GET /api/template is readable by any key; PUT /api/admin/template is admin-only, validated, and persisted", async () => {
-    const { hub, dir } = makeHub();
-    const member = await createUser(hub, "member@example.com");
-    const admin = await createUser(hub, "lead@example.com", { role: "admin" });
-
-    expect((await call(hub, "GET", "/api/template")).status).toBe(401);
-    expect((await call(hub, "GET", "/api/template", { key: member.key })).json).toEqual({ template: null });
-
-    // Members cannot write; unauthenticated callers cannot either.
-    expect((await call(hub, "PUT", "/api/admin/template", { key: member.key, body: STARTER_MASTER_TEMPLATE })).status).toBe(403);
-    expect((await call(hub, "PUT", "/api/admin/template", { body: STARTER_MASTER_TEMPLATE })).status).toBe(401);
-
-    // Validation errors come back as 400 with Zod issues, and nothing is stored.
-    const bad = await call(hub, "PUT", "/api/admin/template", {
-      key: hub.adminKey,
-      body: { webApps: [{ id: "x", name: "X", url: "not a url" }], mcpServers: [{ id: "", name: "", transport: "http" }] },
-    });
-    expect(bad.status).toBe(400);
-    expect(bad.json.issues.map((i: { path: unknown[] }) => i.path.join("."))).toEqual(expect.arrayContaining(["webApps.0.url", "mcpServers.0.id"]));
-    expect(hub.store.getSetting(MASTER_TEMPLATE_SETTING_KEY)).toBeUndefined();
-    expect((await call(hub, "PUT", "/api/admin/template", { key: hub.adminKey, body: "{nope", headers: { "content-type": "application/json" } })).status).toBe(400);
-
-    // Admin users (not just the bootstrap key) may publish; defaults fill in and updatedAt is stamped.
-    const saved = await call(hub, "PUT", "/api/admin/template", {
-      key: admin.key,
-      body: { name: "Acme Onboarding", webApps: [{ id: "chat", name: "Chat", url: "https://chat.example.com" }], extraneous: true },
-    });
-    expect(saved.status).toBe(200);
-    const template = HubMasterTemplateSchema.parse(saved.json.template);
-    expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", memory: { facts: [], workingBlocks: [] } });
-    expect(saved.json.template).not.toHaveProperty("extraneous");
-    expect(Date.parse(template.updatedAt ?? "")).toBeGreaterThan(0);
-
-    const read = await call(hub, "GET", "/api/template", { key: member.key });
-    expect(read.status).toBe(200);
-    expect(read.json.template).toEqual(saved.json.template);
-
-    // The starter example the dashboard offers is itself a valid template.
-    const starter = await call(hub, "PUT", "/api/admin/template", { key: hub.adminKey, body: STARTER_MASTER_TEMPLATE });
-    expect(starter.status).toBe(200);
-    expect(starter.json.template.mcpServers[0].requiredSecrets[0]).toMatchObject({ key: "github_token", target: "header", prefix: "Bearer " });
-
-    // Persisted across restarts in hub_settings.
-    await hub.close();
-    const again = createHubServer({ dataDir: dir, env: {}, log: () => {} });
-    cleanups.push(() => again.close());
-    const reread = await call(again, "GET", "/api/template", { key: member.key });
-    expect(reread.json.template.name).toBe("Workspace Template");
-    expect(reread.json.template.webApps).toHaveLength(3);
-  });
-
-  test("dashboard ships a Master Template tab with the starter example inline", async () => {
-    const { hub } = makeHub();
-    const res = await call(hub, "GET", "/dashboard");
-    const json = /<script id="helm-starter-template" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
-    expect(HubMasterTemplateSchema.safeParse(JSON.parse(json)).success).toBe(true);
-  });
-});
-
-describe("master template schema-driven form", () => {
-  const form = loadTemplateSchemaForm();
-
-  test("dashboard embeds the template schema", async () => {
-    const { hub } = makeHub();
-    const res = await call(hub, "GET", "/dashboard");
-    const json = /<script id="helm-template-schema" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
-    expect(JSON.parse(json)).toEqual(getHubMasterTemplateJsonSchema());
-  });
-
-  test("renders every section of the real template from the schema (no field list)", () => {
-    const schema = getHubMasterTemplateJsonSchema();
-    const lay = form.layout(schema);
-    expect(lay.general).toEqual(["version", "name", "description"]); // updatedAt is readOnly
-    const props = Object.keys((schema as { properties: object }).properties);
-    expect([...lay.general, ...lay.sections, "updatedAt"].sort()).toEqual([...props].sort());
-
-    const draft = JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE));
-    const html = form.renderForm(schema, draft, { isItemOpen: () => true });
-    for (const key of ["webApps.0.url", "mcpServers.0.requiredSecrets.0.key", "recommendedHarnesses.0.command", "memory.facts.0.content", "dictation.defaultProvider", "onboardingSteps.3.kind"]) {
-      expect(html).toContain(`data-sf-path="${key}"`);
-    }
-    expect(html).toContain('data-sf-tags="dictation.dictionaryWords"');
-    expect(html).toContain("+ Add MCP Server");
-    expect(html).toContain('<datalist id="sf-dl-dictation_defaultProvider">');
-    expect(html).toContain("Enable OAuth 2.1");
-    expect(html).not.toContain('data-sf-path="updatedAt"');
-    // visibleWhen: an http server shows url / oauth, not command / args.
-    expect(html).toContain('data-sf-path="mcpServers.0.url"');
-    expect(html).not.toContain('data-sf-path="mcpServers.0.command"');
-    draft.mcpServers[0].transport = "stdio";
-    const stdio = form.renderForm(schema, draft, { isItemOpen: () => true });
-    expect(stdio).toContain('data-sf-path="mcpServers.0.command"');
-    expect(stdio).not.toContain('data-sf-path="mcpServers.0.url"');
-
-    // Validation issues land on the offending field and flag its item + section.
-    const errors = form.issueMap([{ path: ["webApps", 0, "url"], message: "url is required" }]);
-    const withErr = form.renderForm(schema, JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)), { errors, isItemOpen: () => true });
-    expect(withErr).toMatch(/sf-has-err" data-sf-field="webApps\.0\.url"/);
-    expect(withErr).toContain("url is required");
-    expect(withErr).toMatch(/class="sf-item open sf-has-err" data-sf-item="webApps\.0"/);
-  });
-
-  test("defaults and pruning produce schema-valid templates and keep unknown fields", () => {
-    const schema = getHubMasterTemplateJsonSchema();
-    const blank = form.defaultFor(schema, schema);
-    expect(HubMasterTemplateSchema.safeParse(blank).success).toBe(true);
-    expect(form.defaultFor(form.schemaAt(schema, ["mcpServers", 0]), schema)).toEqual({ id: "", name: "", transport: "http" });
-
-    const draft = {
-      ...JSON.parse(JSON.stringify(STARTER_MASTER_TEMPLATE)),
-      futureFlag: { keep: true },
-      mcpServers: [{ id: "db", name: "DB", transport: "stdio", command: "db-mcp", url: "https://stale.example.com", args: ["--ro", " "] }],
-      recommendedHarnesses: [{ id: "gh", name: "GitHub CLI", command: "gh", installHint: "brew install gh", docsUrl: "" }],
-    };
-    const pruned = form.prune(draft, schema, schema);
-    expect(pruned.mcpServers[0]).toEqual({ id: "db", name: "DB", transport: "stdio", command: "db-mcp", args: ["--ro"] });
-    expect(pruned.recommendedHarnesses[0]).not.toHaveProperty("docsUrl");
-    expect(pruned.futureFlag).toEqual({ keep: true });
-    expect(HubMasterTemplateSchema.safeParse(pruned).success).toBe(true);
-  });
-
-  test("anti-drift: brand-new fields and sections are handled with zero form changes", () => {
-    const Future = HubMasterTemplateSchema.extend({
-      ownerTeam: z.string().min(1).optional().meta({ title: "Owner team", description: "Who maintains this template" }),
-      strictMode: z.boolean().optional().meta({ title: "Strict mode" }),
-      maxSeats: z.number().int().min(1).max(500).optional(),
-      billing: z.object({
-        plan: z.enum(["free", "pro", "enterprise"]),
-        notes: z.string().max(4000).optional(),
-        contacts: z.array(z.string()).default([]),
-      }).optional(),
-      playbooks: z.array(z.object({
-        id: z.string().min(1),
-        title: z.string().min(1),
-        steps: z.array(z.object({ text: z.string().min(1), done: z.boolean().optional() })).default([]),
-        link: z.url().optional(),
-      })).default([]).meta({ title: "Playbooks", "x-ui": { itemLabel: "Playbook", summaryFields: ["title"] } }),
-    });
-    const schema = z.toJSONSchema(Future, { target: "draft-2020-12", unrepresentable: "any" });
-    const lay = form.layout(schema);
-    expect(lay.general).toEqual(expect.arrayContaining(["ownerTeam", "strictMode", "maxSeats"]));
-    expect(lay.sections).toEqual(expect.arrayContaining(["billing", "playbooks"]));
-    expect(form.kindOf(form.schemaAt(schema, ["billing", "plan"]), schema)).toBe("select");
-    expect(form.kindOf(form.schemaAt(schema, ["billing", "notes"]), schema)).toBe("textarea");
-    expect(form.kindOf(form.schemaAt(schema, ["billing", "contacts"]), schema)).toBe("tags");
-    expect(form.kindOf(form.schemaAt(schema, ["playbooks", 0, "link"]), schema)).toBe("url");
-    expect(form.kindOf(form.schemaAt(schema, ["maxSeats"]), schema)).toBe("integer");
-
-    const draft = form.defaultFor(schema, schema) as Record<string, any>;
-    draft.ownerTeam = "Platform";
-    draft.strictMode = true;
-    draft.billing = { plan: "pro", notes: "", contacts: ["ops@example.com"] };
-    draft.playbooks.push({ ...(form.defaultFor(form.schemaAt(schema, ["playbooks", 0]), schema) as object), id: "p1", title: "Incident", steps: [{ text: "Page on-call" }] });
-    const html = form.renderForm(schema, draft, { isItemOpen: () => true });
-    for (const key of ["ownerTeam", "strictMode", "maxSeats", "billing.plan", "billing.notes", "playbooks.0.title", "playbooks.0.steps.0.text", "playbooks.0.link"]) {
-      expect(html).toContain(`data-sf-path="${key}"`);
-    }
-    expect(html).toContain('data-sf-tags="billing.contacts"');
-    expect(html).toContain("+ Add Playbook");
-    expect(html).toContain('href="#sf-sec-playbooks"');
-    const pruned = form.prune(draft, schema, schema);
-    expect(pruned.billing).toEqual({ plan: "pro", contacts: ["ops@example.com"] });
-    expect(Future.safeParse(pruned).success).toBe(true);
-  });
-
-  test("resolves $ref / $defs and nullable anyOf schemas", () => {
-    const schema = {
-      type: "object",
-      properties: { owner: { $ref: "#/$defs/Person" }, people: { type: "array", items: { $ref: "#/$defs/Person" } }, nick: { anyOf: [{ type: "string" }, { type: "null" }] } },
-      $defs: { Person: { type: "object", title: "Person", properties: { name: { type: "string", minLength: 1 }, site: { type: "string", format: "uri" } }, required: ["name"] } },
-    };
-    expect(form.layout(schema)).toEqual({ general: ["nick"], sections: ["owner", "people"] });
-    expect(form.kindOf(form.schemaAt(schema, ["people", 0, "site"]), schema)).toBe("url");
-    expect(form.itemLabelOf(form.schemaAt(schema, ["people"]), schema)).toBe("Person");
-    const html = form.renderForm(schema, { owner: { name: "A" }, people: [{ name: "B" }] }, { isItemOpen: () => true });
-    expect(html).toContain('data-sf-path="owner.name"');
-    expect(html).toContain('data-sf-path="people.0.site"');
-  });
-});
-
-describe("git smart HTTP", () => {
-  async function git(args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
-    const proc = Bun.spawn(["git", ...args], {
-      cwd,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-        HOME: cwd,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_ASKPASS: "/bin/false",
-        GIT_AUTHOR_NAME: "Test",
-        GIT_AUTHOR_EMAIL: "test@example.com",
-        GIT_COMMITTER_NAME: "Test",
-        GIT_COMMITTER_EMAIL: "test@example.com",
-      },
-    });
-    const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    return { code, stdout, stderr };
-  }
-
-  test("clone → commit → push → re-clone round-trip, with per-user access control", async () => {
-    const { hub } = makeHub({ publicUrl: undefined });
-    const server = hub.listen(0, "127.0.0.1");
-    const base = `http://127.0.0.1:${server.port}`;
-    expect(hub.ctx.publicUrl).toBe(base);
-    const alice = await createUser(hub, "alice@example.com");
-    const bob = await createUser(hub, "bob@example.com");
-    const work = mkdtempSync(join(tmpdir(), "helm-hub-git-"));
-    cleanups.push(() => rmSync(work, { recursive: true, force: true }));
-
-    const me = await call(hub, "GET", "/api/me", { key: alice.key });
-    expect(me.json.gitUserRepoUrl).toBe(`${base}/git/users/${alice.userId}.git`);
-    const authed = (url: string, key: string) => url.replace("http://", `http://x:${key}@`);
-
-    // No credentials → 401 challenge.
-    const anon = await fetch(`${base}/git/users/${alice.userId}.git/info/refs?service=git-upload-pack`);
-    expect(anon.status).toBe(401);
-    expect(anon.headers.get("www-authenticate")).toContain("Basic");
-
-    const clone = await git(["clone", authed(me.json.gitUserRepoUrl, alice.key), "a"], work);
-    expect(clone.code, clone.stderr).toBe(0);
-    const repo = join(work, "a");
-    writeFileSync(join(repo, "automation.json"), JSON.stringify({ id: "pr-triage", name: "PR triage", kind: "headless" }));
-    expect((await git(["add", "."], repo)).code).toBe(0);
-    expect((await git(["commit", "-m", "add automation"], repo)).code).toBe(0);
-    const push = await git(["push", "origin", "HEAD:main"], repo);
-    expect(push.code, push.stderr).toBe(0);
-
-    const clone2 = await git(["clone", authed(me.json.gitUserRepoUrl, alice.key), "a2"], work);
-    expect(clone2.code, clone2.stderr).toBe(0);
-    expect(JSON.parse(readFileSync(join(work, "a2", "automation.json"), "utf8")).id).toBe("pr-triage");
-    expect((await git(["log", "--format=%s"], join(work, "a2"))).stdout.trim()).toBe("add automation");
-
-    // Nobody else reads or writes Alice's repo, which runs on her computers: not Bob, not an admin.
-    const denied = await git(["clone", authed(me.json.gitUserRepoUrl, bob.key), "b"], work);
-    expect(denied.code).not.toBe(0);
-    const boss = await createUser(hub, "boss@example.com", { role: "admin" });
-    for (const key of [boss.key, hub.adminKey]) for (const service of ["git-upload-pack", "git-receive-pack"]) {
-      expect((await call(hub, "GET", `/git/users/${alice.userId}.git/info/refs?service=${service}`, { key })).status).toBe(403);
-    }
-
-    // Shared org repo: it runs on everybody's computers, so an admin pushes. Everybody reads.
-    const orgUrl = me.json.gitOrgRepoUrl as string;
-    expect((await call(hub, "GET", "/git/org/shared.git/info/refs?service=git-receive-pack", { key: bob.key })).status).toBe(403);
-    expect((await git(["clone", authed(orgUrl, boss.key), "org-b"], work)).code).toBe(0);
-    const orgRepo = join(work, "org-b");
-    writeFileSync(join(orgRepo, "README.md"), "shared automations\n");
-    await git(["add", "."], orgRepo);
-    await git(["commit", "-m", "init shared"], orgRepo);
-    const orgPush = await git(["push", "origin", "HEAD:main"], orgRepo);
-    expect(orgPush.code, orgPush.stderr).toBe(0);
-    expect(hub.store.listAudit(500).filter((e) => e.action.includes("shared automations")).map((e) => e.actor)).toEqual(["boss@example.com"]);
-    expect((await git(["clone", authed(orgUrl, alice.key), "org-a"], work)).code).toBe(0);
-    expect(readFileSync(join(work, "org-a", "README.md"), "utf8")).toBe("shared automations\n");
-
-    // Unknown user repo / bad paths.
-    expect((await fetch(`${base}/git/users/usr_NOPE.git/info/refs?service=git-upload-pack`, { headers: { authorization: `Bearer ${alice.key}` } })).status).toBe(403);
-    expect((await fetch(`${base}/git/users/${alice.userId}.git/config`, { headers: { authorization: `Bearer ${alice.key}` } })).status).toBe(404);
-  }, 30_000);
-});

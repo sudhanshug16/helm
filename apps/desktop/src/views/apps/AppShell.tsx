@@ -30,7 +30,7 @@ import {
 import { cx, Modal, openInHelm, Spinner } from "../../components/ui";
 import type { AppsApi } from "../../lib/helm-client";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
-import { MenuButton, MenuItem } from "../studio/dialogs";
+import { MenuButton, MenuItem } from "./MenuButton";
 import type { AppChatAdapterProps } from "./AppChatAdapter";
 import { AppEditor } from "./AppEditor";
 import { AppPageCanvas, resolveLinkParams } from "./AppPageCanvas";

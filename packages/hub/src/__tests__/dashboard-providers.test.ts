@@ -847,7 +847,7 @@ describe("dashboard runtime execution: every admin tab and provider type renders
     expect(providersRootEl.innerHTML).not.toContain("test-ag-secret");
 
     // 3. Switch across every single admin tab and confirm zero runtime errors.
-    for (const tab of ["overview", "users", "cloud", "usage", "automations", "events", "issues", "template", "audit", "providers"]) {
+    for (const tab of ["overview", "setup", "apps", "users", "cloud", "usage", "automations", "events", "issues", "audit", "providers"]) {
       const tabBtn = {
         dataset: { tab },
         closest: (sel: string) => (sel.includes("[data-tab]") ? tabBtn : null),

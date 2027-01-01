@@ -109,25 +109,6 @@ test("an agent that waits for a secret gets its answer while the disk is full", 
   await until(() => status === "running");
 });
 
-test("an edit of an App whose end can't be stored is over once there is room", async () => {
-  const t = await startDaemon({ script: [{ text: "no edit" }] });
-  cleanups.push(() => t.stop());
-  const { studio } = t.daemon;
-  const { draft: { id: appId, revision } } = studio.create({ name: "Home" });
-  const { store } = studio;
-  const putTurn = store.putTurn.bind(store);
-  let failed = 0;
-  store.putTurn = (turn) => {
-    if (turn.status === "failed" && !failed++) throw diskFull();
-    putTurn(turn);
-  };
-  await t.rpc("studio.ask", { prompt: "Change it", appId, anchor: { kind: "app" }, baseRevision: revision });
-  await until(() => failed);
-  expect(studio.working).toBe(1);
-  await until(() => !studio.working);
-  expect(studio.jobs.chat({ appId }).items).toMatchObject([{ status: "failed" }]);
-});
-
 test("Slack connects again, and the schedule goes on, after a write that found the disk full", async () => {
   let time = Date.UTC(2026, 0, 1, 0, 0, 0);
   const core = new HelmCore({ clock: () => new Date(time), seedDefaults: true });

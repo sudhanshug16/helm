@@ -7,30 +7,25 @@ import {
   type AppsPageResult,
   type AppSummary,
   type AppVersionId,
-  type AutomationKind,
   type HubAppId,
   type HubCatalogueApp,
   type PageId,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { Segmented, Spinner, ViewHeader } from "../components/ui";
-import { appsApi, type AppsApi, type HubAutomationsApi, type TriggersApi } from "../lib/helm-client";
+import { appsApi, type AppsApi, type TriggersApi } from "../lib/helm-client";
 import { useHelmStore, type AppsMode } from "../store/useHelmStore";
-import { AutomationsWorkspace, type AutomationsViewInitial } from "./AutomationsView";
 import { SchedulesWorkspace, type SchedulesViewInitial } from "./SchedulesView";
 import type { AppChatAdapterProps } from "./apps/AppChatAdapter";
 import { AppShell } from "./apps/AppShell";
 import { AppsHome } from "./apps/AppsHome";
 import { deriveAppName, plainError } from "./apps/app-helpers";
 
-/** The parts shown in the Apps section switcher: Apps and Schedules (no Scripted/Automations clutter). */
+/** The parts shown in the Apps section switcher: Apps and Schedules (Automations live under Settings). */
 export const APPS_MODES = [
   { value: "apps", label: "Apps" },
   { value: "schedules", label: "Schedules" },
 ] as const satisfies readonly { value: AppsMode; label: string }[];
-
-/** Kept for deep-link compatibility until A9 removes AutomationsView from Apps. */
-export const appsModeKind = (mode: "scripted" | "automations"): AutomationKind => (mode === "scripted" ? "ui" : "headless");
 
 export interface AppsWorkspaceInitial {
   apps?: AppSummary[];
@@ -338,24 +333,20 @@ export function AppsWorkspace({ onFocusModeChange, api: apiProp, initial, custom
 
 /**
  * The Apps section (⌘4). Shows unified Apps (home + app shell + changing mode) and Schedules.
- * Automations live under Settings; legacy deep links to `automations`/`scripted` still route cleanly until A9 removes them.
+ * Automations live under Settings › Automations.
  */
 export function AppsView({
   initialMode,
   appsInitial,
   appsApi: appsApiProp,
-  automationsInitial,
   schedulesInitial,
-  api,
   schedulesApi,
   customChatSend,
 }: {
   initialMode?: AppsMode;
   appsInitial?: AppsWorkspaceInitial;
   appsApi?: AppsApi;
-  automationsInitial?: AutomationsViewInitial;
   schedulesInitial?: SchedulesViewInitial;
-  api?: HubAutomationsApi;
   schedulesApi?: TriggersApi;
   customChatSend?: AppChatAdapterProps["customSend"];
 }) {
@@ -375,17 +366,15 @@ export function AppsView({
 
   return (
     <AppsFrame mode={mode} focused={focused} onSelect={select}>
-      {mode === "apps" ? (
+      {mode === "schedules" ? (
+        <SchedulesWorkspace initial={schedulesInitial} api={schedulesApi} />
+      ) : (
         <AppsWorkspace
           onFocusModeChange={setAppFocused}
           api={appsApiProp}
           initial={appsInitial}
           customChatSend={customChatSend}
         />
-      ) : mode === "schedules" ? (
-        <SchedulesWorkspace initial={schedulesInitial} api={schedulesApi} />
-      ) : (
-        <AutomationsWorkspace key={mode} kind={appsModeKind(mode)} initial={automationsInitial} api={api} />
       )}
     </AppsFrame>
   );

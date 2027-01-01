@@ -1,4 +1,13 @@
-import { type AppDoc, type AppId, AppIdSchema, type AppVersionId, fromLegacyStudioDoc, sha256Hex } from "@helm/protocol";
+import {
+  deterministicId,
+  type AppDoc,
+  type AppId,
+  AppIdSchema,
+  type AppVersionId,
+  fromLegacyStudioDoc,
+  sha256Hex,
+  type ThreadId,
+} from "@helm/protocol";
 import { existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { HelmCore } from "../core";
@@ -15,6 +24,17 @@ interface LegacyHistoryEntry {
   summary?: string;
 }
 
+interface LegacyAskTurn {
+  id?: string;
+  prompt?: string;
+  status?: string;
+  summary?: string;
+  error?: string;
+  createdAt?: string;
+  finishedAt?: string;
+  anchor?: { kind?: string; pageId?: string; componentId?: string };
+}
+
 interface LegacyStudioRecord {
   version?: number;
   id: string;
@@ -24,27 +44,40 @@ interface LegacyStudioRecord {
   published?: unknown | null;
   publishedAt?: string | null;
   history?: LegacyHistoryEntry[];
-  turns?: unknown[];
+  turns?: LegacyAskTurn[];
+}
+
+export interface UnconvertedMigrationItem {
+  id: string;
+  name: string;
+  kind: "studio_app" | "scripted_page" | "automation";
+  reason: string;
+  backupPath?: string;
 }
 
 export interface StudioMigrationResult {
   alreadyDone: boolean;
   migratedAppIds: AppId[];
   skippedAppIds: string[];
+  revisionsMigrated: number;
+  turnsMigrated: number;
   backupDir: string | null;
+  unconverted: UnconvertedMigrationItem[];
   errors: { appId: string; message: string }[];
 }
 
 /**
  * One-time, non-destructive migration of legacy Studio apps (`<dataDir>/studio/`
  * and SQLite `studio.mesh.*` settings) into the unified `apps` + `app_versions`
- * tables.
+ * tables, converting legacy Ask turns into real chat thread messages.
  *
  * - Converts every draft, published copy, and revision snapshot through
  *   `fromLegacyStudioDoc` (lossless: keeps pages, parts, queries, definitions,
  *   history timestamps and summaries).
  * - Preserves old files intact by moving `<dataDir>/studio` to
  *   `<dataDir>/studio-before-apps` (never deletes them).
+ * - Anything that cannot be converted stays readable in `studio-before-apps`
+ *   and is named in `unconverted`.
  * - Idempotent: records `studio_migrated_v1` in `local_meta` and skips any app
  *   already present in `apps`.
  */
@@ -52,12 +85,21 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
   const doneRaw = getLocalMeta({ db: core.db }, STUDIO_MIGRATED_META);
   if (doneRaw) {
     try {
-      const prev = JSON.parse(doneRaw) as { migratedAppIds?: AppId[]; backupDir?: string | null };
+      const prev = JSON.parse(doneRaw) as {
+        migratedAppIds?: AppId[];
+        revisionsMigrated?: number;
+        turnsMigrated?: number;
+        backupDir?: string | null;
+        unconverted?: UnconvertedMigrationItem[];
+      };
       return {
         alreadyDone: true,
         migratedAppIds: prev.migratedAppIds ?? [],
         skippedAppIds: [],
+        revisionsMigrated: prev.revisionsMigrated ?? 0,
+        turnsMigrated: prev.turnsMigrated ?? 0,
         backupDir: prev.backupDir ?? null,
+        unconverted: prev.unconverted ?? [],
         errors: [],
       };
     } catch {
@@ -70,12 +112,23 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
   const backupDirPath = join(dataDir, "studio-before-apps");
   const migratedAppIds: AppId[] = [];
   const skippedAppIds: string[] = [];
+  const unconverted: UnconvertedMigrationItem[] = [];
   const errors: { appId: string; message: string }[] = [];
+  let revisionsMigrated = 0;
+  let turnsMigrated = 0;
 
-  const importOne = (record: LegacyStudioRecord, revisionsDir?: string) => {
+  const importOne = (record: LegacyStudioRecord, revisionsDir?: string, sourcePath?: string) => {
     const parsedId = AppIdSchema.safeParse(record.id);
     if (!parsedId.success) {
-      errors.push({ appId: String(record.id), message: "Invalid app id." });
+      const msg = "Invalid app id.";
+      errors.push({ appId: String(record.id), message: msg });
+      unconverted.push({
+        id: String(record.id),
+        name: String((record.draft as { name?: unknown } | undefined)?.name ?? record.id),
+        kind: "studio_app",
+        reason: msg,
+        ...(sourcePath ? { backupPath: sourcePath } : {}),
+      });
       return;
     }
     const appId = parsedId.data;
@@ -149,6 +202,7 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
         });
         lastVersionId = committed.version.id;
       }
+      revisionsMigrated++;
       if (published !== null && published.revision === rev) {
         publishedVersionId = lastVersionId;
       }
@@ -158,9 +212,45 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
       core.apps.publish(appId, lastVersionId);
     }
 
-    // Preserve legacy Ask turns in local_meta so C5 can convert them to Thread messages on open.
+    // Convert legacy Ask turns into real chat thread messages on the deterministic app page thread.
     if (Array.isArray(record.turns) && record.turns.length > 0) {
-      setLocalMeta({ db: core.db }, `studio_legacy_turns:${appId}`, JSON.stringify(record.turns));
+      const defaultRoleId = core.getDefaultRoleId();
+      if (defaultRoleId) {
+        for (const turn of record.turns) {
+          if (!turn || typeof turn.prompt !== "string" || !turn.prompt.trim()) continue;
+          const pageId =
+            turn.anchor?.pageId && Object.prototype.hasOwnProperty.call(draft.pages, turn.anchor.pageId)
+              ? turn.anchor.pageId
+              : draft.homePageId;
+          const pageName = draft.pages[pageId as keyof typeof draft.pages]?.name ?? "Home";
+          const threadId = deterministicId("thread", `app:${appId}:page:${pageId}`) as ThreadId;
+          if (!core.getThread(threadId)) {
+            core.createThread({
+              id: threadId,
+              title: `${draft.name} · ${pageName}`,
+              kind: "side_chat",
+            });
+          }
+          core.replyToThread(threadId, {
+            authorType: "owner",
+            authorId: "owner",
+            content: turn.prompt.trim(),
+            ...(turn.createdAt ? { createdAt: turn.createdAt } : {}),
+          });
+          const reply = turn.summary?.trim() || (turn.error ? `Couldn't apply change: ${turn.error}` : undefined);
+          if (reply) {
+            core.replyToThread(threadId, {
+              authorType: "agent",
+              authorId: defaultRoleId,
+              content: reply,
+              ...(turn.finishedAt ? { createdAt: turn.finishedAt } : {}),
+            });
+          }
+          turnsMigrated++;
+        }
+      } else {
+        setLocalMeta({ db: core.db }, `studio_legacy_turns:${appId}`, JSON.stringify(record.turns));
+      }
     }
 
     core.apps.pruneVersions(appId);
@@ -174,11 +264,20 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
       const appDir = join(appsDir, entry);
       const recordFile = join(appDir, "record.json");
       if (!existsSync(recordFile)) continue;
+      const backupRecordPath = join(backupDirPath, "apps", entry, "record.json");
       try {
         const raw = JSON.parse(readFileSync(recordFile, "utf8")) as LegacyStudioRecord;
-        importOne(raw, join(appDir, "revisions"));
+        importOne(raw, join(appDir, "revisions"), backupRecordPath);
       } catch (e) {
-        errors.push({ appId: entry, message: e instanceof Error ? e.message : String(e) });
+        const msg = e instanceof Error ? e.message : String(e);
+        errors.push({ appId: entry, message: msg });
+        unconverted.push({
+          id: entry,
+          name: entry,
+          kind: "studio_app",
+          reason: `Could not read old Studio app (${msg})`,
+          backupPath: backupRecordPath,
+        });
       }
     }
   }
@@ -187,7 +286,14 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
   const meshSettings = core.settings.list(STUDIO_MESH_PREFIX);
   for (const [key, value] of Object.entries(meshSettings)) {
     if (!value || typeof value !== "object") continue;
-    const rec = value as { kind?: unknown; appId?: unknown; draft?: unknown; published?: unknown; summary?: { createdAt?: string; publishedAt?: string | null }; updatedAt?: string };
+    const rec = value as {
+      kind?: unknown;
+      appId?: unknown;
+      draft?: unknown;
+      published?: unknown;
+      summary?: { createdAt?: string; publishedAt?: string | null; name?: string };
+      updatedAt?: string;
+    };
     if (rec.kind !== "app" || typeof rec.appId !== "string" || !rec.draft) continue;
     const appId = rec.appId;
     if (core.apps.get(appId, { includeDeleted: true })) continue;
@@ -202,7 +308,15 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
         history: [],
       });
     } catch (e) {
-      errors.push({ appId: key.slice(STUDIO_MESH_PREFIX.length), message: e instanceof Error ? e.message : String(e) });
+      const msg = e instanceof Error ? e.message : String(e);
+      const id = key.slice(STUDIO_MESH_PREFIX.length);
+      errors.push({ appId: id, message: msg });
+      unconverted.push({
+        id,
+        name: rec.summary?.name ?? id,
+        kind: "studio_app",
+        reason: `Could not convert synced Studio app (${msg})`,
+      });
     }
   }
 
@@ -220,8 +334,24 @@ export function migrateLegacyStudioData(core: HelmCore, dataDir: string): Studio
   setLocalMeta(
     { db: core.db },
     STUDIO_MIGRATED_META,
-    JSON.stringify({ at: core.clock().toISOString(), migratedAppIds, backupDir }),
+    JSON.stringify({
+      at: core.clock().toISOString(),
+      migratedAppIds,
+      revisionsMigrated,
+      turnsMigrated,
+      backupDir,
+      unconverted,
+    }),
   );
 
-  return { alreadyDone: false, migratedAppIds, skippedAppIds, backupDir, errors };
+  return {
+    alreadyDone: false,
+    migratedAppIds,
+    skippedAppIds,
+    revisionsMigrated,
+    turnsMigrated,
+    backupDir,
+    unconverted,
+    errors,
+  };
 }

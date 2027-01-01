@@ -1,4 +1,5 @@
 import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { hubJoinLink } from "@helm/protocol";
 import { randomToken, issueApiKey, sha256Hex } from "./auth";
 import { withBlob } from "./blob-store";
@@ -7,7 +8,6 @@ import type { HubContext } from "./context";
 import type { HubApiKey, HubInvite, HubUser } from "./db";
 import { clipDir } from "./routes/clips";
 import { deleteCloudFiles, ensureUserCloudPod, lostItsKey, renewCloudPod, stopCloudPod, stopForgottenPods } from "./routes/cloud";
-import { userRepoPath } from "./routes/git";
 
 /**
  * What happens to an account as a whole. The first key of a user is made with a one-time invite, opened on their own
@@ -128,7 +128,7 @@ async function removeEverything(ctx: HubContext, userId: string): Promise<void> 
   await ctx.ensuringPods.get(userId)?.catch(() => undefined);
   await deleteCloudFiles(ctx, userId);
   for (const clip of ctx.store.listClips(userId)) rmSync(clipDir(ctx, clip.id), { recursive: true, force: true });
-  rmSync(userRepoPath(ctx, userId), { recursive: true, force: true });
+  rmSync(join(ctx.reposDir, "users", `${userId}.git`), { recursive: true, force: true });
   const { syncCloud } = ctx.store;
   for (const sha256 of syncCloud.userBlobs(userId)) {
     await withBlob(sha256, async () => { if (!syncCloud.isBlobReferenced(sha256, userId)) await ctx.blobStore.delete(sha256); });

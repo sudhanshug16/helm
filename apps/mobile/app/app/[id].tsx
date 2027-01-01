@@ -23,7 +23,7 @@ import {
   type ActionTrigger, type FootActionItem, type MobileAppHost, type NavEntry, type PageNavState, type RowId,
 } from "../../src/components/apps/types";
 import {
-  Banner, Button, Chip, EmptyState, Feedback, ListRow, ModalSheet, useUi,
+  Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, useUi,
 } from "../../src/components/ui";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";

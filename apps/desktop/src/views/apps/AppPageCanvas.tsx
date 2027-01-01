@@ -189,7 +189,6 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     doc,
     pageId,
     pageData,
-    api,
     origin,
     editing = false,
     readOnlyPreview = false,
@@ -202,12 +201,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     onDuplicatePart,
     onRemovePart,
     onNavigate,
-    onRefresh,
-    onFiltersChange,
-    onPageChange,
-    onRunAction,
     onAskHelmFix,
-    onTellOwner,
     onOpenConnections,
     onOpenOtherApp,
   } = props;
@@ -288,15 +282,15 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
         const cur = latestRef.current;
         if (cur.onTellOwner) {
           cur.onTellOwner(input.detail ?? input.title, input.componentId);
-          return { ok: true };
+          return { issueId: "iss_local", queuedForHub: false };
         }
         if (cur.api) return cur.api.flagIssue(input, signal);
-        return { ok: true };
+        return { issueId: "iss_local", queuedForHub: false };
       },
       bindSlot: async (input, signal) => {
         const cur = latestRef.current;
         if (cur.api) return cur.api.bindSlot(input, signal);
-        return { ok: true };
+        return { slotBindings: input.connectionId ? { [input.slot]: input.connectionId } : {} };
       },
     };
   }, []);
@@ -310,7 +304,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     componentId: ComponentId,
     component: StudioComponent,
     body: ReactNode,
-    index: number,
+    _index: number,
   ): ReactNode => {
     const selected = selectedId === componentId;
     const isTopLevel = topIds.includes(componentId);
@@ -358,8 +352,8 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
           onClick={(e) => e.stopPropagation()}
         >
           <span className="rounded-md bg-info-soft px-2 py-0.5 text-2xs font-medium text-fg">
-            {partKindLabel(component.type)}
-            {partLabel(component) !== partKindLabel(component.type) ? ` · ${partLabel(component)}` : ""}
+            {partKindLabel(component)}
+            {partLabel(component) !== partKindLabel(component) ? ` · ${partLabel(component)}` : ""}
           </span>
           <div className="ml-auto flex items-center gap-0.5">
             {onMovePart && (

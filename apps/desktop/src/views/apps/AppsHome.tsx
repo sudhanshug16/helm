@@ -18,7 +18,7 @@ import {
 } from "lucide-react";
 import type { AppId, AppSummary, HubAppId, HubCatalogueApp } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
-import { MenuButton, MenuItem } from "../studio/dialogs";
+import { MenuButton, MenuItem } from "./MenuButton";
 import { appHasAttentionDot, formatRelativeTime } from "./app-helpers";
 
 export interface AppsHomeProps {

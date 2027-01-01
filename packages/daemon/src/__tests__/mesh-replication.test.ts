@@ -37,41 +37,31 @@ async function sync(from: TestDaemon) {
 
 const opsText = (d: TestDaemon) => JSON.stringify(d.daemon.core.exportOpsSince({}, 100_000));
 
-describe("Studio Apps mesh replication", () => {
-  test("create + publish replicates draft & published copy; delete propagates as a tombstone", async () => {
+describe("Unified Apps mesh replication", () => {
+  test("create + edit replicates natively via apps & app_versions; delete propagates as a tombstone", async () => {
     const { a, b } = await pair();
-    const created = await a.rpc("studio.create", { name: "Roster", description: "Team roster" });
-    const appId = created.draft.id as string;
-    const saved = await a.rpc("studio.save", { appId, baseRevision: 0, ops: [{ op: "setApp", name: "Team Roster" }] });
+    const created = await a.rpc("apps.create", { name: "Roster", description: "Team roster" });
+    const appId = created.doc.id as string;
+    const saved = await a.rpc("apps.edit", { appId, baseRevision: 0, ops: [{ op: "setApp", name: "Team Roster" }], words: "Renamed" });
     expect(saved.ok).toBe(true);
-    const published = await a.rpc("studio.publish", { appId, revision: 1 });
-    expect(published).toMatchObject({ ok: true, published: { revision: 1 } });
-    // Stored natively in Core's synced `apps` + `app_versions` tables (not legacy `studio.mesh.*` settings).
     expect(a.daemon.core.apps.get(appId)).toMatchObject({ id: appId, name: "Team Roster" });
 
     await sync(b);
-    const onA = await a.rpc("studio.get", { appId });
-    const onB = await b.rpc("studio.get", { appId });
-    expect(onB.draft).toEqual(onA.draft);
-    expect(onB.published).toEqual(onA.published);
-    expect(onB.summary).toMatchObject({ id: appId, name: "Team Roster", draftRevision: 1, publishedRevision: 1 });
-    expect((await b.rpc("studio.list")).items.map((s: { id: string }) => s.id)).toContain(appId);
-    // Also visible through the unified `apps.list` / `apps.get` RPCs on both pods.
+    const onA = await a.rpc("apps.get", { appId });
+    const onB = await b.rpc("apps.get", { appId });
+    expect(onB.doc).toEqual(onA.doc);
     expect((await b.rpc("apps.list")).items.map((s: { id: string }) => s.id)).toContain(appId);
 
-    // Reconcile is a no-op when converged.
-    expect(b.daemon.studio.reconcileFromMesh()).toEqual({ pushed: 0, imported: 0, deleted: 0 });
-
     // B edits; A picks it up automatically via synced tables.
-    const edited = await b.rpc("studio.save", { appId, baseRevision: 1, ops: [{ op: "setApp", name: "Roster (edited on B)" }] });
+    const edited = await b.rpc("apps.edit", { appId, baseRevision: 1, ops: [{ op: "setApp", name: "Roster (edited on B)" }], words: "Edited on B" });
     expect(edited.ok).toBe(true);
     await sync(b);
-    expect((await a.rpc("studio.get", { appId })).draft.name).toBe("Roster (edited on B)");
+    expect((await a.rpc("apps.get", { appId })).doc.name).toBe("Roster (edited on B)");
 
     // A deletes; soft-delete tombstone removes B's copy.
-    expect((await a.rpc("studio.delete", { appId })).deleted).toBe(true);
+    expect((await a.rpc("apps.delete", { appId })).deleted).toBe(true);
     await sync(b);
-    expect((await b.rpcRaw("studio.get", { appId })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
+    expect((await b.rpcRaw("apps.get", { appId })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
 
   test("SecretStore never overwrites a damaged file: it is kept aside and new secrets still save", () => {
@@ -106,11 +96,11 @@ describe("Studio Apps mesh replication", () => {
 
   test("apps created on one pod replicate automatically to a peer via Core's apps and app_versions tables", async () => {
     const { a, b } = await pair();
-    const created = await a.rpc("studio.create", { name: "Legacy" });
-    const appId = created.draft.id as string;
+    const created = await a.rpc("apps.create", { name: "Synced App" });
+    const appId = created.doc.id as string;
     await sync(b);
-    await until(() => b.daemon.studio.store.get(appId));
-    expect(b.daemon.studio.store.get(appId)?.draft.name).toBe("Legacy");
+    await until(() => b.daemon.core.apps.get(appId));
+    expect(b.daemon.apps.store.get(appId as never).doc.name).toBe("Synced App");
   });
 });
 

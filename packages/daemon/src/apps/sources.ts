@@ -33,7 +33,7 @@ import type { AutomationStore } from "../automations/store";
 import { loaderFor } from "../automations/lint";
 import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from "../tools/mcp-client";
 import { McpOAuthError, type McpOAuthManager } from "../tools/mcp-oauth";
-import { stripeListResult, stripeResources } from "../studio/stripe";
+import { stripeListResult, stripeResources } from "./stripe";
 import { AppAnswerCache, hashSourceArgs } from "./answer-cache";
 import { AppSchemaWatch, checkToolArgsAgainstSchema } from "./schema-watch";
 

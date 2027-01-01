@@ -47,15 +47,6 @@ export function hubAutomationsApi(callSystem: CallSystemFn) {
     hubInvite: (link: string, signal?: AbortSignal) => callSystem("hub.invite", { link }, signal),
     hubJoin: (link: string, agreed: string[]) => callSystem("hub.join", { link, agreed }),
     hubSyncNow: (signal?: AbortSignal) => callSystem("hub.syncNow", {}, signal),
-    /** The org's Master Template from Helm Hub plus this pod's live onboarding checklist. */
-    hubTemplateGet: (signal?: AbortSignal) => callSystem("hub.template.get", {}, signal),
-    /** Apply (or preview with `dryRun`) the Hub Master Template; only adds what is missing. */
-    hubTemplateApply: (input: { dryRun?: boolean; agreed?: string[] } = {}) => callSystem("hub.template.apply", input),
-    /** Snapshot this pod into a Master Template (credential values become per-teammate `requiredSecrets`). */
-    hubTemplateExport: (input: Params<"hub.template.export"> = {}, signal?: AbortSignal) => callSystem("hub.template.export", input, signal),
-    /** Publish a Master Template to Helm Hub (Hub admins only). */
-    hubTemplatePublish: (template: Params<"hub.template.publish">["template"], signal?: AbortSignal) =>
-      callSystem("hub.template.publish", { template }, signal),
     /** Store a secret value write-only in the pod's secret store; returns its `secret:` reference. */
     secretsSet: (name: string, value: string, signal?: AbortSignal) => callSystem("secrets.set", { name, value }, signal),
     ...mcpOAuthApi(callSystem),
@@ -198,7 +189,6 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   "acp.models": 30_000, "acp.discover": 30_000,
   "automations.run": 90_000, "automations.renderUi": 90_000, "automations.runUiAction": 90_000, "automations.publish": 90_000,
   "hub.invite": 30_000, "hub.join": 90_000, "hub.test": 30_000, "hub.configure": 30_000, "hub.syncNow": 30_000,
-  "hub.template.get": 30_000, "hub.template.apply": 30_000, "hub.template.publish": 30_000,
   "mcp.oauth.start": 30_000, "mcp.oauth.refresh": 30_000, "mcp.oauth.disconnect": 30_000,
   // Uploads every report not on the Hub yet, one after another.
   "issues.create": 60_000,
@@ -209,10 +199,6 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   // helmd bounds the upload to the Hub at ten minutes.
   "clips.publishToHub": 660_000,
   "debug.publishChat": 300_000,
-  // Studio: discovery and Live reach MCP servers.
-  // Two parallel 15s eligibility reads, then a 60s write, plus transport and tool discovery.
-  "studio.live.action": 100_000,
-  "studio.metadata": 45_000, "studio.live.page": 45_000, "studio.publish": 45_000,
   // Unified Apps & Company Setup (MCP reads/writes and Hub sync).
   "apps.page": 45_000, "apps.action": 100_000, "apps.autoPage": 45_000, "apps.check": 45_000,
   "apps.connections": 30_000, "apps.recordHistory": 30_000, "apps.recordComments": 30_000,

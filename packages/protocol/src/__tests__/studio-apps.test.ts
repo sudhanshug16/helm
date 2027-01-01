@@ -10,7 +10,6 @@ import {
   cellValue,
   checkProposalScope,
   createBlankApp,
-  DaemonSystemMethods,
   describeStudioOp,
   isRowSelectable,
   normalizeQueryResult,
@@ -547,31 +546,5 @@ describe("assistant proposals", () => {
     expect(checkProposalScope(doc, { kind: "component", componentId: C.roster }, outOfScope)).toMatchObject({ ok: false, outOfScope: [{ opIndex: 2 }] });
     expect(checkProposalScope(doc, { kind: "page", pageId: ROLL }, outOfScope).ok).toBe(true);
     expect(checkProposalScope(doc, { kind: "page", pageId: HOME }, outOfScope).ok).toBe(false);
-  });
-});
-
-describe("studio.* RPC contracts", () => {
-  test("save, live action and ask inputs enforce their invariants", () => {
-    expect(DaemonSystemMethods["studio.save"].input.parse({ appId: APP, baseRevision: 0, ops: [{ op: "setApp", name: "X" }] }).ops).toHaveLength(1);
-    expect(DaemonSystemMethods["studio.save"].input.safeParse({ appId: APP, baseRevision: 0, ops: [] }).success).toBe(false);
-
-    const action = { appId: APP, pageId: ROLL, componentId: C.roster, revision: 1, params: { sessionId: 42 }, selectedIds: [7], confirmed: true };
-    expect(DaemonSystemMethods["studio.live.action"].input.safeParse(action).success).toBe(true);
-    expect(DaemonSystemMethods["studio.live.action"].input.safeParse({ ...action, confirmed: false }).success).toBe(false);
-    expect(DaemonSystemMethods["studio.live.action"].input.safeParse({ ...action, selectedIds: Array.from({ length: 101 }, (_, i) => i) }).success).toBe(false);
-    expect(DaemonSystemMethods["studio.live.action"].input.safeParse({ ...action, tool: "anything" }).data).not.toHaveProperty("tool");
-
-    const ask = { appId: APP, baseRevision: 1, anchor: { kind: "component", componentId: C.roster }, prompt: "Add a region column" };
-    expect(DaemonSystemMethods["studio.ask"].input.safeParse(ask).success).toBe(true);
-    expect(DaemonSystemMethods["studio.ask"].input.safeParse({ ...ask, rows: [{ id: 1 }] }).success).toBe(false);
-
-    expect(DaemonSystemMethods["studio.live.page"].input.parse({ appId: APP, pageId: HOME })).toEqual({ appId: APP, pageId: HOME, params: {}, state: {} });
-    expect(DaemonSystemMethods["studio.metadata"].input.parse({ connection: "backend" }).refresh).toBe(false);
-  });
-
-  test("save results round-trip", () => {
-    const doc = buildExample();
-    const out = DaemonSystemMethods["studio.save"].output.parse({ ok: false, reason: "stale_revision", message: "stale", draft: doc });
-    expect(out.ok).toBe(false);
   });
 });

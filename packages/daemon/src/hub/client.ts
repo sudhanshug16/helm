@@ -63,7 +63,7 @@ import type { HubProxiedDictationProvider } from "../dictation/service";
 import type { HubLlm, HubLlmRoute, HubProxiedLlmProvider } from "../llm/router";
 import type { Desk } from "../triggers/desk";
 import { errorMessage, type Logger } from "../util/log";
-import { unseenCommands } from "./template";
+import { unseenCommands } from "../apps/mcp-export";
 
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
 /** Whose chats and secrets this computer holds: the account it was last connected to. */

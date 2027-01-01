@@ -25,7 +25,6 @@ import {
   newStudioId,
   pageAllComponentIds,
   staticCheckApp,
-  validateApp,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AttachmentStore } from "../attachments/store";

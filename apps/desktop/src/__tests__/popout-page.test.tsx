@@ -6,10 +6,8 @@ import { NEW_CHAT_SEARCH, parsePopoutKey, POPOUT_SECTIONS, popoutLabel, popoutTa
 import { PopoutShell } from "../components/PopoutShell";
 import { Toast } from "../components/ui";
 import { popoutView, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { StudioWorkspace } from "../views/studio/StudioWorkspace";
 import { installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
-import { fakeStudio } from "./helpers/studio-fake";
 
 const { initial, renderState } = storeHarness();
 const target = (section: PopoutSectionId) => parsePopoutKey(`section:${section}`)!;
@@ -68,16 +66,6 @@ describe("PopoutShell", () => {
     filter.blur();
     await c(document.body);
     expect(document.activeElement).toBe(add);
-  });
-
-  test("an App's Ask Helm button starts a new chat", async () => {
-    const { api } = fakeStudio();
-    const { draft } = await api.create({ name: "Rota" });
-    let started = 0;
-    useHelmStore.setState({ mode: "live", startNewChat: () => { started++; } });
-    const { container } = await dom.mount(<StudioWorkspace api={api} initial={{ apps: [], open: await api.get(draft.id) }} />);
-    await act(async () => { container.querySelector<HTMLElement>("[data-studio-ask-helm]")!.click(); });
-    expect(started).toBe(1);
   });
 
   test("a notice shows at the bottom of the page, or inside an open dialog", async () => {

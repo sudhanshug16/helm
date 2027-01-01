@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, AppWindow, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, AppWindow, ArrowUpRight, BookOpen, Bot, Brain, Building2, Check, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, Workflow, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, NOBODY, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -13,6 +13,7 @@ import { urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { openBrowserSettings, useHelmApp, useHelmAppLink } from "../lib/helm-app";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
+import { AutomationsWorkspace } from "./AutomationsView";
 import { DictationSettings } from "./DictationSettings";
 import { HabitsSettings } from "./HabitsSettings";
 import { MemoryView } from "./MemoryView";
@@ -415,6 +416,7 @@ export const SETTINGS_TABS = [
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, which computer works, mesh sync, and browser routing." },
   { id: "hub", label: "Company", icon: Building2, description: "What you have from your company, first steps, updates, and connection." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, webhooks, Slack workspaces, and MCP servers." },
+  { id: "automations", label: "Automations", icon: Workflow, description: "Background scripts that Helm runs on schedules or events." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
   { id: "secrets", label: "Secrets", icon: KeyRound, description: "Pending secret requests and write-only pod secrets." },
@@ -433,6 +435,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "pods": return <><PodsPanel /><RunPlacementSettings /><BrowserControlPanel /></>;
     case "hub": return <CompanySettings />;
     case "integrations": return <IntegrationsSettings />;
+    case "automations": return <AutomationsWorkspace kind="headless" />;
     case "skills": return <SkillsSettings />;
     case "harnesses": return <><InternalModelSettings /><HarnessesPanel /><RunsOverview /><CliPanel /></>;
     case "secrets": return <><SecretRequestsStrip /><SecretsPanel /></>;

@@ -24,7 +24,6 @@ import {
   type HubContext,
 } from "../context";
 import { startCloudPod } from "../cloud-start";
-import { ensureBareRepo, userRepoPath } from "./git";
 import { withoutContent } from "./telemetry";
 
 /** Accounts: users and their devices, invites, the audit log, the overview (admin) and `GET /api/me` (any user). */
@@ -215,11 +214,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const input = body.data;
     if (ctx.store.getUserByEmail(input.email)) return c.json({ error: "a user with that email already exists" }, 409);
     const user = ctx.store.createUser({ ...input, name: input.name || (input.email.split("@")[0] ?? input.email) });
-    try {
-      ensureBareRepo(userRepoPath(ctx, user.id));
-    } catch (err) {
-      ctx.log(`could not initialise git repo for ${user.id}: ${err instanceof Error ? err.message : String(err)}`);
-    }
     ctx.auth.audit(c, "Made the account and an invite", { user, detail: user.role });
     c.header("Cache-Control", "no-store");
     return c.json(

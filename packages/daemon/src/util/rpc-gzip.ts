@@ -20,7 +20,7 @@ const COMPRESSIBLE: ReadonlySet<string> = new Set<RpcMethod | DaemonSystemMethod
   "tasks.list", "tasks.get", "threads.list", "threads.messages", "threads.message", "threads.changes", "threads.search",
   "runs.list", "agents.list", "projects.list", "skills.list", "skills.get", "activity.list",
   "memory.matters.list", "memory.matters.get", "memory.matters.search",
-  "studio.list", "studio.get", "studio.history", "studio.live.page",
+  "apps.list", "apps.get", "apps.history", "apps.page",
 ]);
 
 /** Headers a reverse proxy adds (`tailscale serve`, cloudflared, ngrok, Caddy): the real client is elsewhere. */

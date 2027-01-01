@@ -20,12 +20,7 @@ import {
   HubDeviceSchema,
   HubFleetSyncStatusSchema,
   HubIdentitySchema,
-  HubMasterTemplateSchema,
   HubStatusSchema,
-  HubTemplateApplyResultSchema,
-  HubTemplateChecklistItemSchema,
-  HubTemplateExportInputSchema,
-  HubTemplateExportResultSchema,
   HubWebhookCreateInputSchema,
   HubWebhookNewSecretInputSchema,
   HubWebhookSchema,
@@ -74,22 +69,6 @@ import {
 } from "./apps-rpc";
 import { ChatUi } from "./chat-ui";
 import { ConflictSchema, SetupItemKindSchema } from "./merge";
-import {
-  StudioAppSummarySchema,
-  StudioAskInputSchema,
-  StudioAskTurnSchema,
-  StudioChatInputSchema,
-  StudioHistoryEntrySchema,
-  StudioLiveActionInputSchema,
-  StudioLiveActionResultSchema,
-  StudioLivePageInputSchema,
-  StudioLivePageResultSchema,
-  StudioMetadataInputSchema,
-  StudioMetadataResultSchema,
-  StudioPublishResultSchema,
-  StudioSaveInputSchema,
-  StudioSaveResultSchema,
-} from "./studio";
 import { ActivityListInput, ActivityListResult, ActivityRecordInput } from "./activity";
 import { DiagnosticsResult } from "./diagnostics";
 import { PodDiagnosticsBundle } from "./diag-log";
@@ -734,34 +713,7 @@ export const DaemonSystemMethods = {
   "hub.join": method(
     z.object({ link: z.string().trim().min(1).max(2_048), agreed: z.array(z.string()).default([]) }),
     HubStatusSchema,
-    "Join a Helm Hub with a join link (`agreed`: the commands from `hub.invite` that the person saw; with another one in the template by now, nothing happens): trade it for this pod's own key, which stays in its secret store, connect, and add what the company's template has.",
-  ),
-  "hub.template.get": method(
-    Empty,
-    z.object({
-      template: HubMasterTemplateSchema.nullable(),
-      appliedVersion: z.string().nullable(),
-      checklist: z.array(HubTemplateChecklistItemSchema),
-      /** The company's AI accounts that agents can use through the Hub. `message`: why one can't be used right now. */
-      agents: z.array(z.object({ name: z.string(), ready: z.boolean(), message: z.string() })),
-      error: z.string().nullable().optional(),
-    }),
-    "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",
-  ),
-  "hub.template.apply": method(
-    z.object({ dryRun: z.boolean().optional(), agreed: z.array(z.string()).default([]) }).prefault({}),
-    z.object({ result: HubTemplateApplyResultSchema }),
-    "Apply (or preview with dryRun) the Hub Master Template (`agreed`: the commands in it that the person saw; with another one in it by now, nothing is applied): adds missing web apps, agents, routing rules, MCP servers, memory and dictation vocabulary without overwriting user changes.",
-  ),
-  "hub.template.export": method(
-    HubTemplateExportInputSchema.default({}),
-    HubTemplateExportResultSchema,
-    "Snapshot this pod (web apps, custom agents, routing rules, MCP servers, memory, dictation, Hub proxy flags) into a schema-valid Master Template. Raw credentials are never exported: they become per-teammate requiredSecrets prompts.",
-  ),
-  "hub.template.publish": method(
-    z.object({ template: HubMasterTemplateSchema }),
-    z.object({ template: HubMasterTemplateSchema }),
-    "Publish a Master Template to Helm Hub (`PUT /api/admin/template`; Hub admins only) and return the stored template.",
+    "Join a Helm Hub with a join link (`agreed`: the commands from `hub.invite` that the person saw): trade it for this pod's own key, which stays in its secret store, connect, and sync the company setup.",
   ),
   "hub.webhooks.list": method(
     Empty,
@@ -923,72 +875,7 @@ export const DaemonSystemMethods = {
   "automations.publish": method(
     z.object({ id: AutomationIdSchema, message: z.string().trim().min(1).optional() }),
     z.object({ manifest: AutomationManifestSchema, commitSha: z.string().optional() }),
-    "Publish a personal automation to the org's shared automations repo via Helm Hub.",
-  ),
-  "studio.list": method(
-    Empty,
-    z.object({ items: z.array(StudioAppSummarySchema) }),
-    "List this person's Studio Apps with draft and published revisions.",
-  ),
-  "studio.get": method(
-    z.object({ appId: AppIdSchema }),
-    z.object({ summary: StudioAppSummarySchema, draft: AppDocSchema, published: AppDocSchema.nullable() }),
-    "Read an App's current draft and its local published copy (null until first publish).",
-  ),
-  "studio.create": method(
-    z.object({ name: z.string().trim().min(1).max(120), description: z.string().max(500).optional() }),
-    z.object({ summary: StudioAppSummarySchema, draft: AppDocSchema }),
-    "Create a blank App (one empty Home page) as draft revision 0.",
-  ),
-  "studio.save": method(
-    StudioSaveInputSchema,
-    StudioSaveResultSchema,
-    "Apply typed edit ops to an App draft. Rejected when baseRevision is not the current draft revision (returns the current draft to replay onto) or when the result has error issues.",
-  ),
-  "studio.publish": method(
-    z.object({ appId: AppIdSchema, revision: z.number().int().nonnegative() }),
-    StudioPublishResultSchema,
-    "Promote the current draft revision to the local published copy that Live runs. Blocked by incomplete or unsafe configuration; lists disconnected pages.",
-  ),
-  "studio.history": method(
-    z.object({ appId: AppIdSchema, limit: z.number().int().min(1).max(500).default(50) }),
-    z.object({ items: z.array(StudioHistoryEntrySchema) }),
-    "List an App's draft saves, restores and publishes, newest first.",
-  ),
-  "studio.restore": method(
-    z.object({ appId: AppIdSchema, revision: z.number().int().nonnegative(), baseRevision: z.number().int().nonnegative() }),
-    StudioSaveResultSchema,
-    "Undo / History: save the content of an earlier revision as a new draft revision (optimistic baseRevision check).",
-  ),
-  "studio.delete": method(
-    z.object({ appId: AppIdSchema }),
-    z.object({ deleted: z.boolean() }),
-    "Delete an App with its drafts, published copy and history.",
-  ),
-  "studio.metadata": method(
-    StudioMetadataInputSchema,
-    StudioMetadataResultSchema,
-    "Explicit field discovery for one MCP connection: tools/list plus the connection's metadata tool. Returns metadata only, never rows.",
-  ),
-  "studio.live.page": method(
-    StudioLivePageInputSchema,
-    StudioLivePageResultSchema,
-    "Run one page of an App's published copy with the viewer's own MCP identity: a fixed number of batched read calls, one-based paging with hasMore.",
-  ),
-  "studio.live.action": method(
-    StudioLiveActionInputSchema,
-    StudioLiveActionResultSchema,
-    "Run a confirmed table batch action from the published copy: one call with the selected ids (max 100), arguments resolved from the App, never from the client.",
-  ),
-  "studio.ask": method(
-    StudioAskInputSchema,
-    z.object({ turn: StudioAskTurnSchema }),
-    "Enqueue a scoped edit in helmd. Valid edits automatically save a new draft revision.",
-  ),
-  "studio.chat": method(
-    StudioChatInputSchema,
-    z.object({ items: z.array(StudioAskTurnSchema), revision: z.number().int().nonnegative() }),
-    "Read saved Ask turns in order, optionally for one anchor, and the current draft revision.",
+    "Share a personal automation with the company through Company Setup on Helm Hub.",
   ),
 
   /* unified apps (store, runtime, sharing) & company setup */

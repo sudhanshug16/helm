@@ -36,7 +36,7 @@ import {
   readAppliedState,
   TEMPLATE_AUTHOR,
   templateSecretRef,
-} from "../hub/template";
+} from "./mcp-export";
 import { errorMessage, type Logger } from "../util/log";
 import {
   normalizeHubRole,

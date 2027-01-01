@@ -54,9 +54,9 @@ export type Section = "board" | "apps" | "agents" | "clips" | "memory" | "settin
  * existing scripted UI apps (structured / sandbox `kind: "ui"` automations), headless Automations,
  * or Schedules (repeats, one-time reminders and event triggers).
  */
-export type AppsMode = "apps" | "scripted" | "automations" | "schedules";
+export type AppsMode = "apps" | "schedules";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "habits" | "memory" | "quiet" | "permissions" | "dictation" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "habits" | "memory" | "quiet" | "permissions" | "dictation" | "pods" | "hub" | "integrations" | "automations" | "skills" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 /**
  * A specific item another surface asked a section view to show: the Apps section selects the automation,
@@ -1358,8 +1358,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     })),
     clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
     clearEntityLink: (nonce) => { if (get().entityLink?.nonce === nonce) set({ entityLink: undefined }); },
-    openAutomation: (id, kind) => void (leave({ place: kind === "ui" ? "scripted" : "automations", id }) || set({
-      section: "apps", appsMode: kind === "ui" ? "scripted" : "automations",
+    openAutomation: (id) => void (leave({ place: "automations", id }) || set({
+      section: "settings", settingsTab: "automations",
       entityLink: { kind: "automation", id, nonce: Date.now() + Math.random() },
     })),
     openClip: (id) => void (leave({ place: "clips", id }) || set({

@@ -17,18 +17,15 @@ import {
   resolveSafeLocalPath,
   saveFile,
 } from "./files/cloud-folder-sync";
-import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, unseenCommands, type HubTemplateDeps } from "./hub/template";
 import { AutomationRunner } from "./automations/runner";
 import { AutomationStore } from "./automations/store";
 import { AppsService } from "./apps";
 import { AppLookService } from "./apps/look";
-import { StudioService } from "./studio/service";
-import { allowedConnections, suggestStudioEdit } from "./studio/suggest";
 import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
 import {
-  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError,
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore,
   type HelmCoreOptions, type RpcContext,
 } from "@helm/core";
 import {
@@ -51,15 +48,9 @@ import {
   HUB_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
   toolValueBudget,
-  templateCommands,
   type HelmServerFrame,
   type HelmStreamEvent,
-  type HubMasterTemplate,
-  type HubTemplateApplyResult,
   type HubStatus,
-  type HubTemplateChecklistItem,
-  type HubTemplateExportInput,
-  type HubTemplateExportResult,
   type ModelConfig,
   type RpcHandlers,
   type MeshSyncStats,
@@ -324,8 +315,6 @@ export class HelmDaemon {
   readonly apps: AppsService;
   /** Headless screenshot & layout inspection service for `helm_app_look` (A8). */
   readonly appLook: AppLookService;
-  /** Helm Studio Apps: compatibility facade over the unified Apps store. */
-  readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
   readonly hubClient: HubClient;
   /** Hub data sync relay (OpLog, AES-256-GCM encrypted secrets, chat attachments, and ~/Helm/Cloud). */
@@ -464,7 +453,6 @@ export class HelmDaemon {
         });
         if (files.length) this.logger.info("put the new Hub key where the old one was", { area: "hub", files });
       },
-      syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
       onSyncNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "automations" }),
       onProviders: () => void this.checkHarnesses(),
     });
@@ -481,6 +469,8 @@ export class HelmDaemon {
       },
     });
     this.apps = new AppsService(this.core, {
+      dataDir: this.config.dataDir,
+      logger: this.logger,
       runtime: {
         mcp: this.mcpClients,
         mcpOAuth: this.mcpOAuth,
@@ -496,19 +486,6 @@ export class HelmDaemon {
       mcpClients: this.mcpClients,
       dataDir: this.config.dataDir,
       webDir: this.config.webDir,
-    });
-    this.studio = new StudioService({
-      dataDir: this.config.dataDir,
-      assistant: {
-        connections: () => allowedConnections(this),
-        suggest: (doc, input, metadata, previous, signal) => suggestStudioEdit(this, doc, { ...input, metadata }, signal, previous),
-      },
-      mcp: this.mcpClients,
-      clock: () => this.core.clock(),
-      logger: this.logger,
-      sites: () => this.webApps.listApps().map((app) => app.id),
-      identity: { userId: () => this.hubClient.identity?.userId, deviceId: () => this.hubClient.deviceId() },
-      core: this.core,
     });
     this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined, !!cloudPodSection(env));
     this.android = new AndroidCommandQueue(() => this.core.clock());
@@ -786,7 +763,6 @@ export class HelmDaemon {
       core: this.core,
       attachments: this.attachments,
       apps: this.apps,
-      studio: this.studio,
       mcpClients: this.mcpClients,
     });
     registerAppTools(this.tools, {
@@ -1440,79 +1416,25 @@ export class HelmDaemon {
     });
   }
 
-  /** Everything the Hub Master Template engine reads and writes on this pod. */
-  hubTemplateDeps(): HubTemplateDeps {
-    return {
-      core: this.core,
-      webApps: this.webApps,
-      mcp: this.mcpClients,
-      mcpOAuthState: (serverId) => this.mcpOAuth.status(serverId).state,
-      secrets: this.secrets,
-      dictation: this.dictation,
-      hub: this.hubClient,
-      automations: { has: (id) => !!this.automationStore.get(id) },
-      ...(this.opts.which ? { which: this.opts.which } : {}),
-      logger: this.logger,
-    };
-  }
-
   /** `hub.join`: this pod gets its own key, connects, and takes what the company set up. */
   async hubJoin(link: string, agreed: readonly string[]): Promise<HubStatus> {
     const status = await this.hubClient.join(link, agreed);
     if (!status.connected) return status;
     void this.hubSync.announceMesh().catch(() => undefined);
-    await this.takeCompanyTemplate(agreed);
+    await this.takeCompanySetup(agreed);
     return this.hubClient.getStatus();
   }
 
   /** What the company set up, right after this pod got on its Hub. */
-  private async takeCompanyTemplate(agreed: readonly string[]): Promise<void> {
+  private async takeCompanySetup(agreed: readonly string[]): Promise<void> {
     try {
       const setupRes = await this.apps.sync.setupSync({ agreed: [...agreed] });
       if (setupRes.status.release !== null) {
         await this.apps.sync.updateCheck({}).catch(() => undefined);
-        return;
       }
     } catch (e) {
       this.logger.info("company setup not applied after joining", { error: redactSecrets(errorMessage(e)) });
     }
-    try {
-      await this.hubTemplateApply({ agreed });
-    } catch (e) {
-      // A Hub without a template is fine. One that failed, or runs more than the person agreed to, can be applied from Settings.
-      this.logger.info("hub template not applied after joining", { error: redactSecrets(errorMessage(e)) });
-    }
-  }
-
-  /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
-  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; agents: { name: string; ready: boolean; message: string }[]; error: string | null }> {
-    const appliedVersion = readAppliedState(this.core)?.version ?? null;
-    try {
-      const [template, agents] = await Promise.all([fetchHubTemplate(this.hubClient), this.hubClient.aiAccounts()]);
-      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], agents, error: null };
-    } catch (e) {
-      return { template: null, appliedVersion, checklist: [], agents: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
-    }
-  }
-
-  /** `hub.template.apply`: fetch the org template and apply it (or preview with `dryRun`). `agreed`: the commands in it that the person saw. */
-  async hubTemplateApply({ agreed = [], ...opts }: { dryRun?: boolean; agreed?: readonly string[] } = {}): Promise<HubTemplateApplyResult> {
-    const template = await fetchHubTemplate(this.hubClient);
-    if (!template) throw new HelmError("not_found", "Helm Hub has no Master Template yet");
-    // The one that is applied, not the one the person was shown: an admin may have changed it since.
-    const unseen = opts.dryRun ? "" : unseenCommands(templateCommands(template), agreed);
-    if (unseen) throw new HelmError("conflict", `The template also sets up commands on this computer that you have not been shown: ${unseen}. Nothing was applied. Look at it in Settings, Helm Hub, and apply it there if you agree.`);
-    return applyHubMasterTemplate(template, this.hubTemplateDeps(), opts);
-  }
-
-  /** `hub.template.export`: snapshot this pod into a Master Template (credential values never leave the pod). */
-  hubTemplateExport(opts: HubTemplateExportInput = {}): HubTemplateExportResult {
-    return exportHubMasterTemplate({ core: this.core, webApps: this.webApps, mcp: this.mcpClients, dictation: this.dictation, hub: this.hubClient }, opts);
-  }
-
-  /** `hub.template.publish`: `PUT /api/admin/template` on Helm Hub (Hub admins only). */
-  hubTemplatePublish(template: HubMasterTemplate): Promise<HubMasterTemplate> {
-    return publishHubTemplate(this.hubClient, template);
   }
 
   /** `system.diagnostics_bundle`: runtime facts + the newest redacted diagnostic log lines. */
@@ -1557,10 +1479,10 @@ export class HelmDaemon {
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
   }
 
-  private readonly pendingMeshReconcile = new Set<"studio" | "automations">();
+  private readonly pendingMeshReconcile = new Set<"automations">();
 
-  /** Coalesce a burst of replicated ops into one reconcile per store. */
-  private scheduleMeshReconcile(kind: "studio" | "automations"): void {
+  /** Coalesce a burst of replicated ops into one reconcile. */
+  private scheduleMeshReconcile(kind: "automations"): void {
     if (this.pendingMeshReconcile.has(kind)) return;
     this.pendingMeshReconcile.add(kind);
     setTimeout(() => {
@@ -1569,15 +1491,8 @@ export class HelmDaemon {
     }, 0);
   }
 
-  /** Import Studio Apps / personal Automations replicated through the mesh (and backfill local ones). */
-  reconcileMesh(kind?: "studio" | "automations"): void {
-    if (!kind || kind === "studio") {
-      try {
-        this.studio.reconcileFromMesh();
-      } catch (e) {
-        this.logger.warn("studio mesh reconcile failed", { area: "studio", error: errorMessage(e) });
-      }
-    }
+  /** Import personal Automations replicated through the mesh (and backfill local ones). */
+  reconcileMesh(kind?: "automations"): void {
     if (!kind || kind === "automations") {
       try {
         this.automationStore.reconcilePersonalFromMesh();
@@ -1618,7 +1533,7 @@ export class HelmDaemon {
       this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
-    if (this.cliLoginAgreed) void this.takeCompanyTemplate(this.cliLoginAgreed);
+    if (this.cliLoginAgreed) void this.takeCompanySetup(this.cliLoginAgreed);
     void this.checkHarnesses();
     this.harnessTimer = setInterval(() => void this.checkHarnesses(), HARNESS_CHECK_MS);
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
@@ -1736,7 +1651,6 @@ export class HelmDaemon {
     this.ardiaHub.shutdown();
     this.appLink.shutdown();
     this.apps.runtime.stopSchemaWatch();
-    this.studio.jobs.stop();
     await this.t3McpWatcher.stop();
     this.mcpClients.close();
     this.mcpOAuth.close();
@@ -1986,7 +1900,7 @@ export class HelmDaemon {
         mode: this.mesh.mode,
         activeRuns: active.length,
         /** Work without a run of its own, which stopping helmd would also cut off. */
-        activeJobs: this.studio.working + this.automationRunner.running,
+        activeJobs: this.automationRunner.running,
         runs: active.map((r) => ({ id: r.id, agentId: r.agentId, status: r.status, costUsd: r.estimatedCostUsd })),
         browser: {
           capabilities: this.browser.localCapabilities(),

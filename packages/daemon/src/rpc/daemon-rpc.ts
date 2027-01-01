@@ -286,10 +286,6 @@ export const DaemonMethods = {
   "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),
   "hub.invite": system(DaemonSystemMethods["hub.invite"], (p, d) => d.hubClient.readJoinLink(p.link)),
   "hub.join": system(DaemonSystemMethods["hub.join"], (p, d) => d.hubJoin(p.link, p.agreed)),
-  "hub.template.get": system(DaemonSystemMethods["hub.template.get"], (_p, d) => d.hubTemplateGet()),
-  "hub.template.apply": system(DaemonSystemMethods["hub.template.apply"], async (p, d) => ({ result: await d.hubTemplateApply(p) })),
-  "hub.template.export": system(DaemonSystemMethods["hub.template.export"], (p, d) => d.hubTemplateExport(p)),
-  "hub.template.publish": system(DaemonSystemMethods["hub.template.publish"], async (p, d) => ({ template: await d.hubTemplatePublish(p.template) })),
   "hub.webhooks.list": system(DaemonSystemMethods["hub.webhooks.list"], (_p, d) => d.hubClient.listWebhooks()),
   "hub.webhooks.create": system(DaemonSystemMethods["hub.webhooks.create"], (p, d) => d.hubClient.createWebhook(p)),
   "hub.webhooks.update": system(DaemonSystemMethods["hub.webhooks.update"], (p, d) => d.hubClient.updateWebhook(p)),
@@ -319,24 +315,10 @@ export const DaemonMethods = {
   "automations.runUiAction": system(DaemonSystemMethods["automations.runUiAction"], (p, d) => d.automationRunner.runUiAction(p.id, p.action, p.payload, p.params)),
   "automations.runs": system(DaemonSystemMethods["automations.runs"], (p, d) => ({ items: d.core.automationRuns.list(p) })),
   "automations.publish": system(DaemonSystemMethods["automations.publish"], async (p, d) => {
-    // A failed push is retried by the next hub git sync; the local publish commit stands.
-    const res = await d.automationStore.publishToShared(p.id, d.hubClient.gitSync(), p.message);
-    if (res.error) d.logger.warn("automation publish push failed; will retry on next hub sync", { automationId: p.id, error: res.error });
-    return { manifest: res.manifest, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
+    const source = d.automationStore.require(p.id);
+    await d.apps.sync.setupGive({ kind: "automation", itemId: p.id, ...(p.message ? { words: p.message } : {}) });
+    return { manifest: source.manifest };
   }),
-  "studio.list": system(DaemonSystemMethods["studio.list"], (_p, d) => ({ items: d.studio.list() })),
-  "studio.get": system(DaemonSystemMethods["studio.get"], (p, d) => d.studio.get(p.appId)),
-  "studio.create": system(DaemonSystemMethods["studio.create"], (p, d) => d.studio.create(p)),
-  "studio.save": system(DaemonSystemMethods["studio.save"], (p, d) => d.studio.save(p)),
-  "studio.publish": system(DaemonSystemMethods["studio.publish"], (p, d, ctx) => d.studio.publish(p, ctx.signal)),
-  "studio.history": system(DaemonSystemMethods["studio.history"], (p, d) => ({ items: d.studio.history(p.appId, p.limit) })),
-  "studio.restore": system(DaemonSystemMethods["studio.restore"], (p, d) => d.studio.restore(p)),
-  "studio.delete": system(DaemonSystemMethods["studio.delete"], (p, d) => ({ deleted: d.studio.delete(p.appId) })),
-  "studio.metadata": system(DaemonSystemMethods["studio.metadata"], (p, d, ctx) => d.studio.metadata(p, ctx.signal)),
-  "studio.live.page": system(DaemonSystemMethods["studio.live.page"], (p, d, ctx) => d.studio.livePage(p, ctx.signal)),
-  "studio.live.action": system(DaemonSystemMethods["studio.live.action"], (p, d, ctx) => d.studio.liveAction(p, ctx.signal)),
-  "studio.ask": system(DaemonSystemMethods["studio.ask"], (p, d) => ({ turn: d.studio.jobs.ask(p) })),
-  "studio.chat": system(DaemonSystemMethods["studio.chat"], (p, d) => d.studio.jobs.chat(p)),
 
   /* unified apps & company setup */
   "apps.list": system(DaemonSystemMethods["apps.list"], (p, d) => ({ items: d.apps.store.list(p) })),

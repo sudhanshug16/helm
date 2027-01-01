@@ -1,4 +1,6 @@
 import type { HelmCore } from "@helm/core";
+import type { Logger } from "../util/log";
+import { migrateAllLegacyAppData, type AppsMigrationReport } from "./legacy-migrate";
 import { AppRuntimeService, type AppRuntimeServiceDeps } from "./runtime-service";
 import { AppStoreService } from "./store-service";
 import { AppSyncService, type AppSyncDeps } from "./sync-service";
@@ -6,6 +8,7 @@ import { AppSyncService, type AppSyncDeps } from "./sync-service";
 export { AppStoreService, toAppSummary, toVersionSummary } from "./store-service";
 export { AppRuntimeService, type AppRuntimeServiceDeps, type FlaggedAppIssue } from "./runtime-service";
 export { AppSyncService, hubLocalAppId, type AppSyncDeps } from "./sync-service";
+export { migrateAllLegacyAppData, readAppsMigrationReport, APPS_MIGRATION_REPORT_META, type AppsMigrationReport } from "./legacy-migrate";
 export { ActionRequestLedger, type ActionLedgerEntry } from "./actions";
 export { AppAnswerCache, hashSourceArgs } from "./answer-cache";
 export { AppSchemaWatch, type ToolSchemaChange } from "./schema-watch";
@@ -24,6 +27,8 @@ export {
 export { narrateUpdate, scrubPlainWords, deterministicConflictCopy, deterministicUpdateSummary } from "./update-words";
 
 export interface AppsServiceDeps {
+  dataDir?: string;
+  logger?: Logger;
   runtime?: AppRuntimeServiceDeps;
   sync?: AppSyncDeps;
 }
@@ -38,8 +43,11 @@ export class AppsService {
   readonly store: AppStoreService;
   readonly runtime: AppRuntimeService;
   readonly sync: AppSyncService;
+  readonly migration: AppsMigrationReport | null;
 
   constructor(core: HelmCore, deps: AppsServiceDeps = {}) {
+    const dataDir = deps.dataDir ?? deps.runtime?.dataDir;
+    this.migration = dataDir ? migrateAllLegacyAppData({ core, dataDir, logger: deps.logger }) : null;
     this.store = new AppStoreService(core);
     this.runtime = new AppRuntimeService(core, deps.runtime);
     this.sync = new AppSyncService(deps.sync);

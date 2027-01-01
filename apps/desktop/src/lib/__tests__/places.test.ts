@@ -42,7 +42,6 @@ test("a page names what it shows", () => {
   expect(shownPlace("board", { ...state, taskId: "tsk_1" as TaskId })).toEqual({ place: "board", id: "tsk_1" });
   const viewDetail = { section: "apps" as const, entityId: "app_1" };
   expect(shownPlace("apps", { ...state, viewDetail })).toEqual({ place: "apps", id: "app_1" });
-  expect(shownPlace("apps", { ...state, appsMode: "automations", viewDetail })).toEqual({ place: "automations" });
   expect(shownPlace("apps", { ...state, appsMode: "schedules", viewDetail })).toEqual({ place: "schedules" });
   expect(shownPlace("clips", { ...state, viewDetail })).toEqual({ place: "clips" });
 });
@@ -143,12 +142,10 @@ test("a message found by the search opens its chat at that message", () => {
   expect(store()).toMatchObject({ threadId: "b", messageId: "msg_1" });
 });
 
-test("an Automation, a Scripted App and a clip open on the page that lists them", () => {
+test("an Automation opens under Settings › Automations and a clip opens under Clips", () => {
   page("apps");
-  store().openAutomation("deploy-dashboard", "ui");
-  expect(store()).toMatchObject({ section: "apps", appsMode: "scripted", entityLink: { kind: "automation", id: "deploy-dashboard" } });
   store().openAutomation("nightly-digest", "headless");
-  expect(store()).toMatchObject({ section: "apps", appsMode: "automations", entityLink: { kind: "automation", id: "nightly-digest" } });
+  expect(store()).toMatchObject({ section: "settings", settingsTab: "automations", entityLink: { kind: "automation", id: "nightly-digest" } });
   page("clips");
   store().openClip("clp_1");
   expect(store()).toMatchObject({ section: "clips", entityLink: { kind: "clip", id: "clp_1" } });

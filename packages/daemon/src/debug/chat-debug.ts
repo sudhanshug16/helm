@@ -1,13 +1,14 @@
 import { HelmError } from "@helm/core";
 import {
   chatPreview,
+  deterministicId,
   formatChatDebugMarkdown,
   formatChatDebugUri,
   parseChatDebugUri,
   redactChatDebugSnapshot,
-  studioAttachedIds,
   type AgentRole,
   type AgentRun,
+  type AppId,
   type ChatDebugInspectResult,
   type ChatDebugMessage,
   type ChatDebugPublishResult,
@@ -16,13 +17,13 @@ import {
   type ChatDebugTarget,
   type ChatDebugToolCall,
   type DiagLogEntry,
+  type ThreadId,
   type ToolCall,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { ToolRegistry } from "../agents/tool-registry";
 import { HELMD_VERSION } from "../config";
 import type { HelmDaemon } from "../server";
-import { builderRole } from "../studio/suggest";
 
 /**
  * Chat debug links (`helm://chat/...`): assemble a redacted, self-contained
@@ -51,7 +52,16 @@ export function resolveChatRef(d: HelmDaemon, ref: string): ChatDebugTarget {
   if (d.core.getThread(raw)) return { kind: "thread", threadId: raw };
   const run = raw.startsWith("run_") ? d.core.runs.get(raw) : undefined;
   if (run) return { kind: "thread", threadId: run.threadId, runId: run.id };
-  if (d.studio.store.get(raw)) return { kind: "studio", appId: raw };
+  if (raw.startsWith("app_")) {
+    try {
+      const app = d.apps.store.get(raw as AppId);
+      const threadId = deterministicId("thread", `app:${app.doc.id}:page:${app.doc.homePageId}`) as ThreadId;
+      if (d.core.getThread(threadId)) return { kind: "thread", threadId };
+      return { kind: "studio", appId: raw };
+    } catch {
+      // fall through
+    }
+  }
   throw new HelmError("not_found", `No chat found for ${raw}`);
 }
 
@@ -258,56 +268,30 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
 }
 
 function studioSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: "studio" }>): ChatDebugSnapshot {
-  const record = d.studio.store.get(target.appId);
-  if (!record) throw new HelmError("not_found", `App not found: ${target.appId}`);
-  const notes: string[] = [];
-  const draft = record.draft;
-  const pageTurns = record.turns.filter((t) => !target.pageId || t.pageId === target.pageId);
-  if (target.pageId && !draft.pages[target.pageId as keyof typeof draft.pages]) notes.push(`Page ${target.pageId} no longer exists in the draft.`);
-  const turns = pageTurns.slice(-Math.floor(CHAT_DEBUG_MAX_MESSAGES / 2));
-  if (pageTurns.length > turns.length) notes.push(`Showing the newest ${turns.length} of ${pageTurns.length} requests.`);
-  const messages: ChatDebugMessage[] = [];
-  for (const t of turns) {
-    const anchor = t.anchor.kind === "component" ? `components ${studioAttachedIds(t.anchor).join(", ")}`
-      : t.anchor.kind === "page" ? `page ${t.anchor.pageId}` : "whole app";
-    messages.push({ id: `${t.id}:ask`, at: t.createdAt, authorType: "owner", authorName: "Owner", content: `${t.prompt}\n\n_(anchor: ${anchor}; base revision r${t.baseRevision})_`, toolCalls: [], attachments: [] });
-    messages.push({
-      id: t.id,
-      at: t.updatedAt,
-      authorType: "agent",
-      authorName: "App Builder",
-      content: t.summary ?? (t.status === "applied" ? `Applied${t.revision ? ` as r${t.revision}` : ""}.` : ""),
-      status: t.status,
-      ...(t.error ? { error: t.error } : {}),
-      toolCalls: [],
-      attachments: [],
-    });
+  const loaded = d.apps.store.get(target.appId as AppId);
+  const doc = loaded.doc;
+  const pageId = target.pageId && Object.prototype.hasOwnProperty.call(doc.pages, target.pageId) ? target.pageId : doc.homePageId;
+  const threadId = deterministicId("thread", `app:${doc.id}:page:${pageId}`) as ThreadId;
+  if (d.core.getThread(threadId)) {
+    return threadSnapshot(d, { kind: "thread", threadId });
   }
-  const live = d.studio.live.get(target.appId, target.turnId);
-  const role = builderRole(d);
-  const harness = role?.modelConfig.provider === "acp" ? role.modelConfig.acpPreset ?? role.modelConfig.acpCommand ?? "acp (bare session)" : role ? `direct-api:${role.modelConfig.provider}` : undefined;
-  const pageId = target.pageId ?? (live?.turnId ? record.turns.find((t) => t.id === live.turnId)?.pageId : undefined);
-  const pageName = pageId ? draft.pages[pageId as keyof typeof draft.pages]?.name : undefined;
-  const turnIds = turns.map((t) => t.id);
-  const logs = matchingLogLines(d.diag.tail(LOG_SCAN_LINES), [target.appId, ...turnIds], { area: "studio", untaggedKey: "appId" });
-  notes.push("Studio App Builder requests run outside AgentRuntime (legacy path); there is no AgentRun or per-call tool transcript.");
+  const pageName = doc.pages[pageId as keyof typeof doc.pages]?.name;
+  const logs = matchingLogLines(d.diag.tail(LOG_SCAN_LINES), [doc.id], { area: "apps", untaggedKey: "appId" });
   return {
-    ...base(d, target, `${draft.name} · App Editor chat`),
-    ...(role ? { model: { ...modelOf(d, role, harness) } } : {}),
+    ...base(d, target, `${doc.name} · App chat`),
     studio: {
-      appId: target.appId,
-      name: draft.name,
-      revision: draft.revision,
+      appId: doc.id,
+      name: doc.name,
+      revision: doc.revision,
       ...(pageId ? { pageId } : {}),
       ...(pageName ? { pageName } : {}),
-      ...(live ? { live } : {}),
     },
     runs: [],
-    messages,
+    messages: [],
     uis: [],
     secretRequests: [],
     logs,
-    notes,
+    notes: ["No editing conversation has been started on this app page yet."],
   };
 }
 

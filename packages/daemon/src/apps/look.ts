@@ -3,6 +3,7 @@ import {
   type AppDoc,
   type AppId,
   type AppSourceErrorKind,
+  type AppSourceState,
   type AppsPageResult,
   type ComponentId,
   type PageId,
@@ -1132,7 +1133,7 @@ export class AppLookService {
   }
 
   private async runLook(input: AppLookInput, signal?: AbortSignal): Promise<AppLookResult> {
-    const { summary, doc } = this.opts.apps.store.get(input.appId);
+    const { doc } = this.opts.apps.store.get(input.appId);
     const pageId = input.pageId ?? doc.homePageId;
     const page = doc.pages[pageId];
     if (!page) {

@@ -104,7 +104,7 @@ const AGENTS_USED: Record<HubAgentMode, string> = {
 
 /** What the company gives without the person doing anything: AI accounts, habits and skills, and the container. */
 export function companyItems({ agents, template, appliedVersion, status }: {
-  agents: DaemonSystemOutput<"hub.template.get">["agents"]; template: HubMasterTemplate | null; appliedVersion: string | null; status?: HubStatus;
+  agents: { name: string; ready: boolean; message: string }[]; template: HubMasterTemplate | null; appliedVersion: string | null; status?: HubStatus;
 }): HubTemplateChecklistItem[] {
   const items: HubTemplateChecklistItem[] = [];
   const mode = status?.config.agentMode ?? "own_first";

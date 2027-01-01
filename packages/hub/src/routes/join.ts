@@ -1,12 +1,30 @@
-import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, templateCommands, type HubInvite, type HubPerson } from "@helm/protocol";
+import { HubInviteAcceptInputSchema, HubInviteReadInputSchema, type HubInvite, type HubPerson, type HubTemplateCommand } from "@helm/protocol";
 import { Hono } from "hono";
 import { acceptInvite, openInvite } from "../accounts";
 import type { HubEnv } from "../auth";
 import { hubId, parseJsonBody, type HubContext } from "../context";
 import { createDownloads, systemOf } from "../downloads";
 import { JOIN_PAGE_CSP, renderJoinPage } from "../join-page";
+import { getCurrentSetupDoc } from "../setup-git";
 import { publicKey } from "./admin";
-import { readMasterTemplate } from "./template";
+
+/** Extract local stdio commands from the current Company Setup so invites show what will run on a new computer. */
+function setupCommands(ctx: HubContext): HubTemplateCommand[] {
+  const state = getCurrentSetupDoc(ctx);
+  const out: HubTemplateCommand[] = [];
+  for (const item of state.doc.items) {
+    if (item.kind !== "connection") continue;
+    const data = item.data as { transport?: unknown; command?: unknown; args?: unknown };
+    if (data.transport === "stdio" && typeof data.command === "string" && data.command.trim()) {
+      const args = Array.isArray(data.args) ? data.args.map((a) => String(a)) : [];
+      out.push({
+        name: item.label,
+        command: [data.command.trim(), ...args].join(" "),
+      });
+    }
+  }
+  return out;
+}
 
 /** Shown to someone who joins. */
 const hubName = (ctx: HubContext): string => new URL(ctx.publicUrl).host;
@@ -34,7 +52,7 @@ export function joinRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("Cache-Control", "no-store");
     const opened = openInvite(ctx, body.data.token);
     if ("error" in opened) return c.json(opened, 410);
-    return c.json({ hubId: hubId(ctx), hubName: hubName(ctx), email: opened.user.email, name: opened.user.name, expiresAt: opened.invite.expiresAt, commands: templateCommands(readMasterTemplate(ctx)) } satisfies HubInvite);
+    return c.json({ hubId: hubId(ctx), hubName: hubName(ctx), email: opened.user.email, name: opened.user.name, expiresAt: opened.invite.expiresAt, commands: setupCommands(ctx) } satisfies HubInvite);
   });
 
   app.post("/api/invites/accept", async (c) => {

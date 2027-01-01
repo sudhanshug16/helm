@@ -52,7 +52,7 @@ test("an invite, a computer without an AI login, a phone by its code, and a last
   cleanups.push(() => computer.stop());
   expect(await computer.rpc("hub.invite", { link: invited.invite.url })).toMatchObject({ email: "sam@acme.test", leaves: null });
   expect(await computer.rpc("hub.join", { link: invited.invite.url })).toMatchObject({ connected: true, identity: { email: "sam@acme.test" } });
-  expect((await computer.rpc("hub.template.get")).agents).toEqual([{ name: "Company Claude", ready: true, message: "" }]);
+  expect(await computer.daemon.hubClient.aiAccounts()).toEqual([{ name: "Company Claude", ready: true, message: "" }]);
   const computerKey = computer.daemon.secrets.resolveRef("secret:hub_api_key")!;
 
   // A turn runs with the company's Claude, through the Hub, and counts for Sam.

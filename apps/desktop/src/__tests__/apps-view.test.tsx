@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AutomationManifestSchema, AutomationSourceSchema, type AutomationSummary } from "@helm/protocol";
+import { AutomationManifestSchema, type AutomationSummary } from "@helm/protocol";
 import { deriveActivityView } from "../lib/activity-tracker";
 import { useHelmStore } from "../store/useHelmStore";
-import { APPS_MODES, AppsFrame, AppsView, appsModeKind } from "../views/AppsView";
-import { automationNoun, NewAutomationModal } from "../views/AutomationsView";
-import { StudioWorkspace } from "../views/studio/StudioWorkspace";
+import { APPS_MODES, AppsFrame, AppsView } from "../views/AppsView";
+import { AutomationsWorkspace, automationNoun, NewAutomationModal } from "../views/AutomationsView";
 import { hubAutomationsApi, type CallSystemFn } from "../lib/helm-client";
 import { storeHarness } from "./helpers/store";
 
@@ -14,16 +13,9 @@ storeHarness();
 const summary = (input: Parameters<typeof AutomationManifestSchema.parse>[0]): AutomationSummary => ({
   manifest: AutomationManifestSchema.parse(input), lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0,
 });
-const structured = summary({ id: "scrubbers", name: "Scrubber Admin", kind: "ui" });
-const sandbox = summary({ id: "board-ui", name: "Custom Board", kind: "ui", uiMode: "sandbox", uiEntryFile: "ui.html" });
 const automation = summary({ id: "deactivation-alert", name: "Deactivation Alert", kind: "headless", triggers: [{ kind: "cron", expression: "0 9 * * 1-5" }] });
-const scripts = [structured, sandbox, automation];
 const api = hubAutomationsApi((async () => ({})) as unknown as CallSystemFn);
 
-/** The `aria-pressed` switcher button for one Apps part. */
-/** `aria-selected` of the detail tab whose visible label is `label`. */
-const tabState = (html: string, label: string) => html.split('role="tab" ').slice(1)
-  .find((chunk) => chunk.split("</button>")[0]!.endsWith(`</svg>${label}`))?.match(/^aria-selected="(true|false)"/)?.[1];
 const switchButton = (html: string, label: string) => html.match(new RegExp(`<button[^>]*aria-pressed="(true|false)"[^>]*>${label}</button>`))?.[1];
 
 describe("Apps section frame", () => {
@@ -38,95 +30,50 @@ describe("Apps section frame", () => {
     expect(switchButton(html, "Schedules")).toBe("false");
     expect(html).not.toContain(">Scripted<");
     expect(html).not.toContain(">Automations<");
-    // The default slot is the unified Apps home, not the legacy Studio library.
     expect(html).toContain('aria-label="Apps home"');
     expect(html).toContain("What should it do?");
   });
 
-  test("Scripted lists structured and sandbox UI scripts only; Automations lists headless only", () => {
-    expect(appsModeKind("scripted")).toBe("ui");
-    expect(appsModeKind("automations")).toBe("headless");
+  test("Automations live under Settings and show headless automations cleanly", () => {
+    const html = renderToStaticMarkup(<AutomationsWorkspace kind="headless" api={api} initial={{ automations: [automation] }} />);
+    expect(html).toContain("Deactivation Alert");
+    expect(html).toContain('aria-label="Search Automations"');
+    expect(html).toContain('aria-label="New Automation"');
+    expect(html).toContain('aria-current="true" data-automation-id="deactivation-alert"');
 
-    const scripted = renderToStaticMarkup(<AppsView initialMode="scripted" api={api} automationsInitial={{ automations: scripts }} />);
-    expect(scripted).toContain("Scrubber Admin");
-    expect(scripted).toContain("Custom Board");
-    expect(scripted).not.toContain("Deactivation Alert");
-    expect(scripted).toContain('aria-label="Search scripted apps"');
-    expect(scripted).toContain('aria-label="New scripted app"');
-    expect(scripted).not.toContain('aria-label="Kind"');
-    expect(scripted).not.toContain('aria-label="Apps home"');
+    const empty = renderToStaticMarkup(<AutomationsWorkspace kind="headless" api={api} initial={{ automations: [] }} />);
+    expect(empty).toContain("No Automations yet");
+    expect(empty).toContain("> New Automation</button>");
 
-    const automations = renderToStaticMarkup(<AppsView initialMode="automations" api={api} automationsInitial={{ automations: scripts }} />);
-    expect(automations).toContain("Deactivation Alert");
-    expect(automations).not.toContain("Scrubber Admin");
-    expect(automations).toContain('aria-label="Search Automations"');
-    expect(automations).toContain('aria-label="New Automation"');
-
-    // The first in-scope item is selected, never one of the other kind.
-    expect(automations).toContain('aria-current="true" data-automation-id="deactivation-alert"');
-    expect(scripted).toContain('aria-current="true" data-automation-id="scrubbers"');
-  });
-
-  test("a sandbox scripted app keeps its full detail view (live app, runs, code)", () => {
-    const html = renderToStaticMarkup(<AppsView initialMode="scripted" api={api} automationsInitial={{ automations: scripts, selectedId: "board-ui",
-      detail: { source: AutomationSourceSchema.parse({ manifest: sandbox.manifest, code: "export default {}", uiCode: "<p>hi</p>" }), summary: sandbox } }} />);
-    expect(html).toContain('<span class="pill">Sandbox</span>');
-    expect(html).toContain('role="tablist" aria-label="Custom Board sections"');
-    expect([tabState(html, "App"), tabState(html, "Runs"), tabState(html, "Code")]).toEqual(["true", "false", "false"]);
-    expect(html).toContain("Publish to Shared");
-  });
-
-  test("empty Automations shows a direct create action, not a blank pane", () => {
-    const html = renderToStaticMarkup(<AppsView initialMode="automations" api={api} automationsInitial={{ automations: [structured] }} />);
-    expect(html).toContain("No Automations yet");
-    expect(html).toContain("> New Automation</button>");
-  });
-
-  test("New dialogs offer only their own kind's templates", () => {
-    const ui = renderToStaticMarkup(<NewAutomationModal api={api} kind="ui" onClose={() => {}} onCreated={() => {}} />);
-    expect(ui).toContain("New scripted app");
-    expect(ui).toContain("Structured screen");
-    expect(ui).toContain("Sandboxed custom UI");
-    expect(ui).not.toContain("Webhook alert");
-    const headless = renderToStaticMarkup(<NewAutomationModal api={api} kind="headless" onClose={() => {}} onCreated={() => {}} />);
-    expect(headless).toContain("New Automation");
-    expect(headless).toContain("Webhook alert");
-    expect(headless).toContain("Scheduled report");
-    expect(headless).not.toContain("Structured screen");
+    const headlessModal = renderToStaticMarkup(<NewAutomationModal api={api} kind="headless" onClose={() => {}} onCreated={() => {}} />);
+    expect(headlessModal).toContain("New Automation");
+    expect(headlessModal).toContain("Webhook alert");
+    expect(headlessModal).toContain("Scheduled report");
     expect(automationNoun("headless").many).toBe("Automations");
   });
 
-  test("Studio focus mode hides the frame's header and switcher", () => {
-    const open = renderToStaticMarkup(<AppsFrame mode="apps" focused={false} onSelect={() => {}}><StudioWorkspace /></AppsFrame>);
+  test("Apps focus mode hides the frame's header and switcher", () => {
+    const open = renderToStaticMarkup(<AppsFrame mode="apps" focused={false} onSelect={() => {}}><div>body</div></AppsFrame>);
     expect(open).toContain(">Apps</h1>");
     expect(open).toContain('aria-label="Apps section"');
-    const focused = renderToStaticMarkup(<AppsFrame mode="apps" focused onSelect={() => {}}><StudioWorkspace /></AppsFrame>);
+    const focused = renderToStaticMarkup(<AppsFrame mode="apps" focused onSelect={() => {}}><div>body</div></AppsFrame>);
     expect(focused).toContain('data-apps-focused="true"');
     expect(focused).not.toContain("<h1");
     expect(focused).not.toContain('aria-label="Apps section"');
-    expect(focused).toContain('aria-label="Apps library"');
-    // Studio's contract: named export, no required props, optional onFocusModeChange. The real library
-    // renders (no placeholder) and offers both ways to start an App.
-    const studio = renderToStaticMarkup(<StudioWorkspace onFocusModeChange={() => {}} />);
-    expect(studio).not.toContain("data-studio-placeholder");
-    expect(studio).toContain('aria-label="Apps library"');
-    expect(studio).toContain('aria-label="Start a new App"');
-    expect(studio).toContain("Blank App");
-    expect(studio).toContain('aria-label="Loading Apps"');
   });
 
   test("the part on screen stays across leaving and returning", () => {
     const store = useHelmStore.getState();
-    store.setAppsMode("automations");
+    store.setAppsMode("schedules");
     store.navigate("board");
     store.navigate("apps");
-    expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "automations" });
+    expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "schedules" });
   });
 
-  test("view context: the section reads as Apps; a selected script keeps its id for Talk to Agent", () => {
+  test("view context: the section reads as Apps; a selected item keeps its id for Talk to Agent", () => {
     const state = useHelmStore.getState();
     expect(deriveActivityView({ ...state, section: "apps", viewDetail: undefined })).toMatchObject({ kind: "app", section: "apps", title: "Apps" });
-    expect(deriveActivityView({ ...state, section: "apps", viewDetail: { section: "apps", entityId: "scrubbers", title: "Scrubber Admin" } }))
-      .toMatchObject({ kind: "app", title: "Scrubber Admin", entityId: "scrubbers" });
+    expect(deriveActivityView({ ...state, section: "apps", viewDetail: { section: "apps", entityId: "app_1234", title: "Orders" } }))
+      .toMatchObject({ kind: "app", title: "Orders", entityId: "app_1234" });
   });
 });

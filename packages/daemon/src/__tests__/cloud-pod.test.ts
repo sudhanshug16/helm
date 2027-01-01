@@ -288,26 +288,18 @@ esac
 const workIn = async ({ daemon }: Awaited<ReturnType<typeof startDaemon>>) =>
   (await (await fetch(`${daemon.url}/health`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } })).json()) as { activeRuns: number; activeJobs: number };
 
-test("a pod says it is at work during an App Builder edit and an automation", async () => {
+test("a pod says it is at work during an automation", async () => {
   const t = await startDaemon();
   cleanups.push(() => t.stop());
-  const { studio, automationStore, automationRunner } = t.daemon;
+  const { automationStore, automationRunner } = t.daemon;
   expect(await workIn(t)).toMatchObject({ activeRuns: 0, activeJobs: 0 });
-
-  const edit = Promise.withResolvers<void>();
-  t.llm.setScript(async () => { await edit.promise; return { text: "{}" }; });
-  const { draft } = studio.create({ name: "Home" });
-  studio.jobs.ask({ appId: draft.id, anchor: { kind: "app" }, prompt: "Rename the app", baseRevision: draft.revision });
-  expect((await workIn(t)).activeJobs).toBe(1);
 
   const step = Promise.withResolvers<void>();
   automationStore.save({ manifest: { id: "slow", name: "Slow", kind: "headless" }, code: "export async function run(ctx) { await ctx.input.step; }" });
   const run = automationRunner.run("slow", { input: { step: step.promise } });
-  expect((await workIn(t)).activeJobs).toBe(2);
+  expect((await workIn(t)).activeJobs).toBe(1);
   step.resolve();
   expect((await run).status).toBe("ok");
-  expect((await workIn(t)).activeJobs).toBe(1);
-  edit.resolve();
   await until(async () => (await workIn(t)).activeJobs === 0);
 });
 

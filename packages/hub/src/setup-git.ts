@@ -42,8 +42,9 @@ import {
 import { isAdmin, type Principal } from "./auth";
 import { withRepoLock, type HubContext } from "./context";
 import { nowIso, type HubSetupReleaseRecord, type HubUser } from "./db";
-import { orgRepoPath } from "./routes/git";
-import { MASTER_TEMPLATE_SETTING_KEY } from "./routes/template";
+
+const LEGACY_MASTER_TEMPLATE_KEY = "master_template";
+const legacyOrgRepoPath = (ctx: HubContext): string => join(ctx.reposDir, "org", "shared.git");
 
 /**
  * Company Setup Git repository engine (`/git/setup.git`), secret stripping for
@@ -914,18 +915,20 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   templateItems: number;
   sharedApps: string[];
   sharedAutomations: string[];
+  unconverted: { id: string; name: string; reason: string }[];
 } {
   if (ctx.store.getSetting(SETUP_MIGRATION_SETTING_KEY)) {
-    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [] };
+    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [], unconverted: [] };
   }
   // If setup releases already exist (created directly via new API), mark done and don't clobber.
   if (ctx.store.getLatestHubSetupReleaseMeta()) {
     ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, { at: nowIso(), skipped: "already_initialized" });
-    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [] };
+    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [], unconverted: [] };
   }
 
   const items: SetupItem[] = [];
   const seenKeys = new Set<string>();
+  const unconverted: { id: string; name: string; reason: string }[] = [];
   const addItem = (item: SetupItem) => {
     const { item: clean } = stripSetupItemSecrets(item);
     const key = setupItemKey(clean);
@@ -939,7 +942,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   const pinnedIds = new Set<string>();
 
   // 1. Convert `master_template` if present.
-  const rawTemplate = ctx.store.getSetting<unknown>(MASTER_TEMPLATE_SETTING_KEY)?.value;
+  const rawTemplate = ctx.store.getSetting<unknown>(LEGACY_MASTER_TEMPLATE_KEY)?.value;
   if (rawTemplate) {
     const parsed = HubMasterTemplateSchema.safeParse(rawTemplate);
     if (parsed.success) {
@@ -1021,6 +1024,11 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
       }
     } else {
       ctx.log(`legacy master_template could not be parsed during migration: ${parsed.error.message}`);
+      unconverted.push({
+        id: LEGACY_MASTER_TEMPLATE_KEY,
+        name: "Legacy Master Template",
+        reason: parsed.error.message,
+      });
     }
   }
 
@@ -1029,7 +1037,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   const sharedAutomations: string[] = [];
 
   // 2. Inspect `<reposDir>/org/shared.git` if it has commits.
-  const sharedRepo = orgRepoPath(ctx);
+  const sharedRepo = legacyOrgRepoPath(ctx);
   if (existsSync(join(sharedRepo, "HEAD"))) {
     const headOid = readRefOidFast(sharedRepo, "refs/heads/main") ?? readRefOidFast(sharedRepo, "HEAD");
     if (headOid) {
@@ -1042,10 +1050,22 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
         let manifest: LegacyAutomationManifest;
         try {
           manifest = JSON.parse(blobs.get(me.oid) ?? "") as LegacyAutomationManifest;
-        } catch {
+        } catch (e) {
+          unconverted.push({
+            id: dirPrefix.replace(/\/$/, "") || me.path,
+            name: dirPrefix.replace(/\/$/, "") || me.path,
+            reason: `Could not read manifest in org/shared.git (${e instanceof Error ? e.message : String(e)})`,
+          });
           continue;
         }
-        if (!manifest || typeof manifest.id !== "string" || !manifest.id.trim()) continue;
+        if (!manifest || typeof manifest.id !== "string" || !manifest.id.trim()) {
+          unconverted.push({
+            id: dirPrefix.replace(/\/$/, "") || me.path,
+            name: dirPrefix.replace(/\/$/, "") || me.path,
+            reason: "Missing automation id in org/shared.git manifest",
+          });
+          continue;
+        }
 
         const dirFiles: Record<string, string> = {};
         for (const e of entries) {
@@ -1175,7 +1195,16 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
   }
 
   if (items.length === 0 && sharedApps.length === 0 && sharedAutomations.length === 0) {
-    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [] };
+    if (unconverted.length > 0) {
+      ctx.store.setSetting(SETUP_MIGRATION_SETTING_KEY, {
+        at: nowIso(),
+        templateItems: 0,
+        sharedApps: [],
+        sharedAutomations: [],
+        unconverted,
+      });
+    }
+    return { migrated: false, templateItems: 0, sharedApps: [], sharedAutomations: [], unconverted };
   }
 
   const migratedDoc: SetupDoc = canonicalSetupDoc({
@@ -1224,6 +1253,7 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
     templateItems: templateItemCount,
     sharedApps,
     sharedAutomations,
+    unconverted,
   });
   ctx.store.addAudit({
     actorId: null,
@@ -1231,10 +1261,10 @@ export function migrateLegacyTemplateAndSharedRepo(ctx: HubContext): {
     action: "Migrated legacy Master Template and org/shared.git into Company Setup and Apps",
     userId: null,
     user: null,
-    detail: `${items.length} setup item(s), ${sharedApps.length} shared app(s), ${sharedAutomations.length} automation(s)`,
+    detail: `${items.length} setup item(s), ${sharedApps.length} shared app(s), ${sharedAutomations.length} automation(s)${unconverted.length ? `, ${unconverted.length} unconverted` : ""}`,
   });
 
-  return { migrated: true, templateItems: templateItemCount, sharedApps, sharedAutomations };
+  return { migrated: true, templateItems: templateItemCount, sharedApps, sharedAutomations, unconverted };
 }
 
 // Re-export error types for route handlers

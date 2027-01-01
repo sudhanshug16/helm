@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { dateLabel, dateTime, shortTime } from "../presentation";
 import { formatCell } from "../automations";
-import { formatValue, splitDateTime } from "../../views/studio/model";
+import { formatDateHuman } from "../../views/apps/parts/format";
 
 const NativeDateTimeFormat = Intl.DateTimeFormat;
 const zone = new NativeDateTimeFormat().resolvedOptions().timeZone;
@@ -96,13 +96,12 @@ test("date-only values keep their calendar day west and east of UTC", () => {
     for (const tz of ["America/Los_Angeles", "UTC", "Asia/Kolkata"]) {
       process.env.TZ = tz;
       const now = new Date(2026, 5, 1).getTime();
-      expect(formatValue("2026-12-18", "date", now)).toBe("Fri, Dec 18");
-      expect(formatValue("2026-01-01", "date", now)).toBe("Thu, Jan 1");
-      expect(splitDateTime("2026-12-18", now)?.primary).toBe("Dec 18");
+      expect(formatDateHuman("2026-12-18", now)).toContain("Dec 18");
+      expect(formatDateHuman("2026-01-01", now)).toContain("Jan 1");
       expect(formatCell("2026-12-18", "date")).toContain("18");
     }
     process.env.TZ = "America/Los_Angeles";
-    expect(formatValue("2026-12-18T02:00:00Z", "date", new Date(2026, 5, 1).getTime())).toBe("Thu, Dec 17");
+    expect(formatDateHuman("2026-12-18T02:00:00Z", new Date(2026, 5, 1).getTime())).toContain("Dec 17");
   } finally {
     process.env.TZ = zone;
   }

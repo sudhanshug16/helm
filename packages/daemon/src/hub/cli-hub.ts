@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import {
-  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin, templateCommands,
+  HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, HubInviteAcceptedSchema, HubInviteForPodSchema, HubInviteSchema, parseHubJoinLink, requestHubJoin,
   type HubAccountKind, type HubInvite, type HubInviteForPod, type HubJoinLink, type HubProviderAccess,
 } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
@@ -25,7 +25,32 @@ import {
   type HubProviderType,
   type ToolSetupResult,
 } from "./tool-config";
-import { fetchHubTemplate } from "./template";
+
+async function fetchSetupCommands(
+  hubUrl: string,
+  userKey: string,
+  fetchImpl: typeof fetch,
+): Promise<{ name: string; command: string }[]> {
+  try {
+    const res = await hubRequest<{ doc?: { items?: { kind?: string; label?: string; data?: { transport?: string; command?: string; args?: unknown[] } }[] } }>(
+      hubUrl,
+      "/api/setup",
+      { key: userKey, fetchImpl },
+    );
+    const items = res.data?.doc?.items ?? [];
+    const out: { name: string; command: string }[] = [];
+    for (const item of items) {
+      if (item.kind !== "connection") continue;
+      if (item.data?.transport === "stdio" && typeof item.data.command === "string" && item.data.command.trim()) {
+        const args = Array.isArray(item.data.args) ? item.data.args.map(String) : [];
+        out.push({ name: item.label ?? "Connection", command: [item.data.command.trim(), ...args].join(" ") });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
 /* ----------------------------- CLI Dispatch ----------------------------- */
 
@@ -1068,7 +1093,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   if (key && !invite && !synced) {
     // helmd takes the key and the template when it starts. One that runs took the key only, and the template is in its Settings.
     const userKey = key;
-    const commands = await fetchHubTemplate({ requestJson: async <T,>(path: string) => (await hubRequest<T>(hubUrl, path, { key: userKey, fetchImpl })).data }).then(templateCommands);
+    const commands = await fetchSetupCommands(hubUrl, userKey, fetchImpl);
     await agreeToJoin({ commands, email: account?.email ?? "", hubName: parsedUrl.host }, boolFlag(flags, "--yes"), deps);
     agreed = commands.map(({ command }) => command);
   }
