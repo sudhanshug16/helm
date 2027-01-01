@@ -131,12 +131,17 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
 
   const summary = run && (pause ? <>
     <Dot tone="warn" pulse={pause.checking} />
-    <span data-run-pause={pause.checking ? "checking" : "waiting"} className="min-w-0 flex-1 truncate text-xs text-fg-2" title={pause.why}>{pause.text}</span>
-    {pause.checking && <button type="button" data-continue-here disabled={goOn.busy} title="If another computer went on with this, both may do the same steps."
+    <span data-run-pause={pause.checking ? "checking" : "waiting"} className="min-w-0 flex-1 truncate text-xs text-fg-2" title={pause.why}>
+      {pause.text}
+      {pause.computer && <span className="text-fg-3"> (offline)</span>}
+      {pause.since && !pause.checking && <span className="text-fg-3 tnum"> · since {shortTime(pause.since)}</span>}
+    </span>
+    {pause.canRunHere && <button type="button" data-continue-here disabled={goOn.busy}
+      title={pause.checking ? "If another computer went on with this, both may do the same steps." : "Move this turn to this computer and start it now."}
       className={cx("inline-flex shrink-0 items-center gap-1.5 border border-line bg-surface text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
         docked ? "h-6 rounded-md px-2" : "h-7 rounded-full px-2.5")}
       onClick={() => void goOn.run(async () => { await useHelmStore.getState().callSystem("runs.continue_here", { runId: run.id }); })}>
-      {goOn.busy && <Spinner size={10} />} Go on here</button>}
+      {goOn.busy && <Spinner size={10} />} Run it here instead</button>}
   </> : <>
     <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
     {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{runStatusLabel(run)}</span>}
@@ -157,8 +162,9 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
         </div>
         {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
       </div>}
-      {run && <div role="status" aria-live="polite" data-run-bar={run.status}
-        className="@container flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-info-soft/45 pr-2 pl-3.5 animate-fade-in">
+      {run && <div role="status" aria-live="polite" data-run-bar={pause ? "waiting" : run.status}
+        className={cx("@container flex h-9 min-w-0 items-center gap-2.5 border-b border-line pr-2 pl-3.5 animate-fade-in",
+          pause ? "bg-warn-soft/55" : "bg-info-soft/45")}>
         {summary}
         <button type="button" disabled={stop.busy} title="Stop" aria-label="Stop"
           className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"

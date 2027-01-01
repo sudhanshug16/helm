@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowRight, Columns3, CornerDownLeft, LayoutGrid, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
-import { type Task } from "@helm/protocol";
+import { isTerminalRunStatus, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
@@ -14,6 +14,7 @@ import { WaitingPill } from "../components/WaitingPill";
 import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
 import { t3PhaseByTask, type T3WatchPhase } from "../lib/t3-watches";
 import { age, isEditing, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
+import { runPause } from "../lib/run-place";
 import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
@@ -31,8 +32,11 @@ export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "secretReq
     .map((task) => task.id).sort().join(" ");
 }
 
-/** Calm "Working" marker shared by board cards and list rows. */
-function RunningBadge() {
+/** Calm "Working" or amber "Waiting" marker shared by board cards and list rows. */
+function RunningBadge({ waitingComputer }: { waitingComputer?: string }) {
+  if (waitingComputer) {
+    return <span data-task-waiting-computer className="flex shrink-0 items-center gap-1 text-2xs text-warn"><span className="size-1.5 rounded-full bg-warn" />Waiting for {waitingComputer}</span>;
+  }
   return <span className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</span>;
 }
 
@@ -54,14 +58,20 @@ function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
 
 /** Runs for every card on every store write (a reply streaming in any chat too), so it only does lookups. */
 function useTaskMeta(task: Task) {
-  return useHelmStore(useShallow((state) => ({
-    role: state.roles.find((item) => item.id === task.ownerRoleId),
-    running: runningTaskIds(state.runs).has(task.id),
-    unread: unreadTaskIds(state.threads).has(task.id),
-    // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
-    waitingSecrets: taskWaiting(state, task).secrets,
-    t3Phase: t3PhaseByTask(state).get(task.id),
-  })));
+  return useHelmStore(useShallow((state) => {
+    const running = runningTaskIds(state.runs).has(task.id);
+    const liveRun = running ? state.runs.find((run) => run.taskId === task.id && !isTerminalRunStatus(run.status)) : undefined;
+    const pause = liveRun ? runPause(state, liveRun) : undefined;
+    return {
+      role: state.roles.find((item) => item.id === task.ownerRoleId),
+      running,
+      waitingComputer: pause ? (pause.computer ?? "computer") : undefined,
+      unread: unreadTaskIds(state.threads).has(task.id),
+      // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
+      waitingSecrets: taskWaiting(state, task).secrets,
+      t3Phase: t3PhaseByTask(state).get(task.id),
+    };
+  }));
 }
 
 function TaskChips({ task, t3Phase, developerMode }: { task: Task; t3Phase?: T3WatchPhase; developerMode: boolean }) {
@@ -87,7 +97,7 @@ interface TaskItemProps {
 }
 
 const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps) {
-  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const { role, unread, running, waitingComputer, waitingSecrets, t3Phase } = useTaskMeta(task);
   const developerMode = useIsDeveloperMode();
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
@@ -101,7 +111,7 @@ const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps
         <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
         {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
         <span className="ml-auto flex items-center gap-1.5">
-          {running && <RunningBadge />}
+          {running && <RunningBadge waitingComputer={waitingComputer} />}
           <T3StatusBadge phase={t3Phase} />
           <PriorityIcon priority={task.priority} size={13} />
         </span>
@@ -118,7 +128,7 @@ const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps
 });
 
 const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) {
-  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const { role, unread, running, waitingComputer, waitingSecrets, t3Phase } = useTaskMeta(task);
   const developerMode = useIsDeveloperMode();
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);

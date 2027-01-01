@@ -6,6 +6,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
+import { ActiveRunBar, selectLiveRun } from "../components/ActiveRunBar";
 import { AgentForm } from "../components/AgentForm";
 import { BrowseChat } from "../components/BrowseChat";
 import { ChatSurface, ChatWelcome, composerDraftKey, useThreadRead, type StarterPrompt } from "../components/chat";
@@ -28,6 +29,7 @@ import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
+import { runPause } from "../lib/run-place";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel } from "../lib/t3-watches";
 import { readyToSend } from "../lib/when-live";
 import { linksForTask, linksForThread, visibleThreadLinks } from "../lib/thread-links";
@@ -239,7 +241,10 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   const [seed, setSeed] = useState<ComposerSeed>();
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   // Helm's own run only: the Composer steers it. T3 Code work keeps going on its own.
-  const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
+  const liveRun = useHelmStore((state) => (thread ? selectLiveRun(thread.id)(state) : undefined));
+  const livePause = useHelmStore(useShallow((state) => runPause(state, liveRun)));
+  const running = Boolean(liveRun);
+  const activelyWorking = running && !livePause;
   const t3Watch = useHelmStore((state) => draft || !developerMode ? undefined : primaryT3Watch(t3WatchesForThread(state, thread?.id)));
   const t3Live = developerMode && !!t3Watch && isT3WatchLive(t3Watch);
   const hasVisibleLinks = useHelmStore((state) => {
@@ -296,7 +301,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       linkedThread={thread}
     />
   ) : null;
-  const chatBody = role || draft ? <ChatSurface size="full" threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
+  const chatBody = role || draft ? <ChatSurface size="full" threadId={thread?.id} taskId={thread?.taskId} role={role} running={activelyWorking} archived={archived}
     autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
     docked={taskDockedTop || showProjectPanel}
     hideRoutineTools={activityFilter === "clean"}
@@ -316,7 +321,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     {!draft && <header className={cx("@container flex h-[44px] min-w-0 shrink-0 items-center gap-2 overflow-hidden px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
-        : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
+        : <RoleAvatar slug={role?.slug} live={activelyWorking || t3Live} />}
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {project ? <>
           <h2 className="flex min-w-0 shrink items-center gap-2 text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
@@ -359,7 +364,14 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
           </h2>}
         {thread?.handoff && thread.parentThreadId && <button className="btn btn-ghost text-xs" onClick={() => useHelmStore.getState().openThread(thread.parentThreadId!)}>Back to conversation</button>}
       </div>
-      {running && <Pill tone="info" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>}
+      {livePause ? (
+        <Pill tone="warn" data-chat-status="waiting" className="rounded-full px-2" title={livePause.why}>
+          <span className={cx("size-1.5 rounded-full bg-warn", livePause.checking && "animate-pulse")} />
+          {livePause.computer ? `Waiting for ${livePause.computer}` : "Waiting"}
+        </Pill>
+      ) : activelyWorking ? (
+        <Pill tone="info" data-chat-status="working" className="rounded-full px-2"><span className="size-1.5 animate-pulse rounded-full bg-info" />Working</Pill>
+      ) : null}
       {developerMode && t3Watch && <T3StatusPill watch={t3Watch} attrs={{ "data-chat-t3-status": t3WatchPhase(t3Watch) }}
         label={t3WatchPhase(t3Watch) === "running" ? "T3 running" : undefined} />}
       {thread?.status === "archived" && <Pill>Archived</Pill>}

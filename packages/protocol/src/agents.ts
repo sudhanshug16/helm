@@ -246,6 +246,7 @@ export const AgentRun = z.object({
   topic: z.string().optional(),
   startedAt: Timestamp.optional(),
   finishedAt: Timestamp.optional(),
+  createdAt: Timestamp.optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
   /** The messages it is to answer, the one it was queued for first: those left for it, and those that came into it since it began. */

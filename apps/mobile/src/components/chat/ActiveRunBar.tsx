@@ -54,12 +54,15 @@ export function ActiveRunBar({
         <StatusDot color={tone} pulse={!pause || pause.checking} />
         <Text numberOfLines={2} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "600" }}>
           {runStatusLabel(run, { doing: doing?.text, pause: pause?.text })}
+          {pause && !pause.checking && (run.startedAt ?? run.dueAt ?? run.createdAt) ? (
+            <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime((run.startedAt ?? run.dueAt ?? run.createdAt)!)}`}</Text>
+          ) : null}
           {run.status === "running" && !pause && doing?.since ? (
             <Text style={{ color: c.muted, fontWeight: "400" }}>{` · since ${formatTime(doing.since)}`}</Text>
           ) : null}
         </Text>
-        {pause?.checking && onContinue ? (
-          <Button label={continuing ? "Starting…" : "Go on"} size="sm" disabled={continuing} onPress={onContinue} />
+        {pause && onContinue ? (
+          <Button label={continuing ? "Starting…" : "Run here"} size="sm" disabled={continuing} onPress={onContinue} />
         ) : null}
         {machineLabel && !pause ? (
           <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 100 }}>{machineLabel}</Text>

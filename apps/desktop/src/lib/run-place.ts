@@ -22,17 +22,55 @@ export function moveComputer(order: RunPlacement["order"], shown: readonly strin
 export const podAway = (state: Pick<HelmState, "computers" | "connectedPodId">, podId: string): boolean =>
   podId !== NOBODY && podId !== state.connectedPodId && state.computers.length > 0 && !state.computers.some((computer) => computer.podId === podId && computer.online);
 
+export interface RunPauseInfo {
+  checking: boolean;
+  /** True when the owner can move or continue this waiting turn on this computer right now. */
+  canRunHere: boolean;
+  /** Name of the offline computer this turn is waiting for, when known. */
+  computer?: string;
+  /** ISO timestamp when this turn began waiting, when known. */
+  since?: string;
+  text: string;
+  why: string;
+}
+
 /** Why nothing happens in this run now, when that is about computers. */
-export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
+export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): RunPauseInfo | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;
-  if (state.checkingRuns.includes(run.id)) return { checking: true, text: RUN_CHECKING_TEXT, why: RUN_CHECKING_WHY };
-  if (run.podId === NOBODY) return { checking: false, text: "Waits for a computer that can do this", why: "No computer that can run this is online yet." };
+  if (state.checkingRuns.includes(run.id)) return { checking: true, canRunHere: true, text: RUN_CHECKING_TEXT, why: RUN_CHECKING_WHY };
+  const thread = state.threads.find((item) => item.id === run.threadId);
+  const since = run.startedAt ?? run.dueAt ?? run.createdAt ?? thread?.updatedAt;
+  if (run.podId === NOBODY) {
+    return {
+      checking: false,
+      canRunHere: true,
+      ...(since && { since }),
+      text: "Waits for a computer that can do this",
+      why: "No computer that can run this is online yet.",
+    };
+  }
   if (!podAway(state, run.podId)) return undefined;
   const { label } = podMachineLabel(run.podId, state)!;
   const text = runWaitingText(label);
-  if (run.stays) return { checking: false, text, why: `The agent needs what is only on ${label}. It goes on there by itself when ${label} is online again. You can write here meanwhile.` };
-  const pinned = state.threads.find((thread) => thread.id === run.threadId)?.pinnedPodId === run.podId;
-  return { checking: false, text, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back. With Helm Hub, another computer that can do it goes on instead.` };
+  if (run.stays) {
+    return {
+      checking: false,
+      canRunHere: true,
+      computer: label,
+      ...(since && { since }),
+      text,
+      why: `The agent needs what is only on ${label}. It goes on there by itself when ${label} is online again. You can write here meanwhile.`,
+    };
+  }
+  const pinned = thread?.pinnedPodId === run.podId;
+  return {
+    checking: false,
+    canRunHere: true,
+    computer: label,
+    ...(since && { since }),
+    text,
+    why: pinned ? `This chat runs only on ${label}. ${label} is offline.` : `${label} is offline. It goes on when ${label} is back, or you can run it on this computer instead.`,
+  };
 }
 
 /** A live run that went on elsewhere and has not said anything there yet. After that, the transcript itself shows where it moved. */
