@@ -264,6 +264,24 @@ describe("a key is its user's alone", () => {
     expect(after.peers.map((p: Json) => p.podId)).toEqual(["pod_kept"]);
   });
 
+  test("a computer that is only in the list from before the Hub noted keys does not get the new mesh token, nor one with a key that stopped", async () => {
+    const { hub, containerKey, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
+    await ensure(alice.key);
+    const announce = async (key: string, podId: string) => (await call(hub, "POST", "/api/mesh/announce", { key, body: { podId, podName: podId, advertiseUrl: "http://100.64.0.1:4242" } })).json.peers.map((p: Json) => p.podId).sort();
+    const old = () => hub.store.raw.query("INSERT INTO hub_mesh_peers (user_id, pod_id, last_seen_at) VALUES (?, 'pod_stolen', '2026-01-01T00:00:00.000Z')").run(alice.userId);
+    old();
+    await announce(alice.key, "pod_kept");
+    expect(await announce(containerKey(alice.userId), "pod_with_the_containers_key")).toEqual(["pod_kept", "pod_stolen", "pod_with_the_containers_key"]);
+    const lost = (await call(hub, "POST", "/api/me/keys", { key: alice.key, body: { label: "Lost" } })).json.apiKey.id as string;
+    await call(hub, "DELETE", `/api/me/keys/${lost}`, { key: alice.key });
+    await hub.ctx.ensuringPods.get(alice.userId);
+    expect(await announce(alice.key, "pod_kept")).toEqual(["pod_kept"]);
+
+    old();
+    const { json } = await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`);
+    expect(await announce(await acceptInvite(hub, json.invite.url), "pod_new")).toEqual(["pod_new"]);
+  });
+
   test("a device that is signed out can't go on with the container's key, which it could read there", async () => {
     const { hub, host, containers, containerKey, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
     const add = async (label: string) => {
@@ -408,7 +426,7 @@ describe("leaving", () => {
       async pull(c) { await Bun.sleep(5); if (!stopped) c.enqueue(new TextEncoder().encode("data: {}\n\n")); },
       cancel() { stopped = true; },
     }), { headers: { "content-type": "text/event-stream" } });
-    const hub = makeHub({ publicUrl: undefined, upstreamKeys: { openai: "sk" }, upstreamBases: { openai: "http://openai.fake" }, fetch: async (req) => req.url.includes("/agent/pods/") ? Response.json({ ok: true }) : endless() });
+    const hub = makeHub({ publicUrl: undefined, finishAnswersMs: 50, upstreamKeys: { openai: "sk" }, upstreamBases: { openai: "http://openai.fake" }, fetch: async (req) => req.url.includes("/agent/pods/") ? Response.json({ ok: true }) : endless() });
     const alice = await createUser(hub, "alice@example.com");
     const pod = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req, srv) => srv.upgrade(req) ? undefined : new Response("no", { status: 400 }), websocket: { open(ws) { ws.send("hello"); }, message() {} } });
     cleanups.push(() => pod.stop(true));
@@ -427,6 +445,8 @@ describe("leaving", () => {
     const rest = (async () => { while (!(await reader.read()).done); return "ended"; })().catch(() => "cut");
     expect(["cut", "ended"]).toContain(await Promise.race([rest, Bun.sleep(3000).then(() => "still open")]));
     expect(await Promise.race([closed, Bun.sleep(3000).then(() => "still open")])).toBe(1008);
+    // The vendor gets a moment to say what the answer used, and no more than that.
+    for (let i = 0; i < 100 && !stopped; i++) await Bun.sleep(20);
     expect(stopped).toBe(true);
   }, 15_000);
 
@@ -729,9 +749,10 @@ test("a Hub from before: every key and account stays, and who was disabled then 
   const hub = makeHub({ dataDir: dir, fetch: async (req) => { asked.push(`${req.method} ${new URL(req.url).pathname}`); return Response.json({ ok: true }); } });
   expect(hub.store.syncCloud.hostsWithFiles("usr_a").map((h) => h.id).sort()).toEqual(["ap-south-1", "us-east-1"]);
   for (const key of ["hk_old", "my-own-key", "hk_cloud"]) expect((await me(hub, key)).status).toBe(200);
-  expect((await call(hub, "GET", "/api/me/keys", { key: "hk_old" })).json.keys.map((k: Json) => k.kind)).toEqual(["device", "device", "cloud"]);
-  expect((await call(hub, "GET", "/api/admin/users", { key: "hk_cloud" })).status).toBe(403);
   await sweepAccounts(hub.ctx, Date.now() + 10 * KEEP_DISABLED_MS);
+  await Bun.sleep(20);
+  // A container waits for its next use before it is made anew.
+  expect(asked).toEqual([]);
   expect(hub.store.getUser("usr_b")).toMatchObject({ disabled: true, deleteAt: null });
   // The update marks every container as stopped, to have it set up again. It still runs, so disabling has to stop it.
   expect(hub.store.syncCloud.getCloudPodByUser("usr_a")?.status).toBe("stopped");
@@ -750,7 +771,7 @@ test("a Hub that has synced files and Cloud Pods already: a container goes on wi
   for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 15)) db.exec(m.sql);
   db.exec("PRAGMA user_version = 15");
   db.query("INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES ('usr_a', 'a@example.com', 'A', 'admin', 'w', ?1, ?1)").run(then);
-  db.query("INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at) VALUES ('key_1', 'usr_a', 'cloud-pod-us-east-1', 'x', ?, ?)").run(sha256Hex("hk_cloud"), then);
+  db.query("INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at) VALUES ('key_1', 'usr_a', 'cloud-pod-us-east-1', 'hk_cloud', ?, ?)").run(sha256Hex("hk_cloud"), then);
   db.query("INSERT INTO hub_cloud_hosts (id, region, label, endpoint_url, agent_token, created_at, updated_at) VALUES ('h', 'us-east-1', 'East', 'http://h', 'token', ?1, ?1)").run(then);
   db.query("INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, hub_api_key, status, created_at, updated_at) VALUES ('p', 'usr_a', 'h', 'us-east-1', 'c', 't', 'hk_cloud', 'running', ?1, ?1)").run(then);
   db.close();
@@ -763,4 +784,36 @@ test("a Hub that has synced files and Cloud Pods already: a container goes on wi
   expect((await me(hub, "hk_cloud")).json).toMatchObject({ role: "member" });
   expect((await call(hub, "POST", "/api/admin/cloud/pods/usr_a/provision", { key: hub.adminKey })).status).toBe(200);
   expect(sent).toMatchObject([{ hubApiKey: "hk_cloud" }]);
+});
+
+test("a Hub from before: a container's old key, which synced to its person's computers, goes on as theirs when the container gets a new one", async () => {
+  const dir = tempDir(), db = new Database(join(dir, "hub.db"), { create: true }), then = "2026-01-01T00:00:00.000Z";
+  for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 14)) db.exec(m.sql);
+  db.exec("PRAGMA user_version = 14");
+  db.query("INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES ('usr_a', 'a@example.com', 'A', 'admin', 'w', ?1, ?1)").run(then);
+  // The computer had a key of its own, and has had the container's since the two synced.
+  for (const [id, label, key] of [["key_1", "initial", "hk_own"], ["key_2", "cloud-pod-us-east-1", "hk_cloud"]] as const) {
+    db.query("INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at) VALUES (?, 'usr_a', ?, ?, ?, ?)").run(id, label, key.slice(0, 10), sha256Hex(key), then);
+  }
+  db.query("INSERT INTO hub_cloud_hosts (id, region, label, endpoint_url, agent_token, created_at, updated_at) VALUES ('h', 'us-east-1', 'East', 'http://h', 'token', ?1, ?1)").run(then);
+  db.query("INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, status, created_at, updated_at) VALUES ('p', 'usr_a', 'h', 'us-east-1', 'c', 't', 'running', ?1, ?1)").run(then);
+  db.close();
+  const sent: Json[] = [];
+  const hub = makeHub({ dataDir: dir, fetch: async (req) => { if (req.url.endsWith("/ensure")) sent.push(await req.json() as Json); return Response.json({ ok: true }); } });
+  const computer = "hk_cloud";
+  expect((await me(hub, computer)).json.role).toBe("admin");
+  // What the upgrade notes ask for: each computer gets a link of its own.
+  expect((await call(hub, "POST", "/api/me/invites", { key: computer })).status).toBe(201);
+
+  for (let i = 0; i < 2; i++) expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: computer })).status).toBe(200);
+  const container = sent[0]!.hubApiKey as string;
+  expect([container === computer, sent[1]!.hubApiKey === container]).toEqual([false, true]);
+  expect((await me(hub, computer)).status).toBe(200);
+  expect((await me(hub, container)).json.role).toBe("member");
+  const keys = (await call(hub, "GET", "/api/me/keys", { key: computer })).json.keys as Json[];
+  expect(keys.map((k) => [k.kind, k.label])).toEqual([["device", "initial"], ["device", "Shared with the old container (cloud-pod-us-east-1)"], ["cloud", "cloud-pod-us-east-1"]]);
+
+  // With computers that have keys of their own, the shared one can go.
+  expect((await call(hub, "DELETE", "/api/me/keys/key_2", { key: "hk_own" })).status).toBe(200);
+  expect([(await me(hub, computer)).status, (await me(hub, "hk_own")).status]).toEqual([401, 200]);
 });

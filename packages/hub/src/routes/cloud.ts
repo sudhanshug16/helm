@@ -322,6 +322,15 @@ function forgetCloudPod(ctx: HubContext, userId: string): void {
 export const cloudKeys = (ctx: HubContext, userId: string, except?: string): string[] =>
   ctx.store.activeKeys(userId).filter((k) => k.kind === "cloud" && k.id !== except).map((k) => k.id);
 
+/**
+ * A user's container is without a key that works. One that has not been set up since the Hub gives containers a key of
+ * their own (`hubApiKey` is empty) still works with a key from before, and waits for its next use.
+ */
+export function lostItsKey(ctx: HubContext, userId: string): boolean {
+  const pod = ctx.store.syncCloud.getCloudPodByUser(userId);
+  return !!pod && cloudKeys(ctx, userId).length === 0 && (pod.hubApiKey !== "" || ctx.store.activeKeys(userId).length === 0);
+}
+
 /** A 404 is fine: the host has no such container. */
 async function askHost(ctx: HubContext, host: StoredCloudHost, userId: string, method: string, tail: string, timeoutMs = STOP_TIMEOUT_MS): Promise<Record<string, unknown>> {
   let problem: string;

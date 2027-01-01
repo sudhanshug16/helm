@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer, type HubServerOptions } from "../server";
-import { call, createUser, type Json } from "./helpers";
+import { call, createUser, sse, type Json } from "./helpers";
 
 /** Subscriptions and company API keys behind the same `/p/<slug>` address. */
 
@@ -203,6 +203,59 @@ describe("API keys next to subscriptions", () => {
     await call(hub, "PATCH", `/api/admin/users/${user.userId}`, { key: hub.adminKey, body: { accountAccess: "subscription" } });
     await refused(anthropic("/p/claude"));
     expect((await call(hub, "POST", "/p/claude/v1/messages/count_tokens", { key: user.key, body: MESSAGE })).status).toBe(200);
+  });
+
+  test("a streamed answer counts also when the client does not ask for its usage, and when it hangs up before that comes", async () => {
+    const events = (...list: Json[]) => list.map((e) => `data: ${JSON.stringify(e)}\n\n`);
+    const usage = { prompt_tokens: 1000, completion_tokens: 100 };
+    let sent = 0;
+    const { hub, seen, provider, addKey } = setup((s) => {
+      if (s.url.includes("completions")) {
+        return sse([
+          ...events({ model: "gpt-5", choices: [{ index: 0, delta: { content: "hi" } }], usage: null }, { model: "gpt-5", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+          // Like OpenAI: only when asked.
+          ...(s.body.stream_options?.include_usage ? events({ model: "gpt-5", choices: [], usage }) : []),
+          "data: [DONE]\n\n",
+        ]);
+      }
+      return sse(events({ type: "response.output_text.done", text: "all of it" }, { type: "response.completed", response: { model: "gpt-5", usage: { input_tokens: 1000, output_tokens: 100 } } }), 30);
+    }, { upstreamKeys: { openai: OPENAI_KEY, openrouter: "sk-or", groq: "gsk" }, upstreamBases: { openai: "http://openai.fake", openrouter: "http://openrouter.fake", groq: "http://groq.fake" } });
+    provider("codex");
+    await addKey("codex", OPENAI_KEY);
+    hub.store.createProvider({ slug: "vllm", name: "vLLM", type: "openai_compatible", config: { baseUrl: "http://vllm.fake/v1", apiKey: "sk-vllm" } });
+    const member = await createUser(hub, "m@example.com");
+    const counted = () => hub.store.usageTotals("2000-01-01", member.userId);
+    const post = (path: string, body: Json) => call(hub, "POST", path, { key: member.key, body });
+
+    for (const path of ["/proxy/llm/openai/v1/chat/completions", "/proxy/llm/openrouter/v1/completions", "/proxy/dictation/groq/v1/chat/completions", "/p/vllm/v1/chat/completions", "/p/vllm/chat/completions"]) {
+      for (const options of [{}, { stream_options: { include_usage: false, include_obfuscation: false } }, { stream_options: { include_usage: true } }] as Json[]) {
+        const asked = options.stream_options?.include_usage === true;
+        const res = await post(path, { model: "gpt-5", stream: true, messages: [], ...options });
+        expect(seen.at(-1)!.body).toEqual({ model: "gpt-5", stream: true, messages: [], stream_options: { ...options.stream_options, include_usage: true } });
+        // A client that did not ask gets no event without `choices[0]`.
+        expect([res.text.includes('"choices":[]'), res.text.includes('"hi"'), res.text.endsWith("data: [DONE]\n\n")]).toEqual([asked, true, true]);
+        expect(counted()).toMatchObject({ requests: ++sent, inputTokens: 1000 * sent, outputTokens: 100 * sent });
+      }
+      expect((await post(path, { model: "gpt-5", messages: [] })).status).toBe(200);
+      expect(seen.at(-1)!.body).toEqual({ model: "gpt-5", messages: [] });
+      hub.store.raw.exec("DELETE FROM hub_usage_logs");
+      sent = 0;
+      // Nobody could say what this one uses.
+      expect((await call(hub, "POST", path, { key: member.key, body: "\u001f\u008bzipped", headers: { "content-encoding": "gzip", "content-type": "application/json" } })).status).toBe(400);
+    }
+
+    // With the whole text there, the client hangs up.
+    for (const path of ["/p/codex/v1/responses", "/proxy/llm/openai/v1/responses"]) {
+      const res = await hub.fetch(new Request(`http://hub.local${path}`, { method: "POST", headers: { authorization: `Bearer ${member.key}`, "content-type": "application/json" }, body: JSON.stringify({ model: "gpt-5", stream: true, input: "hi" }) }));
+      const reader = res.body!.getReader();
+      for (let text = ""; !text.includes("all of it");) text += new TextDecoder().decode((await reader.read()).value);
+      await reader.cancel();
+      sent++;
+    }
+    for (let i = 0; i < 100 && counted().requests < sent; i++) await Bun.sleep(20);
+    expect(counted()).toMatchObject({ requests: 2, inputTokens: 2000, outputTokens: 200 });
+    hub.store.updateUser(member.userId, { limit5hUsd: 0.001 });
+    expect((await post("/p/codex/v1/responses", { model: "gpt-5", stream: true, input: "hi" })).status).toBe(429);
   });
 
   test("a key without credit fails over like one at its limit", async () => {

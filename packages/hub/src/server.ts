@@ -62,6 +62,8 @@ export interface HubServerOptions {
   maxClipBytes?: number;
   /** Max synced file upload in bytes (default 2 GiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
   maxSyncFileBytes?: number;
+  /** See `HubContext.finishAnswersMs` (default 10 minutes). */
+  finishAnswersMs?: number;
   /** Override blob storage backend (defaults to S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
   blobStore?: HubBlobStore;
   log?: (message: string) => void;
@@ -154,6 +156,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     fetch: opts.fetch ?? ((req, init) => fetch(req, init)),
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
+    finishAnswersMs: opts.finishAnswersMs ?? 10 * 60_000,
     maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : MAX_SYNC_FILE_BYTES),
     blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
     activeTransfers: new Map(),

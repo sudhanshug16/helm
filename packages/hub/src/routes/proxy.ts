@@ -4,7 +4,7 @@ import { isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
 import { accountKindAllowed, budgetMessage } from "../providers/access";
-import { assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
+import { askForUsage, assertMetered, dictationUse, notServed, type DictationVendor } from "../providers/paths";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
@@ -18,7 +18,7 @@ import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "
  * SDK already sends (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`,
  * `api-subscription-key`, or Gemini's `?key=`). The hub swaps in the real
  * upstream vendor secret, enforces `allowedProviders`, the user's kind of
- * accounts, rolling USD budgets, and `monthlyTokenLimit`, streams SSE straight
+ * accounts, rolling USD budgets, and `monthlyTokenLimit`, streams SSE
  * through, and logs token usage into `hub_usage_logs`. Dictation serves only
  * speech to text and polishing (`providers/paths.ts`); speech to text alone is
  * free of the account kind and USD budget.
@@ -321,6 +321,79 @@ export function sseUsageTap(onData: (value: unknown) => void): { push: (text: st
   };
 }
 
+/**
+ * A vendor's streamed answer, for the client. What it used comes last, so the Hub reads it to its end by itself: also
+ * when the client hangs up, reads slowly, or its key stops. Otherwise it would count as nothing for whoever hangs up as
+ * soon as the text is there. With nobody left to read it, the Hub hangs up too after `finishAnswersMs`.
+ */
+export function meteredStream(
+  source: ReadableStream<Uint8Array>,
+  acc: UsageAccumulator,
+  opts: { finishAnswersMs: number; hideUsage?: boolean | undefined; onFirstByte: () => void; onEnd: () => void },
+): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder();
+  const tap = sseUsageTap((v) => accumulateUsage(acc, v));
+  const reader = source.getReader();
+  let client: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let hangUp: ReturnType<typeof setTimeout> | undefined;
+  const pump = async () => {
+    let failed: { err: unknown } | undefined;
+    let first = true;
+    try {
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        if (first) opts.onFirstByte();
+        first = false;
+        client?.enqueue(chunk.value);
+        tap.push(decoder.decode(chunk.value, { stream: true }));
+      }
+    } catch (err) {
+      failed = { err };
+    }
+    clearTimeout(hangUp);
+    tap.push(decoder.decode());
+    tap.end();
+    // Logged before the client sees the end, so that its next request meets the new total.
+    opts.onEnd();
+    if (failed) client?.error(failed.err);
+    else client?.close();
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) { client = controller; },
+    cancel() {
+      client = null;
+      hangUp = setTimeout(() => void reader.cancel().catch(() => undefined), opts.finishAnswersMs);
+    },
+  });
+  void pump();
+  return opts.hideUsage ? withoutUsageEvent(stream) : stream;
+}
+
+/** Leaves out the usage event that only the Hub asked for. It has no `choices`, and many clients read `choices[0]` of each. */
+function withoutUsageEvent(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const decoder = new TextDecoder(), encoder = new TextEncoder();
+  let buffer = "";
+  const isUsage = (event: string): boolean => {
+    let found = false;
+    const tap = sseUsageTap((v) => { const o = obj(v); found = Array.isArray(o?.choices) && o.choices.length === 0 && !!obj(o.usage); });
+    tap.push(event);
+    tap.end();
+    return found;
+  };
+  return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const events = buffer.split(/(?<=\r?\n\r?\n)/);
+      buffer = /\r?\n\r?\n$/.test(buffer) ? "" : events.pop() ?? "";
+      const out = events.filter((event) => !isUsage(event)).join("");
+      if (out) controller.enqueue(encoder.encode(out));
+    },
+    flush(controller) {
+      buffer += decoder.decode();
+      if (buffer && !isUsage(buffer)) controller.enqueue(encoder.encode(buffer));
+    },
+  }));
+}
+
 // ---------------------------------------------------------------------------
 // Request inspection (model + requested service tier)
 // ---------------------------------------------------------------------------
@@ -449,9 +522,11 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const body = hasBody ? await req.arrayBuffer() : null;
+    let sent: ArrayBuffer | string | null, hideUsage: boolean;
     try {
       if (kind === "llm") assertMetered(provider, req.method, rest, body);
       else if (!dictationUse(provider, req.method, rest)) throw new Error(notServed(req.method, rest));
+      ({ body: sent, hideUsage } = askForUsage(req.method, rest, body));
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
@@ -463,7 +538,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
     let upstream: Response;
     try {
-      upstream = await ctx.fetch(new Request(target, { method: req.method, headers, body, redirect: "manual" }));
+      upstream = await ctx.fetch(new Request(target, { method: req.method, headers, body: sent, redirect: "manual" }));
     } catch (err) {
       ctx.log(`upstream request for ${kind}/${provider} failed: ${err instanceof Error ? err.message : String(err)}`);
       telemetry.statusCode = 502;
@@ -481,41 +556,11 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const contentType = upstream.headers.get("content-type") ?? "";
 
     if (contentType.includes("text/event-stream") && upstream.body) {
-      const decoder = new TextDecoder();
-      const tap = sseUsageTap((v) => accumulateUsage(acc, v));
-      const reader = upstream.body.getReader();
-      let logged = false;
-      const finish = () => {
-        if (logged) return;
-        logged = true;
-        tap.push(decoder.decode());
-        tap.end();
-        logUsage(user, kind, provider, acc, telemetry);
-      };
-      // Pull-based passthrough so a client abort (cancel) still records usage + latency.
-      const stream = new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          let chunk: Awaited<ReturnType<typeof reader.read>>;
-          try {
-            chunk = await reader.read();
-          } catch (err) {
-            finish();
-            controller.error(err);
-            return;
-          }
-          if (chunk.done) {
-            finish();
-            controller.close();
-            return;
-          }
-          if (telemetry.ttftMs === null) telemetry.ttftMs = Date.now() - telemetry.startedAt;
-          controller.enqueue(chunk.value);
-          tap.push(decoder.decode(chunk.value, { stream: true }));
-        },
-        cancel(reason) {
-          finish();
-          return reader.cancel(reason);
-        },
+      const stream = meteredStream(upstream.body, acc, {
+        finishAnswersMs: ctx.finishAnswersMs,
+        hideUsage,
+        onFirstByte: () => { telemetry.ttftMs = Date.now() - telemetry.startedAt; },
+        onEnd: () => logUsage(user, kind, provider, acc, telemetry),
       });
       outHeaders.set("cache-control", "no-cache");
       outHeaders.set("x-accel-buffering", "no");

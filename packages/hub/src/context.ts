@@ -55,6 +55,8 @@ export interface HubContext {
   maxClipBytes: number;
   /** Max accepted sync file upload (`PUT /api/sync/files/content`), bytes. */
   maxSyncFileBytes?: number;
+  /** How long the Hub reads on in a vendor's answer that nobody gets any more, for what it used (`meteredStream`). */
+  finishAnswersMs: number;
   /** Content-addressed blob store (S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
   blobStore: HubBlobStore;
   /** Live fleet-wide in-flight transfers per user (`userId -> Map<transferId, { transfer, expiresAt }>`). */

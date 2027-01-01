@@ -76,9 +76,9 @@ import {
   DEFAULT_UPSTREAM_BASES,
   headerServiceTier,
   inspectRequest,
+  meteredStream,
   newUsageAccumulator,
   setBudgetHeaders,
-  sseUsageTap,
   STRIPPED_RESPONSE_HEADERS,
   type UsageAccumulator,
 } from "./proxy";
@@ -598,41 +598,12 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       // 3. Streaming SSE passthrough (with optional Antigravity `v1internal` envelope unwrapping).
       if (contentType.includes("text/event-stream") && upstream.body) {
         const sourceStream = plan.unwrapAntigravitySse ? createAntigravitySseUnwrapStream(upstream.body) : upstream.body;
-        const decoder = new TextDecoder();
-        const tap = sseUsageTap((v) => accumulateUsage(acc, v));
-        const reader = sourceStream.getReader();
         let ttftMs: number | null = null;
-        let logged = false;
-        const finish = () => {
-          if (logged) return;
-          logged = true;
-          tap.push(decoder.decode());
-          tap.end();
-          recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
-        };
-        const stream = new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            let chunk: Awaited<ReturnType<typeof reader.read>>;
-            try {
-              chunk = await reader.read();
-            } catch (err) {
-              finish();
-              controller.error(err);
-              return;
-            }
-            if (chunk.done) {
-              finish();
-              controller.close();
-              return;
-            }
-            if (ttftMs === null) ttftMs = Date.now() - startedAt;
-            controller.enqueue(chunk.value);
-            tap.push(decoder.decode(chunk.value, { stream: true }));
-          },
-          cancel(reason) {
-            finish();
-            return reader.cancel(reason);
-          },
+        const stream = meteredStream(sourceStream, acc, {
+          finishAnswersMs: ctx.finishAnswersMs,
+          hideUsage: plan.hideUsage,
+          onFirstByte: () => { ttftMs = Date.now() - startedAt; },
+          onEnd: () => recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs }),
         });
         outHeaders.set("cache-control", "no-cache");
         outHeaders.set("x-accel-buffering", "no");

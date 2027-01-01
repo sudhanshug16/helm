@@ -560,12 +560,16 @@ UPDATE hub_cloud_pods SET status = 'stopped';
   {
     // Accounts belong to their users: invites, a key per device, and a log of what was done to an account.
     // Every key goes on working. Who was disabled before this has no `delete_at`: the update deletes nobody.
+    // Before version 15 a container's key synced to all of its person's computers and took the place of theirs. Such a
+    // key belongs to a device: taken for the container's, it would stop, and sign them all out, with the container's
+    // next key. Only the key that version 15 kept for a container is that container's alone.
     version: 16,
     sql: `
 ALTER TABLE hub_users ADD COLUMN delete_at TEXT;
 ALTER TABLE hub_api_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'device' CHECK (kind IN ('device', 'cloud'));
 ALTER TABLE hub_api_keys ADD COLUMN revoked_why TEXT;
-UPDATE hub_api_keys SET kind = 'cloud' WHERE label LIKE 'cloud-pod-%';
+UPDATE hub_api_keys SET kind = 'cloud' WHERE label LIKE 'cloud-pod-%' AND EXISTS (
+  SELECT 1 FROM hub_cloud_pods p WHERE p.user_id = hub_api_keys.user_id AND p.hub_api_key <> '' AND substr(p.hub_api_key, 1, 10) = key_prefix);
 ALTER TABLE hub_mesh_peers ADD COLUMN key_id TEXT;
 
 CREATE TABLE hub_invites (
@@ -587,6 +591,7 @@ CREATE TABLE hub_cloud_files (
 );
 INSERT INTO hub_cloud_files (user_id, host_id) SELECT user_id, host_id FROM hub_cloud_pods;
 INSERT OR IGNORE INTO hub_cloud_files (user_id, host_id) SELECT k.user_id, h.id FROM hub_api_keys k JOIN hub_cloud_hosts h ON k.label = 'cloud-pod-' || h.region;
+UPDATE hub_api_keys SET label = 'Shared with the old container (' || label || ')' WHERE label LIKE 'cloud-pod-%' AND kind = 'device';
 
 CREATE TABLE hub_audit_log (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,

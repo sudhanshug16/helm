@@ -232,11 +232,13 @@ export class HubSyncCloudStore {
   }
 
   /**
-   * After a device lost its key: its place in the mesh goes, and the mesh gets a token which that device does not have.
-   * The person's other devices take it over with their next announce.
+   * After keys stopped: the mesh gets a token which the devices that had them do not know, and only computers known to
+   * have a key that works keep their place, because the others are sent that token. So one that has not announced itself
+   * since the Hub began to note the key (`key_id` is null) goes too. It is back with its next announce.
    */
-  renewMesh(userId: string, stoppedKeyIds: readonly string[]): void {
-    for (const id of stoppedKeyIds) this.db.query("DELETE FROM hub_mesh_peers WHERE user_id = ? AND key_id = ?").run(userId, id);
+  renewMesh(userId: string): void {
+    this.db.query(`DELETE FROM hub_mesh_peers WHERE user_id = ?1 AND (key_id IS NULL
+      OR key_id NOT IN (SELECT id FROM hub_api_keys WHERE user_id = ?1 AND revoked_at IS NULL))`).run(userId);
     this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
   }
 

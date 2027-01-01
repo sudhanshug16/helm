@@ -132,6 +132,8 @@ helm hub user accounts dev@example.com api_key      # may use: any (default), su
 
 Everybody shares these accounts, so the Hub only passes on requests that are answered and counted at once: messages, responses, chat completions, embeddings, images, audio and model lists. Batches, files, stored responses and background responses belong to the account and not to a person, so the Hub refuses them.
 
+A streamed answer says only at its end what it used. So when a client hangs up, for example because somebody pressed Stop, the Hub reads that one answer to its end (for 10 minutes at most) and counts all of it. For streamed chat completions the Hub asks the vendor for the usage when the client did not; the client does not see that. An OpenAI-compatible server that ignores this request (`stream_options.include_usage`) is still counted as nothing.
+
 > **Antigravity OAuth defaults:** Antigravity ships with built-in Consumer and Unified desktop OAuth defaults (zero setup). If you ever need custom Google OAuth client credentials, pass `--client-id` / `--client-secret` on `helm hub provider add antigravity`, edit the provider in the Dashboard, or set `HELM_HUB_ANTIGRAVITY_CLIENT_ID` / `HELM_HUB_ANTIGRAVITY_CLIENT_SECRET` on the Hub server.
 
 ### 4. Configure local coding CLIs (`helm hub setup`)

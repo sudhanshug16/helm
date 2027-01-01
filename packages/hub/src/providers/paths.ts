@@ -49,7 +49,10 @@ export function dictationUse(vendor: DictationVendor, method: string, path: stri
 export function assertMetered(vendor: MeteredVendor, method: string, path: string, body?: BodyInput): void {
   const asked = request(method, path);
   if (!matches(METERED[vendor], asked)) throw new Error(notServed(method, path));
-  if (asked !== "POST /v1/responses") return;
+  if (asked === "POST /v1/responses" && jsonObject(body).background) throw new Error("Background responses are not available on the Hub");
+}
+
+function jsonObject(body: BodyInput): Record<string, unknown> {
   let sent: unknown;
   try {
     sent = JSON.parse(decodeBodyToText(body) ?? "");
@@ -57,5 +60,18 @@ export function assertMetered(vendor: MeteredVendor, method: string, path: strin
     // Refused below.
   }
   if (!isRecord(sent)) throw new Error("The request body must be a JSON object");
-  if (sent.background) throw new Error("Background responses are not available on the Hub");
+  return sent;
+}
+
+/**
+ * The body to send on. A streamed chat completion says what it used only when it is asked to, in an event of its own at
+ * the end. So the Hub asks, and `hideUsage` says that the client did not and is not to get that event
+ * (`withoutUsageEvent`). Throws when the body can't be read, as nobody could count what it uses.
+ */
+export function askForUsage<B extends BodyInput>(method: string, path: string, body: B): { body: B | string; hideUsage: boolean } {
+  if (!/^POST \/v1\/(chat\/)?completions$/.test(request(method, path))) return { body, hideUsage: false };
+  const sent = jsonObject(body);
+  const options = isRecord(sent.stream_options) ? sent.stream_options : {};
+  if (!sent.stream || options.include_usage === true) return { body, hideUsage: false };
+  return { body: JSON.stringify({ ...sent, stream_options: { ...options, include_usage: true } }), hideUsage: true };
 }

@@ -315,7 +315,7 @@ describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
     const reader = (res.body as ReadableStream<Uint8Array>).getReader();
     await reader.read();
     await reader.cancel("client went away");
-    await sleep(20);
+    await sleep(200);
 
     const rows = await logsFor(hub, bob.key);
     expect(rows.find((r) => r.provider === "anthropic")).toMatchObject({ statusCode: 502, upstream: "direct", model: "claude-haiku-4-5", inputTokens: 0 });
