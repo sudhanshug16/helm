@@ -1,11 +1,14 @@
 import type { HelmCore } from "@helm/core";
 import { AppRuntimeService } from "./runtime-service";
 import { AppStoreService } from "./store-service";
-import { AppSyncService } from "./sync-service";
+import { AppSyncService, type AppSyncDeps } from "./sync-service";
 
 export { AppStoreService, toAppSummary, toVersionSummary } from "./store-service";
 export { AppRuntimeService } from "./runtime-service";
-export { AppSyncService } from "./sync-service";
+export { AppSyncService, hubLocalAppId, type AppSyncDeps } from "./sync-service";
+export { CompanySetupEngine, COMPANY_SETUP_AUTHOR, type CompanySetupDeps } from "./company-setup";
+export { HubAppsClient, normalizeHubRole } from "./hub-apps-client";
+export { narrateUpdate, scrubPlainWords, deterministicConflictCopy, deterministicUpdateSummary } from "./update-words";
 
 /**
  * Facade mounted on `HelmDaemon` (`daemon.apps`) separating:
@@ -18,9 +21,9 @@ export class AppsService {
   readonly runtime: AppRuntimeService;
   readonly sync: AppSyncService;
 
-  constructor(core: HelmCore) {
+  constructor(core: HelmCore, syncDeps?: AppSyncDeps) {
     this.store = new AppStoreService(core);
     this.runtime = new AppRuntimeService(core);
-    this.sync = new AppSyncService();
+    this.sync = new AppSyncService(syncDeps);
   }
 }

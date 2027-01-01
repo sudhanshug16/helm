@@ -113,6 +113,10 @@ export interface HubClientDeps {
   syncAutomations?: (sync: AutomationHubSync) => AutomationSyncResult | Promise<AutomationSyncResult>;
   /** Plain-English notice from automation git sync (e.g. a local file kept alongside the Hub's copy). */
   onSyncNotice?: (message: string) => void;
+  /** Called during periodic sync while connected (e.g. company setup & app updates). */
+  onPeriodicSync?: () => Promise<void>;
+  /** Called when the pod disconnects or leaves its Hub (`enabled: false` or switching Hubs). */
+  onDisconnected?: (reason?: string) => void | Promise<void>;
 }
 
 /** Secret-looking substrings scrubbed from issue reports before they are stored or uploaded. */
@@ -430,6 +434,7 @@ export class HubClient implements HubAgents, HubLlm {
     this.deps.core.settings.set(HUB_SETTING_KEY, shared);
     const next = this.getConfig();
     this.bucket.setCapacity(next.maxEventsPerMinute);
+    const wasActive = current.enabled && Boolean(current.url);
     const changedEndpoint = normalizeUrl(current.url) !== normalizeUrl(next.url) || current.apiKeyRef !== next.apiKeyRef || !!apiKey;
     if (changedEndpoint) {
       this.identityCache = null;
@@ -441,6 +446,9 @@ export class HubClient implements HubAgents, HubLlm {
     else {
       this.connected = false;
       this.identityCache = next.enabled ? this.identityCache : null;
+      if (wasActive) {
+        await Promise.resolve(this.deps.onDisconnected?.("Disconnected from your company Hub.")).catch(() => undefined);
+      }
     }
     if (this.running) this.schedule();
     this.deps.onProviders?.();
@@ -668,6 +676,7 @@ export class HubClient implements HubAgents, HubLlm {
       if (!this.isConnected) return;
       await this.syncUnsyncedIssues();
       await this.syncGit();
+      await this.deps.onPeriodicSync?.().catch(() => undefined);
       this.lastSyncAt = this.deps.core.clock().toISOString();
     })().finally(() => {
       this.syncing = undefined;

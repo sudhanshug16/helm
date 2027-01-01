@@ -435,7 +435,14 @@ export class HelmDaemon {
       desk: () => this.desk,
       onEvent: (event) => this.hubEventRouter.handleEvent(event),
       deviceName: () => this.config.podName,
-      onSignedOut: (message) => this.hub.publish({ type: "hub.signed_out", message }),
+      onSignedOut: (message) => {
+        void this.apps.sync.onLeaveCompany(message).catch(() => undefined);
+        this.hub.publish({ type: "hub.signed_out", message });
+      },
+      onDisconnected: async (reason) => {
+        await this.apps.sync.onLeaveCompany(reason);
+      },
+      onPeriodicSync: () => this.apps.sync.periodicSync(),
       cliKeys: () => {
         const cli = readStoredHubCliCredentials({ dataDir: this.config.dataDir });
         return [cli?.apiKey, cli?.adminKey, ...setupHubKeys({ ...env, HELM_DATA_DIR: this.config.dataDir })];
@@ -823,6 +830,33 @@ export class HelmDaemon {
         env,
         access: this.harnessAccess,
       },
+    });
+    const self = this;
+    this.apps.sync.attach({
+      core: this.core,
+      hub: {
+        getActiveConnection: () => self.hubClient.getActiveConnection(),
+        get identity() { return self.hubClient.identity; },
+        deviceId: () => self.hubClient.deviceId(),
+        onAuthRefused: (message) => {
+          void self.apps.sync.onLeaveCompany(message).catch(() => undefined);
+          self.hub.publish({ type: "hub.signed_out", message });
+        },
+      },
+      fetch: opts.fetch,
+      mcp: this.mcpClients,
+      mcpOAuth: this.mcpOAuth,
+      webApps: this.webApps,
+      dictation: this.dictation,
+      triggers: this.triggers,
+      secrets: this.secrets,
+      hubConfig: this.hubClient,
+      automations: { has: (id) => !!this.automationStore.get(id) },
+      runtime: () => this.runtime,
+      ...(this.opts.which ? { which: this.opts.which } : {}),
+      dataDir: this.config.dataDir,
+      onNotice: (message) => this.hub.publish({ type: "hub.notice", message, place: "hub" }),
+      logger: this.logger,
     });
     this.continuity = new RunContinuity({
       core: this.core,
@@ -1401,6 +1435,15 @@ export class HelmDaemon {
 
   /** What the company set up, right after this pod got on its Hub. */
   private async takeCompanyTemplate(agreed: readonly string[]): Promise<void> {
+    try {
+      const setupRes = await this.apps.sync.setupSync({ agreed: [...agreed] });
+      if (setupRes.status.release !== null) {
+        await this.apps.sync.updateCheck({}).catch(() => undefined);
+        return;
+      }
+    } catch (e) {
+      this.logger.info("company setup not applied after joining", { error: redactSecrets(errorMessage(e)) });
+    }
     try {
       await this.hubTemplateApply({ agreed });
     } catch (e) {
