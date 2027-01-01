@@ -53,8 +53,8 @@ describe("Mobile pairing and offline UX (Findings 5, 6, 9, 28)", () => {
     expect(chatSrc).toContain("<OfflineBanner");
     // Offline chat with 0 saved chats never drops into an empty void
     expect(chatSrc).toContain("!live && visible.length === 0");
-    expect(chatSrc).toContain('label="Try again"');
-    expect(chatSrc).toContain('label="Switch computer"');
+    expect(chatSrc).toContain("No saved chats on this phone");
+    expect(chatSrc).toContain("showSwitchComputer");
 
     for (const rel of [
       "(tabs)/board.tsx",

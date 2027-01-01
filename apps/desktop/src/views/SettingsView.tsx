@@ -475,13 +475,13 @@ export function PodsPanel() {
               {multiple && podId && (
                 <span className="flex shrink-0 items-center gap-0.5">{arrow(-1)}{arrow(1)}</span>
               )}
-              {!row.self && (
+              {!row.self ? (
                 confirming === row.key
                   ? <button type="button" className="btn btn-danger h-7 px-2 text-xs" autoFocus disabled={!!busyRow} onBlur={() => setConfirming(undefined)}
                       title="Stops syncing with this computer until you add it again" onClick={() => void removeRow(row)}>Remove?</button>
                   : <button type="button" className="icon-btn size-7 opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-bad" title="Remove computer" aria-label={`Remove ${row.name}`}
                       disabled={!!busyRow} onClick={() => setConfirming(row.key)}><X size={13} /></button>
-              )}
+              ) : multiple ? <span className="size-7 shrink-0" aria-hidden /> : null}
             </div>
           </div>
         </li>;

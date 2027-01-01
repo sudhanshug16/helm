@@ -37,14 +37,25 @@ function ComputerStatus({ pod }: { pod: PodUpdateState }) {
   </div>;
 }
 
+function formatPlatform(platform: string): string {
+  const lower = platform.toLowerCase();
+  if (lower === "ios") return "iOS";
+  if (lower === "android") return "Android";
+  if (lower.startsWith("darwin")) return "macOS";
+  if (lower.startsWith("win")) return "Windows";
+  if (lower.startsWith("linux")) return "Linux";
+  return platform;
+}
+
 function clientDisplayName(item: ConnectedClientInfo, self: boolean): { title: string; subtitle: string; kind: "phone" | "desktop" | "browser" } {
+  const plat = formatPlatform(item.platform);
   if (item.clientKind === "mobile") {
-    return { title: item.hostname || "Phone", subtitle: `Phone · ${item.platform}`, kind: "phone" };
+    return { title: item.hostname || "Phone", subtitle: `Phone · ${plat}`, kind: "phone" };
   }
   if (item.clientKind === "web") {
     return { title: self ? "This browser" : (item.hostname || "Web browser"), subtitle: "Browser", kind: "browser" };
   }
-  return { title: self ? "This app" : (item.hostname || "Helm app"), subtitle: `App · ${item.platform}`, kind: "desktop" };
+  return { title: self ? "This app" : (item.hostname || "Helm app"), subtitle: `App · ${plat}`, kind: "desktop" };
 }
 
 function mergedComputerRows(statusPods: readonly PodUpdateState[], storePods: readonly PodNode[], latestVersion?: string): (PodUpdateState & { offlineOnly?: boolean })[] {
@@ -184,8 +195,6 @@ export function SystemUpdates() {
                     onClick={() => apply({ scope: "pod", podIds: [pod.podId] })}>
                     {active ? "Updating…" : "Update"}
                   </button>
-                ) : pod.offlineOnly ? (
-                  <span className="text-2xs text-fg-3">Offline</span>
                 ) : null}
               </td>
             </tr>;

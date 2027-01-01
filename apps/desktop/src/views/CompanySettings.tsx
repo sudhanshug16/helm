@@ -208,9 +208,6 @@ export function CompanySettings({ api: apiProp, initial }: CompanySettingsProps 
               <div className="flex flex-wrap items-center gap-2.5">
                 <Pill tone="warn">Not answering</Pill>
                 <span className="min-w-0 flex-1 text-fg-2">{companyDownPlain.message}</span>
-                <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void loadAll()}>
-                  Try again
-                </button>
               </div>
               {companyDownPlain.details && (
                 <details className="text-2xs text-fg-3">

@@ -381,16 +381,10 @@ export default function Chat() {
           {threads === undefined && live && <EmptyState title="Loading chats…" />}
           {!live && visible.length === 0 && (
             <EmptyState
-              title={`${activeComputerName} is offline`}
+              title="No saved chats on this phone"
               body={filter === "active"
-                ? "No saved chats are on this phone yet. Try again once your computer is awake, or switch to another computer."
+                ? "Chats you open while connected are saved here so you can read them offline."
                 : `No saved ${filter} chats on this phone yet.`}
-              action={
-                <View style={s.actions}>
-                  <Button label="Try again" tone="primary" size="sm" loading={retryingConnection} onPress={() => void retryConnection()} />
-                  <Button label="Switch computer" size="sm" onPress={() => router.push("/pods")} />
-                </View>
-              }
             />
           )}
           {live && threads !== undefined && visible.length === 0 && (
