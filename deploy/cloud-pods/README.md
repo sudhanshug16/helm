@@ -15,6 +15,7 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
 - **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
+- **Synced folder.** `/workspace` is the owner's Cloud folder. helmd keeps its mark (`.helm-cloud-folder`) in it and its record of the last sync in `/data`. When the network disk isn't mounted, the pod gets an empty folder without the mark: it stops syncing, and nothing is deleted anywhere. Mount the disk and restart the pod; don't set the folder up again in Helm's settings.
 
 ## Storage Split
 
@@ -44,4 +45,4 @@ docker rm helm-pod-<user>-old                                   # when nothing i
 
 ## Test
 
-`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it builds the images, starts Hub and agent with docker compose, has them make a pod, and checks the CLIs, both browsers, and that everything survives a restart, a stop and a new image.
+`.github/workflows/cloud-pods.yml` runs `smoke.ts` on changes to these files, or by hand: it builds the images, starts Hub and agent with docker compose, has them make a pod, and checks the CLIs, both browsers, the synced folder, and that everything survives a restart, a stop and a new image.

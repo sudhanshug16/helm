@@ -13,11 +13,14 @@ on:
       - "deploy/cloud-pods/**"
       - "packages/daemon/scripts/build-binary.ts"
       - "packages/daemon/src/browser/**"
+      - "packages/daemon/src/files/**"
       - "packages/daemon/src/hub/client.ts"
+      - "packages/daemon/src/hub/sync-relay.ts"
       - "packages/daemon/src/hub/tool-config.ts"
       - "packages/hub/Dockerfile"
       - "packages/hub/src/cloud-agent/**"
       - "packages/hub/src/routes/cloud.ts"
+      - "packages/hub/src/routes/sync.ts"
   workflow_dispatch:
 
 concurrency:

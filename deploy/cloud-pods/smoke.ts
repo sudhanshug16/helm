@@ -5,7 +5,7 @@
  * (.github/workflows/cloud-pods.yml). It makes and removes containers, images and folders under /srv/helm-pods,
  * /mnt/helm-efs and /var/lib/helm-cloud-agent, so it refuses to run anywhere else.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { $ } from "bun";
 import { CdpBrowserPod } from "../../packages/daemon/src/browser/cdp-browser";
@@ -105,6 +105,22 @@ async function main(): Promise<void> {
 
   await checkBloodBrowser();
 
+  // The synced Cloud folder: what another device put there, and what an agent makes.
+  const cloudFile = (path: string) => `${hub}/api/sync/files/content?namespace=workspace&path=${path}`;
+  const asUser = { authorization: `Bearer ${userKey}` };
+  const script = "#!/bin/sh\necho from a laptop\n";
+  const put = await fetch(`${cloudFile("laptop.sh")}&expectedVersion=0&executable=1&sha256=${createHash("sha256").update(script).digest("hex")}`, { method: "PUT", headers: asUser, body: script });
+  check("the Hub takes a file for the Cloud folder", put.ok, put.ok || (await put.text()));
+  const syncPod = async () => {
+    const reply = await api(userKey, "POST", "/pods/me/api/rpc", { id: "smoke", method: "hub.files.syncNow", params: {} });
+    if (!reply.ok || reply.result.status.problems.length) throw new Error(`syncing the Cloud folder: ${JSON.stringify(reply).slice(0, 2000)}`);
+    return reply.result.files;
+  };
+  await inPod("echo from an agent > /workspace/agent.txt");
+  await syncPod();
+  check("a file from another device is in the pod, and a program still runs", (await inPod("/workspace/laptop.sh")) === "from a laptop");
+  check("an agent's file is on the Hub", (await (await fetch(cloudFile("agent.txt"), { headers: asUser })).text()) === "from an agent\n");
+
   await inPod("echo kept > ~/smoke && echo kept > /workspace/smoke");
   const kept = async (after: string) =>
     check(`everything is still there after ${after}`, (await health()).podId === podId && (await inPod("cat ~/smoke /workspace/smoke")) === "kept\nkept");
@@ -124,6 +140,8 @@ async function main(): Promise<void> {
   });
   check("the new container has the new image", (await inspect(pod)).Config.Labels.smoke === "2");
   await kept("a new image");
+  const synced = await syncPod();
+  check("syncing goes on in the new container, and nothing is deleted or doubled", !synced.deleted && !synced.conflicts && (await inPod("ls /workspace")) === "agent.txt\nlaptop.sh\nsmoke", synced);
   const reopened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });
   check("Chromium opens the profile that a killed one left locked", reopened.engine === "chromium", reopened);
 }

@@ -316,3 +316,20 @@ test("the list of pods has no tokens or keys", async () => {
   expect(body).toMatchObject({ pods: [{ userId: "u1", status: "running" }] });
   expect(JSON.stringify(body)).not.toMatch(/hcp_|hk_|sync_key|browserToken/);
 });
+
+test("a file over Bun's own limit of 128 MB gets through to the pod", async () => {
+  let received = 0;
+  const { agent, call } = setup({
+    fetch: async (req) => {
+      for await (const chunk of req.body ?? []) received += chunk.byteLength;
+      return Response.json({});
+    },
+  });
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  const { port } = agent.listen(0);
+  const size = 129 * 1024 * 1024;
+  const res = await fetch(`http://127.0.0.1:${port}/agent/proxy/u1/api/files/content?path=video.mp4`, {
+    method: "PUT", headers: { [CLOUD_AGENT_TOKEN_HEADER]: TOKEN }, body: new Uint8Array(size),
+  });
+  expect([res.status, received]).toEqual([200, size]);
+});

@@ -46,6 +46,9 @@ const IGNORED_BASENAMES = new Set([
 
 const IGNORED_DIR_SEGMENTS = new Set([".git", "node_modules", ".Trash"]);
 
+/** What Linux turns an open file into that is deleted or replaced on a network disk, such as a Cloud Pod's `/workspace`, until it is closed. */
+const NFS_LEFTOVER_RE = /^\.nfs[0-9a-f]{24}$/;
+
 /** Reserved NTFS device basenames (case-insensitive, with or without extension). */
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 
@@ -63,7 +66,7 @@ export function shouldIgnoreSyncPath(relPosix: string): boolean {
   for (let i = 0; i < parts.length; i++) {
     const seg = parts[i]!;
     if (i < parts.length - 1 && IGNORED_DIR_SEGMENTS.has(seg)) return true;
-    if (IGNORED_BASENAMES.has(seg)) return true;
+    if (IGNORED_BASENAMES.has(seg) || NFS_LEFTOVER_RE.test(seg)) return true;
     if (seg.startsWith("._") || seg.endsWith(".tmp") || seg.endsWith(".helm.tmp") || seg.endsWith(".crdownload")) return true;
   }
   return false;

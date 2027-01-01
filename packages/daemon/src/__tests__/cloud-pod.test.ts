@@ -1,12 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { HUB_SETTING_KEY } from "@helm/protocol";
-import { podEnv } from "../../../hub/src/cloud-agent/server";
+import { FakeDocker } from "../../../hub/src/__tests__/fake-docker";
+import { createCloudAgentServer, podEnv } from "../../../hub/src/cloud-agent/server";
+import { createHubServer } from "../../../hub/src/server";
 import { resolveConfig } from "../config";
 import { setupToolsFromEnv } from "../hub/tool-config";
-import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
 /** What only a Cloud Pod has: its image and the environment the Cloud Pod Agent gives it. */
 
@@ -168,3 +170,122 @@ test("a pod is on its Hub without changing the Hub settings it shares with the o
   expect(shared()).toMatchObject({ url: "https://hub.example.com", enabled: false, proxyLlm: true, proxyDictation: true });
   expect(hubClient.getActiveConnection()).toEqual({ url: "http://127.0.0.1:9", apiKey: "hk_first" });
 });
+
+/**
+ * A Hub, a Cloud Pod Agent and a laptop. Only Docker is not real: the pod's container is a helmd here, with the image's and the agent's
+ * environment, on the folders the agent mounts.
+ */
+async function cloud() {
+  const root = tempDir();
+  const docker = new FakeDocker();
+  let pod: TestDaemon | undefined;
+  cleanups.push(async () => pod?.stop());
+  const start = async (args: string[], envFile: string) => {
+    const mounts = args.flatMap((arg, i) => (args[i - 1] === "-v" ? [arg.split(":") as [string, string]] : []));
+    const onHost = (value: string) => mounts.reduce((path, [host, inside]) => (path === inside || path.startsWith(`${inside}/`) ? host + path.slice(inside.length) : path), value);
+    const given = envFile.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]);
+    const env: Record<string, string> = Object.fromEntries([...Object.entries(imageEnv), ...given].map(([name, value]) => [name, onHost(value!)]));
+    const dataDir = env.HELM_DATA_DIR!;
+    pod = await startDaemon({ env, config: { dataDir, dbPath: join(dataDir, "helm.db"), ownerToken: env.HELM_TOKEN, meshToken: env.HELM_MESH_TOKEN, podName: env.HELM_POD_NAME } });
+  };
+  const agentToken = "hca_test_secret_token_123456";
+  const agent = createCloudAgentServer({
+    region: "us-east-1", agentToken, stateDir: join(root, "state"), podsRootDir: join(root, "ebs"), workspacesRootDir: join(root, "efs"), log: () => {},
+    docker: async (args) => {
+      const isPod = /^helm-pod-(?!.*-(browser|net)$)/.test(args[0] === "run" ? args[args.indexOf("--name") + 1]! : args.at(-1)!);
+      if (isPod && args[0] === "stop") {
+        await pod?.stop();
+        pod = undefined;
+      }
+      const result = await docker.run(args);
+      if (isPod && result.ok && ["run", "start"].includes(args[0]!)) {
+        const { args: options, env } = [...docker.containers].find(([name]) => !name.endsWith("-browser"))![1];
+        await start(options, env);
+      }
+      return result;
+    },
+    fetch: (req) => {
+      const url = new URL(req.url);
+      if (!pod) throw new Error("connection refused");
+      return fetch(new Request(`${pod.url}${url.pathname}${url.search}`, req));
+    },
+  });
+  const agentUrl = `http://127.0.0.1:${agent.listen(0).port}`;
+  cleanups.push(() => agent.close());
+  const hub = createHubServer({ dataDir: join(root, "hub"), env: {}, log: () => {} });
+  const hubUrl = `http://127.0.0.1:${hub.listen(0).port}`;
+  cleanups.push(() => hub.close());
+
+  const call = async (key: string, method: string, path: string, body?: unknown): Promise<any> => {
+    const res = await fetch(`${hubUrl}${path}`, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, ...(body !== undefined && { body: typeof body === "string" ? body : JSON.stringify(body) }) });
+    if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
+    return res.json();
+  };
+  await call(hub.adminKey, "POST", "/api/admin/cloud/hosts", { region: "us-east-1", label: "East", endpointUrl: agentUrl, agentToken });
+  const { user, apiKey } = await call(hub.adminKey, "POST", "/api/admin/users", { email: "ada@example.com", name: "Ada" });
+  const userDir = user.id as string;
+  const laptopFolder = join(root, "laptop");
+  const home = tempDir();
+  const laptop = await startDaemon({ env: { HOME: home, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: laptopFolder } });
+  cleanups.push(() => laptop.stop());
+  return {
+    root, docker, agent, laptop, laptopFolder,
+    workspace: join(root, "efs", userDir, "workspace"),
+    asOwner: (method: string, path: string, body?: unknown) => call(apiKey.key, method, path, body),
+    /** Through the Hub and the agent, as an app does it. */
+    syncPod: async () => {
+      const { ok, result, error } = await call(apiKey.key, "POST", "/pods/me/api/rpc", { id: "sync", method: "hub.files.syncNow", params: {} });
+      if (!ok) throw new Error(error.message);
+      return result.files as { uploaded: number; downloaded: number; deleted: number; conflicts: number };
+    },
+    podStatus: () => pod!.daemon.hubSync.getStatus(),
+  };
+}
+
+test("the pod's /workspace is the owner's Cloud folder, and its files survive a new container and a disk that isn't there", async () => {
+  const c = await cloud();
+  const nothing = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0 };
+  const inPod = (name: string) => join(c.workspace, name);
+  const onLaptop = (name: string) => join(c.laptopFolder, name);
+  const syncLaptop = async () => (await c.laptop.daemon.hubSync.syncNow()).files;
+  mkdirSync(c.laptopFolder);
+  writeFileSync(onLaptop("run.sh"), "#!/bin/sh");
+  chmodSync(onLaptop("run.sh"), 0o755);
+  writeFileSync(onLaptop("plan.md"), "plan");
+  await syncLaptop();
+  await c.asOwner("POST", "/api/cloud/pod/ensure", {});
+  expect(await c.syncPod()).toEqual({ ...nothing, downloaded: 2 });
+  expect(statSync(inPod("run.sh")).mode & 0o100).toBe(0o100);
+  // A phone puts a file into the pod, which doesn't replace one that is there.
+  await c.asOwner("PUT", "/pods/me/api/files/content?path=photo.txt", "photo");
+  await expect(c.asOwner("PUT", "/pods/me/api/files/content?path=plan.md", "other")).rejects.toThrow("409");
+  writeFileSync(inPod("report.md"), "report");
+  await c.syncPod();
+  expect(await syncLaptop()).toEqual({ ...nothing, downloaded: 2 });
+  expect(readFileSync(onLaptop("report.md"), "utf8")).toBe("report");
+
+  // While a new container is made from a new image, the agent's last file is not synced yet and the laptop goes on.
+  writeFileSync(inPod("late.md"), "late");
+  rmSync(onLaptop("plan.md"));
+  writeFileSync(onLaptop("report.md"), "edited");
+  c.docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  await c.agent.reconcile();
+  expect(c.docker.did("run").filter((name) => !name.endsWith("-browser"))).toHaveLength(2);
+  await syncLaptop();
+  expect(await c.syncPod()).toEqual({ uploaded: 1, downloaded: 1, deleted: 1, conflicts: 0 });
+  expect([existsSync(inPod("plan.md")), readFileSync(inPod("report.md"), "utf8")]).toEqual([false, "edited"]);
+  expect(await syncLaptop()).toEqual({ ...nothing, downloaded: 1 });
+
+  // The network disk isn't mounted: the agent makes an empty folder in its place, which says nothing about the owner's files.
+  c.docker.images["helm-cloud-pod:latest"] = "sha256:three";
+  renameSync(join(c.root, "efs"), join(c.root, "efs-away"));
+  await c.agent.reconcile();
+  expect(existsSync(c.workspace)).toBe(true);
+  await expect(c.syncPod()).rejects.toThrow("missing, or another folder is in its place");
+  expect(c.podStatus().decision).toEqual({ kind: "folder", count: 0 });
+  expect(readdirSync(c.workspace)).toEqual([]);
+  expect(await syncLaptop()).toEqual(nothing);
+  rmSync(join(c.root, "efs"), { recursive: true });
+  renameSync(join(c.root, "efs-away"), join(c.root, "efs"));
+  expect(await c.syncPod()).toEqual(nothing);
+}, 30_000);

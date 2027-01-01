@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -7,6 +8,7 @@ import type { OpLogEntry } from "@helm/protocol";
 import { createCloudAgentServer } from "../cloud-agent/server";
 import { CLOUD_AGENT_TOKEN_HEADER, selectBestCloudHost } from "../routes/cloud";
 import { S3BlobStore } from "../blob-store";
+import { HUB_MIGRATIONS, HubStore } from "../db";
 import { createHubServer, type HubServer } from "../server";
 import { FakeDocker } from "./fake-docker";
 
@@ -60,6 +62,28 @@ async function createUser(hub: HubServer, email: string, name = "Test User") {
 const sha256 = (content: string | Uint8Array) => createHash("sha256").update(content).digest("hex");
 /** What an upload of `content` in place of version `expectedVersion` has to say. */
 const upload = (content: string | Uint8Array, expectedVersion = 0) => `&expectedVersion=${expectedVersion}&sha256=${sha256(content)}`;
+
+test("a database of version 13 goes through 14 and 15: synced files and Cloud Pods stay, and pods are set up again when used", () => {
+  const file = join(tempDir("helm-hub-migrate-"), "hub.db"), raw = new Database(file, { create: true }), at = "2026-12-25T10:00:00.000Z";
+  const schema = (db: Database) => db.query("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+  const insert = (table: string, row: Record<string, string | number>) =>
+    raw.run(`INSERT INTO ${table} (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`, Object.values(row));
+  expect(HUB_MIGRATIONS.map((m) => m.version)).toEqual(HUB_MIGRATIONS.map((_, i) => i + 1));
+  for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 13)) raw.exec(m.sql);
+  raw.exec("PRAGMA user_version = 13");
+  insert("hub_users", { id: "usr_1", email: "a@b.test", name: "A", role: "member", webhook_token: "wh_1", created_at: at, updated_at: at });
+  insert("hub_cloud_hosts", { id: "host_1", region: "us-east-1", label: "East", endpoint_url: "http://127.0.0.1:9", agent_token: "hca_1", created_at: at, updated_at: at });
+  insert("hub_cloud_pods", { id: "cpod_1", user_id: "usr_1", host_id: "host_1", region: "us-east-1", container_name: "helm-pod-1", owner_token: "hcp_1", status: "running", created_at: at, updated_at: at });
+  insert("hub_sync_files", { user_id: "usr_1", namespace: "workspace", path: "plan.md", sha256: sha256("plan"), size_bytes: 4, mtime_ms: 1, version: 3, updated_at: at });
+  raw.close();
+
+  const store = new HubStore(file), fresh = new HubStore(":memory:");
+  cleanups.push(async () => { store.close(); fresh.close(); });
+  expect(store.raw.query("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+  expect(schema(store.raw)).toEqual(schema(fresh.raw));
+  expect(store.syncCloud.listSyncFiles("usr_1", "workspace", true)).toMatchObject([{ path: "plan.md", sha256: sha256("plan"), version: 3, executable: false }]);
+  expect(store.syncCloud.getCloudPodByUser("usr_1")).toMatchObject({ containerName: "helm-pod-1", ownerToken: "hcp_1", hubApiKey: "", status: "stopped" });
+});
 
 describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files)", () => {
   test("OpLog push/pull is idempotent and scoped per user", async () => {

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { MAX_CLIP_UPLOAD_BYTES } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -483,6 +484,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         port,
         hostname,
         idleTimeout: 255,
+        // As in helmd, which holds each route to its own limit. Bun's default of 128 MB would refuse clips and Cloud folder files.
+        maxRequestBodySize: 2 * MAX_CLIP_UPLOAD_BYTES,
         async fetch(req, srv) {
           if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
             if (!isAuthorized(req)) return new Response("unauthorized", { status: 401 });

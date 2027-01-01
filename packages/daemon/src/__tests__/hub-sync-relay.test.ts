@@ -6,6 +6,7 @@ import { createHubServer } from "../../../hub/src/server";
 import {
   normalizeRelativePosixPath,
   resolveSafeLocalPath,
+  shouldIgnoreSyncPath,
   toLocalRelativeSegments,
 } from "../files/cloud-folder-sync";
 import { HelmDaemon } from "../server";
@@ -41,6 +42,11 @@ describe("Cross-platform Windows/POSIX path safety", () => {
     expect(normalizeRelativePosixPath("C:\\Windows\\system32")).toBeNull();
     expect(resolveSafeLocalPath("/tmp/root", "../../etc/passwd")).toBeNull();
   });
+});
+
+test("what a network disk leaves of a deleted file that is still open is not synced", () => {
+  expect(shouldIgnoreSyncPath("notes/.nfs00000000005a31c200000007")).toBe(true);
+  expect(shouldIgnoreSyncPath("notes/.nfsrc")).toBe(false);
 });
 
 /** Two pods of one account on a local Hub; each may have its own `fetch`. */
