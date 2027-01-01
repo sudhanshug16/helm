@@ -5,6 +5,7 @@
 #include "HelmCommon.h"
 
 #include <bcrypt.h>
+#include <fcntl.h>
 #include <io.h>
 #include <psapi.h>
 #include <stdio.h>
@@ -238,14 +239,30 @@ void helm_report_watch(const uint8_t *path, size_t len) {
         HelmWinMkdirP(wpath);
         *sep = L'\\';
     }
-    FILE *reopened = NULL;
-    if (_wfreopen_s(&reopened, wpath, L"a", stderr) == 0 && reopened) {
-        intptr_t osf = _get_osfhandle(_fileno(stderr));
-        if (osf != -1) {
-            SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
-        }
+    HANDLE h = CreateFileW(
+        wpath,
+        FILE_APPEND_DATA | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[helm-win] could not open errors.log (error=%lu)\n", (unsigned long)GetLastError());
+        return;
+    }
+    LARGE_INTEGER zero;
+    memset(&zero, 0, sizeof(zero));
+    SetFilePointerEx(h, zero, NULL, FILE_END);
+    int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_APPEND);
+    if (fd >= 0) {
+        _dup2(fd, 2);
+        _close(fd);
+        intptr_t osf = _get_osfhandle(2);
+        if (osf != -1) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
+        setvbuf(stderr, NULL, _IONBF, 0);
     } else {
-        fprintf(stderr, "[helm-win] could not redirect stderr to errors.log\n");
+        CloseHandle(h);
     }
 }
 

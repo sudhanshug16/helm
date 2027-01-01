@@ -28,7 +28,9 @@ priv const MOST: u64 = 16_777_216
 pub fn send(port: u16, path: str, token: str, body: str, timeout_ms: u64) -> Answer needs { http.Client } fails { Fault } {
     let url = "http://127.0.0.1:$port$path"
     let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
-    let req = req.with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: timeout_ms }).with_max_response_bytes(MOST)
+    // Windows TCP loopback takes ~2.05s of SYN retries before returning WSAECONNREFUSED on a closed port.
+    let connect = if std.os.target() is .Windows { std.num.max(timeout_ms, 3_500) } else { timeout_ms }
+    let req = req.with_timeout(http.ClientTimeout { connect_ms: connect, headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: connect }).with_max_response_bytes(MOST)
     let req = if token.is_empty() { move req } else { (move req).with_bearer(token) catch { _ => fail .Garbled } }
     let got = http.Client.execute(req) catch {
         http.ClientError.Request { kind, .. } => fail match kind {

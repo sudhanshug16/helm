@@ -68,6 +68,10 @@ public static class HelmWinProbe {
         public string Label;
     }
 
+    public static IntPtr FindTrayWindow() {
+        return FindWindowW("HelmTrayWindow", null);
+    }
+
     public static string WindowText(IntPtr hwnd) {
         var sb = new StringBuilder(512);
         GetWindowTextW(hwnd, sb, sb.Capacity);
@@ -199,7 +203,7 @@ try {
         if ($helm1.HasExited) {
             throw "helm.exe exited early with code $($helm1.ExitCode) before HelmTrayWindow appeared"
         }
-        $w = [HelmWinProbe]::FindWindowW("HelmTrayWindow", $null)
+        $w = [HelmWinProbe]::FindTrayWindow()
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm1.Id) { return $w }
         return $null
     }
@@ -321,7 +325,7 @@ try {
     } | Out-Null
     Write-Host "PASS: Spawned helmd.exe (PID=$helmdPid) also exited."
 
-    if ([HelmWinProbe]::FindWindowW("HelmTrayWindow", $null) -ne [IntPtr]::Zero) {
+    if ([HelmWinProbe]::FindTrayWindow() -ne [IntPtr]::Zero) {
         throw "HelmTrayWindow still exists after Quit"
     }
 
@@ -360,7 +364,7 @@ try {
 
     $helm2 = Start-HelmProcess -Room $room2 -Port 4344 -BundleId "dev.helm.windows.ci.attach"
     $hwnd2 = Wait-Until -Label "HelmTrayWindow (attach)" -TimeoutSec 20 -Check {
-        $w = [HelmWinProbe]::FindWindowW("HelmTrayWindow", $null)
+        $w = [HelmWinProbe]::FindTrayWindow()
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm2.Id) { return $w }
         return $null
     }
@@ -386,7 +390,7 @@ try {
     Write-Host ("FAIL: {0}" -f $_.Exception.Message)
     Write-Host ("  at: {0}" -f $_.InvocationInfo.PositionMessage)
     if ($helm1) { Write-Host ("  helm1 pid={0} hasExited={1} exitCode={2}" -f $helm1.Id, $helm1.HasExited, $(if ($helm1.HasExited) { $helm1.ExitCode } else { "running" })) }
-    $probeHwnd = [HelmWinProbe]::FindWindowW("HelmTrayWindow", $null)
+    $probeHwnd = [HelmWinProbe]::FindTrayWindow()
     Write-Host ("  FindWindowW(HelmTrayWindow) = 0x{0:X} (pid={1})" -f $probeHwnd.ToInt64(), $(if ($probeHwnd -ne [IntPtr]::Zero) { [HelmWinProbe]::WindowPid($probeHwnd) } else { 0 }))
     Dump-Logs -Root $room1
     Dump-Logs -Root $room2
