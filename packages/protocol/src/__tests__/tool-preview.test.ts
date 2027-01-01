@@ -30,7 +30,7 @@ test("toolValueBudget passes values until they no longer fit and names the ones 
   expect(second).toEqual({ ...rest, omitted: ["output"] });
   // Spent: everything with text goes, and what has none is not called missing.
   const none = fit(call({ input: { command: "ls" }, output: "" }));
-  expect(none).toEqual(call({ input: null, output: "", omitted: ["input"] }));
+  expect(none).toEqual(call({ input: null, output: "", omitted: ["input"], inputLine: "command: ls" }));
   // A reader checks the reply against this schema, which needs an input.
   expect(ToolCall.parse(JSON.parse(JSON.stringify(none)))).toEqual(none);
   expect(fit(call({ input: undefined })).omitted).toBeUndefined();

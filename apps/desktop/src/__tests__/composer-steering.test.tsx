@@ -59,6 +59,14 @@ test("running composer: Steer is the default split CTA, with Send mode toggle an
   expect(disabled).toContain('aria-label="Send"');
 });
 
+test("while commands run, the composer says that a message leaves them alone", () => {
+  const html = renderToStaticMarkup(<Composer placeholder="Message Helm…" running commandsRunning={3} send={async () => {}} />);
+  expect(html).toContain('placeholder="Message Helm… the 3 running commands go on"');
+  expect(html).toContain("send, commands go on");
+  expect(html).toContain("the 3 running commands go on ·");
+  expect(renderToStaticMarkup(<Composer placeholder="Message Helm…" running commandsRunning={1} send={async () => {}} />)).toContain("the running command goes on");
+});
+
 const roleId = newId("agent");
 const chat = (overrides: Partial<Thread> = {}): Thread => ({
   id: newId("thread"), roleId, title: "Payroll", kind: "side_chat", status: "active", autoArchiveOnTaskLand: false,

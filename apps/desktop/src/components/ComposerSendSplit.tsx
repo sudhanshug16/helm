@@ -10,6 +10,8 @@ export interface ComposerSendSplitProps {
   busy: boolean;
   uploading?: boolean;
   followupShortcut: string;
+  /** What steering leaves alone, e.g. "the 3 running commands go on". */
+  note?: string;
   onCloseMenu?: () => void;
 }
 
@@ -24,6 +26,7 @@ export function ComposerSendSplit({
   busy,
   uploading = false,
   followupShortcut,
+  note,
   onCloseMenu,
 }: ComposerSendSplitProps) {
   const [open, setOpen] = useState(false);
@@ -66,7 +69,7 @@ export function ComposerSendSplit({
             ? "Waiting for the upload to finish"
             : followup
               ? "Queue follow-up: runs after Helm finishes (Enter)"
-              : `Steer: send to Helm's current run now (Enter) · ${followupShortcut} queues a follow-up`
+              : `Steer: send to Helm's current run now (Enter)${note ? `; ${note}` : ""} · ${followupShortcut} queues a follow-up`
         }
         disabled={!ready}
         data-ready={ready || undefined}
@@ -125,7 +128,7 @@ export function ComposerSendSplit({
             <span className="grid size-4 shrink-0 place-items-center text-info">
               {!followup && <Check size={13} strokeWidth={2.3} />}
             </span>
-            <span className="min-w-0 flex-1 truncate">Steer at next step</span>
+            <span className="min-w-0 flex-1">Steer at next step{note && <span className="block text-2xs font-normal text-fg-3">{note[0]!.toUpperCase() + note.slice(1)}</span>}</span>
             <kbd className="kbd shrink-0">↵</kbd>
           </button>
           <button

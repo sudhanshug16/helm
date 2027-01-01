@@ -129,6 +129,8 @@ describe("commands that run on", () => {
     const html = show(messages, [run(going, "running"), run(queued, "queued", { startedAt: undefined })], streaming);
     expect(html.indexOf("Setting up.")).toBeLessThan(html.indexOf("how long will it take?"));
     expect(html).toContain("Waits until Helm is done");
+    const busy = show(messages, [run(going, "running"), run(queued, "queued", { startedAt: undefined })], { msg_9: live([tool("fetch"), tool("setup")], [fetching, setup], going) });
+    expect(busy).toContain("Waits while 2 commands run");
     // Without a queued run, the message went into the reply that is being written.
     const steered = show(messages, [run(going, "running")], streaming);
     expect(steered.indexOf("how long will it take?")).toBeLessThan(steered.indexOf("Setting up."));

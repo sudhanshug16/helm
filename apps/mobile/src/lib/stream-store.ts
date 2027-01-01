@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  REPLICATION_EVENT_LIMIT, type AgentRun, type HelmStreamEvent, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  REPLICATION_EVENT_LIMIT, runningCallsText, type AgentRun, type HelmStreamEvent, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
 import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
@@ -31,6 +31,8 @@ export interface StreamSnapshot {
   streamingByThread: Record<string, LiveStream>;
   /** Non-terminal runs (`queued`, `running`, `waiting_input`) by thread. */
   activeRunsByThread: Record<string, AgentRun>;
+  /** The next run of a thread whose active one still goes on. It waits for that one. */
+  queuedRunsByThread: Record<string, AgentRun>;
   /** Most recent run seen per thread (terminal or not), so the UI can offer Retry after a failure. */
   lastRunByThread: Record<string, AgentRun>;
   pendingSecrets: SecretRequest[];
@@ -48,8 +50,10 @@ export interface ThreadLive {
   live?: LiveStream;
   activeRun?: AgentRun;
   lastRun?: AgentRun;
-  /** Name of the newest running or pending tool call, for `Running <tool>…` labels. */
-  activeToolName?: string;
+  /** Waits until `activeRun` is done. */
+  queuedRun?: AgentRun;
+  /** What the run does right now, in words (`runningCallsText`), and when the oldest of its commands started. */
+  doing?: { text: string; since?: string };
   pendingSecrets: SecretRequest[];
 }
 
@@ -133,7 +137,7 @@ export class HelmStreamStore {
     const saved = this.saved();
     const active = saved && { items: saved.threads, more: false };
     return {
-      revision, streamingByThread: {}, activeRunsByThread: {},
+      revision, streamingByThread: {}, activeRunsByThread: {}, queuedRunsByThread: {},
       // Whether a run still goes on, only the pod knows.
       lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
       pendingSecrets: [], threads: active ? { active } : {},
@@ -312,18 +316,27 @@ export class HelmStreamStore {
     const state = this.snapshot;
     const previous = state.lastRunByThread[run.threadId];
     const terminal = TERMINAL.has(run.status);
+    const active = state.activeRunsByThread[run.threadId];
+    const queued = state.queuedRunsByThread[run.threadId];
+    // A run behind the one that goes on changes nothing but what waits.
+    if (active && active.id !== run.id && active.status !== "queued" && (run.status === "queued" || (terminal && queued?.id === run.id))) {
+      const next = run.status === "queued" ? (!queued || run.id <= queued.id ? run : queued) : undefined;
+      this.set({ ...state, queuedRunsByThread: next ? { ...state.queuedRunsByThread, [run.threadId]: next } : without(state.queuedRunsByThread, run.threadId) });
+      return;
+    }
     // A late terminal update for an older run must not hide the newer run that is still active.
     if (previous && previous.id !== run.id && !TERMINAL.has(previous.status) && terminal) return;
-    const active = state.activeRunsByThread[run.threadId];
     const activeRunsByThread = !terminal
       ? { ...state.activeRunsByThread, [run.threadId]: run }
-      : active && active.id !== run.id ? state.activeRunsByThread : without(state.activeRunsByThread, run.threadId);
+      : active && active.id !== run.id ? state.activeRunsByThread
+      : queued ? { ...state.activeRunsByThread, [run.threadId]: queued } : without(state.activeRunsByThread, run.threadId);
+    const queuedRunsByThread = activeRunsByThread[run.threadId]?.id === queued?.id ? without(state.queuedRunsByThread, run.threadId) : state.queuedRunsByThread;
     const live = state.streamingByThread[run.threadId];
     const streamingByThread = terminal && (!live || live.runId === run.id)
       ? without(state.streamingByThread, run.threadId)
       : state.streamingByThread;
     this.set(withBadges({
-      ...state, activeRunsByThread, streamingByThread,
+      ...state, activeRunsByThread, queuedRunsByThread, streamingByThread,
       lastRunByThread: { ...state.lastRunByThread, [run.threadId]: run },
     }));
   }
@@ -504,16 +517,19 @@ export class HelmStreamStore {
     }
     if (runs.status === "fulfilled") {
       const activeRunsByThread: Record<string, AgentRun> = {};
-      for (const run of runs.value.items) {
+      const queuedRunsByThread: Record<string, AgentRun> = {};
+      // Oldest first, so the first queued run is the next one.
+      for (const run of [...runs.value.items].sort((a, b) => a.id < b.id ? -1 : 1)) {
         if (!isActiveRun(run)) continue;
         const current = activeRunsByThread[run.threadId];
-        if (!current || (run.startedAt ?? "") >= (current.startedAt ?? "")) activeRunsByThread[run.threadId] = run;
+        if (current && run.status === "queued") queuedRunsByThread[run.threadId] ??= run;
+        else activeRunsByThread[run.threadId] = run;
       }
       // Drop streaming entries whose run ended while events were missed.
       const streamingByThread = Object.fromEntries(Object.entries(state.streamingByThread)
         .filter(([threadId, live]) => activeRunsByThread[threadId]?.id === live.runId || Date.now() - live.updatedAt < 5_000));
       state = {
-        ...state, activeRunsByThread, streamingByThread,
+        ...state, activeRunsByThread, queuedRunsByThread, streamingByThread,
         lastRunByThread: { ...state.lastRunByThread, ...activeRunsByThread },
       };
     }
@@ -568,12 +584,13 @@ const reason = (error: unknown) => error instanceof Error ? error.message : "Sum
 
 export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): ThreadLive {
   const live = snapshot.streamingByThread[threadId];
-  const activeTool = live && [...live.toolCalls].reverse().find((call) => call.status === "running" || call.status === "pending");
+  const doing = live && runningCallsText(live.toolCalls);
   return {
     live,
     activeRun: snapshot.activeRunsByThread[threadId],
     lastRun: snapshot.lastRunByThread[threadId],
-    activeToolName: activeTool?.tool,
+    queuedRun: snapshot.queuedRunsByThread[threadId],
+    doing,
     pendingSecrets: snapshot.pendingSecrets.filter((request) => request.threadId === threadId),
   };
 }

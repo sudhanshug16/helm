@@ -3,11 +3,12 @@ import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, CircleStop, Clock, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import {
-  firstWaitingMessage, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, RUN_INTERRUPTED_SUMMARY, runningCommands,
+  cutShortText, firstWaitingMessage, formatToolCall, isTerminalRunStatus, lastOutputLine, nonZeroExit, runningCommands,
   type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall, type ToolFormatKind,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isHandoffActive } from "../lib/attention";
+import { selectRunningCommands } from "./ActiveRunBar";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { captureTranscriptCitation, type CitationSourceAnchor } from "../lib/citation-highlight";
 import {
@@ -332,7 +333,7 @@ export function ToolCallRow({ call, calls, source, defaultOpen = false, live = f
       <ToolStatusMark call={call} quiet={background} />
       {!background && <Icon size={12} strokeWidth={1.8} className="shrink-0 text-fg-3 group-hover/tool:text-fg-2" />}
       {formatted.label
-        ? <span data-tool-label className="max-w-[75%] shrink-0 truncate text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.label}</span>
+        ? <span data-tool-label className="min-w-0 truncate text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.label}</span>
         : !(background && detail) && <span className="shrink-0 text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.verb}</span>}
       {repeatCount > 1 && <span data-tool-repeat={repeatCount} className="shrink-0 rounded bg-hover px-1 font-mono text-[10px] font-medium text-fg-3 tnum">×{repeatCount}</span>}
       <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{detail}</span>
@@ -835,13 +836,19 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   </article>;
 });
 
-/** Says under a reply that it was cut short, by what, and which calls were cut off with it. */
-function StoppedNote({ run, calls, byOwner }: { run?: AgentRun; calls: readonly ToolCall[]; byOwner: boolean }) {
-  const names = calls.map((call) => { const { label, detail, verb } = formatToolCall(call); return label ?? detail ?? verb; });
-  const why = run?.summary === RUN_INTERRUPTED_SUMMARY ? `Interrupted by ${byOwner ? "your next message" : "the next message"}` : "Stopped before it was finished";
+/** Says under a reply that it was cut short. */
+function StoppedNote({ text }: { text: string }) {
   return <p data-stopped-note className="-mt-2 mb-4 flex min-w-0 items-start gap-2 text-xs leading-[1.5] text-fg-2">
     <CircleStop size={13} aria-hidden className="mt-[2.5px] shrink-0 text-warn" />
-    <span className="min-w-0 break-words selectable">{why}.{names.length > 0 && ` Stopped with it: ${names.join(", ")}.`}</span>
+    <span className="min-w-0 break-words selectable">{text}</span>
+  </p>;
+}
+
+/** Under messages that wait for a later run: what they wait for. */
+function WaitingNote({ run }: { run: AgentRun }) {
+  const commands = useHelmStore(selectRunningCommands(run.threadId));
+  return <p data-waiting-note className="-mt-2 flex items-center gap-1.5 self-end text-2xs text-fg-3">
+    <Clock size={11} aria-hidden /> {commands === 0 ? "Waits until Helm is done" : commands === 1 ? "Waits while a command runs" : `Waits while ${commands} commands run`}
   </p>;
 }
 
@@ -1460,23 +1467,20 @@ export function ThreadMessages({
     }
     return new Map([...byRun.values()].flatMap((entry) => entry.last ? [[entry.last, entry.tools] as const] : []));
   }, [items]);
-  /** Turns that were cut short, by the id of their last message. */
+  /** What to say under turns that were cut short, by the id of their last message. */
   const cutShort = useMemo(() => {
     const byRun = new Map<string, { at: number; calls: ToolCall[] }>();
     items.forEach((message, at) => {
       if (!message.runId || message.authorType !== "agent") return;
-      byRun.set(message.runId, { at, calls: [...byRun.get(message.runId)?.calls ?? [], ...message.toolCalls.filter((call) => call.status === "stopped")] });
+      byRun.set(message.runId, { at, calls: [...byRun.get(message.runId)?.calls ?? [], ...message.toolCalls] });
     });
     return new Map([...byRun].flatMap(([runId, { at, calls }]) => {
-      const run = allRuns.find((item) => item.id === runId);
-      if (run?.status !== "cancelled" && !calls.length) return [];
-      return [[items[at]!.id as string, { ...(run && { run }), calls, byOwner: items[at + 1]?.authorType === "owner" }] as const];
+      const text = cutShortText(calls, allRuns.find((run) => run.id === runId), items[at + 1]?.authorType === "owner");
+      return text ? [[items[at]!.id as string, text] as const] : [];
     }));
   }, [items, allRuns]);
-  const waitingFrom = useMemo(() => {
-    const live = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
-    return live && firstWaitingMessage(items, allRuns, live);
-  }, [items, allRuns, threadId]);
+  const going = allRuns.find((run) => run.threadId === threadId && run.status !== "queued" && !isTerminalRunStatus(run.status));
+  const waitingFrom = useMemo(() => going && firstWaitingMessage(items, allRuns, going), [items, allRuns, going]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 
@@ -1540,7 +1544,7 @@ export function ThreadMessages({
   };
   const withNote = (row: ReactElement, id?: string) => {
     const cut = id && cutShort.get(id);
-    return cut ? <Fragment key={row.key}>{row}<StoppedNote {...cut} /></Fragment> : row;
+    return cut ? <Fragment key={row.key}>{row}<StoppedNote text={cut} /></Fragment> : row;
   };
   const waitingAt = waitingFrom ? chronologicalEntries.findIndex((item) => item.kind === "timeline" && item.entry.kind === "message" && item.entry.message.id === waitingFrom) : -1;
   const rows = chronologicalEntries.slice(0, waitingAt < 0 ? undefined : waitingAt).map(toRow);
@@ -1557,7 +1561,7 @@ export function ThreadMessages({
     {rows}
     {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}
     {waitingRows.length > 0 && <div data-waiting-messages className="mt-3 flex min-w-0 flex-col gap-3">{waitingRows}</div>}
-    {waitingRows.length > 0 && <p data-waiting-note className="-mt-2 flex items-center gap-1.5 self-end text-2xs text-fg-3"><Clock size={11} aria-hidden /> Waits until Helm is done</p>}
+    {waitingRows.length > 0 && going && <WaitingNote run={going} />}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;
 

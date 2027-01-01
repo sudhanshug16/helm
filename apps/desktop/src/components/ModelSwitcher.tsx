@@ -232,13 +232,13 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
   const efforts = effortsForModel(runtime === "acp" ? "acp" : apiProvider, runtime === "acp" ? acpModels.result : undefined, current.effort, activeModelForEffort);
   const showingCurrentTarget = runtime === "acp" ? (currentIsAcp && currentPreset === preset) : (!currentIsAcp && current.provider === apiProvider);
 
-  return <div ref={root} className="relative" data-model-switcher>
+  return <div ref={root} className="relative flex min-w-0" data-model-switcher>
     <button type="button" disabled={disabled || saving.busy} aria-haspopup="dialog" aria-expanded={open}
       aria-label={`Switch model (${modelTriggerLabel(standIn ?? current)})`}
       title={`${modelTriggerLabel(standIn ?? current)}${standIn ? `, in place of ${modelTriggerLabel(current)}` : ""}\nClick to switch model, harness, or reasoning effort`}
       onClick={() => setOpen((value) => !value)}
       className={cx(
-        "inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
+        "inline-flex h-7 min-w-0 items-center gap-1 rounded-lg px-2 text-xs text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
         compact ? "max-w-[175px]" : "max-w-[260px]",
         open && "bg-hover text-fg",
       )}>

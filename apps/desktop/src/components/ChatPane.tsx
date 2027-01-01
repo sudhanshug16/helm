@@ -11,7 +11,7 @@ import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
 import { uploadWhenLive } from "../lib/when-live";
 import { useHelmStore } from "../store/useHelmStore";
-import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
+import { ActiveRunBar, selectActiveT3Watches, selectLiveRun, selectRunningCommands } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork, selectActiveHandoffs } from "./BackgroundWork";
 import type { ActiveCitationEdit } from "./ComposerQuotes";
@@ -143,6 +143,7 @@ export function ChatPane({
       || (developerMode && selectActiveT3Watches(threadId)(state).length > 0)
     ),
   ));
+  const commandsRunning = useHelmStore(selectRunningCommands(threadId));
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
   // An attached tab belongs to one conversation: a new one starts over.
   useEffect(() => { setChoice(undefined); }, [composerKey]);
@@ -230,7 +231,7 @@ export function ChatPane({
       {threadId && <ActiveRunBar threadId={threadId} taskId={taskId} />}
       {readOnlyBar}
     </>
-    : <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
+    : <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} commandsRunning={commandsRunning} disabled={archived}
       placeholder={placeholder}
       hint={line ?? (hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined)}
       actions={role && <ModelSwitcher role={role} compact disabled={archived} />}

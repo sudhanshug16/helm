@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
-import { isTerminalRunStatus, runningCallsText, toolCallText, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId } from "@helm/protocol";
+import { isTerminalRunStatus, runningCallsText, runningCommands, toolCallText, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
@@ -25,6 +25,14 @@ export function selectLiveRun(threadId: ThreadId) {
       if (!live || (run.startedAt ?? "") > (live.startedAt ?? "")) live = run;
     }
     return live;
+  };
+}
+
+/** How many commands the live run of a thread has going. A message sent now does not stop them. */
+export function selectRunningCommands(threadId?: ThreadId) {
+  return (state: HelmState): number => {
+    const run = threadId && selectLiveRun(threadId)(state);
+    return run ? Object.values(state.streaming).reduce((n, item) => item.runId === run.id ? n + runningCommands(Object.values(item.toolCalls ?? {})).length : n, 0) : 0;
   };
 }
 

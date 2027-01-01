@@ -45,7 +45,7 @@ export const ToolCall = z.object({
   finishedAt: Timestamp.optional(),
   /** Values left out of this copy because the reader set a limit (`toolValueBudget`). Never stored. */
   omitted: z.array(ToolValueKey).optional(),
-  /** `toolInputLine` of an `omitted` input, for readers that asked for it (`toolRowBudget`). Never stored. */
+  /** `toolInputLine` of an `omitted` input. Never stored. */
   inputLine: z.string().optional(),
   /** `toolLabel` of an `omitted` input. Never stored. */
   label: z.string().optional(),
@@ -105,7 +105,8 @@ function rowFacts(call: ToolCall): Pick<ToolCall, "label" | "exitCode"> {
 
 /**
  * Lets tool values through until `maxChars` of them have passed, for clients that load the rest when it is needed.
- * A value that no longer fits is removed from its call (`input` is required, so it becomes null) and named in `omitted`.
+ * A value that no longer fits is removed from its call (`input` is required, so it becomes null) and named in `omitted`; what a closed row says
+ * about it stays.
  */
 export function toolValueBudget(maxChars: number): (call: ToolCall) => ToolCall {
   let left = maxChars;
@@ -117,7 +118,7 @@ export function toolValueBudget(maxChars: number): (call: ToolCall) => ToolCall 
       return false;
     });
     if (!omitted.length) return call;
-    const out: ToolCall = { ...call, omitted, ...rowFacts(call) };
+    const out: ToolCall = { ...call, omitted, ...(omitted.includes("input") && { inputLine: toolInputLine(call.input) }), ...rowFacts(call) };
     for (const key of omitted) key === "input" ? out.input = null : delete out[key];
     return out;
   };
@@ -138,8 +139,7 @@ export function toolInputLine(input: unknown, max = 60): string {
 }
 
 /**
- * `toolValueBudget` for clients whose closed rows show more than the tool's name: an input left out is replaced by its
- * `inputLine`, and errors always come (they do not count towards `maxChars`).
+ * `toolValueBudget` for clients whose closed rows show errors: those always come (they do not count towards `maxChars`).
  */
 export function toolRowBudget(maxChars: number): (call: ToolCall) => ToolCall {
   const fit = toolValueBudget(maxChars);
@@ -147,7 +147,7 @@ export function toolRowBudget(maxChars: number): (call: ToolCall) => ToolCall {
     const { error, ...values } = call;
     const out = fit(values);
     if (!out.omitted) return call;
-    return { ...out, ...(error !== undefined && { error }), ...(out.omitted.includes("input") && { inputLine: toolInputLine(call.input) }) };
+    return { ...out, ...(error !== undefined && { error }) };
   };
 }
 

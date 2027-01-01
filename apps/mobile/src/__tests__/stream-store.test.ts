@@ -122,7 +122,7 @@ test("message.tool_call upserts by id and message.created finalizes the stream",
   emit({ type: "message.tool_call", threadId: run.threadId, runId: run.id, messageId, toolCall: toolCallFixture({ status: "succeeded", output: "ok" }) });
   const live = store.getSnapshot().streamingByThread[run.threadId]!;
   expect(live.toolCalls.map((call) => [call.id, call.status])).toEqual([["call-1", "succeeded"], ["call-2", "running"]]);
-  expect(selectThreadLive(store.getSnapshot(), run.threadId).activeToolName).toBe("web");
+  expect(selectThreadLive(store.getSnapshot(), run.threadId).doing?.text).toBe("Web ls");
 
   // An owner message does not finalize the assistant stream.
   emit({ type: "message.created", message: messageFixture({ threadId: run.threadId, authorType: "owner" }) });
@@ -138,12 +138,37 @@ test("a refused tool call is not the one in progress", () => {
   store.start();
   const { threadId, id: runId } = runFixture();
   const messageId = messageFixture().id;
-  const active = () => selectThreadLive(store.getSnapshot(), threadId).activeToolName;
+  const active = () => selectThreadLive(store.getSnapshot(), threadId).doing?.text;
   emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: toolCallFixture({ tool: "web" }) });
   emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: toolCallFixture({ id: "call-2", tool: "github", status: "blocked", error: "owner-only", finishedAt: now() }) });
-  expect(active()).toBe("web");
+  expect(active()).toBe("Web ls");
   emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: toolCallFixture({ tool: "web", status: "succeeded", finishedAt: now() }) });
   expect(active()).toBeUndefined();
+  store.stop();
+});
+
+test("a run queued behind the one that goes on waits, and takes over when that one ends", () => {
+  const { pod, emit } = fakePod();
+  const store = new HelmStreamStore(pod, 10_000);
+  store.start();
+  const going = runFixture();
+  const { threadId } = going;
+  const [next, later] = [runFixture({ threadId, status: "queued" }), runFixture({ threadId, status: "queued" })];
+  emit({ type: "run.started", run: going });
+  emit({ type: "message.delta", threadId, runId: going.id, messageId: messageFixture().id, delta: "partial" });
+  emit({ type: "run.started", run: next });
+  emit({ type: "run.started", run: later });
+  const live = () => selectThreadLive(store.getSnapshot(), threadId);
+  expect(live()).toMatchObject({ activeRun: { id: going.id }, queuedRun: { id: next.id }, live: { text: "partial" } });
+  emit({ type: "run.finished", run: { ...going, status: "completed" } });
+  expect(live().activeRun?.id).toBe(next.id);
+  expect(live().queuedRun).toBeUndefined();
+  // One that was called off while it waited is gone, and the run that goes on is not.
+  emit({ type: "run.updated", run: { ...next, status: "running" } });
+  emit({ type: "run.started", run: later });
+  emit({ type: "run.finished", run: { ...later, status: "cancelled" } });
+  expect(live().activeRun?.id).toBe(next.id);
+  expect(live().queuedRun).toBeUndefined();
   store.stop();
 });
 

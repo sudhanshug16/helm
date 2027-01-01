@@ -1,3 +1,4 @@
+import { RUN_INTERRUPTED_SUMMARY, type AgentRun } from "./agents";
 import { toolExitCode, toolLabel, type ToolCall } from "./common";
 
 export type ToolFormatKind =
@@ -637,6 +638,14 @@ export function lastOutputLine(call: Pick<ToolCall, "output">): string | undefin
   const text = isRecord(call.output) ? call.output.output : call.output;
   if (typeof text !== "string") return undefined;
   return text.slice(-2_000).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean).at(-1);
+}
+
+/** Says that a reply was cut short, by what, and which of its calls were cut off with it. Nothing for one that was not. */
+export function cutShortText(calls: readonly ToolCall[], run: Pick<AgentRun, "status" | "summary"> | undefined, byOwner: boolean): string | undefined {
+  const names = calls.filter((call) => call.status === "stopped").map((call) => { const { label, detail, verb } = formatToolCall(call); return label ?? detail ?? verb; });
+  if (run?.status !== "cancelled" && !names.length) return undefined;
+  const why = run?.summary === RUN_INTERRUPTED_SUMMARY ? `Interrupted by ${byOwner ? "your next message" : "the next message"}.` : "Stopped before it was finished.";
+  return names.length ? `${why} Stopped with it: ${names.join(", ")}.` : why;
 }
 
 /** What a run does right now, in words: `3 commands running · Download model`. Nothing while no call runs. */
