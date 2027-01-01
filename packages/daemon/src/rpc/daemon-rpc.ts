@@ -301,7 +301,11 @@ export const DaemonMethods = {
   "hub.invite": system(DaemonSystemMethods["hub.invite"], (p, d) => d.hubClient.readJoinLink(p.link)),
   "hub.join": system(DaemonSystemMethods["hub.join"], (p, d) => d.hubJoin(p.link, p.agreed)),
   "hub.webhooks.list": system(DaemonSystemMethods["hub.webhooks.list"], (_p, d) => d.hubClient.listWebhooks()),
-  "hub.webhooks.create": system(DaemonSystemMethods["hub.webhooks.create"], (p, d) => d.hubClient.createWebhook(p)),
+  "hub.webhooks.create": system(DaemonSystemMethods["hub.webhooks.create"], async (p, d) => {
+    const res = await d.hubClient.createWebhook(p);
+    if (p.kind === "slack") d.core.seedSlackTrigger({ force: true });
+    return res;
+  }),
   "hub.webhooks.update": system(DaemonSystemMethods["hub.webhooks.update"], (p, d) => d.hubClient.updateWebhook(p)),
   "hub.webhooks.newSecret": system(DaemonSystemMethods["hub.webhooks.newSecret"], (p, d) => d.hubClient.newWebhookSecret(p)),
   "hub.webhooks.delete": system(DaemonSystemMethods["hub.webhooks.delete"], (p, d) => d.hubClient.deleteWebhook(p.id)),
@@ -396,6 +400,7 @@ export const DaemonMethods = {
   "slack.session.sync": system(DaemonSystemMethods["slack.session.sync"], (p, d) => {
     try {
       const { workspaces, updatedAt } = d.slackSession.sync(p);
+      if (workspaces.length > 0) d.core.seedSlackTrigger({ force: true });
       d.logger.info("slack session synced", { source: p.source, workspaces: workspaces.map((w) => w.name ?? w.domain ?? w.teamId), count: workspaces.length });
       return { ok: true as const, workspaces, updatedAt };
     } catch (e) {

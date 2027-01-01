@@ -123,7 +123,7 @@ import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus, SyncCursor } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
 import { RunComputer, RunPlacement } from "./run-continuity";
-import { TriggerInput, TriggerView } from "./triggers";
+import { TriggerDraft, TriggerInput, TriggerView } from "./triggers";
 import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
@@ -432,6 +432,11 @@ export const DaemonSystemMethods = {
     "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread, unless a run is already queued or running there. `agent` is legacy and ignored.",
   ),
   "triggers.list": method(Empty, z.object({ items: z.array(TriggerView) }), "Schedules, reminders and events that start Helm, by next time, then by name."),
+  "triggers.draft": method(
+    z.object({ prompt: z.string().trim().min(1).max(2000), timezone: z.string().optional() }),
+    z.object({ draft: TriggerDraft }),
+    "Turn a plain-English description into a proposed schedule using Helm's agent, without saving it yet.",
+  ),
   "triggers.save": method(TriggerInput, z.object({ item: TriggerView }), "Create a trigger, or change the named fields of one."),
   "triggers.delete": method(z.object({ id: TriggerId }), Ok, "Delete a trigger. Its chat stays."),
   "triggers.runNow": method(z.object({ id: TriggerId }), z.object({ threadId: ThreadId, runId: RunId }),

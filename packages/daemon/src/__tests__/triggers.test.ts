@@ -25,12 +25,12 @@ test("a schedule has a chat of its own, runs on request also when it is off, and
     expect(t.daemon.core.runs.require(runId).dueAt).toBeUndefined();
     expect(t.daemon.core.listThreadMessages(threadId).items.map((m) => [m.authorType, m.content])).toEqual([["agent", "Done."], ["system", "Look at the pull requests"]]);
     const { items } = await t.rpc("triggers.list");
-    expect(items.map((item: TriggerView) => item.name)).toEqual(["Read the mail", "Morning", "Slack"]); // By next time, then those without one.
+    expect(items.map((item: TriggerView) => item.name)).toEqual(["Read the mail", "Morning"]); // By next time, then those without one.
     expect(items[1]).toMatchObject({ enabled: false, lastRun: { id: runId, status: "completed" } });
     expect((await t.rpc("runs.list", { triggerId: made.id })).items.map((run: { id: string }) => run.id)).toEqual([runId]);
 
     expect(await t.rpc("triggers.delete", { id: made.id })).toEqual({ ok: true });
-    expect((await t.rpc("triggers.list")).items).toHaveLength(2);
+    expect((await t.rpc("triggers.list")).items).toHaveLength(1);
     expect(t.daemon.core.getThread(made.threadId)).toBeDefined();
   } finally {
     await t.stop();
@@ -51,7 +51,8 @@ test("a computer for a schedule is a computer for its own chat, never for the ch
     expect(core.getThread(chat.id)?.pinnedPodId).toBeUndefined();
     expect((await save(t, { id: made.id, runOn: { podId: server, only: false } })).runOn).toEqual({ podId: server, only: false });
     expect((await save(t, { id: made.id, runOn: null })).runOn).toBeUndefined();
-    // Slack's chat is Helm's main chat, which stays where it is.
+    // Slack's chat is Helm's main chat, which stays where it is (seeded once Slack is connected).
+    core.seedSlackTrigger({ force: true });
     const slack = await save(t, { id: SLACK_TRIGGER_ID, runOn: { podId: server, only: true } });
     expect(slack.threadId).not.toBe(core.ensureRoleMainThread().id);
     expect(core.ensureRoleMainThread().pinnedPodId).toBeUndefined();
@@ -68,8 +69,36 @@ test("what cannot be done is refused, and leaves no chat behind", async () => {
     for (const input of [{ say: "Hi" }, { when: DAILY }, { when: DAILY, say: " " }, { id: newId("trigger"), name: "Gone" }, { when: { ...DAILY, cron: "* * * * *" }, say: "Hi" }]) await expect(save(t, input)).rejects.toThrow();
     await expect(save(t, { when: { kind: "once", at: "2026-01-01T09:00:00Z", timezone: "UTC" }, say: "Hi" })).rejects.toThrow("This time is over already.");
     expect(chats()).toBe(before);
+    t.daemon.core.seedSlackTrigger({ force: true });
     await expect(t.rpc("triggers.runNow", { id: SLACK_TRIGGER_ID })).rejects.toThrow(/without an event/);
     await expect(t.rpc("triggers.delete", { id: newId("trigger") })).rejects.toThrow(/not_found/);
+  } finally {
+    await t.stop();
+  }
+});
+
+test("triggers.draft parses plain words into a validated schedule draft through AgentRuntime", async () => {
+  const t = await startDaemon({
+    script: () => ({
+      text: JSON.stringify({
+        name: "Friday task summary",
+        say: "Summarize completed tasks from this week.",
+        kind: "repeat",
+        cron: "0 16 * * 5",
+        timezone: "UTC",
+      }),
+    }),
+  });
+  try {
+    const { draft } = await t.rpc("triggers.draft", { prompt: "Every Friday at 4pm summarize completed tasks", timezone: "UTC" });
+    expect(draft).toMatchObject({
+      name: "Friday task summary",
+      say: "Summarize completed tasks from this week.",
+      when: { kind: "repeat", cron: "0 16 * * 5", timezone: "UTC" },
+      inWords: "Fridays at 16:00 (UTC)",
+    });
+    // Nothing saved yet until confirmed by the user.
+    expect((await t.rpc("triggers.list")).items).toEqual([]);
   } finally {
     await t.stop();
   }

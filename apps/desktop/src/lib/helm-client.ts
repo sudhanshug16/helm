@@ -73,6 +73,7 @@ export type HubAutomationsApi = ReturnType<typeof hubAutomationsApi>;
 export function triggersApi(callSystem: CallSystemFn) {
   return {
     list: (signal?: AbortSignal) => callSystem("triggers.list", {}, signal),
+    draft: (input: Params<"triggers.draft">, signal?: AbortSignal) => callSystem("triggers.draft", input, signal),
     save: (input: Params<"triggers.save">, signal?: AbortSignal) => callSystem("triggers.save", input, signal),
     delete: (id: Params<"triggers.delete">["id"], signal?: AbortSignal) => callSystem("triggers.delete", { id }, signal),
     runNow: (id: Params<"triggers.runNow">["id"], signal?: AbortSignal) => callSystem("triggers.runNow", { id }, signal),

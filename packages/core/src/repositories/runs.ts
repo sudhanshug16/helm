@@ -68,7 +68,6 @@ const runFromRow = (r: RunRow): AgentRun =>
     topic: opt(r.topic),
     startedAt: opt(r.started_at),
     finishedAt: opt(r.finished_at),
-    createdAt: opt(r.created_at),
     summary: opt(r.summary),
     error: opt(r.error),
     waiting: r.waiting_json ? JSON.parse(r.waiting_json) as MessageId[] : undefined,

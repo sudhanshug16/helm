@@ -12,7 +12,7 @@ const defaultChanges = (events: HelmStreamEvent[]) =>
   events.flatMap((e) => (e.type === "agent.default_changed" ? [e.defaultRoleId] : []));
 
 describe("ensureDefaultMainAgent", () => {
-  test("seeds the canonical Helm agent, its main thread, the default setting and the Slack trigger — once", () => {
+  test("seeds the canonical Helm agent, its main thread, and the default setting without a phantom Slack trigger", () => {
     const core = new HelmCore();
     const events = record(core);
     expect(core.needsDefaultMainAgent()).toBe(true);
@@ -24,9 +24,16 @@ describe("ensureDefaultMainAgent", () => {
     const mains = core.listThreads({}).items.filter((t) => t.kind === "role_main");
     expect(mains.map((t) => t.id)).toEqual(["thr_00000000000000000000000001" as never]);
     expect(core.ensureRoleMainThread(DEFAULT_MAIN_AGENT_ID).id).toBe(mains[0]!.id);
-    expect(core.listTriggers().map((t) => t.id)).toEqual([SLACK_TRIGGER_ID]);
-    expect(events.map((e) => e.type)).toEqual(["thread.created", "agent.default_changed", "trigger.updated"]);
+    // Fresh install without Slack connected never seeds a Slack trigger.
+    expect(core.listTriggers()).toEqual([]);
+    expect(events.map((e) => e.type)).toEqual(["thread.created", "agent.default_changed"]);
     expect(defaultChanges(events)).toEqual([DEFAULT_MAIN_AGENT_ID]);
+
+    // Connecting Slack seeds the Slack trigger once and keeps it.
+    const { connector } = core.upsertConnector({ connector: { kind: "slack", name: "Slack", enabled: true, config: {} } });
+    expect(core.listTriggers()).toEqual([]);
+    core.setConnectorStatus(connector.id, "connected");
+    expect(core.listTriggers().map((t) => t.id)).toEqual([SLACK_TRIGGER_ID]);
 
     expect(core.ensureDefaultMainAgent()).toEqual({ created: false });
     expect(core.needsDefaultMainAgent()).toBe(false);
@@ -52,7 +59,7 @@ describe("mesh convergence", () => {
     expect(replicatedSnapshot(a)).toEqual(replicatedSnapshot(b));
     for (const core of [a, b]) {
       expect(core.listRoles().map((r) => r.id)).toEqual([DEFAULT_MAIN_AGENT_ID]);
-      expect(core.listTriggers().map((t) => t.id)).toEqual([SLACK_TRIGGER_ID]);
+      expect(core.listTriggers()).toEqual([]);
       expect(core.listThreads({}).items.filter((t) => t.kind === "role_main")).toHaveLength(1);
       expect(core.getDefaultRoleId()).toBe(DEFAULT_MAIN_AGENT_ID);
       expect(core.ensureDefaultMainAgent()).toEqual({ created: false });

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
-  AlertTriangle, ArrowUpRight, CalendarClock, ChevronDown, Clock, Laptop, Pencil, Play, Plus, RefreshCw, Search, Trash2, Zap,
+  AlertTriangle, ArrowUpRight, CalendarClock, Check, ChevronDown, Clock, Laptop, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Square, Trash2, X, Zap,
 } from "lucide-react";
 import {
-  NOBODY, type AgentRun, type RunOn, type TriggerInput, type TriggerView, type When,
+  isTerminalRunStatus, NOBODY, type AgentRun, type RunOn, type TriggerDraft, type TriggerInput, type TriggerView, type When,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { describeRunStatus } from "../components/chat";
@@ -13,7 +13,8 @@ import { cx, Dot, EmptyState, Modal, Pill, Segmented, Spinner, Toggle, useAction
 import { triggersApi, type TriggersApi } from "../lib/helm-client";
 import { computerName } from "../lib/pod-config";
 import { formatScheduleTime, localTimezone, runDuration, shortTime } from "../lib/presentation";
-import { errorText, useHelmStore } from "../store/useHelmStore";
+import { runPause, type RunPauseInfo } from "../lib/run-place";
+import { errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 /** Days in display order (Monday first) paired with their cron day-of-week number (0 = Sunday). */
 export const WEEKDAYS = [
@@ -188,19 +189,57 @@ export interface SchedulesViewInitial {
   editing?: TriggerView | "new";
 }
 
+export interface ScheduleDisplayState {
+  label: string;
+  tone: Tone;
+  waiting: boolean;
+  computer?: string;
+  since?: string;
+}
+
+/**
+ * Canonical state badge for a schedule: `Waiting for <computer>`, `Failed`, `Off`, or `On`.
+ * Never shows `On`/`Active`/`Working` when waiting on an offline computer or when the latest turn failed.
+ */
+export function scheduleDisplayState(
+  item: TriggerView,
+  opts: { past: boolean; pause?: RunPauseInfo; computerLabel?: string },
+): ScheduleDisplayState {
+  const { past, pause, computerLabel } = opts;
+  if (pause) {
+    return {
+      label: pause.computer ? `Waiting for ${pause.computer}` : "Waiting",
+      tone: "warn",
+      waiting: true,
+      computer: pause.computer,
+      since: pause.since,
+    };
+  }
+  if (item.waits) {
+    const named = computerLabel ?? /^Waits for ([^,.\n]+)/.exec(item.waits)?.[1]?.trim();
+    const isHub = named && /helm hub/i.test(named);
+    return {
+      label: named && !isHub ? `Waiting for ${named}` : "Waiting",
+      tone: "warn",
+      waiting: true,
+      ...(named && !isHub ? { computer: named } : {}),
+      since: item.lastRun?.dueAt ?? item.lastRun?.createdAt,
+    };
+  }
+  if (past || !item.enabled) return { label: "Off", tone: "quiet", waiting: false };
+  if (item.lastRun && (item.lastRun.status === "failed" || (item.lastRun.status === "skipped" && Boolean(item.lastRun.error)))) {
+    return { label: "Failed", tone: "bad", waiting: false };
+  }
+  return { label: "On", tone: "ok", waiting: false };
+}
+
 /* ------------------------------ list item ------------------------------ */
 
-function ScheduleListItem({ item, active, past, computerLabel, onSelect }: {
-  item: TriggerView; active: boolean; past: boolean; computerLabel?: string; onSelect: () => void;
+function ScheduleListItem({ item, active, past, status, computerLabel, onSelect }: {
+  item: TriggerView; active: boolean; past: boolean; status: ScheduleDisplayState; computerLabel?: string; onSelect: () => void;
 }) {
-  const last = item.lastRun ? triggerRunStatus(item.lastRun) : undefined;
-  const dotTone: Tone = past || !item.enabled ? "quiet"
-    : item.waits ? "warn"
-    : last?.tone === "bad" ? "bad"
-    : last?.tone === "warn" ? "warn"
-    : "ok";
   const tz = triggerTimezone(item.when);
-  const nextLine = item.next ? formatScheduleTime(item.next, tz) : !item.enabled && !past ? "Paused" : item.inWords;
+  const nextLine = item.next ? formatScheduleTime(item.next, tz) : !item.enabled && !past ? "Off" : item.inWords;
   return <button type="button" onClick={onSelect} aria-current={active ? "true" : undefined} data-schedule-id={item.id}
     className={cx("group flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors", active ? "bg-active" : "hover:bg-hover")}>
     <span className={cx("mt-0.5 grid size-7 shrink-0 place-items-center rounded-md border border-line bg-surface", active ? "text-fg" : "text-fg-3")}>
@@ -208,15 +247,14 @@ function ScheduleListItem({ item, active, past, computerLabel, onSelect }: {
     </span>
     <span className="min-w-0 flex-1">
       <span className="flex items-center gap-1.5">
-        <Dot tone={dotTone} />
+        <Dot tone={status.tone} />
         <span className={cx("truncate text-sm font-medium", active ? "text-fg" : "text-fg-2 group-hover:text-fg")}>{item.name}</span>
       </span>
       <span className="mt-0.5 block truncate text-xs text-fg-3">{item.say.trim() || item.inWords}</span>
       <span className="mt-1 flex flex-wrap items-center gap-1">
         <span className="truncate text-2xs text-fg-2 tnum">{nextLine}</span>
-        {computerLabel && <Pill className="h-[18px]">{computerLabel}</Pill>}
-        {item.waits && <Pill className="h-[18px]" tone="warn">Waiting</Pill>}
-        {!item.waits && last && (last.tone === "bad" || last.tone === "warn") && <Pill className="h-[18px]" tone={last.tone}>{last.label}</Pill>}
+        {computerLabel && !status.waiting && <Pill className="h-[18px]">{computerLabel}</Pill>}
+        {status.label !== "On" && <Pill className="h-[18px]" tone={status.tone}>{status.label}</Pill>}
       </span>
     </span>
   </button>;
@@ -224,27 +262,28 @@ function ScheduleListItem({ item, active, past, computerLabel, onSelect }: {
 
 /* ------------------------------ editor modal ------------------------------ */
 
-export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
-  trigger?: TriggerView; api: TriggersApi; onClose: () => void; onSaved: (item: TriggerView) => void;
+export function ScheduleEditorModal({ trigger, draft, api, onClose, onSaved }: {
+  trigger?: TriggerView; draft?: Partial<Pick<TriggerDraft, "name" | "when" | "say" | "runOn">>; api: TriggersApi; onClose: () => void; onSaved: (item: TriggerView) => void;
 }) {
   const defaultTz = localTimezone() ?? "UTC";
-  const initialKind: When["kind"] = trigger?.when.kind ?? "repeat";
-  const parsedCron = trigger?.when.kind === "repeat" ? parseDaysAndTimeFromCron(trigger.when.cron) : undefined;
-  const initialOnce = trigger?.when.kind === "once" ? splitIsoInTimezone(trigger.when.at, trigger.when.timezone) : defaultOnceDateTime();
+  const seedWhen = trigger?.when ?? draft?.when;
+  const initialKind: When["kind"] = seedWhen?.kind ?? "repeat";
+  const parsedCron = seedWhen?.kind === "repeat" ? parseDaysAndTimeFromCron(seedWhen.cron) : undefined;
+  const initialOnce = seedWhen?.kind === "once" ? splitIsoInTimezone(seedWhen.at, seedWhen.timezone) : defaultOnceDateTime();
 
   const [kind, setKind] = useState<When["kind"]>(initialKind);
-  const [name, setName] = useState(trigger?.name ?? "");
-  const [say, setSay] = useState(trigger?.say ?? "");
+  const [name, setName] = useState(trigger?.name ?? draft?.name ?? "");
+  const [say, setSay] = useState(trigger?.say ?? draft?.say ?? "");
   const [days, setDays] = useState<number[]>(parsedCron?.days ?? [...WORKDAYS]);
   const [time, setTime] = useState(parsedCron?.time ?? "09:00");
-  const [cron, setCron] = useState(trigger?.when.kind === "repeat" ? trigger.when.cron : cronFromDaysAndTime(WORKDAYS, "09:00"));
-  const [customCron, setCustomCron] = useState(trigger?.when.kind === "repeat" && !parsedCron);
+  const [cron, setCron] = useState(seedWhen?.kind === "repeat" ? seedWhen.cron : cronFromDaysAndTime(WORKDAYS, "09:00"));
+  const [customCron, setCustomCron] = useState(seedWhen?.kind === "repeat" && !parsedCron);
   const [onceDate, setOnceDate] = useState(initialOnce.date);
   const [onceTime, setOnceTime] = useState(initialOnce.time);
-  const [timezone, setTimezone] = useState(trigger && trigger.when.kind !== "event" ? trigger.when.timezone : defaultTz);
-  const [topic, setTopic] = useState(trigger?.when.kind === "event" ? trigger.when.topic : "slack.message");
-  const [aboutText, setAboutText] = useState(trigger?.when.kind === "event" ? trigger.when.about.join(", ") : "");
-  const [runOn, setRunOn] = useState<RunOn | undefined>(trigger?.runOn);
+  const [timezone, setTimezone] = useState(seedWhen && seedWhen.kind !== "event" ? seedWhen.timezone : defaultTz);
+  const [topic, setTopic] = useState(seedWhen?.kind === "event" ? seedWhen.topic : "slack.message");
+  const [aboutText, setAboutText] = useState(seedWhen?.kind === "event" ? seedWhen.about.join(", ") : "");
+  const [runOn, setRunOn] = useState<RunOn | undefined>(trigger?.runOn ?? draft?.runOn);
   const [error, setError] = useState("");
   const nameRef = useRef<HTMLInputElement>(null);
   const saving = useAction();
@@ -454,23 +493,42 @@ export function ScheduleEditorModal({ trigger, api, onClose, onSaved }: {
 
 /* ------------------------------ detail pane ------------------------------ */
 
-function TurnRow({ run, computerLabel, timeZone, onOpenChat }: {
-  run: AgentRun; computerLabel?: string; timeZone?: string; onOpenChat?: () => void;
+function TurnRow({ run, computerLabel, timeZone, pause, onOpenChat, onTryAgain, onRunHere, onStop, busy }: {
+  run: AgentRun; computerLabel?: string; timeZone?: string; pause?: RunPauseInfo;
+  onOpenChat: () => void; onTryAgain?: () => void; onRunHere?: () => void; onStop?: () => void; busy?: boolean;
 }) {
   const status = triggerRunStatus(run);
-  const whenIso = run.dueAt ?? run.finishedAt ?? run.startedAt;
+  const terminal = isTerminalRunStatus(run.status);
+  const whenIso = run.dueAt ?? run.finishedAt ?? run.startedAt ?? run.createdAt;
   const whenText = whenIso ? (run.dueAt ? formatScheduleTime(run.dueAt, timeZone) : shortTime(whenIso)) : "—";
-  return <li className="flex flex-col gap-1 border-b border-line px-4 py-2.5 last:border-0">
+  const badgeTone: Tone = pause ? "warn" : status.tone;
+  const badgeLabel = pause ? (pause.computer ? `Waiting for ${pause.computer}` : "Waiting") : status.label;
+  return <li data-schedule-turn={run.id} className="flex flex-col gap-1.5 border-b border-line px-4 py-2.5 last:border-0">
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
-      <Pill tone={status.tone}>{status.label}</Pill>
-      {computerLabel && <span className="inline-flex items-center gap-1 text-xs text-fg-2"><Laptop size={11} className="text-fg-3" />{computerLabel}</span>}
-      <span className="text-xs text-fg-3 tnum">{whenText}</span>
-      {run.startedAt && <span className="text-2xs text-fg-3 tnum">{runDuration(run)}</span>}
-      {onOpenChat && <button type="button" className="btn btn-ghost ml-auto h-6 px-2 text-xs text-fg-2 hover:text-fg" onClick={onOpenChat}>
-        Open chat <ArrowUpRight size={11} />
-      </button>}
+      <Pill tone={badgeTone}>{badgeLabel}</Pill>
+      {computerLabel && !pause?.computer && <span className="inline-flex items-center gap-1 text-xs text-fg-2"><Laptop size={11} className="text-fg-3" />{computerLabel}</span>}
+      <span className="text-xs text-fg-3 tnum">
+        {pause?.since && !pause.checking ? `since ${shortTime(pause.since)}` : whenText}
+      </span>
+      {!pause && run.startedAt && <span className="text-2xs text-fg-3 tnum">{runDuration(run)}</span>}
+      <div className="ml-auto flex flex-wrap items-center gap-1">
+        {pause && onRunHere && <button type="button" data-turn-run-here className="btn h-6 px-2 text-xs" disabled={busy} onClick={onRunHere}>
+          Run it here instead
+        </button>}
+        {!terminal && onStop && <button type="button" data-turn-stop className="btn btn-ghost h-6 px-2 text-xs text-bad hover:bg-bad-soft" disabled={busy} onClick={onStop}>
+          <Square size={9} fill="currentColor" /> Stop
+        </button>}
+        {terminal && onTryAgain && <button type="button" data-turn-try-again className="btn btn-ghost h-6 px-2 text-xs text-fg-2 hover:text-fg" disabled={busy} onClick={onTryAgain}>
+          <RotateCcw size={11} /> Try again
+        </button>}
+        <button type="button" data-turn-open-chat className="btn btn-ghost h-6 px-2 text-xs text-fg-2 hover:text-fg" onClick={onOpenChat}>
+          Open chat <ArrowUpRight size={11} />
+        </button>
+      </div>
     </div>
-    {status.detail && <p className={cx("text-xs selectable", status.tone === "bad" ? "text-bad" : status.tone === "warn" ? "text-warn" : "text-fg-3")}>{status.detail}</p>}
+    {pause?.computer
+      ? <p className="text-xs text-warn selectable">{pause.why}</p>
+      : status.detail && <p className={cx("text-xs selectable", status.tone === "bad" ? "text-bad" : status.tone === "warn" ? "text-warn" : "text-fg-3")}>{status.detail}</p>}
   </li>;
 }
 
@@ -484,6 +542,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
     call: s.call, callSystem: s.callSystem, session: s.session, notify: s.notify, openThread: s.openThread,
     triggersRevision: s.triggersRevision, pods: s.pods, podNames: s.podNames, computers: s.computers,
     podConfig: s.podConfig, origin: s.origin, connectedPodId: s.connectedPodId,
+    checkingRuns: s.checkingRuns, threads: s.threads, storeRuns: s.runs,
   })));
   const api = useMemo(() => apiOverride ?? triggersApi(state.callSystem), [apiOverride, state.callSystem]);
 
@@ -492,12 +551,17 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
   const [selectedId, setSelectedId] = useState<TriggerView["id"] | undefined>(initial?.selectedId ?? initial?.items?.[0]?.id);
   const [runs, setRuns] = useState<AgentRun[] | undefined>(initial?.runs);
   const [runsLoading, setRunsLoading] = useState(false);
-  const [editing, setEditing] = useState<TriggerView | "new" | undefined>(initial?.editing);
+  const [editing, setEditing] = useState<TriggerView | "new" | { draft: Partial<Pick<TriggerDraft, "name" | "when" | "say" | "runOn">> } | undefined>(initial?.editing);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [showPast, setShowPast] = useState(false);
+  const [quickPrompt, setQuickPrompt] = useState("");
+  const [pendingDraft, setPendingDraft] = useState<TriggerDraft | undefined>();
+  const [draftError, setDraftError] = useState("");
   const listPane = useResizablePane("schedules-list", { defaultSize: 300, min: 220, max: 440 });
   const header = useAction();
+  const drafting = useAction();
+  const confirming = useAction();
   const initialSelected = useRef(initial?.selectedId ?? initial?.items?.[0]?.id);
   const deleteBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -563,10 +627,30 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
     return name ? `${name}${runOn.only ? "" : " first"}` : undefined;
   };
 
+  const liveRunFor = (item: TriggerView, extraRuns?: readonly AgentRun[]): AgentRun | undefined => {
+    const candidates = [
+      ...(extraRuns ?? []),
+      ...state.storeRuns.filter((r) => r.triggerId === item.id),
+      ...(item.lastRun ? [item.lastRun] : []),
+    ];
+    return candidates.find((r) => !isTerminalRunStatus(r.status));
+  };
+
+  const statusFor = (item: TriggerView, past: boolean, extraRuns?: readonly AgentRun[]) => {
+    const live = liveRunFor(item, extraRuns);
+    const pause = live ? runPause(state, live) : undefined;
+    const fallbackComputer = item.runOn?.podId ? computerLabelFor(item.runOn.podId) : undefined;
+    return {
+      liveRun: live,
+      pause,
+      status: scheduleDisplayState(item, { past, pause, computerLabel: fallbackComputer }),
+    };
+  };
+
   async function toggleEnabled(item: TriggerView, enabled: boolean) {
     const { item: updated } = await api.save({ id: item.id, enabled });
     setItems((prev) => prev?.map((entry) => entry.id === updated.id ? updated : entry));
-    state.notify(enabled ? `Resumed ${updated.name}` : `Paused ${updated.name}`);
+    state.notify(enabled ? `Switched ${updated.name} on` : `Switched ${updated.name} off`);
   }
 
   async function updateRunOn(item: TriggerView, next: RunOn | undefined) {
@@ -580,6 +664,19 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
     void loadRuns(item.id);
   }
 
+  async function runHereInstead(run: AgentRun, trigger: TriggerView) {
+    await state.callSystem("runs.continue_here", { runId: run.id });
+    state.notify(`Running ${trigger.name} on this computer`);
+    void loadRuns(trigger.id);
+  }
+
+  async function stopRun(run: AgentRun, trigger: TriggerView) {
+    const { run: cancelled } = await state.call("runs.cancel", { runId: run.id });
+    useHelmStore.setState((s) => ({ runs: upsert(s.runs, cancelled) }));
+    setRuns((prev) => prev?.map((r) => (r.id === cancelled.id ? cancelled : r)));
+    state.notify(`Stopped ${trigger.name}`);
+  }
+
   async function remove(item: TriggerView) {
     setConfirmDelete(false);
     await api.delete(item.id);
@@ -591,12 +688,111 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
     });
   }
 
+  async function draftFromPrompt() {
+    const text = quickPrompt.trim();
+    if (!text) return;
+    setDraftError("");
+    setPendingDraft(undefined);
+    try {
+      const { draft } = await api.draft({ prompt: text, timezone: localTimezone() });
+      setPendingDraft(draft);
+    } catch (reason) {
+      setDraftError(errorText(reason));
+    }
+  }
+
+  async function confirmPendingDraft() {
+    if (!pendingDraft) return;
+    const { item: saved } = await api.save({
+      name: pendingDraft.name,
+      when: pendingDraft.when,
+      say: pendingDraft.say,
+      runOn: pendingDraft.runOn ?? null,
+    });
+    setPendingDraft(undefined);
+    setQuickPrompt("");
+    setDraftError("");
+    setItems((prev) => {
+      const list = prev ?? [];
+      return list.some((entry) => entry.id === saved.id)
+        ? list.map((entry) => entry.id === saved.id ? saved : entry)
+        : [saved, ...list];
+    });
+    setSelectedId(saved.id);
+    state.notify(`Created ${saved.name}`);
+  }
+
   const displayedRuns = runs ?? (selected?.lastRun ? [selected.lastRun] : []);
   const selectedPast = selected ? isPastTrigger(selected, now) : false;
   const selectedTz = selected ? triggerTimezone(selected.when) : undefined;
+  const selectedMeta = selected ? statusFor(selected, selectedPast, displayedRuns) : undefined;
   const isEmpty = Boolean(items && items.length === 0 && !loadError);
 
-  return <div className="flex min-h-0 flex-1 flex-col md:flex-row" data-schedules-workspace>
+  return <div className="flex min-h-0 flex-1 flex-col" data-schedules-workspace>
+    <div data-schedule-quick-bar className="shrink-0 border-b border-line bg-surface/60 px-4 py-3 md:px-5">
+      <form
+        className="mx-auto flex max-w-[960px] flex-wrap items-center gap-2"
+        onSubmit={(event) => { event.preventDefault(); void drafting.run(draftFromPrompt); }}
+      >
+        <div className="relative min-w-[220px] flex-1">
+          <Sparkles size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3" />
+          <input
+            type="text"
+            aria-label="What should happen, and when?"
+            placeholder="What should happen, and when?"
+            value={quickPrompt}
+            disabled={drafting.busy}
+            onChange={(e) => { setQuickPrompt(e.target.value); if (draftError) setDraftError(""); }}
+            className="field h-9 w-full pr-3 pl-8 text-sm"
+          />
+        </div>
+        <button type="submit" className="btn btn-primary h-9 px-3 text-xs" disabled={drafting.busy || !quickPrompt.trim()}>
+          {drafting.busy ? <Spinner size={12} className="text-primary-ink" /> : <Sparkles size={12} />} Create
+        </button>
+        <button type="button" className="btn h-9 px-2.5 text-xs" onClick={() => setEditing("new")}>
+          <Plus size={12} /> By hand
+        </button>
+      </form>
+
+      {draftError && (
+        <div role="alert" data-schedule-draft-error className="mx-auto mt-2 flex max-w-[960px] flex-wrap items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--c-bad)_30%,transparent)] bg-bad-soft px-3 py-2 text-xs text-fg">
+          <AlertTriangle size={13} className="shrink-0 text-bad" />
+          <span className="min-w-0 flex-1">{draftError}</span>
+          <button type="button" className="btn h-6 px-2 text-xs" onClick={() => {
+            setDraftError("");
+            setEditing({ draft: { say: quickPrompt.trim() } });
+          }}>Enter by hand</button>
+          <button type="button" className="icon-btn size-6" aria-label="Dismiss" onClick={() => setDraftError("")}><X size={12} /></button>
+        </div>
+      )}
+
+      {pendingDraft && (
+        <div data-schedule-draft-confirm className="mx-auto mt-2.5 flex max-w-[960px] flex-col gap-2 rounded-xl border border-line-2 bg-raised px-4 py-3 shadow-card animate-fade-in sm:flex-row sm:items-center">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-fg">{pendingDraft.name}</span>
+              <Pill tone="info">{pendingDraft.inWords}</Pill>
+              {pendingDraft.runOn && <Pill>{runOnBadge(pendingDraft.runOn)}</Pill>}
+            </div>
+            {pendingDraft.say && <p className="mt-1 line-clamp-2 text-xs text-fg-2">{pendingDraft.say}</p>}
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button type="button" data-confirm-schedule-draft className="btn btn-primary h-7 px-3 text-xs" disabled={confirming.busy}
+              onClick={() => void confirming.run(confirmPendingDraft)}>
+              {confirming.busy ? <Spinner size={11} className="text-primary-ink" /> : <Check size={12} />} Confirm
+            </button>
+            <button type="button" className="btn h-7 px-2.5 text-xs" disabled={confirming.busy} onClick={() => {
+              const draft = pendingDraft;
+              setPendingDraft(undefined);
+              setEditing({ draft });
+            }}>Edit by hand</button>
+            <button type="button" className="btn btn-ghost h-7 px-2 text-xs" disabled={confirming.busy} onClick={() => setPendingDraft(undefined)}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+
+    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
     {!isEmpty && <>
       <aside aria-label="Schedules"
         style={{ "--pane-w": `${listPane.size}px` } as CSSProperties}
@@ -606,15 +802,18 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
             <input className="field h-7 pl-7 text-sm" type="search" aria-label="Search schedules" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
           </label>
-          <button type="button" className="btn btn-primary h-7 px-2 text-xs" aria-label="New schedule" title="New schedule" onClick={() => setEditing("new")}>
+          <button type="button" className="btn h-7 px-2 text-xs" aria-label="New schedule" title="New schedule" onClick={() => setEditing("new")}>
             <Plus size={12} strokeWidth={2.2} /> New
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
           {!items ? <div className="grid h-24 place-items-center"><Spinner /></div>
             : filtered.length ? <div className="flex flex-col gap-0.5">
-                {currentItems.map((item) => <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past={false}
-                  computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />)}
+                {currentItems.map((item) => {
+                  const meta = statusFor(item, false);
+                  return <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past={false}
+                    status={meta.status} computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />;
+                })}
                 {pastItems.length > 0 && <div className="mt-2 border-t border-line pt-2" data-past-schedules>
                   <button type="button" aria-expanded={showPast || currentItems.length === 0}
                     onClick={() => setShowPast((open) => !open)}
@@ -623,8 +822,11 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                     Past <span className="ml-auto tnum">{pastItems.length}</span>
                   </button>
                   {(showPast || currentItems.length === 0) && <div className="mt-0.5 flex flex-col gap-0.5">
-                    {pastItems.map((item) => <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past
-                      computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />)}
+                    {pastItems.map((item) => {
+                      const meta = statusFor(item, true);
+                      return <ScheduleListItem key={item.id} item={item} active={item.id === selectedId} past
+                        status={meta.status} computerLabel={runOnBadge(item.runOn)} onSelect={() => setSelectedId(item.id)} />;
+                    })}
                   </div>}
                 </div>}
               </div>
@@ -639,18 +841,20 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
 
     <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
       {loadError && !items?.length ? <EmptyState icon={CalendarClock} title="Couldn’t load schedules">{loadError}</EmptyState>
-        : !selected ? <EmptyState icon={CalendarClock} title="No schedules yet"
+        : !selected || !selectedMeta ? <EmptyState icon={CalendarClock} title="No schedules yet"
             action={<button type="button" className="btn btn-primary" onClick={() => setEditing("new")}><Plus size={12} /> New schedule</button>}>
-            Repeating checks, one-time reminders, or event triggers — each runs in its own chat.
+            Describe what should happen above, or create a repeating check, reminder, or event rule by hand.
           </EmptyState>
         : <div className="mx-auto flex max-w-[820px] flex-col gap-4 px-4 py-4 md:px-6 md:py-5">
             <header className="flex flex-wrap items-start gap-3">
               <div className="min-w-[220px] flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="break-words text-lg font-semibold tracking-[-0.01em] text-fg">{selected.name}</h2>
-                  <Pill tone={selectedPast ? "quiet" : selected.waits ? "warn" : selected.enabled ? "ok" : "quiet"}>
-                    {selectedPast ? "Past" : selected.waits ? "Waiting" : selected.enabled ? "Active" : "Paused"}
-                  </Pill>
+                  <span data-schedule-status>
+                    <Pill tone={selectedMeta.status.tone}>
+                      {selectedMeta.status.label}
+                    </Pill>
+                  </span>
                 </div>
                 <p className="mt-1 text-sm text-fg-2">{selected.inWords}</p>
               </div>
@@ -658,7 +862,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                 {!selectedPast && <div className="mr-1 flex h-7 items-center">
                   <Toggle checked={selected.enabled} disabled={header.busy}
                     onChange={(enabled) => void header.run(() => toggleEnabled(selected, enabled))}
-                    label={<span className="text-xs font-normal text-fg-2">{selected.enabled ? "On" : "Paused"}</span>} />
+                    label={<span className="text-xs font-normal text-fg-2">{selected.enabled ? "On" : "Off"}</span>} />
                 </div>}
                 <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={header.busy}
                   onClick={() => void header.run(() => runNow(selected))}>
@@ -681,10 +885,31 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
               </div>
             </header>
 
-            {selected.waits && <div role="status" data-schedule-waits
-              className="flex items-start gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)] bg-warn-soft px-4 py-3 text-sm text-fg">
-              <AlertTriangle size={15} className="mt-0.5 shrink-0 text-warn" />
-              <span>{selected.waits}</span>
+            {(selectedMeta.status.waiting || selected.waits) && <div role="status" data-schedule-waits
+              className="flex flex-wrap items-center gap-2.5 rounded-xl border border-[color-mix(in_srgb,var(--c-warn)_35%,transparent)] bg-warn-soft px-4 py-3 text-sm text-fg">
+              <AlertTriangle size={15} className="shrink-0 text-warn" />
+              <span className="min-w-0 flex-1">
+                {selectedMeta.pause?.computer
+                  ? <>
+                      {selectedMeta.pause.text} (offline)
+                      {selectedMeta.pause.since && !selectedMeta.pause.checking && <span className="text-fg-2 tnum"> · since {shortTime(selectedMeta.pause.since)}</span>}
+                    </>
+                  : selected.waits ?? selectedMeta.pause?.text}
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {(selectedMeta.liveRun || selected.say.trim()) && (
+                  <button type="button" data-schedule-run-here className="btn h-7 px-2.5 text-xs" disabled={header.busy}
+                    onClick={() => void header.run(() => selectedMeta.liveRun ? runHereInstead(selectedMeta.liveRun, selected) : runNow(selected))}>
+                    Run it here instead
+                  </button>
+                )}
+                {selectedMeta.liveRun && (
+                  <button type="button" data-schedule-stop className="btn btn-danger h-7 px-2.5 text-xs" disabled={header.busy}
+                    onClick={() => void header.run(() => stopRun(selectedMeta.liveRun!, selected))}>
+                    <Square size={9} fill="currentColor" /> Stop
+                  </button>
+                )}
+              </div>
             </div>}
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -700,7 +925,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
                   <div className="flex items-baseline justify-between gap-2">
                     <dt className="text-xs text-fg-3">Next run</dt>
                     <dd className="text-right font-medium text-fg tnum">
-                      {selected.next ? formatScheduleTime(selected.next, selectedTz) : selectedPast ? "Done" : selected.when.kind === "event" ? "When it happens" : "Paused"}
+                      {selected.next ? formatScheduleTime(selected.next, selectedTz) : selectedPast ? "Done" : selected.when.kind === "event" ? "When it happens" : "Off"}
                     </dd>
                   </div>
                   <div className="flex items-center justify-between gap-2">
@@ -727,9 +952,17 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
               </header>
               {runsLoading && !displayedRuns.length ? <div className="grid h-20 place-items-center"><Spinner /></div>
                 : displayedRuns.length ? <ul>
-                    {displayedRuns.map((run) => <TurnRow key={run.id} run={run} timeZone={selectedTz}
-                      computerLabel={computerLabelFor(run.podId)}
-                      onOpenChat={run.threadId !== selected.threadId ? () => state.openThread(run.threadId) : undefined} />)}
+                    {displayedRuns.map((run) => {
+                      const pause = runPause(state, run);
+                      return <TurnRow key={run.id} run={run} timeZone={selectedTz}
+                        computerLabel={computerLabelFor(run.podId)}
+                        pause={pause}
+                        busy={header.busy}
+                        onOpenChat={() => state.openThread(run.threadId)}
+                        onTryAgain={selected.say.trim() ? () => void header.run(() => runNow(selected)) : undefined}
+                        onRunHere={pause ? () => void header.run(() => runHereInstead(run, selected)) : undefined}
+                        onStop={!isTerminalRunStatus(run.status) ? () => void header.run(() => stopRun(run, selected)) : undefined} />;
+                    })}
                   </ul>
                 : <EmptyState compact icon={Clock} title="No turns yet">
                     Turns appear here once this schedule runs, or if one is missed.
@@ -737,8 +970,13 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             </section>
           </div>}
     </div>
+    </div>
 
-    {editing && <ScheduleEditorModal trigger={editing === "new" ? undefined : editing} api={api} onClose={() => setEditing(undefined)}
+    {editing && <ScheduleEditorModal
+      trigger={editing === "new" || "draft" in editing ? undefined : editing}
+      draft={typeof editing === "object" && "draft" in editing ? editing.draft : undefined}
+      api={api}
+      onClose={() => setEditing(undefined)}
       onSaved={(saved) => {
         setEditing(undefined);
         setItems((prev) => {
@@ -748,7 +986,7 @@ export function SchedulesWorkspace({ initial, api: apiOverride }: {
             : [saved, ...list];
         });
         setSelectedId(saved.id);
-        state.notify(editing === "new" ? `Created ${saved.name}` : `Saved ${saved.name}`);
+        state.notify(editing === "new" || (typeof editing === "object" && "draft" in editing) ? `Created ${saved.name}` : `Saved ${saved.name}`);
       }} />}
   </div>;
 }

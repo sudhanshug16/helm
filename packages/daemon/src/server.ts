@@ -1620,7 +1620,8 @@ export class HelmDaemon {
     if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
     try {
       if (this.core.refreshShippedInstructions()) this.logger.info("updated Helm's instructions to the current shipped text");
-      this.core.seedSlackTrigger();
+      const slackConnected = this.slack.configured.socketMode || this.slack.configured.canPost || this.slackSession.status().connected;
+      this.core.seedSlackTrigger({ force: slackConnected });
       if (!this.core.needsDefaultMainAgent()) return;
       const modelConfig = this.opts.mainAgentModel
         ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);

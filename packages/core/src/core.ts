@@ -1209,14 +1209,23 @@ export class HelmCore {
     }
   }
 
+  /** True when this pod has a connected, enabled Slack connector (not an empty disconnected placeholder). */
+  hasSlackConfigured(): boolean {
+    return this.events.listConnectors().connectors.some((c) => c.kind === "slack" && c.enabled && c.status === "connected");
+  }
+
   /**
    * The trigger that hands Slack messages to Helm, in its main chat. Written as a seed, so every pod may do it and any
    * change of the owner wins. Routing rules of earlier versions are carried over, until somebody changes the trigger.
+   * Only seeded when Slack is actually connected/configured (or old Slack routing rules exist), never on a fresh
+   * install without Slack; existing triggers are never removed.
    */
-  seedSlackTrigger(): void {
+  seedSlackTrigger(opts: { force?: boolean } = {}): void {
     const helm = this.getDefaultRoleId();
     if (!helm || this.triggers.touched(SLACK_TRIGGER_ID)) return;
-    const { wakes, ignored, mentions } = this.triggers.oldSlackRules() ?? { wakes: true, ignored: [], mentions: [] };
+    const oldRules = this.triggers.oldSlackRules();
+    if (!opts.force && !oldRules && !this.hasSlackConfigured()) return;
+    const { wakes, ignored, mentions } = oldRules ?? { wakes: true, ignored: [], mentions: [] };
     const plain = wakes && !ignored.length;
     if (plain && this.triggers.get(SLACK_TRIGGER_ID)) return;
     this.atomically(() => {
@@ -1420,6 +1429,7 @@ export class HelmCore {
 
   upsertConnector(input: Parameters<EventRepository["upsertConnector"]>[0]) {
     const { connector } = this.events.upsertConnector(input);
+    if (connector.kind === "slack" && connector.enabled) this.seedSlackTrigger();
     this.emitConnectorChange();
     return { connector: this.events.getConnector(connector.id) ?? connector };
   }
@@ -1441,6 +1451,7 @@ export class HelmCore {
 
   setConnectorStatus(id: string, status: Parameters<EventRepository["setConnectorStatus"]>[1], message?: string) {
     const c = this.events.setConnectorStatus(id, status, message);
+    if (c.kind === "slack" && c.enabled && status === "connected") this.seedSlackTrigger();
     this.emit({ type: "connector.status", connectorId: c.id, status: c.status });
     return c;
   }

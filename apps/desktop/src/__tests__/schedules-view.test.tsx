@@ -168,6 +168,94 @@ describe.each(["light", "dark"])("SchedulesView (%s)", (theme) => {
     expect(html).toContain("New schedule");
   });
 
+  test("quick-draft box turns natural language into a one-press confirmation card and saves it", async () => {
+    show();
+    const calls: { method: string; params: unknown }[] = [];
+    const drafted = {
+      name: "Friday task summary",
+      when: { kind: "repeat" as const, cron: "0 16 * * 5", timezone: "UTC" },
+      say: "Summarize all finished tasks from this week.",
+      inWords: "Fridays at 16:00 (UTC)",
+    };
+    const api = triggersApi((async (method: string, params: unknown) => {
+      calls.push({ method, params });
+      if (method === "triggers.draft") return { draft: drafted };
+      if (method === "triggers.save") return { item: makeTrigger({ name: drafted.name, when: drafted.when, say: drafted.say, inWords: drafted.inWords }) };
+      return { items: [] };
+    }) as unknown as CallSystemFn);
+    fakeTransport({ "runs.list": () => ({ items: [] }) });
+
+    const { container } = await dom.mount(<SchedulesWorkspace api={api} initial={{ items: [] }} />);
+    await type(field(container, "What should happen, and when?"), "Every Friday at 4pm summarize finished tasks");
+    await click(button(container, "Create"));
+    expect(calls[0]?.method).toBe("triggers.draft");
+    expect(container.querySelector("[data-schedule-draft-confirm]")?.textContent).toContain("Friday task summary");
+    expect(container.querySelector("[data-schedule-draft-confirm]")?.textContent).toContain("Fridays at 16:00 (UTC)");
+
+    await click(button(container, "Confirm"));
+    expect(calls[1]).toMatchObject({
+      method: "triggers.save",
+      params: { name: "Friday task summary", when: drafted.when, say: drafted.say },
+    });
+    expect(container.querySelector("[data-schedule-draft-confirm]")).toBeNull();
+    expect(container.textContent).toContain("Friday task summary");
+  });
+
+  test("failed and offline-waiting schedules show plain state words (Failed, Waiting for <computer>, Off, On) and per-turn Open chat, Try again, Run it here instead, Stop", async () => {
+    const offlinePod = "pod_01SCHEDV1EW00000000000000C" as PodId;
+    show({
+      pods: [...PODS, pod(offlinePod, "office-studio", "offline")],
+      computers: [...COMPUTERS, { podId: offlinePod, online: false }],
+    });
+    const failedSchedule = makeTrigger({
+      name: "Stripe digest",
+      lastRun: makeRun({ status: "failed", error: "API key expired" }),
+    });
+    const waitingSchedule = makeTrigger({
+      name: "Nightly backup",
+      runOn: { podId: offlinePod, only: true },
+    });
+    const waitingRun = makeRun({
+      triggerId: waitingSchedule.id,
+      threadId: waitingSchedule.threadId,
+      podId: offlinePod,
+      status: "queued",
+      startedAt: undefined,
+      finishedAt: undefined,
+      dueAt: "2027-01-03T08:15:00.000Z",
+    });
+    const pastFailedRun = makeRun({
+      triggerId: failedSchedule.id,
+      threadId: failedSchedule.threadId,
+      status: "failed",
+      error: "API key expired",
+    });
+    const api = triggersApi((async (method: string) => {
+      if (method === "triggers.runNow") return { threadId: failedSchedule.threadId, runId: newId("run") };
+      return { items: [failedSchedule, waitingSchedule] };
+    }) as unknown as CallSystemFn);
+    const transportCalls = fakeTransport({
+      "runs.list": ({ triggerId }: { triggerId?: string }) => ({ items: triggerId === waitingSchedule.id ? [waitingRun] : [pastFailedRun] }),
+      "runs.continue_here": () => ({}),
+      "runs.cancel": () => ({ run: { ...waitingRun, status: "cancelled" } }),
+    });
+
+    const first = await dom.mount(<SchedulesWorkspace api={api} initial={{ items: [failedSchedule, waitingSchedule], selectedId: failedSchedule.id, runs: [pastFailedRun] }} />);
+    expect(first.container.querySelector("[data-schedule-status]")?.textContent).toBe("Failed");
+    expect(first.container.querySelector("[data-turn-open-chat]")?.textContent).toContain("Open chat");
+    expect(first.container.querySelector("[data-turn-try-again]")?.textContent).toContain("Try again");
+    await first.unmount();
+
+    const second = await dom.mount(<SchedulesWorkspace api={api} initial={{ items: [failedSchedule, waitingSchedule], selectedId: waitingSchedule.id, runs: [waitingRun] }} />);
+    expect(second.container.querySelector("[data-schedule-status]")?.textContent).toBe("Waiting for office-studio");
+    expect(second.container.querySelector("[data-schedule-waits]")?.textContent).toContain("Waiting for office-studio");
+    expect(second.container.querySelector("[data-schedule-waits]")?.textContent).toContain("since ");
+    await click(second.container.querySelector<HTMLElement>("[data-schedule-run-here]")!);
+    expect(transportCalls.some((c) => c.method === "runs.continue_here")).toBe(true);
+    await click(second.container.querySelector<HTMLElement>("[data-schedule-stop]")!);
+    expect(transportCalls.some((c) => c.method === "runs.cancel")).toBe(true);
+  });
+
   test("pause, run now, edit, and delete call triggers.* RPCs", async () => {
     show();
     const calls: { method: string; params: unknown }[] = [];

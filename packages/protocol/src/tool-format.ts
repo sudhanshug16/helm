@@ -479,6 +479,12 @@ function classifyTool(
     return pick("Starting T3 thread", "Started T3 thread", "t3");
   }
 
+  // Schedule tools.
+  if (norm === "schedule_save" || norm === "trigger_save") return pick("Saving schedule", "Saved schedule", "task");
+  if (norm === "schedule_list" || norm === "trigger_list") return pick("Listing schedules", "Listed schedules", "task");
+  if (norm === "schedule_delete" || norm === "trigger_delete") return pick("Deleting schedule", "Deleted schedule", "task");
+  if (norm === "schedule_run_now" || norm === "trigger_run_now") return pick("Starting schedule", "Started schedule", "task");
+
   // Task tools.
   if (norm === "task_comment" || norm === "task_post_result") return pick("Commenting on task", "Commented on task", "task");
   if (norm === "task_update" || norm === "task_move") return pick("Updating task", "Updated task", "task");
