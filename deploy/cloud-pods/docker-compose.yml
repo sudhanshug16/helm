@@ -1,5 +1,6 @@
 # Regional AWS EC2 Cloud Pod Host stack (run on each regional m7g.2xlarge box), from the repository root:
 #
+#   sudo sh deploy/cloud-pods/firewall.sh
 #   docker build -t helm-cloud-pod:latest --build-arg HELM_BUILD_VERSION=<version> -f deploy/cloud-pods/Dockerfile.pod .
 #   docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build
 #

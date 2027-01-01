@@ -82,6 +82,18 @@ test("whoever follows the build commands gets a helmd that knows its version", (
   }
 });
 
+test("whoever follows the commands has the firewall before any pod, and it knows the pods' networks", async () => {
+  for (const file of ["provision-aws.sh", "README.md", "docker-compose.yml"]) {
+    const before = read(`deploy/cloud-pods/${file}`).split("docker compose -f deploy/cloud-pods/docker-compose.yml up").slice(0, -1);
+    expect([file, before.length > 0, before.filter((text) => !text.includes("sudo sh deploy/cloud-pods/firewall.sh"))]).toEqual([file, true, []]);
+  }
+  const c = await cloud();
+  await c.asOwner("POST", "/api/cloud/pod/ensure", {});
+  const create = c.docker.calls.find(([what, how]) => what === "network" && how === "create")!;
+  const [, prefix] = read("deploy/cloud-pods/firewall.sh").match(/ip saddr != (\d+\.\d+\.)0\.0\/16 accept/)!;
+  expect(create[create.indexOf("--subnet") + 1]).toStartWith(prefix!);
+});
+
 test("a pod starts, and sets up the other CLI, when a CLI's settings file is broken", async () => {
   const home = tempDir();
   mkdirSync(join(home, ".claude"));

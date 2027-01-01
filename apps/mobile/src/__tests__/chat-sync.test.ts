@@ -219,7 +219,7 @@ test("a file that turns out to be damaged while chats sync is replaced, and the 
     const core = newCore();
     const threads = Array.from({ length: 3 }, (_, i) => core.createThread({ title: `T${i}`, kind: "side_chat" }));
     const sql: Sql = openSql();
-    sql.startOver = () => openSql();
+    sql.startOver = (fill) => { const fresh = openSql(); fill(fresh); return fresh; };
     const t = phone(core, sql);
     await t.catchUp();
     // Only this one is new, so a page that follows the old cursor has nothing else.

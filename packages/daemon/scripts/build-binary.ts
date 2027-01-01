@@ -32,6 +32,10 @@ export function binaryBuildArgs(version: string, extra: string[] = []): string[]
     "--bytecode",
     "--format=esm",
     "--no-optimize-bytecode",
+    // helmd runs in folders with other people's projects, a Cloud Pod's even in the synced one. Without these, a bunfig.toml
+    // there can keep it from starting and run code in it, and an .env changes its settings.
+    "--no-compile-autoload-bunfig",
+    "--no-compile-autoload-dotenv",
     `--define=__HELM_VERSION__:${JSON.stringify(version)}`,
   ];
   if (!extra.some((arg) => arg === "--outfile" || arg.startsWith("--outfile="))) args.push("--outfile=dist/bin/helmd");

@@ -136,7 +136,7 @@ function damagedPhone(path: string, damage: (path: string, parts: { name: string
 /** As on the phone: a damaged file can be set aside for a new one. */
 function replaceable(path: string): Sql {
   const sql = openSql(path);
-  return { ...sql, startOver: () => { sql.close(); renameSync(path, `${path}.damaged`); return openSql(path); } };
+  return { ...sql, startOver: (fill) => { sql.close(); renameSync(path, `${path}.damaged`); const fresh = openSql(path); fill(fresh); return fresh; } };
 }
 const PARTS = ["threads", "messages", "runs", "meta", "outbox"];
 
@@ -203,4 +203,10 @@ test("unsent messages are still sent when the new file can't be made", () => {
     ...sql, run: () => { throw new Error("database disk image is malformed"); }, startOver: () => { throw new Error("database or disk is full"); },
   }, NOW);
   expect([store.durable, store.outbox().map(({ id }) => id)]).toEqual([false, [entry.id]]);
+  // And when their own table is damaged as well, in a place that this message is not in.
+  const both = new ChatStore({
+    ...sql, run: () => { throw new Error("database disk image is malformed"); }, startOver: () => { throw new Error("database or disk is full"); },
+    all: (query, params) => { if (query.endsWith("ORDER BY id")) throw new Error("database disk image is malformed"); return sql.all(query, params); },
+  }, NOW);
+  expect(both.outbox().map(({ id }) => id)).toEqual([entry.id]);
 });
