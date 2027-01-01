@@ -205,7 +205,7 @@ export const RUN_INTERRUPTED_SUMMARY = "Interrupted by a steering message";
 
 /**
  * The first of `messages` (oldest first) that waits for a run queued behind the one that is going, `live`. What `live`
- * writes stands before it, as its reply will once it is stored (`ThreadRepository.replyTime`).
+ * writes stands before it, as its reply will once it is stored (`AgentRuntime.firstLeftFor`).
  */
 export function firstWaitingMessage(
   messages: readonly Pick<ThreadMessage, "id" | "runId" | "createdAt">[], runs: readonly Pick<AgentRun, "id" | "threadId" | "status">[],

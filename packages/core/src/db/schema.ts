@@ -1054,9 +1054,8 @@ WHERE pod_id IS NULL;
 `;
 
 /**
- * v19 — chats where a message cut a turn short, or waited for a later run. The reply of the earlier run was stored
- * below that message, as if it answered it: it takes its place right before it (`ThreadRepository.replyTime`). Calls
- * that were cut off with their run were stored as failed.
+ * v19 — chats where a message cut a turn short. The partial reply was stored below that message, as if it answered it:
+ * it takes its place right before it. Calls that were cut off with their run were stored as failed.
  */
 const M019_INTERRUPTED_TURNS = (["thread_messages", "task_messages"] as const).map((table) => /* sql */ `
 UPDATE ${table} SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', late.at, '-0.001 seconds')
@@ -1068,7 +1067,7 @@ FROM (
   JOIN agent_runs r ON r.id = m.run_id AND r.thread_id = m.thread_id
   JOIN agent_runs later ON later.thread_id = r.thread_id AND later.id <> r.id
     AND later.created_at > r.created_at AND later.created_at <= m.created_at
-  WHERE m.author_type = 'agent'
+  WHERE m.author_type = 'agent' AND r.status = 'cancelled' AND r.summary = 'Interrupted by a steering message'
   GROUP BY m.id
 ) AS late
 WHERE late.id = ${table}.id AND late.at <= ${table}.created_at;

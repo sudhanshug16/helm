@@ -1412,13 +1412,30 @@ export class AgentRuntime {
 
   /** Persist agent text (and tool calls) in the run's thread under `messageId`. */
   private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[]) {
+    const before = this.firstLeftFor(state.run);
     return postAgentMessage(this.deps.core, state.thread.id, messageId, {
+      ...(before && { before }),
       content,
       authorId: state.role.id,
       authorName: state.role.name,
       runId: state.run.id,
       ...(toolCalls ? { toolCalls } : {}),
     });
+  }
+
+  /**
+   * The first of the newest messages that `run` leaves for a queued run. Its reply does not answer them, so it stands
+   * before them, not below as if it did. A message it took in itself since then is answered: the reply follows that.
+   */
+  private firstLeftFor(run: AgentRun): MessageId | undefined {
+    const { core } = this.deps;
+    const queued = core.listActiveRuns().filter((r) => r.id !== run.id && r.threadId === run.threadId && r.status === "queued");
+    if (!queued.length) return undefined;
+    const left = new Set<string | undefined>([...queued.map((r) => core.threads.wakeMessageId(r)), ...this.unread]);
+    left.delete(core.threads.wakeMessageId(run));
+    const messages = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const read = messages.findLastIndex((m) => !left.has(m.id));
+    return messages[read + 1]?.id;
   }
 
   private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {

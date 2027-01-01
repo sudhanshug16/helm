@@ -178,6 +178,8 @@ export interface PostMessageInput {
   toolCalls?: ToolCall[];
   runId?: string;
   createdAt?: string;
+  /** The message it takes its place right before, in the same thread. For a reply to what came before that one. */
+  before?: MessageId;
 }
 
 export interface PostTaskMessageInput extends PostMessageInput {
@@ -359,24 +361,6 @@ export class ThreadRepository {
       ...params,
       limit,
     );
-  }
-
-  /**
-   * When a reply takes its place in the chat. Messages that came while its run was going, and were left for a later
-   * run, are not what it answers: it stands right before the first of them, not under it as if it were their answer.
-   * Messages the run itself took in (steering) have no later run, and the reply follows them.
-   */
-  private replyTime(table: "thread_messages" | "task_messages", threadId: string, input: PostMessageInput, now: string): string {
-    if (input.authorType !== "agent" || !input.runId) return now;
-    const before = this.ctx.db.get<{ at: string | null }>(
-      `SELECT MIN((SELECT MAX(w.created_at) FROM ${table} w
-          WHERE w.thread_id = r.thread_id AND w.created_at > r.created_at AND w.created_at <= later.created_at
-            AND NOT EXISTS (SELECT 1 FROM agent_runs own WHERE own.id = w.run_id AND own.thread_id = w.thread_id))) AS at
-       FROM agent_runs r JOIN agent_runs later ON later.thread_id = r.thread_id AND later.id <> r.id AND later.created_at > r.created_at
-       WHERE r.id = ? AND r.thread_id = ?`,
-      input.runId, threadId,
-    )?.at;
-    return before && before <= now ? new Date(Date.parse(before) - 1).toISOString() : now;
   }
 
   getMessage(id: string, scope: { threadId?: string; taskId?: string } = {}): ThreadMessage | undefined {
@@ -640,7 +624,7 @@ export class ThreadRepository {
         tool_calls_json: toJson(input.toolCalls ?? []),
         run_id: input.runId ?? null,
         copied_from_message_id: null,
-        created_at: input.createdAt ?? this.replyTime("thread_messages", threadId, input, at),
+        created_at: this.placeBefore("thread_messages", id, input.before) ?? at,
       });
       this.touch(thread, input.authorType, at);
       return this.getMessage(id) as ThreadMessage;
@@ -668,7 +652,7 @@ export class ThreadRepository {
         attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
-        created_at: input.createdAt ?? this.replyTime("task_messages", thread.id, input, at),
+        created_at: this.placeBefore("task_messages", id, input.before) ?? at,
       });
       this.touch(thread, input.authorType, at);
       if (countsAsUnread(input.authorType)) {
@@ -680,6 +664,19 @@ export class ThreadRepository {
       }
       return taskMessageFromRow(this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id) as TaskMessageRow);
     });
+  }
+
+  /**
+   * The time that puts message `id` right before message `next`: messages stand in the order of their times, then ids.
+   * None when another message came in the same millisecond as `next`, or there is no such message.
+   */
+  private placeBefore(table: "thread_messages" | "task_messages", id: MessageId, next: MessageId | undefined): string | undefined {
+    const after = next && this.getMessage(next);
+    if (!after) return undefined;
+    const at = new Date(Date.parse(after.createdAt) - 1).toISOString();
+    const between = this.ctx.db.get(`SELECT 1 FROM ${table} WHERE thread_id = ? AND (created_at, id) > (?, ?) AND (created_at, id) < (?, ?) LIMIT 1`,
+      after.threadId, at, id, after.createdAt, after.id);
+    return between ? undefined : at;
   }
 
   private nextMessageId(assigned?: MessageId): MessageId {

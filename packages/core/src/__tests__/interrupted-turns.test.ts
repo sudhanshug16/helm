@@ -3,88 +3,37 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { helmAgentTemplate, RUN_INTERRUPTED_SUMMARY, type RunId, type ThreadId } from "@helm/protocol";
+import { helmAgentTemplate, RUN_INTERRUPTED_SUMMARY } from "@helm/protocol";
 import { HelmCore, MIGRATIONS } from "../index";
 import { testClock } from "./helpers";
 
-function setup() {
-  const t = testClock("2026-12-30T10:00:00.000Z");
-  const core = new HelmCore({ clock: t.clock });
-  const role = core.upsertRole({ role: helmAgentTemplate() }).role;
-  const say = (threadId: string, content: string) => core.sendToThread(threadId, { authorType: "owner", authorId: "owner", content, wake: false }).message;
-  const run = (threadId: string, status: "running" | "queued" = "queued") => core.startRun({ agentId: role.id, threadId: threadId as ThreadId, status }).id;
-  const answer = (threadId: string, runId: string, content: string) => core.replyToThread(threadId, { authorType: "agent", authorId: role.id, runId, content });
-  const texts = (threadId: string) => core.threads.transcript(threadId).map((m) => m.content);
-  return { ...t, core, say, run, answer, texts };
-}
-
-describe("where a reply stands in the chat", () => {
+describe("a reply that takes its place before a message", () => {
   for (const kind of ["side_chat", "task_thread"] as const) {
-    test(`${kind}: the partial reply of an interrupted turn stands before the message that interrupted it`, () => {
-      const { core, advance, say, run, answer, texts } = setup();
+    test(`${kind}: stands there in every order, and is still new to what reads the chat as it grows`, () => {
+      const t = testClock("2026-12-30T10:00:00.000Z");
+      const core = new HelmCore({ clock: t.clock });
+      core.upsertRole({ role: helmAgentTemplate() });
       const thread = core.createThread({ kind, ...(kind === "task_thread" && { taskId: core.createTask({ title: "Set up search" }).id }) }).id;
-      say(thread, "set up search");
-      const first = run(thread, "running");
-      advance(60_000);
-      say(thread, "how big is it?");
-      core.updateRunStatus(first, "cancelled", { summary: RUN_INTERRUPTED_SUMMARY });
-      const second = run(thread);
-      advance(70);
-      const partial = answer(thread, first, "Downloading.");
-      expect(partial.createdAt).toBe("2026-12-30T10:00:59.999Z");
-      advance(5_000);
-      answer(thread, second, "12 GB.");
-      expect(texts(thread)).toEqual(["set up search", "Downloading.", "how big is it?", "12 GB."]);
-      // Newest first is the same order, and the chat is as recent as its last change.
-      expect(core.threads.listMessages(thread, { limit: 2 }).items.map((m) => m.content)).toEqual(["12 GB.", "how big is it?"]);
-      expect(core.threads.require(thread).updatedAt).toBe("2026-12-30T10:01:05.070Z");
+      const say = (content: string) => core.replyToThread(thread, { authorType: "owner", authorId: "owner", content });
+      say("set up search");
+      t.advance(60_000);
+      const next = say("how big is it?");
+      t.advance(5_000);
+      const reply = core.replyToThread(thread, { authorType: "agent", authorId: "a", content: "Downloading.", before: next.id });
+      expect(reply.createdAt).toBe("2026-12-30T10:00:59.999Z");
+      expect(core.threads.transcript(thread).map((m) => m.content)).toEqual(["set up search", "Downloading.", "how big is it?"]);
+      expect(core.threads.listMessages(thread, { limit: 2 }).items.map((m) => m.content)).toEqual(["how big is it?", "Downloading."]);
+      // The chat is as recent as its last change.
+      expect(core.threads.require(thread).updatedAt).toBe("2026-12-30T10:01:05.000Z");
+      expect(core.threads.transcriptAfter(thread, next.id, 10).map((m) => m.content)).toEqual(["Downloading."]);
+      // Nothing fits between two messages of one millisecond: it comes last, not before both.
+      const both = [say("one"), say("two")];
+      core.replyToThread(thread, { authorType: "agent", authorId: "a", content: "late", before: both[1]!.id });
+      t.advance(1);
+      expect(core.threads.transcript(thread).map((m) => m.content).slice(3)).toEqual(["one", "two", "late"]);
       core.close();
     });
   }
-
-  test("replies and messages that wait for their own run alternate", () => {
-    const { core, advance, say, run, answer, texts } = setup();
-    const thread = core.createThread({ title: "Chat" }).id;
-    const runs: RunId[] = [];
-    for (const [i, text] of ["one", "two", "three"].entries()) {
-      say(thread, text);
-      runs.push(run(thread, i ? "queued" : "running"));
-      advance(1_000);
-    }
-    for (const [i, id] of runs.entries()) {
-      answer(thread, id, `answer ${i + 1}`);
-      advance(1_000);
-    }
-    expect(texts(thread)).toEqual(["one", "answer 1", "two", "answer 2", "three", "answer 3"]);
-    core.close();
-  });
-
-  test("a message the run took in itself is answered below it", () => {
-    const { core, advance, say, run, answer, texts } = setup();
-    const thread = core.createThread({ title: "Chat" }).id;
-    say(thread, "one");
-    const only = run(thread, "running");
-    advance(1_000);
-    say(thread, "also this");
-    advance(1_000);
-    answer(thread, only, "both done");
-    expect(texts(thread)).toEqual(["one", "also this", "both done"]);
-    core.close();
-  });
-
-  test("a reply that takes an earlier place is still new to what reads the chat as it grows", () => {
-    const { core, advance, say, run, answer } = setup();
-    const thread = core.createThread({ title: "Chat" }).id;
-    say(thread, "one");
-    const first = run(thread, "running");
-    advance(1_000);
-    const waiting = say(thread, "two");
-    run(thread);
-    advance(1_000);
-    answer(thread, first, "answer 1");
-    expect(core.threads.transcriptAfter(thread, waiting.id, 10).map((m) => m.content)).toEqual(["answer 1"]);
-    core.close();
-  });
 });
 
 test("v19 puts stored replies of interrupted turns in their place and tells stopped calls from failed ones", () => {
@@ -97,7 +46,7 @@ test("v19 puts stored replies of interrupted turns in their place and tells stop
     const at = (s: string) => `2026-12-30T10:${s}Z`;
     raw.run("INSERT INTO threads (id, role_id, title, kind, status, created_at, updated_at) VALUES ('thr_A', 'agt_x', 'Chat', 'side_chat', 'active', ?, ?)", [at("00:00.000"), at("00:00.000")]);
     const run = (id: string, status: string, created: string, finished: string | null) => raw.run(
-      "INSERT INTO agent_runs (id, agent_id, thread_id, pod_id, status, model, created_at, finished_at) VALUES (?, 'agt_x', 'thr_A', 'pod_x', ?, 'm', ?, ?)", [id, status, created, finished]);
+      "INSERT INTO agent_runs (id, agent_id, thread_id, pod_id, status, model, summary, created_at, finished_at) VALUES (?, 'agt_x', 'thr_A', 'pod_x', ?, 'm', ?, ?, ?)", [id, status, status === "cancelled" ? RUN_INTERRUPTED_SUMMARY : null, created, finished]);
     const message = (id: string, author: string, created: string, runId: string | null = null, calls: unknown[] = []) => raw.run(
       "INSERT INTO thread_messages (id, thread_id, author_type, author_id, author_name, content, run_id, tool_calls_json, created_at) VALUES (?, 'thr_A', ?, 'x', 'x', ?, ?, ?, ?)",
       [id, author, id, runId, JSON.stringify(calls), created]);

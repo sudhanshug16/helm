@@ -226,8 +226,8 @@ test("two steering messages sent while Claude is still stopping keep their order
   const blue = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER-2 no, use blue" });
   expect(blue.runId).toBe(red.runId);
   expect(await runtime.waitForRun(red.runId)).toMatchObject({ status: "completed" });
-  // The stopped turn's text was stored after both messages, which is what used to swap them.
-  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["HANG job", "OWNER-1 use red", "OWNER-2 no, use blue", "partial", "laptop answer"]);
+  // The stopped turn's text is stored after both messages, but answers neither.
+  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["HANG job", "partial", "OWNER-1 use red", "OWNER-2 no, use blue", "laptop answer"]);
   expect(order(HARNESSES["claude-cli"]!.prompts().at(-1)!, "OWNER-2", "OWNER-1")).toEqual(["OWNER-1", "OWNER-2"]);
 }, 20_000);
 
@@ -284,6 +284,8 @@ test("a message steered into the running turn is not put after the event that wa
   expect(await runtime.waitForRun(one)).toMatchObject({ status: "completed" });
   expect(asked).toHaveLength(3);
   expect(order(asked[2]!.join("\n"), "EVENT-ONE", "answer 2", "OWNER")).toEqual(["OWNER", "answer 2", "EVENT-ONE"]);
+  // In the chat, the answer stands below the message it took in.
+  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["first job", "EVENT-ONE", "OWNER use blue", "answer 2", "answer 3"]);
 });
 
 test("a direct-API follow-up reads its own message last, and not the one queued behind it", async () => {
@@ -301,7 +303,10 @@ test("a direct-API follow-up reads its own message last, and not the one queued 
   const chat = core.createThread({ title: "Direct" });
   event(chat.id, "first job");
   await until(() => asked.length === 1);
-  const runs = [event(chat.id, "EVENT-ONE"), event(chat.id, "EVENT-TWO")];
+  await Bun.sleep(5);
+  const runs = [event(chat.id, "EVENT-ONE")];
+  await Bun.sleep(5);
+  runs.push(event(chat.id, "EVENT-TWO"));
   release();
   for (const id of runs) expect(await runtime.waitForRun(id)).toMatchObject({ status: "completed" });
   expect(asked).toHaveLength(3);
@@ -310,6 +315,8 @@ test("a direct-API follow-up reads its own message last, and not the one queued 
     expect(asked[i]!.at(-1)).toMatchObject({ role: "user", text: expect.stringContaining(text) });
     expect(asked[i]!.at(-2)).toMatchObject({ role: "assistant", text: expect.stringContaining(`answer ${i}`) });
   }
+  // Each answer stands under its own message, not under the ones that waited.
+  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["first job", "answer 1", "EVENT-ONE", "answer 2", "EVENT-TWO", "answer 3"]);
 });
 
 test("a harness run queued behind another reads what arrived while it waited", async () => {
