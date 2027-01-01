@@ -80,24 +80,29 @@ export function renderJoinPage(hubName: string, system: System, hubIcon = ""): s
   // On Windows the download holds one program, `helmd.exe`.
   const get = getHelm(system).replace('<code id="cli">', `<code id="cli" data-program="${system === "windows" ? "helmd" : "helm"}">`);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>Join ${name} on Helm</title><style>
-:root { color-scheme: light dark; --bg: #f7f7f8; --card: #fff; --line: #e2e4e8; --text: #16181d; --soft: #5d6470; --main: #16181d; --on-main: #fff; }
-@media (prefers-color-scheme: dark) { :root { --bg: #08090b; --card: #13161b; --line: #2a303a; --text: #e6e9ee; --soft: #a0a8b6; --main: #dfe3ea; --on-main: #0b0c0f; } }
+:root { color-scheme: light dark; --bg: #f6f7f9; --card: #fff; --line: #e2e6ee; --text: #0e1015; --soft: #4b5160; --main: #15171d; --on-main: #fff; }
+@media (prefers-color-scheme: dark) { :root { --bg: #090a0d; --card: #13161d; --line: #2a303a; --text: #f3f4f6; --soft: #a5acb9; --main: #e5e7eb; --on-main: #0b0c10; } }
 * { box-sizing: border-box; }
-body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif; }
 main { width: 100%; max-width: 480px; padding: 28px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; overflow-wrap: anywhere; }
 .co-head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
 .co-pic { width: 38px; height: 38px; border-radius: 10px; object-fit: cover; border: 1px solid var(--line); flex-shrink: 0; }
 .co-mark { width: 38px; height: 38px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; background: var(--bg); border: 1px solid var(--line); font-size: 20px; flex-shrink: 0; }
-h1 { margin: 0; font-size: 24px; line-height: 1.25; } h2 { margin: 0 0 10px; font-size: 16px; } p { margin: 0 0 10px; }
-ol { margin: 24px 0; padding-left: 22px; display: grid; gap: 24px; } li::marker { color: var(--soft); font-weight: 600; }
-.small { margin: 10px 0; font-size: 14px; color: var(--soft); } a { color: inherit; } summary { cursor: pointer; }
-.btn { display: block; background: var(--main); color: var(--on-main); padding: 12px 16px; border-radius: 10px; text-align: center; text-decoration: none; font-weight: 600; }
-.copy { display: flex; gap: 8px; align-items: center; padding: 8px 8px 8px 12px; border: 1px solid var(--line); border-radius: 10px; }
+h1 { margin: 0; font-size: 22px; line-height: 1.25; } h2 { margin: 0 0 10px; font-size: 16px; } p { margin: 0 0 10px; }
+ol { margin: 22px 0; padding-left: 22px; display: grid; gap: 22px; } li::marker { color: var(--soft); font-weight: 600; }
+.small { margin: 10px 0; font-size: 13px; color: var(--soft); } a { color: inherit; } summary { display: inline-flex; align-items: center; min-height: 32px; cursor: pointer; }
+.btn { display: flex; align-items: center; justify-content: center; min-height: 44px; background: var(--main); color: var(--on-main); padding: 10px 16px; border-radius: 10px; text-align: center; text-decoration: none; font-weight: 600; }
+.copy { display: flex; gap: 8px; align-items: center; padding: 6px 6px 6px 12px; border: 1px solid var(--line); border-radius: 10px; }
 code { flex: 1; min-width: 0; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 form { display: flex; flex-wrap: wrap; gap: 8px; }
-input, button { font: inherit; font-size: 14px; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; }
+input, button { font: inherit; font-size: 14px; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 8px; min-height: 36px; padding: 6px 12px; }
 input { flex: 1 1 180px; min-width: 0; } button { cursor: pointer; }
-:focus-visible { outline: 3px solid #6b9bff; outline-offset: 2px; }
+@media (max-width: 640px) {
+  main { padding: 20px; }
+  input, button, summary { min-height: 44px; }
+  .small a { display: inline-flex; align-items: center; min-height: 44px; }
+}
+:focus-visible { outline: 3px solid #38bdf8; outline-offset: 2px; }
 </style></head><body><main>
 <section id="loading"><noscript>This page needs JavaScript. Or paste the link in Helm, under Settings › Company.</noscript></section>
 <section id="problem" hidden><h1>This link does not work</h1><p id="problem-text" role="alert"></p></section>

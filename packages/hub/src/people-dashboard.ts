@@ -74,6 +74,18 @@ var HelmPeople = (function () {
     }).join("");
   }
 
+  function roleOptionsDetailed(selected) {
+    var cur = normalizeRole(selected);
+    return ROLES.map(function (r) {
+      var shortDesc = r.id === "admin"
+        ? "approves apps, manages roles & people"
+        : r.id === "editor"
+          ? "updates company setup & apps"
+          : "uses apps, shares for approval";
+      return '<option value="' + r.id + '"' + (cur === r.id ? " selected" : "") + ">" + r.label + " \u2014 " + shortDesc + "</option>";
+    }).join("");
+  }
+
   function rolesLegend(h) {
     return '<div class="pp-roles-legend">' + ROLES.map(function (r) {
       return '<div class="pp-role-card"><strong>' + h.esc(r.label) + "</strong><span>" + h.esc(r.desc) + "</span></div>";
@@ -197,6 +209,7 @@ var HelmPeople = (function () {
     roleLabel: roleLabel,
     roleBadgeTone: roleBadgeTone,
     roleOptions: roleOptions,
+    roleOptionsDetailed: roleOptionsDetailed,
     rolesLegend: rolesLegend,
     kpis: kpis,
     activity: activity,
@@ -213,6 +226,7 @@ export interface PeopleDashboardApi {
   roleLabel: (role: string) => string;
   roleBadgeTone: (role: string) => string;
   roleOptions: (selected?: string) => string;
+  roleOptionsDetailed: (selected?: string) => string;
   rolesLegend: (helpers: Record<string, unknown>) => string;
   kpis: (people: Array<Record<string, unknown>>, helpers: Record<string, unknown>) => string;
   activity: (person: Record<string, unknown>, helpers: Record<string, unknown>) => string;

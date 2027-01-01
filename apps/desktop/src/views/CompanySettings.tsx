@@ -455,11 +455,11 @@ export function CompanySettings({ api: apiProp, hubApi: hubApiProp, initial }: C
                         >
                           <img
                             src={src}
-                            alt={`Sample preview ${idx + 1} of ${item.name}`}
+                            alt={`Picture from the author ${idx + 1} of ${item.name}`}
                             className="max-h-[300px] w-full bg-surface object-cover object-top"
                           />
                           <div className="px-3 py-1.5 text-2xs text-fg-3">
-                            <span className="font-medium text-fg-2">Sample preview</span> · click to enlarge
+                            <span className="font-medium text-fg-2">Picture from the author</span> · sample data — click to enlarge
                           </div>
                         </button>
                       ))}
