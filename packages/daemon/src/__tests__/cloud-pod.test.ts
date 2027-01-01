@@ -215,7 +215,7 @@ test("a host has the firewall before any pod, and it knows the pods' networks", 
   expect(rules).toBeGreaterThan(0);
   expect(start).toBeGreaterThan(rules!);
   // After a start of the machine only the agent starts pods, and not without the rules or the disks.
-  expect(setup).toMatch(/^systemctl disable .*podman-restart\.service/m);
+  expect(setup).toMatch(/^for unit in .*podman-restart\.service.*; do\n(  #.*\n)*  if .*; then systemctl disable -q --now "\$unit"; fi\ndone$/m);
   expect(setup).toMatch(/^Requires=helm-pods-firewall\.service$/m);
   expect(setup).toMatch(/^RequiresMountsFor=\$ROOT \$WORKSPACES$/m);
   const c = await cloud();
