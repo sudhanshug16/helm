@@ -46,33 +46,31 @@ describe("Studio Apps mesh replication", () => {
     expect(saved.ok).toBe(true);
     const published = await a.rpc("studio.publish", { appId, revision: 1 });
     expect(published).toMatchObject({ ok: true, published: { revision: 1 } });
-    expect(a.daemon.core.settings.get<any>(`studio.mesh.${appId}`, null)).toMatchObject({ kind: "app", appId, draft: { revision: 1 } });
+    // Stored natively in Core's synced `apps` + `app_versions` tables (not legacy `studio.mesh.*` settings).
+    expect(a.daemon.core.apps.get(appId)).toMatchObject({ id: appId, name: "Team Roster" });
 
     await sync(b);
-    b.daemon.studio.reconcileFromMesh();
     const onA = await a.rpc("studio.get", { appId });
     const onB = await b.rpc("studio.get", { appId });
     expect(onB.draft).toEqual(onA.draft);
     expect(onB.published).toEqual(onA.published);
     expect(onB.summary).toMatchObject({ id: appId, name: "Team Roster", draftRevision: 1, publishedRevision: 1 });
     expect((await b.rpc("studio.list")).items.map((s: { id: string }) => s.id)).toContain(appId);
-    // History and Ask turns stay pod-local; the replicated head carries none.
-    expect(JSON.stringify(a.daemon.core.settings.get(`studio.mesh.${appId}`, null))).not.toContain("\"history\"");
+    // Also visible through the unified `apps.list` / `apps.get` RPCs on both pods.
+    expect((await b.rpc("apps.list")).items.map((s: { id: string }) => s.id)).toContain(appId);
 
-    // Re-importing is a no-op.
+    // Reconcile is a no-op when converged.
     expect(b.daemon.studio.reconcileFromMesh()).toEqual({ pushed: 0, imported: 0, deleted: 0 });
 
-    // B edits; A picks it up.
+    // B edits; A picks it up automatically via synced tables.
     const edited = await b.rpc("studio.save", { appId, baseRevision: 1, ops: [{ op: "setApp", name: "Roster (edited on B)" }] });
     expect(edited.ok).toBe(true);
     await sync(b);
-    a.daemon.studio.reconcileFromMesh();
     expect((await a.rpc("studio.get", { appId })).draft.name).toBe("Roster (edited on B)");
 
-    // A deletes; tombstone removes B's copy.
+    // A deletes; soft-delete tombstone removes B's copy.
     expect((await a.rpc("studio.delete", { appId })).deleted).toBe(true);
     await sync(b);
-    b.daemon.studio.reconcileFromMesh();
     expect((await b.rpcRaw("studio.get", { appId })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
   });
 
@@ -106,16 +104,11 @@ describe("Studio Apps mesh replication", () => {
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ A: "kept", B: "two" });
   });
 
-  test("apps created before replication are backfilled on reconcile; remote ops trigger import automatically", async () => {
+  test("apps created on one pod replicate automatically to a peer via Core's apps and app_versions tables", async () => {
     const { a, b } = await pair();
     const created = await a.rpc("studio.create", { name: "Legacy" });
     const appId = created.draft.id as string;
-    // Simulate a pre-upgrade App: no mesh record yet.
-    a.daemon.core.db.run("DELETE FROM settings WHERE key = ?", `studio.mesh.${appId}`);
-    expect(a.daemon.core.settings.get(`studio.mesh.${appId}`, null)).toBeNull();
-    expect(a.daemon.studio.reconcileFromMesh().pushed).toBe(1);
     await sync(b);
-    // The daemon reconciles on its own once replicated settings arrive.
     await until(() => b.daemon.studio.store.get(appId));
     expect(b.daemon.studio.store.get(appId)?.draft.name).toBe("Legacy");
   });

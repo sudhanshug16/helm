@@ -115,7 +115,6 @@ import { Triggers, type Desk } from "./triggers";
 import { TriggerEvents } from "./triggers/events";
 import { SecretStore } from "./secrets";
 import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
-import { STUDIO_MESH_SETTING_PREFIX } from "./studio/mesh-sync";
 import { AUTOMATIONS_MESH_SETTING_PREFIX } from "./automations/mesh-sync";
 import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
@@ -565,12 +564,11 @@ export class HelmDaemon {
       installer: new UpdateInstaller(releases, { env, restarting: () => { this.restarting = true; }, shutdown: () => this.stop(), ...opts.updateInstaller }),
       publish: (event) => this.hub.publish(event),
     });
-    // Studio Apps / personal Automations replicated by peers land in pod-local stores.
+    // Personal Automations replicated by peers land in pod-local stores (Apps replicate natively via SQLite tables).
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
       if (origin !== "remote" || entry.payload.table !== "settings") return;
       const key = String((entry.payload.fields as { key?: string } | undefined)?.key ?? "");
-      if (key.startsWith(STUDIO_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("studio");
-      else if (key.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
+      if (key.startsWith(AUTOMATIONS_MESH_SETTING_PREFIX)) this.scheduleMeshReconcile("automations");
     }));
     this.unsubs.push(this.core.oplog.subscribe((entry, origin) => {
       if (origin === "remote" && entry.payload.table === "settings" && /^updates\.(autoUpdate|repo)$/.test(String((entry.payload.fields as { key?: string } | undefined)?.key))) {

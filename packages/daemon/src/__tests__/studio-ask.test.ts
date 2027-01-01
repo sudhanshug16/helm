@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AppDoc, createStudioDefinition, type StudioAskTurn, type StudioOp, type StudioSuggestAnchor } from "@helm/protocol";
 import { type LlmRequest } from "../llm/router";
@@ -8,9 +9,11 @@ import { cleanupDirs, startDaemon, type TestDaemon, until } from "./helpers";
 
 let t: TestDaemon;
 let active = false;
+const tempDirs: string[] = [];
 afterEach(async () => {
   if (active) await t.stop();
   active = false;
+  for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
   cleanupDirs();
 });
 
@@ -24,8 +27,10 @@ const context = (req: LlmRequest) => {
   return JSON.parse(content.text.split("```json\n")[1]!.split("\n```")[0]!);
 };
 
-async function setup() {
-  t = await startDaemon();
+async function setup(opts: { persistent?: boolean } = {}) {
+  const dataDir = opts.persistent ? mkdtempSync(join(tmpdir(), "helmd-studio-ask-")) : undefined;
+  if (dataDir) tempDirs.push(dataDir);
+  t = await startDaemon(dataDir ? { config: { dataDir, dbPath: join(dataDir, "helm.db") } } : undefined);
   active = true;
   const { draft } = t.daemon.studio.create({ name: "Home" });
   const { id: appId, homePageId: pageId } = draft;
@@ -49,7 +54,7 @@ function gate() {
 
 describe("studio.ask and studio.chat", () => {
   test("accepts offline work before the model returns, serializes follow-ups and remembers the conversation across restart", async () => {
-    const { appId, add, save, ask, wait, get } = await setup();
+    const { appId, add, save, ask, wait, get } = await setup({ persistent: true });
     save(add("cmp_title"));
     await t.rpc("studio.publish", { appId, revision: 1 });
     const first = gate();
@@ -74,7 +79,7 @@ describe("studio.ask and studio.chat", () => {
     expect(ctx.app.components.cmp_title.text).toBe("First");
     const dataDir = t.daemon.config.dataDir;
     await t.stop();
-    t = await startDaemon({ config: { dataDir } });
+    t = await startDaemon({ config: { dataDir, dbPath: join(dataDir, "helm.db") } });
     const reopened = await t.rpc("studio.chat", { appId });
     expect(reopened.revision).toBe(3);
     expect(reopened.items.map((item: StudioAskTurn) => item.id)).toEqual([job.id, next.id]);
@@ -116,7 +121,7 @@ describe("studio.ask and studio.chat", () => {
   });
 
   test("recovers the page of a legacy message after the component was deleted and the pod restarted", async () => {
-    const { appId, pageId, add, save } = await setup();
+    const { appId, pageId, add, save } = await setup({ persistent: true });
     save(add("cmp_title"));
     const now = new Date().toISOString();
     t.daemon.studio.store.putTurn({
@@ -126,7 +131,7 @@ describe("studio.ask and studio.chat", () => {
     expect(save({ op: "removeComponent", componentId: anchor.componentId }).ok).toBe(true);
     const dataDir = t.daemon.config.dataDir;
     await t.stop();
-    t = await startDaemon({ config: { dataDir } });
+    t = await startDaemon({ config: { dataDir, dbPath: join(dataDir, "helm.db") } });
     const { items } = await t.rpc("studio.chat", { appId, anchor: { kind: "page", pageId } });
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ id: "legacy", pageId, anchor, prompt: "Edit title" });
@@ -157,7 +162,7 @@ describe("studio.ask and studio.chat", () => {
   });
 
   test("interrupts accepted work explicitly on restart, never replays or resurrects a deleted App", async () => {
-    const { appId, add, save, ask, get } = await setup();
+    const { appId, add, save, ask, get } = await setup({ persistent: true });
     save(add("cmp_title"));
     const model = gate();
     const pending = async () => { await model.pending; return reply("Too late.", change("late")); };
@@ -166,7 +171,7 @@ describe("studio.ask and studio.chat", () => {
     await ask("Second");
     const dataDir = t.daemon.config.dataDir;
     await t.stop();
-    t = await startDaemon({ config: { dataDir } });
+    t = await startDaemon({ config: { dataDir, dbPath: join(dataDir, "helm.db") } });
     expect(get().draft.revision).toBe(1);
     const { items } = await t.rpc("studio.chat", { appId });
     expect(items).toHaveLength(2);

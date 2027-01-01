@@ -1,5 +1,4 @@
-import { canonicalJson, HelmError, sha256Hex } from "@helm/core";
-import { parseStudioMeshRecord, putStudioMeshRecord, STUDIO_MESH_SETTING_PREFIX, type StudioMeshCore, studioHeadNewer, studioMeshKey } from "./mesh-sync";
+import { canonicalJson, type HelmCore, HelmError, sha256Hex } from "@helm/core";
 import {
   actionAvailability,
   type AppDoc,
@@ -106,10 +105,9 @@ export interface StudioServiceOptions {
   /** Trace identity attached to MCP `_meta.trace` (never credentials). */
   identity?: { userId(): string | undefined; deviceId(): string | undefined };
   /**
-   * Replicated settings (`HelmCore`). Every local App change is
-   * mirrored to `studio.mesh.<appId>` and `reconcileFromMesh` imports peers' Apps.
+   * Unified Core store (`apps` + `app_versions` tables, synced natively via OpLog).
    */
-  core: StudioMeshCore;
+  core: HelmCore;
 }
 
 export type StudioSaveParams = z.output<typeof StudioSaveInputSchema>;
@@ -163,10 +161,10 @@ export class StudioService {
 
   constructor(private readonly opts: StudioServiceOptions) {
     this.store = new StudioStore({
+      core: opts.core,
       dataDir: opts.dataDir,
       clock: opts.clock,
       logger: opts.logger,
-      onMutated: (appId, change) => this.publishToMesh(appId, change),
     });
     this.live = new StudioLiveTracker(opts.clock);
     this.jobs = new StudioAskJobs(this.store, opts.clock, this.buildAsk.bind(this), opts.logger, this.live);
@@ -244,57 +242,22 @@ export class StudioService {
   }
 
   // ---------------------------------------------------------------------------
-  // Mesh replication
+  // Mesh replication (native via Core's synced apps + app_versions tables)
   // ---------------------------------------------------------------------------
 
-  private publishToMesh(appId: AppId, change: "upsert" | "delete"): void {
-    const core = this.opts.core;
-    if (change === "delete") {
-      putStudioMeshRecord(core, { kind: "deleted", appId, updatedAt: this.opts.clock().toISOString() });
-      return;
-    }
-    const head = this.store.exportMeshHead(appId);
-    if (head) putStudioMeshRecord(core, head);
-  }
-
   /**
-   * Converge with the mesh: publish local Apps the mesh lacks (or holds an
-   * older head of — e.g. Apps created before replication existed), then import
-   * every newer head / tombstone from `studio.mesh.*`. Idempotent.
+   * Reconcile any unmerged multi-tip sync branches across all apps.
+   * Apps now replicate natively through Core's `apps` and `app_versions` tables.
    */
   reconcileFromMesh(): { pushed: number; imported: number; deleted: number } {
-    const core = this.opts.core;
-    const out = { pushed: 0, imported: 0, deleted: 0 };
-    const entries = core.settings.list(STUDIO_MESH_SETTING_PREFIX);
-    const pushed = new Set<string>();
-    for (const local of this.store.list()) {
-      const remote = parseStudioMeshRecord(entries[studioMeshKey(local.id)]);
-      const mine = { updatedAt: local.updatedAt, draftRevision: local.draft.revision, publishedRevision: local.published?.revision ?? null };
-      const stale = !remote
-        || (remote.kind === "deleted" && Date.parse(local.updatedAt) > Date.parse(remote.updatedAt))
-        || (remote.kind === "app" && studioHeadNewer(mine, { updatedAt: remote.updatedAt, draftRevision: remote.draft.revision, publishedRevision: remote.published?.revision ?? null }));
-      if (!stale) continue;
-      const head = this.store.exportMeshHead(local.id);
-      if (head && putStudioMeshRecord(core, head)) out.pushed++;
-      pushed.add(local.id);
-    }
-    for (const [key, value] of Object.entries(entries)) {
-      const record = parseStudioMeshRecord(value);
-      if (!record || key !== studioMeshKey(record.appId) || pushed.has(record.appId)) continue;
+    for (const app of this.opts.core.apps.list()) {
       try {
-        const existed = !!this.store.get(record.appId);
-        if (!this.store.importMeshHead(record)) continue;
-        if (record.kind === "deleted") {
-          if (existed) {
-            this.jobs.cancel(record.appId);
-            out.deleted++;
-          }
-        } else out.imported++;
+        this.opts.core.apps.reconcileTips(app.id, this.opts.core.conflictAnswers);
       } catch (e) {
-        this.opts.logger?.warn("studio: could not import App from mesh", { area: "studio", appId: record.appId, error: errorMessage(e) });
+        this.opts.logger?.warn("studio: could not reconcile app tips", { area: "studio", appId: app.id, error: errorMessage(e) });
       }
     }
-    return out;
+    return { pushed: 0, imported: 0, deleted: 0 };
   }
 
   /** Each query keeps its connection. Discover additional sources for new data,

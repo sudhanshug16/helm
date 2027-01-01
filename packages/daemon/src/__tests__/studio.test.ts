@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { StudioOp } from "@helm/protocol";
+import { HelmCore } from "@helm/core";
+import type { AppId, StudioOp } from "@helm/protocol";
 import { appConnections, blamedFields, normalizeResourceMeta, parseResourceList, toolMeta } from "../studio/service";
 import { StudioStore } from "../studio/store";
 import { startDaemon, type TestDaemon, until } from "./helpers";
@@ -367,7 +368,11 @@ async function setup(opts: { dataDir?: string; register?: boolean } = {}) {
   const dataDir = opts.dataDir ?? mkdtempSync(join(tmpdir(), "helmd-studio-"));
   if (!opts.dataDir) cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
   const clock = { now: T0 };
-  const t = await startDaemon({ fetch: backend.fetch, config: { dataDir }, coreOptions: { clock: () => new Date(clock.now) } });
+  const t = await startDaemon({
+    fetch: backend.fetch,
+    config: { dataDir, ...(opts.dataDir ? { dbPath: join(dataDir, "helm.db") } : {}) },
+    coreOptions: { clock: () => new Date(clock.now) },
+  });
   // Every call Helm sends must pass the backend's budget check (runs after stop).
   cleanups.push(() => expect(backend.budgetRejections).toEqual([]));
   cleanups.push(() => t.stop());
@@ -444,11 +449,11 @@ describe("studio drafts, history and persistence", () => {
     expect(history.items.map((h: any) => [h.kind, h.revision])).toEqual([["save", 2], ["save", 1], ["create", 0]]);
     expect(history.items[0].summary).toBe('Rename App to "Orientations"');
 
-    // Pod-local layout, outside the Git automation workspace.
-    expect(existsSync(join(dataDir, "studio", "apps", a.appId, "record.json"))).toBe(true);
-    expect(existsSync(join(dataDir, "studio", "apps", a.appId, "revisions", "1.json"))).toBe(true);
+    // Stored in Core's unified `apps` + `app_versions` tables, outside the Git automation workspace.
+    expect(second.t.daemon.core.apps.get(a.appId)?.name).toBe("Orientations");
+    expect(second.t.daemon.core.apps.getVersionByRevision(a.appId as AppId, 1)).toBeDefined();
     expect(filesUnder(join(dataDir, "workspace")).filter((f) => f.includes("app_"))).toEqual([]);
-    expect(filesUnder(join(dataDir, "studio")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(filesUnder(join(dataDir, "app-metadata")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 
   test("stale saves are rejected with the current draft; op failures and invalid results are refused", async () => {
@@ -632,7 +637,7 @@ describe("studio.publish needs fresh discovery", () => {
     const removed = await t.rpc("studio.publish", { appId, revision: 2 });
     expect(removed).toMatchObject({ ok: false, reason: "blocked" });
     expect(blockers(removed)).toEqual([
-      expect.objectContaining({ severity: "blocker", code: "metadata_unavailable", message: expect.stringContaining('No MCP connection "backend" is registered'), queryId: Q.sessions }),
+      expect.objectContaining({ severity: "blocker", code: "metadata_unavailable", message: expect.stringContaining('No MCP connection "backend" is registered'), queryId: Q.counts }),
     ]);
 
     await register(t, "backend", { enabled: false });
@@ -666,7 +671,7 @@ describe("studio.publish needs fresh discovery", () => {
     const queried = await next();
     expect(queried).toMatchObject({ ok: false, reason: "blocked" });
     expect(blockers(queried)).toEqual([
-      expect.objectContaining({ code: "metadata_unavailable", message: 'Could not read the fields of sessions on "backend": describe sessions timed out', queryId: Q.sessions }),
+      expect.objectContaining({ code: "metadata_unavailable", message: 'Could not read the fields of sessions on "backend": describe sessions timed out', queryId: Q.session }),
     ]);
 
     // `detail.status` filters (counts) and the roster's `detail` include read through attendee_details.
@@ -734,7 +739,7 @@ describe("studio.publish needs fresh discovery", () => {
     const failed = await t.rpc("studio.publish", { appId: "app_orientlive", revision: 0 });
     expect(failed).toMatchObject({ ok: false, reason: "blocked" });
     expect(blockers(failed)).toEqual([
-      expect.objectContaining({ message: expect.stringContaining("scrubber_applicant_details (through scrubbers.applicant_detail)"), queryId: "qry_scheduled" }),
+      expect.objectContaining({ message: expect.stringContaining("scrubber_applicant_details (through scrubbers.applicant_detail)"), queryId: "qry_roster" }),
     ]);
 
     // Fresh metadata that dropped the association's column blocks with a field-level issue.
@@ -1007,26 +1012,35 @@ describe("studio.live.action", () => {
     await t.rpc("studio.live.page", { appId, pageId: home });
     await t.rpc("studio.live.page", { appId, pageId: ROLL, params: { sessionId: 1 } });
     await t.rpc("studio.live.action", act(appId));
-    for (const file of filesUnder(join(dataDir, "studio"))) {
+    for (const file of [...filesUnder(join(dataDir, "app-metadata")), ...filesUnder(join(dataDir, "app-blobs"))]) {
       const text = readFileSync(file, "utf8");
       expect(text).not.toContain(SENTINEL_EMAIL);
       expect(text).not.toContain("Person 101");
     }
+    const dbText = JSON.stringify(t.daemon.core.apps.getDoc(appId));
+    expect(dbText).not.toContain(SENTINEL_EMAIL);
+    expect(dbText).not.toContain("Person 101");
   });
 });
 
 describe("studio store and helpers", () => {
-  test("a corrupt record is skipped without breaking other Apps; snapshots past the head are ignored", async () => {
+  test("a corrupt legacy record is skipped without breaking other Apps; revisions past the head are ignored", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helmd-studio-store-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const store = new StudioStore({ dataDir: dir, clock: () => new Date(T0) });
     const doc = { schemaVersion: 1 as const, id: "app_good0001" as const, name: "Good", revision: 0, homePageId: "pg_home0001" as const, pages: { pg_home0001: { name: "Home", components: [] } }, components: {}, queries: {} };
-    store.create(doc);
+    // Plant a legacy folder with one valid app + one corrupt app + a stray future snapshot.
+    mkdirSync(join(dir, "studio", "apps", "app_good0001", "revisions"), { recursive: true });
+    writeFileSync(join(dir, "studio", "apps", "app_good0001", "record.json"), JSON.stringify({
+      version: 1, id: "app_good0001", createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0).toISOString(),
+      draft: doc, published: null, publishedAt: null, history: [], turns: [],
+    }));
+    writeFileSync(join(dir, "studio", "apps", "app_good0001", "revisions", "7.json"), JSON.stringify({ ...doc, revision: 7 }));
     mkdirSync(join(dir, "studio", "apps", "app_bad00001"), { recursive: true });
     writeFileSync(join(dir, "studio", "apps", "app_bad00001", "record.json"), "{not json");
-    writeFileSync(join(dir, "studio", "apps", "app_good0001", "revisions", "7.json"), JSON.stringify({ ...doc, revision: 7 }));
 
-    const reopened = new StudioStore({ dataDir: dir, clock: () => new Date(T0) });
+    const core = new HelmCore({ path: join(dir, "helm.db") });
+    cleanups.push(() => core.close());
+    const reopened = new StudioStore({ core, dataDir: dir, clock: () => new Date(T0) });
     expect(reopened.list().map((r) => r.id)).toEqual(["app_good0001"]);
     expect(reopened.revision("app_good0001", 7)).toBeUndefined();
     expect(reopened.revision("app_good0001", 0)?.name).toBe("Good");
