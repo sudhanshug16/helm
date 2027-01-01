@@ -26,7 +26,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
 }
 
 /// Slow work, on its own thread. What comes back is a message to the same module, of the same kind.
-pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client, std.sys.Net } {
     match job.to {
         "quit" => helm.quit.work(config)
         "setup" => helm.setup.work(config, job)

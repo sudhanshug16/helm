@@ -85,7 +85,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "go" => {
             if app.updates.step != .Waiting { return }
             if app.updates.ending { helm.log.info(app.config, "app", "Helm is quitting; the update was not installed", ""); app.updates.step = .None; return }
-            if !helm.clips.under_way(app).is_empty() { app.after(500, "updates", "go", ""); return }
+            if helm.clips.busy(app) { app.after(500, "updates", "go", ""); return }
             app.updates.step = .Installing
             app.hold("updates")
             helm.log.info(app.config, "app", "installing the update", "{\"version\":${helm.quote(app.updates.want.version)}}")

@@ -29,6 +29,7 @@ Package {
                 "native/Dictation.m"
                 "native/Point.m"
                 "native/Clips.m"
+                "native/ClipCapture.m"
                 "native/Search.m"
                 "native/Notices.m"
                 "native/Updates.m"
@@ -36,7 +37,7 @@ Package {
             ]
             c_flags: ["-fobjc-arc", "-Os", "-Wall", "-Wextra", "-Werror"]
             // All the parts together need these. A framework nobody calls costs a line in the app, not memory.
-            frameworks: ["AppKit", "ApplicationServices", "Foundation", "IOKit", "ServiceManagement", "AVFoundation", "Carbon", "CoreMedia", "ImageIO", "QuartzCore", "ScreenCaptureKit", "UserNotifications", "WebKit"]
+            frameworks: ["AppKit", "ApplicationServices", "Foundation", "IOKit", "ServiceManagement", "AVFoundation", "Carbon", "CoreImage", "CoreMedia", "CoreVideo", "ImageIO", "QuartzCore", "ScreenCaptureKit", "UniformTypeIdentifiers", "UserNotifications", "VideoToolbox", "WebKit"]
         }
     }
 }

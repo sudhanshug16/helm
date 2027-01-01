@@ -105,7 +105,7 @@ pub fn parse(bytes: [u8]) -> Msg {
 priv struct Worker { config: Config }
 
 /// Does slow work, one job after the other.
-priv fn slow(config: Config, jobs: std.sync.Receiver<Job>) needs { Quick, http.Client } {
+priv fn slow(config: Config, jobs: std.sync.Receiver<Job>) needs { Quick, http.Client, std.sys.Net } {
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
         Core.post(job.to, job.kind, helm.modules.work(config, job))

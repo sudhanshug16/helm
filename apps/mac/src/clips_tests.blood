@@ -1,0 +1,539 @@
+namespace helm.clips
+
+/// Writes down what the module does with the recorder, one line each, and answers what a test wants for a right.
+priv layer Pretend(dir: str): Recorder needs { std.sys.Fs } {
+    fn panel(json: str) { note(dir, if json.is_empty() { "panel away" } else { "panel" }) }
+    fn front() { note(dir, "front") }
+    fn look() {}
+    fn right(kind: str) -> i32 { if has(dir, "no $kind") { 2 } else { 1 } }
+    fn allow(kind: str) { note(dir, "allow $kind") }
+    fn open(json: str) { note(dir, "open") }
+    fn roll(json: str) { note(dir, "roll") }
+    fn pause(on: i32) { note(dir, "pause $on") }
+    fn stop(save: i32) { note(dir, "stop $save") }
+    fn pill(json: str) { if json.is_empty() { note(dir, "pill away") } }
+    fn bubble(json: str) { note(dir, if json.is_empty() { "bubble away" } else { "bubble" }) }
+    fn key() -> i32 { 1 }
+    fn place(json: str) { note(dir, "place") }
+    fn copy(text: str) { note(dir, "copy $text") }
+}
+priv fn note(dir: str, what: str) needs { std.sys.Fs } { let had = std.sys.Fs.read_text("$dir/did") ?? ""; let _: Option<()> = try std.sys.write_text("$dir/did", "$had$what\n") }
+priv fn has(dir: str, what: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text("$dir/did") ?? "").lines().any({ l => l == what }) }
+/// What was done since the last time it was asked.
+priv fn did(dir: str) -> str needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text("$dir/did") ?? ""
+    let _: Option<()> = try std.sys.Fs.remove("$dir/did")
+    all.trim().replace("\n", ", ")
+}
+
+priv const SEEN: str = "{\"screen\":true,\"sources\":[{\"id\":\"screen:1\",\"name\":\"Entire screen\",\"screen\":true,\"w\":3456,\"h\":2234},{\"id\":\"window:7\",\"name\":\"Notes\",\"screen\":false,\"w\":1001,\"h\":701}],\"mics\":[{\"id\":\"m\",\"name\":\"Mic\"}],\"cams\":[{\"id\":\"c\",\"name\":\"\"}]}"
+
+priv fn an_app(dir: str) -> helm.App {
+    let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", home: dir.clone(), data: "$dir/helmd", own: "$dir/app", port: 4342 })
+    app.now = 10_000
+    app
+}
+priv fn tell(mut app: helm.App, kind: str, data: str) needs { helm.Quick, Recorder } { take(mut app, helm.Msg { to: "clips", kind: kind.clone(), data: data.clone() }) }
+/// Time goes by, and this module hears what is due.
+priv fn wait(mut app: helm.App, ms: u64) needs { helm.Quick, Recorder } {
+    app.now += ms
+    while app.next() is .Some(m) { if m.to == "clips" { take(mut app, m) } }
+}
+/// What the person was told since.
+priv fn told(mut app: helm.App) -> str { std.mem.take(mut app.clips.said) }
+priv fn event(app: helm.App, more: str) -> str { "{\"id\":${helm.quote(app.clips.plan.id)}$more}" }
+priv const OPENED: str = ",\"w\":1670,\"h\":1080,\"area\":{\"x\":0,\"y\":0,\"w\":1728,\"h\":1117}"
+priv fn jobs(mut app: helm.App, kind: str) -> Vec<str> { let out: Vec<str> = []; for j in app.take_jobs() { if j.kind == kind { out.push(j.data.clone()) } }; out }
+
+/// The panel is open and shows what there is.
+priv fn with_panel(dir: str) -> helm.App needs { helm.Quick, Recorder } {
+    let app = an_app(dir)
+    let _ = show(mut app)
+    tell(mut app, "seen", SEEN)
+    app.now += GUARD_MS
+    app
+}
+priv fn recording(dir: str) -> helm.App needs { helm.Quick, Recorder } {
+    let app = with_panel(dir)
+    tell(mut app, "pick", "{\"id\":\"countdown\",\"value\":\"0\"}")
+    tell(mut app, "record", "")
+    let e = event(app, OPENED)
+    tell(mut app, "opened", e)
+    // As the recorder does.
+    let _: Option<()> = try std.sys.write_text("${folder(app.config, app.clips.plan.id)}/raw.mp4", "video")
+    app
+}
+priv fn temp() -> str needs { helm.Quick } {
+    let dir = "/tmp/helm-clips-${std.sys.Clock.wall().ns}"
+    helm.Mac.private_file("$dir/app/x")
+    dir
+}
+priv fn gone(dir: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove_tree(dir) }
+
+test "from Record to Clips" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = with_panel(dir)
+            tell(mut app, "record", "")
+            assert app.clips.phase == .Opening
+            assert did(dir) == "panel, front, panel, panel away, open"
+            let e = event(app, OPENED)
+            tell(mut app, "opened", e)
+            assert title(app) == "3…"
+            wait(mut app, 1000)
+            wait(mut app, 1000)
+            assert title(app) == "1…"
+            assert did(dir) == "bubble"
+            wait(mut app, 1000)
+            assert app.clips.phase == .Recording
+            assert did(dir) == "roll"
+            let s = list_spools(app.config)
+            // Nothing is written yet.
+            assert s.is_empty()
+            let id = app.clips.plan.id.clone()
+            let kept = read_spool(app.config, id) ?? Spool {}
+            assert kept.status == "recording"
+            assert kept.source == "Entire screen"
+            assert kept.title.starts_with("Entire screen · ")
+            assert is_clip(kept.clip)
+            assert kept.camera && kept.transcript && kept.width == 1670
+
+            let e = event(app, ",\"ms\":2000,\"bytes\":900")
+            tell(mut app, "piece", e)
+            assert (read_spool(app.config, id) ?? Spool {}).ms == 2000
+            let e = event(app, ",\"ms\":2300,\"level\":40")
+            tell(mut app, "tick", e)
+            assert title(app) == "● 0:02"
+            assert app.clips.unsent == 0
+
+            // The key stops it.
+            tell(mut app, "key", "")
+            assert app.clips.phase == .Saving
+            assert busy(app)
+            assert did(dir) == "stop 1, bubble away, pill away"
+            std.sys.write_text("${folder(app.config, id)}/raw.mp4", "video")?
+            let e = event(app, ",\"ms\":2400,\"bytes\":1000")
+            tell(mut app, "stopped", e)
+            assert app.clips.phase == .Idle
+            assert (read_spool(app.config, id) ?? Spool {}).status == "saved"
+            assert jobs(mut app, "send") == [id.clone()]
+            assert busy(app)
+            // helmd has it. The transcript follows.
+            tell(mut app, "send", std.json.encode(Sent { id: id.clone(), ok: true, helmd: true, sound: true }))
+            assert !busy(app)
+            assert (read_spool(app.config, id) ?? Spool {}).status == "uploaded"
+            let next = jobs(mut app, "follow")
+            assert next.len() == 1
+            let step = std.json.decode<Step>(next[0])?
+            assert step.what == "transcript" && step.clip == kept.clip && step.fresh
+            step.done = true
+            tell(mut app, "follow", std.json.encode(step))
+            assert !(read_spool(app.config, id) ?? Spool { transcript: true }).open()
+        }
+        gone(dir)
+    }
+}
+
+test "a press right after the panel appears does nothing" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = with_panel(dir)
+            app.now -= 100
+            tell(mut app, "record", "")
+            assert app.clips.phase == .Idle
+            // Nor does the next one: whoever presses again and again has not seen it.
+            app.now += 200
+            tell(mut app, "record", "")
+            assert app.clips.phase == .Idle
+            app.now += GUARD_MS
+            tell(mut app, "record", "")
+            assert app.clips.phase == .Opening
+        }
+        gone(dir)
+    }
+}
+
+test "a start that fails brings the panel back with the reason" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = with_panel(dir)
+            tell(mut app, "record", "")
+            let e = event(app, ",\"why\":\"The camera is taken.\"")
+            tell(mut app, "broken", e)
+            assert app.clips.phase == .Idle
+            assert app.clips.panel
+            assert app.clips.panel().error == "The camera is taken."
+            // One that never answers is given up on after a minute.
+            app.now += GUARD_MS
+            tell(mut app, "record", "")
+            wait(mut app, START_MS)
+            assert app.clips.phase == .Idle
+            assert app.clips.panel().error.contains("did not answer")
+            // What an earlier one says later changes nothing.
+            app.now += GUARD_MS
+            tell(mut app, "record", "")
+            tell(mut app, "opened", "{\"id\":\"spool_1_1\"}")
+            assert app.clips.phase == .Opening
+        }
+        gone(dir)
+    }
+}
+
+test "without the microphone nothing is recorded" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = with_panel(dir)
+            let _ = did(dir)
+            note(dir, "no microphone")
+            tell(mut app, "record", "")
+            assert app.clips.phase == .Asking
+            tell(mut app, "allowed", "microphone")
+            assert app.clips.phase == .Idle
+            assert app.clips.panel().error == "macOS doesn’t let Helm use the microphone."
+            assert !has(dir, "open")
+            // Closed while macOS asked: nothing starts by itself later, even when it was allowed.
+            app.now += GUARD_MS
+            tell(mut app, "record", "")
+            tell(mut app, "closed", "")
+            let _ = did(dir)
+            tell(mut app, "allowed", "microphone")
+            assert app.clips.phase == .Idle
+            assert !has(dir, "open")
+        }
+        gone(dir)
+    }
+}
+
+test "a video is written once more only once, however often it is sent" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        let c = an_app(dir).config
+        let left = "${folder(c, "a")}/raw.mp4.whole.mp4"
+        helm.Mac.private_file(left)
+        write_spool(c, Spool { id: "a" })?
+        std.sys.write_text(left, "half")?
+        assert untidied(c, read_spool(c, "a") ?? Spool {})
+        // What an app that ended in the middle left is gone.
+        assert !(std.sys.Fs.exists(left)?)
+        assert !untidied(c, read_spool(c, "a") ?? Spool {})
+        // A WebM never, and nothing that can't be noted: it would be written again each time.
+        assert !untidied(c, Spool { id: "a", mime: "video/webm" })
+        assert !untidied(c, Spool { id: "not-there" })
+        gone(dir)
+    }
+}
+
+test "the sound of a recording the Electron app was cut off in" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        helm.Mac.private_file("$dir/audio.pcm")
+        assert sound_of_electron(dir)
+        assert size_of("$dir/audio.wav") == 0
+        // Half a number at the end, as a crash leaves it.
+        std.sys.write_text("$dir/audio.pcm", "abcde")?
+        assert sound_of_electron(dir)
+        assert size_of("$dir/audio.wav") == 48
+        let fd = std.sys.Fs.open("$dir/audio.wav", .Read)?
+        let made = std.sys.Fs.read_exact_at(fd, 0, 48) ?? []
+        std.sys.Fs.close_quiet(move fd)
+        let whole = wav_header(4)
+        for b in std.bytes.of_str("abcd") { whole.push(b) }
+        assert made == whole
+        assert size_of("$dir/audio.wav.part") == 0
+        gone(dir)
+        // Where nothing can be written it says so, and the recording isn't sent without its sound.
+        helm.Mac.private_file("$dir/audio.pcm")
+        std.sys.write_text("$dir/audio.pcm", "abcd")?
+        helm.Mac.private_file("$dir/audio.wav.part/x")
+        assert !sound_of_electron(dir)
+        gone(dir)
+    }
+}
+
+test "one that was thrown away is never sent, whatever comes before the recorder has stopped" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        for how in ["discard", "restart"] {
+            let dir = temp()
+            provide { Pretend(dir) } {
+                let app = recording(dir)
+                let id = app.clips.plan.id.clone()
+                let late = event(app, ",\"ms\":2000,\"bytes\":5")
+                app.link.up = true
+                tell(mut app, "pill", how)
+                tell(mut app, "piece", late)
+                tell(mut app, "link", "up")
+                tell(mut app, "again", "")
+                assert jobs(mut app, "send").is_empty()
+                assert app.clips.unsent == 0
+                // The app ends before the recorder has: the next one clears it away.
+                let app = an_app(dir)
+                app.link.up = true
+                tell(mut app, "started", "")
+                tell(mut app, "link", "up")
+                assert jobs(mut app, "send").is_empty()
+                assert !(std.sys.Fs.exists(folder(app.config, id))?)
+            }
+            gone(dir)
+        }
+    }
+}
+
+test "a recording ends before it is too large for Clips" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = recording(dir)
+            let _ = did(dir)
+            let e = event(app, ",\"ms\":5400000,\"bytes\":${FULL / 2}")
+            tell(mut app, "piece", e)
+            assert (app.clips.pill() ?? Pill {}).label == "Recording"
+            let e = event(app, ",\"ms\":5400000,\"bytes\":${FULL / 100 * 97}")
+            tell(mut app, "piece", e)
+            let p = app.clips.pill() ?? Pill {}
+            assert p.label == "Ends in" && p.time == "2:47"
+            let e = event(app, ",\"ms\":5500000,\"bytes\":$FULL")
+            tell(mut app, "piece", e)
+            assert app.clips.phase == .Saving
+            assert did(dir) == "stop 1, bubble away, pill away"
+            assert told(mut app).contains("as large as Clips takes")
+            tell(mut app, "stopped", e)
+            assert jobs(mut app, "send").len() == 1
+        }
+        gone(dir)
+    }
+    assert room(0, 2000) == ENDLESS && room(900, 0) == ENDLESS
+    // An hour at the very least, with the sound of the clip and the one for the transcript.
+    assert room((MOST_RATE + 128_000 + 256_000) / 8, 1000) > 3_600_000
+}
+
+test "pause, restart and discard" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = recording(dir)
+            let first = app.clips.plan.id.clone()
+            let _ = did(dir)
+            tell(mut app, "pill", "pause")
+            assert under_way(app) == "Recording is paused"
+            tell(mut app, "menu", "pause")
+            assert under_way(app) == "Recording a clip"
+            assert did(dir) == "pause 1, pause 0"
+
+            tell(mut app, "pill", "restart")
+            assert app.clips.phase == .Opening
+            assert app.clips.plan.id != first
+            assert did(dir).starts_with("stop 0, bubble away, pill away")
+            // The first one's files go once nobody writes them.
+            tell(mut app, "stopped", "{\"id\":\"$first\"}")
+            assert read_spool(app.config, first).is_none()
+            assert app.clips.phase == .Opening
+            let e = event(app, ",\"why\":\"gone\"")
+            tell(mut app, "broken", e)
+            assert told(mut app).contains("Could not record: gone")
+            assert !app.clips.panel
+
+            let app = recording(dir)
+            tell(mut app, "pill", "discard")
+            assert app.clips.phase == .Idle
+            assert !busy(app)
+            assert jobs(mut app, "send").is_empty()
+        }
+        gone(dir)
+    }
+}
+
+test "a full disk ends it once, and what is there is sent" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = recording(dir)
+            let _ = did(dir)
+            let e = event(app, ",\"why\":\"No space left on device\"")
+            tell(mut app, "torn", e)
+            tell(mut app, "torn", e)
+            assert app.clips.phase == .Saving
+            assert did(dir) == "stop 1, bubble away, pill away"
+            let e = event(app, ",\"ms\":4000,\"bytes\":5")
+            tell(mut app, "stopped", e)
+            assert told(mut app).contains("ended early, as it could not be written to this computer: No space left on device")
+            assert jobs(mut app, "send").len() == 1
+        }
+        gone(dir)
+    }
+}
+
+test "a window that is closed ends it, and one from which nothing came is not kept" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = recording(dir)
+            let e = event(app, "")
+            tell(mut app, "gone", e)
+            assert app.clips.phase == .Saving
+            tell(mut app, "stopped", e)
+            assert told(mut app).contains("nothing came from the screen")
+            assert read_spool(app.config, app.clips.plan.id).is_none()
+            assert app.clips.phase == .Idle
+        }
+        gone(dir)
+    }
+}
+
+test "quitting saves and sends first" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = recording(dir)
+            tell(mut app, "ending", "")
+            assert app.clips.phase == .Saving
+            assert app.holds == ["clips"]
+            let e = event(app, ",\"ms\":4000,\"bytes\":5")
+            tell(mut app, "stopped", e)
+            assert app.holds == ["clips"]
+            tell(mut app, "send", std.json.encode(Sent { id: app.clips.plan.id.clone(), error: "helmd is gone" }))
+            assert app.holds.is_empty()
+            // While it counts down there is nothing to save.
+            let app = with_panel(dir)
+            tell(mut app, "record", "")
+            tell(mut app, "ending", "")
+            assert app.holds.is_empty()
+            assert app.clips.phase == .Idle
+        }
+        gone(dir)
+    }
+}
+
+test "what a crash or a stopped helmd left is sent when helmd is there" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = an_app(dir)
+            for s in [Spool { id: "a", created: "2027-01-01T10:00:00Z" }, Spool { id: "b", created: "2027-01-01T11:00:00Z", status: "error", mime: "video/webm" },
+                Spool { id: "c", status: "uploaded", hub: true, clip: "clp_c" }, Spool { id: "d", status: "uploaded" }, Spool { id: "empty" }] {
+                helm.Mac.private_file("${folder(app.config, s.id)}/${video_name(s.mime)}")
+                write_spool(app.config, s)?
+                if s.id != "empty" { std.sys.write_text("${folder(app.config, s.id)}/${video_name(s.mime)}", "v")? }
+            }
+            tell(mut app, "started", "")
+            assert app.clips.unsent == 2
+            let lines = menu(app)
+            assert lines[1].label == "Show 2 Recordings Not in Clips Yet"
+            tell(mut app, "link", "up")
+            // The same again while it is under way starts nothing twice.
+            tell(mut app, "link", "up")
+            assert app.clips.sends.len() == 2
+            let asked = app.take_jobs()
+            assert asked.len() == 2
+            assert asked[0].data == "b"
+            assert asked[1].kind == "follow"
+            tell(mut app, "send", "{\"id\":\"b\",\"ok\":true,\"error\":\"\",\"helmd\":true,\"sound\":false}")
+            assert jobs(mut app, "send") == ["a"]
+            tell(mut app, "send", "{\"id\":\"a\",\"ok\":true,\"error\":\"\",\"helmd\":true,\"sound\":false}")
+            assert app.clips.unsent == 0
+            assert told(mut app).contains("2 recordings that were only saved on this computer are now in Clips.")
+            // A clip that was deleted meanwhile needs no link on the Hub.
+            tell(mut app, "follow", std.json.encode(Step { id: "c", clip: "clp_c", what: "hub", again: true, done: true }))
+            assert !(read_spool(app.config, "c") ?? Spool { hub: true }).open()
+        }
+        gone(dir)
+    }
+}
+
+test "what the panel shows, and what is recorded then" {
+    let s = State.new()
+    s.seen = std.json.decode<Seen>(SEEN)?
+    s.source = "window:7"
+    assert s.ready()
+    let p = s.panel()
+    assert p.sources.len() == 2
+    assert p.rows.map({ r => r.id.clone() }) == ["mic", "cam", "sound"]
+    // A camera without a name gets a number.
+    assert p.rows[1].options[1].name == "Camera 1"
+    let plan = s.plan()
+    assert plan.name == "Notes" && plan.camera && plan.mic && !plan.sound
+    assert (plan.w, plan.h) == (1002, 702)
+
+    // One that was unplugged since is the system's own again.
+    s.choices.mic_id = "old"
+    s.choices.mode = "camera"
+    s.choices.sound = true
+    let plan = s.plan()
+    assert plan.source.is_empty() && plan.mic_id.is_empty() && !plan.sound && plan.name == "Camera"
+    s.choices.mode = "both"
+    s.has_hub = true
+    s.more = true
+    assert s.plan().hub
+    s.choices.hub = "off"
+    assert !s.plan().hub
+    assert s.panel().rows.map({ r => r.id.clone() }) == ["mic", "cam", "sound", "corner", "countdown", "transcript", "hub", "title"]
+
+    s.seen = Seen {}
+    assert !s.ready()
+    assert s.panel().button == "Allow"
+}
+
+test "sizes are even and not too large" {
+    assert frame_size(3456, 2234, true) == (1670, 1080)
+    assert frame_size(3456, 2234, false) == (2784, 1800)
+    assert frame_size(1001, 701, false) == (1002, 702)
+    assert frame_size(100, 50, false) == (320, 180)
+    assert frame_size(0, 0, true) == (1280, 720)
+}
+
+test "the bubble on the screen is inside the one in the video" {
+    assert bubble(1920, 1080, "bottom-left") == Circle { x: 161, y: 919, r: 119 }
+    assert bubble(1920, 1080, "top-right") == Circle { x: 1759, y: 161, r: 119 }
+    assert floating(Area { x: 100, y: -50, w: 1920, h: 1080 }, "bottom-left") == Circle { x: 261, y: 869, r: 111 }
+}
+
+test "names" {
+    assert file_name("Mail: a/b\\c?") == "Mail. a-b-c-"
+    assert file_name("...") == "Clip"
+    assert file_name(".hidden") == "hidden"
+    assert ulid(1_469_918_176_385, []) == "01ARYZ6S410000000000000000"
+    assert is_clip("clp_01ARYZ6S410000000000000000")
+    assert !is_clip("clp_01ARYZ6S41000000000000000/") && !is_clip("clp_01ARYZ6S41000000000000000I")
+    // 30 bytes, and no cut goes between them.
+    assert !is_clip("clp_ééééééééééééé")
+    assert is_id("spool_1_2") && !is_id("../x") && !is_id("")
+    assert clock(67_900) == "1:07"
+}
+
+test "a form is as long as it says" {
+    let parts = [Part { name: "meta", text: "{}" }, Part { name: "video", path: "/x", file: "video.mp4", mime: "video/mp4", size: 10 }]
+    let head = part_head(parts[1], "B")
+    assert head == "--B\r\nContent-Disposition: form-data; name=\"video\"; filename=\"video.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+    assert body_length(parts, "B") == part_head(parts[0], "B").len() + 2 + 2 + head.len() + 10 + 2 + "--B--\r\n".len()
+}
+
+priv fn bytes(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+test "what helmd answers" {
+    let a = parse_answer(bytes("HTTP/1.1 507 Full\r\ncontent-length: 2\r\n\r\n{\"error\":\"The disk is full.\"}")) ?? helm.helmd.Answer { status: 0, body: "" }
+    assert refusal(a) == "Pod upload failed (507): The disk is full."
+    assert refusal(helm.helmd.Answer { status: 413, body: "" }) == "Pod upload failed (413)"
+    assert parse_answer(bytes("HTT")).is_none()
+    // From whatever else has the port.
+    assert parse_answer(bytes("HTTP/1.1 éé\r\n\r\n")).is_none() && parse_answer(bytes("HTTP/1. 20é\r\n\r\n")).is_none()
+    assert !is_whole(bytes("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n{}"))
+    assert is_whole(bytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"))
+    assert whole_size("bytes 0-9/1234") == 1234
+    assert whole_size("") == 0
+    assert published("{\"clip\":{\"title\":\"A\",\"hubShare\":{\"watchUrl\":\"https://h/x\"}}}") == ("A", "https://h/x")
+}
+
+test "only what macOS can't do needs ffmpeg" {
+    let mp4 = Export { format: "mp4", mime: "video/mp4" }
+    assert !mp4.needs_ffmpeg()
+    assert !Export { from: 1000, ..mp4.clone() }.needs_ffmpeg()
+    assert Export { format: "webm", ..mp4.clone() }.needs_ffmpeg()
+    let webm = Export { format: "webm", mime: "video/webm;codecs=vp9,opus" }
+    assert !webm.needs_ffmpeg()
+    assert Export { to: .Some(2000), ..webm.clone() }.needs_ffmpeg()
+    let args = export_args("/in", "/out.mp4", "mp4", 1050, .Some(3000))
+    assert args[5] == "1.050" && args[9] == "1.950" && args[args.len() - 1] == "/out.mp4"
+    assert !export_args("/in", "/o", "webm", 0, .None).contains("-ss")
+}

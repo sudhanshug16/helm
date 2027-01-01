@@ -6,8 +6,8 @@
  * It uses its own folders and port, opens no Ardia, asks macOS for nothing and touches no installed Helm. Parts: run alone
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statfsSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statfsSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,8 +52,8 @@ function prepare(): void {
   for (const dir of [data(), own(), join(room, "home")]) mkdirSync(dir, { recursive: true });
 }
 function start(): void { prepare(); open(); }
-/** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. */
-function pretend(how: string, before = () => {}, start = true): void {
+/** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. `largest`: of any file, in kB. */
+function pretend(how: string, before = () => {}, start = true, largest = 0): void {
   prepare();
   before();
   app = join(room, "Helm Test.app");
@@ -64,7 +64,10 @@ function pretend(how: string, before = () => {}, start = true): void {
   writeFileSync(engine(), `#!${process.execPath}\n${pretended}`);
   chmodSync(engine(), 0o755);
   env.HELM_PRETEND = how;
-  if (start) open();
+  if (!start) return;
+  if (!largest) { open(); return; }
+  // `open` hands no limits on. A write over this one fails, as the signal is off.
+  spawn("/bin/bash", ["-c", `trap '' XFSZ; ulimit -f ${largest}; exec "$0"`, binary()], { env: { ...process.env, ...env, HELM_DATA_DIR: data(), HELM_APP_DIR: own() }, stdio: "ignore" });
 }
 /** No such app: a test never brings up the person's own Ardia. */
 const env: Record<string, string> = { HELM_ARDIA_APP: "dev.helm.no-ardia", HELM_LOCAL_PORT: String(PORT) };
@@ -98,13 +101,23 @@ if (how === "stubborn") process.on("SIGTERM", () => {});
 await Bun.write(process.env.HELM_DATA_DIR + "/credentials.json", JSON.stringify({ ownerToken: "pretended" }));
 const threads = { t1: { id: "t1" }, t2: { id: "t2", parentThreadId: "t1", handoff: {} }, t3: { id: "t3" } };
 Bun.serve({
-  port: Number(process.env.HELM_PORT), hostname: "127.0.0.1",
+  port: Number(process.env.HELM_PORT), hostname: "127.0.0.1", maxRequestBodySize: 2 ** 31,
   async fetch(request, server) {
     const { pathname } = new URL(request.url);
     if (pathname === "/health") return Response.json({ service: "helmd", podId: "here" });
     if (pathname === "/ws/desktop") return server.upgrade(request) ? undefined : new Response("no", { status: 400 });
     if (pathname === "/app/") return new Response("Helm", { status: how === "nopages" ? 404 : 200 });
     if (pathname === "/pretend") { link?.send(await request.text()); return new Response("ok"); }
+    // What a clip meets: a full disk, said before the body is there, then a helmd that ends in the middle, then a good one.
+    if (pathname === "/api/clips/upload") {
+      const seen = process.env.HELM_DATA_DIR + "/uploads", n = (await Bun.file(seen).exists() ? await Bun.file(seen).text() : "").length;
+      await Bun.write(seen, "x".repeat(n + 1));
+      if (n === 0) return Response.json({ error: "This pod's disk is almost full." }, { status: 507 });
+      if (n === 1) { await request.body.getReader().read(); process.exit(4); }
+      const form = await request.formData();
+      await Bun.write(process.env.HELM_DATA_DIR + "/got", form.get("video").size + " " + JSON.parse(form.get("meta")).id);
+      return Response.json({ clip: { id: "clp_1" } });
+    }
     const { method, params } = await request.json();
     heard(method);
     if (method === "power.woke" && how === "wakes" && ++woke < 3) return new Response("not yet", { status: 503 });
@@ -283,7 +296,113 @@ async function refused(why: RegExp, ...release: Parameters<typeof github>): Prom
   } finally { server.close(); }
 }
 
+/** One of helmd's calls, as the app makes them. */
+const rpc = async (method: string, params: object) => {
+  const token = JSON.parse(read(join(data(), "credentials.json"))).ownerToken as string;
+  const answer = await fetch(`${origin}/api/rpc`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ id: "try", method, params }) });
+  return (await answer.json() as { result?: any }).result;
+};
+/** The recordings on this computer, newest last. */
+const spools = () => {
+  const dir = join(own(), "clips/spools");
+  return (existsSync(dir) ? readdirSync(dir) : []).filter((id) => existsSync(join(dir, id, "meta.json")))
+    .map((id) => ({ ...JSON.parse(read(join(dir, id, "meta.json"))) as { id: string; status: string; clipId: string; durationMs: number; width: number }, dir: join(dir, id) }));
+};
+/** Presses Record in the panel. The pictures and the tone are the app's own: macOS is asked for nothing. */
+async function record(mode: "both" | "screen" | "camera"): Promise<void> {
+  say("clips", "menu", "record");
+  for (const [id, value] of [["mode", mode], ["countdown", "0"], ["transcript", ""]]) say("clips", "pick", JSON.stringify({ id, value }));
+  await wait(800);
+  say("clips", "record");
+  await until("it records", () => menu().includes("Stop Recording") && spools().some((spool) => spool.status === "recording"));
+}
+
 const parts: Record<string, () => Promise<void>> = {
+  /** A clip from Record to Clips: on the disk while it runs, a pause that isn't in it, and Restart and Discard leave nothing. */
+  async clip() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    await record("both");
+    say("clips", "pill", "restart");
+    await until("one recording, not two", () => spools().length === 1 && menu().includes("Pause"));
+    await until("a piece on the disk", () => Bun.file(join(spools()[0]!.dir, "raw.mp4")).size > 10_000);
+    say("clips", "pill", "pause");
+    await until("the menu says so", () => menu().includes("Resume"));
+    await wait(3000);
+    say("clips", "pill", "pause");
+    await wait(2500);
+    say("clips", "key");
+    await until("it is in Clips", async () => (await rpc("clips.list", {})).clips?.length === 1);
+    await until("it is known as sent", () => spools()[0]!.status === "uploaded");
+    const [clip] = (await rpc("clips.list", {})).clips, [spool] = spools();
+    check(`what helmd has (${JSON.stringify(clip)})`, clip.id === spool!.clipId && clip.mimeType === "video/mp4" && clip.hasAudio && clip.hasThumbnail && clip.width === 1670 && clip.height === 1080);
+    check(`its length, without the pause (${clip.durationMs})`, clip.durationMs > 4000 && clip.durationMs < 8000);
+    if (process.env.KEEP) cpSync(join(own(), "clips"), process.env.KEEP, { recursive: true });
+    await record("screen");
+    say("clips", "menu", "discard");
+    await until("nothing is left of it", () => spools().length === 1 && menu().includes("Record a Clip…"));
+  },
+  /** The app is killed while it records. The next one sends what is there. */
+  async clipcrash() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    await record("camera");
+    await until("two pieces on the disk", () => spools()[0]!.durationMs > 4000);
+    process.kill(appPid()!, "SIGKILL");
+    await until("it is gone", () => !appPid());
+    open(); await ready();
+    await until("it is in Clips", async () => (await rpc("clips.list", {})).clips?.length === 1);
+    const [clip] = (await rpc("clips.list", {})).clips;
+    check(`its length (${clip.durationMs})`, clip.durationMs > 4000 && clip.hasAudio);
+    if (process.env.KEEP) cpSync(join(own(), "clips"), process.env.KEEP, { recursive: true });
+  },
+  /** A recording of the Electron app, too large to be sent at once: refused, cut off, and then sent by itself. */
+  async clipsend() {
+    const id = "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", size = 300 * 1024 * 1024, dir = () => join(own(), "clips/spools/spool_old");
+    pretend("clips", () => {
+      mkdirSync(dir(), { recursive: true });
+      writeFileSync(join(dir(), "meta.json"), JSON.stringify({ id: "spool_old", title: "Old", createdAt: "2026-12-30T10:00:00Z", durationMs: 9000, mimeType: "video/webm;codecs=vp9,opus", bytes: size, status: "saved", hasCamera: false, hasAudio: false, videoPath: "/x", clipId: id }));
+      writeFileSync(join(dir(), "raw.webm"), "");
+      truncateSync(join(dir(), "raw.webm"), size); // Takes no disk space.
+    });
+    await until("the refusal", () => log().some((line) => line.msg === "a recording was not sent" && /Pod upload failed \(507\): This pod's disk is almost full/.test(line.data.error)));
+    await until("the menu counts it", () => menu().includes("Show Recording Not in Clips Yet"));
+    check("it is still here", existsSync(join(dir(), "raw.webm")) && spools()[0]!.status === "error");
+    say("clips", "again");
+    await until("it is sent once helmd is back", () => existsSync(join(data(), "got")), 60_000);
+    check(`all of it (${read(join(data(), "got"))})`, read(join(data(), "got")) === `${size} ${id}`);
+    await until("it is known as sent", () => spools()[0]!.status === "uploaded" && !menu().includes("Show Recording Not in Clips Yet"));
+    check("the cut off one was said", log().filter((line) => line.msg === "a recording was not sent").length === 2);
+  },
+  /**
+   * A video that can't be written to its end, as on a full disk: no file may be larger than 50 kB here. What was whole is kept,
+   * macOS can make it again, and that happens once although helmd takes it only the third time.
+   */
+  async clipfull() {
+    env.HELM_CLIPS_PRETEND = "1";
+    pretend("clips", undefined, true, 50);
+    await until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
+    say("clips", "pick", JSON.stringify({ id: "mic", value: "off" }));
+    await record("both");
+    const video = join(spools()[0]!.dir, "raw.mp4");
+    await until("the end of the disk", () => log().some((line) => line.msg === "a piece could not be written"), 60_000);
+    await until("the refusal", () => log().some((line) => line.msg === "a recording was not sent" && /507/.test(line.data.error)));
+    const first = statSync(video);
+    check(`it was made again (${first.size} bytes)`, first.size > 10_000 && !readFileSync(video).includes("moof") && readFileSync(video).includes("moov"));
+    say("clips", "again");
+    await until("it is sent once helmd is back", () => existsSync(join(data(), "got")), 60_000);
+    check("it was made again only once", statSync(video).ino === first.ino);
+  },
+  /** Quit while it records: the clip is saved and sent first. */
+  async clipquit() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    await record("screen");
+    await wait(2500);
+    say("app", "ending");
+    await until("the app and its helmd end", () => !appPid() && !helmdPid(), 20_000);
+    check(`it was sent (${JSON.stringify(spools())})`, spools()[0]?.status === "uploaded");
+  },
   async start() {
     start(); await ready();
     // macOS doesn't let a test build hear a lone modifier, and it isn't asked to.

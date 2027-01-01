@@ -225,7 +225,6 @@ macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, 
 
 ### tray (`ardia-tray.ts`): done, with the lines of the modules that exist; Open at Login not tried
 
-- Record a Clip… is there, but does nothing until `clips` is built.
 - The order of all lines, the status line, the title beside the picture and its tooltip, Open at Login. An open menu stays.
 
 ### setup: the setup window (`setup.ts`, `ardia-setup.ts`, `src/lib/setup-state.ts`, `SetupWindow`): done
@@ -299,19 +298,30 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
   question is in, so nobody sees it. The agent choice, too: there is one Helm.
 - A test build writes what native was told to `point.jsonl` in its folder.
 
-### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`): missing
+### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`): done, not tried with a real screen, camera or microphone
 
+- Rules in `src/clips.blood`; what is on disk, sending and exporting in `src/clip_files.blood`; windows and the key in
+  `native/Clips.m`; recording in `native/ClipCapture.m`. The rules reach the native part through `Recorder`, which a test replaces.
 - The panel: screen or window with pictures, camera, microphone, computer sound, countdown, title, transcript, Hub. Remembers all
-  but screen and title. For half a second after it appears a press does nothing.
-- ⇧⌘2 opens it, or stops the recording. Pill with time, Pause, Restart, Discard, Stop; menu lines and title; the display stays awake.
+  but screen and title (`clips/choices.json`). For half a second after it appears a press does nothing.
+- ⇧⌘2 opens it, or stops the recording. Only the released app takes the key. Pill with time, Pause, Restart, Discard, Stop; menu
+  lines and title; the display stays awake.
 - Camera bubble while recording, and in the picture once. The app's own windows are never recorded or offered.
-- Every 2 seconds to disk. Quit saves first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
+- Clips are MP4 (H.264 and AAC) now, not WebM: Apple's encoder makes nothing else, and helmd and the Hub store both. **Not checked: that Ardia plays H.264.** It
+  goes to the disk in whole pieces of two seconds, so what a crash leaves can be played. Before it is sent it is written once more in
+  the usual form, without encoding it again: once, also when helmd refuses it again and again.
+- 2.8 Mbit/s as in the Electron app, and never more than 4: an hour always fits into the 2 GB that Clips takes, 90 minutes
+  mostly. In the last five minutes the pill counts down, then the recording ends and is sent.
+- Quit saves and sends first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
+- Discard and Restart note it in `meta.json` at once; the files go when the recorder has let go of them, or at the next start.
 - Sends to `/api/clips/upload` with an id of its own, so twice makes one; then transcript and Hub; what is left over is sent when
-  helmd is back, and every 5 minutes. The menu counts what isn't sent and opens its folder.
-- Clips today are WebM (VP8 or VP9 with Opus) and helmd, the pages and the export expect that. Apple's encoder makes MP4: **what
-  helmd takes has to be settled first.**
-- `clips.export`: reads the clip from helmd by id, asks where in its own dialog, copies the WebM or runs ffmpeg for MP4 and trims.
+  helmd is back, and every 5 minutes. The menu counts what isn't sent and opens its folder. What Electron's app left in the same
+  folder is sent too.
+- `clips.export`: reads the clip from helmd by id, asks where in its own dialog. macOS itself copies and trims an MP4; everything
+  with WebM needs ffmpeg.
 - `recorder.open` only shows the panel.
+- Not as in Electron's: the microphone is recorded as it is, without Chromium's echo and noise removal.
+- `HELM_CLIPS_PRETEND=1` lets a test build record pictures and a tone it makes itself: `try.ts clip clipcrash clipquit clipsend clipfull`.
 
 ### search (`search-panel.ts`, `src/lib/search-*.ts`): missing
 
